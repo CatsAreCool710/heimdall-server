@@ -1,6 +1,6 @@
 //! Starts a real server on a free port, with an in-memory database, and
-//! drives it with WebSocket clients: logged-in account connections and
-//! anonymous room connections.
+//! drives it with WebSocket clients: logged-in account connections,
+//! anonymous room connections, and signed-in ones for channels.
 
 use std::time::Duration;
 
@@ -204,6 +204,31 @@ async fn room_connect(url: &str, keys: &[PassKey], pass: Pass) -> (Ws, Vec<u8>) 
     }
 }
 
+/// Gets a ticket on the account connection and opens a signed-in room
+/// connection with it.
+async fn ticket_connect(url: &str, account: &mut Ws) -> (Ws, Vec<u8>) {
+    send(account, ClientMessage::RoomTicket).await;
+    let ticket = wait_for(account, |m| match m {
+        ServerMessage::RoomTicket { ticket } => Some(ticket),
+        _ => None,
+    })
+    .await;
+    let (mut ws, _) = connect_async(url).await.unwrap();
+    send_room(
+        &mut ws,
+        RoomRequest::Hello {
+            protocol: PROTOCOL_VERSION,
+        },
+    )
+    .await;
+    assert!(matches!(recv_room(&mut ws).await, RoomEvent::Keys { .. }));
+    send_room(&mut ws, RoomRequest::Ticket { ticket }).await;
+    match recv_room(&mut ws).await {
+        RoomEvent::Ready { challenge } => (ws, challenge),
+        other => panic!("expected ready, got {other:?}"),
+    }
+}
+
 /// Logs in as `name` and opens a room connection, as the app does.
 async fn connect(url: &str, name: &str) -> Person {
     let (mut account, welcome) =
@@ -225,6 +250,14 @@ struct Person {
 }
 
 impl Person {
+    /// Swaps the anonymous room connection for a signed-in one, which
+    /// channels need.
+    async fn sign_in(&mut self, url: &str) {
+        let (room, challenge) = ticket_connect(url, &mut self.account).await;
+        self.room = room;
+        self.challenge = challenge;
+    }
+
     fn open_request(&self, key: &RoomKey, watch: Option<&str>) -> RoomRequest {
         RoomRequest::Open {
             room: key.id(),
@@ -1492,6 +1525,8 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
     assert_eq!(server.db.room(&direct.id()).await.unwrap(), None);
 
     // Channels: a name in the directory and a room nobody can close.
+    kim.sign_in(&server.url).await;
+    sam.sign_in(&server.url).await;
     send_room(
         &mut kim.room,
         RoomRequest::ChannelCreate {
@@ -1593,6 +1628,8 @@ async fn only_the_channel_admin_key_moderates() {
     let server = start().await;
     let mut kim = connect(&server.url, "Kim").await;
     let mut sam = connect(&server.url, "Sam").await;
+    kim.sign_in(&server.url).await;
+    sam.sign_in(&server.url).await;
     let admin = ChannelAdmin::generate();
     send_room(
         &mut kim.room,
@@ -1711,6 +1748,179 @@ async fn only_the_channel_admin_key_moderates() {
         recv_room(&mut sam.room).await,
         RoomEvent::Kicked { .. }
     ));
+}
+
+#[tokio::test]
+async fn channels_keep_banned_accounts_out() {
+    use heimdall_proto::moderation::{Domains, Policy};
+    let server = start().await;
+    let mut kim = connect(&server.url, "Kim").await;
+    let mut ana = connect(&server.url, "Ana").await;
+    let admin = ChannelAdmin::generate();
+    send_room(
+        &mut kim.room,
+        RoomRequest::ChannelCreate {
+            name: "Hiking".into(),
+            admin_key: Some(admin.public()),
+        },
+    )
+    .await;
+    recv_room(&mut kim.room).await;
+    let channel = RoomKey::for_channel("Hiking", "example.org");
+    let room = channel.id();
+
+    // Anonymous, a channel does not open, so nobody gets in unseen.
+    let open = ana.open_request(&channel, None);
+    send_room(&mut ana.room, open).await;
+    assert!(
+        matches!(recv_room(&mut ana.room).await, RoomEvent::Error { message } if message.contains("signed-in"))
+    );
+
+    // A ticket opens one connection, once.
+    send(&mut ana.account, ClientMessage::RoomTicket).await;
+    let ticket = wait_for(&mut ana.account, |m| match m {
+        ServerMessage::RoomTicket { ticket } => Some(ticket),
+        _ => None,
+    })
+    .await;
+    for attempt in 0..2 {
+        let (mut ws, _) = connect_async(&server.url).await.unwrap();
+        send_room(
+            &mut ws,
+            RoomRequest::Hello {
+                protocol: PROTOCOL_VERSION,
+            },
+        )
+        .await;
+        recv_room(&mut ws).await;
+        send_room(
+            &mut ws,
+            RoomRequest::Ticket {
+                ticket: ticket.clone(),
+            },
+        )
+        .await;
+        let event = recv_room(&mut ws).await;
+        if attempt == 0 {
+            assert!(matches!(event, RoomEvent::Ready { .. }), "{event:?}");
+        } else {
+            assert!(
+                matches!(&event, RoomEvent::Error { message } if message.contains("ticket")),
+                "{event:?}"
+            );
+        }
+    }
+
+    kim.sign_in(&server.url).await;
+    ana.sign_in(&server.url).await;
+    kim.open(&channel).await;
+    ana.open(&channel).await;
+    recv_room(&mut kim.room).await; // Ana joined
+
+    // Banned, Ana is put out at once and cannot come back.
+    let rules = |version, banned: &[&str], domains| Policy {
+        room: room.clone(),
+        version,
+        banned: banned.iter().map(|b| b.to_string()).collect(),
+        domains,
+        ..Policy::default()
+    };
+    send_room(
+        &mut kim.room,
+        RoomRequest::SetPolicy {
+            room: room.clone(),
+            policy: admin.sign_policy(&rules(1, &["ANA@example.org"], Domains::Open)),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_room(&mut ana.room).await,
+        RoomEvent::ChannelChanged { .. }
+    ));
+    assert_eq!(
+        recv_room(&mut ana.room).await,
+        RoomEvent::Banned { room: room.clone() }
+    );
+    assert!(matches!(
+        recv_room(&mut kim.room).await,
+        RoomEvent::ChannelChanged { .. }
+    ));
+    assert!(matches!(
+        recv_room(&mut kim.room).await,
+        RoomEvent::Left { .. }
+    ));
+    let open = ana.open_request(&channel, None);
+    send_room(&mut ana.room, open).await;
+    assert_eq!(
+        recv_room(&mut ana.room).await,
+        RoomEvent::Banned { room: room.clone() }
+    );
+    // Nor can she talk or commit there.
+    send_room(
+        &mut ana.room,
+        RoomRequest::TalkStart {
+            room: room.clone(),
+            note: vec![1],
+            admin: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_room(&mut ana.room).await,
+        RoomEvent::Error { .. }
+    ));
+
+    // The ban holds after the admin key is handed on.
+    let next = ChannelAdmin::generate();
+    send_room(
+        &mut kim.room,
+        RoomRequest::SetAdminKey {
+            room: room.clone(),
+            key: next.public(),
+            signature: admin.hand_over(&room, &next),
+        },
+    )
+    .await;
+    recv_room(&mut kim.room).await;
+    let open = ana.open_request(&channel, None);
+    send_room(&mut ana.room, open).await;
+    assert_eq!(
+        recv_room(&mut ana.room).await,
+        RoomEvent::Banned { room: room.clone() }
+    );
+
+    // Unbanned, Ana is back in; servers left out are kept out too.
+    send_room(
+        &mut kim.room,
+        RoomRequest::SetPolicy {
+            room: room.clone(),
+            policy: next.sign_policy(&rules(2, &[], Domains::Open)),
+        },
+    )
+    .await;
+    recv_room(&mut kim.room).await;
+    ana.open(&channel).await;
+    recv_room(&mut kim.room).await; // Ana joined
+    send_room(
+        &mut kim.room,
+        RoomRequest::SetPolicy {
+            room: room.clone(),
+            policy: next.sign_policy(&rules(3, &[], Domains::Block(vec!["example.org".into()]))),
+        },
+    )
+    .await;
+    // That rules out Kim's own server too: both are put out.
+    for person in [&mut kim, &mut ana] {
+        loop {
+            match recv_room(&mut person.room).await {
+                RoomEvent::ChannelChanged { .. } | RoomEvent::Left { .. } => {}
+                event => {
+                    assert_eq!(event, RoomEvent::Banned { room: room.clone() });
+                    break;
+                }
+            }
+        }
+    }
 }
 
 // --- push -----------------------------------------------------------------

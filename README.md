@@ -124,13 +124,17 @@ Argon2id password hashes. Login links work once, for ten minutes.
 The server is built so that what it would be most tempting to snoop on is
 not there to snoop on. In short (`protocol/docs/privacy.md` has the details):
 
-- **Who talks to whom.** The app keeps two connections. The account
-  connection logs in. Conversations happen on a second, anonymous
-  connection, let in with a one-time pass the server signed blind (it
-  cannot tell which account it gave the pass to). A conversation's room is
-  named by a hash of a key only its members have, and opening it takes
-  proof of that key. So the server sees rooms, and anonymous connections in
-  them, but not whose they are.
+- **Who talks to whom.** The app's account connection logs in.
+  Conversations with contacts happen on a second, anonymous connection, let
+  in with a one-time pass the server signed blind (it cannot tell which
+  account it gave the pass to). A contact's room is named by a hash of a
+  key only the two of them have, and opening it takes proof of that key.
+  So the server sees rooms, and anonymous connections in them, but not
+  whose they are.
+- **Public channels** are the exception: they open on a third connection,
+  signed in, so the server knows who is in each one while they are
+  connected (in memory, never stored or logged) and can keep banned people
+  out. Anyone can join a public channel anyway, the operator included.
 - **Your lists.** Contacts, channels and status are kept in a vault sealed
   with your account's key, so only your devices can read it; the server
   stores its size. Contact invitations go to an inbox, sealed to the
@@ -159,9 +163,10 @@ lists start empty.
 A channel's creator is its admin and can make others admins. Admins set the
 longest turn, take the floor from whoever is talking, kick, ban, and choose
 which servers' accounts may join. It is all signed with the channel's admin
-key, which the server only knows the public half of: the server enforces
-turn length, taking the floor and kicks by checking signatures, and members
-enforce bans by taking banned people out of the encrypted group. See
+key, which the server only knows the public half of. The server enforces
+turn length, taking the floor and kicks by checking signatures, and bans and
+server rules by refusing those accounts on the channel connection; members
+also take banned people out of the encrypted group. See
 `protocol/docs/encryption.md`.
 
 ## End-to-end encryption
@@ -248,7 +253,7 @@ as real clients. The admin commands are tested by running the built binary.
 
 - Channels are found by name, so anyone on the server who knows a channel's
   name can join it, and the server, which keeps the names, could too. No
-  private channels yet.
+  invite-only channels yet.
 - No federation yet, only the addresses, discovery document and signed
   channel rules it will use.
 

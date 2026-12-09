@@ -140,6 +140,8 @@ pub(crate) struct AppState {
     /// Held while a channel's admin key or rules are read, checked and
     /// stored, so two admins' changes cannot both pass the version check.
     channel_writes: Arc<tokio::sync::Mutex<()>>,
+    /// Tickets that open signed-in room connections, for channels.
+    tickets: Arc<Mutex<rooms::Tickets>>,
 }
 
 /// The secret behind the pass keys, made on first start.
@@ -173,6 +175,7 @@ pub async fn serve(listener: TcpListener, config: Config, db: Db) -> anyhow::Res
         config: Arc::new(config),
         limits: Arc::new(web::Limits::default()),
         channel_writes: Arc::new(tokio::sync::Mutex::new(())),
+        tickets: Arc::new(Mutex::new(rooms::Tickets::default())),
     };
 
     let (sweeper_hub, sweeper_rooms) = (state.hub.clone(), state.rooms.clone());
@@ -546,6 +549,13 @@ async fn handle_inner(
             }
             db.set_device_cert(device, user_id, &cert).await?;
             send_devices(state, user_id).await?;
+        }
+        ClientMessage::RoomTicket => {
+            let address = format!("{name}@{}", state.config.domain);
+            match state.tickets.lock().unwrap().issue(address) {
+                Some(ticket) => send(ServerMessage::RoomTicket { ticket }),
+                None => send(error("the server is busy; try again in a minute")),
+            }
         }
         ClientMessage::RecoveryGet => {
             let data = db.recovery(user_id).await?;
