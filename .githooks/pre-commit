@@ -1,5 +1,10 @@
 #!/bin/sh
 # Refuses commits whose Rust code is not formatted.
+if ! command -v cargo >/dev/null 2>&1; then
+    echo "pre-commit: cargo is not on the PATH, so formatting cannot be checked." >&2
+    echo "Add ~/.cargo/bin to the PATH, or commit with --no-verify." >&2
+    exit 1
+fi
 if ! cargo fmt --all --check >/dev/null 2>&1; then
     echo "pre-commit: the code is not formatted. Run: cargo fmt --all" >&2
     exit 1
