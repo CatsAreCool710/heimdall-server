@@ -1678,9 +1678,24 @@ async fn only_the_channel_admin_key_moderates() {
         },
     )
     .await;
-    assert!(
-        matches!(recv_room(&mut kim.room).await, RoomEvent::Error { message } if message.contains("older"))
-    );
+    // An older version gets the channel's current state back, to make the
+    // change again on top of.
+    match recv_room(&mut kim.room).await {
+        RoomEvent::RulesOutdated {
+            room: r,
+            state,
+            talk_limit,
+        } => {
+            assert_eq!(r, room);
+            assert_eq!(talk_limit, 10);
+            let current = state
+                .policy
+                .and_then(|p| p.open(&admin.public()))
+                .expect("the current rules, signed");
+            assert_eq!(current.version, 2);
+        }
+        other => panic!("expected RulesOutdated, got {other:?}"),
+    }
 
     // The admin puts Sam out.
     send_room(

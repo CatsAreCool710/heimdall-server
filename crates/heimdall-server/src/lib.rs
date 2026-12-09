@@ -137,6 +137,9 @@ pub(crate) struct AppState {
     limits: Arc<web::Limits>,
     push: Option<Arc<push::Push>>,
     passes: Arc<Issuer>,
+    /// Held while a channel's admin key or rules are read, checked and
+    /// stored, so two admins' changes cannot both pass the version check.
+    channel_writes: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// The secret behind the pass keys, made on first start.
@@ -169,6 +172,7 @@ pub async fn serve(listener: TcpListener, config: Config, db: Db) -> anyhow::Res
         db,
         config: Arc::new(config),
         limits: Arc::new(web::Limits::default()),
+        channel_writes: Arc::new(tokio::sync::Mutex::new(())),
     };
 
     let (sweeper_hub, sweeper_rooms) = (state.hub.clone(), state.rooms.clone());

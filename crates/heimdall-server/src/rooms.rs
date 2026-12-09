@@ -992,6 +992,7 @@ async fn handle_inner(
                 });
                 return Ok(());
             }
+            let _writing = state.channel_writes.lock().await;
             let Some((name, Some(mut current))) =
                 db.channel_by_room(&room, &state.config.domain).await?
             else {
@@ -1019,10 +1020,20 @@ async fn handle_inner(
                     serde_json::from_slice::<heimdall_proto::moderation::Policy>(&p.policy).ok()
                 })
                 .map_or(0, |p| p.version);
-            if rules.room != room || rules.version <= version {
+            if rules.room != room {
                 send(RoomEvent::Error {
-                    message: "those rules are older than the channel's, or for another channel"
-                        .into(),
+                    message: "those rules are for another channel".into(),
+                });
+                return Ok(());
+            }
+            if rules.version <= version {
+                // Another admin got there first: send what the channel has
+                // now, for the change to be made again on top of it.
+                let (_, limit) = channel_rules(&Some(current.clone()));
+                send(RoomEvent::RulesOutdated {
+                    room: room.clone(),
+                    state: current,
+                    talk_limit: effective_limit(state, limit),
                 });
                 return Ok(());
             }
@@ -1041,6 +1052,7 @@ async fn handle_inner(
                 });
                 return Ok(());
             }
+            let _writing = state.channel_writes.lock().await;
             let found = db.channel_by_room(&room, &state.config.domain).await?;
             let Some((name, Some(mut current))) = found else {
                 send(RoomEvent::Error {
