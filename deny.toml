@@ -1,0 +1,76 @@
+# cargo-deny: run `cargo deny check` (CI does, on every push).
+# Checks dependencies for security advisories, licenses we can ship, and
+# crates from anywhere but crates.io.
+
+[graph]
+all-features = false
+
+[advisories]
+version = 2
+yanked = "deny"
+# Each exception says why it does not affect Heimdall and when to drop it.
+ignore = [
+    # curve25519-dalek 4: wrong results in the AVX-512 backend, which 4.x
+    # only builds on nightly Rust. We build on stable (rust-toolchain.toml).
+    # Gone once OpenMLS, voprf and spake2 move to curve25519-dalek 5.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend is nightly-only in 4.x; we build on stable" },
+    # crypto-bigint 0.5: timing leaks in its arithmetic. Only the NIST
+    # curves (p256, p384) use it, which OpenMLS carries but our MLS
+    # ciphersuite (X25519, Ed25519) and VOPRF suite (Ristretto255) do not.
+    # Gone once OpenMLS moves to elliptic-curve 0.14.
+    { id = "RUSTSEC-2026-0387", reason = "only reached through NIST-curve code our ciphersuites never use" },
+    # SQLite before 3.54: reads stale memory when opening a database and a
+    # -wal file a less trusted party wrote. Our databases are our own files
+    # (the server's 0700 state folder, the app's data folder). The fix needs
+    # sqlx 0.9, which bundles a newer SQLite.
+    { id = "RUSTSEC-2026-0459", reason = "local-only; we never open database files others wrote; fixed by sqlx 0.9" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+# The list is shared by the three repositories; not every license turns up
+# in each.
+unused-allowed-license = "allow"
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+# Our own crates are not published (publish = false), so their license is
+# not checked until one is chosen.
+# speech-dispatcher writes the deprecated SPDX name "LGPL-2.1"; it is
+# offered under MIT or Apache-2.0 too.
+[[licenses.clarify]]
+crate = "speech-dispatcher"
+expression = "LGPL-2.1-only OR MIT OR Apache-2.0"
+license-files = []
+
+[[licenses.clarify]]
+crate = "speech-dispatcher-sys"
+expression = "LGPL-2.1-only OR MIT OR Apache-2.0"
+license-files = []
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

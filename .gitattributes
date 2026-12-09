@@ -1,0 +1,5 @@
+# Keep LF everywhere: the shell scripts and PKGBUILDs must run on Linux
+# whatever the checkout machine prefers.
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.dll binary

@@ -1,0 +1,3 @@
+#!/bin/sh
+# Refuses commit messages that are not Conventional Commits.
+exec "$(git rev-parse --show-toplevel)/scripts/commit-lint.sh" --file "$1"

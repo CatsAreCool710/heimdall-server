@@ -1,7 +1,9 @@
 [package]
 name = "heimdall-server"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
 description = "Heimdall push-to-talk relay server (Linux first, runs anywhere Rust does)"
 
 [dependencies]
@@ -14,7 +16,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 anyhow = "1.0.105"
 thiserror = "2.0.21"
-sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "sqlite"] }
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
 rpassword = "7.5.5"
 argon2 = "0.6.0"
 toml = "1.2.3"
@@ -39,3 +41,6 @@ heimdall-e2ee = { path = "../../protocol/crates/heimdall-e2ee" }
 reqwest = { version = "0.13.5", default-features = false, features = ["form"] }
 tempfile = "3.27.0"
 tokio-tungstenite = "0.30.0"
+
+[target."cfg(unix)".dependencies]
+rustix = { version = "1", features = ["process"] }

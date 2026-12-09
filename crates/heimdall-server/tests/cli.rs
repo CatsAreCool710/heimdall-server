@@ -6,6 +6,8 @@ use std::process::{Command, Output, Stdio};
 
 fn run(config: &Path, args: &[&str], stdin: Option<&str>) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_heimdall-server"))
+        // CI and containers often run as root.
+        .env("HEIMDALL_ALLOW_ROOT", "1")
         .arg("--config")
         .arg(config)
         .args(args)

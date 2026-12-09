@@ -8,6 +8,14 @@ use heimdall_server::config::{self, FileConfig};
 use heimdall_server::db::{AuthError, Db, NewAccount};
 use heimdall_server::{SERVER_NAME, logging, serve};
 
+/// The config file when neither `--config` nor `HEIMDALL_CONFIG` names one.
+/// Packages set `HEIMDALL_DEFAULT_CONFIG` at build time, such as
+/// `/etc/heimdall/heimdall.toml`; otherwise it is `heimdall.toml` here.
+const DEFAULT_CONFIG: &str = match option_env!("HEIMDALL_DEFAULT_CONFIG") {
+    Some(path) => path,
+    None => "heimdall.toml",
+};
+
 /// Heimdall push-to-talk server.
 ///
 /// Run with no command (or `serve`) to start the server. The other commands
@@ -24,7 +32,7 @@ struct Args {
         long,
         short,
         global = true,
-        default_value = "heimdall.toml",
+        default_value = DEFAULT_CONFIG,
         env = "HEIMDALL_CONFIG"
     )]
     config: PathBuf,
@@ -152,11 +160,31 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn open_db(config_path: &Path) -> anyhow::Result<Db> {
+    not_root()?;
     let config = FileConfig::load(config_path)?;
     Db::open(&config.database.path).await
 }
 
+/// The server and the commands that touch the database run as the server's
+/// own user, never root: a root server could do far more harm if broken
+/// into, and database files a root command creates would lock the service
+/// out of its own database. `HEIMDALL_ALLOW_ROOT=1` overrides this, for
+/// containers that have no other user.
+fn not_root() -> anyhow::Result<()> {
+    #[cfg(unix)]
+    if rustix::process::geteuid().is_root()
+        && std::env::var_os("HEIMDALL_ALLOW_ROOT").is_none_or(|v| v != "1")
+    {
+        bail!(
+            "refusing to run as root. Run it as the server's own user, such as `sudo -u heimdall heimdall-server ...` \
+             (HEIMDALL_ALLOW_ROOT=1 overrides this)"
+        );
+    }
+    Ok(())
+}
+
 async fn run_server(config_path: &Path) -> anyhow::Result<()> {
+    not_root()?;
     let file = FileConfig::load(config_path)?;
     let _log_guard = logging::init(&file.logging)?;
 

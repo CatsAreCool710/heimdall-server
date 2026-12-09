@@ -1,0 +1,108 @@
+# Working on Heimdall server
+
+## Setting up
+
+Clone, then run the setup script once (on Windows, in Git Bash):
+
+```
+git clone --recursive <url>
+scripts/setup-dev.sh
+```
+
+It turns on the git hooks in `.githooks`, fetches the protocol submodule and switches to `dev`.
+
+## Branches
+
+- `dev` is where work happens. Branch from it, and open pull requests into
+  it.
+- `main` only ever holds releases: `dev` is merged into it by pull request
+  when it is time for one.
+- On GitHub, protect both: pull requests only, CI must pass, no force
+  pushes.
+
+## Commits
+
+Commit messages are [Conventional Commits](https://www.conventionalcommits.org):
+`TYPE(SCOPE): what changed`, such as `feat(rooms): let channel admins take
+the floor` or `fix: keep the talk key working after reconnecting`. Types:
+`feat` `fix` `perf` `refactor` `docs` `test` `build` `ci` `chore` `style`
+`revert`. A `!` after the type marks a breaking change. The changelog and
+the next version number come from these, so the commit-msg hook and CI
+check them.
+
+## Checks
+
+Nothing broken should get pushed, so the same checks run in three places:
+
+- **Before each commit:** formatting (`cargo fmt --all` fixes it).
+- **Before each push:** `scripts/check.sh`: formatting, clippy with warnings as
+  errors, and every test.
+- **CI** (GitHub Actions, `.github/workflows/ci.yml`): the same check on
+  Linux and Windows, a build with the oldest supported Rust, `cargo deny`
+  (security advisories, licenses, where crates come from), and the commit
+  messages of each pull request.
+
+`git push --no-verify` skips the hook, for emergencies only: CI still runs.
+
+## Versions
+
+Versions follow [Semantic Versioning](https://semver.org). The repository
+has one version, in `[workspace.package]` in `Cargo.toml`, which every crate
+inherits; release tags are `vX.Y.Z`. Before 1.0, a breaking change or a new
+feature raises the minor version and a fix the patch version.
+`rust-version` there is the oldest Rust it builds with; CI checks it.
+
+`protocol/` is the heimdall-protocol repository, pinned to one commit.
+Change the protocol there first, then move the pin here
+(`git -C protocol pull`, commit `protocol` as `build(protocol): ...`).
+Pushing refuses a pin to a protocol commit that is not pushed yet.
+
+## Changelog and releases
+
+`CHANGELOG.md` is written from the commits by
+[git-cliff](https://git-cliff.org) (`cargo install --locked git-cliff`).
+`git cliff --unreleased` shows what the next release will list. To
+release, merge `dev` into `main` by pull request, then on `main`:
+
+```
+scripts/release.sh            # or scripts/release.sh 0.2.0
+git push --follow-tags
+git switch dev && git merge main && git push
+```
+
+The script runs the checks, sets the version, adds the release to the
+changelog, commits and tags.
+
+Anything worth saying that commit messages do not, write by hand under
+`## [Unreleased]` at the top of `CHANGELOG.md`; at release it joins that
+release's entry.
+
+## Database migrations
+
+The schema lives in `crates/heimdall-server/migrations`, as
+[sqlx](https://github.com/launchbadge/sqlx) migrations built into the
+program. The server applies any it has not run yet when it opens the
+database, each once, in order, and refuses a database that a newer server
+has migrated.
+
+- A schema change is always a new migration. Never edit one that has been
+  released: sqlx checksums them and will refuse to start.
+- Make one with sqlx-cli (`cargo install --locked sqlx-cli
+  --no-default-features --features sqlite`), in `crates/heimdall-server`:
+  `sqlx migrate add short_description`. Write plain SQLite SQL.
+- The tests start from an empty database, so they run every migration.
+
+## Dependencies
+
+Use well-known, maintained crates rather than writing our own, above all
+for cryptography. `cargo deny check` vets new ones; Dependabot proposes
+updates as pull requests into `dev` each week.
+
+## Privacy and accessibility
+
+Two rules hold for every change:
+
+- The server must not learn who talks to whom or what is said, and must
+  not log anything that would tell it. Admins cannot snoop, by design.
+- The apps must work fully with a screen reader: native controls with
+  labels, and announcements spoken through it.

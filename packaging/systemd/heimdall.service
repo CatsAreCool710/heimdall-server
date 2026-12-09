@@ -1,13 +1,19 @@
 # systemd unit for the Heimdall server.
 #
-# Install:
-#   sudo useradd --system --home /var/lib/heimdall --create-home heimdall
-#   sudo install -m 755 target/release/heimdall-server /usr/local/bin/
-#   sudo mkdir -p /etc/heimdall
+# The server runs as its own system user, heimdall, which owns nothing but
+# /var/lib/heimdall (the database) and /var/log/heimdall. Packages create
+# the user from heimdall.sysusers; scripts/install.sh does all of this for a
+# build from source.
+#
+# By hand:
+#   sudo install -m 755 target/release/heimdall-server /usr/bin/
+#   sudo install -m 644 packaging/systemd/heimdall.sysusers /usr/lib/sysusers.d/heimdall.conf
+#   sudo install -m 644 packaging/systemd/heimdall.tmpfiles /usr/lib/tmpfiles.d/heimdall.conf
+#   sudo systemd-sysusers && sudo systemd-tmpfiles --create
 #   sudo heimdall-server --config /etc/heimdall/heimdall.toml config init --domain ptt.example.org
 #   (set [database] path = "/var/lib/heimdall/heimdall.db" in that file)
-#   sudo -u heimdall heimdall-server --config /etc/heimdall/heimdall.toml user add yourname
-#   sudo cp docs/heimdall.service /etc/systemd/system/
+#   sudo install -m 644 packaging/systemd/heimdall.service /etc/systemd/system/
+#   sudo -u heimdall heimdall-server --config /etc/heimdall/heimdall.toml user add yourname --admin
 #   sudo systemctl enable --now heimdall
 #
 # Logs: journalctl -u heimdall -f
@@ -24,7 +30,7 @@ StartLimitBurst=5
 User=heimdall
 Group=heimdall
 Environment=HEIMDALL_CONFIG=/etc/heimdall/heimdall.toml
-ExecStart=/usr/local/bin/heimdall-server serve
+ExecStart=/usr/bin/heimdall-server serve
 Restart=on-failure
 RestartSec=2
 # Stop gracefully: clients are told the server is going away.
@@ -44,7 +50,6 @@ StateDirectory=heimdall
 StateDirectoryMode=0700
 LogsDirectory=heimdall
 LogsDirectoryMode=0700
-ConfigurationDirectory=heimdall
 UMask=0077
 #
 # Privileges: none. To listen on a port below 1024 without a proxy, add

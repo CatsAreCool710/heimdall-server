@@ -11,7 +11,10 @@ host yourself that does not know who talks to whom. Early version.
   git submodule (the heimdall-protocol repository). How the encryption
   works is in `protocol/docs/encryption.md`, what the server can and cannot
   see in `protocol/docs/privacy.md`.
-- `docs/`: a sample nginx site and systemd unit.
+- `packaging/`: the Arch package (`arch/PKGBUILD`), the systemd unit, user
+  and directories (`systemd/`), and a sample nginx site.
+- `scripts/install.sh`: builds and installs the server as a service on any
+  systemd Linux.
 
 Clone with the submodule:
 
@@ -21,25 +24,65 @@ git clone --recursive <url>
 
 or, in a clone made without it, `git submodule update --init`.
 
-## Setting up
+## Building
+
+Needs Rust (1.91 or newer, from your distribution or rustup) and a C
+compiler. On Arch: `pacman -S rust git base-devel`; on Debian or Ubuntu:
+`apt install cargo git build-essential pkg-config libssl-dev`.
 
 ```
 cargo build --release -p heimdall-server
-./target/release/heimdall-server config init --domain ptt.example.org
-./target/release/heimdall-server user add yourname --admin
-./target/release/heimdall-server
+```
+
+The program is `target/release/heimdall-server`.
+
+## Installing
+
+The server runs as its own system user, `heimdall`, which owns only the
+database (`/var/lib/heimdall`) and log folder; the config in
+`/etc/heimdall` belongs to root and is readable by the server. The server
+and every command that opens the database refuse to run as root, so run
+the account commands as that user: `sudo -u heimdall heimdall-server ...`.
+(`HEIMDALL_ALLOW_ROOT=1` overrides this, for containers.)
+
+- **Arch Linux:** `cd packaging/arch && makepkg -si`. It runs the tests,
+  creates the user, and installs a starting config to edit.
+- **Other systemd Linux:** `scripts/install.sh ptt.example.org` builds it,
+  creates the user and directories, writes the config and installs the
+  service.
+- **By hand:** the steps are at the top of
+  `packaging/systemd/heimdall.service`.
+
+Then add yourself as an admin and start it:
+
+```
+sudo -u heimdall heimdall-server user add yourname --admin
+sudo systemctl enable --now heimdall
+```
+
+The service is locked down: check it with `systemd-analyze security heimdall`.
+
+## Trying it out
+
+Without installing, from a folder of your choice:
+
+```
+heimdall-server config init --domain ptt.example.org
+heimdall-server user add yourname --admin
+heimdall-server
 ```
 
 `config init` writes a commented `heimdall.toml`. Every command takes
-`--config PATH` (or the `HEIMDALL_CONFIG` environment variable). Run
-`heimdall-server config check` after editing it: unknown keys and bad values
-are errors, not silently ignored.
+`--config PATH` (or the `HEIMDALL_CONFIG` environment variable); packaged
+builds look in `/etc/heimdall/heimdall.toml` when neither is given (set
+`HEIMDALL_DEFAULT_CONFIG` at build time to choose). Run
+`heimdall-server config check` after editing it: unknown keys and bad
+values are errors, not silently ignored.
 
 The server speaks plain HTTP on `127.0.0.1:7373`: the WebSocket at `/ws`,
 the discovery document, and the web pages. Put nginx in front for TLS:
-`docs/nginx.conf` shows the server on its own host plus the one location the
-users' domain needs for discovery. To run it as a service, see
-`docs/heimdall.service`.
+`packaging/nginx.conf` shows the server on its own host plus the one
+location the users' domain needs for discovery.
 
 ## Accounts, sign-ups and admins
 
@@ -208,3 +251,9 @@ as real clients. The admin commands are tested by running the built binary.
   private channels yet.
 - No federation yet, only the addresses, discovery document and signed
   channel rules it will use.
+
+## Contributing
+
+See `CONTRIBUTING.md`: setting up (`scripts/setup-dev.sh`), the `dev` and
+`main` branches, commit messages, the checks that run before each push and
+in CI, versions, the changelog and releases.

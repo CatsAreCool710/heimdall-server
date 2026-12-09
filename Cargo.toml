@@ -5,7 +5,11 @@ members = ["crates/heimdall-server"]
 exclude = ["protocol"]
 
 [workspace.package]
+# The one version of everything here; see CONTRIBUTING.md.
+version = "0.1.0"
 edition = "2024"
+rust-version = "1.91"
+publish = false
 
 # Password hashing is far too slow unoptimised; keep debug builds and tests quick.
 [profile.dev.package.argon2]

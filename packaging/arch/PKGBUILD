@@ -1,0 +1,75 @@
+# Arch Linux package for the Heimdall server, built from this checkout.
+#
+#   cd packaging/arch && makepkg -si
+#
+# The server runs as its own system user, heimdall (created by
+# heimdall.sysusers); see heimdall-server.install for first steps.
+
+pkgname=heimdall-server
+pkgver=0.1.0.r2.gb6fb8a0
+pkgrel=1
+pkgdesc="Privacy-first push-to-talk server: end-to-end encrypted, blind to who talks to whom"
+arch=('x86_64' 'aarch64')
+license=('unknown')
+depends=('gcc-libs' 'glibc' 'openssl')
+makedepends=('cargo' 'git' 'pkgconf')
+backup=('etc/heimdall/heimdall.toml')
+install=heimdall-server.install
+options=('!lto')
+
+# The repository this PKGBUILD lives in, with the protocol submodule.
+_root=$(realpath "$startdir/../..")
+
+pkgver() {
+    local version
+    version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$_root/Cargo.toml" | head -1)
+    printf '%s.r%s.g%s' "$version" \
+        "$(git -C "$_root" rev-list --count HEAD)" \
+        "$(git -C "$_root" rev-parse --short HEAD)"
+}
+
+prepare() {
+    if [[ ! -f "$_root/protocol/Cargo.toml" ]]; then
+        error "The protocol submodule is missing: run git submodule update --init"
+        return 1
+    fi
+    cd "$_root"
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+    cd "$_root"
+    export CARGO_TARGET_DIR="$srcdir/target"
+    export HEIMDALL_DEFAULT_CONFIG=/etc/heimdall/heimdall.toml
+    cargo build --frozen --release -p heimdall-server
+}
+
+check() {
+    cd "$_root"
+    export CARGO_TARGET_DIR="$srcdir/target"
+    cargo test --frozen --release -p heimdall-server
+}
+
+package() {
+    local bin="$srcdir/target/release/heimdall-server"
+    install -Dm755 "$bin" "$pkgdir/usr/bin/heimdall-server"
+    install -Dm644 "$_root/packaging/systemd/heimdall.service" \
+        "$pkgdir/usr/lib/systemd/system/heimdall.service"
+    install -Dm644 "$_root/packaging/systemd/heimdall.sysusers" \
+        "$pkgdir/usr/lib/sysusers.d/heimdall.conf"
+    install -Dm644 "$_root/packaging/systemd/heimdall.tmpfiles" \
+        "$pkgdir/usr/lib/tmpfiles.d/heimdall.conf"
+
+    # A starting config, with the database where the service can write it.
+    install -dm755 "$pkgdir/etc/heimdall"
+    "$bin" --config "$pkgdir/etc/heimdall/heimdall.toml" config init --domain example.org >/dev/null
+    sed -i 's|^path = "heimdall.db"|path = "/var/lib/heimdall/heimdall.db"|' \
+        "$pkgdir/etc/heimdall/heimdall.toml"
+    chmod 640 "$pkgdir/etc/heimdall/heimdall.toml"
+
+    local doc="$pkgdir/usr/share/doc/heimdall-server"
+    install -Dm644 "$_root/packaging/nginx.conf" "$doc/nginx.conf"
+    install -Dm644 "$_root/README.md" "$doc/README.md"
+    install -Dm644 "$_root/protocol/docs/privacy.md" "$doc/privacy.md"
+    install -Dm644 "$_root/protocol/docs/encryption.md" "$doc/encryption.md"
+}

@@ -1,0 +1,5 @@
+# The stable toolchain, with the tools the checks use. The oldest Rust that
+# builds this is rust-version in Cargo.toml; CI checks that too.
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]

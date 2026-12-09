@@ -1,0 +1,18 @@
+post_install() {
+    cat <<'END'
+==> Heimdall server: first steps
+  1. Set your domain in /etc/heimdall/heimdall.toml (it ships as example.org),
+     then: heimdall-server config check
+  2. Add yourself as an admin, as the server's own user:
+       sudo -u heimdall heimdall-server user add yourname --admin
+  3. sudo systemctl enable --now heimdall
+  4. Put nginx in front for TLS: /usr/share/doc/heimdall-server/nginx.conf
+  The server and its commands refuse to run as root.
+END
+}
+
+post_upgrade() {
+    if systemctl is-active --quiet heimdall; then
+        echo "==> Restart the server to use the new version: sudo systemctl restart heimdall"
+    fi
+}
