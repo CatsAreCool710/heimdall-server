@@ -1,0 +1,210 @@
+# Heimdall server
+
+The server for Heimdall, a privacy-first push-to-talk app: channels and
+contacts, live voice with talk tones, end-to-end encrypted, on a server you
+host yourself that does not know who talks to whom. Early version.
+
+## Layout
+
+- `crates/heimdall-server`: the server. Built for Linux; also runs on Windows.
+- `protocol/`: the wire protocol and encryption shared with the clients, a
+  git submodule (the heimdall-protocol repository). How the encryption
+  works is in `protocol/docs/encryption.md`, what the server can and cannot
+  see in `protocol/docs/privacy.md`.
+- `docs/`: a sample nginx site and systemd unit.
+
+Clone with the submodule:
+
+```
+git clone --recursive <url>
+```
+
+or, in a clone made without it, `git submodule update --init`.
+
+## Setting up
+
+```
+cargo build --release -p heimdall-server
+./target/release/heimdall-server config init --domain ptt.example.org
+./target/release/heimdall-server user add yourname --admin
+./target/release/heimdall-server
+```
+
+`config init` writes a commented `heimdall.toml`. Every command takes
+`--config PATH` (or the `HEIMDALL_CONFIG` environment variable). Run
+`heimdall-server config check` after editing it: unknown keys and bad values
+are errors, not silently ignored.
+
+The server speaks plain HTTP on `127.0.0.1:7373`: the WebSocket at `/ws`,
+the discovery document, and the web pages. Put nginx in front for TLS:
+`docs/nginx.conf` shows the server on its own host plus the one location the
+users' domain needs for discovery. To run it as a service, see
+`docs/heimdall.service`.
+
+## Accounts, sign-ups and admins
+
+Admins choose who may get an account, from the admin web page, the app's
+Admin menu, or the command line:
+
+- **Closed** (the default): only admins make accounts, with `user add`.
+- **By approval**: anyone may ask on the sign-up page, with a note to the
+  admins. Online admins hear about each request at once; the account works
+  once an admin approves it.
+- **Open**: anyone may sign up.
+
+Admins manage accounts and nothing else, by design: approving and turning
+away sign-ups, disabling and enabling accounts (which logs them out
+everywhere at once). Nothing lets an admin, or anyone, see someone else's
+contacts or channels, join their conversations, or listen in, because the
+server does not have that to show: see Privacy below.
+
+## Web pages
+
+Plain HTML forms, no JavaScript, so they work with any browser and screen
+reader:
+
+- `/signup` and `/login`.
+- `/account`: make a one-time login link for the app (also shown as a QR
+  code, for phones later), see and log out the devices that stay logged in,
+  change your password (which logs out everything else), log out.
+- `/admin`: the sign-up setting, waiting requests, accounts.
+
+Security: random 256-bit session tokens stored only as hashes, in a
+`__Host-` cookie that is `Secure`, `HttpOnly` and `SameSite=Strict`; a CSRF
+token on every form plus a same-site check on every POST; a strict
+Content-Security-Policy with no scripts, no framing and no referrer (login
+links carry a token); log-in and sign-up attempts rate limited per address;
+Argon2id password hashes. Login links work once, for ten minutes.
+
+## Privacy
+
+The server is built so that what it would be most tempting to snoop on is
+not there to snoop on. In short (`protocol/docs/privacy.md` has the details):
+
+- **Who talks to whom.** The app keeps two connections. The account
+  connection logs in. Conversations happen on a second, anonymous
+  connection, let in with a one-time pass the server signed blind (it
+  cannot tell which account it gave the pass to). A conversation's room is
+  named by a hash of a key only its members have, and opening it takes
+  proof of that key. So the server sees rooms, and anonymous connections in
+  them, but not whose they are.
+- **Your lists.** Contacts, channels and status are kept in a vault sealed
+  with your account's key, so only your devices can read it; the server
+  stores its size. Contact invitations go to an inbox, sealed to the
+  person invited.
+- **What is said.** All audio is end-to-end encrypted (below).
+- **Logs** hold logins, admin actions and failures, never rooms or who is in
+  them.
+
+## Several devices
+
+An account can be on several devices at once, such as a computer and a
+phone. The first device makes the account's keys. Each new device shows an
+8-digit code on its first login; type it on a device you already have
+(File, Link a device) and the keys go across, encrypted so the server cannot
+read them. Your lists and status follow you across devices, and audio
+reaches all of them. A new account also gets a recovery key, twelve words
+that restore it on a new device without another one; the server keeps the
+account's keys sealed with them and cannot open that copy. A lost or stolen
+device is shut out by changing the account's keys from another device,
+which logs out every other device. With no device and no recovery key,
+"Start over with new keys": contacts are told the keys changed, and the
+lists start empty.
+
+## Channel moderation
+
+A channel's creator is its admin and can make others admins. Admins set the
+longest turn, take the floor from whoever is talking, kick, ban, and choose
+which servers' accounts may join. It is all signed with the channel's admin
+key, which the server only knows the public half of: the server enforces
+turn length, taking the floor and kicks by checking signatures, and members
+enforce bans by taking banned people out of the encrypted group. See
+`protocol/docs/encryption.md`.
+
+## End-to-end encryption
+
+Everything said is encrypted on the talker's device and decrypted only on
+the listeners' devices. The server, and anyone who can read its database or
+traffic, cannot listen in. That includes the admin, by design.
+
+Each conversation (a channel, or two contacts) is an MLS group (RFC 9420)
+with every app install in it as a member, and each 20 ms audio frame is
+sealed with SFrame (RFC 9605) using keys from that group. The server keeps
+the groups in order but holds no key that opens them. Each account has an
+identity key, and each of its devices carries a certificate signed by it,
+so devices take out of a group anyone the account did not sign for: a
+hostile server cannot slip in a device of its own. The Echo test contact
+uses a key that never leaves your device.
+
+Verifying contacts is optional. Adding someone trusts the keys they have
+then. To be sure, compare twelve safety words with them, in person or by
+phone (Conversations, Verify contact), and mark them verified. If a
+contact's keys change later, perhaps because they started over, you get a
+gentle notice; if you had verified them, a warning instead, and their audio
+is held until you accept the new keys.
+
+Each computer keeps its keys in a small database in the app's data folder
+(`%APPDATA%\Heimdall\keys` on Windows, `~/.local/share/heimdall/keys` on
+Linux). Logging out for good deletes them.
+
+## Status
+
+Available, away or busy, plus an optional short message, shown to your
+contacts and channels while you are online. It is kept in your vault and
+sent, encrypted, to the conversations you are in; the server never sees it.
+
+## Push notifications
+
+For phones that do not stay connected, the server sends UnifiedPush / Web
+Push notifications: someone talking in a conversation the phone watches, or
+something new in your inbox, such as a contact invitation. A phone watches a
+room under a random name, so the server does not learn whose phone it is;
+devices that are listening already get no push. Each event is encrypted to
+the device (RFC 8291) and signed with the server's
+VAPID key (RFC 8292), made on first start and published in `Welcome` and
+the discovery document. Endpoints must be `https` on public addresses; the
+server checks again when resolving them, so users cannot point it inside its
+own network. Set `[push] enabled = false` to turn it off. The phone app that
+uses this is still to come.
+
+## Managing it
+
+These work whether the server is running or not:
+
+- `user add NAME [--admin]`, `user passwd NAME`, `user list`,
+  `user make-admin NAME`, `user remove-admin NAME`, `user disable NAME`
+  (also logs out its devices), `user enable NAME`, `user delete NAME`.
+  `--password-stdin` reads the password from standard input for scripts.
+- `signups list`, `signups close`, `signups require-approval`,
+  `signups open`, `signups approve NAME`, `signups reject NAME`.
+- `channel list`: names only; `channel delete NAME`; `channel reset NAME`
+  starts a broken or taken-over channel's conversation over.
+- `config init --domain DOMAIN`, `config check`.
+
+## Logs
+
+Logs go to standard error, which systemd sends to the journal
+(`journalctl -u heimdall -f`). Set `[logging] directory` to also keep a log
+file per day, and `format = "json"` for machine-readable lines. The level
+comes from `[logging] level` unless `RUST_LOG` is set. At `info` you get
+startup, logins and failed logins with the client's address, sign-ups and
+admin actions. Nothing about rooms is logged at `info`; `debug` adds that a
+room connection was let in, with no address.
+
+## Tests
+
+```
+cargo test --workspace
+```
+
+The tests start a real server on a free port with an in-memory database
+and talk to it as the apps do, using the protocol's encryption crate to act
+as real clients. The admin commands are tested by running the built binary.
+
+## Not done yet
+
+- Channels are found by name, so anyone on the server who knows a channel's
+  name can join it, and the server, which keeps the names, could too. No
+  private channels yet.
+- No federation yet, only the addresses, discovery document and signed
+  channel rules it will use.

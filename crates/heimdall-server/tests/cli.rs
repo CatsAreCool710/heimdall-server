@@ -1,0 +1,153 @@
+//! Runs the real `heimdall-server` binary's admin commands.
+
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+fn run(config: &Path, args: &[&str], stdin: Option<&str>) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_heimdall-server"))
+        .arg("--config")
+        .arg(config)
+        .args(args)
+        .env_remove("RUST_LOG")
+        .env_remove("HEIMDALL_CONFIG")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if let Some(input) = stdin {
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+    }
+    child.wait_with_output().unwrap()
+}
+
+fn ok(config: &Path, args: &[&str], stdin: Option<&str>) -> String {
+    let out = run(config, args, stdin);
+    assert!(
+        out.status.success(),
+        "{args:?} failed: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn fails(config: &Path, args: &[&str]) -> String {
+    fails_with(config, args, None)
+}
+
+fn fails_with(config: &Path, args: &[&str], stdin: Option<&str>) -> String {
+    let out = run(config, args, stdin);
+    assert!(!out.status.success(), "{args:?} should have failed");
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn admin_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("heimdall.toml");
+
+    // Without a config file, commands explain how to make one.
+    assert!(fails(&config, &["user", "list"]).contains("config init"));
+
+    ok(
+        &config,
+        &["config", "init", "--domain", "PTT.Example.org"],
+        None,
+    );
+    assert!(fails(&config, &["config", "init", "--domain", "x.org"]).contains("--force"));
+    let check = ok(&config, &["config", "check"], None);
+    assert!(check.contains("Domain: ptt.example.org"));
+
+    assert!(ok(&config, &["user", "list"], None).contains("No accounts"));
+    ok(
+        &config,
+        &["user", "add", "Kim", "--admin", "--password-stdin"],
+        Some(
+            "kim password
+",
+        ),
+    );
+    ok(
+        &config,
+        &["user", "add", "Sam", "--password-stdin"],
+        Some(
+            "sam password
+",
+        ),
+    );
+    assert!(
+        fails_with(
+            &config,
+            &["user", "add", "kim", "--password-stdin"],
+            Some(
+                "another one
+"
+            )
+        )
+        .contains("taken")
+    );
+    assert!(
+        fails_with(
+            &config,
+            &["user", "add", "Ana", "--password-stdin"],
+            Some(
+                "short
+"
+            )
+        )
+        .contains("at least")
+    );
+    assert!(ok(&config, &["user", "list"], None).contains("Kim (admin)"));
+    ok(&config, &["user", "make-admin", "sam"], None);
+    ok(&config, &["user", "remove-admin", "Sam"], None);
+    assert!(fails(&config, &["user", "make-admin", "Nobody"]).contains("no user"));
+
+    // Channels: names and sizes only. There is no command to see who is
+    // in one, or what anyone's lists hold.
+    assert!(ok(&config, &["channel", "list"], None).contains("No channels"));
+    assert!(fails(&config, &["channel", "members", "Hiking"]).contains("unrecognized"));
+    assert!(fails(&config, &["user", "show", "Sam"]).contains("unrecognized"));
+
+    // Sign-ups.
+    assert!(ok(&config, &["signups", "list"], None).contains("Sign-ups: closed"));
+    assert!(ok(&config, &["signups", "require-approval"], None).contains("an admin approves"));
+    assert!(ok(&config, &["signups", "list"], None).contains("No requests waiting"));
+    assert!(fails(&config, &["signups", "approve", "Nobody"]).contains("no sign-up"));
+
+    ok(&config, &["user", "disable", "Sam"], None);
+    assert!(ok(&config, &["user", "list"], None).contains("Sam (disabled)"));
+    ok(
+        &config,
+        &["user", "passwd", "Kim", "--password-stdin"],
+        Some(
+            "new kim password
+",
+        ),
+    );
+
+    ok(&config, &["user", "delete", "Sam"], None);
+    assert!(fails(&config, &["user", "delete", "Sam"]).contains("no user"));
+
+    // The database sits next to the config file.
+    assert!(dir.path().join("heimdall.db").exists());
+}
+
+#[test]
+fn bad_config_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("heimdall.toml");
+    std::fs::write(
+        &config,
+        "[server]\ndomain = \"example.org\"\nbnid = \"0.0.0.0:1\"\n",
+    )
+    .unwrap();
+    let err = fails(&config, &["config", "check"]);
+    assert!(err.contains("bnid"), "{err}");
+}

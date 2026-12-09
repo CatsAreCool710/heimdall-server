@@ -1,0 +1,12 @@
+[workspace]
+resolver = "3"
+members = ["crates/heimdall-server"]
+# The protocol submodule is its own workspace.
+exclude = ["protocol"]
+
+[workspace.package]
+edition = "2024"
+
+# Password hashing is far too slow unoptimised; keep debug builds and tests quick.
+[profile.dev.package.argon2]
+opt-level = 3

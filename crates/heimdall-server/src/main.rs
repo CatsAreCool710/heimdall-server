@@ -1,0 +1,441 @@
+use std::io::BufRead;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, bail};
+use clap::{Parser, Subcommand};
+use heimdall_proto::SignupMode;
+use heimdall_server::config::{self, FileConfig};
+use heimdall_server::db::{AuthError, Db, NewAccount};
+use heimdall_server::{SERVER_NAME, logging, serve};
+
+/// Heimdall push-to-talk server.
+///
+/// Run with no command (or `serve`) to start the server. The other commands
+/// manage accounts, channels and the config file, and work whether or not
+/// the server is running.
+///
+/// First time: `heimdall-server config init --domain ptt.example.org`, then
+/// `heimdall-server user add yourname`, then start it.
+#[derive(Parser)]
+#[command(version, about)]
+struct Args {
+    /// Config file.
+    #[arg(
+        long,
+        short,
+        global = true,
+        default_value = "heimdall.toml",
+        env = "HEIMDALL_CONFIG"
+    )]
+    config: PathBuf,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Start the server (the default).
+    Serve,
+    /// Create or check the config file.
+    #[command(subcommand)]
+    Config(ConfigCommand),
+    /// Manage accounts.
+    #[command(subcommand)]
+    User(UserCommand),
+    /// The public channel directory. The server does not know who is in a
+    /// channel or what is said there.
+    #[command(subcommand)]
+    Channel(ChannelCommand),
+    /// Sign-ups: whether they are allowed, and the requests waiting.
+    #[command(subcommand)]
+    Signups(SignupsCommand),
+}
+
+#[derive(Subcommand)]
+enum SignupsCommand {
+    /// Show the setting and the waiting requests.
+    List,
+    /// Nobody can sign up; admins make accounts with `user add`.
+    Close,
+    /// Anyone can ask for an account; an admin approves each one.
+    RequireApproval,
+    /// Anyone can sign up and use the account at once.
+    Open,
+    /// Let a waiting request in.
+    Approve { name: String },
+    /// Turn a waiting request away.
+    Reject { name: String },
+}
+
+#[derive(Subcommand)]
+enum ConfigCommand {
+    /// Write a commented config file to start from.
+    Init {
+        /// The domain users are addressed under, as in kim@DOMAIN.
+        #[arg(long)]
+        domain: String,
+        /// Overwrite an existing file.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Read the config file, report mistakes, and show the settings in use.
+    Check,
+}
+
+#[derive(Subcommand)]
+enum UserCommand {
+    /// Create an account. Asks for the password.
+    Add {
+        name: String,
+        /// Make it an admin: admins approve sign-ups and manage accounts.
+        #[arg(long)]
+        admin: bool,
+        /// Read the password from the first line of standard input instead
+        /// of asking, for scripts.
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Set a new password. Asks for it.
+    Passwd {
+        name: String,
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Let an account approve sign-ups and manage accounts.
+    MakeAdmin { name: String },
+    /// Take admin rights away from an account.
+    RemoveAdmin { name: String },
+    /// Stop an account from logging in, without deleting it.
+    Disable { name: String },
+    /// Let a disabled account log in again.
+    Enable { name: String },
+    /// Delete an account, its keys, vault and inbox.
+    Delete { name: String },
+    /// List accounts.
+    List,
+}
+
+#[derive(Subcommand)]
+enum ChannelCommand {
+    /// List channel names.
+    List,
+    /// Take a channel out of the directory. Its conversation goes on for
+    /// those already in it; nobody new can find it by name.
+    Delete { name: String },
+    /// Start a channel's conversation over with a fresh group, for one
+    /// that was broken or taken over. Members join the new one the next
+    /// time they connect.
+    Reset { name: String },
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let args = Args::parse();
+    match args.command.unwrap_or(Command::Serve) {
+        Command::Serve => run_server(&args.config).await,
+        Command::Config(cmd) => config_command(cmd, &args.config),
+        Command::User(cmd) => {
+            logging::init_for_commands();
+            user_command(cmd, &open_db(&args.config).await?).await
+        }
+        Command::Channel(cmd) => {
+            logging::init_for_commands();
+            let domain = FileConfig::load(&args.config)?.server.domain;
+            channel_command(cmd, &open_db(&args.config).await?, &domain).await
+        }
+        Command::Signups(cmd) => {
+            logging::init_for_commands();
+            signups_command(cmd, &open_db(&args.config).await?).await
+        }
+    }
+}
+
+async fn open_db(config_path: &Path) -> anyhow::Result<Db> {
+    let config = FileConfig::load(config_path)?;
+    Db::open(&config.database.path).await
+}
+
+async fn run_server(config_path: &Path) -> anyhow::Result<()> {
+    let file = FileConfig::load(config_path)?;
+    let _log_guard = logging::init(&file.logging)?;
+
+    let db = Db::open(&file.database.path).await?;
+    let listener = tokio::net::TcpListener::bind(file.server.bind)
+        .await
+        .with_context(|| format!("listening on {}", file.server.bind))?;
+    tracing::info!(
+        domain = %file.server.domain,
+        database = %file.database.path.display(),
+        max_talk_seconds = file.talk.max_seconds,
+        "{SERVER_NAME} listening on ws://{}/ws",
+        listener.local_addr()?
+    );
+
+    tokio::select! {
+        result = serve(listener, file.runtime(), db) => result,
+        _ = shutdown_signal() => {
+            tracing::info!("shutting down");
+            Ok(())
+        }
+    }
+}
+
+fn config_command(cmd: ConfigCommand, path: &Path) -> anyhow::Result<()> {
+    match cmd {
+        ConfigCommand::Init { domain, force } => {
+            let domain = heimdall_proto::validate_domain(&domain).map_err(anyhow::Error::msg)?;
+            if path.exists() && !force {
+                bail!(
+                    "{} already exists; add --force to overwrite it",
+                    path.display()
+                );
+            }
+            if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                std::fs::create_dir_all(dir)?;
+            }
+            std::fs::write(path, config::sample(&domain))?;
+            println!(
+                "Wrote {}. Edit it, then add an account with: heimdall-server user add NAME",
+                path.display()
+            );
+        }
+        ConfigCommand::Check => {
+            let c = FileConfig::load(path)?;
+            println!("{} is valid.", path.display());
+            println!("Domain: {}", c.server.domain);
+            println!("Listening on: {}", c.server.bind);
+            match &c.server.websocket_url {
+                Some(url) => println!("Clients connect to: {url}"),
+                None => println!(
+                    "Clients connect to: wss:// plus the host that serves the discovery document"
+                ),
+            }
+            println!("Database: {}", c.database.path.display());
+            println!("Talk limit: {} seconds", c.talk.max_seconds);
+            println!("Log level: {}", c.logging.level);
+            match &c.logging.directory {
+                Some(dir) => println!("Log files: {}", dir.display()),
+                None => println!("Log files: none, standard error only"),
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
+    match cmd {
+        UserCommand::Add {
+            name,
+            admin,
+            password_stdin,
+        } => {
+            let password = read_new_password(password_stdin)?;
+            let account = db
+                .create_account(&name, &password, NewAccount::Active { admin })
+                .await
+                .map_err(auth_error)?;
+            println!(
+                "Created {}{}.",
+                account.username,
+                if admin { ", an admin" } else { "" }
+            );
+        }
+        UserCommand::Passwd {
+            name,
+            password_stdin,
+        } => {
+            if db.find_user(&name).await?.is_none() {
+                bail!("no user called {name}");
+            }
+            let password = read_new_password(password_stdin)?;
+            db.set_password(&name, &password)
+                .await
+                .map_err(auth_error)?;
+            println!(
+                "Password changed for {name}. A session that is already logged in stays logged in."
+            );
+        }
+        UserCommand::MakeAdmin { name } => {
+            if !db.set_admin(&name, true).await? {
+                bail!("no user called {name}");
+            }
+            println!("{name} is an admin. They see the Admin menu after logging in again.");
+        }
+        UserCommand::RemoveAdmin { name } => {
+            if !db.set_admin(&name, false).await? {
+                bail!("no user called {name}");
+            }
+            println!("{name} is no longer an admin.");
+        }
+        UserCommand::Disable { name } => {
+            let account = db
+                .find_user(&name)
+                .await?
+                .with_context(|| format!("no user called {name}"))?;
+            db.set_disabled(&name, true).await?;
+            db.revoke_all_tokens(account.id).await?;
+            println!(
+                "Disabled {name} and logged out their devices. A connection already open stays until it drops."
+            );
+        }
+        UserCommand::Enable { name } => {
+            if !db.set_disabled(&name, false).await? {
+                bail!("no user called {name}");
+            }
+            println!("Enabled {name}.");
+        }
+        UserCommand::Delete { name } => {
+            if !db.delete_user(&name).await? {
+                bail!("no user called {name}");
+            }
+            println!("Deleted {name}.");
+        }
+        UserCommand::List => {
+            let users = db.list_users().await?;
+            if users.is_empty() {
+                println!("No accounts yet. Add one with: heimdall-server user add NAME");
+            }
+            for u in users {
+                let mut notes = Vec::new();
+                if u.admin {
+                    notes.push("admin");
+                }
+                if u.disabled {
+                    notes.push("disabled");
+                }
+                if notes.is_empty() {
+                    println!("{}", u.username);
+                } else {
+                    println!("{} ({})", u.username, notes.join(", "));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::Result<()> {
+    match cmd {
+        ChannelCommand::List => {
+            let channels = db.list_channels().await?;
+            if channels.is_empty() {
+                println!("No channels yet.");
+            }
+            for name in channels {
+                println!("{name}");
+            }
+        }
+        ChannelCommand::Reset { name } => {
+            let room = heimdall_proto::channel_room_id(&name, domain);
+            if db.reset_room(&room).await? {
+                println!(
+                    "Started {} over. Members join the new conversation the next time they connect.",
+                    name.trim()
+                );
+            } else {
+                println!("{} had no conversation yet.", name.trim());
+            }
+        }
+        ChannelCommand::Delete { name } => {
+            if db.delete_channel(&name).await? {
+                println!("Took {} out of the directory.", name.trim());
+            } else {
+                anyhow::bail!("there is no channel called {}", name.trim());
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn signups_command(cmd: SignupsCommand, db: &Db) -> anyhow::Result<()> {
+    let set = |mode: SignupMode| async move {
+        db.set_signup_mode(mode).await?;
+        println!("Sign-ups: {}.", describe(mode));
+        anyhow::Ok(())
+    };
+    match cmd {
+        SignupsCommand::List => {
+            println!("Sign-ups: {}.", describe(db.signup_mode().await?));
+            let pending = db.pending_signups().await?;
+            if pending.is_empty() {
+                println!("No requests waiting.");
+            }
+            for p in pending {
+                if p.note.is_empty() {
+                    println!("{} is waiting.", p.name);
+                } else {
+                    println!("{} is waiting, and wrote: {}", p.name, p.note);
+                }
+            }
+        }
+        SignupsCommand::Close => set(SignupMode::Closed).await?,
+        SignupsCommand::RequireApproval => set(SignupMode::Approval).await?,
+        SignupsCommand::Open => set(SignupMode::Open).await?,
+        SignupsCommand::Approve { name } => {
+            if !db.approve_signup(&name).await? {
+                bail!("no sign-up from {name} is waiting");
+            }
+            println!("Approved {name}.");
+        }
+        SignupsCommand::Reject { name } => {
+            if !db.reject_signup(&name).await? {
+                bail!("no sign-up from {name} is waiting");
+            }
+            println!("Turned {name} away.");
+        }
+    }
+    Ok(())
+}
+
+fn describe(mode: SignupMode) -> &'static str {
+    match mode {
+        SignupMode::Closed => "closed, admins make accounts",
+        SignupMode::Approval => "anyone may ask, an admin approves",
+        SignupMode::Open => "open to anyone",
+    }
+}
+
+fn auth_error(e: AuthError) -> anyhow::Error {
+    match e {
+        AuthError::Internal(inner) => inner,
+        other => anyhow::anyhow!("{other}"),
+    }
+}
+
+fn read_new_password(from_stdin: bool) -> anyhow::Result<String> {
+    if from_stdin {
+        let mut line = String::new();
+        std::io::stdin()
+            .lock()
+            .read_line(&mut line)
+            .context("reading password from standard input")?;
+        return Ok(line.trim_end_matches(['\r', '\n']).to_string());
+    }
+    let first = rpassword::prompt_password("New password: ")?;
+    let second = rpassword::prompt_password("Same password again: ")?;
+    if first != second {
+        bail!("the passwords did not match");
+    }
+    Ok(first)
+}
+
+/// Resolves on Ctrl+C, or on SIGTERM under Linux (systemd stop).
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            s.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = term => {}
+    }
+}

@@ -1,0 +1,154 @@
+//! Server administration, shared by the admin web page and the app.
+//!
+//! Admins manage accounts: who may sign up, which requests get in, and
+//! which accounts are disabled. That is all, by design. Nothing here, or
+//! anywhere else in the server, lets an admin see someone's contacts or
+//! channels, who talks to whom, or what anyone said: the server never has
+//! that to give (see `docs/privacy.md`). The only
+//! account data admins see is the name, whether it is an admin, and whether
+//! it is disabled, plus the note a person wrote with their sign-up request.
+
+use heimdall_proto::{AdminRequest, ServerMessage, SignupMode};
+
+use crate::AppState;
+use crate::db::Account;
+
+/// Carries out an admin request for `actor_id`. Returns a line for the
+/// admin on success (none for a plain `State` request), or an error to
+/// show them. After a change, call [`broadcast_state`].
+pub(crate) async fn apply(
+    state: &AppState,
+    actor_id: i64,
+    request: AdminRequest,
+) -> Result<Option<String>, String> {
+    // Look the actor up again every time: admin rights may have been taken
+    // away since they logged in.
+    let actor = match state.db.account_by_id(actor_id).await {
+        Ok(Some(a)) if a.admin && !a.disabled => a,
+        Ok(_) => return Err("only admins can do that".into()),
+        Err(e) => {
+            tracing::error!("admin check: {e:#}");
+            return Err("server error".into());
+        }
+    };
+    let result = run(state, &actor, request).await;
+    match &result {
+        Ok(Some(done)) => tracing::info!(admin = %actor.username, "{done}"),
+        Ok(None) => {}
+        Err(problem) => tracing::info!(admin = %actor.username, "admin request refused: {problem}"),
+    }
+    result
+}
+
+async fn run(
+    state: &AppState,
+    actor: &Account,
+    request: AdminRequest,
+) -> Result<Option<String>, String> {
+    let db = &state.db;
+    let internal = |e: anyhow::Error| {
+        tracing::error!("admin request: {e:#}");
+        "server error".to_string()
+    };
+    Ok(Some(match request {
+        AdminRequest::State => return Ok(None),
+        AdminRequest::SetSignups { mode } => {
+            db.set_signup_mode(mode).await.map_err(internal)?;
+            format!("Sign-ups are now {}.", describe(mode))
+        }
+        AdminRequest::Approve { name } => {
+            if !db.approve_signup(&name).await.map_err(internal)? {
+                return Err(format!("no sign-up from {name} is waiting"));
+            }
+            format!("Approved {name}.")
+        }
+        AdminRequest::Reject { name } => {
+            if !db.reject_signup(&name).await.map_err(internal)? {
+                return Err(format!("no sign-up from {name} is waiting"));
+            }
+            format!("Turned {name} away.")
+        }
+        AdminRequest::Disable { name } => {
+            let account = db
+                .find_user(&name)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| format!("there is no account called {name}"))?;
+            if account.id == actor.id {
+                return Err("you cannot disable your own account".into());
+            }
+            db.set_disabled(&account.username, true)
+                .await
+                .map_err(internal)?;
+            db.revoke_all_tokens(account.id).await.map_err(internal)?;
+            // Its devices stop getting passes, and vanish from the directory,
+            // so the others in its conversations take them out.
+            state
+                .hub
+                .lock()
+                .unwrap()
+                .kick(&account.username, "An admin disabled your account.");
+            format!("Disabled {}.", account.username)
+        }
+        AdminRequest::Enable { name } => {
+            let account = db
+                .find_user(&name)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| format!("there is no account called {name}"))?;
+            db.set_disabled(&account.username, false)
+                .await
+                .map_err(internal)?;
+            format!("Enabled {}.", account.username)
+        }
+    }))
+}
+
+pub fn describe(mode: SignupMode) -> &'static str {
+    match mode {
+        SignupMode::Closed => "closed: only admins make accounts",
+        SignupMode::Approval => "by approval: anyone may ask, an admin lets them in",
+        SignupMode::Open => "open: anyone may sign up",
+    }
+}
+
+/// The state admins see.
+pub(crate) async fn admin_state(state: &AppState) -> anyhow::Result<ServerMessage> {
+    let (signups, pending, accounts) = tokio::try_join!(
+        state.db.signup_mode(),
+        state.db.pending_signups(),
+        state.db.account_list()
+    )?;
+    Ok(ServerMessage::AdminState {
+        signups,
+        pending,
+        accounts,
+    })
+}
+
+/// Sends the current state to every admin who is online.
+pub(crate) async fn broadcast_state(state: &AppState) {
+    match admin_state(state).await {
+        Ok(msg) => {
+            let hub = state.hub.lock().unwrap();
+            for conn in hub.admin_conns() {
+                hub.send(conn, &msg);
+            }
+        }
+        Err(e) => tracing::error!("admin state: {e:#}"),
+    }
+}
+
+/// Tells online admins that someone asked for an account.
+pub(crate) async fn announce_signup(state: &AppState, name: &str) {
+    {
+        let hub = state.hub.lock().unwrap();
+        let notice = ServerMessage::Notice {
+            message: format!("{name} asked for an account."),
+        };
+        for conn in hub.admin_conns() {
+            hub.send(conn, &notice);
+        }
+    }
+    broadcast_state(state).await;
+}
