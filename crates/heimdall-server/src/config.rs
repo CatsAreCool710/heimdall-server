@@ -271,7 +271,7 @@ level = "info"
 format = "text"
 # Which lines carry the client's IP address: "all" (logins, sign-ups and
 # failures), "failures" (failed logins only, for fail2ban) or "none".
-# Room connections are never logged with an address.
+# Conversations are never logged.
 addresses = "failures"
 "#,
         port = heimdall_proto::DEFAULT_PORT,

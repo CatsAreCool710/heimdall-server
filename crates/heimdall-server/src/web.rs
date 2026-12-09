@@ -929,7 +929,7 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
         Some(s),
         html! {
             (flash(&f))
-            p { "Admins decide who gets an account. The server cannot see anyone's contacts, which channels they are in, who talks to whom, or anything said; so nobody running it can either." }
+            p { "Admins decide who gets an account. Everything said, and everyone's contacts and channels, are encrypted on their devices: the server cannot hear or read them, so nobody running it can either. Like other chat servers, it does see who is connected and who talks with whom." }
 
             h2 { "Sign-ups" }
             p { "Now " (admin::describe(mode)) "." }

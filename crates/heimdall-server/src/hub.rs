@@ -1,14 +1,14 @@
 //! Live state of account connections: who is logged in on which devices,
-//! talk to Echo, and devices waiting to be linked. Conversations live on
-//! the anonymous room connections instead ([`crate::rooms`]); nothing here
-//! knows about them. Every method runs under one lock and never awaits.
+//! talk to Echo, and devices waiting to be linked. Conversations on the
+//! same connections are kept in [`crate::rooms`]. Every method runs under
+//! one lock and never awaits.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use heimdall_proto::{AudioUp, FRAME_MS, MAX_TALK_SECONDS, ServerMessage, name_key};
+use heimdall_proto::{AudioUp, ECHO_STREAM, FRAME_MS, MAX_TALK_SECONDS, ServerMessage, name_key};
 use tokio::sync::mpsc;
 
 pub type ConnId = u64;
@@ -294,7 +294,7 @@ impl Hub {
             // Repeat the grant so a confused client recovers.
             Some((stream, _)) => stream,
             None => {
-                self.next_stream = self.next_stream.wrapping_add(1);
+                self.next_stream = self.next_stream.wrapping_add(1) | ECHO_STREAM;
                 let echo = &mut user.echo;
                 // Talking again cuts off the playback of the last turn.
                 echo.cancel_playback();
@@ -325,7 +325,7 @@ impl Hub {
         let cancel = Arc::new(AtomicBool::new(false));
         user.echo.playback_cancel = Some(cancel.clone());
         let tx = user.tx.clone();
-        self.next_stream = self.next_stream.wrapping_add(1);
+        self.next_stream = self.next_stream.wrapping_add(1) | ECHO_STREAM;
         Some(EchoPlayback {
             tx,
             stream: self.next_stream,
@@ -334,17 +334,21 @@ impl Hub {
         })
     }
 
-    /// An audio frame from an account connection: only ever for Echo.
-    pub fn audio(&mut self, conn: ConnId, bytes: &[u8]) {
-        let Ok(up) = AudioUp::decode(bytes) else {
-            return;
-        };
+    /// An audio frame, taken for Echo if a turn to Echo is on. False if
+    /// it is not Echo's.
+    pub fn audio(&mut self, conn: ConnId, bytes: &[u8]) -> bool {
         let Some(user) = self.users.get_mut(&conn) else {
-            return;
+            return false;
         };
-        if user.echo.talk.is_some() && user.echo.recording.len() < ECHO_MAX_FRAMES {
+        if user.echo.talk.is_none() {
+            return false;
+        }
+        if let Ok(up) = AudioUp::decode(bytes)
+            && user.echo.recording.len() < ECHO_MAX_FRAMES
+        {
             user.echo.recording.push((up.seq, up.payload));
         }
+        true
     }
 
     /// Ends every turn to Echo that has run past `max_talk`, and forgets

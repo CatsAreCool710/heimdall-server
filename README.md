@@ -2,7 +2,7 @@
 
 The server for Heimdall, a privacy-first push-to-talk app: channels and
 contacts, live voice with talk tones, end-to-end encrypted, on a server you
-host yourself that does not know who talks to whom. Early version.
+host yourself that cannot hear what is said. Early version.
 
 ## Layout
 
@@ -124,17 +124,11 @@ Argon2id password hashes. Login links work once, for ten minutes.
 The server is built so that what it would be most tempting to snoop on is
 not there to snoop on. In short (`protocol/docs/privacy.md` has the details):
 
-- **Who talks to whom.** The app's account connection logs in.
-  Conversations with contacts happen on a second, anonymous connection, let
-  in with a one-time pass the server signed blind (it cannot tell which
-  account it gave the pass to). A contact's room is named by a hash of a
-  key only the two of them have, and opening it takes proof of that key.
-  So the server sees rooms, and anonymous connections in them, but not
-  whose they are.
-- **Public channels** are the exception: they open on a third connection,
-  signed in, so the server knows who is in each one while they are
-  connected (in memory, never stored or logged) and can keep banned people
-  out. Anyone can join a public channel anyway, the operator included.
+- **Who talks to whom.** Like a Matrix or Mastodon server, the server
+  knows who is connected and which conversations they are in, and so who
+  talks with whom and when. It keeps that in memory only, never stores or
+  logs it, and uses it to pass conversations on and keep banned people out
+  of channels.
 - **Your lists.** Contacts, channels and status are kept in a vault sealed
   with your account's key, so only your devices can read it; the server
   stores its size. Contact invitations go to an inbox, sealed to the
@@ -165,7 +159,7 @@ longest turn, take the floor from whoever is talking, kick, ban, and choose
 which servers' accounts may join. It is all signed with the channel's admin
 key, which the server only knows the public half of. The server enforces
 turn length, taking the floor and kicks by checking signatures, and bans and
-server rules by refusing those accounts on the channel connection; members
+server rules by keeping those accounts out of the channel; members
 also take banned people out of the encrypted group. See
 `protocol/docs/encryption.md`.
 
@@ -236,8 +230,7 @@ Logs go to standard error, which systemd sends to the journal
 file per day, and `format = "json"` for machine-readable lines. The level
 comes from `[logging] level` unless `RUST_LOG` is set. At `info` you get
 startup, logins and failed logins with the client's address, sign-ups and
-admin actions. Nothing about rooms is logged at `info`; `debug` adds that a
-room connection was let in, with no address.
+admin actions. Nothing about rooms is logged.
 
 ## Tests
 

@@ -2,9 +2,9 @@
 //!
 //! Admins manage accounts: who may sign up, which requests get in, and
 //! which accounts are disabled. That is all, by design. Nothing here, or
-//! anywhere else in the server, lets an admin see someone's contacts or
-//! channels, who talks to whom, or what anyone said: the server never has
-//! that to give (see `docs/privacy.md`). The only
+//! anywhere else in the server, lets an admin read someone's lists or hear
+//! what anyone said: the server never has that to give (see
+//! `docs/privacy.md`). The only
 //! account data admins see is the name, whether it is an admin, and whether
 //! it is disabled, plus the note a person wrote with their sign-up request.
 
@@ -81,7 +81,7 @@ async fn run(
                 .await
                 .map_err(internal)?;
             db.revoke_all_tokens(account.id).await.map_err(internal)?;
-            // Its devices stop getting passes, and vanish from the directory,
+            // Its devices are logged out, and vanish from the directory,
             // so the others in its conversations take them out.
             state
                 .hub

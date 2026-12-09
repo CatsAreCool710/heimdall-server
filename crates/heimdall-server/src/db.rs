@@ -37,7 +37,7 @@ pub struct PushTarget {
 pub enum PushTo {
     /// A logged-in device, by its device token: for its inbox.
     Device(i64),
-    /// An anonymous watch on a room.
+    /// A watch on a room, stored without the account.
     Watch { room: String, watch: String },
 }
 
@@ -1088,42 +1088,6 @@ impl Db {
             .await?)
     }
 
-    // --- passes ---------------------------------------------------------
-
-    /// Marks a pass as used. False if it was used before.
-    pub async fn spend_pass(&self, day: u64, input: &[u8]) -> anyhow::Result<bool> {
-        use sha2::Digest;
-        let done = sqlx::query("INSERT OR IGNORE INTO spent_passes (day, hash) VALUES (?, ?)")
-            .bind(day as i64)
-            .bind(sha2::Sha256::digest(input).to_vec())
-            .execute(&self.pool)
-            .await?;
-        Ok(done.rows_affected() == 1)
-    }
-
-    /// Counts passes handed to an account today, and allows `asked` more if
-    /// that stays within `limit`.
-    pub async fn take_passes(
-        &self,
-        user_id: i64,
-        day: u64,
-        asked: usize,
-        limit: usize,
-    ) -> anyhow::Result<bool> {
-        let done = sqlx::query(
-            "INSERT INTO pass_counts (user_id, day, issued) VALUES (?, ?, ?)
-             ON CONFLICT (user_id, day) DO UPDATE SET issued = issued + excluded.issued
-              WHERE pass_counts.issued + excluded.issued <= ?",
-        )
-        .bind(user_id)
-        .bind(day as i64)
-        .bind(asked as i64)
-        .bind(limit as i64)
-        .execute(&self.pool)
-        .await?;
-        Ok(done.rows_affected() == 1 && asked <= limit)
-    }
-
     // --- room push watches ----------------------------------------------
 
     pub async fn watch(
@@ -1184,31 +1148,14 @@ impl Db {
 
     /// Drops what has served its time: commits older than a month (devices
     /// that far behind join afresh), devices not seen for three months that
-    /// no device token keeps, spent passes past their days, unread inbox
-    /// items after a month, and pass counts of past days.
+    /// no device token keeps, and unread inbox items after a month.
     pub async fn sweep(&self) -> anyhow::Result<()> {
-        let today = heimdall_proto::passes::today() as i64;
-        for (sql, bind) in [
-            (
-                "DELETE FROM room_commits WHERE created_at < unixepoch() - 30 * 86400",
-                None,
-            ),
-            (
-                "DELETE FROM devices WHERE token_id IS NULL AND last_seen < unixepoch() - 90 * 86400",
-                None,
-            ),
-            (
-                "DELETE FROM inbox WHERE created_at < unixepoch() - 30 * 86400",
-                None,
-            ),
-            ("DELETE FROM spent_passes WHERE day < ?", Some(today - 2)),
-            ("DELETE FROM pass_counts WHERE day < ?", Some(today)),
+        for sql in [
+            "DELETE FROM room_commits WHERE created_at < unixepoch() - 30 * 86400",
+            "DELETE FROM devices WHERE token_id IS NULL AND last_seen < unixepoch() - 90 * 86400",
+            "DELETE FROM inbox WHERE created_at < unixepoch() - 30 * 86400",
         ] {
-            let mut query = sqlx::query(sql);
-            if let Some(b) = bind {
-                query = query.bind(b);
-            }
-            query.execute(&self.pool).await?;
+            sqlx::query(sql).execute(&self.pool).await?;
         }
         Ok(())
     }
@@ -1484,22 +1431,6 @@ mod tests {
         db.set_disabled("Kim", true).await.unwrap();
         assert!(db.deliver("kim", b"x").await.unwrap().is_none());
         assert_eq!(db.directory("kim").await.unwrap(), None);
-    }
-
-    #[tokio::test]
-    async fn passes_are_spent_once_and_limited() {
-        let db = Db::open_in_memory().await.unwrap();
-        let kim = db.create_user("Kim", "kim password").await.unwrap();
-        assert!(db.spend_pass(5, b"input").await.unwrap());
-        assert!(!db.spend_pass(5, b"input").await.unwrap());
-        assert!(db.take_passes(kim.id, 5, 60, 100).await.unwrap());
-        assert!(!db.take_passes(kim.id, 5, 60, 100).await.unwrap());
-        assert!(db.take_passes(kim.id, 5, 40, 100).await.unwrap());
-        assert!(
-            db.take_passes(kim.id, 6, 60, 100).await.unwrap(),
-            "a new day"
-        );
-        assert!(!db.take_passes(kim.id, 7, 101, 100).await.unwrap());
     }
 
     #[tokio::test]

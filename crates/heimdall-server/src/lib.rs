@@ -1,11 +1,11 @@
 //! Heimdall relay server.
 //!
 //! Accounts and what the server keeps for them live in SQLite ([`db`]).
-//! Each device keeps two connections: a logged-in **account connection**
-//! ([`hub`]) for what belongs to the account, and an anonymous **room
-//! connection** ([`rooms`]) for conversations. The server cannot tell whose
-//! room connection is whose, cannot open anything kept in a room, and keeps
-//! no contact lists or channel memberships. See `docs/privacy.md`.
+//! Each device keeps one logged-in connection: [`hub`] has what belongs to
+//! the account, [`rooms`] the conversations on it. The server knows who is
+//! in which room while connected, but cannot open anything kept in a room,
+//! and stores no contact lists or channel memberships. See
+//! `docs/privacy.md`.
 
 mod admin;
 pub mod config;
@@ -19,7 +19,7 @@ mod web;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -29,9 +29,8 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use db::{Account, AuthError, Db, TokenKind};
 use futures_util::{SinkExt, StreamExt};
-use heimdall_proto::passes::{Issuer, MAX_PASS_BATCH};
 use heimdall_proto::{
-    AudioDown, ClientMessage, FRAME_MS, First, MAX_VAULT, PROTOCOL_VERSION, ServerMessage,
+    AudioDown, ClientMessage, FRAME_MS, MAX_VAULT, PROTOCOL_VERSION, RoomEvent, ServerMessage,
     address_key, split_address,
 };
 use hub::{ConnId, ECHO_DELAY, EchoPlayback, Hub, Outbound};
@@ -51,13 +50,6 @@ pub(crate) const LOGIN_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Extra wait after a failed login, to slow down password guessing.
 pub(crate) const LOGIN_FAILURE_DELAY: Duration = Duration::from_secs(1);
-
-/// Passes one account may get in a day: enough for a device to reconnect
-/// many times over.
-const PASSES_PER_DAY: usize = 1000;
-
-/// Where the secret behind the pass keys is kept.
-const PASS_SETTING: &str = "pass_master";
 
 /// How often the server pings each client. Keeps idle connections alive
 /// through nginx, whose default `proxy_read_timeout` is 60 seconds.
@@ -136,27 +128,9 @@ pub(crate) struct AppState {
     config: Arc<Config>,
     limits: Arc<web::Limits>,
     push: Option<Arc<push::Push>>,
-    passes: Arc<Issuer>,
     /// Held while a channel's admin key or rules are read, checked and
     /// stored, so two admins' changes cannot both pass the version check.
     channel_writes: Arc<tokio::sync::Mutex<()>>,
-    /// Tickets that open signed-in room connections, for channels.
-    tickets: Arc<Mutex<rooms::Tickets>>,
-}
-
-/// The secret behind the pass keys, made on first start.
-async fn pass_issuer(db: &Db) -> anyhow::Result<Issuer> {
-    if let Some(stored) = db.setting(PASS_SETTING).await?
-        && let Some(bytes) =
-            heimdall_proto::from_b64(&stored).and_then(|b| <[u8; 32]>::try_from(b).ok())
-    {
-        return Ok(Issuer::new(bytes));
-    }
-    let mut master = [0u8; 32];
-    getrandom::fill(&mut master).expect("the system random number generator works");
-    db.set_setting(PASS_SETTING, &heimdall_proto::to_b64(&master))
-        .await?;
-    Ok(Issuer::new(master))
 }
 
 /// Runs the server on an already bound listener until the process stops.
@@ -170,12 +144,10 @@ pub async fn serve(listener: TcpListener, config: Config, db: Db) -> anyhow::Res
         push,
         hub: Arc::new(Mutex::new(Hub::default())),
         rooms: Arc::new(Mutex::new(Rooms::default())),
-        passes: Arc::new(pass_issuer(&db).await?),
         db,
         config: Arc::new(config),
         limits: Arc::new(web::Limits::default()),
         channel_writes: Arc::new(tokio::sync::Mutex::new(())),
-        tickets: Arc::new(Mutex::new(rooms::Tickets::default())),
     };
 
     let (sweeper_hub, sweeper_rooms) = (state.hub.clone(), state.rooms.clone());
@@ -201,7 +173,7 @@ pub async fn serve(listener: TcpListener, config: Config, db: Db) -> anyhow::Res
                 tracing::warn!("dropping expired tokens: {e:#}");
             }
             if let Err(e) = sweeper_db.sweep().await {
-                tracing::warn!("dropping old room commits, passes and notes: {e:#}");
+                tracing::warn!("dropping old room commits and notes: {e:#}");
             }
         }
     });
@@ -354,7 +326,7 @@ async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
     });
 
     let first = match tokio::time::timeout(LOGIN_TIMEOUT, stream.next()).await {
-        Ok(Some(Ok(Message::Text(text)))) => First::from_json(text.as_str()),
+        Ok(Some(Ok(Message::Text(text)))) => ClientMessage::from_json(text.as_str()),
         Ok(_) => return finish(tx, writer).await,
         Err(_) => {
             let _ = tx.try_send(Outbound::Text(
@@ -367,11 +339,7 @@ async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
         }
     };
     let first = match first {
-        Ok(First::Room(hello)) => {
-            rooms::run(state, stream, tx.clone(), hello).await;
-            return finish(tx, writer).await;
-        }
-        Ok(First::Account(msg)) => msg,
+        Ok(msg) => msg,
         Err(e) => {
             let _ = tx.try_send(Outbound::Text(
                 ServerMessage::Error {
@@ -395,12 +363,44 @@ async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
     };
     tracing::info!(conn, user = %name, addr = state.config.log_addr(&addr, false), "logged in");
 
+    // Conversations happen on this same connection.
+    let challenge = heimdall_proto::keys::random_challenge();
+    let room_conn = {
+        let mut rooms = state.rooms.lock().unwrap();
+        let room_conn = rooms.connect(tx.clone(), format!("{name}@{}", state.config.domain));
+        rooms.send(
+            room_conn,
+            &RoomEvent::Ready {
+                challenge: challenge.to_vec(),
+            },
+        );
+        room_conn
+    };
+    let mut budget = (rooms::MESSAGES_PER_MINUTE, Instant::now());
+    let mut frames = (rooms::FRAMES_PER_SECOND, Instant::now());
+
     while let Some(Ok(msg)) = stream.next().await {
         if !state.hub.lock().unwrap().is_online(conn) {
             break; // the account was disabled
         }
         match msg {
             Message::Text(text) => match ClientMessage::from_json(text.as_str()) {
+                Ok(ClientMessage::Room { request }) => {
+                    if budget.1.elapsed() >= Duration::from_secs(60) {
+                        budget = (rooms::MESSAGES_PER_MINUTE, Instant::now());
+                    }
+                    if budget.0 == 0 {
+                        state.rooms.lock().unwrap().send(
+                            room_conn,
+                            &RoomEvent::Error {
+                                message: "slow down".into(),
+                            },
+                        );
+                        continue;
+                    }
+                    budget.0 -= 1;
+                    rooms::handle(&state, room_conn, &challenge, request).await
+                }
                 Ok(msg) => {
                     let session = Session {
                         conn,
@@ -418,12 +418,24 @@ async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
                     },
                 ),
             },
-            Message::Binary(bytes) => state.hub.lock().unwrap().audio(conn, &bytes),
+            Message::Binary(bytes) => {
+                if frames.1.elapsed() >= Duration::from_secs(1) {
+                    frames = (rooms::FRAMES_PER_SECOND, Instant::now());
+                }
+                // Faster than anyone talks: dropped.
+                if frames.0 > 0 {
+                    frames.0 -= 1;
+                    if !state.hub.lock().unwrap().audio(conn, &bytes) {
+                        state.rooms.lock().unwrap().audio(room_conn, &bytes);
+                    }
+                }
+            }
             Message::Close(_) => break,
             _ => {}
         }
     }
 
+    state.rooms.lock().unwrap().disconnect(room_conn);
     state.hub.lock().unwrap().disconnect(conn);
     tracing::info!(conn, user = %name, "disconnected");
     finish(tx, writer).await
@@ -478,6 +490,8 @@ async fn handle_inner(
         message: message.to_string(),
     };
     match msg {
+        // Handled by the connection loop, which keeps the room budget.
+        ClientMessage::Room { .. } => {}
         ClientMessage::EchoStart => state.hub.lock().unwrap().echo_start(conn),
         ClientMessage::EchoEnd => {
             if let Some(playback) = state.hub.lock().unwrap().echo_end(conn, None) {
@@ -550,13 +564,6 @@ async fn handle_inner(
             db.set_device_cert(device, user_id, &cert).await?;
             send_devices(state, user_id).await?;
         }
-        ClientMessage::RoomTicket => {
-            let address = format!("{name}@{}", state.config.domain);
-            match state.tickets.lock().unwrap().issue(address) {
-                Some(ticket) => send(ServerMessage::RoomTicket { ticket }),
-                None => send(error("the server is busy; try again in a minute")),
-            }
-        }
         ClientMessage::RecoveryGet => {
             let data = db.recovery(user_id).await?;
             send(ServerMessage::Recovery { data });
@@ -613,34 +620,6 @@ async fn handle_inner(
                 send(error(
                     "the new device is no longer waiting; start again on it",
                 ));
-            }
-        }
-        ClientMessage::PassRequest { blinded } => {
-            // Checked afresh: the account may have been disabled from the
-            // command line since this connection logged in.
-            if !db
-                .account_by_id(user_id)
-                .await?
-                .is_some_and(|a| !a.disabled)
-            {
-                return Ok(send(error("this account is disabled")));
-            }
-            let day = heimdall_proto::passes::today();
-            if blinded.len() > MAX_PASS_BATCH
-                || !db
-                    .take_passes(user_id, day, blinded.len(), PASSES_PER_DAY)
-                    .await?
-            {
-                return Ok(send(error("no more passes today")));
-            }
-            match state.passes.issue(&blinded) {
-                Ok((day, evaluated, proof)) => send(ServerMessage::Passes {
-                    day,
-                    evaluated,
-                    proof,
-                    pass_keys: state.passes.keys(),
-                }),
-                Err(message) => send(error(&message)),
             }
         }
         ClientMessage::Admin(request) => match admin::apply(state, user_id, request).await {
@@ -918,7 +897,6 @@ async fn login(
                 push_key: state.push.as_ref().map(|p| p.public_key().to_string()),
                 identity,
                 devices,
-                pass_keys: state.passes.keys(),
             },
         );
         if !inbox.is_empty() {

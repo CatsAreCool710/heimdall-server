@@ -2,11 +2,10 @@
 //! UnifiedPush (or any Web Push endpoint).
 //!
 //! A phone that sleeps keeps no connection open. There are two kinds of
-//! subscription, kept apart so the server cannot join them up: a logged-in
-//! device's, which hears only that its inbox has something (`Inbox`), and
-//! anonymous watches on rooms, which hear only that someone talks in that
-//! room (`Talk`). The server cannot tell whose watch is whose. The event
-//! is encrypted to the device
+//! subscription: a logged-in device's, which hears only that its inbox has
+//! something (`Inbox`), and watches on rooms, which hear only that someone
+//! talks in that room (`Talk`). Watches are stored without the account.
+//! The event is encrypted to the device
 //! (RFC 8291), so the push service in between learns only that something
 //! arrived, and requests are signed with the server's VAPID key (RFC 8292).
 //!

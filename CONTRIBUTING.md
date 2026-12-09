@@ -102,7 +102,8 @@ updates as pull requests into `dev` each week.
 
 Two rules hold for every change:
 
-- The server must not learn who talks to whom or what is said, and must
-  not log anything that would tell it. Admins cannot snoop, by design.
+- The server must not be able to hear or read what is said, or anyone's
+  lists or keys: those stay end-to-end encrypted. It must not log
+  conversations. Admins cannot snoop, by design.
 - The apps must work fully with a screen reader: native controls with
   labels, and announcements spoken through it.

@@ -1,25 +1,19 @@
-//! Room connections: the only place conversations happen.
+//! Rooms: where conversations happen.
 //!
-//! There are two kinds. An anonymous one, admitted with a pass, never says
-//! whose it is; contacts' rooms open only there. A signed-in one, admitted
-//! with a ticket from the account connection, is for public channels: the
-//! server knows whose it is, so it can keep out accounts a channel's rules
-//! ban. Either opens a room by signing a challenge with the room's auth
-//! key, which only those who know the room key can do.
-//!
-//! For each room the server keeps an MLS group it cannot open (sealed with
-//! the room key), orders its commits, passes on sealed notes, and keeps one
-//! talker at a time. It logs nothing about who is in which room.
+//! Each logged-in connection is also a room connection, known by its
+//! account. It opens a room by signing a challenge with the room's auth key,
+//! which only those who know the room key can do. For each room the server
+//! keeps an MLS group it cannot open (sealed with the room key), orders its
+//! commits, passes on sealed notes, and keeps one talker at a time. It knows
+//! which accounts are in which room while they are connected, and keeps
+//! channels' rules: an account they ban is refused and put out.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use axum::extract::ws::{Message, WebSocket};
-use futures_util::StreamExt;
-use futures_util::stream::SplitStream;
 use heimdall_proto::{
-    AudioDown, AudioUp, MAX_GROUP_MESSAGE, MAX_NOTE, PROTOCOL_VERSION, Pass, RoomCommit, RoomEvent,
-    RoomRequest, room_id, valid_room, verify_room_proof,
+    AudioDown, AudioUp, ECHO_STREAM, MAX_GROUP_MESSAGE, MAX_NOTE, RoomCommit, RoomEvent,
+    RoomRequest, ServerMessage, room_id, valid_room, verify_room_proof,
 };
 use tokio::sync::mpsc;
 
@@ -37,12 +31,12 @@ const MAX_HANDOVERS: usize = 32;
 /// The longest a channel's signed rules may be.
 const MAX_POLICY: usize = 64 * 1024;
 
-/// Notes, lookups and deliveries one connection may send per minute.
-const MESSAGES_PER_MINUTE: u32 = 600;
+/// Room requests one connection may send per minute.
+pub(crate) const MESSAGES_PER_MINUTE: u32 = 600;
 
 /// Audio frames a connection may send per second: 20 ms frames make 50,
 /// and a little more rides out bursts after a stall.
-const FRAMES_PER_SECOND: u32 = 75;
+pub(crate) const FRAMES_PER_SECOND: u32 = 75;
 
 /// Longest push watch name: they are random ids.
 const MAX_WATCH: usize = 64;
@@ -55,44 +49,14 @@ const MAX_ENDPOINT: usize = 1024;
 const MAX_FETCH_COMMITS: u64 = 64;
 const MAX_FETCH_BYTES: usize = 1 << 20;
 
-/// How long a room ticket is good for, and how many may be out at once.
-const TICKET_LIFE: Duration = Duration::from_secs(60);
-const MAX_TICKETS: usize = 10_000;
-
-/// Tickets handed out on account connections, each opening one signed-in
-/// room connection as that account.
-#[derive(Default)]
-pub struct Tickets(HashMap<Vec<u8>, (String, Instant)>);
-
-impl Tickets {
-    /// A new ticket for the account at `address`; `None` if too many are
-    /// out.
-    pub fn issue(&mut self, address: String) -> Option<Vec<u8>> {
-        self.0.retain(|_, (_, at)| at.elapsed() < TICKET_LIFE);
-        if self.0.len() >= MAX_TICKETS {
-            return None;
-        }
-        let mut ticket = vec![0u8; 32];
-        getrandom::fill(&mut ticket).expect("the system random number generator works");
-        self.0.insert(ticket.clone(), (address, Instant::now()));
-        Some(ticket)
-    }
-
-    /// Uses up a ticket: the account it is for, if it is good.
-    pub fn take(&mut self, ticket: &[u8]) -> Option<String> {
-        let (address, at) = self.0.remove(ticket)?;
-        (at.elapsed() < TICKET_LIFE).then_some(address)
-    }
-}
-
 /// After the server cuts a turn for running too long, the same connection
 /// waits this long before it may take the floor again, so others get a go.
 const FLOOR_COOLDOWN: Duration = Duration::from_secs(3);
 
 struct RoomConn {
     tx: mpsc::Sender<Outbound>,
-    /// For a signed-in connection: whose it is.
-    account: Option<String>,
+    /// Whose it is: the account's address.
+    account: String,
     /// Room id to this connection's number in it.
     rooms: HashMap<String, u32>,
     /// The auth keys rooms were opened with, for creating them.
@@ -128,11 +92,19 @@ pub struct Rooms {
 }
 
 fn send_to(tx: &mpsc::Sender<Outbound>, event: &RoomEvent) {
-    let _ = tx.try_send(Outbound::Text(event.to_json()));
+    let _ = tx.try_send(Outbound::Text(wrap(event)));
+}
+
+/// A room event as sent: in a `ServerMessage::Room`.
+fn wrap(event: &RoomEvent) -> String {
+    ServerMessage::Room {
+        event: event.clone(),
+    }
+    .to_json()
 }
 
 impl Rooms {
-    pub fn connect(&mut self, tx: mpsc::Sender<Outbound>, account: Option<String>) -> RoomConnId {
+    pub fn connect(&mut self, tx: mpsc::Sender<Outbound>, account: String) -> RoomConnId {
         self.next_conn += 1;
         self.conns.insert(
             self.next_conn,
@@ -159,7 +131,7 @@ impl Rooms {
         let Some(live) = self.rooms.get(room) else {
             return;
         };
-        let json = event.to_json();
+        let json = wrap(event);
         for conn in live.subs.values().filter(|c| Some(**c) != except) {
             if let Some(c) = self.conns.get(conn) {
                 let _ = c.tx.try_send(Outbound::Text(json.clone()));
@@ -200,9 +172,9 @@ impl Rooms {
         }
     }
 
-    /// Whose a signed-in connection is; `None` for an anonymous one.
+    /// Whose a connection is.
     pub fn account(&self, conn: RoomConnId) -> Option<String> {
-        self.conns.get(&conn)?.account.clone()
+        Some(self.conns.get(&conn)?.account.clone())
     }
 
     /// Puts the accounts the channel's rules do not allow out of its room.
@@ -216,11 +188,9 @@ impl Rooms {
             .values()
             .copied()
             .filter(|c| {
-                self.conns.get(c).is_some_and(|c| {
-                    c.account
-                        .as_ref()
-                        .is_none_or(|a| rules.as_ref().is_some_and(|r| !r.allows(a)))
-                })
+                self.conns
+                    .get(c)
+                    .is_some_and(|c| rules.as_ref().is_some_and(|r| !r.allows(&c.account)))
             })
             .collect();
         for conn in out {
@@ -472,7 +442,8 @@ impl Rooms {
             self.send(conn, &event);
             return None;
         }
-        self.next_stream = self.next_stream.wrapping_add(1);
+        // Echo's streams have the top bit; rooms' never do.
+        self.next_stream = self.next_stream.wrapping_add(1) & !ECHO_STREAM;
         let stream = self.next_stream;
         live.talker = Some((conn, stream, note.clone()));
         let listening: HashSet<String> = live.watching.values().cloned().collect();
@@ -573,125 +544,6 @@ impl Rooms {
     }
 }
 
-/// Checks a pass and uses it up.
-async fn admit(state: &AppState, pass: &Pass) -> Result<(), String> {
-    if !state.passes.check(pass) {
-        return Err("that pass is not valid; get new ones".into());
-    }
-    match state.db.spend_pass(pass.day, &pass.input).await {
-        Ok(true) => Ok(()),
-        Ok(false) => Err("that pass was used already".into()),
-        Err(e) => {
-            tracing::error!("spending a pass: {e:#}");
-            Err("server error".into())
-        }
-    }
-}
-
-/// Runs a room connection whose first message was `Hello`: sends the
-/// pass keys, takes a pass, then serves requests.
-pub(crate) async fn run(
-    state: AppState,
-    mut stream: SplitStream<WebSocket>,
-    tx: mpsc::Sender<Outbound>,
-    hello: RoomRequest,
-) {
-    let reply = |event: RoomEvent| {
-        let _ = tx.try_send(Outbound::Text(event.to_json()));
-    };
-    let RoomRequest::Hello { protocol } = hello else {
-        return;
-    };
-    if protocol != PROTOCOL_VERSION {
-        return reply(RoomEvent::Error {
-            message: format!(
-                "this server speaks protocol version {PROTOCOL_VERSION}, the client speaks {protocol}; update the client"
-            ),
-        });
-    }
-    reply(RoomEvent::Keys {
-        pass_keys: state.passes.keys(),
-    });
-    let first = match tokio::time::timeout(crate::LOGIN_TIMEOUT, stream.next()).await {
-        Ok(Some(Ok(Message::Text(text)))) => RoomRequest::from_json(text.as_str()).ok(),
-        _ => return,
-    };
-    let account = match first {
-        Some(RoomRequest::Pass { pass }) => {
-            if let Err(message) = admit(&state, &pass).await {
-                tokio::time::sleep(crate::LOGIN_FAILURE_DELAY).await;
-                return reply(RoomEvent::Error { message });
-            }
-            None
-        }
-        Some(RoomRequest::Ticket { ticket }) => {
-            let account = state.tickets.lock().unwrap().take(&ticket);
-            if account.is_none() {
-                tokio::time::sleep(crate::LOGIN_FAILURE_DELAY).await;
-                return reply(RoomEvent::Error {
-                    message: "that ticket is not valid; get a new one".into(),
-                });
-            }
-            account
-        }
-        _ => {
-            return reply(RoomEvent::Error {
-                message: "show a pass first".into(),
-            });
-        }
-    };
-    let challenge = heimdall_proto::passes::random_challenge();
-    tracing::debug!(signed_in = account.is_some(), "room connection admitted");
-    let conn = state.rooms.lock().unwrap().connect(tx.clone(), account);
-    reply(RoomEvent::Ready {
-        challenge: challenge.to_vec(),
-    });
-
-    let mut budget = (MESSAGES_PER_MINUTE, Instant::now());
-    let mut frames = (FRAMES_PER_SECOND, Instant::now());
-    while let Some(Ok(msg)) = stream.next().await {
-        match msg {
-            Message::Text(text) => {
-                if budget.1.elapsed() >= Duration::from_secs(60) {
-                    budget = (MESSAGES_PER_MINUTE, Instant::now());
-                }
-                if budget.0 == 0 {
-                    state.rooms.lock().unwrap().send(
-                        conn,
-                        &RoomEvent::Error {
-                            message: "slow down".into(),
-                        },
-                    );
-                    continue;
-                }
-                budget.0 -= 1;
-                match RoomRequest::from_json(text.as_str()) {
-                    Ok(request) => handle(&state, conn, &challenge, request).await,
-                    Err(e) => state.rooms.lock().unwrap().send(
-                        conn,
-                        &RoomEvent::Error {
-                            message: e.to_string(),
-                        },
-                    ),
-                }
-            }
-            Message::Binary(bytes) => {
-                if frames.1.elapsed() >= Duration::from_secs(1) {
-                    frames = (FRAMES_PER_SECOND, Instant::now());
-                }
-                // Faster than anyone talks: dropped.
-                if frames.0 > 0 {
-                    frames.0 -= 1;
-                    state.rooms.lock().unwrap().audio(conn, &bytes);
-                }
-            }
-            Message::Close(_) => break,
-            _ => {}
-        }
-    }
-    state.rooms.lock().unwrap().disconnect(conn);
-}
-
 fn reject(state: &AppState, conn: RoomConnId, room: String, reason: &str) {
     state.rooms.lock().unwrap().send(
         conn,
@@ -704,7 +556,12 @@ fn reject(state: &AppState, conn: RoomConnId, room: String, reason: &str) {
 
 /// Handles one request; failures in the database are logged and reported
 /// as a server error.
-async fn handle(state: &AppState, conn: RoomConnId, challenge: &[u8], request: RoomRequest) {
+pub(crate) async fn handle(
+    state: &AppState,
+    conn: RoomConnId,
+    challenge: &[u8],
+    request: RoomRequest,
+) {
     if let Err(e) = handle_inner(state, conn, challenge, request).await {
         tracing::error!("room request: {e:#}");
         state.rooms.lock().unwrap().send(
@@ -728,11 +585,6 @@ async fn handle_inner(
     let send = |event: RoomEvent| state.rooms.lock().unwrap().send(conn, &event);
     let open = |room: &str| state.rooms.lock().unwrap().is_open(conn, room);
     match request {
-        RoomRequest::Hello { .. } | RoomRequest::Pass { .. } | RoomRequest::Ticket { .. } => {
-            send(RoomEvent::Error {
-                message: "already admitted".into(),
-            })
-        }
         RoomRequest::Directory { name } => {
             let name = match state.config.local_name(&name) {
                 Ok(name) => name,
@@ -856,11 +708,6 @@ async fn handle_inner(
             if let Some((_, channel)) = &found {
                 let account = state.rooms.lock().unwrap().account(conn);
                 let Some(account) = account else {
-                    send(RoomEvent::Error {
-                        message:
-                            "channels open only on a signed-in room connection; update the client"
-                                .into(),
-                    });
                     return Ok(());
                 };
                 if channel.as_ref().is_some_and(|c| !c.allows(&account)) {

@@ -1,15 +1,14 @@
 //! Starts a real server on a free port, with an in-memory database, and
-//! drives it with WebSocket clients: logged-in account connections,
-//! anonymous room connections, and signed-in ones for channels.
+//! drives it with WebSocket clients, logged in as the apps are.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use heimdall_e2ee::{AccountSecret, ChannelAdmin, Link, RoomKey};
-use heimdall_proto::passes::PassRequest;
 use heimdall_proto::{
-    AdminRequest, AudioDown, AudioUp, ClientMessage, PROTOCOL_VERSION, Pass, PassKey, PushEvent,
-    RoomCommit, RoomEvent, RoomRequest, ServerMessage, SignupMode,
+    AdminRequest, AudioDown, AudioUp, ClientMessage, PROTOCOL_VERSION, PushEvent, RoomCommit,
+    RoomEvent, RoomRequest, ServerMessage, SignupMode,
 };
 use heimdall_server::db::{Db, NewAccount, TokenKind};
 use heimdall_server::{Config, serve};
@@ -17,7 +16,52 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
-type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+/// A connection, keeping what arrived while the test waited for something
+/// else: account messages, room events and audio come on the one socket.
+struct Ws {
+    inner: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    account: VecDeque<ServerMessage>,
+    room: VecDeque<RoomEvent>,
+    audio: VecDeque<Vec<u8>>,
+    /// The challenge from `Ready`, sent right after login.
+    challenge: Option<Vec<u8>>,
+}
+
+impl Ws {
+    async fn connect(url: &str) -> Ws {
+        let (inner, _) = connect_async(url).await.unwrap();
+        Ws {
+            inner,
+            account: VecDeque::new(),
+            room: VecDeque::new(),
+            audio: VecDeque::new(),
+            challenge: None,
+        }
+    }
+
+    /// Reads one more message off the socket into the queues.
+    async fn pull(&mut self, wait: Duration) -> bool {
+        loop {
+            let msg = match tokio::time::timeout(wait, self.inner.next()).await {
+                Err(_) => return false,
+                Ok(msg) => msg.expect("connection closed").unwrap(),
+            };
+            match msg {
+                Message::Text(t) => match ServerMessage::from_json(t.as_str()).unwrap() {
+                    ServerMessage::Room {
+                        event: RoomEvent::Ready { challenge },
+                    } => self.challenge = Some(challenge),
+                    ServerMessage::Room { event } => self.room.push_back(event),
+                    other => self.account.push_back(other),
+                },
+                Message::Binary(b) => self.audio.push_back(b.to_vec()),
+                Message::Ping(_) | Message::Pong(_) => continue,
+                other => panic!("unexpected {other:?}"),
+            }
+            return true;
+        }
+    }
+}
 
 const PASSWORD: &str = "test password";
 
@@ -47,37 +91,29 @@ async fn start() -> Server {
 }
 
 async fn send(ws: &mut Ws, msg: ClientMessage) {
-    ws.send(Message::Text(msg.to_json().into())).await.unwrap();
+    ws.inner
+        .send(Message::Text(msg.to_json().into()))
+        .await
+        .unwrap();
 }
 
-async fn send_room(ws: &mut Ws, msg: RoomRequest) {
-    ws.send(Message::Text(msg.to_json().into())).await.unwrap();
+async fn send_room(ws: &mut Ws, request: RoomRequest) {
+    send(ws, ClientMessage::Room { request }).await;
 }
 
-/// Next message, skipping pings. Fails the test after two seconds.
-async fn next(ws: &mut Ws) -> Message {
+const WAIT: Duration = Duration::from_secs(2);
+
+/// The next account message. Fails the test after two seconds.
+async fn recv(ws: &mut Ws) -> ServerMessage {
     loop {
-        let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
-            .await
-            .expect("timed out waiting for a message")
-            .expect("connection closed")
-            .unwrap();
-        if !matches!(msg, Message::Ping(_) | Message::Pong(_)) {
+        if let Some(msg) = ws.account.pop_front() {
             return msg;
         }
+        assert!(ws.pull(WAIT).await, "timed out waiting for a message");
     }
 }
 
-/// The next message on an account connection.
-async fn recv(ws: &mut Ws) -> ServerMessage {
-    match next(ws).await {
-        Message::Text(t) => ServerMessage::from_json(t.as_str()).unwrap(),
-        other => panic!("expected a control message, got {other:?}"),
-    }
-}
-
-/// The next message on an account connection that is not a notice or a
-/// device list.
+/// The next account message that is not a notice or a device list.
 async fn recv_event(ws: &mut Ws) -> ServerMessage {
     loop {
         match recv(ws).await {
@@ -87,30 +123,40 @@ async fn recv_event(ws: &mut Ws) -> ServerMessage {
     }
 }
 
-/// The next message on a room connection.
+/// The challenge that opens rooms on this connection.
+async fn challenge(ws: &mut Ws) -> Vec<u8> {
+    loop {
+        if let Some(challenge) = ws.challenge.clone() {
+            return challenge;
+        }
+        assert!(ws.pull(WAIT).await, "timed out waiting for ready");
+    }
+}
+
+/// The next room event.
 async fn recv_room(ws: &mut Ws) -> RoomEvent {
-    match next(ws).await {
-        Message::Text(t) => RoomEvent::from_json(t.as_str()).unwrap(),
-        other => panic!("expected a room event, got {other:?}"),
+    loop {
+        if let Some(event) = ws.room.pop_front() {
+            return event;
+        }
+        assert!(ws.pull(WAIT).await, "timed out waiting for a room event");
     }
 }
 
 async fn recv_audio(ws: &mut Ws) -> AudioDown {
-    match next(ws).await {
-        Message::Binary(b) => AudioDown::decode(&b).unwrap(),
-        other => panic!("expected audio, got {other:?}"),
+    loop {
+        if let Some(frame) = ws.audio.pop_front() {
+            return AudioDown::decode(&frame).unwrap();
+        }
+        assert!(ws.pull(WAIT).await, "timed out waiting for audio");
     }
 }
 
-/// Asserts nothing arrives for a short while.
+/// Asserts no room event or audio arrives for a short while.
 async fn quiet(ws: &mut Ws) {
-    loop {
-        match tokio::time::timeout(Duration::from_millis(250), ws.next()).await {
-            Err(_) => return,
-            Ok(Some(Ok(Message::Ping(_)))) => continue,
-            Ok(other) => panic!("expected silence, got {other:?}"),
-        }
-    }
+    while ws.pull(Duration::from_millis(250)).await {}
+    assert!(ws.room.is_empty(), "expected silence, got {:?}", ws.room);
+    assert!(ws.audio.is_empty(), "expected silence, got audio");
 }
 
 fn password_login(name: &str, device: Option<&str>, key_device: Option<&str>) -> ClientMessage {
@@ -125,7 +171,7 @@ fn password_login(name: &str, device: Option<&str>, key_device: Option<&str>) ->
 
 /// Sends the first message on a new connection and returns the reply.
 async fn first_reply(url: &str, msg: ClientMessage) -> (Ws, ServerMessage) {
-    let (mut ws, _) = connect_async(url).await.unwrap();
+    let mut ws = Ws::connect(url).await;
     send(&mut ws, msg).await;
     let reply = recv(&mut ws).await;
     (ws, reply)
@@ -147,117 +193,19 @@ async fn login(url: &str, name: &str) -> Ws {
     login_as(url, name, &device).await.0
 }
 
-fn pass_keys(welcome: &ServerMessage) -> Vec<PassKey> {
-    match welcome {
-        ServerMessage::Welcome { pass_keys, .. } => pass_keys.clone(),
-        other => panic!("expected welcome, got {other:?}"),
-    }
-}
-
-/// Asks for `count` passes on an account connection.
-async fn passes(account: &mut Ws, keys: &[PassKey], count: usize) -> Vec<Pass> {
-    let request = PassRequest::new(count);
-    send(
-        account,
-        ClientMessage::PassRequest {
-            blinded: request.blinded.clone(),
-        },
-    )
-    .await;
-    match recv_event(account).await {
-        ServerMessage::Passes {
-            day,
-            evaluated,
-            proof,
-            ..
-        } => {
-            let key = keys
-                .iter()
-                .find(|k| k.day == day)
-                .expect("a key for the day");
-            request.finish(day, &key.key, &evaluated, &proof).unwrap()
-        }
-        other => panic!("expected passes, got {other:?}"),
-    }
-}
-
-/// Opens a room connection with a pass. Returns it and its challenge.
-async fn room_connect(url: &str, keys: &[PassKey], pass: Pass) -> (Ws, Vec<u8>) {
-    let (mut ws, _) = connect_async(url).await.unwrap();
-    send_room(
-        &mut ws,
-        RoomRequest::Hello {
-            protocol: PROTOCOL_VERSION,
-        },
-    )
-    .await;
-    match recv_room(&mut ws).await {
-        RoomEvent::Keys { pass_keys } => {
-            assert_eq!(pass_keys, keys, "the same keys as the account connection")
-        }
-        other => panic!("expected keys, got {other:?}"),
-    }
-    send_room(&mut ws, RoomRequest::Pass { pass }).await;
-    match recv_room(&mut ws).await {
-        RoomEvent::Ready { challenge } => (ws, challenge),
-        other => panic!("expected ready, got {other:?}"),
-    }
-}
-
-/// Gets a ticket on the account connection and opens a signed-in room
-/// connection with it.
-async fn ticket_connect(url: &str, account: &mut Ws) -> (Ws, Vec<u8>) {
-    send(account, ClientMessage::RoomTicket).await;
-    let ticket = wait_for(account, |m| match m {
-        ServerMessage::RoomTicket { ticket } => Some(ticket),
-        _ => None,
-    })
-    .await;
-    let (mut ws, _) = connect_async(url).await.unwrap();
-    send_room(
-        &mut ws,
-        RoomRequest::Hello {
-            protocol: PROTOCOL_VERSION,
-        },
-    )
-    .await;
-    assert!(matches!(recv_room(&mut ws).await, RoomEvent::Keys { .. }));
-    send_room(&mut ws, RoomRequest::Ticket { ticket }).await;
-    match recv_room(&mut ws).await {
-        RoomEvent::Ready { challenge } => (ws, challenge),
-        other => panic!("expected ready, got {other:?}"),
-    }
-}
-
-/// Logs in as `name` and opens a room connection, as the app does.
+/// Logs in as `name`, as the app does, ready to open rooms.
 async fn connect(url: &str, name: &str) -> Person {
-    let (mut account, welcome) =
-        login_as(url, name, &format!("{}-device", name.to_lowercase())).await;
-    let keys = pass_keys(&welcome);
-    let pass = passes(&mut account, &keys, 1).await.remove(0);
-    let (room, challenge) = room_connect(url, &keys, pass).await;
-    Person {
-        account,
-        room,
-        challenge,
-    }
+    let (mut ws, _) = login_as(url, name, &format!("{}-device", name.to_lowercase())).await;
+    let challenge = challenge(&mut ws).await;
+    Person { ws, challenge }
 }
 
 struct Person {
-    account: Ws,
-    room: Ws,
+    ws: Ws,
     challenge: Vec<u8>,
 }
 
 impl Person {
-    /// Swaps the anonymous room connection for a signed-in one, which
-    /// channels need.
-    async fn sign_in(&mut self, url: &str) {
-        let (room, challenge) = ticket_connect(url, &mut self.account).await;
-        self.room = room;
-        self.challenge = challenge;
-    }
-
     fn open_request(&self, key: &RoomKey, watch: Option<&str>) -> RoomRequest {
         RoomRequest::Open {
             room: key.id(),
@@ -270,8 +218,8 @@ impl Person {
     /// Opens a room and returns this connection's number in it.
     async fn open(&mut self, key: &RoomKey) -> u32 {
         let open = self.open_request(key, None);
-        send_room(&mut self.room, open).await;
-        match recv_room(&mut self.room).await {
+        send_room(&mut self.ws, open).await;
+        match recv_room(&mut self.ws).await {
             RoomEvent::Opened { room, sub, .. } if room == key.id() => sub,
             other => panic!("expected opened, got {other:?}"),
         }
@@ -279,7 +227,7 @@ impl Person {
 
     async fn talk_start(&mut self, key: &RoomKey, note: &[u8]) -> u32 {
         send_room(
-            &mut self.room,
+            &mut self.ws,
             RoomRequest::TalkStart {
                 room: key.id(),
                 note: note.to_vec(),
@@ -287,7 +235,7 @@ impl Person {
             },
         )
         .await;
-        match recv_room(&mut self.room).await {
+        match recv_room(&mut self.ws).await {
             RoomEvent::TalkGranted { stream, .. } => stream,
             other => panic!("expected a grant, got {other:?}"),
         }
@@ -296,16 +244,17 @@ impl Person {
 
 async fn send_frames(ws: &mut Ws, frames: u32, fill: u8) {
     for seq in 0..frames {
-        ws.send(Message::Binary(
-            AudioUp {
-                seq,
-                payload: vec![fill; 20],
-            }
-            .encode()
-            .into(),
-        ))
-        .await
-        .unwrap();
+        ws.inner
+            .send(Message::Binary(
+                AudioUp {
+                    seq,
+                    payload: vec![fill; 20],
+                }
+                .encode()
+                .into(),
+            ))
+            .await
+            .unwrap();
     }
 }
 
@@ -366,8 +315,8 @@ async fn login_rules() {
         "disabled"
     ));
 
-    // A room request without saying hello first gets nowhere.
-    let (mut ws, _) = connect_async(&server.url).await.unwrap();
+    // A room request before logging in gets nowhere.
+    let mut ws = Ws::connect(&server.url).await;
     send_room(&mut ws, RoomRequest::Directory { name: "Kim".into() }).await;
     assert!(matches!(recv(&mut ws).await, ServerMessage::Error { .. }));
 }
@@ -603,20 +552,20 @@ async fn admins_approve_sign_ups_and_disable_accounts() {
     let secret = AccountSecret::generate();
     let mut sam = connect(&server.url, "Sam").await;
     send(
-        &mut sam.account,
+        &mut sam.ws,
         ClientMessage::SetIdentity {
             identity: secret.identity_info(),
             replace: false,
         },
     )
     .await;
-    wait_for(&mut sam.account, |m| {
+    wait_for(&mut sam.ws, |m| {
         matches!(m, ServerMessage::Devices { .. }).then_some(())
     })
     .await;
-    send_room(&mut sam.room, RoomRequest::Directory { name: "Sam".into() }).await;
+    send_room(&mut sam.ws, RoomRequest::Directory { name: "Sam".into() }).await;
     assert!(matches!(
-        recv_room(&mut sam.room).await,
+        recv_room(&mut sam.ws).await,
         RoomEvent::DirectoryEntry {
             identity: Some(_),
             ..
@@ -633,11 +582,13 @@ async fn admins_approve_sign_ups_and_disable_accounts() {
     };
     assert!(accounts.iter().any(|a| a.name == "Sam" && a.disabled));
     assert!(
-        matches!(recv_event(&mut sam.account).await, ServerMessage::Error { message } if message.contains("disabled"))
+        matches!(recv_event(&mut sam.ws).await, ServerMessage::Error { message } if message.contains("disabled"))
     );
-    send_room(&mut sam.room, RoomRequest::Directory { name: "Sam".into() }).await;
+    // Gone from the directory, so the others in his conversations take
+    // his devices out.
+    send_room(&mut kim, RoomRequest::Directory { name: "Sam".into() }).await;
     assert!(matches!(
-        recv_room(&mut sam.room).await,
+        recv_room(&mut kim).await,
         RoomEvent::DirectoryEntry { identity: None, .. }
     ));
 
@@ -735,12 +686,9 @@ async fn identities_and_signed_devices_are_published() {
     .await;
     assert_eq!(devices.len(), 2, "the PC hears about the phone");
 
-    // Anyone admitted can look the account up, without saying who asks.
-    let keys = pass_keys(&welcome);
-    let pass = passes(&mut phone, &keys, 1).await.remove(0);
-    let (mut room, _) = room_connect(&server.url, &keys, pass).await;
+    // Anyone logged in can look the account up.
     send_room(
-        &mut room,
+        &mut phone,
         RoomRequest::Directory {
             name: "kim@example.org".into(),
         },
@@ -750,7 +698,7 @@ async fn identities_and_signed_devices_are_published() {
         name,
         identity,
         devices,
-    } = recv_room(&mut room).await
+    } = recv_room(&mut phone).await
     else {
         panic!()
     };
@@ -758,14 +706,14 @@ async fn identities_and_signed_devices_are_published() {
     assert_eq!(identity, Some(secret.identity_info()));
     assert_eq!(devices.len(), 2);
     send_room(
-        &mut room,
+        &mut phone,
         RoomRequest::Directory {
             name: "Nobody".into(),
         },
     )
     .await;
     assert!(matches!(
-        recv_room(&mut room).await,
+        recv_room(&mut phone).await,
         RoomEvent::DirectoryEntry { identity: None, .. }
     ));
 
@@ -797,10 +745,13 @@ async fn identities_and_signed_devices_are_published() {
         },
     )
     .await;
+    // The PC is told, and logged out.
     loop {
-        match next(&mut pc).await {
-            Message::Text(t) if t.contains("keys were changed") => {}
-            Message::Close(_) => break,
+        match tokio::time::timeout(WAIT, pc.inner.next())
+            .await
+            .expect("timed out waiting for the PC to be logged out")
+        {
+            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
             _ => continue,
         }
     }
@@ -962,7 +913,7 @@ async fn notes_wait_in_the_inbox_and_reach_every_device() {
 
     // Kim is offline: the note waits.
     send_room(
-        &mut sam.room,
+        &mut sam.ws,
         RoomRequest::Deliver {
             to: "Kim".into(),
             data: b"sealed invite".to_vec(),
@@ -970,7 +921,7 @@ async fn notes_wait_in_the_inbox_and_reach_every_device() {
     )
     .await;
     assert_eq!(
-        recv_room(&mut sam.room).await,
+        recv_room(&mut sam.ws).await,
         RoomEvent::Delivered { to: "Kim".into() }
     );
     let (mut pc, _) = login_as(&server.url, "Kim", "kim-pc-0001").await;
@@ -988,14 +939,14 @@ async fn notes_wait_in_the_inbox_and_reach_every_device() {
     })
     .await;
     send_room(
-        &mut sam.room,
+        &mut sam.ws,
         RoomRequest::Deliver {
             to: "kim@example.org".into(),
             data: b"second".to_vec(),
         },
     )
     .await;
-    recv_room(&mut sam.room).await;
+    recv_room(&mut sam.ws).await;
     for ws in [&mut pc, &mut phone] {
         let items = wait_for(ws, |m| match m {
             ServerMessage::Inbox { items } => Some(items),
@@ -1013,7 +964,7 @@ async fn notes_wait_in_the_inbox_and_reach_every_device() {
 
     // Nobody to deliver to, or too large.
     send_room(
-        &mut sam.room,
+        &mut sam.ws,
         RoomRequest::Deliver {
             to: "Nobody".into(),
             data: b"x".to_vec(),
@@ -1021,12 +972,12 @@ async fn notes_wait_in_the_inbox_and_reach_every_device() {
     )
     .await;
     assert!(matches!(
-        recv_room(&mut sam.room).await,
+        recv_room(&mut sam.ws).await,
         RoomEvent::Error { .. }
     ));
     let huge = vec![0; heimdall_proto::MAX_NOTE + 1];
     send_room(
-        &mut sam.room,
+        &mut sam.ws,
         RoomRequest::Deliver {
             to: "Kim".into(),
             data: huge,
@@ -1034,75 +985,8 @@ async fn notes_wait_in_the_inbox_and_reach_every_device() {
     )
     .await;
     assert!(
-        matches!(recv_room(&mut sam.room).await, RoomEvent::Error { message } if message.contains("too large"))
+        matches!(recv_room(&mut sam.ws).await, RoomEvent::Error { message } if message.contains("too large"))
     );
-}
-
-// --- passes and room connections ----------------------------------------------
-
-#[tokio::test]
-async fn passes_admit_a_room_connection_once() {
-    let server = start().await;
-    let (mut kim, welcome) = login_as(&server.url, "Kim", "kim-pc-0001").await;
-    let keys = pass_keys(&welcome);
-    assert_eq!(keys.len(), 2, "today's and yesterday's");
-    let mut got = passes(&mut kim, &keys, 3).await;
-    assert_eq!(got.len(), 3);
-
-    let pass = got.remove(0);
-    room_connect(&server.url, &keys, pass.clone()).await;
-
-    let refused = |pass: Pass| {
-        let url = server.url.clone();
-        async move {
-            let (mut ws, _) = connect_async(&url).await.unwrap();
-            send_room(
-                &mut ws,
-                RoomRequest::Hello {
-                    protocol: PROTOCOL_VERSION,
-                },
-            )
-            .await;
-            assert!(matches!(recv_room(&mut ws).await, RoomEvent::Keys { .. }));
-            send_room(&mut ws, RoomRequest::Pass { pass }).await;
-            match tokio::time::timeout(Duration::from_secs(3), ws.next())
-                .await
-                .unwrap()
-            {
-                Some(Ok(Message::Text(t))) => match RoomEvent::from_json(t.as_str()).unwrap() {
-                    RoomEvent::Error { message } => message,
-                    other => panic!("expected an error, got {other:?}"),
-                },
-                other => panic!("expected an error, got {other:?}"),
-            }
-        }
-    };
-    assert!(refused(pass).await.contains("used already"));
-    let mut forged = got.remove(0);
-    forged.output[0] ^= 1;
-    assert!(refused(forged).await.contains("not valid"));
-
-    // A room connection must show a pass before anything else.
-    let (mut ws, _) = connect_async(&server.url).await.unwrap();
-    send_room(
-        &mut ws,
-        RoomRequest::Hello {
-            protocol: PROTOCOL_VERSION,
-        },
-    )
-    .await;
-    recv_room(&mut ws).await;
-    send_room(&mut ws, RoomRequest::Directory { name: "Kim".into() }).await;
-    assert!(
-        matches!(recv_room(&mut ws).await, RoomEvent::Error { message } if message.contains("pass first"))
-    );
-
-    // Too many at once are refused.
-    let request = PassRequest::new(64);
-    let mut blinded = request.blinded.clone();
-    blinded.push(blinded[0].clone());
-    send(&mut kim, ClientMessage::PassRequest { blinded }).await;
-    assert!(matches!(recv(&mut kim).await, ServerMessage::Error { .. }));
 }
 
 #[tokio::test]
@@ -1118,9 +1002,9 @@ async fn rooms_open_only_with_their_key() {
     if let RoomRequest::Open { proof, .. } = &mut stolen {
         *proof = key.prove(&sam.challenge);
     }
-    send_room(&mut kim.room, stolen).await;
+    send_room(&mut kim.ws, stolen).await;
     assert!(
-        matches!(recv_room(&mut kim.room).await, RoomEvent::Error { message } if message.contains("proof"))
+        matches!(recv_room(&mut kim.ws).await, RoomEvent::Error { message } if message.contains("proof"))
     );
     let other = RoomKey::random();
     let squat = RoomRequest::Open {
@@ -1129,13 +1013,13 @@ async fn rooms_open_only_with_their_key() {
         proof: other.prove(&kim.challenge),
         watch: None,
     };
-    send_room(&mut kim.room, squat).await;
+    send_room(&mut kim.ws, squat).await;
     assert!(matches!(
-        recv_room(&mut kim.room).await,
+        recv_room(&mut kim.ws).await,
         RoomEvent::Error { .. }
     ));
     send_room(
-        &mut kim.room,
+        &mut kim.ws,
         RoomRequest::Fetch {
             room: key.id(),
             from_epoch: None,
@@ -1143,26 +1027,26 @@ async fn rooms_open_only_with_their_key() {
     )
     .await;
     assert!(
-        matches!(recv_room(&mut kim.room).await, RoomEvent::Rejected { .. }),
+        matches!(recv_room(&mut kim.ws).await, RoomEvent::Rejected { .. }),
         "not open"
     );
 
     // With the key: in, and the room's others are told only a number.
     let kim_sub = kim.open(&key).await;
     let open = sam.open_request(&key, None);
-    send_room(&mut sam.room, open).await;
+    send_room(&mut sam.ws, open).await;
     let RoomEvent::Opened {
         sub: sam_sub,
         exists: false,
         others,
         ..
-    } = recv_room(&mut sam.room).await
+    } = recv_room(&mut sam.ws).await
     else {
         panic!()
     };
     assert_eq!(others, [kim_sub]);
     assert_eq!(
-        recv_room(&mut kim.room).await,
+        recv_room(&mut kim.ws).await,
         RoomEvent::Joined {
             room: key.id(),
             sub: sam_sub
@@ -1170,9 +1054,9 @@ async fn rooms_open_only_with_their_key() {
     );
 
     // Leaving tells the others.
-    send_room(&mut sam.room, RoomRequest::Leave { room: key.id() }).await;
+    send_room(&mut sam.ws, RoomRequest::Leave { room: key.id() }).await;
     assert_eq!(
-        recv_room(&mut kim.room).await,
+        recv_room(&mut kim.ws).await,
         RoomEvent::Left {
             room: key.id(),
             sub: sam_sub
@@ -1188,10 +1072,10 @@ async fn room_groups_are_kept_in_order() {
     let key = RoomKey::random();
     kim.open(&key).await;
     sam.open(&key).await;
-    recv_room(&mut kim.room).await; // Sam joined
+    recv_room(&mut kim.ws).await; // Sam joined
 
     send_room(
-        &mut kim.room,
+        &mut kim.ws,
         RoomRequest::Fetch {
             room: key.id(),
             from_epoch: None,
@@ -1199,7 +1083,7 @@ async fn room_groups_are_kept_in_order() {
     )
     .await;
     assert_eq!(
-        recv_room(&mut kim.room).await,
+        recv_room(&mut kim.ws).await,
         RoomEvent::State {
             room: key.id(),
             epoch: None,
@@ -1212,17 +1096,17 @@ async fn room_groups_are_kept_in_order() {
         group_info: info.to_vec(),
         closable: true,
     };
-    send_room(&mut kim.room, create(b"info 0")).await;
+    send_room(&mut kim.ws, create(b"info 0")).await;
     assert_eq!(
-        recv_room(&mut kim.room).await,
+        recv_room(&mut kim.ws).await,
         RoomEvent::Accepted {
             room: key.id(),
             epoch: 0
         }
     );
-    send_room(&mut sam.room, create(b"mine")).await;
+    send_room(&mut sam.ws, create(b"mine")).await;
     assert!(
-        matches!(recv_room(&mut sam.room).await, RoomEvent::Rejected { .. }),
+        matches!(recv_room(&mut sam.ws).await, RoomEvent::Rejected { .. }),
         "started once"
     );
 
@@ -1233,31 +1117,31 @@ async fn room_groups_are_kept_in_order() {
         commit: data.to_vec(),
         group_info: [b"info after ".as_slice(), data].concat(),
     };
-    send_room(&mut sam.room, commit(0, b"sam joins")).await;
+    send_room(&mut sam.ws, commit(0, b"sam joins")).await;
     assert_eq!(
-        recv_room(&mut sam.room).await,
+        recv_room(&mut sam.ws).await,
         RoomEvent::Accepted {
             room: key.id(),
             epoch: 1
         }
     );
     assert_eq!(
-        recv_room(&mut kim.room).await,
+        recv_room(&mut kim.ws).await,
         RoomEvent::Committed {
             room: key.id(),
             epoch: 0,
             commit: b"sam joins".to_vec()
         }
     );
-    send_room(&mut kim.room, commit(0, b"late")).await;
+    send_room(&mut kim.ws, commit(0, b"late")).await;
     assert!(matches!(
-        recv_room(&mut kim.room).await,
+        recv_room(&mut kim.ws).await,
         RoomEvent::Rejected { .. }
     ));
 
     // A device that was away catches up from its epoch, or joins afresh.
     send_room(
-        &mut kim.room,
+        &mut kim.ws,
         RoomRequest::Fetch {
             room: key.id(),
             from_epoch: Some(0),
@@ -1265,7 +1149,7 @@ async fn room_groups_are_kept_in_order() {
     )
     .await;
     assert_eq!(
-        recv_room(&mut kim.room).await,
+        recv_room(&mut kim.ws).await,
         RoomEvent::State {
             room: key.id(),
             epoch: Some(1),
@@ -1277,7 +1161,7 @@ async fn room_groups_are_kept_in_order() {
         }
     );
     send_room(
-        &mut kim.room,
+        &mut kim.ws,
         RoomRequest::Fetch {
             room: key.id(),
             from_epoch: None,
@@ -1285,7 +1169,7 @@ async fn room_groups_are_kept_in_order() {
     )
     .await;
     assert_eq!(
-        recv_room(&mut kim.room).await,
+        recv_room(&mut kim.ws).await,
         RoomEvent::State {
             room: key.id(),
             epoch: Some(1),
@@ -1304,13 +1188,13 @@ async fn posts_reach_the_room_or_one_connection() {
     let key = RoomKey::random();
     let kim_sub = kim.open(&key).await;
     let sam_sub = sam.open(&key).await;
-    recv_room(&mut kim.room).await;
+    recv_room(&mut kim.ws).await;
     ana.open(&key).await;
-    recv_room(&mut kim.room).await;
-    recv_room(&mut sam.room).await;
+    recv_room(&mut kim.ws).await;
+    recv_room(&mut sam.ws).await;
 
     send_room(
-        &mut kim.room,
+        &mut kim.ws,
         RoomRequest::Post {
             room: key.id(),
             to: None,
@@ -1318,7 +1202,7 @@ async fn posts_reach_the_room_or_one_connection() {
         },
     )
     .await;
-    for ws in [&mut sam.room, &mut ana.room] {
+    for ws in [&mut sam.ws, &mut ana.ws] {
         assert_eq!(
             recv_room(ws).await,
             RoomEvent::Posted {
@@ -1329,7 +1213,7 @@ async fn posts_reach_the_room_or_one_connection() {
         );
     }
     send_room(
-        &mut kim.room,
+        &mut kim.ws,
         RoomRequest::Post {
             room: key.id(),
             to: Some(sam_sub),
@@ -1338,15 +1222,15 @@ async fn posts_reach_the_room_or_one_connection() {
     )
     .await;
     assert_eq!(
-        recv_room(&mut sam.room).await,
+        recv_room(&mut sam.ws).await,
         RoomEvent::Posted {
             room: key.id(),
             from: kim_sub,
             data: b"just you".to_vec()
         }
     );
-    quiet(&mut ana.room).await;
-    quiet(&mut kim.room).await;
+    quiet(&mut ana.ws).await;
+    quiet(&mut kim.ws).await;
 }
 
 // --- talk -------------------------------------------------------------------
@@ -1360,13 +1244,13 @@ async fn talk_reaches_the_room_one_at_a_time() {
     let key = RoomKey::random();
     let kim_sub = kim.open(&key).await;
     sam.open(&key).await;
-    recv_room(&mut kim.room).await;
+    recv_room(&mut kim.ws).await;
     // Ana is in another room.
     ana.open(&RoomKey::random()).await;
 
     let stream = kim.talk_start(&key, b"sealed: kim").await;
     assert_eq!(
-        recv_room(&mut sam.room).await,
+        recv_room(&mut sam.ws).await,
         RoomEvent::TalkStarted {
             room: key.id(),
             stream,
@@ -1374,10 +1258,10 @@ async fn talk_reaches_the_room_one_at_a_time() {
             note: b"sealed: kim".to_vec()
         }
     );
-    send_frames(&mut kim.room, 3, 5).await;
+    send_frames(&mut kim.ws, 3, 5).await;
     for seq in 0..3 {
         assert_eq!(
-            recv_audio(&mut sam.room).await,
+            recv_audio(&mut sam.ws).await,
             AudioDown {
                 stream,
                 seq,
@@ -1385,11 +1269,11 @@ async fn talk_reaches_the_room_one_at_a_time() {
             }
         );
     }
-    quiet(&mut ana.room).await;
+    quiet(&mut ana.ws).await;
 
     // The floor is taken: Sam hears whose turn it is, sealed.
     send_room(
-        &mut sam.room,
+        &mut sam.ws,
         RoomRequest::TalkStart {
             room: key.id(),
             note: b"sealed: sam".to_vec(),
@@ -1398,16 +1282,16 @@ async fn talk_reaches_the_room_one_at_a_time() {
     )
     .await;
     assert_eq!(
-        recv_room(&mut sam.room).await,
+        recv_room(&mut sam.ws).await,
         RoomEvent::Busy {
             room: key.id(),
             note: b"sealed: kim".to_vec()
         }
     );
 
-    send_room(&mut kim.room, RoomRequest::TalkEnd).await;
+    send_room(&mut kim.ws, RoomRequest::TalkEnd).await;
     assert_eq!(
-        recv_room(&mut sam.room).await,
+        recv_room(&mut sam.ws).await,
         RoomEvent::TalkEnded {
             room: key.id(),
             stream,
@@ -1419,7 +1303,7 @@ async fn talk_reaches_the_room_one_at_a_time() {
     // Talking in a room not opened is refused.
     let elsewhere = RoomKey::random();
     send_room(
-        &mut ana.room,
+        &mut ana.ws,
         RoomRequest::TalkStart {
             room: elsewhere.id(),
             note: vec![],
@@ -1428,7 +1312,7 @@ async fn talk_reaches_the_room_one_at_a_time() {
     )
     .await;
     assert!(matches!(
-        recv_room(&mut ana.room).await,
+        recv_room(&mut ana.ws).await,
         RoomEvent::Error { .. }
     ));
 }
@@ -1446,18 +1330,18 @@ async fn long_turns_are_cut_off() {
     let key = RoomKey::random();
     kim.open(&key).await;
     sam.open(&key).await;
-    recv_room(&mut kim.room).await;
+    recv_room(&mut kim.ws).await;
 
     let stream = kim.talk_start(&key, b"").await;
-    recv_room(&mut sam.room).await; // talk started
+    recv_room(&mut sam.ws).await; // talk started
     let ended = RoomEvent::TalkEnded {
         room: key.id(),
         stream,
         reason: Some("time limit reached".into()),
     };
     // Both the talker and the listener are told.
-    assert_eq!(recv_room(&mut kim.room).await, ended);
-    assert_eq!(recv_room(&mut sam.room).await, ended);
+    assert_eq!(recv_room(&mut kim.ws).await, ended);
+    assert_eq!(recv_room(&mut sam.ws).await, ended);
 }
 
 #[tokio::test]
@@ -1468,13 +1352,13 @@ async fn talker_disconnect_frees_the_floor() {
     let key = RoomKey::random();
     let kim_sub = kim.open(&key).await;
     sam.open(&key).await;
-    recv_room(&mut kim.room).await;
+    recv_room(&mut kim.ws).await;
 
     let stream = kim.talk_start(&key, b"").await;
-    recv_room(&mut sam.room).await; // talk started
+    recv_room(&mut sam.ws).await; // talk started
     drop(kim);
     assert_eq!(
-        recv_room(&mut sam.room).await,
+        recv_room(&mut sam.ws).await,
         RoomEvent::TalkEnded {
             room: key.id(),
             stream,
@@ -1482,7 +1366,7 @@ async fn talker_disconnect_frees_the_floor() {
         }
     );
     assert_eq!(
-        recv_room(&mut sam.room).await,
+        recv_room(&mut sam.ws).await,
         RoomEvent::Left {
             room: key.id(),
             sub: kim_sub
@@ -1502,9 +1386,9 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
     let direct = RoomKey::random();
     kim.open(&direct).await;
     sam.open(&direct).await;
-    recv_room(&mut kim.room).await;
+    recv_room(&mut kim.ws).await;
     send_room(
-        &mut kim.room,
+        &mut kim.ws,
         RoomRequest::Create {
             room: direct.id(),
             group_info: vec![1],
@@ -1512,23 +1396,21 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
         },
     )
     .await;
-    recv_room(&mut kim.room).await;
-    send_room(&mut sam.room, RoomRequest::Close { room: direct.id() }).await;
+    recv_room(&mut kim.ws).await;
+    send_room(&mut sam.ws, RoomRequest::Close { room: direct.id() }).await;
     assert_eq!(
-        recv_room(&mut kim.room).await,
+        recv_room(&mut kim.ws).await,
         RoomEvent::Closed { room: direct.id() }
     );
     assert_eq!(
-        recv_room(&mut sam.room).await,
+        recv_room(&mut sam.ws).await,
         RoomEvent::Closed { room: direct.id() }
     );
     assert_eq!(server.db.room(&direct.id()).await.unwrap(), None);
 
     // Channels: a name in the directory and a room nobody can close.
-    kim.sign_in(&server.url).await;
-    sam.sign_in(&server.url).await;
     send_room(
-        &mut kim.room,
+        &mut kim.ws,
         RoomRequest::ChannelCreate {
             name: "Hiking".into(),
             admin_key: None,
@@ -1536,7 +1418,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
     )
     .await;
     assert_eq!(
-        recv_room(&mut kim.room).await,
+        recv_room(&mut kim.ws).await,
         RoomEvent::Channel {
             query: "Hiking".into(),
             name: Some("Hiking".into()),
@@ -1544,7 +1426,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
         }
     );
     send_room(
-        &mut sam.room,
+        &mut sam.ws,
         RoomRequest::ChannelCreate {
             name: "hiking".into(),
             admin_key: None,
@@ -1552,7 +1434,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
     )
     .await;
     assert_eq!(
-        recv_room(&mut sam.room).await,
+        recv_room(&mut sam.ws).await,
         RoomEvent::Channel {
             query: "hiking".into(),
             name: None,
@@ -1560,14 +1442,14 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
         }
     );
     send_room(
-        &mut sam.room,
+        &mut sam.ws,
         RoomRequest::ChannelFind {
             name: "HIKING".into(),
         },
     )
     .await;
     assert_eq!(
-        recv_room(&mut sam.room).await,
+        recv_room(&mut sam.ws).await,
         RoomEvent::Channel {
             query: "HIKING".into(),
             name: Some("Hiking".into()),
@@ -1578,7 +1460,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
     kim.open(&channel).await;
     // Made closable, a channel's room could be wiped by whoever made it.
     send_room(
-        &mut kim.room,
+        &mut kim.ws,
         RoomRequest::Create {
             room: channel.id(),
             group_info: vec![1],
@@ -1587,11 +1469,11 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
     )
     .await;
     assert!(
-        matches!(recv_room(&mut kim.room).await, RoomEvent::Rejected { reason, .. } if reason.contains("cannot be closable"))
+        matches!(recv_room(&mut kim.ws).await, RoomEvent::Rejected { reason, .. } if reason.contains("cannot be closable"))
     );
     kim.open(&channel).await;
     send_room(
-        &mut kim.room,
+        &mut kim.ws,
         RoomRequest::Create {
             room: channel.id(),
             group_info: vec![1],
@@ -1599,17 +1481,17 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
         },
     )
     .await;
-    recv_room(&mut kim.room).await;
-    send_room(&mut kim.room, RoomRequest::Close { room: channel.id() }).await;
+    recv_room(&mut kim.ws).await;
+    send_room(&mut kim.ws, RoomRequest::Close { room: channel.id() }).await;
     assert!(
-        matches!(recv_room(&mut kim.room).await, RoomEvent::Error { message } if message.contains("cannot be closed"))
+        matches!(recv_room(&mut kim.ws).await, RoomEvent::Error { message } if message.contains("cannot be closed"))
     );
     assert!(server.db.room(&channel.id()).await.unwrap().is_some());
 
     // An admin starts it over: the next member makes a new group.
     assert!(server.db.reset_room(&channel.id()).await.unwrap());
     send_room(
-        &mut kim.room,
+        &mut kim.ws,
         RoomRequest::Fetch {
             room: channel.id(),
             from_epoch: None,
@@ -1617,7 +1499,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
     )
     .await;
     assert!(matches!(
-        recv_room(&mut kim.room).await,
+        recv_room(&mut kim.ws).await,
         RoomEvent::State { epoch: None, .. }
     ));
 }
@@ -1628,28 +1510,26 @@ async fn only_the_channel_admin_key_moderates() {
     let server = start().await;
     let mut kim = connect(&server.url, "Kim").await;
     let mut sam = connect(&server.url, "Sam").await;
-    kim.sign_in(&server.url).await;
-    sam.sign_in(&server.url).await;
     let admin = ChannelAdmin::generate();
     send_room(
-        &mut kim.room,
+        &mut kim.ws,
         RoomRequest::ChannelCreate {
             name: "Hiking".into(),
             admin_key: Some(admin.public()),
         },
     )
     .await;
-    recv_room(&mut kim.room).await;
+    recv_room(&mut kim.ws).await;
     let channel = RoomKey::for_channel("Hiking", "example.org");
     let room = channel.id();
     kim.open(&channel).await;
     let sam_sub = sam.open(&channel).await;
-    recv_room(&mut kim.room).await; // Sam joined
+    recv_room(&mut kim.ws).await; // Sam joined
 
     // Not the admin key: nothing happens.
     let eve = ChannelAdmin::generate();
     send_room(
-        &mut sam.room,
+        &mut sam.ws,
         RoomRequest::Kick {
             room: room.clone(),
             sub: sam_sub,
@@ -1658,7 +1538,7 @@ async fn only_the_channel_admin_key_moderates() {
     )
     .await;
     assert!(
-        matches!(recv_room(&mut sam.room).await, RoomEvent::Error { message } if message.contains("only a channel admin"))
+        matches!(recv_room(&mut sam.ws).await, RoomEvent::Error { message } if message.contains("only a channel admin"))
     );
     let rules = |version| Policy {
         room: room.clone(),
@@ -1667,7 +1547,7 @@ async fn only_the_channel_admin_key_moderates() {
         ..Policy::default()
     };
     send_room(
-        &mut sam.room,
+        &mut sam.ws,
         RoomRequest::SetPolicy {
             room: room.clone(),
             policy: eve.sign_policy(&rules(1)),
@@ -1675,12 +1555,12 @@ async fn only_the_channel_admin_key_moderates() {
     )
     .await;
     assert!(matches!(
-        recv_room(&mut sam.room).await,
+        recv_room(&mut sam.ws).await,
         RoomEvent::Error { .. }
     ));
     // Signed for Kim's connection, it does not work on Sam's.
     send_room(
-        &mut sam.room,
+        &mut sam.ws,
         RoomRequest::Kick {
             room: room.clone(),
             sub: sam_sub,
@@ -1689,13 +1569,13 @@ async fn only_the_channel_admin_key_moderates() {
     )
     .await;
     assert!(matches!(
-        recv_room(&mut sam.room).await,
+        recv_room(&mut sam.ws).await,
         RoomEvent::Error { .. }
     ));
 
     // The admin's rules go to everyone; older ones are refused.
     send_room(
-        &mut kim.room,
+        &mut kim.ws,
         RoomRequest::SetPolicy {
             room: room.clone(),
             policy: admin.sign_policy(&rules(2)),
@@ -1703,12 +1583,12 @@ async fn only_the_channel_admin_key_moderates() {
     )
     .await;
     assert!(matches!(
-        recv_room(&mut sam.room).await,
+        recv_room(&mut sam.ws).await,
         RoomEvent::ChannelChanged { talk_limit: 10, .. }
     ));
-    recv_room(&mut kim.room).await;
+    recv_room(&mut kim.ws).await;
     send_room(
-        &mut kim.room,
+        &mut kim.ws,
         RoomRequest::SetPolicy {
             room: room.clone(),
             policy: admin.sign_policy(&rules(1)),
@@ -1717,7 +1597,7 @@ async fn only_the_channel_admin_key_moderates() {
     .await;
     // An older version gets the channel's current state back, to make the
     // change again on top of.
-    match recv_room(&mut kim.room).await {
+    match recv_room(&mut kim.ws).await {
         RoomEvent::RulesOutdated {
             room: r,
             state,
@@ -1736,7 +1616,7 @@ async fn only_the_channel_admin_key_moderates() {
 
     // The admin puts Sam out.
     send_room(
-        &mut kim.room,
+        &mut kim.ws,
         RoomRequest::Kick {
             room: room.clone(),
             sub: sam_sub,
@@ -1745,7 +1625,7 @@ async fn only_the_channel_admin_key_moderates() {
     )
     .await;
     assert!(matches!(
-        recv_room(&mut sam.room).await,
+        recv_room(&mut sam.ws).await,
         RoomEvent::Kicked { .. }
     ));
 }
@@ -1758,64 +1638,20 @@ async fn channels_keep_banned_accounts_out() {
     let mut ana = connect(&server.url, "Ana").await;
     let admin = ChannelAdmin::generate();
     send_room(
-        &mut kim.room,
+        &mut kim.ws,
         RoomRequest::ChannelCreate {
             name: "Hiking".into(),
             admin_key: Some(admin.public()),
         },
     )
     .await;
-    recv_room(&mut kim.room).await;
+    recv_room(&mut kim.ws).await;
     let channel = RoomKey::for_channel("Hiking", "example.org");
     let room = channel.id();
 
-    // Anonymous, a channel does not open, so nobody gets in unseen.
-    let open = ana.open_request(&channel, None);
-    send_room(&mut ana.room, open).await;
-    assert!(
-        matches!(recv_room(&mut ana.room).await, RoomEvent::Error { message } if message.contains("signed-in"))
-    );
-
-    // A ticket opens one connection, once.
-    send(&mut ana.account, ClientMessage::RoomTicket).await;
-    let ticket = wait_for(&mut ana.account, |m| match m {
-        ServerMessage::RoomTicket { ticket } => Some(ticket),
-        _ => None,
-    })
-    .await;
-    for attempt in 0..2 {
-        let (mut ws, _) = connect_async(&server.url).await.unwrap();
-        send_room(
-            &mut ws,
-            RoomRequest::Hello {
-                protocol: PROTOCOL_VERSION,
-            },
-        )
-        .await;
-        recv_room(&mut ws).await;
-        send_room(
-            &mut ws,
-            RoomRequest::Ticket {
-                ticket: ticket.clone(),
-            },
-        )
-        .await;
-        let event = recv_room(&mut ws).await;
-        if attempt == 0 {
-            assert!(matches!(event, RoomEvent::Ready { .. }), "{event:?}");
-        } else {
-            assert!(
-                matches!(&event, RoomEvent::Error { message } if message.contains("ticket")),
-                "{event:?}"
-            );
-        }
-    }
-
-    kim.sign_in(&server.url).await;
-    ana.sign_in(&server.url).await;
     kim.open(&channel).await;
     ana.open(&channel).await;
-    recv_room(&mut kim.room).await; // Ana joined
+    recv_room(&mut kim.ws).await; // Ana joined
 
     // Banned, Ana is put out at once and cannot come back.
     let rules = |version, banned: &[&str], domains| Policy {
@@ -1826,7 +1662,7 @@ async fn channels_keep_banned_accounts_out() {
         ..Policy::default()
     };
     send_room(
-        &mut kim.room,
+        &mut kim.ws,
         RoomRequest::SetPolicy {
             room: room.clone(),
             policy: admin.sign_policy(&rules(1, &["ANA@example.org"], Domains::Open)),
@@ -1834,30 +1670,30 @@ async fn channels_keep_banned_accounts_out() {
     )
     .await;
     assert!(matches!(
-        recv_room(&mut ana.room).await,
+        recv_room(&mut ana.ws).await,
         RoomEvent::ChannelChanged { .. }
     ));
     assert_eq!(
-        recv_room(&mut ana.room).await,
+        recv_room(&mut ana.ws).await,
         RoomEvent::Banned { room: room.clone() }
     );
     assert!(matches!(
-        recv_room(&mut kim.room).await,
+        recv_room(&mut kim.ws).await,
         RoomEvent::ChannelChanged { .. }
     ));
     assert!(matches!(
-        recv_room(&mut kim.room).await,
+        recv_room(&mut kim.ws).await,
         RoomEvent::Left { .. }
     ));
     let open = ana.open_request(&channel, None);
-    send_room(&mut ana.room, open).await;
+    send_room(&mut ana.ws, open).await;
     assert_eq!(
-        recv_room(&mut ana.room).await,
+        recv_room(&mut ana.ws).await,
         RoomEvent::Banned { room: room.clone() }
     );
     // Nor can she talk or commit there.
     send_room(
-        &mut ana.room,
+        &mut ana.ws,
         RoomRequest::TalkStart {
             room: room.clone(),
             note: vec![1],
@@ -1866,14 +1702,14 @@ async fn channels_keep_banned_accounts_out() {
     )
     .await;
     assert!(matches!(
-        recv_room(&mut ana.room).await,
+        recv_room(&mut ana.ws).await,
         RoomEvent::Error { .. }
     ));
 
     // The ban holds after the admin key is handed on.
     let next = ChannelAdmin::generate();
     send_room(
-        &mut kim.room,
+        &mut kim.ws,
         RoomRequest::SetAdminKey {
             room: room.clone(),
             key: next.public(),
@@ -1881,28 +1717,28 @@ async fn channels_keep_banned_accounts_out() {
         },
     )
     .await;
-    recv_room(&mut kim.room).await;
+    recv_room(&mut kim.ws).await;
     let open = ana.open_request(&channel, None);
-    send_room(&mut ana.room, open).await;
+    send_room(&mut ana.ws, open).await;
     assert_eq!(
-        recv_room(&mut ana.room).await,
+        recv_room(&mut ana.ws).await,
         RoomEvent::Banned { room: room.clone() }
     );
 
     // Unbanned, Ana is back in; servers left out are kept out too.
     send_room(
-        &mut kim.room,
+        &mut kim.ws,
         RoomRequest::SetPolicy {
             room: room.clone(),
             policy: next.sign_policy(&rules(2, &[], Domains::Open)),
         },
     )
     .await;
-    recv_room(&mut kim.room).await;
+    recv_room(&mut kim.ws).await;
     ana.open(&channel).await;
-    recv_room(&mut kim.room).await; // Ana joined
+    recv_room(&mut kim.ws).await; // Ana joined
     send_room(
-        &mut kim.room,
+        &mut kim.ws,
         RoomRequest::SetPolicy {
             room: room.clone(),
             policy: next.sign_policy(&rules(3, &[], Domains::Block(vec!["example.org".into()]))),
@@ -1912,7 +1748,7 @@ async fn channels_keep_banned_accounts_out() {
     // That rules out Kim's own server too: both are put out.
     for person in [&mut kim, &mut ana] {
         loop {
-            match recv_room(&mut person.room).await {
+            match recv_room(&mut person.ws).await {
                 RoomEvent::ChannelChanged { .. } | RoomEvent::Left { .. } => {}
                 event => {
                     assert_eq!(event, RoomEvent::Banned { room: room.clone() });
@@ -1974,7 +1810,7 @@ async fn sleeping_devices_get_encrypted_push() {
     let auth_b64 = URL_SAFE_NO_PAD.encode(auth);
 
     // Kim's phone logs in to stay, subscribes for its inbox, and watches a
-    // room anonymously; then it goes to sleep.
+    // room; then it goes to sleep.
     let (mut phone, welcome) = first_reply(
         &server.url,
         password_login("Kim", Some("Phone"), Some("kim-phone-01")),
@@ -2005,9 +1841,7 @@ async fn sleeping_devices_get_encrypted_push() {
             _ => continue,
         }
     }
-    let keys = pass_keys(&welcome);
-    let pass = passes(&mut phone, &keys, 1).await.remove(0);
-    let (mut phone_room, challenge) = room_connect(&server.url, &keys, pass).await;
+    let challenge = challenge(&mut phone).await;
     let room = RoomKey::random();
     let open = RoomRequest::Open {
         room: room.id(),
@@ -2015,8 +1849,8 @@ async fn sleeping_devices_get_encrypted_push() {
         proof: room.prove(&challenge),
         watch: Some("watch-1".into()),
     };
-    send_room(&mut phone_room, open).await;
-    recv_room(&mut phone_room).await;
+    send_room(&mut phone, open).await;
+    recv_room(&mut phone).await;
     let watch = RoomRequest::Watch {
         room: room.id(),
         watch: "watch-1".into(),
@@ -2024,12 +1858,12 @@ async fn sleeping_devices_get_encrypted_push() {
         p256dh: p256dh.clone(),
         auth: auth_b64.clone(),
     };
-    send_room(&mut phone_room, watch).await;
+    send_room(&mut phone, watch).await;
 
     // Without a device token there is nothing to attach inbox push to.
     let mut sam = connect(&server.url, "Sam").await;
     send(
-        &mut sam.account,
+        &mut sam.ws,
         ClientMessage::PushSubscribe {
             endpoint,
             p256dh: "x".into(),
@@ -2038,14 +1872,14 @@ async fn sleeping_devices_get_encrypted_push() {
     )
     .await;
     assert!(
-        matches!(recv_event(&mut sam.account).await, ServerMessage::Error { message } if message.contains("stay logged in"))
+        matches!(recv_event(&mut sam.ws).await, ServerMessage::Error { message } if message.contains("stay logged in"))
     );
 
     // While the phone listens, talk in its room wakes nobody.
     sam.open(&room).await;
-    recv_room(&mut phone_room).await; // Sam joined
+    recv_room(&mut phone).await; // Sam joined
     sam.talk_start(&room, b"").await;
-    send_room(&mut sam.room, RoomRequest::TalkEnd).await;
+    send_room(&mut sam.ws, RoomRequest::TalkEnd).await;
     assert!(
         tokio::time::timeout(Duration::from_millis(500), pushed.recv())
             .await
@@ -2053,9 +1887,8 @@ async fn sleeping_devices_get_encrypted_push() {
     );
 
     drop(phone);
-    drop(phone_room);
     assert!(matches!(
-        recv_room(&mut sam.room).await,
+        recv_room(&mut sam.ws).await,
         RoomEvent::Left { .. }
     ));
 
@@ -2082,7 +1915,7 @@ async fn sleeping_devices_get_encrypted_push() {
     );
 
     // Again right away: not pushed twice.
-    send_room(&mut sam.room, RoomRequest::TalkEnd).await;
+    send_room(&mut sam.ws, RoomRequest::TalkEnd).await;
     sam.talk_start(&room, b"").await;
     assert!(
         tokio::time::timeout(Duration::from_millis(500), pushed.recv())
@@ -2092,7 +1925,7 @@ async fn sleeping_devices_get_encrypted_push() {
 
     // A note in the inbox wakes the account's subscribed device.
     send_room(
-        &mut sam.room,
+        &mut sam.ws,
         RoomRequest::Deliver {
             to: "Kim".into(),
             data: b"sealed".to_vec(),
@@ -2196,22 +2029,18 @@ async fn talking_again_cuts_off_the_echo() {
     send(&mut kim, ClientMessage::EchoStart).await;
     // Skip the few frames already on their way; the playback then ends.
     loop {
-        match next(&mut kim).await {
-            Message::Binary(_) => continue,
-            Message::Text(t) => match ServerMessage::from_json(t.as_str()).unwrap() {
-                ServerMessage::EchoGranted { .. } => continue,
-                msg => {
-                    assert_eq!(
-                        msg,
-                        ServerMessage::EchoEnded {
-                            stream,
-                            reason: None
-                        }
-                    );
-                    break;
-                }
-            },
-            other => panic!("unexpected {other:?}"),
+        match recv(&mut kim).await {
+            ServerMessage::EchoGranted { .. } => continue,
+            msg => {
+                assert_eq!(
+                    msg,
+                    ServerMessage::EchoEnded {
+                        stream,
+                        reason: None
+                    }
+                );
+                break;
+            }
         }
     }
 }
