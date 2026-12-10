@@ -7,7 +7,7 @@ use heimdall_proto::{
     RoomRequest, ServerMessage,
 };
 use heimdall_server::db::{Db, NewAccount};
-use heimdall_server::{Config, serve};
+use heimdall_server::{Config, serve_with};
 use reqwest::StatusCode;
 use reqwest::redirect::Policy;
 use serde_json::Value;
@@ -38,7 +38,12 @@ async fn start() -> Site {
         domain: "example.org".into(),
         ..Config::default()
     };
-    tokio::spawn(serve(listener, config, db.clone()));
+    tokio::spawn(serve_with(
+        listener,
+        config,
+        db.clone(),
+        Some(heimdall_web::pages(None)),
+    ));
     let http = reqwest::Client::builder()
         .redirect(Policy::none())
         .build()

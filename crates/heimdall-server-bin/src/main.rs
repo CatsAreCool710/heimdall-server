@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 use heimdall_proto::SignupMode;
 use heimdall_server::config::{self, FileConfig};
 use heimdall_server::db::{AuthError, Db, NewAccount};
-use heimdall_server::{SERVER_NAME, history, logging, serve};
+use heimdall_server::{SERVER_NAME, WebPages, history, logging, serve_with};
 
 /// The config file when neither `--config` nor `HEIMDALL_CONFIG` names one.
 /// Packages set `HEIMDALL_DEFAULT_CONFIG` at build time, such as
@@ -58,6 +58,10 @@ enum Command {
     /// Sign-ups: whether they are allowed, and the requests waiting.
     #[command(subcommand)]
     Signups(SignupsCommand),
+    /// Server invitations: codes that let someone sign up from the apps
+    /// even when sign-ups are closed or need approval.
+    #[command(subcommand)]
+    Invite(InviteCommand),
     /// Send an announcement to every user: now to those logged in, at their
     /// next login to the others. It comes from the server, not end-to-end
     /// encrypted.
@@ -84,6 +88,24 @@ enum RoomCommand {
     /// voice turns), by room id. For a channel in the directory, `channel
     /// purge` takes its name; an invite-only channel has only its room id.
     Purge { room: String },
+}
+
+#[derive(Subcommand)]
+enum InviteCommand {
+    /// Make an invitation and show its code and link, this once: only a
+    /// hash of the code is kept.
+    Create {
+        /// How many people it lets in.
+        #[arg(long, default_value_t = 1)]
+        uses: u32,
+        /// Days it lasts; without it, `[invites] days` from the config.
+        #[arg(long)]
+        days: Option<u32>,
+    },
+    /// List the invitations still usable.
+    List,
+    /// Withdraw an invitation, by the number `list` shows.
+    Revoke { id: i64 },
 }
 
 #[derive(Subcommand)]
@@ -189,6 +211,24 @@ async fn main() -> anyhow::Result<()> {
             logging::init_for_commands();
             signups_command(cmd, &open_db(&args.config).await?).await
         }
+        Command::Invite(cmd) => {
+            logging::init_for_commands();
+            let config = FileConfig::load(&args.config)?.runtime();
+            let db = open_db(&args.config).await?;
+            let request = match cmd {
+                InviteCommand::Create { uses, days } => heimdall_proto::InviteRequest::Create {
+                    uses: Some(uses),
+                    days,
+                },
+                InviteCommand::List => heimdall_proto::InviteRequest::List,
+                InviteCommand::Revoke { id } => heimdall_proto::InviteRequest::Revoke { id },
+            };
+            println!(
+                "{}",
+                heimdall_server::accounts::invite_command(&db, &config, request).await?
+            );
+            Ok(())
+        }
         Command::Announce { text } => {
             logging::init_for_commands();
             let keep_days = FileConfig::load(&args.config)?.announcements.keep_days;
@@ -271,14 +311,47 @@ async fn run_server(config_path: &Path) -> anyhow::Result<()> {
         "{SERVER_NAME} listening on ws://{}/ws",
         listener.local_addr()?
     );
+    let web = web_pages(&file.web).await?;
 
     tokio::select! {
-        result = serve(listener, file.runtime(), db) => result,
+        result = serve_with(listener, file.runtime(), db, web) => result,
         _ = shutdown_signal() => {
             tracing::info!("shutting down");
             Ok(())
         }
     }
+}
+
+/// The web pages, as the `[web]` section asks: none, beside the WebSocket,
+/// or on their own listener.
+#[cfg(feature = "web")]
+async fn web_pages(section: &config::WebSection) -> anyhow::Result<Option<WebPages>> {
+    if !section.enabled() {
+        tracing::info!("the web pages are turned off");
+        return Ok(None);
+    }
+    let listener = match section.bind {
+        Some(bind) => {
+            let listener = tokio::net::TcpListener::bind(bind)
+                .await
+                .with_context(|| format!("listening on {bind} for the web pages"))?;
+            tracing::info!("web pages on http://{}/", listener.local_addr()?);
+            Some(listener)
+        }
+        None => None,
+    };
+    Ok(Some(heimdall_web::pages(listener)))
+}
+
+/// This build has no web pages.
+#[cfg(not(feature = "web"))]
+async fn web_pages(section: &config::WebSection) -> anyhow::Result<Option<WebPages>> {
+    if section.enabled == Some(true) {
+        tracing::warn!(
+            "the config turns the web pages on, but this build of the server has none: they are off"
+        );
+    }
+    Ok(None)
 }
 
 fn config_command(cmd: ConfigCommand, path: &Path) -> anyhow::Result<()> {
@@ -310,6 +383,14 @@ fn config_command(cmd: ConfigCommand, path: &Path) -> anyhow::Result<()> {
                 None => println!(
                     "Clients connect to: wss:// plus the host that serves the discovery document"
                 ),
+            }
+            match (c.web.enabled(), c.web.bind) {
+                (false, _) => println!("Web pages: off"),
+                (true, Some(bind)) => println!("Web pages: on {bind}"),
+                (true, None) => println!("Web pages: beside the WebSocket"),
+            }
+            if !cfg!(feature = "web") {
+                println!("This build has no web pages, whatever the config says.");
             }
             println!("Database: {}", c.database.path.display());
             println!("Talk limit: {} seconds", c.talk.max_seconds);

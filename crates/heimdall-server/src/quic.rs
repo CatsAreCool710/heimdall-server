@@ -322,7 +322,7 @@ impl PreLogin {
     /// A place for a new connection from `addr`, or None if there are
     /// too many waiting to log in.
     fn admit(self: &Arc<Self>, addr: &str) -> Option<PreLoginSlot> {
-        let key = crate::web::limit_key(addr);
+        let key = crate::login_limits::limit_key(addr);
         let mut per_address = self.per_address.lock();
         let count = per_address.entry(key.clone()).or_default();
         if *count >= self.most_per_address {

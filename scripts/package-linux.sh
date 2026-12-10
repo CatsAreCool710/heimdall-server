@@ -14,7 +14,7 @@ name=heimdall-server-$version-linux-$(uname -m)
 target=${CARGO_TARGET_DIR:-target}
 
 HEIMDALL_DEFAULT_CONFIG=/etc/heimdall/heimdall.toml \
-    cargo build --locked --release -p heimdall-server
+    cargo build --locked --release -p heimdall-server-bin
 
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT

@@ -7,18 +7,21 @@
 //! and stores no contact lists or channel memberships. See
 //! `docs/privacy.md`.
 
+pub mod accounts;
 mod admin;
 pub mod config;
 pub mod db;
 pub mod history;
 pub mod hub;
 pub mod logging;
-mod oauth;
+mod login_limits;
 mod push;
 mod quic;
 pub mod rooms;
 mod throttle;
-mod web;
+pub mod web_api;
+
+pub use web_api::WebPages;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -140,6 +143,8 @@ pub struct Config {
     pub announcement_days: u32,
     /// The message of the day from the config.
     pub motd: Option<String>,
+    /// Who may make server invitations, and for how long.
+    pub invites: config::InvitesSection,
 }
 
 /// Where and how to take QUIC connections.
@@ -176,6 +181,7 @@ impl Default for Config {
             text_total: config::HistorySection::default().text_total_mb << 20,
             announcement_days: config::AnnouncementsSection::default().keep_days,
             motd: None,
+            invites: config::InvitesSection::default(),
         }
     }
 }
@@ -205,13 +211,19 @@ impl Config {
     }
 }
 
+/// The running server's shared state. Public only so the web pages'
+/// crate can hold it: its fields stay private, and what the pages may do
+/// with it is in [`web_api`].
 #[derive(Clone)]
-pub(crate) struct AppState {
+pub struct AppState {
     hub: Arc<Mutex<Hub>>,
     rooms: Arc<Mutex<Rooms>>,
     db: Db,
     config: Arc<Config>,
-    limits: Arc<web::Limits>,
+    /// Log-in and sign-up attempts per client address.
+    limits: Arc<login_limits::Limits>,
+    /// Whether the web pages are served, for the discovery document.
+    web_login: bool,
     /// Per-account limits on what costs others ([`throttle`]).
     throttle: Arc<throttle::Throttle>,
     push: Option<Arc<push::Push>>,
@@ -228,8 +240,21 @@ pub(crate) struct AppState {
     send_budget: Arc<hub::SendBudget>,
 }
 
-/// Runs the server on an already bound listener until the process stops.
+/// Runs the server on an already bound listener until the process stops,
+/// without web pages.
 pub async fn serve(listener: TcpListener, config: Config, db: Db) -> anyhow::Result<()> {
+    serve_with(listener, config, db, None).await
+}
+
+/// Runs the server on an already bound listener until the process stops,
+/// with the web pages if `web` is given: on that listener, or on their own
+/// if they have one. Without them, their addresses are not found.
+pub async fn serve_with(
+    listener: TcpListener,
+    config: Config,
+    db: Db,
+    web: Option<WebPages>,
+) -> anyhow::Result<()> {
     let config = Arc::new(config);
     let push = if config.push_enabled {
         Some(Arc::new(push::Push::load(&db, &config).await?))
@@ -245,7 +270,8 @@ pub async fn serve(listener: TcpListener, config: Config, db: Db) -> anyhow::Res
         rooms: Arc::new(Mutex::new(Rooms::default())),
         db,
         config: config.clone(),
-        limits: Arc::new(web::Limits::default()),
+        limits: Arc::default(),
+        web_login: web.is_some(),
         throttle: Arc::default(),
         room_locks: Arc::default(),
         announce_now: Arc::default(),
@@ -310,21 +336,34 @@ pub async fn serve(listener: TcpListener, config: Config, db: Db) -> anyhow::Res
         }
     });
 
-    let app = Router::new()
+    let mut app = Router::new()
         .route("/ws", get(ws_handler))
         .route("/.well-known/heimdall", get(well_known))
-        .merge(web::routes())
-        .merge(oauth::routes())
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            web::with_domain,
-        ))
-        .with_state(state);
-    axum::serve(
+        .with_state(state.clone());
+    // The web pages go beside /ws, or on a listener of their own. Where
+    // they are not, their addresses are simply not found.
+    let mut own_listener = None;
+    if let Some(web) = web {
+        let pages = (web.routes)(&state).with_state(state);
+        match web.listener {
+            None => app = app.merge(pages),
+            Some(listener) => own_listener = Some((listener, pages)),
+        }
+    }
+    let main = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await?;
+    );
+    match own_listener {
+        None => main.await?,
+        Some((listener, pages)) => {
+            let pages = axum::serve(
+                listener,
+                pages.into_make_service_with_connect_info::<SocketAddr>(),
+            );
+            tokio::try_join!(main.into_future(), pages.into_future())?;
+        }
+    }
     Ok(())
 }
 
@@ -372,9 +411,12 @@ async fn check_sessions(state: &AppState) -> anyhow::Result<()> {
 
 /// Discovery document. Clients (and, later, other servers) fetch
 /// `https://DOMAIN/.well-known/heimdall` to learn where the server for a
-/// domain lives, so users only need to type their address.
+/// domain lives, so users only need to type their address. `web_login`
+/// says whether the web pages, and with them logging in through the
+/// browser, are there; without them `web` and `oauth` are null.
 async fn well_known(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     let websocket = websocket_url(&state.config, &headers);
+    let web = state.web_login.then(|| web_base(&state.config, &headers));
     axum::Json(serde_json::json!({
         "domain": state.config.domain,
         "websocket": websocket,
@@ -382,18 +424,19 @@ async fn well_known(State(state): State<AppState>, headers: HeaderMap) -> impl I
         "server": SERVER_NAME,
         "signups": state.db.signup_mode().await.unwrap_or_default(),
         "push_key": state.push.as_ref().map(|p| p.public_key().to_string()),
-        "web": web_base(&state.config, &headers),
+        "web": web,
+        "web_login": state.web_login,
         "quic": state.quic.get().map(|q| serde_json::json!({
             "port": q.port,
             "host": state.config.quic.as_ref().and_then(|c| c.host.clone()),
             "cert_sha256": q.cert_sha256,
         })),
-        "oauth": format!("{}/.well-known/oauth-authorization-server", web_base(&state.config, &headers)),
+        "oauth": web.as_ref().map(|base| format!("{base}/.well-known/oauth-authorization-server")),
     }))
 }
 
 /// Where the web pages and the API are: the WebSocket's host, over HTTP(S).
-pub(crate) fn web_base(config: &Config, headers: &HeaderMap) -> String {
+pub fn web_base(config: &Config, headers: &HeaderMap) -> String {
     let ws = websocket_url(config, headers);
     let Ok(mut url) = url::Url::parse(&ws) else {
         return ws;
@@ -411,7 +454,7 @@ pub(crate) fn web_base(config: &Config, headers: &HeaderMap) -> String {
 
 /// Where clients connect: `websocket_url` from the config, or else the
 /// WebSocket on whatever host served this request.
-pub(crate) fn websocket_url(config: &Config, headers: &HeaderMap) -> String {
+pub fn websocket_url(config: &Config, headers: &HeaderMap) -> String {
     match &config.websocket_url {
         Some(url) => url.clone(),
         None => {
@@ -481,7 +524,7 @@ async fn play_echo(
 /// The client's address. Behind a reverse proxy on the same machine the TCP
 /// peer is the proxy itself, so the address nginx passes in `X-Real-IP` is
 /// used instead. The header is only trusted from a loopback peer.
-fn client_addr(peer: SocketAddr, headers: &HeaderMap) -> String {
+pub fn client_addr(peer: SocketAddr, headers: &HeaderMap) -> String {
     if peer.ip().is_loopback()
         && let Some(real) = headers.get("x-real-ip").and_then(|v| v.to_str().ok())
     {
@@ -689,6 +732,7 @@ pub(crate) async fn run_session(
                     let session = Session {
                         conn,
                         user_id,
+                        addr: &addr,
                         name: &name,
                         device_token,
                         key_device: key_device.as_deref(),
@@ -764,6 +808,8 @@ async fn finish(tx: OutTx, mut writer: tokio::task::JoinHandle<()>) {
 pub(crate) struct Session<'a> {
     pub(crate) conn: ConnId,
     pub(crate) user_id: i64,
+    /// The client's address, for the limits on password attempts.
+    pub(crate) addr: &'a str,
     pub(crate) name: &'a str,
     pub(crate) device_token: Option<i64>,
     pub(crate) key_device: Option<&'a str>,
@@ -784,7 +830,8 @@ fn app_may(msg: &ClientMessage) -> bool {
     match msg {
         ClientMessage::Login { .. }
         | ClientMessage::TokenLogin { .. }
-        | ClientMessage::ForgetDevice
+        | ClientMessage::Signup { .. }
+        | ClientMessage::ForgetDevice { device: None }
         | ClientMessage::PushSubscribe { .. }
         | ClientMessage::PushUnsubscribe
         | ClientMessage::EchoStart
@@ -802,7 +849,11 @@ fn app_may(msg: &ClientMessage) -> bool {
         | ClientMessage::LinkStart { .. }
         | ClientMessage::LinkFetch
         | ClientMessage::LinkAnswer { .. }
-        | ClientMessage::SetKeep { .. } => false,
+        | ClientMessage::SetKeep { .. }
+        | ClientMessage::ForgetDevice { device: Some(_) }
+        | ClientMessage::ListDevices
+        | ClientMessage::ChangePassword { .. }
+        | ClientMessage::Invite { .. } => false,
     }
 }
 
@@ -828,6 +879,7 @@ async fn handle_inner(
     let Session {
         conn,
         user_id,
+        addr,
         name,
         device_token,
         key_device,
@@ -1009,7 +1061,46 @@ async fn handle_inner(
             Ok(None) => send(admin::admin_state(state).await?),
             Err(message) => send(error(&message)),
         },
-        ClientMessage::ForgetDevice => {
+        ClientMessage::ForgetDevice { device: Some(id) } if Some(id) != device_token => {
+            if !accounts::forget_device(
+                state,
+                user_id,
+                id,
+                "This device was logged out from another of your devices.",
+            )
+            .await?
+            {
+                send(error("that device was already logged out"));
+            }
+            // Its certificate went with it.
+            send_devices(state, user_id).await?;
+            let devices = accounts::devices(db, user_id, device_token).await?;
+            send(ServerMessage::DeviceList { devices });
+        }
+        ClientMessage::ListDevices => {
+            let devices = accounts::devices(db, user_id, device_token).await?;
+            send(ServerMessage::DeviceList { devices });
+        }
+        ClientMessage::ChangePassword { old, new } => {
+            let Some(account) = db.account_by_id(user_id).await? else {
+                return Ok(send(error("this account is gone")));
+            };
+            let this = accounts::ThisConnection { conn, device_token };
+            match accounts::change_password(state, addr, &account, Some(this), &old, &new).await {
+                Ok(device_token) => send(ServerMessage::PasswordChanged { device_token }),
+                Err(accounts::PasswordError::Internal(e)) => return Err(e),
+                Err(e) => send(error(&e.to_string())),
+            }
+        }
+        ClientMessage::Invite { request } => {
+            let admin = may_admin && db.account_by_id(user_id).await?.is_some_and(|a| a.admin);
+            let who = accounts::Inviter { user_id, admin };
+            match accounts::invite(state, who, request).await? {
+                Ok(answer) => send(answer),
+                Err(message) => send(error(&message)),
+            }
+        }
+        ClientMessage::ForgetDevice { .. } => {
             if let Some(id) = key_device {
                 db.forget_device(id, user_id).await?;
                 send_devices(state, user_id).await?;
@@ -1027,9 +1118,9 @@ async fn handle_inner(
                 }),
             }
         }
-        ClientMessage::Login { .. } | ClientMessage::TokenLogin { .. } => {
-            send(error("already logged in"))
-        }
+        ClientMessage::Login { .. }
+        | ClientMessage::TokenLogin { .. }
+        | ClientMessage::Signup { .. } => send(error("already logged in")),
     }
     Ok(())
 }
@@ -1089,7 +1180,8 @@ struct LoggedIn {
     first_party: bool,
 }
 
-/// Checks `Login` or `TokenLogin`. Returns the session, or `None` after
+/// Checks `Login` or `TokenLogin`, or makes the account a `Signup` asks
+/// for and logs it in. Returns the session, or `None` after
 /// sending the client an error.
 async fn login(state: &AppState, first: ClientMessage, tx: &OutTx, addr: &str) -> Option<LoggedIn> {
     let reject = |message: String| {
@@ -1102,6 +1194,11 @@ async fn login(state: &AppState, first: ClientMessage, tx: &OutTx, addr: &str) -
             ..
         }
         | ClientMessage::TokenLogin {
+            protocol,
+            key_device,
+            ..
+        }
+        | ClientMessage::Signup {
             protocol,
             key_device,
             ..
@@ -1172,6 +1269,48 @@ async fn login(state: &AppState, first: ClientMessage, tx: &OutTx, addr: &str) -
                             state.throttle.login_failed(&username);
                             tracing::warn!(addr = state.config.log_addr(addr, true), user = ?username.trim(), "failed login");
                             tokio::time::sleep(LOGIN_FAILURE_DELAY).await;
+                        }
+                        reject(e.to_string());
+                        return None;
+                    }
+                }
+            }
+            ClientMessage::Signup {
+                username,
+                password,
+                invite,
+                note,
+                device,
+                ..
+            } => {
+                let asked = accounts::Signup {
+                    username: &username,
+                    password: &password,
+                    note: &note,
+                    invite: invite.as_deref(),
+                };
+                match accounts::signup(state, addr, &asked).await {
+                    Ok(accounts::Signed::Active(account)) => (account, device, None),
+                    Ok(accounts::Signed::Pending(account)) => {
+                        let address = format!("{}@{}", account.username, state.config.domain);
+                        let _ = tx.send(Outbound::Text(
+                            ServerMessage::SignupPending { address }.to_json(),
+                        ));
+                        return None;
+                    }
+                    Err(e) => {
+                        match &e {
+                            accounts::SignupError::Internal(inner) => {
+                                tracing::error!("sign-up error: {inner:#}")
+                            }
+                            accounts::SignupError::TooMany => {
+                                tracing::warn!(
+                                    addr = state.config.log_addr(addr, true),
+                                    "too many sign-ups"
+                                );
+                                tokio::time::sleep(LOGIN_FAILURE_DELAY).await;
+                            }
+                            _ => {}
                         }
                         reject(e.to_string());
                         return None;

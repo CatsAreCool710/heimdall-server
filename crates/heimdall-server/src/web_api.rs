@@ -1,0 +1,92 @@
+//! What the web pages may use of the running server.
+//!
+//! The pages and the OAuth endpoints live in their own crate,
+//! `heimdall-web`, so a server can be built without them. That crate
+//! depends on this one and reaches the server only through what is here
+//! (and the public [`crate::db`] and [`crate::Config`]). Keep it small:
+//! anything added here is something the web pages can do to the server.
+
+use axum::Router;
+use heimdall_proto::AdminRequest;
+use tokio::net::TcpListener;
+
+use crate::db::Db;
+use crate::{AppState, Config, admin, history};
+
+pub use crate::admin::describe as describe_signups;
+pub use crate::{client_addr, web_base, websocket_url};
+
+/// The web pages to serve alongside the relay, for [`crate::serve_with`].
+pub struct WebPages {
+    /// Builds the pages' routes, given the server's state.
+    pub routes: fn(&AppState) -> Router<AppState>,
+    /// A listener of their own; `None` serves them on the main listener,
+    /// beside `/ws`.
+    pub listener: Option<TcpListener>,
+}
+
+impl AppState {
+    /// The database.
+    pub fn db(&self) -> &Db {
+        &self.db
+    }
+
+    /// The server's settings.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Counts one log-in or sign-up attempt from client address `addr`;
+    /// false when that address is trying too often.
+    pub fn allow_attempt(&self, addr: &str) -> bool {
+        self.limits.allow(addr)
+    }
+
+    /// Whether logins to this account are paused after too many wrong
+    /// passwords.
+    pub fn login_locked(&self, username: &str) -> bool {
+        self.throttle.login_locked(username)
+    }
+
+    /// Counts a wrong password for this account.
+    pub fn login_failed(&self, username: &str) {
+        self.throttle.login_failed(username);
+    }
+
+    /// Ends every connection of this account, telling it why.
+    pub fn kick_account(&self, username: &str, message: &str) {
+        self.hub.lock().kick(username, message);
+    }
+
+    /// Ends the connections of one device of this account, telling it why.
+    pub fn kick_device(&self, user_id: i64, device: i64, message: &str) {
+        self.hub.lock().kick_device(user_id, device, message);
+    }
+
+    /// Carries out an admin request for account `actor_id`, as the app's
+    /// admin screen does. Returns a line for the admin on success, or an
+    /// error to show them. After a change, call
+    /// [`AppState::broadcast_admin_state`].
+    pub async fn admin_apply(
+        &self,
+        actor_id: i64,
+        request: AdminRequest,
+    ) -> Result<Option<String>, String> {
+        admin::apply(self, actor_id, request).await
+    }
+
+    /// Sends the current admin state to every admin who is online.
+    pub async fn broadcast_admin_state(&self) {
+        admin::broadcast_state(self).await;
+    }
+
+    /// Tells online admins that someone asked for an account.
+    pub async fn announce_signup(&self, name: &str) {
+        admin::announce_signup(self, name).await;
+    }
+
+    /// The message of the day now in force.
+    pub async fn current_motd(&self) -> anyhow::Result<Option<String>> {
+        history::current_motd(self).await
+    }
+}

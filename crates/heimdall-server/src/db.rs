@@ -21,7 +21,9 @@ use sqlx::sqlite::{
 pub const MIN_PASSWORD_CHARS: usize = 8;
 pub const MAX_PASSWORD_CHARS: usize = 256;
 
+mod accounts;
 mod messages;
+pub use accounts::NewInvite;
 pub use messages::{Kind, NewTurn, StoredTurn, Window};
 
 /// The schema, as sqlx migrations in `migrations/`, built into the program.
@@ -346,6 +348,8 @@ pub enum AuthError {
     Invalid(String),
     #[error("the server is busy; try again in a moment")]
     Busy,
+    #[error("that invitation is not valid: it was used up, withdrawn or has expired")]
+    BadInvite,
     #[error("too many failed logins for this name; wait a quarter of an hour and try again")]
     Locked,
     #[error("server error")]
@@ -437,6 +441,21 @@ impl Db {
         password: &str,
         kind: NewAccount,
     ) -> Result<Account, AuthError> {
+        self.create_account_invited(username, password, kind, None)
+            .await
+    }
+
+    /// [`Db::create_account`], using up one use of the server invitation
+    /// with code `invite` if one is given: the account is only made if the
+    /// invitation is still good, and the invitation only used if the
+    /// account is made.
+    pub async fn create_account_invited(
+        &self,
+        username: &str,
+        password: &str,
+        kind: NewAccount,
+        invite: Option<&str>,
+    ) -> Result<Account, AuthError> {
         let username = heimdall_proto::validate_name(username).map_err(AuthError::Invalid)?;
         if heimdall_proto::is_echo(&username) {
             return Err(AuthError::Invalid(format!(
@@ -449,14 +468,32 @@ impl Db {
             NewAccount::Active { admin } => (admin, false, String::new()),
             NewAccount::Pending { note } => (false, true, note.chars().take(500).collect()),
         };
+        let mut tx = self.pool.begin().await.map_err(anyhow::Error::from)?;
+        if let Some(code) = invite {
+            let used: Option<i64> = sqlx::query_scalar(
+                "UPDATE invites SET uses_left = uses_left - 1, used = used + 1
+                  WHERE hash = ? AND uses_left > 0 AND expires_at > unixepoch() RETURNING id",
+            )
+            .bind(token_hash(code.trim()))
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(anyhow::Error::from)?;
+            if used.is_none() {
+                return Err(AuthError::BadInvite);
+            }
+        }
         let result = sqlx::query("INSERT INTO users (username, password_hash, admin, pending, signup_note) VALUES (?, ?, ?, ?, ?)")
             .bind(&username)
             .bind(&hash)
             .bind(admin as i64)
             .bind(pending as i64)
             .bind(note)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await;
+        let result = match result {
+            Ok(done) => tx.commit().await.map(|()| done),
+            Err(e) => Err(e),
+        };
         match result {
             Ok(done) => Ok(Account {
                 id: done.last_insert_rowid(),

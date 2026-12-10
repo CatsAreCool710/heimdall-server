@@ -30,6 +30,10 @@ pub struct FileConfig {
     pub history: HistorySection,
     #[serde(default)]
     pub announcements: AnnouncementsSection,
+    #[serde(default)]
+    pub invites: InvitesSection,
+    #[serde(default)]
+    pub web: WebSection,
 }
 
 /// How much of conversations' history the server keeps, at most: sealed
@@ -83,6 +87,53 @@ pub struct AnnouncementsSection {
 impl Default for AnnouncementsSection {
     fn default() -> Self {
         AnnouncementsSection { keep_days: 7 }
+    }
+}
+
+/// Server invitations: codes that let someone sign up from the apps even
+/// when sign-ups are closed or need approval. Admins may always make them.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct InvitesSection {
+    /// Let every account, not only admins, invite people: one person per
+    /// invitation.
+    pub members: bool,
+    /// Days an invitation lasts unless its maker says otherwise; the most
+    /// a member's may last.
+    pub days: u32,
+    /// Invitations one member (not an admin) may have waiting at once.
+    pub per_member: u32,
+}
+
+impl Default for InvitesSection {
+    fn default() -> Self {
+        InvitesSection {
+            members: false,
+            days: 7,
+            per_member: 5,
+        }
+    }
+}
+
+/// The web pages: sign-up, log-in, the account and admin pages, and the
+/// OAuth endpoints apps use to log in through the browser.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct WebSection {
+    /// Serve them. Off, accounts are made from the apps or with
+    /// `heimdall-server user add`, and apps cannot log in through the
+    /// browser. A server built without the web pages ignores this.
+    pub enabled: Option<bool>,
+    /// Serve them on this address of their own instead of beside the
+    /// WebSocket on `server.bind`. `/ws` and `/.well-known/heimdall` stay
+    /// on `server.bind`.
+    pub bind: Option<SocketAddr>,
+}
+
+impl WebSection {
+    /// Whether the web pages are wanted: unless turned off, they are.
+    pub fn enabled(&self) -> bool {
+        self.enabled.unwrap_or(true)
     }
 }
 
@@ -451,6 +502,20 @@ impl FileConfig {
         if config.announcements.keep_days == 0 || config.announcements.keep_days > 365 {
             bail!("announcements.keep_days must be between 1 and 365");
         }
+        if config.invites.days == 0 || config.invites.days > heimdall_proto::MAX_INVITE_DAYS {
+            bail!(
+                "invites.days must be between 1 and {}",
+                heimdall_proto::MAX_INVITE_DAYS
+            );
+        }
+        if config.invites.per_member > 1000 {
+            bail!("invites.per_member can be at most 1000");
+        }
+        if config.web.bind == Some(config.server.bind) {
+            bail!(
+                "web.bind is the same as server.bind: leave web.bind out to serve the web pages there"
+            );
+        }
         Ok(config)
     }
 
@@ -479,6 +544,7 @@ impl FileConfig {
             voice_total: self.history.voice_total_mb.saturating_mul(1 << 20),
             text_total: self.history.text_total_mb.saturating_mul(1 << 20),
             announcement_days: self.announcements.keep_days,
+            invites: self.invites.clone(),
             motd: self.server.motd.clone().filter(|m| !m.trim().is_empty()),
         }
     }
@@ -540,9 +606,29 @@ voice_total_mb = 1024
 # Megabytes all stored text messages may take; the oldest go first.
 text_total_mb = 1024
 
+[invites]
+# Server invitations let someone sign up from the apps even when sign-ups
+# are closed or need approval. Admins may always make them; with
+# members = true every account may, one person per invitation.
+members = false
+# Days an invitation lasts unless its maker says otherwise.
+days = 7
+# Invitations one member may have waiting at once.
+per_member = 5
+
 [announcements]
 # Days an announcement from the admins waits for those not logged in.
 keep_days = 7
+
+[web]
+# The web pages: sign-up, log-in, the account and admin pages, and the
+# OAuth endpoints the apps use to log in through the browser. Turned off,
+# accounts are made from the apps or with `heimdall-server user add`, and
+# the apps cannot log in through the browser.
+enabled = true
+# Serve them on an address of their own instead of beside the WebSocket.
+# /ws and /.well-known/heimdall stay on server.bind; point nginx at both.
+# bind = "127.0.0.1:{web_port}"
 
 [logging]
 # A level (error, warn, info, debug, trace) or a filter such as
@@ -596,6 +682,7 @@ bind = "[::]:{port}"
 # push_burst = {push_burst}
 "#,
         port = heimdall_proto::DEFAULT_PORT,
+        web_port = heimdall_proto::DEFAULT_PORT + 1,
         max = heimdall_proto::MAX_TALK_SECONDS,
         connections = crate::MAX_CONNECTIONS,
         rooms = crate::rooms::MAX_OPEN_ROOMS,
@@ -710,6 +797,30 @@ websocket_url = \"https://a.org/ws\"
             FileConfig::parse("[server]\ndomain = \"a.org\"\n[logging]\nformat = \"xml\"\n")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn web_pages_are_on_unless_turned_off() {
+        let c = FileConfig::parse(&sample("example.org")).unwrap();
+        assert!(c.web.enabled());
+        assert_eq!(c.web.bind, None);
+        let c = FileConfig::parse("[server]\ndomain = \"example.org\"\n").unwrap();
+        assert!(c.web.enabled());
+        assert_eq!(c.web.enabled, None, "not set, so not asked for");
+        let c = FileConfig::parse(
+            "[server]\ndomain = \"example.org\"\n[web]\nenabled = false\nbind = \"127.0.0.1:7374\"\n",
+        )
+        .unwrap();
+        assert!(!c.web.enabled());
+        assert_eq!(c.web.bind, Some("127.0.0.1:7374".parse().unwrap()));
+        // Their own address cannot be the main one.
+        assert!(
+            FileConfig::parse(
+                "[server]\ndomain = \"a.org\"\nbind = \"127.0.0.1:7373\"\n[web]\nbind = \"127.0.0.1:7373\"\n"
+            )
+            .is_err()
+        );
+        assert!(FileConfig::parse("[server]\ndomain = \"a.org\"\n[web]\nport = 1\n").is_err());
     }
 
     #[test]

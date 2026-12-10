@@ -6,7 +6,13 @@ host yourself that cannot hear what is said. Early version.
 
 ## Layout
 
-- `crates/heimdall-server`: the server. Built for Linux; also runs on Windows.
+- `crates/heimdall-server`: the server itself, as a library: the relay,
+  accounts, the database and the discovery document. Built for Linux; also
+  runs on Windows.
+- `crates/heimdall-web`: the web pages and OAuth for apps (see Web pages).
+  It uses the server library through the small `web_api` module there.
+- `crates/heimdall-server-bin`: the `heimdall-server` program, with the
+  web pages unless built without them.
 - `protocol/`: the wire protocol and encryption shared with the clients, a
   git submodule (the heimdall-protocol repository). How the encryption
   works is in `protocol/docs/encryption.md`, what the server can and cannot
@@ -31,10 +37,12 @@ compiler. On Arch: `pacman -S rust git base-devel`; on Debian or Ubuntu:
 `apt install cargo git build-essential pkg-config`.
 
 ```
-cargo build --release -p heimdall-server
+cargo build --release -p heimdall-server-bin
 ```
 
-The program is `target/release/heimdall-server`.
+The program is `target/release/heimdall-server`. For a server with no web
+pages at all, not even in the program, add `--no-default-features` (see
+Web pages).
 
 ## Installing
 
@@ -115,7 +123,8 @@ builds look in `/etc/heimdall/heimdall.toml` when neither is given (set
 values are errors, not silently ignored.
 
 The server speaks plain HTTP on `127.0.0.1:7373`: the WebSocket at `/ws`,
-the discovery document, and the web pages. Put nginx in front for TLS:
+the discovery document, and the web pages (unless they have their own
+address or are off: see Web pages). Put nginx in front for TLS:
 `packaging/nginx.conf` shows the server on its own host plus the one
 location the users' domain needs for discovery. QUIC listens on UDP 7373
 of every address, IPv6 and IPv4 (`[::]:7373`), by default, directly (see
@@ -127,10 +136,34 @@ Admins choose who may get an account, from the admin web page, the app's
 Admin menu, or the command line:
 
 - **Closed** (the default): only admins make accounts, with `user add`.
-- **By approval**: anyone may ask on the sign-up page, with a note to the
-  admins. Online admins hear about each request at once; the account works
-  once an admin approves it.
+- **By approval**: anyone may ask, on the sign-up page or from the apps,
+  with a note to the admins. Online admins hear about each request at
+  once; the account works once an admin approves it.
 - **Open**: anyone may sign up.
+
+Signing up works from the apps too, over the same connection they log in
+on, with the same rules as the web page (name and password checks, the
+sign-up limit per address), so a server can run with its web pages off.
+People change their password from the apps (their other devices are
+logged out; the one they are on stays), list the devices that stay logged
+in as them and log out any of them.
+
+**Server invitations** let someone sign up even when sign-ups are closed
+or need approval: the account works at once. An admin makes one from the
+apps (`server invite create` in the terminal clients, Invite someone to
+this server in the desktop app) or with `heimdall-server invite create`;
+it shows a code and a `heimdall://invite?...` link, once, to pass on. The
+server keeps only a hash of the code, with how many people it still lets
+in and when it ends. Admins choose how many people and days (up to 1000
+and 365); members may make invitations for one person only if the config
+allows it:
+
+```toml
+[invites]
+members = false   # whether members, not only admins, may invite
+days = 7          # how long members' invitations last, and admins' by default
+per_member = 5    # how many a member may have waiting at once
+```
 
 Admins manage accounts and nothing else, by design: approving and turning
 away sign-ups, disabling and enabling accounts (which logs them out
@@ -148,6 +181,31 @@ reader:
   code, for phones later), see and log out the devices that stay logged in,
   change your password (which logs out everything else), log out.
 - `/admin`: the sign-up setting, waiting requests, accounts.
+
+They are on by default. The `[web]` section of the config changes that:
+
+```
+[web]
+enabled = true
+# bind = "127.0.0.1:7374"
+```
+
+- `enabled = false` turns them off, OAuth for apps included: their
+  addresses are not found. Accounts are then made from the apps or with
+  `heimdall-server user add`, and apps cannot log in through the browser.
+- `bind` serves them, and the OAuth endpoints, on an address of their own
+  instead of beside the WebSocket. `/ws` and `/.well-known/heimdall` stay
+  on `server.bind`, which then answers "not found" for the web pages;
+  point nginx's other locations at the new address.
+
+The discovery document says which: `web_login` is `true` when the pages
+are served, and `false` when they are not, with `web` and `oauth` left
+empty (null), so apps can leave out logging in through the browser. With
+the pages on their own address, `web` still names the WebSocket's host
+over HTTPS: nginx in front serves both there.
+
+A server built with `--no-default-features` has no web code at all and
+ignores `[web]`, saying so in its log if the config turns the pages on.
 
 Security: random 256-bit session tokens stored only as hashes, in a
 `__Host-` cookie that is `Secure`, `HttpOnly` and `SameSite=Strict`; a CSRF
@@ -371,6 +429,9 @@ These work whether the server is running or not:
   admin rights given or taken show up in them.
 - `signups list`, `signups close`, `signups require-approval`,
   `signups open`, `signups approve NAME`, `signups reject NAME`.
+- `invite create [--uses N] [--days N]` shows a new invitation's code and
+  link, this once; `invite list` the ones still usable; `invite revoke
+  ID` withdraws one.
 - `channel list`: names only, and how many invite-only channels there
   are; `channel delete NAME` (with its stored history); `channel reset
   NAME` starts a broken or taken-over channel's conversation over, and
@@ -492,6 +553,9 @@ cargo test --workspace
 The tests start a real server on a free port with an in-memory database
 and talk to it as the apps do, using the protocol's encryption crate to act
 as real clients. The admin commands are tested by running the built binary.
+The web pages' tests are in `crates/heimdall-web`. To check the server
+builds without them: `cargo clippy -p heimdall-server-bin
+--no-default-features`.
 
 ## Not done yet
 

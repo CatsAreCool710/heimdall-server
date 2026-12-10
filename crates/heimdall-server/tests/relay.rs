@@ -585,7 +585,7 @@ async fn devices_stay_logged_in_until_forgotten() {
     assert_eq!(server.db.devices(kim.id).await.unwrap().len(), 1);
 
     // Logging out for good revokes it.
-    send(&mut again, ClientMessage::ForgetDevice).await;
+    send(&mut again, ClientMessage::ForgetDevice { device: None }).await;
     loop {
         match recv(&mut again).await {
             ServerMessage::Notice { message } if message.contains("logged out") => break,
@@ -2376,8 +2376,8 @@ async fn discovery_document() {
     assert_eq!(doc["websocket"], "wss://ptt.example.org/ws");
     assert_eq!(doc["protocol"], PROTOCOL_VERSION);
     assert_eq!(doc["signups"], "closed");
-
-    assert!(http_get(&server, "/", "x").await.contains("Heimdall"));
+    // These tests serve no web pages: heimdall-web's tests cover them.
+    assert_eq!(doc["web_login"], false);
 }
 
 #[tokio::test]
@@ -3877,4 +3877,526 @@ async fn channels_move_between_public_and_invite_only() {
     );
     assert_eq!(server.db.moved_room(&private.id()).await.unwrap(), None);
     assert!(server.db.room(&private.id()).await.unwrap().is_none());
+}
+
+// --- accounts from the apps ---------------------------------------------
+
+fn signup(name: &str, password: &str, invite: Option<&str>) -> ClientMessage {
+    ClientMessage::Signup {
+        username: name.into(),
+        password: password.into(),
+        protocol: PROTOCOL_VERSION,
+        invite: invite.map(Into::into),
+        note: "a friend of Kim".into(),
+        device: Some("Phone".into()),
+        key_device: Some("new-device-1".into()),
+    }
+}
+
+/// Waits for the server to close a connection, with what it said last.
+async fn closed(ws: &mut Ws) -> Vec<ServerMessage> {
+    let mut said = Vec::new();
+    let done = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match ws.inner.next().await {
+                Some(Ok(Message::Text(t))) => {
+                    said.push(ServerMessage::from_json(t.as_str()).unwrap());
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await;
+    assert!(done.is_ok(), "the connection stayed open");
+    said
+}
+
+async fn set_signups(server: &Server, mode: SignupMode) {
+    server.db.set_signup_mode(mode).await.unwrap();
+}
+
+#[tokio::test]
+async fn sign_up_from_the_app_follows_the_sign_up_setting() {
+    let server = start().await;
+    // Closed by default.
+    let (_, reply) = first_reply(&server.url, signup("Lee", PASSWORD, None)).await;
+    assert!(
+        matches!(&reply, ServerMessage::Error { message } if message.contains("closed")),
+        "{reply:?}"
+    );
+    assert!(server.db.find_user("Lee").await.unwrap().is_none());
+
+    // Open: in at once, staying logged in.
+    set_signups(&server, SignupMode::Open).await;
+    let (_, reply) = first_reply(&server.url, signup("Lee", PASSWORD, None)).await;
+    let ServerMessage::Welcome {
+        name,
+        address,
+        device_token: Some(token),
+        ..
+    } = reply
+    else {
+        panic!("expected a welcome, got {reply:?}")
+    };
+    assert_eq!(
+        (name.as_str(), address.as_str()),
+        ("Lee", "Lee@example.org")
+    );
+    assert!(matches!(
+        first_reply(&server.url, token_login(&token, None)).await.1,
+        ServerMessage::Welcome { .. }
+    ));
+    // The same rules as the web form.
+    for (name, password, word) in [
+        ("lee", PASSWORD, "taken"),
+        ("Short", "short", "8 characters"),
+        ("Echo", PASSWORD, "reserved"),
+        ("x@other.net", PASSWORD, "another server"),
+    ] {
+        let (_, reply) = first_reply(&server.url, signup(name, password, None)).await;
+        assert!(
+            matches!(&reply, ServerMessage::Error { message } if message.contains(word)),
+            "{name}: {reply:?}"
+        );
+    }
+
+    // Approval: made, but waiting, and the connection closes.
+    set_signups(&server, SignupMode::Approval).await;
+    let (mut ws, reply) = first_reply(&server.url, signup("May", PASSWORD, None)).await;
+    assert_eq!(
+        reply,
+        ServerMessage::SignupPending {
+            address: "May@example.org".into()
+        }
+    );
+    closed(&mut ws).await;
+    let pending = server.db.pending_signups().await.unwrap();
+    assert_eq!(pending[0].name, "May");
+    assert_eq!(pending[0].note, "a friend of Kim");
+    let (_, reply) = first_reply(&server.url, password_login("May", None, None)).await;
+    assert!(matches!(reply, ServerMessage::Error { message } if message.contains("approve")));
+}
+
+#[tokio::test]
+async fn invitations_let_people_in_once_until_they_expire() {
+    let server = start().await;
+    server.db.set_admin("Kim", true).await.unwrap();
+    let mut kim = login(&server.url, "Kim").await;
+    send(
+        &mut kim,
+        ClientMessage::Invite {
+            request: heimdall_proto::InviteRequest::Create {
+                uses: None,
+                days: None,
+            },
+        },
+    )
+    .await;
+    let (invite, code, link) = wait_for(&mut kim, |m| match m {
+        ServerMessage::InviteCreated { invite, code, link } => Some((invite, code, link)),
+        _ => None,
+    })
+    .await;
+    assert_eq!((invite.uses_left, invite.used), (1, 0));
+    assert_eq!(invite.by.as_deref(), Some("Kim"));
+    let parsed: heimdall_proto::InviteLink = link.parse().unwrap();
+    assert_eq!(
+        (parsed.domain.as_str(), parsed.code.as_str()),
+        ("example.org", code.as_str())
+    );
+
+    // Only a hash is kept.
+    use sha2::Digest;
+    let hashes = server.db.invite_hashes().await.unwrap();
+    assert_eq!(hashes, vec![sha2::Sha256::digest(code.as_bytes()).to_vec()]);
+    assert!(!hashes[0].windows(code.len()).any(|w| w == code.as_bytes()));
+
+    // Sign-ups are closed, but the invitation lets one person in, once.
+    let (_, reply) = first_reply(&server.url, signup("Lee", PASSWORD, Some(&code))).await;
+    assert!(
+        matches!(reply, ServerMessage::Welcome { ref name, .. } if name == "Lee"),
+        "{reply:?}"
+    );
+    let (_, reply) = first_reply(&server.url, signup("Max", PASSWORD, Some(&code))).await;
+    assert!(
+        matches!(&reply, ServerMessage::Error { message } if message.contains("invitation is not valid")),
+        "{reply:?}"
+    );
+    assert!(server.db.find_user("Max").await.unwrap().is_none());
+
+    // A name already taken does not use the invitation up.
+    let two = server.db.create_invite(None, 1, 7).await.unwrap();
+    let (_, reply) = first_reply(&server.url, signup("Sam", PASSWORD, Some(&two.code))).await;
+    assert!(matches!(&reply, ServerMessage::Error { message } if message.contains("taken")));
+    // With approval needed, an invitation still lets them in at once.
+    set_signups(&server, SignupMode::Approval).await;
+    let (_, reply) = first_reply(&server.url, signup("Max", PASSWORD, Some(&two.code))).await;
+    assert!(matches!(reply, ServerMessage::Welcome { .. }), "{reply:?}");
+
+    // An expired one does nothing.
+    let old = server.db.create_invite(None, 5, 0).await.unwrap();
+    let (_, reply) = first_reply(&server.url, signup("Ola", PASSWORD, Some(&old.code))).await;
+    assert!(matches!(&reply, ServerMessage::Error { message } if message.contains("expired")));
+    // A made-up one neither.
+    let (_, reply) = first_reply(
+        &server.url,
+        signup("Ola", PASSWORD, Some("AAAAAAAAAAAAAAAAAAAAAA")),
+    )
+    .await;
+    assert!(matches!(reply, ServerMessage::Error { .. }));
+    assert!(server.db.find_user("Ola").await.unwrap().is_none());
+
+    // Used-up and expired invitations are not listed; withdrawn ones go.
+    let three = server.db.create_invite(None, 2, 7).await.unwrap();
+    send(
+        &mut kim,
+        ClientMessage::Invite {
+            request: heimdall_proto::InviteRequest::List,
+        },
+    )
+    .await;
+    let listed = wait_for(&mut kim, |m| match m {
+        ServerMessage::Invites { invites } => Some(invites),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        listed.iter().map(|i| i.id).collect::<Vec<_>>(),
+        vec![three.info.id]
+    );
+    send(
+        &mut kim,
+        ClientMessage::Invite {
+            request: heimdall_proto::InviteRequest::Revoke { id: three.info.id },
+        },
+    )
+    .await;
+    let listed = wait_for(&mut kim, |m| match m {
+        ServerMessage::Invites { invites } => Some(invites),
+        _ => None,
+    })
+    .await;
+    assert!(listed.is_empty());
+    let (_, reply) = first_reply(&server.url, signup("Ola", PASSWORD, Some(&three.code))).await;
+    assert!(matches!(reply, ServerMessage::Error { .. }));
+}
+
+async fn invite(ws: &mut Ws, request: heimdall_proto::InviteRequest) -> ServerMessage {
+    send(ws, ClientMessage::Invite { request }).await;
+    loop {
+        match recv_event(ws).await {
+            ServerMessage::AdminState { .. } => continue,
+            other => return other,
+        }
+    }
+}
+
+#[tokio::test]
+async fn members_invite_only_if_the_server_lets_them() {
+    use heimdall_proto::InviteRequest::{Create, List, Revoke};
+    let one = || Create {
+        uses: None,
+        days: None,
+    };
+    let server = start().await;
+    let mut sam = login(&server.url, "Sam").await;
+    let reply = invite(&mut sam, one()).await;
+    assert!(
+        matches!(&reply, ServerMessage::Error { message } if message.contains("admins")),
+        "{reply:?}"
+    );
+
+    let mut config = Config {
+        domain: "example.org".into(),
+        websocket_url: Some("wss://ptt.example.org/ws".into()),
+        ..Config::default()
+    };
+    config.invites.members = true;
+    config.invites.per_member = 2;
+    let server = start_with(config.clone()).await;
+    server.db.set_admin("Kim", true).await.unwrap();
+    let mut sam = login(&server.url, "Sam").await;
+    let reply = invite(
+        &mut sam,
+        Create {
+            uses: Some(3),
+            days: None,
+        },
+    )
+    .await;
+    assert!(
+        matches!(&reply, ServerMessage::Error { message } if message.contains("one person")),
+        "{reply:?}"
+    );
+    let reply = invite(
+        &mut sam,
+        Create {
+            uses: None,
+            days: Some(30),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&reply, ServerMessage::Error { message } if message.contains("7 days")),
+        "{reply:?}"
+    );
+    let ServerMessage::InviteCreated {
+        invite: mine, link, ..
+    } = invite(&mut sam, one()).await
+    else {
+        panic!()
+    };
+    // The link says where to connect when the config does.
+    let parsed: heimdall_proto::InviteLink = link.parse().unwrap();
+    assert_eq!(parsed.server.as_deref(), Some("wss://ptt.example.org/ws"));
+    assert!(matches!(
+        invite(&mut sam, one()).await,
+        ServerMessage::InviteCreated { .. }
+    ));
+    let reply = invite(&mut sam, one()).await;
+    assert!(
+        matches!(&reply, ServerMessage::Error { message } if message.contains("withdraw")),
+        "{reply:?}"
+    );
+
+    // Admins see and withdraw everyone's; members only their own.
+    let mut kim = login(&server.url, "Kim").await;
+    let ServerMessage::InviteCreated { invite: kims, .. } = invite(
+        &mut kim,
+        Create {
+            uses: Some(10),
+            days: Some(30),
+        },
+    )
+    .await
+    else {
+        panic!()
+    };
+    let ServerMessage::Invites { invites } = invite(&mut kim, List).await else {
+        panic!()
+    };
+    assert_eq!(invites.len(), 3);
+    let ServerMessage::Invites { invites } = invite(&mut sam, List).await else {
+        panic!()
+    };
+    assert_eq!(invites.len(), 2);
+    assert!(invites.iter().all(|i| i.by.as_deref() == Some("Sam")));
+    let reply = invite(&mut sam, Revoke { id: kims.id }).await;
+    assert!(matches!(reply, ServerMessage::Error { .. }));
+    let ServerMessage::Invites { invites } = invite(&mut kim, Revoke { id: mine.id }).await else {
+        panic!()
+    };
+    assert_eq!(invites.len(), 2);
+
+    // The command line makes them too, with no maker.
+    let runtime = config;
+    let text = heimdall_server::accounts::invite_command(
+        &server.db,
+        &runtime,
+        Create {
+            uses: Some(2),
+            days: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        text.contains("heimdall://invite?domain=example.org"),
+        "{text}"
+    );
+    let text = heimdall_server::accounts::invite_command(&server.db, &runtime, List)
+        .await
+        .unwrap();
+    assert!(
+        text.contains("made by the command line") && text.contains("made by Kim"),
+        "{text}"
+    );
+    assert!(
+        heimdall_server::accounts::invite_command(&server.db, &runtime, Revoke { id: 999 })
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn changing_the_password_keeps_this_device_and_logs_out_the_others() {
+    // Logged-in connections are checked often, to see this one pass.
+    let server = start_with(Config {
+        domain: "example.org".into(),
+        session_check: Duration::from_millis(100),
+        ..Config::default()
+    })
+    .await;
+    let (mut here, reply) = first_reply(
+        &server.url,
+        password_login("Kim", Some("Laptop"), Some("kim-laptop")),
+    )
+    .await;
+    let ServerMessage::Welcome {
+        device_token: Some(old_token),
+        ..
+    } = reply
+    else {
+        panic!("{reply:?}")
+    };
+    let (mut phone, _) = first_reply(
+        &server.url,
+        password_login("Kim", Some("Phone"), Some("kim-phone")),
+    )
+    .await;
+    let mut other = login(&server.url, "Kim").await;
+    let kim = server.db.find_user("Kim").await.unwrap().unwrap();
+    let laptop_id = server
+        .db
+        .devices(kim.id)
+        .await
+        .unwrap()
+        .iter()
+        .find(|d| d.label == "Laptop")
+        .unwrap()
+        .id;
+
+    let change = |old: &str, new: &str| ClientMessage::ChangePassword {
+        old: old.into(),
+        new: new.into(),
+    };
+    send(&mut here, change("wrong password", "a new password")).await;
+    assert!(
+        matches!(recv_event(&mut here).await, ServerMessage::Error { message } if message.contains("not right"))
+    );
+    send(&mut here, change(PASSWORD, "short")).await;
+    assert!(
+        matches!(recv_event(&mut here).await, ServerMessage::Error { message } if message.contains("8 characters"))
+    );
+
+    send(&mut here, change(PASSWORD, "a new password")).await;
+    let new_token = wait_for(&mut here, |m| match m {
+        ServerMessage::PasswordChanged { device_token } => Some(device_token),
+        _ => None,
+    })
+    .await
+    .expect("a new token for this device");
+    assert_ne!(new_token, old_token);
+    // The others are out, at once.
+    assert!(ended(&mut phone).await.contains("password was changed"));
+    assert!(ended(&mut other).await.contains("password was changed"));
+    // This connection carries on, as the same device.
+    send(&mut here, ClientMessage::ListDevices).await;
+    let devices = wait_for(&mut here, |m| match m {
+        ServerMessage::DeviceList { devices } => Some(devices),
+        _ => None,
+    })
+    .await;
+    assert_eq!(devices.len(), 1);
+    assert!(devices[0].this_device && devices[0].id == laptop_id && devices[0].name == "Laptop");
+    // Even past the server's next checks of logged-in connections.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    send(&mut here, ClientMessage::ListDevices).await;
+    wait_for(&mut here, |m| {
+        matches!(m, ServerMessage::DeviceList { .. }).then_some(())
+    })
+    .await;
+
+    // Old secrets no longer work; new ones do.
+    let (_, reply) = first_reply(&server.url, token_login(&old_token, None)).await;
+    assert!(matches!(reply, ServerMessage::Error { .. }));
+    let (_, reply) = first_reply(&server.url, password_login("Kim", None, None)).await;
+    assert!(matches!(reply, ServerMessage::Error { .. }));
+    let (_, reply) = first_reply(&server.url, token_login(&new_token, None)).await;
+    assert!(matches!(reply, ServerMessage::Welcome { .. }), "{reply:?}");
+    let new_login = ClientMessage::Login {
+        username: "Kim".into(),
+        password: "a new password".into(),
+        protocol: PROTOCOL_VERSION,
+        device: None,
+        key_device: None,
+    };
+    assert!(matches!(
+        first_reply(&server.url, new_login).await.1,
+        ServerMessage::Welcome { .. }
+    ));
+}
+
+#[tokio::test]
+async fn devices_are_listed_and_forgotten_from_another() {
+    let server = start().await;
+    let (mut laptop, _) = first_reply(
+        &server.url,
+        password_login("Kim", Some("Laptop"), Some("kim-laptop")),
+    )
+    .await;
+    let (mut phone, reply) = first_reply(
+        &server.url,
+        password_login("Kim", Some("Phone"), Some("kim-phone")),
+    )
+    .await;
+    let ServerMessage::Welcome {
+        device_token: Some(phone_token),
+        ..
+    } = reply
+    else {
+        panic!()
+    };
+    send(&mut laptop, ClientMessage::ListDevices).await;
+    let devices = wait_for(&mut laptop, |m| match m {
+        ServerMessage::DeviceList { devices } => Some(devices),
+        _ => None,
+    })
+    .await;
+    assert_eq!(devices.len(), 2);
+    // Newest first, and this one marked.
+    assert_eq!(devices[0].name, "Phone");
+    assert!(!devices[0].this_device && devices[1].this_device);
+
+    send(
+        &mut laptop,
+        ClientMessage::ForgetDevice {
+            device: Some(devices[0].id),
+        },
+    )
+    .await;
+    let left = wait_for(&mut laptop, |m| match m {
+        ServerMessage::DeviceList { devices } => Some(devices),
+        _ => None,
+    })
+    .await;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].name, "Laptop");
+    let said = closed(&mut phone).await;
+    assert!(said.iter().any(|m| matches!(m, ServerMessage::Notice { message } if message.contains("another of your devices"))), "{said:?}");
+    let (_, reply) = first_reply(&server.url, token_login(&phone_token, None)).await;
+    assert!(matches!(reply, ServerMessage::Error { .. }));
+    // Someone else's device, or one gone already, is not found.
+    let sam = server.db.find_user("Sam").await.unwrap().unwrap();
+    let sams = server
+        .db
+        .issue_token(sam.id, TokenKind::Device, "Sam's")
+        .await
+        .unwrap();
+    let sams_id = server
+        .db
+        .use_token(&sams, TokenKind::Device)
+        .await
+        .unwrap()
+        .unwrap()
+        .token_id;
+    send(
+        &mut laptop,
+        ClientMessage::ForgetDevice {
+            device: Some(sams_id),
+        },
+    )
+    .await;
+    assert!(
+        matches!(recv_event(&mut laptop).await, ServerMessage::Error { message } if message.contains("already"))
+    );
+    assert!(
+        server
+            .db
+            .use_token(&sams, TokenKind::Device)
+            .await
+            .unwrap()
+            .is_some()
+    );
 }

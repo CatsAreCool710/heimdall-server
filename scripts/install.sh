@@ -21,7 +21,7 @@ if [ -f Cargo.toml ]; then
     if [ ! -f protocol/Cargo.toml ]; then
         git submodule update --init
     fi
-    HEIMDALL_DEFAULT_CONFIG=/etc/heimdall/heimdall.toml cargo build --locked --release -p heimdall-server
+    HEIMDALL_DEFAULT_CONFIG=/etc/heimdall/heimdall.toml cargo build --locked --release -p heimdall-server-bin
     bin=${CARGO_TARGET_DIR:-target}/release/heimdall-server
 else
     # A release archive: the server is built already.

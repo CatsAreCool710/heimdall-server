@@ -441,6 +441,14 @@ impl Hub {
         true
     }
 
+    /// Moves a connection on to the account's new auth generation, after
+    /// it changed the password itself: it stays logged in.
+    pub fn set_auth_generation(&mut self, conn: ConnId, generation: i64) {
+        if let Some(user) = self.users.get_mut(&conn) {
+            user.auth_generation = generation;
+        }
+    }
+
     /// Ends one connection, telling it why.
     pub fn kick_conn(&mut self, conn: ConnId, message: &str) {
         self.send(

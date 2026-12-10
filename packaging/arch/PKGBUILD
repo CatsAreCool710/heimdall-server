@@ -41,13 +41,13 @@ build() {
     cd "$_root"
     export CARGO_TARGET_DIR="$srcdir/target"
     export HEIMDALL_DEFAULT_CONFIG=/etc/heimdall/heimdall.toml
-    cargo build --frozen --release -p heimdall-server
+    cargo build --frozen --release -p heimdall-server-bin
 }
 
 check() {
     cd "$_root"
     export CARGO_TARGET_DIR="$srcdir/target"
-    cargo test --frozen --release -p heimdall-server
+    cargo test --frozen --release --workspace
 }
 
 package() {

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/heimdall-server"]
+members = ["crates/heimdall-server", "crates/heimdall-server-bin", "crates/heimdall-web"]
 # The protocol submodule is its own workspace.
 exclude = ["protocol"]
 

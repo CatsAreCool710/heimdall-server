@@ -16,7 +16,7 @@
 //! None of this reaches conversations: those are end-to-end encrypted, and
 //! an app with a token is not one of the person's devices. It cannot be
 //! linked as one, nor change the account's keys, devices or vault (see
-//! `app_may` in the crate root).
+//! `app_may` in heimdall-server's crate root).
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -49,9 +49,11 @@ use oxide_auth_axum::{OAuthRequest, OAuthResponse, WebError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::db::{DEVICE_SECONDS, Db, OAuthClient, TokenKind, TokenUse};
+use heimdall_server::AppState;
+use heimdall_server::db::{DEVICE_SECONDS, Db, OAuthClient, TokenKind, TokenUse};
+use heimdall_server::web_api::{client_addr, web_base};
+
 use crate::web::{self, csrf_field, page};
-use crate::{AppState, client_addr, web_base};
 
 /// What apps may ask for.
 pub(crate) const SCOPES: [&str; 3] = ["read", "talk", "admin"];
@@ -268,7 +270,7 @@ impl Authorizer for Store<'_> {
             }
             grant.scope = kept.join(" ").parse().map_err(|_| ())?;
         }
-        let code = crate::db::new_secret();
+        let code = heimdall_server::db::new_secret();
         let json = serde_json::to_string(&StoredGrant::of(&grant)).map_err(|_| ())?;
         let until = grant
             .until
@@ -502,7 +504,7 @@ impl Endpoint<OAuthRequest> for Server<'_> {
 // --- handlers ------------------------------------------------------------------
 
 async fn metadata(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let base = web_base(&state.config, &headers);
+    let base = web_base(state.config(), &headers);
     api(axum::Json(json!({
         "issuer": base,
         "authorization_endpoint": format!("{base}/oauth/authorize"),
@@ -633,7 +635,7 @@ async fn register(
     body: Bytes,
 ) -> Response {
     let addr = client_addr(peer, &headers);
-    if !state.limits.allow(&addr) {
+    if !state.allow_attempt(&addr) {
         return api_error(
             StatusCode::TOO_MANY_REQUESTS,
             "slow_down",
@@ -685,7 +687,7 @@ async fn register(
     }
     let confidential = app.token_endpoint_auth_method != "none";
     match state
-        .db
+        .db()
         .register_client(name, website, &uris, &scopes, confidential)
         .await
     {
@@ -744,7 +746,7 @@ async fn authorize(
         .and_then(|q| q.unique_value("client_id"))
         .map(|c| c.into_owned())
         .unwrap_or_default();
-    let client = match state.db.oauth_client(&client_id).await {
+    let client = match state.db().oauth_client(&client_id).await {
         Ok(c) => c,
         Err(e) => return web::internal(e),
     };
@@ -757,7 +759,7 @@ async fn authorize(
         action,
         answered,
     };
-    let server = Server::new(&state.db, Some(consent));
+    let server = Server::new(state.db(), Some(consent));
     let result = match AuthorizationFlow::prepare(server) {
         Ok(mut flow) => flow.execute(request).await,
         Err(e) => Err(e),
@@ -836,14 +838,14 @@ async fn token(
     request: OAuthRequest,
 ) -> Response {
     let addr = client_addr(peer, &headers);
-    if !state.limits.allow(&addr) {
+    if !state.allow_attempt(&addr) {
         return api_error(
             StatusCode::TOO_MANY_REQUESTS,
             "slow_down",
             "too many requests; wait a minute",
         );
     }
-    let server = Server::new(&state.db, None);
+    let server = Server::new(state.db(), None);
     let result = match AccessTokenFlow::prepare(server) {
         Ok(mut flow) => {
             // Mastodon apps send their secret in the form.
@@ -884,7 +886,7 @@ async fn revoke(State(state): State<AppState>, headers: HeaderMap, body: Bytes) 
             "token is missing",
         );
     };
-    let store = Store { db: &state.db };
+    let store = Store { db: state.db() };
     if store
         .check(&client_id, secret.as_deref().map(str::as_bytes))
         .await
@@ -896,13 +898,10 @@ async fn revoke(State(state): State<AppState>, headers: HeaderMap, body: Bytes) 
             "unknown app or wrong secret",
         );
     }
-    match state.db.revoke_app_token(&client_id, token).await {
+    match state.db().revoke_app_token(&client_id, token).await {
         // Its connections end with it.
         Ok(Some((user_id, token_id))) => {
-            state
-                .hub
-                .lock()
-                .kick_device(user_id, token_id, "This app was logged out.")
+            state.kick_device(user_id, token_id, "This app was logged out.")
         }
         Ok(None) => {}
         Err(e) => tracing::error!("revoking an OAuth token: {e:#}"),
@@ -950,14 +949,14 @@ async fn verify_credentials(State(state): State<AppState>, headers: HeaderMap) -
     else {
         return unauthorized();
     };
-    match state.db.use_token(token.trim(), TokenKind::Device).await {
+    match state.db().use_token(token.trim(), TokenKind::Device).await {
         Ok(Some(found)) if found.allows("read") => {
             let a = &found.account;
             api(axum::Json(json!({
                 "id": a.id.to_string(),
                 "username": a.username,
                 "acct": a.username,
-                "address": format!("{}@{}", a.username, state.config.domain),
+                "address": format!("{}@{}", a.username, state.config().domain),
                 "admin": a.admin && found.allows("admin"),
             })))
         }

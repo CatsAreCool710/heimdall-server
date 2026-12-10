@@ -154,3 +154,29 @@ fn bad_config_is_reported() {
     let err = fails(&config, &["config", "check"]);
     assert!(err.contains("bnid"), "{err}");
 }
+
+#[test]
+fn invitations_from_the_command_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("heimdall.toml");
+    ok(
+        &config,
+        &["config", "init", "--domain", "example.org"],
+        None,
+    );
+    let made = ok(
+        &config,
+        &["invite", "create", "--uses", "2", "--days", "3"],
+        None,
+    );
+    assert!(made.contains("Invitation 1 lets 2 people"), "{made}");
+    assert!(
+        made.contains("heimdall://invite?domain=example.org"),
+        "{made}"
+    );
+    let listed = ok(&config, &["invite", "list"], None);
+    assert!(listed.contains("made by the command line"), "{listed}");
+    ok(&config, &["invite", "revoke", "1"], None);
+    assert!(!ok(&config, &["invite", "list"], None).contains("made by the command line"));
+    assert!(fails(&config, &["invite", "revoke", "1"]).contains("no invitation"));
+}

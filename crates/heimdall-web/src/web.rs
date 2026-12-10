@@ -15,7 +15,6 @@
 //!   other session and device.
 
 use std::net::SocketAddr;
-use std::num::NonZeroU32;
 
 use axum::Router;
 use axum::extract::{ConnectInfo, Form, Request, State};
@@ -25,77 +24,15 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 use axum_extra::extract::CookieJar;
 use axum_extra::extract::cookie::{Cookie, SameSite};
-use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use heimdall_proto::{AdminRequest, SignupMode};
 use maud::{DOCTYPE, Markup, PreEscaped, html};
 use serde::Deserialize;
 
-use crate::db::{AuthError, NewAccount, TokenKind, TokenUse};
-use crate::{AppState, SERVER_NAME, admin, client_addr};
+use heimdall_server::db::{AuthError, NewAccount, TokenKind, TokenUse};
+use heimdall_server::web_api::{client_addr, describe_signups, websocket_url};
+use heimdall_server::{AppState, SERVER_NAME};
 
 const COOKIE: &str = "__Host-heimdall";
-
-/// Log-in and sign-up attempts allowed per client address.
-pub(crate) struct Limits {
-    forms: DefaultKeyedRateLimiter<String>,
-    /// Per IPv6 /48, a site's usual allocation, so one with thousands of
-    /// /64s to pick from cannot multiply the limit above.
-    sites: DefaultKeyedRateLimiter<String>,
-}
-
-impl Default for Limits {
-    fn default() -> Self {
-        // A burst of 10, then one every 6 seconds.
-        let quota = Quota::per_minute(NonZeroU32::new(10).unwrap());
-        // A burst of 30, then one every 2 seconds, for a whole site.
-        let site = Quota::per_minute(NonZeroU32::new(30).unwrap());
-        Limits {
-            forms: RateLimiter::keyed(quota),
-            sites: RateLimiter::keyed(site),
-        }
-    }
-}
-
-impl Limits {
-    pub(crate) fn allow(&self, addr: &str) -> bool {
-        // The narrower limit first: a refusal there uses up nothing else.
-        self.forms.check_key(&limit_key(addr)).is_ok()
-            && site_key(addr).is_none_or(|site| self.sites.check_key(&site).is_ok())
-    }
-
-    pub(crate) fn tidy(&self) {
-        self.forms.retain_recent();
-        self.sites.retain_recent();
-    }
-}
-
-/// The IPv6 /48 an address is in; None for IPv4.
-fn site_key(addr: &str) -> Option<String> {
-    match addr.trim().parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V6(v6)) if v6.to_ipv4_mapped().is_none() => {
-            ipnet::Ipv6Net::new(v6, 48)
-                .ok()
-                .map(|net| net.trunc().to_string())
-        }
-        _ => None,
-    }
-}
-
-/// Whose attempts an address counts toward. One IPv6 host usually has a
-/// whole /64 to pick addresses from, so those count as one.
-pub(crate) fn limit_key(addr: &str) -> String {
-    match addr.trim().parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
-            Some(v4) => v4.to_string(),
-            None => {
-                let s = v6.segments();
-                format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
-            }
-        },
-        Ok(ip) => ip.to_string(),
-        Err(_) => addr.to_string(),
-    }
-}
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
@@ -178,7 +115,7 @@ pub(crate) async fn with_domain(
     let path = request.uri().path().to_string();
     DOMAIN
         .scope(
-            state.config.domain.clone(),
+            state.config().domain.clone(),
             PATH.scope(path, next.run(request)),
         )
         .await
@@ -388,7 +325,7 @@ pub(crate) fn same_site(headers: &HeaderMap) -> bool {
 
 pub(crate) async fn session(state: &AppState, jar: &CookieJar) -> Option<TokenUse> {
     let token = jar.get(COOKIE)?.value().to_string();
-    match state.db.use_token(&token, TokenKind::Web).await {
+    match state.db().use_token(&token, TokenKind::Web).await {
         Ok(found) => found,
         Err(e) => {
             tracing::error!("reading a web session: {e:#}");
@@ -443,8 +380,8 @@ pub(crate) fn internal(e: anyhow::Error) -> Response {
 
 async fn home(State(state): State<AppState>, jar: CookieJar) -> Response {
     let s = session(&state, &jar).await;
-    let mode = state.db.signup_mode().await.unwrap_or_default();
-    let domain = &state.config.domain;
+    let mode = state.db().signup_mode().await.unwrap_or_default();
+    let domain = &state.config().domain;
     page(
         &format!("Heimdall for {domain}"),
         s.as_ref(),
@@ -480,7 +417,7 @@ struct SignupForm {
 }
 
 fn signup_form(state: &AppState, mode: SignupMode, name: &str, note: &str, f: Flash) -> Markup {
-    let domain = &state.config.domain;
+    let domain = &state.config().domain;
     let title = if mode == SignupMode::Approval {
         "Ask for an account"
     } else {
@@ -534,7 +471,7 @@ fn signup_form(state: &AppState, mode: SignupMode, name: &str, note: &str, f: Fl
 }
 
 async fn signup_page(State(state): State<AppState>) -> Response {
-    let mode = state.db.signup_mode().await.unwrap_or_default();
+    let mode = state.db().signup_mode().await.unwrap_or_default();
     signup_form(&state, mode, "", "", Flash::None).into_response()
 }
 
@@ -548,10 +485,10 @@ async fn signup(
         return forbidden();
     }
     let addr = client_addr(peer, &headers);
-    if !state.limits.allow(&addr) {
+    if !state.allow_attempt(&addr) {
         return slow_down();
     }
-    let mode = match state.db.signup_mode().await {
+    let mode = match state.db().signup_mode().await {
         Ok(mode) => mode,
         Err(e) => return internal(e),
     };
@@ -565,7 +502,7 @@ async fn signup(
             "The two passwords are different.".into(),
         ));
     }
-    let name = match state.config.local_name(&form.username) {
+    let name = match state.config().local_name(&form.username) {
         Ok(name) => name,
         Err(problem) => return again(Flash::Field("username", problem)),
     };
@@ -575,7 +512,7 @@ async fn signup(
         },
         _ => NewAccount::Active { admin: false },
     };
-    let account = match state.db.create_account(&name, &form.password, kind).await {
+    let account = match state.db().create_account(&name, &form.password, kind).await {
         Ok(account) => account,
         Err(AuthError::Internal(e)) => return internal(e),
         Err(e) => {
@@ -590,10 +527,10 @@ async fn signup(
             return again(Flash::Field(field, capitalize(&text)));
         }
     };
-    let address = format!("{}@{}", account.username, state.config.domain);
+    let address = format!("{}@{}", account.username, state.config().domain);
     if mode == SignupMode::Approval {
-        tracing::info!(user = %account.username, addr = state.config.log_addr(&addr, false), "sign-up request");
-        admin::announce_signup(&state, &account.username).await;
+        tracing::info!(user = %account.username, addr = state.config().log_addr(&addr, false), "sign-up request");
+        state.announce_signup(&account.username).await;
         page(
             "Request sent",
             None,
@@ -604,7 +541,7 @@ async fn signup(
         )
         .into_response()
     } else {
-        tracing::info!(user = %account.username, addr = state.config.log_addr(&addr, false), "new account");
+        tracing::info!(user = %account.username, addr = state.config().log_addr(&addr, false), "new account");
         page(
             "Account created",
             None,
@@ -715,10 +652,10 @@ async fn login(
         return forbidden();
     }
     let addr = client_addr(peer, &headers);
-    if !state.limits.allow(&addr) {
+    if !state.allow_attempt(&addr) {
         return slow_down();
     }
-    let name = match state.config.local_name(&form.username) {
+    let name = match state.config().local_name(&form.username) {
         Ok(name) => name,
         Err(problem) => {
             return login_form(
@@ -729,8 +666,8 @@ async fn login(
             .into_response();
         }
     };
-    if state.throttle.login_locked(&name) {
-        tracing::warn!(addr = state.config.log_addr(&addr, true), user = ?name.trim(), "web login for a locked name");
+    if state.login_locked(&name) {
+        tracing::warn!(addr = state.config().log_addr(&addr, true), user = ?name.trim(), "web login for a locked name");
         return login_form(
             &form.username,
             &form.next,
@@ -738,13 +675,13 @@ async fn login(
         )
         .into_response();
     }
-    let account = match state.db.verify(&name, &form.password).await {
+    let account = match state.db().verify(&name, &form.password).await {
         Ok(account) => account,
         Err(AuthError::Internal(e)) => return internal(e),
         Err(e) => {
             if matches!(e, AuthError::BadCredentials) {
-                state.throttle.login_failed(&name);
-                tracing::warn!(addr = state.config.log_addr(&addr, true), user = ?name.trim(), "failed web login");
+                state.login_failed(&name);
+                tracing::warn!(addr = state.config().log_addr(&addr, true), user = ?name.trim(), "failed web login");
             }
             return login_form(
                 &form.username,
@@ -755,14 +692,14 @@ async fn login(
         }
     };
     let token = match state
-        .db
+        .db()
         .issue_token(account.id, TokenKind::Web, "Browser")
         .await
     {
         Ok(token) => token,
         Err(e) => return internal(e),
     };
-    tracing::info!(user = %account.username, addr = state.config.log_addr(&addr, false), "web login");
+    tracing::info!(user = %account.username, addr = state.config().log_addr(&addr, false), "web login");
     (
         jar.add(session_cookie(token)),
         Redirect::to(after_login(&form.next)),
@@ -785,7 +722,7 @@ async fn logout(
         Ok(s) => s,
         Err(response) => return response,
     };
-    if let Err(e) = state.db.revoke_token(s.token_id).await {
+    if let Err(e) = state.db().revoke_token(s.token_id).await {
         return internal(e);
     }
     let gone = Cookie::build((COOKIE, ""))
@@ -818,11 +755,11 @@ async fn account(State(state): State<AppState>, jar: CookieJar) -> Response {
 }
 
 async fn account_page(state: &AppState, s: &TokenUse, f: Flash) -> Response {
-    let devices = match state.db.devices(s.account.id).await {
+    let devices = match state.db().devices(s.account.id).await {
         Ok(d) => d,
         Err(e) => return internal(e),
     };
-    let address = format!("{}@{}", s.account.username, state.config.domain);
+    let address = format!("{}@{}", s.account.username, state.config().domain);
     page(
         "Your account",
         Some(s),
@@ -910,7 +847,7 @@ async fn account_page(state: &AppState, s: &TokenUse, f: Flash) -> Response {
 
 /// Where clients connect, as in the discovery document.
 fn websocket(state: &AppState, headers: &HeaderMap) -> String {
-    crate::websocket_url(&state.config, headers)
+    websocket_url(state.config(), headers)
 }
 
 async fn make_link(
@@ -924,14 +861,14 @@ async fn make_link(
         Err(response) => return response,
     };
     let token = match state
-        .db
+        .db()
         .issue_token(s.account.id, TokenKind::Link, "")
         .await
     {
         Ok(token) => token,
         Err(e) => return internal(e),
     };
-    let address = format!("{}@{}", s.account.username, state.config.domain);
+    let address = format!("{}@{}", s.account.username, state.config().domain);
     let mut link = url::Url::parse("heimdall://login").expect("valid URL");
     link.query_pairs_mut()
         .append_pair("address", &address)
@@ -1001,7 +938,7 @@ async fn change_password(
         Ok(s) => s,
         Err(response) => return response,
     };
-    if !state.limits.allow(&client_addr(peer, &headers)) {
+    if !state.allow_attempt(&client_addr(peer, &headers)) {
         return slow_down();
     }
     if form.new != form.confirm {
@@ -1012,11 +949,11 @@ async fn change_password(
         )
         .await;
     }
-    if state.throttle.login_locked(&s.account.username) {
+    if state.login_locked(&s.account.username) {
         let problem = capitalize(&AuthError::Locked.to_string());
         return account_page(&state, &s, Flash::Problem(problem)).await;
     }
-    match state.db.verify(&s.account.username, &form.current).await {
+    match state.db().verify(&s.account.username, &form.current).await {
         Ok(_) => {}
         Err(AuthError::Internal(e)) => return internal(e),
         Err(AuthError::Busy) => {
@@ -1025,7 +962,7 @@ async fn change_password(
         }
         Err(e) => {
             if matches!(e, AuthError::BadCredentials) {
-                state.throttle.login_failed(&s.account.username);
+                state.login_failed(&s.account.username);
             }
             return account_page(
                 &state,
@@ -1035,7 +972,11 @@ async fn change_password(
             .await;
         }
     }
-    match state.db.set_password(&s.account.username, &form.new).await {
+    match state
+        .db()
+        .set_password(&s.account.username, &form.new)
+        .await
+    {
         Ok(_) => {}
         Err(AuthError::Internal(e)) => return internal(e),
         Err(e) => {
@@ -1044,23 +985,23 @@ async fn change_password(
         }
     }
     // Log out everything else, and start a fresh session here.
-    if let Err(e) = state.db.revoke_all_tokens(s.account.id).await {
+    if let Err(e) = state.db().revoke_all_tokens(s.account.id).await {
         return internal(e);
     }
     let token = match state
-        .db
+        .db()
         .issue_token(s.account.id, TokenKind::Web, "Browser")
         .await
     {
         Ok(token) => token,
         Err(e) => return internal(e),
     };
-    let Ok(Some(fresh)) = state.db.use_token(&token, TokenKind::Web).await else {
+    let Ok(Some(fresh)) = state.db().use_token(&token, TokenKind::Web).await else {
         return internal(anyhow::anyhow!("new session not found"));
     };
     tracing::info!(user = %s.account.username, "changed password on the web");
     // The app's sessions end too, so a stolen login stops working at once.
-    state.hub.lock().kick(
+    state.kick_account(
         &s.account.username,
         "your password was changed; log in again",
     );
@@ -1089,9 +1030,9 @@ async fn forget_device(
         Ok(s) => s,
         Err(response) => return response,
     };
-    let f = match state.db.revoke_device(s.account.id, form.device).await {
+    let f = match state.db().revoke_device(s.account.id, form.device).await {
         Ok(true) => {
-            state.hub.lock().kick_device(
+            state.kick_device(
                 s.account.id,
                 form.device,
                 "This device was logged out from the account page.",
@@ -1170,9 +1111,9 @@ async fn admin_action(
         },
         _ => return admin_view(&state, &s, Flash::Problem("Unknown action.".into())).await,
     };
-    let f = match admin::apply(&state, s.account.id, request).await {
+    let f = match state.admin_apply(s.account.id, request).await {
         Ok(Some(done)) => {
-            admin::broadcast_state(&state).await;
+            state.broadcast_admin_state().await;
             Flash::Ok(done)
         }
         Ok(None) => Flash::None,
@@ -1183,10 +1124,10 @@ async fn admin_action(
 
 async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
     let (mode, pending, accounts, motd) = match tokio::try_join!(
-        state.db.signup_mode(),
-        state.db.pending_signups(),
-        state.db.account_list(),
-        crate::history::current_motd(state)
+        state.db().signup_mode(),
+        state.db().pending_signups(),
+        state.db().account_list(),
+        state.current_motd()
     ) {
         Ok(all) => all,
         Err(e) => return internal(e),
@@ -1210,7 +1151,7 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
 
             section class="card" {
                 h2 { "Sign-ups" }
-                p { "Now " (admin::describe(mode)) "." }
+                p { "Now " (describe_signups(mode)) "." }
                 form method="post" action="/admin" {
                     (csrf_field(s))
                     input type="hidden" name="action" value="set_signups";
@@ -1229,7 +1170,7 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
 
             section class="card" {
                 h2 { "Announce" }
-                p { "An announcement goes to every user: now to those logged in, and to the others when they next log in, for " (state.config.announcement_days) " days. It comes from the server, so it is not end-to-end encrypted." }
+                p { "An announcement goes to every user: now to those logged in, and to the others when they next log in, for " (state.config().announcement_days) " days. It comes from the server, so it is not end-to-end encrypted." }
                 form method="post" action="/admin" {
                     (csrf_field(s))
                     input type="hidden" name="action" value="announce";
@@ -1343,30 +1284,6 @@ mod tests {
         assert!(same_site(&h));
         h.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
         assert!(!same_site(&h));
-    }
-
-    #[test]
-    fn an_ipv6_host_counts_as_its_64() {
-        assert_eq!(
-            limit_key("2001:db8:1:2:aaaa::1"),
-            limit_key("2001:db8:1:2:bbbb::9")
-        );
-        assert_ne!(limit_key("2001:db8:1:2::1"), limit_key("2001:db8:1:3::1"));
-        assert_eq!(limit_key("::ffff:192.0.2.7"), "192.0.2.7");
-        assert_eq!(limit_key("192.0.2.7"), "192.0.2.7");
-    }
-
-    #[test]
-    fn an_ipv6_site_is_limited_as_a_whole() {
-        let limits = Limits::default();
-        // Each /64 has its own limit, but the /48 runs out first.
-        let allowed = (0..100)
-            .filter(|i| limits.allow(&format!("2001:db8:1:{i:x}::1")))
-            .count();
-        assert_eq!(allowed, 30);
-        assert!(limits.allow("2001:db8:2::1"), "another site");
-        assert!(site_key("192.0.2.7").is_none());
-        assert!(site_key("::ffff:192.0.2.7").is_none());
     }
 
     #[test]

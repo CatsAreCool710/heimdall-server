@@ -2,7 +2,7 @@
 
 use heimdall_proto::SignupMode;
 use heimdall_server::db::{Db, NewAccount};
-use heimdall_server::{Config, serve};
+use heimdall_server::{Config, serve_with};
 use reqwest::StatusCode;
 use reqwest::redirect::Policy;
 
@@ -26,7 +26,12 @@ async fn start() -> Site {
         domain: "example.org".into(),
         ..Config::default()
     };
-    tokio::spawn(serve(listener, config, db.clone()));
+    tokio::spawn(serve_with(
+        listener,
+        config,
+        db.clone(),
+        Some(heimdall_web::pages(None)),
+    ));
     // Cookies are handled by hand: the session cookie is Secure, and the
     // test server is plain HTTP.
     let http = reqwest::Client::builder()
