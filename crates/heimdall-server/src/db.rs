@@ -1195,16 +1195,28 @@ impl Db {
     /// Publishes an account's keys only if what is stored is still
     /// `expected` (as [`Db::identity_stored`] gave it), so two devices
     /// changing them at once cannot both think they won. False if another
-    /// got there first.
+    /// got there first. Every device's certificate goes; `cert` (this
+    /// device's, under the new keys) and `list` (the device list they
+    /// signed, with its version) are kept in the same transaction, so a
+    /// lookup never finds the new keys without them. The caller has
+    /// checked both.
     pub async fn replace_identity(
         &self,
         user_id: i64,
         expected: Option<&str>,
         identity: &IdentityInfo,
+        cert: Option<&DeviceCert>,
+        list: Option<(u64, &SignedDeviceList)>,
     ) -> anyhow::Result<bool> {
+        let list = match list {
+            Some((version, list)) => Some((i64::try_from(version)?, serde_json::to_string(list)?)),
+            None => None,
+        };
         let mut tx = self.pool.begin().await?;
-        let done = sqlx::query("UPDATE users SET identity = ?, device_list = NULL, device_list_version = 0 WHERE id = ? AND identity IS ?")
+        let done = sqlx::query("UPDATE users SET identity = ?, device_list = ?, device_list_version = ? WHERE id = ? AND identity IS ?")
             .bind(serde_json::to_string(identity)?)
+            .bind(list.as_ref().map(|(_, json)| json.as_str()))
+            .bind(list.as_ref().map_or(0, |(version, _)| *version))
             .bind(user_id)
             .bind(expected)
             .execute(&mut *tx)
@@ -1216,6 +1228,14 @@ impl Db {
             .bind(user_id)
             .execute(&mut *tx)
             .await?;
+        if let Some(cert) = cert {
+            sqlx::query("UPDATE devices SET cert = ? WHERE id = ? AND user_id = ?")
+                .bind(serde_json::to_string(cert)?)
+                .bind(&cert.device)
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         Ok(true)
     }

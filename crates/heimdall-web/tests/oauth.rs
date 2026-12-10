@@ -444,6 +444,8 @@ async fn apps_may_talk_but_not_change_the_account() {
         ClientMessage::SetIdentity {
             identity,
             replace: true,
+            device: None,
+            device_list: None,
         },
         ClientMessage::SetDevice {
             cert: DeviceCert {

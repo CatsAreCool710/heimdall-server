@@ -925,6 +925,8 @@ async fn admins_approve_sign_ups_and_disable_accounts() {
         ClientMessage::SetIdentity {
             identity: secret.identity_info(),
             replace: false,
+            device: None,
+            device_list: None,
         },
     )
     .await;
@@ -998,6 +1000,8 @@ async fn identities_and_signed_devices_are_published() {
         ClientMessage::SetIdentity {
             identity: forged,
             replace: false,
+            device: None,
+            device_list: None,
         },
     )
     .await;
@@ -1010,6 +1014,8 @@ async fn identities_and_signed_devices_are_published() {
         ClientMessage::SetIdentity {
             identity: secret.identity_info(),
             replace: false,
+            device: None,
+            device_list: None,
         },
     )
     .await;
@@ -1095,6 +1101,8 @@ async fn identities_and_signed_devices_are_published() {
         ClientMessage::SetIdentity {
             identity: fresh.identity_info(),
             replace: false,
+            device: None,
+            device_list: None,
         },
     )
     .await;
@@ -1112,6 +1120,8 @@ async fn identities_and_signed_devices_are_published() {
         ClientMessage::SetIdentity {
             identity: fresh.identity_info(),
             replace: true,
+            device: None,
+            device_list: None,
         },
     )
     .await;
@@ -1167,6 +1177,8 @@ async fn signed_device_lists_are_kept_as_they_come_and_never_go_back() {
         ClientMessage::SetIdentity {
             identity: secret.identity_info(),
             replace: false,
+            device: None,
+            device_list: None,
         },
     )
     .await;
@@ -1245,6 +1257,8 @@ async fn signed_device_lists_are_kept_as_they_come_and_never_go_back() {
         ClientMessage::SetIdentity {
             identity: fresh.identity_info(),
             replace: true,
+            device: None,
+            device_list: None,
         },
     )
     .await;
@@ -1257,6 +1271,64 @@ async fn signed_device_lists_are_kept_as_they_come_and_never_go_back() {
     )
     .await;
     assert!(wait_for(&mut phone, devices_now).await.is_some());
+
+    // Keys that come with this device's certificate and their device list
+    // are kept with them at once: nobody finds the keys without the list.
+    let newer = AccountSecret::generate();
+    let cert = newer.certify("kim@example.org", "kim-phone-01", &[2; 32]);
+    let with_keys = newer.sign_device_list("kim@example.org", 2, vec![entry("kim-phone-01", 2)]);
+    // A list the new keys did not sign is refused, and nothing changes.
+    send(
+        &mut phone,
+        ClientMessage::SetIdentity {
+            identity: newer.identity_info(),
+            replace: true,
+            device: Some(cert.clone()),
+            device_list: Some(fresh.sign_device_list(
+                "kim@example.org",
+                2,
+                vec![entry("kim-phone-01", 2)],
+            )),
+        },
+    )
+    .await;
+    assert!(
+        matches!(recv(&mut phone).await, ServerMessage::Error { message } if message.contains("not signed by these keys"))
+    );
+    send(
+        &mut phone,
+        ClientMessage::SetIdentity {
+            identity: newer.identity_info(),
+            replace: true,
+            device: Some(cert.clone()),
+            device_list: Some(with_keys.clone()),
+        },
+    )
+    .await;
+    let (certs, list) = wait_for(&mut phone, |m| match m {
+        ServerMessage::Devices {
+            devices,
+            device_list,
+        } => Some((devices, device_list)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(certs, vec![cert]);
+    assert_eq!(list, Some(with_keys.clone()));
+    send_room(&mut sam.ws, RoomRequest::Directory { name: "Kim".into() }).await;
+    let RoomEvent::DirectoryEntry {
+        identity,
+        device_list,
+        ..
+    } = recv_room(&mut sam.ws).await
+    else {
+        panic!()
+    };
+    assert_eq!(
+        identity.map(|i| i.identity_key),
+        Some(newer.identity_info().identity_key)
+    );
+    assert_eq!(device_list, Some(with_keys));
 }
 
 #[tokio::test]
@@ -1284,6 +1356,8 @@ async fn names_are_the_same_however_they_are_written() {
         ClientMessage::SetIdentity {
             identity: AccountSecret::generate().identity_info(),
             replace: false,
+            device: None,
+            device_list: None,
         },
     )
     .await;

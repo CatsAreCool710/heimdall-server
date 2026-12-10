@@ -943,10 +943,42 @@ async fn handle_inner(
                 message: "Push notifications are off on this device.".into(),
             });
         }
-        ClientMessage::SetIdentity { identity, replace } => {
+        ClientMessage::SetIdentity {
+            identity,
+            replace,
+            device,
+            device_list,
+        } => {
             if !identity.verify() {
                 return Ok(send(error("those keys do not check out")));
             }
+            // A certificate and device list that come with the keys are
+            // checked against them now and kept with them, in one go.
+            let account = address_key(name, &state.config.domain);
+            if let Some(cert) = &device
+                && (key_device != Some(cert.device.as_str())
+                    || cert.address != account
+                    || !cert.verify(&identity.identity_key))
+            {
+                return Ok(send(error(
+                    "that certificate is not for this device, or not signed by these keys",
+                )));
+            }
+            let list = match &device_list {
+                Some(list) => {
+                    if list.list.len() > heimdall_proto::keys::MAX_DEVICE_LIST {
+                        return Ok(send(error("that device list is too large")));
+                    }
+                    let Some(opened) = list
+                        .open(&identity.identity_key)
+                        .filter(|l| l.address == account)
+                    else {
+                        return Ok(send(error("that device list is not signed by these keys")));
+                    };
+                    Some((opened.version, list))
+                }
+                None => None,
+            };
             let stored = db.identity_stored(user_id).await?;
             let old: Option<heimdall_proto::IdentityInfo> =
                 stored.as_deref().and_then(|s| serde_json::from_str(s).ok());
@@ -963,7 +995,7 @@ async fn handle_inner(
             // Only if nobody changed them since they were read: two devices
             // at once must not both think theirs were kept.
             if !db
-                .replace_identity(user_id, stored.as_deref(), &identity)
+                .replace_identity(user_id, stored.as_deref(), &identity, device.as_ref(), list)
                 .await?
             {
                 if let Some(now) = db.identity(user_id).await? {
