@@ -61,6 +61,9 @@ sudo systemctl enable --now heimdall
 ```
 
 The service is locked down: check it with `systemd-analyze security heimdall`.
+Its memory is capped at 1 GiB; if it is ever stopped for that, or crashes,
+systemd starts it again, waiting a little longer each time (up to a
+minute), and never gives up.
 
 ### Connections: QUIC first, the WebSocket behind nginx
 
@@ -287,6 +290,21 @@ These work whether the server is running or not:
 - `channel list`: names only; `channel delete NAME`; `channel reset NAME`
   starts a broken or taken-over channel's conversation over.
 - `config init --domain DOMAIN`, `config check`.
+
+## Limits
+
+So that one account, or a flood of connections, cannot take the server
+down for everyone, it keeps some limits. All are counted in memory only,
+record nothing about who did what, and start over when the server
+restarts.
+
+- **What waits to go out:** at most 8 MiB to one connection and 256 MiB
+  to all of them together. A connection past its own share, or the one
+  with the most waiting when the total runs out, is closed at once; its
+  app reconnects and catches up.
+- **Conversations:** one account may change its groups (an MLS commit)
+  at most 30 times a minute, and the server keeps only each room's last
+  64 commits, as many as a device catching up can use.
 
 ## Logs
 

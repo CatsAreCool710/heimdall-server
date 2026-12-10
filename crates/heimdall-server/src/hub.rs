@@ -4,12 +4,14 @@
 //! one lock and never awaits.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use heimdall_proto::{AudioUp, ECHO_STREAM, FRAME_MS, MAX_TALK_SECONDS, ServerMessage, name_key};
+use parking_lot::Mutex;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 pub type ConnId = u64;
 
@@ -44,13 +46,84 @@ impl Outbound {
     }
 }
 
+/// The bytes waiting to go out to every connection together. Each
+/// connection has its own budget too, but thousands of connections each
+/// just under theirs would still exhaust memory: past this one, the
+/// connection with the most waiting is closed (its client comes back and
+/// fetches what it missed).
+pub struct SendBudget {
+    limit: usize,
+    total: AtomicUsize,
+    next_id: AtomicU64,
+    /// Every open queue, to find the largest when the budget runs out.
+    queues: Mutex<HashMap<u64, Weak<Queued>>>,
+}
+
+impl SendBudget {
+    pub fn new(limit: usize) -> Arc<SendBudget> {
+        Arc::new(SendBudget {
+            limit,
+            total: AtomicUsize::new(0),
+            next_id: AtomicU64::new(0),
+            queues: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Bytes waiting to go out, on every connection together.
+    pub fn queued(&self) -> usize {
+        self.total.load(Ordering::SeqCst)
+    }
+
+    /// Closes the connections with the most waiting until `cost` more
+    /// fits, or until `me` is the one closed. Call without holding any
+    /// queue's lock.
+    fn shed(&self, me: &Queued, cost: usize) {
+        let queues = self.queues.lock();
+        while self.queued() + cost > self.limit {
+            let largest = queues
+                .values()
+                .filter_map(Weak::upgrade)
+                .filter(|q| !q.closed.is_cancelled())
+                .max_by_key(|q| q.state.lock().bytes);
+            let Some(largest) = largest else { break };
+            tracing::info!(
+                queued = self.queued(),
+                "the server's send budget is full; closing the connection with the most waiting"
+            );
+            largest.release(&mut largest.state.lock());
+            if largest.id == me.id {
+                break;
+            }
+        }
+    }
+}
+
 /// What is waiting to go out to one connection, shared by both ends.
 struct Queued {
-    bytes: AtomicUsize,
+    id: u64,
     budget: usize,
-    /// Set once the queue ran over its budget: the connection is closing.
-    over: AtomicBool,
-    wake: tokio::sync::Notify,
+    /// Bytes waiting, under a lock so that releasing them all when the
+    /// connection is closed cannot race a message being taken off.
+    state: Mutex<QueueState>,
+    /// Cancelled once the queue ran over its budget, or the server's: the
+    /// connection is closing, and its writer stops at once.
+    closed: CancellationToken,
+    global: Arc<SendBudget>,
+}
+
+struct QueueState {
+    bytes: usize,
+}
+
+impl Queued {
+    /// Gives this queue's bytes back to the server's budget and closes it.
+    fn release(&self, state: &mut QueueState) {
+        if !self.closed.is_cancelled() {
+            self.global.total.fetch_sub(state.bytes, Ordering::SeqCst);
+            state.bytes = 0;
+            self.closed.cancel();
+        }
+    }
 }
 
 /// The sending end of a connection's outgoing queue. The queue is counted
@@ -70,15 +143,21 @@ pub struct OutRx {
     queued: Arc<Queued>,
 }
 
-/// A connection's outgoing queue, holding at most `budget` bytes.
-pub fn out_queue(budget: usize) -> (OutTx, OutRx) {
+/// A connection's outgoing queue, holding at most `budget` bytes, and
+/// counted in the server's `global` budget too.
+pub fn out_queue(budget: usize, global: &Arc<SendBudget>) -> (OutTx, OutRx) {
     let (tx, rx) = mpsc::unbounded_channel();
     let queued = Arc::new(Queued {
-        bytes: AtomicUsize::new(0),
+        id: global.next_id.fetch_add(1, Ordering::SeqCst),
         budget,
-        over: AtomicBool::new(false),
-        wake: tokio::sync::Notify::new(),
+        state: Mutex::new(QueueState { bytes: 0 }),
+        closed: CancellationToken::new(),
+        global: global.clone(),
     });
+    global
+        .queues
+        .lock()
+        .insert(queued.id, Arc::downgrade(&queued));
     (
         OutTx {
             tx,
@@ -95,19 +174,23 @@ impl OutTx {
     #[allow(clippy::result_unit_err)]
     pub fn send(&self, msg: Outbound) -> Result<(), ()> {
         let q = &self.queued;
-        if q.over.load(Ordering::SeqCst) {
-            return Err(());
-        }
         let cost = msg.cost();
-        let before = q.bytes.fetch_add(cost, Ordering::SeqCst);
-        if before + cost > q.budget {
-            q.bytes.fetch_sub(cost, Ordering::SeqCst);
-            q.over.store(true, Ordering::SeqCst);
-            q.wake.notify_one();
+        if q.global.queued() + cost > q.global.limit {
+            q.global.shed(q, cost);
+        }
+        let mut state = q.state.lock();
+        if q.closed.is_cancelled() {
             return Err(());
         }
+        if state.bytes + cost > q.budget {
+            q.release(&mut state);
+            return Err(());
+        }
+        state.bytes += cost;
+        q.global.total.fetch_add(cost, Ordering::SeqCst);
         self.tx.send(msg).map_err(|_| {
-            q.bytes.fetch_sub(cost, Ordering::SeqCst);
+            state.bytes -= cost;
+            q.global.total.fetch_sub(cost, Ordering::SeqCst);
         })
     }
 }
@@ -119,21 +202,41 @@ impl OutRx {
         if self.over_budget() {
             return None;
         }
-        tokio::select! {
+        let msg = tokio::select! {
             biased;
-            _ = self.queued.wake.notified() => None,
-            msg = self.rx.recv() => {
-                if let Some(m) = &msg {
-                    self.queued.bytes.fetch_sub(m.cost(), Ordering::SeqCst);
-                }
-                msg
-            }
+            _ = self.queued.closed.cancelled() => return None,
+            msg = self.rx.recv() => msg?,
+        };
+        let q = &self.queued;
+        let mut state = q.state.lock();
+        if q.closed.is_cancelled() {
+            // Its bytes were given back with the rest when it closed.
+            return None;
         }
+        state.bytes -= msg.cost();
+        q.global.total.fetch_sub(msg.cost(), Ordering::SeqCst);
+        Some(msg)
     }
 
-    /// Whether the queue ran over its budget.
+    /// Whether the queue ran over its budget, or the server's.
     pub fn over_budget(&self) -> bool {
-        self.queued.over.load(Ordering::SeqCst)
+        self.queued.closed.is_cancelled()
+    }
+
+    /// Finishes once the queue runs over its budget: a writer stuck on a
+    /// client that stopped reading waits on this as well, to stop at once.
+    pub async fn overflowed(&self) {
+        self.queued.closed.cancelled().await
+    }
+}
+
+impl Drop for OutRx {
+    fn drop(&mut self) {
+        let q = &self.queued;
+        // Whatever is still queued goes with the receiver, and nothing
+        // more may be queued.
+        q.release(&mut q.state.lock());
+        q.global.queues.lock().remove(&q.id);
     }
 }
 
@@ -485,5 +588,56 @@ impl Hub {
             .into_iter()
             .filter_map(|conn| self.echo_end(conn, Some("time limit reached")))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(n: usize) -> Outbound {
+        Outbound::Text("x".repeat(n))
+    }
+
+    #[tokio::test]
+    async fn queues_count_toward_the_servers_budget() {
+        let global = SendBudget::new(1000);
+        let (a, mut a_rx) = out_queue(10_000, &global);
+        let (b, mut b_rx) = out_queue(10_000, &global);
+        assert!(a.send(text(500)).is_ok());
+        assert!(b.send(text(100)).is_ok());
+        assert_eq!(global.queued(), 500 + 100 + 2 * QUEUED_OVERHEAD);
+        // Over the server's budget: the fullest queue goes, not this one.
+        assert!(b.send(text(400)).is_ok());
+        assert!(a_rx.over_budget());
+        assert!(a.send(text(1)).is_err());
+        assert!(a_rx.recv().await.is_none());
+        assert_eq!(global.queued(), 500 + 2 * QUEUED_OVERHEAD);
+        // Taking messages off gives their bytes back.
+        assert!(b_rx.recv().await.is_some());
+        assert!(b_rx.recv().await.is_some());
+        assert_eq!(global.queued(), 0);
+        drop(a_rx);
+        assert_eq!(global.queued(), 0, "nothing given back twice");
+        // A queue that is the fullest itself is the one closed.
+        assert!(b.send(text(2000)).is_err());
+        assert!(b_rx.over_budget());
+        drop(b_rx);
+        assert_eq!(global.queued(), 0);
+        assert!(global.queues.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_queue_over_its_own_budget_wakes_its_writer() {
+        let global = SendBudget::new(1 << 20);
+        let (tx, rx) = out_queue(1000, &global);
+        assert!(tx.send(text(500)).is_ok());
+        let waiting = tokio::spawn(async move { rx.overflowed().await });
+        assert!(tx.send(text(500)).is_err());
+        tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("the writer was woken")
+            .unwrap();
+        assert_eq!(global.queued(), 0);
     }
 }

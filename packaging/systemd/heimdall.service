@@ -22,9 +22,11 @@
 Description=Heimdall push-to-talk server
 After=network-online.target
 Wants=network-online.target
-# Give up if it keeps crashing, rather than loop forever.
-StartLimitIntervalSec=60
-StartLimitBurst=5
+# Never give up restarting: a flood that gets the server killed (say, by
+# MemoryMax below) must not leave it down for good once the flood ends.
+# The wait between restarts grows instead (RestartSteps, systemd 254 and
+# later; older versions ignore those lines and wait RestartSec each time).
+StartLimitIntervalSec=0
 
 [Service]
 User=heimdall
@@ -33,6 +35,8 @@ Environment=HEIMDALL_CONFIG=/etc/heimdall/heimdall.toml
 ExecStart=/usr/bin/heimdall-server serve
 Restart=on-failure
 RestartSec=2
+RestartSteps=6
+RestartMaxDelaySec=60
 # Stop gracefully: clients are told the server is going away.
 KillSignal=SIGTERM
 TimeoutStopSec=15

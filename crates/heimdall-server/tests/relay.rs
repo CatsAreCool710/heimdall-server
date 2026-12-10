@@ -2189,19 +2189,12 @@ async fn discovery_points_at_another_host() {
     assert_eq!(doc["websocket"], "wss://heimdall.example.net/ws");
 }
 
-#[tokio::test]
-async fn a_client_that_stops_reading_is_let_go() {
-    // A small budget, so the test need not queue megabytes.
-    let server = start_with(Config {
-        domain: "example.org".into(),
-        send_budget: 512 * 1024,
-        write_timeout: Duration::from_secs(1),
-        ..Config::default()
-    })
-    .await;
-    let mut kim = login(&server.url, "Kim").await;
+/// Fills a queue that `kim` never reads: asks for its vault (100 KiB) far
+/// more often than any budget holds. Returns how many vaults still came
+/// through and whether the connection ended within `within`.
+async fn stop_reading(kim: &mut Ws, within: Duration) -> (usize, bool) {
     send(
-        &mut kim,
+        kim,
         ClientMessage::VaultPut {
             version: 0,
             data: vec![7; 100 * 1024],
@@ -2209,7 +2202,7 @@ async fn a_client_that_stops_reading_is_let_go() {
     )
     .await;
     loop {
-        if let ServerMessage::VaultSaved { .. } = recv(&mut kim).await {
+        if let ServerMessage::VaultSaved { .. } = recv(kim).await {
             break;
         }
     }
@@ -2217,12 +2210,12 @@ async fn a_client_that_stops_reading_is_let_go() {
     // read none of it.
     const ASKED: usize = 200;
     for _ in 0..ASKED {
-        send(&mut kim, ClientMessage::VaultGet).await;
+        send(kim, ClientMessage::VaultGet).await;
     }
     tokio::time::sleep(Duration::from_secs(4)).await;
     // What made it out before the server gave up, then the end.
     let mut vaults = 0;
-    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+    let ended = tokio::time::timeout(within, async {
         loop {
             match kim.inner.next().await {
                 Some(Ok(Message::Text(t))) => {
@@ -2236,6 +2229,46 @@ async fn a_client_that_stops_reading_is_let_go() {
         }
     })
     .await;
-    assert!(ended.is_ok(), "the connection stayed open");
     assert!(vaults < ASKED, "every reply was queued: {vaults}");
+    (vaults, ended.is_ok())
+}
+
+#[tokio::test]
+async fn a_client_that_stops_reading_is_let_go() {
+    // A small budget, so the test need not queue megabytes. The write
+    // timeout is long: running over the budget must end the connection
+    // at once, not after a stuck write gives up.
+    let server = start_with(Config {
+        domain: "example.org".into(),
+        send_budget: 512 * 1024,
+        write_timeout: Duration::from_secs(60),
+        ..Config::default()
+    })
+    .await;
+    let mut kim = login(&server.url, "Kim").await;
+    let (_, ended) = stop_reading(&mut kim, Duration::from_secs(10)).await;
+    assert!(ended, "the connection stayed open");
+}
+
+#[tokio::test]
+async fn the_server_wide_send_budget_closes_the_fullest_queue() {
+    // Each connection could queue plenty, but all of them together little.
+    let server = start_with(Config {
+        domain: "example.org".into(),
+        send_budget: 64 * 1024 * 1024,
+        total_send_budget: 1024 * 1024,
+        write_timeout: Duration::from_secs(60),
+        ..Config::default()
+    })
+    .await;
+    let mut sam = login(&server.url, "Sam").await;
+    let mut kim = login(&server.url, "Kim").await;
+    let (_, ended) = stop_reading(&mut kim, Duration::from_secs(10)).await;
+    assert!(ended, "the connection stayed open");
+    // Everyone else carries on.
+    send(&mut sam, ClientMessage::VaultGet).await;
+    wait_for(&mut sam, |m| {
+        matches!(m, ServerMessage::Vault { .. }).then_some(())
+    })
+    .await;
 }

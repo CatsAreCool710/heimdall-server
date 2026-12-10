@@ -279,6 +279,7 @@ impl FileConfig {
                 key: self.quic.key.clone(),
             }),
             send_budget: crate::SEND_BUDGET,
+            total_send_budget: crate::TOTAL_SEND_BUDGET,
             write_timeout: crate::WRITE_TIMEOUT,
         }
     }

@@ -46,6 +46,8 @@ const KEEP_ALIVE: Duration = Duration::from_secs(25);
 /// A stream message waits this long after the last datagram, so the end of
 /// a turn cannot overtake the turn's last audio.
 const AFTER_AUDIO: Duration = Duration::from_millis(60);
+/// Bytes quinn may hold unacknowledged for one connection.
+const SEND_WINDOW: u64 = 1024 * 1024;
 /// How often certificate files are checked for a renewal.
 const RELOAD_CHECK: Duration = Duration::from_secs(10 * 60);
 
@@ -177,7 +179,12 @@ pub(crate) async fn start(state: AppState, quic: &QuicConfig) -> anyhow::Result<
         .keep_alive_interval(Some(KEEP_ALIVE))
         .max_concurrent_bidi_streams(1u32.into())
         .max_concurrent_uni_streams(0u32.into())
-        .datagram_receive_buffer_size(Some(64 * 1024));
+        .datagram_receive_buffer_size(Some(64 * 1024))
+        // What quinn itself holds for a client beyond the connection's
+        // queue, which the send budgets count: kept small, so a client
+        // that stops reading cannot make it hold megabytes.
+        .send_window(SEND_WINDOW)
+        .datagram_send_buffer_size(64 * 1024);
     config.transport_config(Arc::new(transport));
     let endpoint = quinn::Endpoint::server(config, bind)
         .with_context(|| format!("listening for QUIC on UDP {bind}"))?;
@@ -232,44 +239,52 @@ async fn connection(state: AppState, incoming: quinn::Incoming) {
         }
     };
 
-    let (tx, mut rx) = out_queue(state.config.send_budget);
+    let (tx, mut rx) = out_queue(state.config.send_budget, &state.send_budget);
     let out_conn = conn.clone();
     let write_timeout = state.config.write_timeout;
     let writer = tokio::spawn(async move {
         let mut frames = FramedWrite::new(send, codec());
         let mut last_audio: Option<tokio::time::Instant> = None;
         while let Some(out) = rx.recv().await {
-            let sent = match out {
-                Outbound::Text(text) => {
-                    if let Some(at) = last_audio.take() {
-                        tokio::time::sleep_until(at + AFTER_AUDIO).await;
-                    }
-                    // A client that stops reading fills the stream's window;
-                    // it is let go rather than waited on for ever.
-                    tokio::time::timeout(
-                        write_timeout,
-                        frames.send(frame(FRAME_TEXT, text.as_bytes())),
-                    )
-                    .await
-                    .is_ok_and(|r| r.is_ok())
-                }
-                Outbound::Binary(audio) => {
-                    // Too large for a datagram, or the client takes none:
-                    // on the stream.
-                    match out_conn.send_datagram(Bytes::copy_from_slice(&audio)) {
-                        Ok(()) => {
-                            last_audio = Some(tokio::time::Instant::now());
-                            true
+            let write = async {
+                match out {
+                    Outbound::Text(text) => {
+                        if let Some(at) = last_audio.take() {
+                            tokio::time::sleep_until(at + AFTER_AUDIO).await;
                         }
-                        Err(_) => tokio::time::timeout(
+                        // A client that stops reading fills the stream's window;
+                        // it is let go rather than waited on for ever.
+                        tokio::time::timeout(
                             write_timeout,
-                            frames.send(frame(FRAME_BINARY, &audio)),
+                            frames.send(frame(FRAME_TEXT, text.as_bytes())),
                         )
                         .await
-                        .is_ok_and(|r| r.is_ok()),
+                        .is_ok_and(|r| r.is_ok())
                     }
+                    Outbound::Binary(audio) => {
+                        // Too large for a datagram, or the client takes none:
+                        // on the stream.
+                        match out_conn.send_datagram(Bytes::copy_from_slice(&audio)) {
+                            Ok(()) => {
+                                last_audio = Some(tokio::time::Instant::now());
+                                true
+                            }
+                            Err(_) => tokio::time::timeout(
+                                write_timeout,
+                                frames.send(frame(FRAME_BINARY, &audio)),
+                            )
+                            .await
+                            .is_ok_and(|r| r.is_ok()),
+                        }
+                    }
+                    Outbound::Close => false,
                 }
-                Outbound::Close => break,
+            };
+            // A client stuck on a full window is let go at once if its
+            // queue runs over meanwhile.
+            let sent = tokio::select! {
+                sent = write => sent,
+                _ = rx.overflowed() => false,
             };
             if !sent {
                 break;

@@ -53,6 +53,11 @@ pub const SERVER_NAME: &str = concat!("Heimdall ", env!("CARGO_PKG_VERSION"));
 /// Fetch at once, many times over.
 pub const SEND_BUDGET: usize = 8 * 1024 * 1024;
 
+/// How many bytes may wait to go out to all clients together. Past this,
+/// the connection with the most waiting is closed. Well under the memory
+/// the systemd unit allows (`MemoryMax=1G`).
+pub const TOTAL_SEND_BUDGET: usize = 256 * 1024 * 1024;
+
 /// How long one write to a client may take before it is taken to have
 /// stopped reading and is disconnected.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -108,6 +113,9 @@ pub struct Config {
     pub quic: Option<QuicConfig>,
     /// Bytes that may wait to go out to one client ([`SEND_BUDGET`]).
     pub send_budget: usize,
+    /// Bytes that may wait to go out to all clients together
+    /// ([`TOTAL_SEND_BUDGET`]).
+    pub total_send_budget: usize,
     /// Longest one write to a client may take ([`WRITE_TIMEOUT`]).
     pub write_timeout: Duration,
 }
@@ -137,6 +145,7 @@ impl Default for Config {
             log_addresses: config::LogAddresses::Failures,
             quic: None,
             send_budget: SEND_BUDGET,
+            total_send_budget: TOTAL_SEND_BUDGET,
             write_timeout: WRITE_TIMEOUT,
         }
     }
@@ -182,10 +191,13 @@ pub(crate) struct AppState {
     channel_writes: Arc<tokio::sync::Mutex<()>>,
     /// QUIC, once it is listening.
     quic: Arc<std::sync::OnceLock<quic::QuicInfo>>,
+    /// What waits to go out to every connection together.
+    send_budget: Arc<hub::SendBudget>,
 }
 
 /// Runs the server on an already bound listener until the process stops.
 pub async fn serve(listener: TcpListener, config: Config, db: Db) -> anyhow::Result<()> {
+    let config = Arc::new(config);
     let push = if config.push_enabled {
         Some(Arc::new(push::Push::load(&db, &config).await?))
     } else {
@@ -199,11 +211,12 @@ pub async fn serve(listener: TcpListener, config: Config, db: Db) -> anyhow::Res
         hub: Arc::new(Mutex::new(Hub::default())),
         rooms: Arc::new(Mutex::new(Rooms::default())),
         db,
-        config: Arc::new(config),
+        config: config.clone(),
         limits: Arc::new(web::Limits::default()),
         throttle: Arc::default(),
         channel_writes: Arc::new(tokio::sync::Mutex::new(())),
         quic: Arc::default(),
+        send_budget: hub::SendBudget::new(config.total_send_budget),
     };
     if let Some(q) = state.config.quic.clone() {
         // Without QUIC, clients still get in over the WebSocket.
@@ -392,7 +405,7 @@ async fn ws_handler(
 
 async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
     let (mut sink, mut stream) = socket.split();
-    let (tx, mut rx) = out_queue(state.config.send_budget);
+    let (tx, mut rx) = out_queue(state.config.send_budget, &state.send_budget);
     let write_timeout = state.config.write_timeout;
 
     let writer = tokio::spawn(async move {
@@ -408,8 +421,16 @@ async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
                 _ = ping.tick() => Message::Ping(Default::default()),
             };
             // A client that stops reading fills the socket's buffers; it is
-            // let go rather than waited on for ever.
-            match tokio::time::timeout(write_timeout, sink.send(msg)).await {
+            // let go rather than waited on for ever, and at once if its
+            // queue runs over meanwhile.
+            let sent = tokio::select! {
+                sent = tokio::time::timeout(write_timeout, sink.send(msg)) => sent,
+                _ = rx.overflowed() => {
+                    tracing::info!("closing a connection that stopped reading");
+                    return;
+                }
+            };
+            match sent {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => break,
                 Err(_) => {
