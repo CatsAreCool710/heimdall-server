@@ -528,6 +528,8 @@ impl Rooms {
             self.send(
                 conn,
                 &RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "open the room first".into(),
                 },
             );
@@ -544,6 +546,8 @@ impl Rooms {
                 self.send(
                     conn,
                     &RoomEvent::Error {
+                        room: None,
+                        request: None,
                         message: "you are already talking somewhere else".into(),
                     },
                 );
@@ -554,6 +558,8 @@ impl Rooms {
             self.send(
                 conn,
                 &RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "your last turn ran out of time; wait a moment".into(),
                 },
             );
@@ -759,6 +765,8 @@ pub(crate) async fn handle(
         state.rooms.lock().send(
             conn,
             &RoomEvent::Error {
+                room: None,
+                request: None,
                 message: "server error".into(),
             },
         );
@@ -786,6 +794,8 @@ async fn handle_inner(
             reject(state, conn, room.to_string(), reason);
         } else {
             send(RoomEvent::Error {
+                room: None,
+                request: None,
                 message: reason.into(),
             });
         }
@@ -795,7 +805,13 @@ async fn handle_inner(
         RoomRequest::Directory { name } => {
             let name = match state.config.local_name(&name) {
                 Ok(name) => name,
-                Err(message) => return Ok(send(RoomEvent::Error { message })),
+                Err(message) => {
+                    return Ok(send(RoomEvent::Error {
+                        room: None,
+                        request: None,
+                        message,
+                    }));
+                }
             };
             let event = match db.directory(&name).await? {
                 Some((name, identity, devices)) => RoomEvent::DirectoryEntry {
@@ -826,18 +842,28 @@ async fn handle_inner(
         RoomRequest::ChannelCreate { name, admin_key } => {
             if admin_key.as_ref().is_some_and(|k| k.len() != 32) {
                 return Ok(send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "that admin key is not a key".into(),
                 }));
             }
             let query = name.clone();
             let name = match state.config.local_name(&name) {
                 Ok(name) => name,
-                Err(message) => return Ok(send(RoomEvent::Error { message })),
+                Err(message) => {
+                    return Ok(send(RoomEvent::Error {
+                        room: None,
+                        request: None,
+                        message,
+                    }));
+                }
             };
             let name = match heimdall_proto::validate_name(&name) {
                 Ok(name) => name,
                 Err(e) => {
                     return Ok(send(RoomEvent::Error {
+                        room: None,
+                        request: None,
                         message: format!("bad channel name: {e}"),
                     }));
                 }
@@ -875,17 +901,25 @@ async fn handle_inner(
                     name: None,
                     created: false,
                 }),
-                Err(message) => send(RoomEvent::Error { message }),
+                Err(message) => send(RoomEvent::Error {
+                    room: None,
+                    request: None,
+                    message,
+                }),
             }
         }
         RoomRequest::PrivateChannelCreate { room, admin_key } => {
             if admin_key.len() != 32 {
                 return Ok(send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "that admin key is not a key".into(),
                 }));
             }
             if !valid_room(&room) {
                 return Ok(send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "not a room id".into(),
                 }));
             }
@@ -898,9 +932,15 @@ async fn handle_inner(
             {
                 Ok(true) => send(RoomEvent::PrivateChannel { room }),
                 Ok(false) => send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "that room is already in use".into(),
                 }),
-                Err(message) => send(RoomEvent::Error { message }),
+                Err(message) => send(RoomEvent::Error {
+                    room: None,
+                    request: None,
+                    message,
+                }),
             }
         }
         RoomRequest::SetWelcome {
@@ -911,22 +951,30 @@ async fn handle_inner(
         } => {
             if !open(&room) {
                 return Ok(send(RoomEvent::Error {
+                    room: Some(room.clone()),
+                    request: Some("set_welcome".into()),
                     message: "open the room first".into(),
                 }));
             }
             if data.len() > MAX_SEALED_WELCOME {
                 return Ok(send(RoomEvent::Error {
+                    room: Some(room.clone()),
+                    request: Some("set_welcome".into()),
                     message: "that welcome message is too long".into(),
                 }));
             }
             if !state.throttle.edit(user_id) {
                 return Ok(send(RoomEvent::Error {
+                    room: Some(room.clone()),
+                    request: Some("set_welcome".into()),
                     message: "too many welcome messages; wait a minute".into(),
                 }));
             }
             let _writing = state.room_locks.lock(&room).await;
             let Some((_, channel)) = db.channel_by_room(&room).await? else {
                 return Ok(send(RoomEvent::Error {
+                    room: Some(room.clone()),
+                    request: Some("set_welcome".into()),
                     message: "only a channel has a welcome message".into(),
                 }));
             };
@@ -938,11 +986,15 @@ async fn handle_inner(
                 .and_then(|p| p.welcome);
             if pinned.is_none() {
                 return Ok(send(RoomEvent::Error {
+                    room: Some(room.clone()),
+                    request: Some("set_welcome".into()),
                     message: "this channel's rules have no welcome message".into(),
                 }));
             }
             if db.room(&room).await?.map(|(_, e, _)| e) != Some(epoch) {
                 return Ok(send(RoomEvent::Error {
+                    room: Some(room.clone()),
+                    request: Some("set_welcome".into()),
                     message: "the group has moved on".into(),
                 }));
             }
@@ -979,18 +1031,28 @@ async fn handle_inner(
         RoomRequest::Deliver { to, data } => {
             if data.len() > MAX_NOTE {
                 send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "that note is too large".into(),
                 });
                 return Ok(());
             }
             let name = match state.config.local_name(&to) {
                 Ok(name) => name,
-                Err(message) => return Ok(send(RoomEvent::Error { message })),
+                Err(message) => {
+                    return Ok(send(RoomEvent::Error {
+                        room: None,
+                        request: None,
+                        message,
+                    }));
+                }
             };
             // Anyone may leave a note for anyone, so how fast is limited,
             // for each recipient and in all (in memory, nothing stored).
             if !state.throttle.deliver(user_id, &name) {
                 return Ok(send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: format!("too many notes for {}; wait a minute", to.trim()),
                 }));
             }
@@ -1005,6 +1067,8 @@ async fn handle_inner(
                     }
                 }
                 None => send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: format!("could not leave a note for {}", to.trim()),
                 }),
             }
@@ -1017,12 +1081,16 @@ async fn handle_inner(
         } => {
             if !valid_room(&room) {
                 send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "not a room id".into(),
                 });
                 return Ok(());
             }
             if watch.as_ref().is_some_and(|w| w.len() > MAX_WATCH) {
                 send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "that push watch is too long".into(),
                 });
                 return Ok(());
@@ -1033,6 +1101,8 @@ async fn handle_inner(
             if room_id(&auth_key) != room || !verify_room_proof(&auth_key, challenge, &room, &proof)
             {
                 send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "that proof does not open the room".into(),
                 });
                 return Ok(());
@@ -1070,6 +1140,8 @@ async fn handle_inner(
             };
             let Some((sub, others)) = opened else {
                 return Ok(send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "too many rooms open".into(),
                 }));
             };
@@ -1092,10 +1164,12 @@ async fn handle_inner(
                         data,
                     });
                 }
-            } else if let Some((new_room, epoch, data)) = moved {
+            } else if let Some((new_room, epoch, data, version, signature)) = moved {
                 send(RoomEvent::Moved {
                     room,
                     new_room,
+                    version,
+                    signature,
                     epoch,
                     data,
                 });
@@ -1105,6 +1179,8 @@ async fn handle_inner(
         RoomRequest::Close { room } => {
             if !open(&room) {
                 send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "open the room first".into(),
                 });
                 return Ok(());
@@ -1112,6 +1188,8 @@ async fn handle_inner(
             // Channels' rooms are made so nobody can close them.
             if is_channel_room(db, &room).await? || !db.delete_room(&room).await? {
                 send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "that room cannot be closed".into(),
                 });
                 return Ok(());
@@ -1235,6 +1313,8 @@ async fn handle_inner(
         RoomRequest::Post { room, to, data } => {
             if data.len() > MAX_NOTE {
                 send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "that note is too large".into(),
                 });
                 return Ok(());
@@ -1251,6 +1331,8 @@ async fn handle_inner(
             let takeover = admin.is_some_and(|sig| is_admin(state, challenge, &room, "talk", &sig));
             if note.len() > MAX_NOTE {
                 send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "that note is too large".into(),
                 });
                 return Ok(());
@@ -1283,12 +1365,16 @@ async fn handle_inner(
         } => {
             if !open(&room) {
                 send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "open the room first".into(),
                 });
                 return Ok(());
             }
             if !is_admin(state, challenge, &room, &format!("kick {sub}"), &signature) {
                 send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "only a channel admin can do that".into(),
                 });
                 return Ok(());
@@ -1298,12 +1384,16 @@ async fn handle_inner(
         RoomRequest::SetPolicy { room, policy } => {
             if !open(&room) {
                 send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "open the room first".into(),
                 });
                 return Ok(());
             }
             if policy.policy.len() > MAX_POLICY {
                 send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "those rules are too long".into(),
                 });
                 return Ok(());
@@ -1311,18 +1401,24 @@ async fn handle_inner(
             let _writing = state.room_locks.lock(&room).await;
             let Some((name, Some(mut current))) = db.channel_by_room(&room).await? else {
                 send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "this channel has no admins".into(),
                 });
                 return Ok(());
             };
             let Some(key) = current.admin_key.clone() else {
                 send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "this channel has no admins".into(),
                 });
                 return Ok(());
             };
             let Some(rules) = policy.open(&key) else {
                 send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "those rules are not signed by the channel's admin key".into(),
                 });
                 return Ok(());
@@ -1330,6 +1426,8 @@ async fn handle_inner(
             let version = policy_version(&current);
             if rules.room != room {
                 send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "those rules are for another channel".into(),
                 });
                 return Ok(());
@@ -1339,6 +1437,8 @@ async fn handle_inner(
             // channel to another room changes it.
             if rules.private != name.is_none() {
                 send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: if rules.private {
                         "this channel is not invite-only".into()
                     } else {
@@ -1375,6 +1475,8 @@ async fn handle_inner(
         } => {
             if !open(&room) {
                 send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "open the room first".into(),
                 });
                 return Ok(());
@@ -1383,6 +1485,8 @@ async fn handle_inner(
             let found = db.channel_by_room(&room).await?;
             let Some((_, Some(mut current))) = found else {
                 send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "this channel has no admins".into(),
                 });
                 return Ok(());
@@ -1391,6 +1495,8 @@ async fn handle_inner(
             // channel's chain of handovers.
             if key.len() != 32 || !current.hand_over(&room, key, signature) {
                 send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "only a channel admin can do that".into(),
                 });
                 return Ok(());
@@ -1418,18 +1524,24 @@ async fn handle_inner(
         } => {
             if !open(&room) {
                 send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "open the room first".into(),
                 });
                 return Ok(());
             }
             let Some(push) = &state.push else {
                 send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "this server does not send push notifications".into(),
                 });
                 return Ok(());
             };
             if watch.len() > MAX_WATCH || endpoint.len() > MAX_ENDPOINT {
                 send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "that push watch is too long".into(),
                 });
                 return Ok(());
@@ -1438,6 +1550,8 @@ async fn handle_inner(
             // one may set them that is limited, not how many it has.
             if !state.throttle.watch(user_id) {
                 send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "too many push watches set; try again later".into(),
                 });
                 return Ok(());
@@ -1446,11 +1560,17 @@ async fn handle_inner(
                 Ok((p256dh, auth)) => {
                     if !db.watch(&room, &watch, &endpoint, &p256dh, &auth).await? {
                         send(RoomEvent::Error {
+                            room: None,
+                            request: None,
                             message: "that room cannot take more push watches".into(),
                         });
                     }
                 }
-                Err(message) => send(RoomEvent::Error { message }),
+                Err(message) => send(RoomEvent::Error {
+                    room: None,
+                    request: None,
+                    message,
+                }),
             }
         }
         RoomRequest::Unwatch { room, watch } => {
@@ -1461,11 +1581,15 @@ async fn handle_inner(
         RoomRequest::Nudge { room, data, admin } => {
             if !open(&room) {
                 return Ok(send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "open the room first".into(),
                 }));
             }
             if data.len() > MAX_NOTE {
                 return Ok(send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "that note is too large".into(),
                 }));
             }
@@ -1474,6 +1598,8 @@ async fn handle_inner(
             if channel && !admin.is_some_and(|sig| is_admin(state, challenge, &room, "nudge", &sig))
             {
                 return Ok(send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "only a channel's admins can nudge it".into(),
                 }));
             }
@@ -1482,6 +1608,8 @@ async fn handle_inner(
                 .nudge(user_id, channel.then_some(room.as_str()))
             {
                 return Ok(send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "you nudged a moment ago; wait a little".into(),
                 }));
             }
@@ -1503,16 +1631,22 @@ async fn handle_inner(
             let owner = owner.filter(|o| o.len() == OWNER_LEN);
             if !open(&room) {
                 return Ok(send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "open the room first".into(),
                 }));
             }
             if data.len() > MAX_MESSAGE {
                 return Ok(send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "that message is too long".into(),
                 }));
             }
             if !state.throttle.message(user_id) {
                 return Ok(send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "you are sending messages too fast; wait a minute".into(),
                 }));
             }
@@ -1533,6 +1667,8 @@ async fn handle_inner(
                 // kept there, nor sent on.
                 let Some(seq) = db.store_text(&room, owner.as_deref(), at, &data).await? else {
                     return Ok(send(RoomEvent::Error {
+                        room: None,
+                        request: None,
                         message: "the channel moved away from this room".into(),
                     }));
                 };
@@ -1596,11 +1732,15 @@ async fn handle_inner(
         } => {
             if !open(&room) {
                 return Ok(send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "open the room first".into(),
                 }));
             }
             if !state.throttle.edit(user_id) {
                 return Ok(send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "too many removals; wait a minute".into(),
                 }));
             }
@@ -1621,6 +1761,8 @@ async fn handle_inner(
                 Some(owner) if by_admin || proves(&owner) => {}
                 Some(_) => {
                     return Ok(send(RoomEvent::Error {
+                        room: None,
+                        request: None,
                         message: "only its sender or a channel admin can remove that".into(),
                     }));
                 }
@@ -1641,42 +1783,37 @@ async fn handle_inner(
             auth_key,
             name,
             policy,
+            version,
+            move_signature,
             epoch,
             data,
             signature,
         } => {
+            let err = |message: String| RoomEvent::Error {
+                room: Some(room.clone()),
+                request: Some("move_channel".into()),
+                message,
+            };
             if !open(&room) {
-                return Ok(send(RoomEvent::Error {
-                    message: "open the room first".into(),
-                }));
+                return Ok(send(err("open the room first".into())));
             }
             if data.len() > MAX_MOVE_NOTE {
-                return Ok(send(RoomEvent::Error {
-                    message: "that move note is too large".into(),
-                }));
+                return Ok(send(err("that move note is too large".into())));
             }
             if policy.policy.len() > MAX_POLICY {
-                return Ok(send(RoomEvent::Error {
-                    message: "those rules are too long".into(),
-                }));
+                return Ok(send(err("those rules are too long".into())));
             }
             // The new room's id is a hash of its auth key, as for Open.
             if auth_key.len() != 32 || room_id(&auth_key) != new_room {
-                return Ok(send(RoomEvent::Error {
-                    message: "that key is not the new room's".into(),
-                }));
+                return Ok(send(err("that key is not the new room's".into())));
             }
             // Checked before both rooms are locked: one room twice would
             // wait on itself.
             if new_room == room {
-                return Ok(send(RoomEvent::Error {
-                    message: "that room is already in use".into(),
-                }));
+                return Ok(send(err("that room is already in use".into())));
             }
             if !state.throttle.edit(user_id) {
-                return Ok(send(RoomEvent::Error {
-                    message: "too many channel changes; wait a minute".into(),
-                }));
+                return Ok(send(err("too many channel changes; wait a minute".into())));
             }
             // Made public, its room must be the one its name gives.
             let name = match name {
@@ -1689,16 +1826,13 @@ async fn handle_inner(
                     {
                         Ok(name) => name,
                         Err(e) => {
-                            return Ok(send(RoomEvent::Error {
-                                message: format!("bad channel name: {e}"),
-                            }));
+                            return Ok(send(err(format!("bad channel name: {e}"))));
                         }
                     };
                     if heimdall_proto::channel_room_id(&name, &state.config.domain) != new_room {
-                        return Ok(send(RoomEvent::Error {
-                            message: "a public channel's room must be the one its name gives"
-                                .into(),
-                        }));
+                        return Ok(send(err(
+                            "a public channel's room must be the one its name gives".into(),
+                        )));
                     }
                     Some(name)
                 }
@@ -1713,14 +1847,10 @@ async fn handle_inner(
             let _first = state.room_locks.lock(first).await;
             let _second = state.room_locks.lock(second).await;
             let Some((_, Some(current))) = db.channel_by_room(&room).await? else {
-                return Ok(send(RoomEvent::Error {
-                    message: "this channel has no admins".into(),
-                }));
+                return Ok(send(err("this channel has no admins".into())));
             };
             let Some(key) = current.admin_key.clone() else {
-                return Ok(send(RoomEvent::Error {
-                    message: "this channel has no admins".into(),
-                }));
+                return Ok(send(err("this channel has no admins".into())));
             };
             if !signed_by(
                 &key,
@@ -1729,33 +1859,36 @@ async fn handle_inner(
                 &format!("move {new_room}"),
                 &signature,
             ) {
-                return Ok(send(RoomEvent::Error {
-                    message: "only a channel admin can do that".into(),
-                }));
+                return Ok(send(err("only a channel admin can do that".into())));
             }
             let Some(rules) = policy.open(&key) else {
-                return Ok(send(RoomEvent::Error {
-                    message: "those rules are not signed by the channel's admin key".into(),
-                }));
+                return Ok(send(err(
+                    "those rules are not signed by the channel's admin key".into(),
+                )));
             };
+            if rules.version != version
+                || !heimdall_proto::keys::verify(
+                    &key,
+                    &heimdall_proto::keys::channel_move_message(&room, &new_room, version),
+                    &move_signature,
+                )
+            {
+                return Ok(send(err(
+                    "that move is not signed by the channel's admin key".into(),
+                )));
+            }
             if rules.room != new_room {
-                return Ok(send(RoomEvent::Error {
-                    message: "those rules are for another room".into(),
-                }));
+                return Ok(send(err("those rules are for another room".into())));
             }
             if rules.version <= policy_version(&current) {
-                return Ok(send(RoomEvent::Error {
-                    message: "those rules are older than the channel's".into(),
-                }));
+                return Ok(send(err("those rules are older than the channel's".into())));
             }
             if rules.private != name.is_none() {
-                return Ok(send(RoomEvent::Error {
-                    message: if rules.private {
-                        "a channel with a name is not invite-only".into()
-                    } else {
-                        "a channel with no name is invite-only".into()
-                    },
-                }));
+                return Ok(send(err(if rules.private {
+                    "a channel with a name is not invite-only".into()
+                } else {
+                    "a channel with no name is invite-only".into()
+                })));
             }
             // The handovers sign the old room's id, so they cannot follow;
             // members already trust the current key.
@@ -1772,11 +1905,13 @@ async fn handle_inner(
                     state: &moved,
                     epoch,
                     data: &data,
+                    version,
+                    signature: &move_signature,
                 })
                 .await?
             {
                 Ok(took_over) => took_over,
-                Err(message) => return Ok(send(RoomEvent::Error { message })),
+                Err(message) => return Ok(send(err(message))),
             };
             {
                 let mut rooms = state.rooms.lock();
@@ -1791,6 +1926,8 @@ async fn handle_inner(
                     &RoomEvent::Moved {
                         room: room.clone(),
                         new_room: new_room.clone(),
+                        version,
+                        signature: move_signature,
                         epoch,
                         data,
                     },
@@ -1801,11 +1938,15 @@ async fn handle_inner(
         RoomRequest::SetRetention { room, retention } => {
             if !open(&room) {
                 return Ok(send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "open the room first".into(),
                 }));
             }
             if !state.throttle.edit(user_id) {
                 return Ok(send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "too many history changes; wait a minute".into(),
                 }));
             }
@@ -1814,6 +1955,8 @@ async fn handle_inner(
             let _writing = state.room_locks.lock(&room).await;
             if is_channel_room(db, &room).await? {
                 return Ok(send(RoomEvent::Error {
+                    room: None,
+                    request: None,
                     message: "a channel's history is set in its rules, by its admins".into(),
                 }));
             }
@@ -1843,12 +1986,16 @@ async fn person_window(
     };
     let Some(retention) = retention else {
         send(RoomEvent::Error {
+            room: None,
+            request: None,
             message: "open the room first".into(),
         });
         return Ok(None);
     };
     if !state.throttle.history(user_id) {
         send(RoomEvent::Error {
+            room: None,
+            request: None,
             message: "too many history requests; wait a minute".into(),
         });
         return Ok(None);

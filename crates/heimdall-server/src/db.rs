@@ -232,6 +232,9 @@ pub struct ChannelMove<'a> {
     pub epoch: u64,
     /// The sealed move note.
     pub data: &'a [u8],
+    /// The rules version and the admin key's signature over the move.
+    pub version: u64,
+    pub signature: &'a [u8],
 }
 
 /// The rooms the channel now in `room` moved away from, following the
@@ -1788,13 +1791,22 @@ impl Db {
 
     /// Where the channel that was in `room` went, if it moved: the new
     /// room, the epoch its note is sealed in, and the sealed note.
-    pub async fn moved_room(&self, room: &str) -> anyhow::Result<Option<(String, u64, Vec<u8>)>> {
-        let row: Option<(String, i64, Vec<u8>)> =
-            sqlx::query_as("SELECT new_room, epoch, data FROM moved_rooms WHERE room = ?")
-                .bind(room)
-                .fetch_optional(&self.pool)
-                .await?;
-        Ok(row.map(|(new_room, epoch, data)| (new_room, epoch as u64, data)))
+    #[allow(clippy::type_complexity)]
+    pub async fn moved_room(
+        &self,
+        room: &str,
+    ) -> anyhow::Result<Option<(String, u64, Vec<u8>, u64, Vec<u8>)>> {
+        let row: Option<(String, i64, Vec<u8>, i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT new_room, epoch, data, version, signature FROM moved_rooms WHERE room = ?",
+        )
+        .bind(room)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(
+            row.map(|(new_room, epoch, data, v, sig)| {
+                (new_room, epoch as u64, data, v as u64, sig)
+            }),
+        )
     }
 
     /// Moves the channel in `m.room` to `m.new_room`, in one transaction:
@@ -1923,8 +1935,8 @@ impl Db {
         // One statement, so a commit cannot slip in between checking the
         // epoch and keeping the note sealed in it.
         let kept = sqlx::query(
-            "INSERT INTO moved_rooms (room, new_room, epoch, data, moved_at, holds_name)
-             SELECT ?1, ?2, ?3, ?4, unixepoch(), ?5
+            "INSERT INTO moved_rooms (room, new_room, epoch, data, moved_at, holds_name, version, signature)
+             SELECT ?1, ?2, ?3, ?4, unixepoch(), ?5, ?6, ?7
               WHERE EXISTS (SELECT 1 FROM rooms WHERE id = ?1 AND epoch = ?3)",
         )
         .bind(m.room)
@@ -1932,6 +1944,8 @@ impl Db {
         .bind(m.epoch as i64)
         .bind(m.data)
         .bind(old_name.is_some() && m.name.is_none())
+        .bind(m.version as i64)
+        .bind(m.signature)
         .execute(&mut *tx)
         .await?;
         if kept.rows_affected() == 0 {
@@ -2834,6 +2848,8 @@ mod tests {
             state,
             epoch: 0,
             data: b"note",
+            version: 1,
+            signature: b"signature",
         })
         .await
         .unwrap()

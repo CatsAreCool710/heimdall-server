@@ -1125,7 +1125,11 @@ async fn notes_for_one_account_are_rate_limited() {
         send_room(&mut sam.ws, deliver("Kim")).await;
         match recv_room(&mut sam.ws).await {
             RoomEvent::Delivered { .. } => delivered += 1,
-            RoomEvent::Error { message } => {
+            RoomEvent::Error {
+                room: None,
+                request: None,
+                message,
+            } => {
                 assert!(message.contains("too many notes"), "{message}");
                 break;
             }
@@ -1221,7 +1225,7 @@ async fn notes_wait_in_the_inbox_and_reach_every_device() {
     )
     .await;
     assert!(
-        matches!(recv_room(&mut sam.ws).await, RoomEvent::Error { message } if message.contains("too large"))
+        matches!(recv_room(&mut sam.ws).await, RoomEvent::Error { room: None, request: None, message } if message.contains("too large"))
     );
 }
 
@@ -1240,7 +1244,7 @@ async fn rooms_open_only_with_their_key() {
     }
     send_room(&mut kim.ws, stolen).await;
     assert!(
-        matches!(recv_room(&mut kim.ws).await, RoomEvent::Error { message } if message.contains("proof"))
+        matches!(recv_room(&mut kim.ws).await, RoomEvent::Error { room: None, request: None, message } if message.contains("proof"))
     );
     let other = RoomKey::random();
     let squat = RoomRequest::Open {
@@ -1764,7 +1768,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
     recv_room(&mut kim.ws).await;
     send_room(&mut kim.ws, RoomRequest::Close { room: channel.id() }).await;
     assert!(
-        matches!(recv_room(&mut kim.ws).await, RoomEvent::Error { message } if message.contains("cannot be closed"))
+        matches!(recv_room(&mut kim.ws).await, RoomEvent::Error { room: None, request: None, message } if message.contains("cannot be closed"))
     );
     assert!(server.db.room(&channel.id()).await.unwrap().is_some());
 
@@ -1818,7 +1822,7 @@ async fn only_the_channel_admin_key_moderates() {
     )
     .await;
     assert!(
-        matches!(recv_room(&mut sam.ws).await, RoomEvent::Error { message } if message.contains("only a channel admin"))
+        matches!(recv_room(&mut sam.ws).await, RoomEvent::Error { room: None, request: None, message } if message.contains("only a channel admin"))
     );
     let rules = |version| Policy {
         room: room.clone(),
@@ -2532,7 +2536,7 @@ async fn nudges_reach_contacts_and_channels_only_from_admins() {
     )
     .await;
     assert!(
-        matches!(recv_room(&mut kim.ws).await, RoomEvent::Error { message } if message.contains("wait"))
+        matches!(recv_room(&mut kim.ws).await, RoomEvent::Error { room: None, request: None, message } if message.contains("wait"))
     );
     quiet(&mut sam.ws).await;
 
@@ -2563,7 +2567,7 @@ async fn nudges_reach_contacts_and_channels_only_from_admins() {
     )
     .await;
     assert!(
-        matches!(recv_room(&mut sam.ws).await, RoomEvent::Error { message } if message.contains("admins"))
+        matches!(recv_room(&mut sam.ws).await, RoomEvent::Error { room: None, request: None, message } if message.contains("admins"))
     );
     send_room(
         &mut sam.ws,
@@ -2912,8 +2916,21 @@ async fn start_group(person: &mut Person, key: &RoomKey) {
 /// The next room event, which must be an error saying `says`.
 async fn error_saying(ws: &mut Ws, says: &str) {
     match recv_room(ws).await {
-        RoomEvent::Error { message } if message.contains(says) => {}
+        RoomEvent::Error { message, .. } if message.contains(says) => {}
         other => panic!("expected an error saying {says:?}, got {other:?}"),
+    }
+}
+
+/// Like [`error_saying`], for a refusal that names the room and request
+/// it answers.
+async fn refused(ws: &mut Ws, room: &str, request: &str, says: &str) {
+    match recv_room(ws).await {
+        RoomEvent::Error {
+            room: Some(r),
+            request: Some(q),
+            message,
+        } if r == room && q == request && message.contains(says) => {}
+        other => panic!("expected {request} in {room} refused with {says:?}, got {other:?}"),
     }
 }
 
@@ -3370,6 +3387,8 @@ fn move_request(
         epoch,
         data: data.to_vec(),
         signature: admin.sign_action(challenge, from, &format!("move {}", to.id())),
+        version,
+        move_signature: admin.sign_move(from, &to.id(), version),
     }
 }
 
@@ -3456,6 +3475,22 @@ async fn channels_move_to_a_new_key() {
         ),
         (
             tweak(&|r| {
+                if let RoomRequest::MoveChannel { move_signature, .. } = r {
+                    *move_signature = admin.sign_move(&room, &RoomKey::random().id(), 1);
+                }
+            }),
+            "move is not signed",
+        ),
+        (
+            tweak(&|r| {
+                if let RoomRequest::MoveChannel { version, .. } = r {
+                    *version = 2;
+                }
+            }),
+            "move is not signed",
+        ),
+        (
+            tweak(&|r| {
                 if let RoomRequest::MoveChannel { auth_key, .. } = r {
                     *auth_key = RoomKey::random().auth_key();
                 }
@@ -3527,7 +3562,7 @@ async fn channels_move_to_a_new_key() {
     let same = move_request(&kim.challenge, &admin, &room, &channel, None, 1, 1, b"x");
     for (request, says) in refusals.into_iter().chain([(same, "in use")]) {
         send_room(&mut kim.ws, request).await;
-        error_saying(&mut kim.ws, says).await;
+        refused(&mut kim.ws, &room, "move_channel", says).await;
     }
     quiet(&mut sam.ws).await;
     assert!(server.db.moved_room(&room).await.unwrap().is_none());
@@ -3540,6 +3575,8 @@ async fn channels_move_to_a_new_key() {
     let moved = RoomEvent::Moved {
         room: room.clone(),
         new_room: new.id(),
+        version: 1,
+        signature: admin.sign_move(&room, &new.id(), 1),
         epoch: 1,
         data: b"sealed note".to_vec(),
     };
@@ -3691,7 +3728,13 @@ async fn channels_move_between_public_and_invite_only() {
     ));
     assert_eq!(
         server.db.moved_room(&hiking.id()).await.unwrap(),
-        Some((private.id(), 0, b"note".to_vec()))
+        Some((
+            private.id(),
+            0,
+            b"note".to_vec(),
+            1,
+            admin.sign_move(&hiking.id(), &private.id(), 1)
+        ))
     );
     assert!(server.db.list_channels().await.unwrap().is_empty());
     assert_eq!(server.db.count_private_channels().await.unwrap(), 1);
