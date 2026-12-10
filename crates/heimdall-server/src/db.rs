@@ -14,7 +14,8 @@ use heimdall_proto::moderation::ChannelState;
 use heimdall_proto::{DeviceCert, IdentityInfo, InboxItem};
 use sqlx::Row;
 use sqlx::sqlite::{
-    SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
+    SqliteAutoVacuum, SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions,
+    SqliteSynchronous,
 };
 
 pub const MIN_PASSWORD_CHARS: usize = 8;
@@ -240,7 +241,12 @@ impl Db {
             // the disk at every write.
             .synchronous(SqliteSynchronous::Normal)
             .busy_timeout(std::time::Duration::from_secs(5))
-            .foreign_keys(true);
+            .foreign_keys(true)
+            // Deleted history is overwritten, not left in free pages, and
+            // free pages go back to the file system (the sweep hands them
+            // back). Auto-vacuum only takes for a new database.
+            .pragma("secure_delete", "ON")
+            .auto_vacuum(SqliteAutoVacuum::Incremental);
         let pool = SqlitePoolOptions::new()
             .max_connections(connections.max(1))
             .connect_with(options)
@@ -1323,13 +1329,21 @@ impl Db {
         Ok(())
     }
 
-    /// Takes a channel out of the directory.
-    pub async fn delete_channel(&self, name: &str) -> anyhow::Result<bool> {
-        let done = sqlx::query("DELETE FROM channels WHERE name = ?")
-            .bind(name.trim())
-            .execute(&self.pool)
-            .await?;
-        Ok(done.rows_affected() > 0)
+    /// Takes a channel out of the directory, and deletes its room's stored
+    /// history and history settings. `domain` finds the room of a channel
+    /// whose room id was not stored yet.
+    pub async fn delete_channel(&self, name: &str, domain: &str) -> anyhow::Result<bool> {
+        let deleted: Option<(Option<String>, String)> =
+            sqlx::query_as("DELETE FROM channels WHERE name = ? RETURNING room_id, name")
+                .bind(name.trim())
+                .fetch_optional(&self.pool)
+                .await?;
+        let Some((room, name)) = deleted else {
+            return Ok(false);
+        };
+        let room = room.unwrap_or_else(|| heimdall_proto::channel_room_id(&name, domain));
+        self.purge_room(&room).await?;
+        Ok(true)
     }
 
     // --- rooms ----------------------------------------------------------
@@ -1446,12 +1460,15 @@ impl Db {
     }
 
     /// Deletes a room that may be closed, with its commits and push
-    /// watches. False if there is none, or it may not be closed.
+    /// watches, and in any case its stored history: a room with history
+    /// but no group (or one already gone) is closed all the same. False if
+    /// there was no room that may be closed.
     pub async fn delete_room(&self, id: &str) -> anyhow::Result<bool> {
         let done = sqlx::query("DELETE FROM rooms WHERE id = ? AND closable = 1")
             .bind(id)
             .execute(&self.pool)
             .await?;
+        self.purge_room(id).await?;
         if done.rows_affected() == 0 {
             return Ok(false);
         }
@@ -1459,8 +1476,7 @@ impl Db {
             .bind(id)
             .execute(&self.pool)
             .await?;
-        self.purge_room(id).await?;
-        Ok(done.rows_affected() > 0)
+        Ok(true)
     }
 
     /// Starts a room over: its group, commits and watches go, and the
@@ -1870,7 +1886,7 @@ mod tests {
         );
         assert_eq!(db.find_channel("nowhere").await.unwrap(), None);
         assert_eq!(db.list_channels().await.unwrap(), ["Hiking"]);
-        assert!(db.delete_channel("hiking").await.unwrap());
+        assert!(db.delete_channel("hiking", "example.org").await.unwrap());
         assert!(db.list_channels().await.unwrap().is_empty());
     }
 

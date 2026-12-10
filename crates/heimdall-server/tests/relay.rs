@@ -2806,8 +2806,26 @@ async fn announcements_and_the_message_of_the_day_reach_everyone() {
     })
     .await;
     assert_eq!(got, "Maintenance tonight.");
+    // Another goes out alone: the first is not sent again with it.
+    send(
+        &mut kim,
+        ClientMessage::Admin(AdminRequest::Announce {
+            text: "Back soon.".into(),
+        }),
+    )
+    .await;
+    while sam.pull(Duration::from_millis(500)).await {}
+    let texts: Vec<_> = sam
+        .account
+        .drain(..)
+        .filter_map(|m| match m {
+            ServerMessage::Announcement { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, ["Back soon."], "each announcement once");
 
-    // Ana was away: she gets it at login, once.
+    // Ana was away: she gets both at login, once.
     let (mut ana, _) = login_as(&server.url, "Ana", "ana-device").await;
     let got = wait_for(&mut ana, |m| match m {
         ServerMessage::Announcement { text, .. } => Some(text),
@@ -2815,6 +2833,12 @@ async fn announcements_and_the_message_of_the_day_reach_everyone() {
     })
     .await;
     assert_eq!(got, "Maintenance tonight.");
+    let got = wait_for(&mut ana, |m| match m {
+        ServerMessage::Announcement { text, .. } => Some(text),
+        _ => None,
+    })
+    .await;
+    assert_eq!(got, "Back soon.");
     drop(ana);
     let (mut ana, _) = login_as(&server.url, "Ana", "ana-device").await;
     while ana.pull(Duration::from_millis(250)).await {}

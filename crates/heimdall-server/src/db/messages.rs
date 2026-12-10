@@ -3,7 +3,7 @@
 //! the server's own announcements.
 
 use bytes::{Bytes, BytesMut};
-use heimdall_proto::{Retention, StoredMessage, TurnInfo};
+use heimdall_proto::{MAX_HISTORY_BYTES, Retention, StoredMessage, TurnInfo};
 use sqlx::Row;
 use tokio_util::codec::{Decoder, Encoder, LengthDelimitedCodec};
 
@@ -130,6 +130,26 @@ fn retention_of(row: &sqlx::sqlite::SqliteRow, at: usize) -> Retention {
     }
 }
 
+/// The first of `items` that fit one answer: at most `limit` of them, and
+/// no more than [`MAX_HISTORY_BYTES`] by `size`, but always the first, so
+/// a device can always get past it. Also says whether any were left out.
+fn batch<T>(
+    items: impl Iterator<Item = T>,
+    limit: u32,
+    size: impl Fn(&T) -> usize,
+) -> (Vec<T>, bool) {
+    let mut out = Vec::new();
+    let mut bytes = 0usize;
+    for item in items {
+        bytes = bytes.saturating_add(size(&item));
+        if out.len() >= limit as usize || (!out.is_empty() && bytes > MAX_HISTORY_BYTES) {
+            return (out, true);
+        }
+        out.push(item);
+    }
+    (out, false)
+}
+
 impl Db {
     /// Stores an item under the room's next sequence number, and returns it.
     async fn store(&self, item: NewItem<'_>) -> anyhow::Result<u64> {
@@ -246,8 +266,9 @@ impl Db {
         Ok(floor.unwrap_or(0))
     }
 
-    /// Stored text messages after `after`, oldest first, at most `limit`,
-    /// within `window`. Also says whether more follow.
+    /// Stored text messages after `after`, oldest first, at most `limit`
+    /// and at most [`MAX_HISTORY_BYTES`] of them (but always one), within
+    /// `window`. Also says whether more follow.
     pub async fn history(
         &self,
         room: &str,
@@ -268,28 +289,24 @@ impl Db {
         .bind(i64::from(limit) + 1)
         .fetch_all(&self.pool)
         .await?;
-        let more = rows.len() > limit as usize;
-        let messages = rows
-            .into_iter()
-            .take(limit as usize)
-            .map(|r| StoredMessage {
-                seq: r.get::<i64, _>(0) as u64,
-                at: r.get(1),
-                data: r.get(2),
-            })
-            .collect();
-        Ok((messages, more))
+        let rows = rows.into_iter().map(|r| StoredMessage {
+            seq: r.get::<i64, _>(0) as u64,
+            at: r.get(1),
+            data: r.get(2),
+        });
+        Ok(batch(rows, limit, |m| m.data.len()))
     }
 
-    /// Stored voice turns after `after`, oldest first, at most `limit`,
-    /// within `window`.
+    /// Stored voice turns after `after`, oldest first, at most `limit` and
+    /// at most [`MAX_HISTORY_BYTES`] of talk notes (but always one), within
+    /// `window`. Also says whether more follow.
     pub async fn missed(
         &self,
         room: &str,
         after: u64,
         limit: u32,
         window: Window,
-    ) -> anyhow::Result<Vec<TurnInfo>> {
+    ) -> anyhow::Result<(Vec<TurnInfo>, bool)> {
         let floor = self.floor(room, Kind::Voice, window).await?;
         let rows = sqlx::query(
             "SELECT seq, at, millis, size, epoch, data FROM room_items
@@ -300,20 +317,18 @@ impl Db {
         .bind(after as i64)
         .bind(floor)
         .bind(window.since)
-        .bind(i64::from(limit))
+        .bind(i64::from(limit) + 1)
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows
-            .into_iter()
-            .map(|r| TurnInfo {
-                seq: r.get::<i64, _>(0) as u64,
-                at: r.get(1),
-                millis: r.get::<i64, _>(2) as u32,
-                size: r.get::<i64, _>(3) as u32,
-                epoch: r.get::<i64, _>(4) as u64,
-                note: r.get(5),
-            })
-            .collect())
+        let rows = rows.into_iter().map(|r| TurnInfo {
+            seq: r.get::<i64, _>(0) as u64,
+            at: r.get(1),
+            millis: r.get::<i64, _>(2) as u32,
+            size: r.get::<i64, _>(3) as u32,
+            epoch: r.get::<i64, _>(4) as u64,
+            note: r.get(5),
+        });
+        Ok(batch(rows, limit, |t| t.note.len()))
     }
 
     /// One stored voice turn, if `window` lets it through.
@@ -416,26 +431,49 @@ impl Db {
     /// Deletes the oldest voice turns until all of them take at most
     /// `bytes`.
     pub async fn cap_voice(&self, bytes: u64) -> anyhow::Result<()> {
+        self.cap(Kind::Voice, bytes).await
+    }
+
+    /// Deletes the oldest text messages until all of them take at most
+    /// `bytes`.
+    pub async fn cap_text(&self, bytes: u64) -> anyhow::Result<()> {
+        self.cap(Kind::Text, bytes).await
+    }
+
+    /// Deletes the oldest items of `kind`, in every room, until all of
+    /// them take at most `bytes`: each one that starts before the excess
+    /// is used up.
+    async fn cap(&self, kind: Kind, bytes: u64) -> anyhow::Result<()> {
         let total: i64 =
-            sqlx::query_scalar("SELECT COALESCE(SUM(size), 0) FROM room_items WHERE kind = 1")
+            sqlx::query_scalar("SELECT COALESCE(SUM(size), 0) FROM room_items WHERE kind = ?")
+                .bind(kind as i64)
                 .fetch_one(&self.pool)
                 .await?;
-        let mut over = total - bytes.min(i64::MAX as u64) as i64;
+        let over = total - bytes.min(i64::MAX as u64) as i64;
         if over <= 0 {
             return Ok(());
         }
-        let oldest =
-            sqlx::query("SELECT room, seq, size FROM room_items WHERE kind = 1 ORDER BY at, seq")
-                .fetch_all(&self.pool)
-                .await?;
-        for row in oldest {
-            if over <= 0 {
-                break;
-            }
-            let (room, seq, size): (String, i64, i64) = (row.get(0), row.get(1), row.get(2));
-            self.remove_item(&room, seq as u64).await?;
-            over -= size;
-        }
+        sqlx::query(
+            "DELETE FROM room_items WHERE kind = ?1 AND (room, seq) IN (
+               SELECT room, seq FROM (
+                 SELECT room, seq, size,
+                   SUM(size) OVER (ORDER BY at, room, seq ROWS UNBOUNDED PRECEDING) AS run
+                 FROM room_items WHERE kind = ?1)
+               WHERE run - size < ?2)",
+        )
+        .bind(kind as i64)
+        .bind(over)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Hands pages that deletions freed back to the file system, for a
+    /// database made with incremental auto-vacuum; does nothing otherwise.
+    pub async fn vacuum_freed(&self) -> anyhow::Result<()> {
+        sqlx::raw_sql("PRAGMA incremental_vacuum")
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -623,7 +661,7 @@ mod tests {
         let voice = Window::voice(Retention::ANY, now);
         assert_eq!(
             db.missed("r", 0, 10, voice).await.unwrap(),
-            std::slice::from_ref(&turn)
+            (vec![turn.clone()], false)
         );
         let stored = db.turn("r", 6, voice).await.unwrap().unwrap();
         assert_eq!(stored.frames, [vec![1, 2], vec![], vec![3]]);
@@ -646,7 +684,7 @@ mod tests {
         db.prune_room("r", keep(30, 3, 0, 0), now).await.unwrap();
         let (got, _) = db.history("r", 0, 10, all).await.unwrap();
         assert_eq!(got.iter().map(|m| m.seq).collect::<Vec<_>>(), [3, 4, 5]);
-        assert!(db.missed("r", 0, 10, voice).await.unwrap().is_empty());
+        assert!(db.missed("r", 0, 10, voice).await.unwrap().0.is_empty());
         // The sequence goes on after deletions.
         assert_eq!(
             db.store_text("r", Some(&[9; 32]), now, b"x").await.unwrap(),
@@ -694,7 +732,7 @@ mod tests {
             .unwrap();
         }
         db.cap_voice(250).await.unwrap();
-        let left = db
+        let (left, _) = db
             .missed("r", 0, 10, Window::voice(Retention::ANY, 10))
             .await
             .unwrap();
@@ -726,5 +764,94 @@ mod tests {
             one,
             "never goes back"
         );
+    }
+
+    #[tokio::test]
+    async fn batches_end_before_they_pass_the_byte_limit() {
+        let db = Db::open_in_memory().await.unwrap();
+        let now = 1_000_000;
+        let big = vec![7u8; heimdall_proto::MAX_MESSAGE];
+        let fit = MAX_HISTORY_BYTES / big.len();
+        for _ in 0..fit + 5 {
+            db.store_text("r", None, now, &big).await.unwrap();
+        }
+        let all = Window::text(Retention::ANY, now);
+        let (got, more) = db.history("r", 0, 200, all).await.unwrap();
+        assert_eq!(got.len(), fit, "as many as fit");
+        assert!(more);
+        let (got, more) = db.history("r", fit as u64, 200, all).await.unwrap();
+        assert_eq!(got.len(), 5);
+        assert!(!more);
+
+        // Missed voice is cut by its talk notes the same way.
+        let note = vec![1u8; heimdall_proto::MAX_NOTE];
+        let fit = MAX_HISTORY_BYTES / note.len();
+        for at in 0..fit + 2 {
+            db.store_turn(NewTurn {
+                room: "v",
+                owner: None,
+                at: now + at as i64,
+                note: &note,
+                frames: &[vec![0; 10]],
+                epoch: 0,
+                millis: 600,
+            })
+            .await
+            .unwrap();
+        }
+        let voice = Window::voice(Retention::ANY, now);
+        let (got, more) = db.missed("v", 0, 200, voice).await.unwrap();
+        assert_eq!((got.len(), more), (fit, true));
+        // One item larger than the limit still goes, alone.
+        assert_eq!(
+            batch([MAX_HISTORY_BYTES + 1, 1].into_iter(), 10, |n| *n),
+            (vec![MAX_HISTORY_BYTES + 1], true)
+        );
+    }
+
+    #[tokio::test]
+    async fn text_has_a_cap_too() {
+        let db = Db::open_in_memory().await.unwrap();
+        for at in 0..4 {
+            db.store_text(if at % 2 == 0 { "a" } else { "b" }, None, at, &[0; 100])
+                .await
+                .unwrap();
+        }
+        db.cap_text(250).await.unwrap();
+        let all = Window::text(Retention::ANY, 10);
+        let (a, _) = db.history("a", 0, 10, all).await.unwrap();
+        let (b, _) = db.history("b", 0, 10, all).await.unwrap();
+        assert_eq!((a.len(), b.len()), (1, 1), "the oldest went, in any room");
+        assert_eq!((a[0].at, b[0].at), (2, 3));
+        db.vacuum_freed().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deleting_a_channel_deletes_its_history() {
+        let db = Db::open_in_memory().await.unwrap();
+        let kim = db.create_user("kim", "password1").await.unwrap().id;
+        db.create_channel("news", "example.org", None, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let room = heimdall_proto::channel_room_id("news", "example.org");
+        db.store_text(&room, None, 1, b"sealed").await.unwrap();
+        db.set_room_retention(&room, kim, keep(1, 1, 1, 1))
+            .await
+            .unwrap();
+        db.store_text("other", None, 1, b"sealed").await.unwrap();
+        assert!(db.delete_channel("news", "example.org").await.unwrap());
+        assert_eq!(db.rooms_with_items().await.unwrap(), ["other"]);
+        assert_eq!(db.room_retention(&room).await.unwrap(), None);
+        assert!(!db.delete_channel("news", "example.org").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn closing_a_room_without_a_group_still_deletes_its_history() {
+        let db = Db::open_in_memory().await.unwrap();
+        db.store_text("r", None, 1, b"sealed").await.unwrap();
+        assert!(!db.delete_room("r").await.unwrap(), "there was no room");
+        assert!(db.rooms_with_items().await.unwrap().is_empty());
     }
 }

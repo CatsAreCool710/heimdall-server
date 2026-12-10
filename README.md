@@ -271,10 +271,17 @@ for members who were away, and announcements and the message of the day
 from its admins. It cannot open what it keeps and does not store who
 sent it. The `[history]` section of the config sets the most it keeps:
 by default 30 days and 10,000 messages, and 24 hours and 50 turns, per
-conversation, with at most 1024 MB of voice in all. Channels' admins and
-the two people in a contact conversation can keep less, down to nothing;
-each person can also ask to be given less. Turns shorter than half a
-second are not kept. `[announcements] keep_days` (7 by default) is how
+conversation, with at most 1024 MB of voice (`voice_total_mb`) and 1024 MB
+of text (`text_total_mb`) in all; past those the oldest go first.
+Channels' admins and the two people in a contact conversation can keep
+less, down to nothing; each person can also ask to be given less. Turns
+shorter than half a second are not kept, and of a longer one only the
+first 640 KiB of sound (minutes of speech) is kept, so a stored turn
+always fits one answer; the rest is only live. Nothing is kept for a
+conversation that has no group on the server yet. Closing a contact
+conversation, or deleting a channel with `heimdall-server channel delete`,
+deletes its stored history too. The database overwrites what it deletes
+and hands freed space back to the file system each minute. `[announcements] keep_days` (7 by default) is how
 long announcements wait for those who were away, and `server.motd` or
 `server.motd_file` sets a message of the day.
 
@@ -316,7 +323,8 @@ These work whether the server is running or not:
   admin rights given or taken show up in them.
 - `signups list`, `signups close`, `signups require-approval`,
   `signups open`, `signups approve NAME`, `signups reject NAME`.
-- `channel list`: names only; `channel delete NAME`; `channel reset NAME`
+- `channel list`: names only; `channel delete NAME` (with its stored
+  history); `channel reset NAME`
   starts a broken or taken-over channel's conversation over;
   `channel purge NAME` deletes its stored history. `room purge ROOM` does
   the same for any room.
@@ -349,8 +357,15 @@ restarts.
   one account, then 6 a minute; 100 in all, then 60 a minute.
 - **Push:** see Push notifications above.
 - **Messages and history:** 30 messages a minute per account; a nudge
-  every 5 seconds per connection, and one a minute to a channel; 120
-  history requests a minute, in bursts of up to 600.
+  every 5 seconds per account, and one a minute to a channel; 120
+  history requests a minute, in bursts of up to 600; 60 removals of
+  stored items or changes to a conversation's history setting a minute,
+  in bursts of up to 300. One answer with stored history holds at most
+  200 items and 512 KiB of them, and says if more follow.
+- **Stored history:** what one account sends is kept up to 64 MiB an
+  hour, in bursts of up to 16 MiB; past that its messages and turns still
+  reach whoever is there, but are not kept (a message then has no
+  number).
 - **Conversations:** one account may change its groups (an MLS commit)
   at most 30 times a minute, and the server keeps only each room's last
   64 commits, as many as a device catching up can use.

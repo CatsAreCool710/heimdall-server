@@ -102,7 +102,7 @@ pub struct Rooms {
     conns: HashMap<RoomConnId, RoomConn>,
     rooms: HashMap<String, LiveRoom>,
     /// Where finished recordings go to be stored.
-    recorder: Option<tokio::sync::mpsc::UnboundedSender<Recording>>,
+    recorder: Option<crate::history::RecorderTx>,
 }
 
 fn send_to(tx: &OutTx, event: &RoomEvent) {
@@ -119,7 +119,7 @@ fn wrap(event: &RoomEvent) -> String {
 
 impl Rooms {
     /// Sends finished recordings of turns to `recorder`, to be stored.
-    pub fn set_recorder(&mut self, recorder: tokio::sync::mpsc::UnboundedSender<Recording>) {
+    pub fn set_recorder(&mut self, recorder: crate::history::RecorderTx) {
         self.recorder = Some(recorder);
     }
 
@@ -461,6 +461,7 @@ impl Rooms {
         owner: Option<Vec<u8>>,
     ) -> Option<HashSet<String>> {
         let c = self.conns.get(&conn)?;
+        let user_id = c.user_id;
         let Some(from) = c.rooms.get(room).copied() else {
             self.send(
                 conn,
@@ -520,7 +521,7 @@ impl Rooms {
         live.talker = Some((conn, stream, note.clone()));
         live.recording = match epoch {
             Some(epoch) if live.retention.keeps_voice() => {
-                Some(Recording::new(room, owner, note.clone(), epoch))
+                Some(Recording::new(room, user_id, owner, note.clone(), epoch))
             }
             _ => None,
         };
@@ -556,11 +557,12 @@ impl Rooms {
             && live.talker.as_ref().is_some_and(|(c, _, _)| *c == conn)
         {
             live.talker = None;
-            // Kept unless it was a stray key press.
+            // Kept unless it was a stray key press; how long it lasted
+            // is measured now.
             if let Some(recording) = live.recording.take().filter(Recording::worth_keeping)
                 && let Some(recorder) = &self.recorder
             {
-                let _ = recorder.send(recording);
+                crate::history::queue_recording(recorder, recording);
             }
         }
         let event = RoomEvent::TalkEnded {
@@ -627,10 +629,12 @@ impl Rooms {
     }
 }
 
-/// One lock per channel room, held while its admin key or rules are read,
-/// checked and stored (or a member let in by them), so two admins' changes
-/// cannot both pass the version check. Per room, so a busy channel does
-/// not hold up every other room's Open. Unused locks are dropped.
+/// One lock per room, held while a channel's admin key or rules, or a
+/// conversation's history setting, are read, checked and stored (or a
+/// member let in by them), so two changes cannot both pass the version
+/// check, and an Open cannot put back a setting read before a change. Per
+/// room, so a busy channel does not hold up every other room's Open.
+/// Unused locks are dropped.
 #[derive(Default)]
 pub(crate) struct RoomLocks {
     /// The locks by room, and the size at which unused ones are dropped.
@@ -1247,7 +1251,10 @@ async fn handle_inner(
                     message: "only a channel's admins can nudge it".into(),
                 }));
             }
-            if !state.throttle.nudge(conn, channel.then_some(room.as_str())) {
+            if !state
+                .throttle
+                .nudge(user_id, channel.then_some(room.as_str()))
+            {
                 return Ok(send(RoomEvent::Error {
                     message: "you nudged a moment ago; wait a little".into(),
                 }));
@@ -1289,7 +1296,12 @@ async fn handle_inner(
                 .lock()
                 .retention(&room)
                 .unwrap_or(Retention::NONE);
-            let seq = if retention.keeps_text() {
+            // Kept only for a room that exists, and within the sender's
+            // limit; otherwise live only, with no number.
+            let keep = retention.keeps_text()
+                && db.room(&room).await?.is_some()
+                && state.throttle.store(user_id, data.len());
+            let seq = if keep {
                 let seq = db.store_text(&room, owner.as_deref(), at, &data).await?;
                 db.prune_room(&room, retention, at).await?;
                 seq
@@ -1323,8 +1335,8 @@ async fn handle_inner(
             let Some(window) = person_window(state, conn, user_id, &room, true).await? else {
                 return Ok(());
             };
-            let turns = db.missed(&room, after, MAX_HISTORY_BATCH, window).await?;
-            send(RoomEvent::Missed { room, turns });
+            let (turns, more) = db.missed(&room, after, MAX_HISTORY_BATCH, window).await?;
+            send(RoomEvent::Missed { room, turns, more });
         }
         RoomRequest::FetchTurn { room, seq } => {
             let Some(window) = person_window(state, conn, user_id, &room, true).await? else {
@@ -1352,6 +1364,11 @@ async fn handle_inner(
             if !open(&room) {
                 return Ok(send(RoomEvent::Error {
                     message: "open the room first".into(),
+                }));
+            }
+            if !state.throttle.edit(user_id) {
+                return Ok(send(RoomEvent::Error {
+                    message: "too many removals; wait a minute".into(),
                 }));
             }
             let by_admin = admin.is_some_and(|sig| {
@@ -1391,6 +1408,14 @@ async fn handle_inner(
                     message: "open the room first".into(),
                 }));
             }
+            if !state.throttle.edit(user_id) {
+                return Ok(send(RoomEvent::Error {
+                    message: "too many history changes; wait a minute".into(),
+                }));
+            }
+            // The same lock as Open, so an Open that read the setting
+            // before this change cannot put the old one back after it.
+            let _writing = state.room_locks.lock(&room).await;
             if is_channel_room(db, &room).await? {
                 return Ok(send(RoomEvent::Error {
                     message: "a channel's history is set in its rules, by its admins".into(),

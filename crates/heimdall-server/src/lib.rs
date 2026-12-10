@@ -134,6 +134,8 @@ pub struct Config {
     pub history: heimdall_proto::Retention,
     /// Bytes all stored voice may take.
     pub voice_total: u64,
+    /// Bytes all stored text messages may take.
+    pub text_total: u64,
     /// Days announcements wait for those who were not logged in.
     pub announcement_days: u32,
     /// The message of the day from the config.
@@ -171,6 +173,7 @@ impl Default for Config {
             limits: config::LimitsSection::default(),
             history: config::HistorySection::default().retention(),
             voice_total: config::HistorySection::default().voice_total_mb << 20,
+            text_total: config::HistorySection::default().text_total_mb << 20,
             announcement_days: config::AnnouncementsSection::default().keep_days,
             motd: None,
         }
@@ -212,10 +215,13 @@ pub(crate) struct AppState {
     /// Per-account limits on what costs others ([`throttle`]).
     throttle: Arc<throttle::Throttle>,
     push: Option<Arc<push::Push>>,
-    /// Per channel room: held while its admin key or rules are read,
-    /// checked and stored, so two admins' changes cannot both pass the
-    /// version check.
+    /// Per room: held while a channel's admin key or rules, or a
+    /// conversation's history setting, are read, checked and stored, so
+    /// two changes cannot both pass the version check.
     room_locks: Arc<rooms::RoomLocks>,
+    /// Wakes the sweeper to send an announcement now: it alone sends
+    /// them, so none goes out twice.
+    announce_now: Arc<tokio::sync::Notify>,
     /// QUIC, once it is listening.
     quic: Arc<std::sync::OnceLock<quic::QuicInfo>>,
     /// What waits to go out to every connection together.
@@ -242,6 +248,7 @@ pub async fn serve(listener: TcpListener, config: Config, db: Db) -> anyhow::Res
         limits: Arc::new(web::Limits::default()),
         throttle: Arc::default(),
         room_locks: Arc::default(),
+        announce_now: Arc::default(),
         quic: Arc::default(),
         send_budget: hub::SendBudget::new(config.total_send_budget),
     };
@@ -1287,6 +1294,7 @@ async fn login(state: &AppState, first: ClientMessage, tx: &OutTx, addr: &str) -
                     may_admin,
                     device: device_token,
                     auth_generation: account.auth_generation,
+                    first_party,
                 },
             )
         })
@@ -1366,7 +1374,8 @@ async fn login(state: &AppState, first: ClientMessage, tx: &OutTx, addr: &str) -
         return None;
     }
 
-    if let Some(id) = last_announcement
+    // Noted only for the person's own apps: another app may not show it.
+    if let Some(id) = last_announcement.filter(|_| first_party)
         && let Err(e) = state.db.set_seen_announcement(account.id, id).await
     {
         tracing::error!("noting announcements given: {e:#}");

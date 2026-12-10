@@ -153,8 +153,9 @@ enum UserCommand {
 enum ChannelCommand {
     /// List channel names.
     List,
-    /// Take a channel out of the directory. Its conversation goes on for
-    /// those already in it; nobody new can find it by name.
+    /// Take a channel out of the directory and delete its stored history.
+    /// Its conversation goes on for those already in it; nobody new can
+    /// find it by name.
     Delete { name: String },
     /// Start a channel's conversation over with a fresh group, for one
     /// that was broken or taken over. Members join the new one the next
@@ -442,8 +443,11 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
             println!("Deleted {gone} stored items from {}.", name.trim());
         }
         ChannelCommand::Delete { name } => {
-            if db.delete_channel(&name).await? {
-                println!("Took {} out of the directory.", name.trim());
+            if db.delete_channel(&name, domain).await? {
+                println!(
+                    "Took {} out of the directory and deleted its stored history.",
+                    name.trim()
+                );
             } else {
                 anyhow::bail!("there is no channel called {}", name.trim());
             }

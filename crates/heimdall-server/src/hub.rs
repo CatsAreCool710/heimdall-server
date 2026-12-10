@@ -271,6 +271,9 @@ struct User {
     may_admin: bool,
     /// The device token this connection logged in with, if any.
     device: Option<i64>,
+    /// Whether it is one of the person's own Heimdall apps, not another
+    /// app with an OAuth token.
+    first_party: bool,
     /// The account's auth generation when it logged in: a password change,
     /// logging out everywhere or disabling the account moves it on, and
     /// ends this connection.
@@ -291,6 +294,8 @@ pub struct SessionInfo {
     pub auth_generation: i64,
     pub admin: bool,
     pub may_admin: bool,
+    /// One of the person's own Heimdall apps, not an OAuth app.
+    pub first_party: bool,
 }
 
 /// Who logs in, for [`Hub::login`].
@@ -301,6 +306,8 @@ pub struct LoginInfo {
     pub may_admin: bool,
     pub device: Option<i64>,
     pub auth_generation: i64,
+    /// One of the person's own Heimdall apps, not an OAuth app.
+    pub first_party: bool,
 }
 
 /// A new device waiting to be linked by one the account already has.
@@ -412,6 +419,7 @@ impl Hub {
                 auth_generation: u.auth_generation,
                 admin: u.admin,
                 may_admin: u.may_admin,
+                first_party: u.first_party,
             })
             .collect()
     }
@@ -475,6 +483,7 @@ impl Hub {
                 admin: who.admin && who.may_admin,
                 may_admin: who.may_admin,
                 device: who.device,
+                first_party: who.first_party,
                 auth_generation: who.auth_generation,
                 held: Some(Vec::new()),
                 tx,
@@ -750,6 +759,7 @@ mod tests {
                 may_admin: false,
                 device: None,
                 auth_generation: 0,
+                first_party: true,
             },
         );
         assert!(

@@ -1,7 +1,8 @@
 //! Limits on how fast one account may ask for what costs the server or
 //! other people something: commits, notes for someone's inbox, push
-//! watches and password guesses. All kept in memory only, so they record
-//! nothing about who does what, and start over when the server restarts.
+//! watches, stored history and password guesses. All kept in memory only,
+//! so they record nothing about who does what, and start over when the
+//! server restarts.
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -32,7 +33,7 @@ const WATCH_BURST: u32 = 600;
 /// Text messages one account may send per minute.
 pub(crate) const MESSAGES_PER_MINUTE: u32 = 30;
 
-/// One nudge per connection this often.
+/// One nudge per account this often.
 const NUDGE_EVERY: Duration = Duration::from_secs(5);
 
 /// One nudge to a whole channel this often.
@@ -42,6 +43,17 @@ const CHANNEL_NUDGE_EVERY: Duration = Duration::from_secs(60);
 /// minute, after a burst: catching up on many conversations at once.
 const HISTORY_PER_MINUTE: u32 = 120;
 const HISTORY_BURST: u32 = 600;
+
+/// Removals of stored items and changes to a conversation's history
+/// setting one account may make per minute, after a burst: someone
+/// clearing out what they sent.
+const EDITS_PER_MINUTE: u32 = 60;
+const EDIT_BURST: u32 = 300;
+
+/// Kibibytes of text and voice one account may have stored per hour, after
+/// a burst. Past it, what it sends is still relayed live, but not kept.
+const STORED_KIB_PER_HOUR: u32 = 64 * 1024;
+const STORED_KIB_BURST: u32 = 16 * 1024;
 
 /// Failed logins one username may have in [`FAILURE_WINDOW`] before more
 /// tries are refused until the window ends, whoever makes them.
@@ -58,9 +70,11 @@ pub(crate) struct Throttle {
     deliveries: DefaultKeyedRateLimiter<i64>,
     watches: DefaultKeyedRateLimiter<i64>,
     messages: DefaultKeyedRateLimiter<i64>,
-    nudges: DefaultKeyedRateLimiter<u64>,
+    nudges: DefaultKeyedRateLimiter<i64>,
     channel_nudges: DefaultKeyedRateLimiter<String>,
     history: DefaultKeyedRateLimiter<i64>,
+    edits: DefaultKeyedRateLimiter<i64>,
+    stored: DefaultKeyedRateLimiter<i64>,
     /// Lowercased username to its failures and when the first of them was.
     failures: Mutex<HashMap<String, (u32, Instant)>>,
 }
@@ -86,6 +100,12 @@ impl Default for Throttle {
             ),
             history: RateLimiter::keyed(
                 Quota::per_minute(nz(HISTORY_PER_MINUTE)).allow_burst(nz(HISTORY_BURST)),
+            ),
+            edits: RateLimiter::keyed(
+                Quota::per_minute(nz(EDITS_PER_MINUTE)).allow_burst(nz(EDIT_BURST)),
+            ),
+            stored: RateLimiter::keyed(
+                Quota::per_hour(nz(STORED_KIB_PER_HOUR)).allow_burst(nz(STORED_KIB_BURST)),
             ),
             failures: Mutex::new(HashMap::new()),
         }
@@ -117,17 +137,32 @@ impl Throttle {
         self.messages.check_key(&user_id).is_ok()
     }
 
-    /// Whether room connection `conn` may nudge now, and, for a channel,
-    /// whether the channel may be nudged.
-    pub(crate) fn nudge(&self, conn: u64, channel: Option<&str>) -> bool {
-        // The connection first: a refusal there must not use up the channel's.
-        self.nudges.check_key(&conn).is_ok()
+    /// Whether account `user_id` may nudge now, from any of its
+    /// connections, and, for a channel, whether the channel may be nudged.
+    pub(crate) fn nudge(&self, user_id: i64, channel: Option<&str>) -> bool {
+        // The account first: a refusal there must not use up the channel's.
+        self.nudges.check_key(&user_id).is_ok()
             && channel.is_none_or(|room| self.channel_nudges.check_key(&room.to_string()).is_ok())
     }
 
     /// Whether account `user_id` may ask for more stored history now.
     pub(crate) fn history(&self, user_id: i64) -> bool {
         self.history.check_key(&user_id).is_ok()
+    }
+
+    /// Whether account `user_id` may remove a stored item or change a
+    /// conversation's history setting now.
+    pub(crate) fn edit(&self, user_id: i64) -> bool {
+        self.edits.check_key(&user_id).is_ok()
+    }
+
+    /// Whether account `user_id` may have `bytes` more stored now. If not,
+    /// what it sends is relayed but not kept.
+    pub(crate) fn store(&self, user_id: i64, bytes: usize) -> bool {
+        let kib = u32::try_from(bytes.div_ceil(1024))
+            .unwrap_or(u32::MAX)
+            .max(1);
+        matches!(self.stored.check_key_n(&user_id, nz(kib)), Ok(Ok(())))
     }
 
     /// Whether `username` has failed to log in too often lately for
@@ -166,6 +201,8 @@ impl Throttle {
         self.nudges.retain_recent();
         self.channel_nudges.retain_recent();
         self.history.retain_recent();
+        self.edits.retain_recent();
+        self.stored.retain_recent();
         self.failures
             .lock()
             .retain(|_, (_, since)| since.elapsed() < FAILURE_WINDOW);
@@ -213,6 +250,31 @@ mod tests {
         }
         assert!(!t.watch(1));
         assert!(t.watch(2));
+    }
+
+    #[test]
+    fn stored_bytes_are_limited_per_account() {
+        let t = Throttle::default();
+        let item = 640 * 1024;
+        let fit = (STORED_KIB_BURST as usize * 1024) / item;
+        for _ in 0..fit {
+            assert!(t.store(1, item));
+        }
+        assert!(!t.store(1, item));
+        assert!(t.store(2, item));
+        assert!(
+            !t.store(3, (STORED_KIB_BURST as usize + 1) * 1024),
+            "never fits"
+        );
+    }
+
+    #[test]
+    fn nudges_are_limited_per_account() {
+        let t = Throttle::default();
+        assert!(t.nudge(1, None));
+        assert!(!t.nudge(1, None));
+        assert!(t.nudge(2, Some("room")));
+        assert!(!t.nudge(3, Some("room")), "a channel is nudged once");
     }
 
     #[test]

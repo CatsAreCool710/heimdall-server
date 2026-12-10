@@ -44,6 +44,8 @@ pub struct HistorySection {
     pub voice_per_conversation: u32,
     /// Megabytes all stored voice may take; the oldest turns go first.
     pub voice_total_mb: u64,
+    /// Megabytes all stored text messages may take; the oldest go first.
+    pub text_total_mb: u64,
 }
 
 impl Default for HistorySection {
@@ -54,6 +56,7 @@ impl Default for HistorySection {
             voice_hours: 24,
             voice_per_conversation: 50,
             voice_total_mb: 1024,
+            text_total_mb: 1024,
         }
     }
 }
@@ -474,6 +477,7 @@ impl FileConfig {
             limits: self.limits.clone(),
             history: self.history.retention(),
             voice_total: self.history.voice_total_mb.saturating_mul(1 << 20),
+            text_total: self.history.text_total_mb.saturating_mul(1 << 20),
             announcement_days: self.announcements.keep_days,
             motd: self.server.motd.clone().filter(|m| !m.trim().is_empty()),
         }
@@ -533,6 +537,8 @@ voice_hours = 24
 voice_per_conversation = 50
 # Megabytes all stored voice may take; the oldest turns go first.
 voice_total_mb = 1024
+# Megabytes all stored text messages may take; the oldest go first.
+text_total_mb = 1024
 
 [announcements]
 # Days an announcement from the admins waits for those not logged in.
