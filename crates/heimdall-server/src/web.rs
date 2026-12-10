@@ -109,6 +109,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/account/password", axum::routing::post(change_password))
         .route("/account/devices", axum::routing::post(forget_device))
         .route("/admin", get(admin_page).post(admin_action))
+        .fallback(not_found)
         .layer(middleware::from_fn(security_headers))
 }
 
@@ -151,42 +152,117 @@ async fn style() -> Response {
         .into_response()
 }
 
-const STYLE: &str = r#":root { color-scheme: light dark; font-family: system-ui, sans-serif; line-height: 1.5; }
-body { max-width: 40rem; margin: 0 auto; padding: 1rem; }
-nav ul { list-style: none; padding: 0; display: flex; flex-wrap: wrap; gap: 1rem; }
-label { display: block; margin-top: 1rem; font-weight: 600; }
-input[type=text], input[type=password], textarea { display: block; width: 100%; box-sizing: border-box; font: inherit; padding: .4rem; }
-button { font: inherit; margin-top: 1rem; padding: .4rem .9rem; }
-.inline { display: inline; }
-.inline button { margin: 0 .5rem 0 0; }
-fieldset { margin-top: 1rem; }
-fieldset label { display: inline; font-weight: normal; margin: 0 1rem 0 .25rem; }
-.hint { font-size: .95em; margin: .2rem 0 0; }
-[role=alert] { border-left: .3rem solid #c00; padding-left: .6rem; }
-[role=status] { border-left: .3rem solid #080; padding-left: .6rem; }
-.qr svg { width: 16rem; height: 16rem; background: #fff; padding: .5rem; }
-:focus-visible { outline: 3px solid #1a73e8; outline-offset: 2px; }
-"#;
+/// The pages' one stylesheet, served from `/style.css`.
+const STYLE: &str = include_str!("style.css");
+
+/// Its address, with the version so a new release is not styled by an old
+/// cached copy.
+const STYLE_URL: &str = concat!("/style.css?v=", env!("CARGO_PKG_VERSION"));
+
+tokio::task_local! {
+    /// The server's domain while a request is handled, for the page header.
+    static DOMAIN: String;
+}
+
+/// Makes the server's domain known to [`page`] for the whole request, so
+/// every page, error pages included, can show it in its header.
+pub(crate) async fn with_domain(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    DOMAIN
+        .scope(state.config.domain.clone(), next.run(request))
+        .await
+}
+
+/// The page for addresses that have none.
+pub(crate) async fn not_found() -> Response {
+    status_page(
+        StatusCode::NOT_FOUND,
+        "Page not found",
+        "There is no page at this address. Check it for typing mistakes, or start again from the home page.",
+    )
+}
 
 // --- page parts -----------------------------------------------------------
 
+/// A message at the top of a page after a form was sent.
 enum Flash {
     None,
     Ok(String),
+    /// A problem with the form as a whole.
     Problem(String),
+    /// A problem with one field, by its id: shown at the top and by the
+    /// field, which points to it with `aria-describedby`.
+    Field(&'static str, String),
+}
+
+impl Flash {
+    /// The problem with field `id`, if there is one.
+    fn problem_with(&self, id: &str) -> Option<&str> {
+        match self {
+            Flash::Field(field, text) if *field == id => Some(text),
+            _ => None,
+        }
+    }
+}
+
+/// A round icon beside a message, so it is not told by colour alone.
+/// Hidden from screen readers: the message's own words say the same.
+fn icon(symbol: &str) -> Markup {
+    html! { span class="icon" aria-hidden="true" { span { (symbol) } } }
 }
 
 fn flash(f: &Flash) -> Markup {
     html! {
         @match f {
             Flash::None => {},
-            Flash::Ok(text) => p role="status" { (text) },
-            Flash::Problem(text) => p role="alert" { (text) },
+            Flash::Ok(text) => p role="status" class="notice done" { (icon("✓")) span { (text) } },
+            Flash::Problem(text) | Flash::Field(_, text) => {
+                p role="alert" class="notice problem" { (icon("!")) span { (text) } }
+            }
+        }
+    }
+}
+
+/// A labelled form field: label, then any hint and error, then the control
+/// itself. `control` gets the `aria-describedby` value (hint and error ids)
+/// and the `aria-invalid` value, to put on the input.
+fn field(
+    f: &Flash,
+    id: &str,
+    label: &str,
+    hint: Option<Markup>,
+    control: impl FnOnce(Option<String>, Option<&'static str>) -> Markup,
+) -> Markup {
+    let problem = f.problem_with(id);
+    let hint_id = format!("{id}-hint");
+    let error_id = format!("{id}-error");
+    let described: Vec<&str> = [
+        hint.as_ref().map(|_| hint_id.as_str()),
+        problem.map(|_| error_id.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let described = (!described.is_empty()).then(|| described.join(" "));
+    html! {
+        div class="field" {
+            label for=(id) { (label) }
+            @if let Some(hint) = hint {
+                p class="hint" id=(hint_id) { (hint) }
+            }
+            @if let Some(problem) = problem {
+                p class="field-error" id=(error_id) { (icon("!")) span { "Error: " (problem) } }
+            }
+            (control(described, problem.map(|_| "true")))
         }
     }
 }
 
 pub(crate) fn page(title: &str, session: Option<&TokenUse>, body: Markup) -> Markup {
+    let domain = DOMAIN.try_with(String::clone).ok();
     html! {
         (DOCTYPE)
         html lang="en" {
@@ -194,27 +270,38 @@ pub(crate) fn page(title: &str, session: Option<&TokenUse>, body: Markup) -> Mar
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 meta name="referrer" content="no-referrer";
+                meta name="color-scheme" content="light dark";
                 title { (title) " - Heimdall" }
-                link rel="stylesheet" href="/style.css";
+                link rel="stylesheet" href=(STYLE_URL);
             }
             body {
-                header {
-                    nav aria-label="Site" {
-                        ul {
-                            li { a href="/" { "Home" } }
-                            @if let Some(s) = session {
-                                li { a href="/account" { "Your account" } }
-                                @if s.account.admin {
-                                    li { a href="/admin" { "Admin" } }
+                a class="skip" href="#main" { "Skip to content" }
+                header class="site-header" {
+                    div class="bar" {
+                        p class="brand" {
+                            span class="name" { "Heimdall" }
+                            @if let Some(domain) = &domain {
+                                " "
+                                span class="domain" { (domain) }
+                            }
+                        }
+                        nav aria-label="Site" {
+                            ul {
+                                li { a href="/" { "Home" } }
+                                @if let Some(s) = session {
+                                    li { a href="/account" { "Your account" } }
+                                    @if s.account.admin {
+                                        li { a href="/admin" { "Admin" } }
+                                    }
+                                } @else {
+                                    li { a href="/login" { "Log in" } }
+                                    li { a href="/signup" { "Sign up" } }
                                 }
-                            } @else {
-                                li { a href="/login" { "Log in" } }
-                                li { a href="/signup" { "Sign up" } }
                             }
                         }
                     }
                 }
-                main {
+                main id="main" tabindex="-1" {
                     h1 { (title) }
                     (body)
                 }
@@ -230,7 +317,14 @@ pub(crate) fn csrf_field(session: &TokenUse) -> Markup {
 pub(crate) fn status_page(status: StatusCode, title: &str, text: &str) -> Response {
     (
         status,
-        page(title, None, html! { p role="alert" { (text) } }),
+        page(
+            title,
+            None,
+            html! {
+                p role="alert" class="notice problem" { (icon("!")) span { (text) } }
+                p { a href="/" { "Go to the home page" } }
+            },
+        ),
     )
         .into_response()
 }
@@ -340,18 +434,20 @@ async fn home(State(state): State<AppState>, jar: CookieJar) -> Response {
         &format!("Heimdall for {domain}"),
         s.as_ref(),
         html! {
-            p { "This is the push-to-talk server for " strong { (domain) } ". People here have addresses like kim@" (domain) "." }
-            @if let Some(s) = &s {
-                p { "You are logged in as " (s.account.username) "@" (domain) ". " a href="/account" { "Go to your account" } "." }
-            } @else {
-                p { a href="/login" { "Log in" } " to open the app from here or manage your devices." }
-                @match mode {
-                    SignupMode::Closed => p { "Sign-ups are closed. Ask an admin of this server for an account." },
-                    SignupMode::Approval => p { a href="/signup" { "Ask for an account" } ". An admin approves each request." },
-                    SignupMode::Open => p { a href="/signup" { "Sign up" } " for an account." },
+            p class="lead" { "This is the push-to-talk server for " strong { (domain) } ". People here have addresses like kim@" (domain) "." }
+            div class="card" {
+                @if let Some(s) = &s {
+                    p { "You are logged in as " strong { (s.account.username) "@" (domain) } ". " a href="/account" { "Go to your account" } "." }
+                } @else {
+                    p { a href="/login" { "Log in" } " to open the app from here or manage your devices." }
+                    @match mode {
+                        SignupMode::Closed => p { "Sign-ups are closed. Ask an admin of this server for an account." },
+                        SignupMode::Approval => p { a href="/signup" { "Ask for an account" } ". An admin approves each request." },
+                        SignupMode::Open => p { a href="/signup" { "Sign up" } " for an account." },
+                    }
                 }
             }
-            p class="hint" { (SERVER_NAME) }
+            p class="hint small" { (SERVER_NAME) }
         },
     )
     .into_response()
@@ -386,25 +482,37 @@ fn signup_form(state: &AppState, mode: SignupMode, name: &str, note: &str, f: Fl
                 @if mode == SignupMode::Approval {
                     p { "An admin reads each request. You can log in once they approve yours." }
                 }
-                form method="post" action="/signup" {
-                    label for="username" { "Name" }
-                    input type="text" id="username" name="username" value=(name) required
-                        autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32"
-                        aria-describedby="username-hint";
-                    p class="hint" id="username-hint" { "Your address will be NAME@" (domain) ". Letters, digits, dots, dashes and underscores." }
-                    label for="password" { "Password" }
-                    input type="password" id="password" name="password" required minlength="8" maxlength="256"
-                        autocomplete="new-password" aria-describedby="password-hint";
-                    p class="hint" id="password-hint" { "At least 8 characters. A long phrase is best; a password manager is better." }
-                    label for="confirm" { "Password again" }
-                    input type="password" id="confirm" name="confirm" required autocomplete="new-password";
+                form class="card" method="post" action="/signup" {
+                    (field(&f, "username", "Name",
+                        Some(html! { "Your address will be NAME@" (domain) ". Letters, digits, dots, dashes and underscores." }),
+                        |described, invalid| html! {
+                            input type="text" id="username" name="username" value=(name) required
+                                autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32"
+                                aria-describedby=[described] aria-invalid=[invalid];
+                        }))
+                    (field(&f, "password", "Password",
+                        Some(html! { "At least 8 characters. A long phrase is best; a password manager is better." }),
+                        |described, invalid| html! {
+                            input type="password" id="password" name="password" required minlength="8" maxlength="256"
+                                autocomplete="new-password" aria-describedby=[described] aria-invalid=[invalid];
+                        }))
+                    (field(&f, "confirm", "Password again", None, |described, invalid| html! {
+                        input type="password" id="confirm" name="confirm" required autocomplete="new-password"
+                            aria-describedby=[described] aria-invalid=[invalid];
+                    }))
                     @if mode == SignupMode::Approval {
-                        label for="note" { "Note to the admins (optional)" }
-                        textarea id="note" name="note" rows="3" maxlength="500" aria-describedby="note-hint" { (note) }
-                        p class="hint" id="note-hint" { "Who you are, or who invited you." }
+                        (field(&f, "note", "Note to the admins (optional)",
+                            Some(html! { "Who you are, or who invited you." }),
+                            |described, invalid| html! {
+                                textarea id="note" name="note" rows="3" maxlength="500"
+                                    aria-describedby=[described] aria-invalid=[invalid] { (note) }
+                            }))
                     }
-                    button type="submit" { (title) }
+                    div class="actions" {
+                        button type="submit" class="primary" { (title) }
+                    }
                 }
+                p { "Already have an account? " a href="/login" { "Log in" } "." }
             }
         },
     )
@@ -432,25 +540,19 @@ async fn signup(
         Ok(mode) => mode,
         Err(e) => return internal(e),
     };
-    let again = |problem: String| {
-        signup_form(
-            &state,
-            mode,
-            &form.username,
-            &form.note,
-            Flash::Problem(problem),
-        )
-        .into_response()
-    };
+    let again = |f: Flash| signup_form(&state, mode, &form.username, &form.note, f).into_response();
     if mode == SignupMode::Closed {
         return signup_form(&state, mode, "", "", Flash::None).into_response();
     }
     if form.password != form.confirm {
-        return again("The two passwords are different.".into());
+        return again(Flash::Field(
+            "confirm",
+            "The two passwords are different.".into(),
+        ));
     }
     let name = match state.config.local_name(&form.username) {
         Ok(name) => name,
-        Err(problem) => return again(problem),
+        Err(problem) => return again(Flash::Field("username", problem)),
     };
     let kind = match mode {
         SignupMode::Approval => NewAccount::Pending {
@@ -461,7 +563,17 @@ async fn signup(
     let account = match state.db.create_account(&name, &form.password, kind).await {
         Ok(account) => account,
         Err(AuthError::Internal(e)) => return internal(e),
-        Err(e) => return again(capitalize(&e.to_string())),
+        Err(e) => {
+            // Which field the problem is with: the database only says
+            // "invalid", and its password rules all start "passwords".
+            let text = e.to_string();
+            let field = match &e {
+                AuthError::Invalid(_) if text.starts_with("passwords") => "password",
+                AuthError::Invalid(_) | AuthError::Taken(_) => "username",
+                _ => return again(Flash::Problem(capitalize(&text))),
+            };
+            return again(Flash::Field(field, capitalize(&text)));
+        }
     };
     let address = format!("{}@{}", account.username, state.config.domain);
     if mode == SignupMode::Approval {
@@ -471,7 +583,7 @@ async fn signup(
             "Request sent",
             None,
             html! {
-                p role="status" { "Thanks. Your request for " (address) " is waiting for an admin." }
+                p role="status" class="notice done" { (icon("✓")) span { "Thanks. Your request for " (address) " is waiting for an admin." } }
                 p { "Once it is approved, " a href="/login" { "log in" } " with your address and password, here or in the app." }
             },
         )
@@ -482,7 +594,7 @@ async fn signup(
             "Account created",
             None,
             html! {
-                p role="status" { "Your address is " strong { (address) } "." }
+                p role="status" class="notice done" { (icon("✓")) span { "Your address is " strong { (address) } "." } }
                 p { a href="/login" { "Log in" } " to open the app, or log in from the app with your address and password." }
             },
         )
@@ -544,15 +656,22 @@ fn login_form(name: &str, next: &str, f: Flash) -> Markup {
             @if !next.is_empty() {
                 p { "Log in to approve the app." }
             }
-            form method="post" action="/login" {
+            form class="card" method="post" action="/login" {
                 input type="hidden" name="next" value=(next);
-                label for="username" { "Address" }
-                input type="text" id="username" name="username" value=(name) required
-                    autocomplete="username" autocapitalize="none" spellcheck="false";
-                label for="password" { "Password" }
-                input type="password" id="password" name="password" required autocomplete="current-password";
-                button type="submit" { "Log in" }
+                (field(&f, "username", "Address", None, |described, invalid| html! {
+                    input type="text" id="username" name="username" value=(name) required
+                        autocomplete="username" autocapitalize="none" spellcheck="false"
+                        aria-describedby=[described] aria-invalid=[invalid];
+                }))
+                (field(&f, "password", "Password", None, |described, invalid| html! {
+                    input type="password" id="password" name="password" required autocomplete="current-password"
+                        aria-describedby=[described] aria-invalid=[invalid];
+                }))
+                div class="actions" {
+                    button type="submit" class="primary" { "Log in" }
+                }
             }
+            p { "No account yet? " a href="/signup" { "Sign up" } "." }
         },
     )
 }
@@ -587,7 +706,12 @@ async fn login(
     let name = match state.config.local_name(&form.username) {
         Ok(name) => name,
         Err(problem) => {
-            return login_form(&form.username, &form.next, Flash::Problem(problem)).into_response();
+            return login_form(
+                &form.username,
+                &form.next,
+                Flash::Field("username", problem),
+            )
+            .into_response();
         }
     };
     if state.throttle.login_locked(&name) {
@@ -660,7 +784,10 @@ async fn logout(
         page(
             "Logged out",
             None,
-            html! { p role="status" { "You are logged out." } },
+            html! {
+                p role="status" class="notice done" { (icon("✓")) span { "You are logged out." } }
+                p { a href="/login" { "Log in again" } }
+            },
         ),
     )
         .into_response()
@@ -686,57 +813,80 @@ async fn account_page(state: &AppState, s: &TokenUse, f: Flash) -> Response {
         Some(s),
         html! {
             (flash(&f))
-            p { "Your address is " strong { (address) } "." }
+            p class="lead" { "Your address is " strong { (address) } "." }
             @if s.account.admin {
                 p { "You are an admin of this server. " a href="/admin" { "Manage sign-ups and accounts" } "." }
             }
 
-            h2 { "Open the app" }
-            p { "Get a link that logs the Heimdall app in as you, without typing your password. It also comes as a QR code for a phone." }
-            form method="post" action="/account/link" {
-                (csrf_field(s))
-                button type="submit" { "Make a login link" }
+            section class="card" {
+                h2 { "Open the app" }
+                p { "Get a link that logs the Heimdall app in as you, without typing your password. It also comes as a QR code for a phone." }
+                form method="post" action="/account/link" {
+                    (csrf_field(s))
+                    button type="submit" class="primary" { "Make a login link" }
+                }
             }
 
-            h2 { "Apps and devices" }
-            @if devices.is_empty() {
-                p { "No app is staying logged in as you." }
-            } @else {
-                p { "These apps stay logged in as you, including other apps you approved. Log out any you do not recognise, then change your password." }
-                ul {
-                    @for d in &devices {
-                        li {
-                            (d.label) ", logged in " (when(d.created_at))
-                            @if let Some(used) = d.last_used_at { ", last used " (when(used)) }
-                            ". "
-                            form class="inline" method="post" action="/account/devices" {
-                                (csrf_field(s))
-                                input type="hidden" name="device" value=(d.id);
-                                button type="submit" { "Log out " (d.label) }
+            section class="card" {
+                h2 { "Apps and devices" }
+                @if devices.is_empty() {
+                    p { "No app is staying logged in as you." }
+                } @else {
+                    p { "These apps stay logged in as you, including other apps you approved. Log out any you do not recognise, then change your password." }
+                    ul class="rows" {
+                        @for d in &devices {
+                            li {
+                                span class="what" {
+                                    strong { (d.label) }
+                                    span class="muted small" {
+                                        ", logged in " (when(d.created_at))
+                                        @if let Some(used) = d.last_used_at { ", last used " (when(used)) }
+                                        ". "
+                                    }
+                                }
+                                form class="inline" method="post" action="/account/devices" {
+                                    (csrf_field(s))
+                                    input type="hidden" name="device" value=(d.id);
+                                    button type="submit" class="danger compact" { "Log out " (d.label) }
+                                }
                             }
                         }
                     }
                 }
             }
 
-            h2 { "Change password" }
-            p { "Changing it logs out every other browser and device." }
-            form method="post" action="/account/password" {
-                (csrf_field(s))
-                input type="text" name="username" value=(address) autocomplete="username" hidden;
-                label for="current" { "Current password" }
-                input type="password" id="current" name="current" required autocomplete="current-password";
-                label for="new" { "New password" }
-                input type="password" id="new" name="new" required minlength="8" maxlength="256" autocomplete="new-password";
-                label for="confirm" { "New password again" }
-                input type="password" id="confirm" name="confirm" required autocomplete="new-password";
-                button type="submit" { "Change password" }
+            section class="card" {
+                h2 { "Change password" }
+                p { "Changing it logs out every other browser and device." }
+                form method="post" action="/account/password" {
+                    (csrf_field(s))
+                    input type="text" name="username" value=(address) autocomplete="username" hidden;
+                    (field(&f, "current", "Current password", None, |described, invalid| html! {
+                        input type="password" id="current" name="current" required autocomplete="current-password"
+                            aria-describedby=[described] aria-invalid=[invalid];
+                    }))
+                    (field(&f, "new", "New password",
+                        Some(html! { "At least 8 characters." }),
+                        |described, invalid| html! {
+                            input type="password" id="new" name="new" required minlength="8" maxlength="256"
+                                autocomplete="new-password" aria-describedby=[described] aria-invalid=[invalid];
+                        }))
+                    (field(&f, "confirm", "New password again", None, |described, invalid| html! {
+                        input type="password" id="confirm" name="confirm" required autocomplete="new-password"
+                            aria-describedby=[described] aria-invalid=[invalid];
+                    }))
+                    div class="actions" {
+                        button type="submit" class="primary" { "Change password" }
+                    }
+                }
             }
 
-            h2 { "Log out" }
-            form method="post" action="/logout" {
-                (csrf_field(s))
-                button type="submit" { "Log out of this browser" }
+            section class="card" {
+                h2 { "Log out" }
+                form method="post" action="/logout" {
+                    (csrf_field(s))
+                    button type="submit" { "Log out of this browser" }
+                }
             }
         },
     )
@@ -796,17 +946,21 @@ async fn make_link(
         "Login link",
         Some(&s),
         html! {
-            p { "It works once, for the next 10 minutes. Anyone who has it can log in as you, so do not share it." }
-            p { a href=(link) { "Open Heimdall and log in as " (address) } }
-            @if let Some(svg) = qr {
-                figure class="qr" {
-                    div role="img" aria-label="QR code of the login link" { (PreEscaped(svg)) }
-                    figcaption { "Scan this with a phone that has Heimdall." }
+            p class="notice problem" { (icon("!")) span { "It works once, for the next 10 minutes. Anyone who has it can log in as you, so do not share it." } }
+            div class="card" {
+                p class="lead" { a href=(link) { "Open Heimdall and log in as " (address) } }
+                @if let Some(svg) = qr {
+                    figure class="qr" {
+                        div role="img" aria-label="QR code of the login link" { (PreEscaped(svg)) }
+                        figcaption { "Scan this with a phone that has Heimdall." }
+                    }
                 }
+                div class="field" {
+                    label for="link" { "The link, to copy" }
+                    input type="text" id="link" class="mono" value=(link) readonly;
+                }
+                p class="hint" { "The link opens the app if it is installed and has registered heimdall links; the app does that when it first runs." }
             }
-            label for="link" { "The link, to copy" }
-            input type="text" id="link" value=(link) readonly;
-            p { "The link opens the app if it is installed and has registered heimdall links; the app does that when it first runs." }
             p { a href="/account" { "Back to your account" } }
         },
     )
@@ -839,7 +993,7 @@ async fn change_password(
         return account_page(
             &state,
             &s,
-            Flash::Problem("The two new passwords are different.".into()),
+            Flash::Field("confirm", "The two new passwords are different.".into()),
         )
         .await;
     }
@@ -861,7 +1015,7 @@ async fn change_password(
             return account_page(
                 &state,
                 &s,
-                Flash::Problem("Your current password is not right.".into()),
+                Flash::Field("current", "Your current password is not right.".into()),
             )
             .await;
         }
@@ -870,7 +1024,8 @@ async fn change_password(
         Ok(_) => {}
         Err(AuthError::Internal(e)) => return internal(e),
         Err(e) => {
-            return account_page(&state, &s, Flash::Problem(capitalize(&e.to_string()))).await;
+            let problem = Flash::Field("new", capitalize(&e.to_string()));
+            return account_page(&state, &s, problem).await;
         }
     }
     // Log out everything else, and start a fresh session here.
@@ -1021,13 +1176,13 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
         Ok(all) => all,
         Err(e) => return internal(e),
     };
-    let action_form = |action: &'static str, name: &str, label: String| {
+    let action_form = |action: &'static str, name: &str, label: String, class: &'static str| {
         html! {
             form class="inline" method="post" action="/admin" {
                 (csrf_field(s))
                 input type="hidden" name="action" value=(action);
                 input type="hidden" name="name" value=(name);
-                button type="submit" { (label) }
+                button type="submit" class=(class) { (label) }
             }
         }
     };
@@ -1038,77 +1193,104 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
             (flash(&f))
             p { "Admins decide who gets an account. Everything said, and everyone's contacts and channels, are encrypted on their devices: the server cannot hear or read them, so nobody running it can either. Like other chat servers, it does see who is connected and who talks with whom." }
 
-            h2 { "Sign-ups" }
-            p { "Now " (admin::describe(mode)) "." }
-            form method="post" action="/admin" {
-                (csrf_field(s))
-                input type="hidden" name="action" value="set_signups";
-                fieldset {
-                    legend { "Who may create an account" }
-                    @for (value, label) in [("closed", "Only admins"), ("approval", "Anyone, with approval"), ("open", "Anyone")] {
-                        input type="radio" id={ "mode-" (value) } name="mode" value=(value) checked[mode.as_str() == value];
-                        label for={ "mode-" (value) } { (label) }
+            section class="card" {
+                h2 { "Sign-ups" }
+                p { "Now " (admin::describe(mode)) "." }
+                form method="post" action="/admin" {
+                    (csrf_field(s))
+                    input type="hidden" name="action" value="set_signups";
+                    fieldset {
+                        legend { "Who may create an account" }
+                        @for (value, label) in [("closed", "Only admins"), ("approval", "Anyone, with approval"), ("open", "Anyone")] {
+                            div class="choice" {
+                                input type="radio" id={ "mode-" (value) } name="mode" value=(value) checked[mode.as_str() == value];
+                                label for={ "mode-" (value) } { (label) }
+                            }
+                        }
                     }
+                    button type="submit" class="primary" { "Save" }
                 }
-                button type="submit" { "Save" }
             }
 
-            h2 { "Announce" }
-            p { "An announcement goes to every user: now to those logged in, and to the others when they next log in, for " (state.config.announcement_days) " days. It comes from the server, so it is not end-to-end encrypted." }
-            form method="post" action="/admin" {
-                (csrf_field(s))
-                input type="hidden" name="action" value="announce";
-                label for="announce-text" { "Announcement" }
-                textarea id="announce-text" name="text" rows="4" maxlength=(heimdall_proto::MAX_ANNOUNCEMENT_CHARS) required {}
-                button type="submit" { "Send to everyone" }
-            }
-
-            h2 { "Message of the day" }
-            p { "Sent at login: what this server is for, its rules, who runs it. The apps read it when it changes. Leave it empty for none." }
-            form method="post" action="/admin" {
-                (csrf_field(s))
-                input type="hidden" name="action" value="motd";
-                label for="motd-text" { "Message of the day" }
-                textarea id="motd-text" name="text" rows="6" maxlength=(heimdall_proto::MAX_ANNOUNCEMENT_CHARS) {
-                    (motd.unwrap_or_default())
+            section class="card" {
+                h2 { "Announce" }
+                p { "An announcement goes to every user: now to those logged in, and to the others when they next log in, for " (state.config.announcement_days) " days. It comes from the server, so it is not end-to-end encrypted." }
+                form method="post" action="/admin" {
+                    (csrf_field(s))
+                    input type="hidden" name="action" value="announce";
+                    div class="field" {
+                        label for="announce-text" { "Announcement" }
+                        textarea id="announce-text" name="text" rows="4" maxlength=(heimdall_proto::MAX_ANNOUNCEMENT_CHARS) required {}
+                    }
+                    button type="submit" class="primary" { "Send to everyone" }
                 }
-                button type="submit" { "Save" }
             }
 
-            h2 { "Waiting for approval (" (pending.len()) ")" }
-            @if pending.is_empty() {
-                p { "No requests waiting." }
-            }
-            @for p in &pending {
-                h3 { (p.name) }
-                p { "Asked " (when(p.requested_at)) "." }
-                @if !p.note.is_empty() {
-                    p { "They wrote: " }
-                    blockquote { (p.note) }
+            section class="card" {
+                h2 { "Message of the day" }
+                p { "Sent at login: what this server is for, its rules, who runs it. The apps read it when it changes. Leave it empty for none." }
+                form method="post" action="/admin" {
+                    (csrf_field(s))
+                    input type="hidden" name="action" value="motd";
+                    div class="field" {
+                        label for="motd-text" { "Message of the day" }
+                        textarea id="motd-text" name="text" rows="6" maxlength=(heimdall_proto::MAX_ANNOUNCEMENT_CHARS) {
+                            (motd.unwrap_or_default())
+                        }
+                    }
+                    button type="submit" class="primary" { "Save" }
                 }
-                (action_form("approve", &p.name, format!("Approve {}", p.name)))
-                (action_form("reject", &p.name, format!("Turn {} away", p.name)))
             }
 
-            h2 { "Accounts (" (accounts.len()) ")" }
-            ul {
-                @for a in &accounts {
-                    li {
-                        (a.name)
-                        @if a.admin { ", admin" }
-                        @if a.disabled { ", disabled" }
-                        ". "
-                        @if a.name != s.account.username {
-                            @if a.disabled {
-                                (action_form("enable", &a.name, format!("Enable {}", a.name)))
-                            } @else {
-                                (action_form("disable", &a.name, format!("Disable {}", a.name)))
+            section class="card" {
+                h2 { "Waiting for approval (" (pending.len()) ")" }
+                @if pending.is_empty() {
+                    p { "No requests waiting." }
+                }
+                ul class="rows" {
+                    @for p in &pending {
+                        li {
+                            div class="what" {
+                                h3 { (p.name) }
+                                p class="muted small" { "Asked " (when(p.requested_at)) "." }
+                                @if !p.note.is_empty() {
+                                    p { "They wrote: " }
+                                    blockquote { (p.note) }
+                                }
+                            }
+                            div class="buttons" {
+                                (action_form("approve", &p.name, format!("Approve {}", p.name), "primary compact"))
+                                (action_form("reject", &p.name, format!("Turn {} away", p.name), "danger compact"))
                             }
                         }
                     }
                 }
             }
-            p { "Admins are made on the server: heimdall-server user make-admin NAME." }
+
+            section class="card" {
+                h2 { "Accounts (" (accounts.len()) ")" }
+                ul class="rows" {
+                    @for a in &accounts {
+                        li {
+                            span class="what" {
+                                (a.name)
+                                @if a.admin { ", admin" }
+                                @if a.disabled { ", disabled" }
+                                ". "
+                            }
+                            @if a.name != s.account.username {
+                                @if a.disabled {
+                                    (action_form("enable", &a.name, format!("Enable {}", a.name), "compact"))
+                                } @else {
+                                    (action_form("disable", &a.name, format!("Disable {}", a.name), "danger compact"))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            p class="hint" { "Admins are made on the server: " code { "heimdall-server user make-admin NAME" } "." }
         },
     )
     .into_response()

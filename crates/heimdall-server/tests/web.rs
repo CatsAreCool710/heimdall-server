@@ -352,3 +352,79 @@ async fn logins_are_rate_limited() {
     }
     assert!(limited);
 }
+
+#[tokio::test]
+async fn pages_share_a_layout_and_point_to_field_errors() {
+    let site = start().await;
+
+    // The stylesheet comes from the server itself.
+    let res = site
+        .http
+        .get(format!("{}/style.css", site.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(
+        res.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/css")
+    );
+    assert!(
+        res.text()
+            .await
+            .unwrap()
+            .contains("prefers-color-scheme: dark")
+    );
+
+    // Unknown addresses get a page of their own, locked down like the rest,
+    // with the header naming the server.
+    let res = site
+        .http
+        .get(format!("{}/nowhere", site.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert!(res.headers().contains_key("content-security-policy"));
+    let page = res.text().await.unwrap();
+    assert!(page.contains("Page not found"), "{page}");
+    assert!(page.contains("href=\"/style.css?v="), "{page}");
+    assert!(
+        page.contains("<span class=\"domain\">example.org</span>"),
+        "{page}"
+    );
+    assert!(page.contains("href=\"#main\""), "{page}");
+
+    // A problem with one field is shown by it, and the field points to it.
+    let page = site
+        .post(
+            "/login",
+            None,
+            &[("username", "kim@elsewhere.example.org"), ("password", "x")],
+        )
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("role=\"alert\""), "{page}");
+    assert!(page.contains("id=\"username-error\""), "{page}");
+    assert!(
+        page.contains("aria-describedby=\"username-error\" aria-invalid=\"true\""),
+        "{page}"
+    );
+    // A wrong password does not say which field was wrong.
+    let page = site
+        .post(
+            "/login",
+            None,
+            &[("username", "Kim"), ("password", "wrong")],
+        )
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("role=\"alert\""), "{page}");
+    assert!(!page.contains("aria-invalid"), "{page}");
+}

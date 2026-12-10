@@ -315,6 +315,10 @@ pub async fn serve(listener: TcpListener, config: Config, db: Db) -> anyhow::Res
         .route("/.well-known/heimdall", get(well_known))
         .merge(web::routes())
         .merge(oauth::routes())
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            web::with_domain,
+        ))
         .with_state(state);
     axum::serve(
         listener,

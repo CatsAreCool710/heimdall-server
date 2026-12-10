@@ -397,24 +397,27 @@ fn approval_page(
         &format!("Approve {}", client.name),
         Some(s),
         html! {
-            p { "The app " strong { (client.name) } " wants to use your account." }
+            p class="lead" { "The app " strong { (client.name) } " wants to use your account." }
             @if !client.website.is_empty() {
                 p { "It says its website is " (client.website) "." }
             }
-            h2 { "It asks to" }
-            ul {
-                @for scope in scopes {
-                    @if let Some(text) = describe_scope(scope, s.account.admin) {
-                        li { (text) }
+            div class="card" {
+                h2 { "It asks to" }
+                ul {
+                    @for scope in scopes {
+                        @if let Some(text) = describe_scope(scope, s.account.admin) {
+                            li { (text) }
+                        }
                     }
                 }
-            }
-            p { "You can log it out at any time on your account page, under Apps and devices." }
-            form method="post" action=(action) {
-                (csrf_field(s))
-                button type="submit" name="decision" value="allow" { "Allow " (client.name) }
-                " "
-                button type="submit" name="decision" value="deny" { "Deny" }
+                p class="hint" { "You can log it out at any time on your account page, under Apps and devices." }
+                form method="post" action=(action) {
+                    (csrf_field(s))
+                    div class="actions" {
+                        button type="submit" class="primary" name="decision" value="allow" { "Allow " (client.name) }
+                        button type="submit" name="decision" value="deny" { "Deny" }
+                    }
+                }
             }
         },
     )
@@ -806,14 +809,14 @@ fn shown_code(response: &Response, client: &OAuthClient) -> Option<Response> {
     let body = match pairs.get("code") {
         Some(code) => html! {
             p { "Type or paste this code into " (client.name) ":" }
-            p { code { (code) } }
-            p { "It works once, within ten minutes." }
+            p class="code" { code { (code) } }
+            p class="hint" { "It works once, within ten minutes." }
         },
         None if pairs.get("error").is_some_and(|e| e == "access_denied") => {
-            html! { p role="status" { "You did not allow " (client.name) " in." } }
+            html! { p role="status" class="notice done" { "You did not allow " (client.name) " in." } }
         }
         None => html! {
-            p role="alert" {
+            p role="alert" class="notice problem" {
                 (client.name) " asked for something it may not have, so it was not let in ("
                 (pairs.get("error").map(String::as_str).unwrap_or("unknown error")) ")."
             }
