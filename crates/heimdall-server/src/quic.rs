@@ -293,13 +293,16 @@ async fn connection(state: AppState, incoming: quinn::Incoming) {
         let mut frames = FramedRead::new(recv, codec());
         loop {
             let item = tokio::select! {
-                f = frames.next() => match f.and_then(Result::ok).as_deref().and_then(inbound) {
-                    Some(item) => item,
-                    None => break,
-                },
+                // Audio that has arrived goes first: the message ending a
+                // turn is sent after its audio, and must not overtake it.
+                biased;
                 d = conn.read_datagram() => match d {
                     Ok(audio) => Inbound::Binary(audio.to_vec()),
                     Err(_) => break,
+                },
+                f = frames.next() => match f.and_then(Result::ok).as_deref().and_then(inbound) {
+                    Some(item) => item,
+                    None => break,
                 },
             };
             if in_tx.send(item).await.is_err() {
