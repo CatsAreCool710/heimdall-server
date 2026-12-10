@@ -69,6 +69,7 @@ package() {
 
     local doc="$pkgdir/usr/share/doc/heimdall-server"
     install -Dm644 "$_root/packaging/nginx.conf" "$doc/nginx.conf"
+    install -Dm755 "$_root/packaging/certbot-deploy-hook.sh" "$doc/certbot-deploy-hook.sh"
     install -Dm644 "$_root/README.md" "$doc/README.md"
     install -Dm644 "$_root/protocol/docs/privacy.md" "$doc/privacy.md"
     install -Dm644 "$_root/protocol/docs/encryption.md" "$doc/encryption.md"

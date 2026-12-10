@@ -4,3 +4,4 @@ d /var/lib/heimdall 0700 heimdall heimdall -
 d /var/log/heimdall 0700 heimdall heimdall -
 d /etc/heimdall 0750 root heimdall -
 z /etc/heimdall/heimdall.toml 0640 root heimdall -
+d /etc/heimdall/tls 0750 root heimdall -

@@ -21,6 +21,8 @@ pub struct FileConfig {
     #[serde(default)]
     pub push: PushSection,
     #[serde(default)]
+    pub quic: QuicSection,
+    #[serde(default)]
     pub logging: LoggingSection,
 }
 
@@ -83,6 +85,45 @@ impl Default for PushSection {
 
 fn yes() -> bool {
     true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuicSection {
+    /// Take QUIC connections, the clients' first choice. Off, they use the
+    /// WebSocket.
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// UDP address to listen on. QUIC does not go through nginx: open this
+    /// port in the firewall.
+    #[serde(default = "default_quic_bind")]
+    pub bind: SocketAddr,
+    /// The host clients reach QUIC at, when not the WebSocket's host.
+    #[serde(default)]
+    pub host: Option<String>,
+    /// Certificate chain and key, PEM, such as Let's Encrypt's
+    /// fullchain.pem and privkey.pem. Without them the server makes its
+    /// own, which clients trust through the discovery document.
+    #[serde(default)]
+    pub cert: Option<PathBuf>,
+    #[serde(default)]
+    pub key: Option<PathBuf>,
+}
+
+impl Default for QuicSection {
+    fn default() -> Self {
+        QuicSection {
+            enabled: true,
+            bind: default_quic_bind(),
+            host: None,
+            cert: None,
+            key: None,
+        }
+    }
+}
+
+fn default_quic_bind() -> SocketAddr {
+    SocketAddr::from(([0, 0, 0, 0], heimdall_proto::DEFAULT_PORT))
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -175,6 +216,14 @@ impl FileConfig {
         let mut config =
             Self::parse(&text).with_context(|| format!("in config file {}", path.display()))?;
         let base = path.parent().unwrap_or(Path::new("."));
+        for path in [&mut config.quic.cert, &mut config.quic.key]
+            .into_iter()
+            .flatten()
+        {
+            if path.is_relative() {
+                *path = base.join(&*path);
+            }
+        }
         if config.database.path.is_relative() {
             config.database.path = base.join(&config.database.path);
         }
@@ -196,6 +245,9 @@ impl FileConfig {
             bail!(
                 "server.websocket_url must start with wss:// (or ws:// for testing), like wss://heimdall.example.org/ws"
             );
+        }
+        if config.quic.cert.is_some() != config.quic.key.is_some() {
+            bail!("quic.cert and quic.key go together: set both, or neither");
         }
         if let Some(contact) = &config.push.contact
             && !(contact.starts_with("mailto:") || contact.starts_with("https://"))
@@ -220,6 +272,12 @@ impl FileConfig {
             push_contact: self.push.contact.clone(),
             push_allow_local: false,
             log_addresses: self.logging.addresses,
+            quic: self.quic.enabled.then(|| crate::QuicConfig {
+                bind: self.quic.bind,
+                host: self.quic.host.clone(),
+                cert: self.quic.cert.clone(),
+                key: self.quic.key.clone(),
+            }),
         }
     }
 }
@@ -273,6 +331,22 @@ format = "text"
 # failures), "failures" (failed logins only, for fail2ban) or "none".
 # Conversations are never logged.
 addresses = "failures"
+
+[quic]
+# QUIC (UDP) is what the apps try first: lost audio is skipped instead of
+# holding up the rest, and phones keep their connection when switching
+# networks. They fall back to the WebSocket when UDP is blocked.
+enabled = true
+# It does not go through nginx: open this UDP port in the firewall.
+bind = "0.0.0.0:{port}"
+# The host the apps reach it at, if not the WebSocket's host.
+# host = "heimdall.{domain}"
+# A certificate, such as Let's Encrypt's. Renewals are picked up by
+# themselves. The files must be readable by the heimdall user (see the
+# README). Without these, the server makes its own certificate and the
+# apps trust it through the discovery document.
+# cert = "/etc/heimdall/tls/fullchain.pem"
+# key = "/etc/heimdall/tls/privkey.pem"
 "#,
         port = heimdall_proto::DEFAULT_PORT,
         max = heimdall_proto::MAX_TALK_SECONDS,

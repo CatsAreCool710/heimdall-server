@@ -7,6 +7,8 @@ post_install() {
        sudo -u heimdall heimdall-server user add yourname --admin
   3. sudo systemctl enable --now heimdall
   4. Put nginx in front for TLS: /usr/share/doc/heimdall-server/nginx.conf
+  5. Open UDP port 7373 for QUIC, which the apps try first. For it to use
+     your Let's Encrypt certificate: /usr/share/doc/heimdall-server/certbot-deploy-hook.sh
   The server and its commands refuse to run as root.
 END
 }

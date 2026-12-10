@@ -44,4 +44,6 @@ Installed. Next:
   sudo -u heimdall heimdall-server user add yourname --admin
   sudo systemctl enable --now heimdall
 Put nginx in front for TLS: packaging/nginx.conf.
+Open UDP port 7373 for QUIC, and for your Let's Encrypt certificate there
+see packaging/certbot-deploy-hook.sh.
 END

@@ -1,0 +1,326 @@
+//! Connections over QUIC (quinn), the clients' first choice: one stream
+//! carries the same messages as the WebSocket, and audio goes as datagrams,
+//! so a lost frame is skipped instead of holding up the ones behind it, and
+//! a phone that moves from Wi-Fi to mobile data keeps its connection.
+//!
+//! QUIC reaches the server directly on its own UDP port, not through
+//! nginx, so the server does its TLS itself, with either:
+//! - certificate files, such as Let's Encrypt's (`quic.cert`, `quic.key`):
+//!   clients check them against the system's roots like any HTTPS site,
+//!   and renewed files are picked up without a restart; or
+//! - with none set, a certificate the server makes for itself and keeps in
+//!   the database. Clients learn its SHA-256 from the discovery document
+//!   (served over HTTPS) and accept only that certificate.
+//!
+//! Everything said is end-to-end encrypted inside this anyway.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime};
+
+use anyhow::Context;
+use base64::Engine;
+use bytes::{BufMut, Bytes, BytesMut};
+use futures_util::{SinkExt, StreamExt};
+use heimdall_proto::{FRAME_BINARY, FRAME_TEXT, MAX_FRAME, QUIC_ALPN};
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
+use tokio::sync::mpsc;
+use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
+
+use crate::hub::Outbound;
+use crate::{AppState, CLIENT_QUEUE, Inbound, LOGIN_TIMEOUT, QuicConfig, run_session};
+
+/// The settings the certificate and its key are kept under (DER, base64).
+const CERT_SETTING: &str = "quic_cert";
+const KEY_SETTING: &str = "quic_key";
+/// A connection that has sent nothing, not even a keep-alive, this long is
+/// gone.
+const IDLE: Duration = Duration::from_secs(90);
+const KEEP_ALIVE: Duration = Duration::from_secs(25);
+/// A stream message waits this long after the last datagram, so the end of
+/// a turn cannot overtake the turn's last audio.
+const AFTER_AUDIO: Duration = Duration::from_millis(60);
+/// How often certificate files are checked for a renewal.
+const RELOAD_CHECK: Duration = Duration::from_secs(10 * 60);
+
+/// What the discovery document says about QUIC.
+#[derive(Debug, Clone)]
+pub(crate) struct QuicInfo {
+    pub(crate) port: u16,
+    /// The self-made certificate's SHA-256, lowercase hex, for clients to
+    /// pin. None with certificate files: clients check those normally.
+    pub(crate) cert_sha256: Option<String>,
+}
+
+/// Hands out the current certificate, which a renewal replaces.
+#[derive(Debug)]
+struct Current(RwLock<Arc<CertifiedKey>>);
+
+impl ResolvesServerCert for Current {
+    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(self.0.read().unwrap().clone())
+    }
+}
+
+/// A certificate chain and key from PEM files, as Let's Encrypt writes them
+/// (`fullchain.pem`, `privkey.pem`).
+fn load_files(cert: &Path, key: &Path, provider: &CryptoProvider) -> anyhow::Result<CertifiedKey> {
+    let chain = CertificateDer::pem_file_iter(cert)
+        .with_context(|| format!("reading {}", cert.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .with_context(|| format!("reading {}", cert.display()))?;
+    anyhow::ensure!(!chain.is_empty(), "{} holds no certificate", cert.display());
+    let key =
+        PrivateKeyDer::from_pem_file(key).with_context(|| format!("reading {}", key.display()))?;
+    CertifiedKey::from_der(chain, key, provider).context("the key does not fit the certificate")
+}
+
+fn modified(paths: &[&PathBuf]) -> Vec<Option<SystemTime>> {
+    paths
+        .iter()
+        .map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+        .collect()
+}
+
+/// Reloads the certificate files whenever they change.
+fn watch_files(current: Arc<Current>, cert: PathBuf, key: PathBuf, provider: Arc<CryptoProvider>) {
+    tokio::spawn(async move {
+        let mut seen = modified(&[&cert, &key]);
+        let mut tick = tokio::time::interval(RELOAD_CHECK);
+        loop {
+            tick.tick().await;
+            let now = modified(&[&cert, &key]);
+            if now == seen {
+                continue;
+            }
+            match load_files(&cert, &key, &provider) {
+                Ok(fresh) => {
+                    *current.0.write().unwrap() = Arc::new(fresh);
+                    seen = now;
+                    tracing::info!("loaded the renewed QUIC certificate");
+                }
+                // Halfway through a renewal, say: try again next time.
+                Err(e) => tracing::warn!("reloading the QUIC certificate: {e:#}"),
+            }
+        }
+    });
+}
+
+/// The server's own certificate and key, made on first start.
+async fn self_made(
+    state: &AppState,
+) -> anyhow::Result<(CertificateDer<'static>, PrivateKeyDer<'static>)> {
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let (cert, key) = match (
+        state.db.setting(CERT_SETTING).await?,
+        state.db.setting(KEY_SETTING).await?,
+    ) {
+        (Some(cert), Some(key)) => (b64.decode(cert)?, b64.decode(key)?),
+        _ => {
+            let made = rcgen::generate_simple_self_signed(vec![state.config.domain.clone()])?;
+            let (cert, key) = (made.cert.der().to_vec(), made.signing_key.serialize_der());
+            state.db.set_setting(KEY_SETTING, &b64.encode(&key)).await?;
+            state
+                .db
+                .set_setting(CERT_SETTING, &b64.encode(&cert))
+                .await?;
+            tracing::info!("made a new QUIC certificate");
+            (cert, key)
+        }
+    };
+    Ok((
+        CertificateDer::from(cert),
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
+    ))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Starts listening (UDP). Returns what clients need to know.
+pub(crate) async fn start(state: AppState, quic: &QuicConfig) -> anyhow::Result<QuicInfo> {
+    use sha2::Digest;
+    let bind = quic.bind;
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let (certified, cert_sha256) = match (&quic.cert, &quic.key) {
+        (Some(cert), Some(key)) => (load_files(cert, key, &provider)?, None),
+        _ => {
+            let (cert, key) = self_made(&state).await?;
+            let sha = hex(&sha2::Sha256::digest(&cert));
+            (
+                CertifiedKey::from_der(vec![cert], key, &provider)?,
+                Some(sha),
+            )
+        }
+    };
+    let current = Arc::new(Current(RwLock::new(Arc::new(certified))));
+    if let (Some(cert), Some(key)) = (&quic.cert, &quic.key) {
+        watch_files(current.clone(), cert.clone(), key.clone(), provider.clone());
+    }
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_cert_resolver(current);
+    tls.alpn_protocols = vec![QUIC_ALPN.to_vec()];
+    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)?;
+    let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    let mut transport = quinn::TransportConfig::default();
+    transport
+        .max_idle_timeout(Some(IDLE.try_into()?))
+        .keep_alive_interval(Some(KEEP_ALIVE))
+        .max_concurrent_bidi_streams(1u32.into())
+        .max_concurrent_uni_streams(0u32.into())
+        .datagram_receive_buffer_size(Some(64 * 1024));
+    config.transport_config(Arc::new(transport));
+    let endpoint = quinn::Endpoint::server(config, bind)
+        .with_context(|| format!("listening for QUIC on UDP {bind}"))?;
+    let port = endpoint.local_addr()?.port();
+    tracing::info!("QUIC on UDP {}", endpoint.local_addr()?);
+    tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            tokio::spawn(connection(state.clone(), incoming));
+        }
+    });
+    Ok(QuicInfo { port, cert_sha256 })
+}
+
+fn codec() -> LengthDelimitedCodec {
+    LengthDelimitedCodec::builder()
+        .length_field_type::<u32>()
+        .max_frame_length(MAX_FRAME + 1)
+        .new_codec()
+}
+
+fn frame(kind: u8, body: &[u8]) -> Bytes {
+    let mut f = BytesMut::with_capacity(body.len() + 1);
+    f.put_u8(kind);
+    f.put_slice(body);
+    f.freeze()
+}
+
+/// A frame from the stream, as what came in.
+fn inbound(frame: &[u8]) -> Option<Inbound> {
+    let (&kind, body) = frame.split_first()?;
+    match kind {
+        FRAME_TEXT => String::from_utf8(body.to_vec()).ok().map(Inbound::Text),
+        FRAME_BINARY => Some(Inbound::Binary(body.to_vec())),
+        _ => None,
+    }
+}
+
+async fn connection(state: AppState, incoming: quinn::Incoming) {
+    let addr = incoming.remote_address().ip().to_string();
+    let conn = match incoming.await {
+        Ok(conn) => conn,
+        Err(e) => {
+            tracing::debug!("QUIC handshake failed: {e}");
+            return;
+        }
+    };
+    let (send, recv) = match tokio::time::timeout(LOGIN_TIMEOUT, conn.accept_bi()).await {
+        Ok(Ok(streams)) => streams,
+        _ => {
+            conn.close(0u32.into(), b"no stream");
+            return;
+        }
+    };
+
+    let (tx, mut rx) = mpsc::channel::<Outbound>(CLIENT_QUEUE);
+    let out_conn = conn.clone();
+    let writer = tokio::spawn(async move {
+        let mut frames = FramedWrite::new(send, codec());
+        let mut last_audio: Option<tokio::time::Instant> = None;
+        while let Some(out) = rx.recv().await {
+            let sent = match out {
+                Outbound::Text(text) => {
+                    if let Some(at) = last_audio.take() {
+                        tokio::time::sleep_until(at + AFTER_AUDIO).await;
+                    }
+                    frames.send(frame(FRAME_TEXT, text.as_bytes())).await
+                }
+                Outbound::Binary(audio) => {
+                    // Too large for a datagram, or the client takes none:
+                    // on the stream.
+                    match out_conn.send_datagram(Bytes::copy_from_slice(&audio)) {
+                        Ok(()) => {
+                            last_audio = Some(tokio::time::Instant::now());
+                            Ok(())
+                        }
+                        Err(_) => frames.send(frame(FRAME_BINARY, &audio)).await,
+                    }
+                }
+                Outbound::Close => break,
+            };
+            if sent.is_err() {
+                break;
+            }
+        }
+        // Let the client read everything before the connection goes.
+        let mut send = frames.into_inner();
+        let _ = send.finish();
+        let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
+        out_conn.close(0u32.into(), b"bye");
+    });
+
+    let (in_tx, from_client) = mpsc::channel::<Inbound>(CLIENT_QUEUE);
+    tokio::spawn(async move {
+        let mut frames = FramedRead::new(recv, codec());
+        loop {
+            let item = tokio::select! {
+                f = frames.next() => match f.and_then(Result::ok).as_deref().and_then(inbound) {
+                    Some(item) => item,
+                    None => break,
+                },
+                d = conn.read_datagram() => match d {
+                    Ok(audio) => Inbound::Binary(audio.to_vec()),
+                    Err(_) => break,
+                },
+            };
+            if in_tx.send(item).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    run_session(state, addr, from_client, tx, writer, None).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_carry_their_kind() {
+        let f = frame(FRAME_TEXT, b"{}");
+        assert!(matches!(inbound(&f), Some(Inbound::Text(t)) if t == "{}"));
+        let f = frame(FRAME_BINARY, &[1, 2]);
+        assert!(matches!(inbound(&f), Some(Inbound::Binary(b)) if b == [1, 2]));
+        assert!(inbound(&[9, 1]).is_none());
+        assert!(inbound(&[]).is_none());
+    }
+
+    #[test]
+    fn certificate_files_load_and_must_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let write = |name: &str| {
+            let made =
+                rcgen::generate_simple_self_signed(vec!["heimdall.example.org".into()]).unwrap();
+            let cert = dir.path().join(format!("{name}-fullchain.pem"));
+            let key = dir.path().join(format!("{name}-privkey.pem"));
+            std::fs::write(&cert, made.cert.pem()).unwrap();
+            std::fs::write(&key, made.signing_key.serialize_pem()).unwrap();
+            (cert, key)
+        };
+        let (cert, key) = write("a");
+        let (_, other_key) = write("b");
+        assert!(load_files(&cert, &key, &provider).is_ok());
+        assert!(load_files(&cert, &other_key, &provider).is_err());
+        assert!(load_files(&dir.path().join("missing.pem"), &key, &provider).is_err());
+    }
+}

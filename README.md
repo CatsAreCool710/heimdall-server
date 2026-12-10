@@ -62,6 +62,29 @@ sudo systemctl enable --now heimdall
 
 The service is locked down: check it with `systemd-analyze security heimdall`.
 
+### Connections: QUIC first, the WebSocket behind nginx
+
+The apps connect over **QUIC** (UDP) when they can, and over the
+**WebSocket** when UDP is blocked. Over QUIC a lost bit of audio is skipped
+instead of holding up the rest, and a phone moving from Wi-Fi to mobile
+data keeps its connection.
+
+- **The WebSocket and the web pages** stay behind nginx, with your Let's
+  Encrypt certificate (`packaging/nginx.conf`).
+- **QUIC** cannot go through nginx, so the server takes it itself, on UDP
+  port 7373 by default (`[quic]` in the config). Open that UDP port in
+  the firewall. One port serves every connection.
+- **Its certificate:** point `[quic] cert` and `key` at your Let's Encrypt
+  files and the apps check it like any HTTPS site. The keys are readable
+  by root only, so `packaging/certbot-deploy-hook.sh` copies each renewal
+  to `/etc/heimdall/tls`, readable by the server, which loads the new files
+  by itself within ten minutes. Set nothing, and the server makes its own
+  certificate and publishes its fingerprint in the discovery document
+  (served over HTTPS by nginx); the apps then accept exactly that one.
+
+Either way the TLS is 1.3 with post-quantum key exchange (aws-lc-rs), and
+what is said is end-to-end encrypted inside it.
+
 ## Trying it out
 
 Without installing, from a folder of your choice:
@@ -82,7 +105,8 @@ values are errors, not silently ignored.
 The server speaks plain HTTP on `127.0.0.1:7373`: the WebSocket at `/ws`,
 the discovery document, and the web pages. Put nginx in front for TLS:
 `packaging/nginx.conf` shows the server on its own host plus the one
-location the users' domain needs for discovery.
+location the users' domain needs for discovery. QUIC listens on UDP 7373
+of every address by default, directly (see above).
 
 ## Accounts, sign-ups and admins
 

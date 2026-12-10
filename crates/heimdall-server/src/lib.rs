@@ -14,6 +14,7 @@ pub mod hub;
 pub mod logging;
 mod oauth;
 mod push;
+mod quic;
 pub mod rooms;
 mod web;
 
@@ -44,7 +45,7 @@ pub const SERVER_NAME: &str = concat!("Heimdall ", env!("CARGO_PKG_VERSION"));
 
 /// How many outgoing messages may queue up for one slow client before new
 /// ones are dropped.
-const CLIENT_QUEUE: usize = 512;
+pub(crate) const CLIENT_QUEUE: usize = 512;
 
 /// How long a new connection has to log in.
 pub(crate) const LOGIN_TIMEOUT: Duration = Duration::from_secs(15);
@@ -86,6 +87,21 @@ pub struct Config {
     pub push_allow_local: bool,
     /// Which log lines carry the client's IP address.
     pub log_addresses: config::LogAddresses,
+    /// QUIC, the clients' first choice; None for the WebSocket alone.
+    pub quic: Option<QuicConfig>,
+}
+
+/// Where and how to take QUIC connections.
+#[derive(Debug, Clone)]
+pub struct QuicConfig {
+    /// UDP address to listen on (port 0: any free one).
+    pub bind: SocketAddr,
+    /// The host clients reach it at, when not the WebSocket's host.
+    pub host: Option<String>,
+    /// Certificate chain and key (PEM), such as Let's Encrypt's. Without
+    /// them the server makes its own and clients pin it.
+    pub cert: Option<std::path::PathBuf>,
+    pub key: Option<std::path::PathBuf>,
 }
 
 impl Default for Config {
@@ -98,6 +114,7 @@ impl Default for Config {
             push_contact: None,
             push_allow_local: false,
             log_addresses: config::LogAddresses::Failures,
+            quic: None,
         }
     }
 }
@@ -138,6 +155,8 @@ pub(crate) struct AppState {
     /// Held while a channel's admin key or rules are read, checked and
     /// stored, so two admins' changes cannot both pass the version check.
     channel_writes: Arc<tokio::sync::Mutex<()>>,
+    /// QUIC, once it is listening.
+    quic: Arc<std::sync::OnceLock<quic::QuicInfo>>,
 }
 
 /// Runs the server on an already bound listener until the process stops.
@@ -155,7 +174,17 @@ pub async fn serve(listener: TcpListener, config: Config, db: Db) -> anyhow::Res
         config: Arc::new(config),
         limits: Arc::new(web::Limits::default()),
         channel_writes: Arc::new(tokio::sync::Mutex::new(())),
+        quic: Arc::default(),
     };
+    if let Some(q) = state.config.quic.clone() {
+        // Without QUIC, clients still get in over the WebSocket.
+        match quic::start(state.clone(), &q).await {
+            Ok(info) => {
+                let _ = state.quic.set(info);
+            }
+            Err(e) => tracing::warn!("QUIC is off, clients will use the WebSocket: {e:#}"),
+        }
+    }
 
     let (sweeper_hub, sweeper_rooms) = (state.hub.clone(), state.rooms.clone());
     let max_talk = state.config.max_talk;
@@ -212,6 +241,11 @@ async fn well_known(State(state): State<AppState>, headers: HeaderMap) -> impl I
         "signups": state.db.signup_mode().await.unwrap_or_default(),
         "push_key": state.push.as_ref().map(|p| p.public_key().to_string()),
         "web": web_base(&state.config, &headers),
+        "quic": state.quic.get().map(|q| serde_json::json!({
+            "port": q.port,
+            "host": state.config.quic.as_ref().and_then(|c| c.host.clone()),
+            "cert_sha256": q.cert_sha256,
+        })),
         "oauth": format!("{}/.well-known/oauth-authorization-server", web_base(&state.config, &headers)),
     }))
 }
@@ -333,7 +367,7 @@ async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::channel::<Outbound>(CLIENT_QUEUE);
 
-    let mut writer = tokio::spawn(async move {
+    let writer = tokio::spawn(async move {
         let mut ping = tokio::time::interval(PING_INTERVAL);
         ping.tick().await; // the first tick is immediate
         loop {
@@ -352,8 +386,46 @@ async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
         let _ = sink.close().await;
     });
 
-    let first = match tokio::time::timeout(LOGIN_TIMEOUT, stream.next()).await {
-        Ok(Some(Ok(Message::Text(text)))) => ClientMessage::from_json(text.as_str()),
+    let (in_tx, inbound) = mpsc::channel::<Inbound>(CLIENT_QUEUE);
+    tokio::spawn(async move {
+        while let Some(Ok(msg)) = stream.next().await {
+            let item = match msg {
+                Message::Text(text) => Inbound::Text(text.to_string()),
+                Message::Binary(bytes) => Inbound::Binary(bytes.to_vec()),
+                Message::Close(_) => break,
+                Message::Ping(_) | Message::Pong(_) => Inbound::Alive,
+            };
+            if in_tx.send(item).await.is_err() {
+                break;
+            }
+        }
+    });
+    run_session(state, addr, inbound, tx, writer, Some(IDLE_LIMIT)).await
+}
+
+/// What came in on a connection, whatever carries it. The channel ends
+/// when the connection does.
+pub(crate) enum Inbound {
+    Text(String),
+    Binary(Vec<u8>),
+    /// A ping or pong: the peer is still there.
+    Alive,
+}
+
+/// One device's connection, from login to the end, over any transport:
+/// what comes in arrives on `inbound`, what goes out is queued on `tx`
+/// for the `writer` task. With `idle`, a connection silent that long is
+/// dropped (QUIC has its own idle timeout).
+pub(crate) async fn run_session(
+    state: AppState,
+    addr: String,
+    mut inbound: mpsc::Receiver<Inbound>,
+    tx: mpsc::Sender<Outbound>,
+    mut writer: tokio::task::JoinHandle<()>,
+    idle: Option<Duration>,
+) {
+    let first = match tokio::time::timeout(LOGIN_TIMEOUT, inbound.recv()).await {
+        Ok(Some(Inbound::Text(text))) => ClientMessage::from_json(&text),
         Ok(_) => return finish(tx, writer).await,
         Err(_) => {
             let _ = tx.try_send(Outbound::Text(
@@ -410,9 +482,9 @@ async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
     let mut writer_done = false;
     loop {
         let msg = tokio::select! {
-            msg = tokio::time::timeout(IDLE_LIMIT, stream.next()) => match msg {
-                Ok(Some(Ok(msg))) => msg,
-                _ => break,
+            msg = next_inbound(&mut inbound, idle) => match msg {
+                Some(msg) => msg,
+                None => break,
             },
             // Kicked (the queue was closed), or the socket broke.
             _ = &mut writer => {
@@ -423,7 +495,7 @@ async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
         if !state.hub.lock().unwrap().is_online(conn) {
             break; // the account was disabled
         }
-        if let Message::Text(_) = &msg {
+        if let Inbound::Text(_) = &msg {
             // Every message counts, not just room requests.
             if budget.1.elapsed() >= Duration::from_secs(60) {
                 budget = (rooms::MESSAGES_PER_MINUTE, Instant::now());
@@ -440,7 +512,7 @@ async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
             budget.0 -= 1;
         }
         match msg {
-            Message::Text(text) => match ClientMessage::from_json(text.as_str()) {
+            Inbound::Text(text) => match ClientMessage::from_json(&text) {
                 Ok(ClientMessage::Room { request }) => {
                     rooms::handle(&state, room_conn, &challenge, request).await
                 }
@@ -462,7 +534,7 @@ async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
                     },
                 ),
             },
-            Message::Binary(bytes) => {
+            Inbound::Binary(bytes) => {
                 if frames.1.elapsed() >= Duration::from_secs(1) {
                     frames = (rooms::FRAMES_PER_SECOND, Instant::now());
                 }
@@ -474,8 +546,7 @@ async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
                     }
                 }
             }
-            Message::Close(_) => break,
-            _ => {}
+            Inbound::Alive => {}
         }
     }
 
@@ -486,15 +557,25 @@ async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
         // We closed (a kick): let the client answer the close before the
         // socket goes, or it may lose what was sent just before.
         let _ = tokio::time::timeout(Duration::from_secs(2), async {
-            while let Some(Ok(msg)) = stream.next().await {
-                if matches!(msg, Message::Close(_)) {
-                    break;
-                }
-            }
+            while inbound.recv().await.is_some() {}
         })
         .await;
     } else {
         finish(tx, writer).await
+    }
+}
+
+/// The next thing in, or None once the connection is over or idle too long.
+async fn next_inbound(
+    inbound: &mut mpsc::Receiver<Inbound>,
+    idle: Option<Duration>,
+) -> Option<Inbound> {
+    match idle {
+        Some(limit) => tokio::time::timeout(limit, inbound.recv())
+            .await
+            .ok()
+            .flatten(),
+        None => inbound.recv().await,
     }
 }
 

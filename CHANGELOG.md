@@ -17,6 +17,11 @@ The first version of the server:
   an approval page, authorization codes with PKCE, scoped tokens (`read`,
   `talk`, `admin`) that the account page lists and logs out, revocation,
   and `/api/v1/accounts/verify_credentials`.
+- QUIC (quinn) as the first transport, the WebSocket as the fallback:
+  messages on one stream, audio as datagrams, on its own UDP port. TLS
+  1.3 with post-quantum key exchange, with a Let's Encrypt certificate
+  (reloaded on renewal; certbot deploy hook included) or one the server
+  makes and the discovery document pins.
 - Push notifications (Web Push / UnifiedPush) for phones.
 - Runs as its own system user, refuses to run as root, and ships a locked
   down systemd unit, an Arch package and an install script.
