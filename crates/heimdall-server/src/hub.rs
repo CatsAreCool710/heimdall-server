@@ -418,10 +418,19 @@ impl Hub {
 
     /// Gives a connection admin rights, or takes them away: it hears about
     /// sign-ups, or stops hearing.
-    pub fn set_admin(&mut self, conn: ConnId, admin: bool) {
-        if let Some(user) = self.users.get_mut(&conn) {
-            user.admin = admin && user.may_admin;
+    /// Gives or takes a connection's admin rights, as its app's login
+    /// allows, and tells the app when they change. True if they did.
+    pub fn set_admin(&mut self, conn: ConnId, admin: bool) -> bool {
+        let Some(user) = self.users.get_mut(&conn) else {
+            return false;
+        };
+        let admin = admin && user.may_admin;
+        if user.admin == admin {
+            return false;
         }
+        user.admin = admin;
+        self.send(conn, &ServerMessage::AdminChanged { admin });
+        true
     }
 
     /// Ends one connection, telling it why.

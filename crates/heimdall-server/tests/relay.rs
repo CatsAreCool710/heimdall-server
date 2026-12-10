@@ -409,6 +409,33 @@ async fn changes_made_outside_the_server_end_open_connections() {
 }
 
 #[tokio::test]
+async fn admin_rights_given_or_taken_reach_open_connections() {
+    let server = start_with(Config {
+        domain: "example.org".into(),
+        session_check: Duration::from_millis(200),
+        ..Config::default()
+    })
+    .await;
+    let mut kim = login(&server.url, "Kim").await;
+    // Made an admin from the command line: told so, with what admins see.
+    server.db.set_admin("Kim", true).await.unwrap();
+    wait_for(&mut kim, |m| {
+        matches!(m, ServerMessage::AdminChanged { admin: true }).then_some(())
+    })
+    .await;
+    wait_for(&mut kim, |m| {
+        matches!(m, ServerMessage::AdminState { .. }).then_some(())
+    })
+    .await;
+    // And told when it is taken away.
+    server.db.set_admin("Kim", false).await.unwrap();
+    wait_for(&mut kim, |m| {
+        matches!(m, ServerMessage::AdminChanged { admin: false }).then_some(())
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn login_rules() {
     let server = start().await;
     let attempt = |user: &'static str, password: &'static str, protocol: u32| {

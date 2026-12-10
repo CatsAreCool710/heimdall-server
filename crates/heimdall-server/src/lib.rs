@@ -318,14 +318,16 @@ async fn check_sessions(state: &AppState) -> anyhow::Result<()> {
     let tokens: Vec<i64> = sessions.iter().filter_map(|s| s.device).collect();
     let accounts = state.db.accounts_by_ids(&ids).await?;
     let live = state.db.live_tokens(&tokens).await?;
-    let mut hub = state.hub.lock();
-    for s in sessions {
-        match accounts.get(&s.user_id) {
+    let mut new_admins = false;
+    {
+        let mut hub = state.hub.lock();
+        for s in sessions {
+            match accounts.get(&s.user_id) {
             Some(a) if !a.disabled && a.auth_generation == s.auth_generation => {
                 if s.device.is_some_and(|d| !live.contains(&d)) {
                     hub.kick_conn(s.conn, "This device was logged out.");
                 } else if (a.admin && s.may_admin) != s.admin {
-                    hub.set_admin(s.conn, a.admin);
+                    new_admins |= hub.set_admin(s.conn, a.admin) && a.admin;
                 }
             }
             _ => hub.kick_conn(
@@ -333,6 +335,11 @@ async fn check_sessions(state: &AppState) -> anyhow::Result<()> {
                 "This login has ended: the account was disabled or deleted, or its password changed. Log in again.",
             ),
         }
+        }
+    }
+    // A new admin gets what admins see, as at login.
+    if new_admins {
+        admin::broadcast_state(state).await;
     }
     Ok(())
 }
