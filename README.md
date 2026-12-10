@@ -11,6 +11,9 @@ host yourself that cannot hear what is said. Early version.
   runs on Windows.
 - `crates/heimdall-web`: the web pages and OAuth for apps (see Web pages).
   It uses the server library through the small `web_api` module there.
+- `crates/heimdall-opaque-wasm`: the OPAQUE password client compiled to
+  WebAssembly for the web pages; its built files are committed in
+  `crates/heimdall-web/assets` (see Building).
 - `crates/heimdall-server-bin`: the `heimdall-server` program, with the
   web pages unless built without them.
 - `protocol/`: the wire protocol and encryption shared with the clients, a
@@ -43,6 +46,20 @@ cargo build --release -p heimdall-server-bin
 The program is `target/release/heimdall-server`. For a server with no web
 pages at all, not even in the program, add `--no-default-features` (see
 Web pages).
+
+The web pages' password script is built separately, because it is
+WebAssembly: `scripts/build-wasm.sh`. It adds the `wasm32-unknown-unknown`
+target with rustup, installs `wasm-bindgen-cli` at the version
+`crates/heimdall-opaque-wasm` pins (0.2.130) into the build folder if it is
+missing, and writes `opaque.js` and `opaque_bg.wasm` to
+`crates/heimdall-web/assets`. The built files are committed, so building
+the server does not need any of it; run the script again after changing
+`heimdall-opaque` or `heimdall-opaque-wasm`, and commit what it writes.
+
+Passwords are checked with OPAQUE, so the server never sees them (see
+`protocol/docs/login.md`). Accounts made before that have no OPAQUE record
+and cannot log in with a password until an admin sets one again with
+`heimdall-server user passwd NAME`; logins saved on devices keep working.
 
 ## Installing
 
@@ -142,11 +159,13 @@ Admin menu, or the command line:
 - **Open**: anyone may sign up.
 
 Signing up works from the apps too, over the same connection they log in
-on, with the same rules as the web page (name and password checks, the
-sign-up limit per address), so a server can run with its web pages off.
-People change their password from the apps (their other devices are
-logged out; the one they are on stays), list the devices that stay logged
-in as them and log out any of them.
+on, with the same rules as the web page (name checks, the sign-up limit
+per address; the apps check the password's length, as the server never
+sees it), so a server can run with its web pages off. People change their
+password from the apps (their other devices are logged out; the one they
+are on stays), list the devices that stay logged in as them and log out any
+of them, turn an authenticator app on or off, make new backup codes,
+remove passkeys, and let a browser in by its code.
 
 **Server invitations** let someone sign up even when sign-ups are closed
 or need approval: the account works at once. An admin makes one from the
@@ -173,13 +192,20 @@ server does not have that to show: see Privacy below.
 
 ## Web pages
 
-Plain HTML forms, no JavaScript, so they work with any browser and screen
-reader:
+Plain HTML forms, so they work with any browser and screen reader. Only
+the three pages that take a password run a script (this site's own OPAQUE
+code, see below); every other page has none:
 
-- `/signup` and `/login`.
+- `/signup` and `/login` (script). Logging in also works with a passkey
+  alone, or, without JavaScript, from `/login/app`: the page shows a code,
+  and an app logged in as you approves it.
 - `/account`: make a one-time login link for the app (also shown as a QR
-  code, for phones later), see and log out the devices that stay logged in,
-  change your password (which logs out everything else), log out.
+  code), see and log out the devices that stay logged in, turn an
+  authenticator app on or off (its secret as text and a QR code), make new
+  backup codes, remove passkeys, log out.
+- `/account/password` (script): change your password (which logs out
+  everything else) and add a passkey.
+- `/device`: approve an app that shows a code (see Apps).
 - `/admin`: the sign-up setting, waiting requests, accounts.
 
 They are on by default. The `[web]` section of the config changes that:
@@ -211,8 +237,12 @@ Security: random 256-bit session tokens stored only as hashes, in a
 `__Host-` cookie that is `Secure`, `HttpOnly` and `SameSite=Strict`; a CSRF
 token on every form plus a same-site check on every POST; a strict
 Content-Security-Policy with no scripts, no framing and no referrer (login
-links carry a token); log-in and sign-up attempts rate limited per address;
-Argon2id password hashes. Login links work once, for ten minutes.
+links carry a token), except that the three password pages allow
+`script-src 'self' 'wasm-unsafe-eval'` and `connect-src 'self'`, for
+scripts checked by Subresource Integrity; log-in and sign-up attempts rate
+limited per address; passwords checked with OPAQUE in the browser, never
+sent. Login links work once, for ten minutes. Passkeys use the host name of
+the web pages' address: they need a name, not an IP address.
 
 ## Apps: OAuth and the API
 
@@ -231,10 +261,15 @@ they never see a password:
    back at `/oauth/revoke`.
 
 `/.well-known/oauth-authorization-server` lists the endpoints, and the
-discovery document points to it. The redirect URI
-`urn:ietf:wg:oauth:2.0:oob` shows the code on the page for the person to
-copy, for apps with no browser of their own; loopback (`http://127.0.0.1`,
-any port) and an app's own scheme (`org.example.app:/callback`) work too.
+discovery document points to it. Redirect URIs may be HTTPS, loopback
+(`http://127.0.0.1`, which the app may come back to on any port, RFC 8252)
+or an app's own scheme (`org.example.app:/callback`). The out-of-band
+`urn:ietf:wg:oauth:2.0:oob` is gone: apps with no browser at hand use the
+device authorization grant (RFC 8628) instead. They ask `/oauth/device`
+for a code, show it with the address `/device`, and ask `/oauth/token`
+with `grant_type=urn:ietf:params:oauth:grant-type:device_code` every 5
+seconds until the person approves or denies it there; codes last 15
+minutes. An app that only does this registers with no redirect URIs.
 
 Scopes:
 
@@ -268,7 +303,7 @@ not there to snoop on. In short (`protocol/docs/privacy.md` has the details):
   person invited.
 - **What is said.** All audio is end-to-end encrypted (below), and so is
   a channel's welcome message.
-- **Invite-only channels.** The server keeps their admin key, rules and
+- **Invite-only channels.** The server keeps their admins, rules and
   bans, but not their names: it lists them nowhere, and its admins see
   only how many there are.
 - **Moved channels.** A channel that moves leaves a note in its old room
@@ -297,8 +332,10 @@ lists start empty.
 
 A channel's creator is its admin and can make others admins. Admins set the
 longest turn, take the floor from whoever is talking, kick, ban, and choose
-which servers' accounts may join. It is all signed with the channel's admin
-key, which the server only knows the public half of. The server enforces
+which servers' accounts may join. It is all signed by the channel's admins,
+each with their own account's identity key; who the admins are is a signed
+list too, started by the channel's creator and changed only by an admin.
+The server enforces
 turn length, taking the floor and kicks by checking signatures, and bans and
 server rules by keeping those accounts out of the channel; members
 also take banned people out of the encrypted group. See
@@ -306,7 +343,7 @@ also take banned people out of the encrypted group. See
 
 Channels in the directory are found by name, so anyone on the server can
 join one. An invite-only channel's room comes from a random key instead,
-handed only to those invited: the server keeps its admin key, signed rules
+handed only to those invited: the server keeps its admins, signed rules
 and bans like any channel's, and keeps banned accounts out, but never
 learns its name and lists it nowhere. Its signed rules must say whether
 it is invite-only.
@@ -317,10 +354,9 @@ out by moving the channel to a room with a new key, sealed for the members
 of the group as it is now (the banned person was already taken out of
 it). Moving also makes a channel in the directory invite-only, or an
 invite-only one public under a free name, in the room that name gives.
-The server checks the move is signed by the channel's admin key, for the
-group's current epoch, with rules for the new room; the channel takes its
-admin key, rules and bans there (with the chain of admin key handovers
-started afresh, since it names the old room). The old room only says
+The server checks the move is signed by one of the channel's admins, for
+the group's current epoch, with rules for the new room; the channel takes
+its admins, rules and bans there. The old room only says
 where the channel went: anyone opening it hears that after joining, and
 can still fetch the group's commits to read it, but nothing else happens
 there. It is kept for 90 days. A name given up by making the channel
@@ -360,7 +396,8 @@ hostile server cannot slip in a device of its own. The Echo test contact
 uses a key that never leaves your device.
 
 Verifying contacts is optional. Adding someone trusts the keys they have
-then. To be sure, compare twelve safety words with them, in person or by
+then. To be sure, compare safety words with them (two rows of twelve,
+one for each of you), in person or by
 phone (Conversations, Verify contact), and mark them verified. If a
 contact's keys change later, perhaps because they started over, you get a
 gentle notice; if you had verified them, a warning instead, and their audio
@@ -422,8 +459,11 @@ These work whether the server is running or not:
 - `user add NAME [--admin]`, `user passwd NAME` (also logs out its
   browsers and devices), `user list`, `user make-admin NAME`,
   `user remove-admin NAME`, `user disable NAME` (also logs out its
-  devices), `user enable NAME`, `user delete NAME`. `--password-stdin`
-  reads the password from standard input for scripts. A running server
+  devices), `user enable NAME`, `user delete NAME`,
+  `user second-factor-off NAME` (for someone who lost their authenticator
+  app, passkeys and backup codes). `--password-stdin` reads the password
+  from standard input for scripts; it stays in this program, which makes
+  the OPAQUE record itself. A running server
   checks its open connections every 30 seconds, so a password changed or
   an account disabled or deleted here ends them within that time, and
   admin rights given or taken show up in them.
@@ -461,10 +501,10 @@ restarts.
 - **Logging in:** 10 tries a minute per address (an IPv6 /64), and 30 per
   IPv6 /48; after 10 wrong passwords for one name within a quarter of an
   hour, that name cannot log in with a password, from anywhere, until the
-  quarter hour is over (saved logins on devices keep working). Checking
-  passwords is slow on purpose, so only a few run at once; when they are
-  all busy for two seconds the server answers that it is busy rather than
-  let logins pile up.
+  quarter hour is over (saved logins on devices keep working). Each
+  password login counts when it starts and is taken back when it turns out
+  right. Second-factor codes count toward the same limit, and three wrong
+  ones end a login.
 - **Notes for someone's inbox** (contact requests, invitations): 20 for
   one account, then 6 a minute; 100 in all, then 60 a minute.
 - **Push:** see Push notifications above.
@@ -499,10 +539,9 @@ The defaults suit a few thousand people on a small machine (2 cores,
   grow is what waits to go out to slow clients, which
   `total_send_queue_mb` caps. Keep that well under the server's memory
   limit (`MemoryMax` in the systemd unit, 1 GB as shipped).
-- **Logins.** Checking a password takes a core and about 19 MB for a
-  moment. After a restart, every app logs in again at once with its saved
-  device login, which skips the password check; only password logins
-  queue for `password_checks`.
+- **Logins.** The slow part of checking a password (Argon2id) runs on the
+  person's device, not the server: an OPAQUE login costs the server a few
+  elliptic-curve operations.
 - **Open files.** One per connection; the systemd unit allows 65,536.
 
 For a server of tens of thousands, on 8 cores and 8 GB:
@@ -510,7 +549,6 @@ For a server of tens of thousands, on 8 cores and 8 GB:
 ```toml
 [limits]
 total_send_queue_mb = 2048
-password_checks = 8
 database_connections = 16
 quic_waiting = 4096
 pushes_at_once = 256

@@ -16,7 +16,9 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 anyhow = "1.0.105"
 thiserror = "2.0.21"
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
-argon2 = "0.6.0"
+heimdall-opaque = { path = "../../protocol/crates/heimdall-opaque" }
+# Authenticator app codes (RFC 6238); otpauth for the link a QR code holds.
+totp-rs = { version = "6.0.0", default-features = false, features = ["std", "otpauth"] }
 toml = "1.2.3"
 serde = { version = "1.0.230", features = ["derive"] }
 tracing-appender = "0.2.5"
@@ -32,6 +34,8 @@ reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] 
 http = "1.6.0"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "alloc"] }
 hex = "0.4.3"
+# Passkeys know accounts by a random UUID (WebAuthn user handle).
+uuid = { version = "1.29.3", features = ["v4"] }
 ipnet = "2.12.0"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }

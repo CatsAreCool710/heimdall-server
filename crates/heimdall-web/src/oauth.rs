@@ -10,8 +10,12 @@
 //!   conversations), `admin` (server administration, for admins).
 //! - Tokens are device tokens with a scope and an app: the account page
 //!   lists them by the app's name and logs them out.
-//! - `urn:ietf:wg:oauth:2.0:oob` as redirect URI shows the code on the page
-//!   to copy into the app, for apps with no browser of their own.
+//! - Apps on this computer come back to a loopback address on any port
+//!   (RFC 8252, 7.3). Apps with no browser at hand use the device
+//!   authorization grant (RFC 8628): `/oauth/device` gives them a short
+//!   code, which the person approves at `/device` on any device, while the
+//!   app asks `/oauth/token` until it is answered. The messages are the
+//!   oauth2 crate's types.
 //!
 //! None of this reaches conversations: those are end-to-end encrypted, and
 //! an app with a token is not one of the person's devices. It cannot be
@@ -20,6 +24,7 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::Router;
@@ -57,8 +62,13 @@ use crate::web::{self, csrf_field, page};
 
 /// What apps may ask for.
 pub(crate) const SCOPES: [&str; 3] = ["read", "talk", "admin"];
-/// The redirect URI that shows the code instead of redirecting.
-const OOB: &str = "urn:ietf:wg:oauth:2.0:oob";
+/// The device code grant's type (RFC 8628, 3.4).
+const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
+/// How long an app's code lives: long enough to find another device and
+/// log in on it, without hurry.
+const DEVICE_CODE_SECONDS: i64 = 15 * 60;
+/// How often an app waiting for approval may ask, in seconds.
+const DEVICE_INTERVAL: i64 = 5;
 /// How long an authorization code lives.
 const CODE_SECONDS: i64 = 10 * 60;
 
@@ -72,6 +82,7 @@ pub(crate) fn routes() -> Router<AppState> {
         )
         .route("/oauth/authorize", get(authorize).post(authorize))
         .route("/oauth/token", post(token))
+        .route("/oauth/device", post(device_authorization))
         .route("/oauth/revoke", post(revoke))
         .layer(axum::middleware::from_fn(web::security_headers))
 }
@@ -511,9 +522,10 @@ async fn metadata(State(state): State<AppState>, headers: HeaderMap) -> Response
         "token_endpoint": format!("{base}/oauth/token"),
         "revocation_endpoint": format!("{base}/oauth/revoke"),
         "app_registration_endpoint": format!("{base}/api/v1/apps"),
+        "device_authorization_endpoint": format!("{base}/oauth/device"),
         "scopes_supported": SCOPES,
         "response_types_supported": ["code"],
-        "grant_types_supported": ["authorization_code"],
+        "grant_types_supported": ["authorization_code", DEVICE_GRANT],
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
     })))
@@ -562,8 +574,9 @@ enum Uris {
 }
 
 impl Default for Uris {
+    /// None: an app that only logs in with a code (RFC 8628).
     fn default() -> Self {
-        Uris::One(OOB.into())
+        Uris::Many(Vec::new())
     }
 }
 
@@ -576,13 +589,10 @@ impl Uris {
     }
 }
 
-/// Whether an app may be sent back to `uri`: the copy-the-code page,
-/// HTTPS, HTTP to this computer, or an app's own scheme (`org.example.app:`,
-/// RFC 8252), and never with a fragment.
+/// Whether an app may be sent back to `uri`: HTTPS, HTTP to this
+/// computer, or an app's own scheme (`org.example.app:`, RFC 8252), and
+/// never with a fragment.
 fn redirect_ok(uri: &str) -> bool {
-    if uri == OOB {
-        return true;
-    }
     let Ok(url) = url::Url::parse(uri) else {
         return false;
     };
@@ -658,11 +668,11 @@ async fn register(
         );
     }
     let uris = app.redirect_uris.list();
-    if uris.is_empty() || uris.len() > 5 || !uris.iter().all(|u| redirect_ok(u)) {
+    if uris.len() > 5 || !uris.iter().all(|u| redirect_ok(u)) {
         return api_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_redirect_uri",
-            "redirect_uris: up to 5 of urn:ietf:wg:oauth:2.0:oob, https URLs, http on 127.0.0.1, or an app scheme with a dot",
+            "redirect_uris: up to 5 of https URLs, http on 127.0.0.1, or an app scheme with a dot; none for an app that logs in with a code",
         );
     }
     let scopes = if app.scopes.trim().is_empty() {
@@ -773,10 +783,7 @@ async fn authorize(
             );
         }
     };
-    let mut response = match shown_code(&response, &client) {
-        Some(page) => page,
-        None => response_ok(response),
-    };
+    let mut response = response_ok(response);
     // The approval form sends the browser on to the app, which a
     // form-action limit would stop.
     response.headers_mut().insert(
@@ -799,38 +806,6 @@ fn bad_request(text: &str) -> Response {
     web::status_page(StatusCode::BAD_REQUEST, "App request refused", text)
 }
 
-/// For an app with no browser of its own: the code on the page instead of
-/// a redirect.
-fn shown_code(response: &Response, client: &OAuthClient) -> Option<Response> {
-    let location = response.headers().get(header::LOCATION)?.to_str().ok()?;
-    if !location.starts_with(OOB) {
-        return None;
-    }
-    let url = url::Url::parse(location).ok()?;
-    let pairs: BTreeMap<String, String> = url.query_pairs().into_owned().collect();
-    let body = match pairs.get("code") {
-        Some(code) => html! {
-            p { "Type or paste this code into " (client.name) ":" }
-            p class="code" { code { (code) } }
-            p class="hint" { "It works once, within ten minutes." }
-        },
-        None if pairs.get("error").is_some_and(|e| e == "access_denied") => {
-            // Neither done nor a problem: the person chose not to.
-            html! { p role="status" class="notice" { (web::icon("i")) span { "You did not allow " (client.name) " in." } } }
-        }
-        None => html! {
-            p role="alert" class="notice problem" {
-                (web::icon("!"))
-                span {
-                    (client.name) " asked for something it may not have, so it was not let in ("
-                    (pairs.get("error").map(String::as_str).unwrap_or("unknown error")) ")."
-                }
-            }
-        },
-    };
-    Some(page(&format!("Approve {}", client.name), None, body).into_response())
-}
-
 async fn token(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -844,6 +819,13 @@ async fn token(
             "slow_down",
             "too many requests; wait a minute",
         );
+    }
+    if request
+        .body()
+        .and_then(|b| b.unique_value("grant_type"))
+        .is_some_and(|g| g == DEVICE_GRANT)
+    {
+        return device_token(&state, &headers, &request).await;
     }
     let server = Server::new(state.db(), None);
     let result = match AccessTokenFlow::prepare(server) {
@@ -865,6 +847,224 @@ async fn token(
             )
         }
     }
+}
+
+// --- device authorization (RFC 8628) -------------------------------------
+
+/// A device-grant error, in the standard form.
+fn device_error(
+    status: StatusCode,
+    error: oauth2::DeviceCodeErrorResponseType,
+    description: &str,
+) -> Response {
+    let body = oauth2::StandardErrorResponse::new(error, Some(description.to_string()), None);
+    api((status, axum::Json(body)))
+}
+
+/// The app asking, checked as at the token endpoint: its id, and its
+/// secret if it has one (in the form, or with HTTP Basic).
+async fn device_client(
+    state: &AppState,
+    headers: &HeaderMap,
+    form: &BTreeMap<String, String>,
+) -> Option<OAuthClient> {
+    let (mut client_id, mut secret) = (
+        form.get("client_id").cloned().unwrap_or_default(),
+        form.get("client_secret").cloned(),
+    );
+    if let Some((id, pass)) = basic_auth(headers) {
+        client_id = id;
+        secret = Some(pass);
+    }
+    let store = Store { db: state.db() };
+    store
+        .check(&client_id, secret.as_deref().map(str::as_bytes))
+        .await
+        .ok()?;
+    state.db().oauth_client(&client_id).await.ok().flatten()
+}
+
+/// RFC 8628, 3.1-3.2: an app asks for a code to show.
+async fn device_authorization(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    use oauth2::DeviceCodeErrorResponseType as E;
+    if !state.allow_attempt(&client_addr(peer, &headers)) {
+        return device_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            E::SlowDown,
+            "too many requests; wait a minute",
+        );
+    }
+    let form: BTreeMap<String, String> = url::form_urlencoded::parse(&body).into_owned().collect();
+    let Some(client) = device_client(&state, &headers, &form).await else {
+        return device_error(
+            StatusCode::UNAUTHORIZED,
+            E::Basic(oauth2::basic::BasicErrorResponseType::InvalidClient),
+            "unknown app or wrong secret",
+        );
+    };
+    let Some(scopes) = negotiated(&client, form.get("scope").map(String::as_str)) else {
+        return device_error(
+            StatusCode::BAD_REQUEST,
+            E::Basic(oauth2::basic::BasicErrorResponseType::InvalidScope),
+            "the app asked for scopes it did not register",
+        );
+    };
+    let (secret, code) = match state
+        .db()
+        .create_grant(
+            heimdall_server::db::GrantKind::App,
+            Some(&client.client_id),
+            &scopes,
+            DEVICE_CODE_SECONDS,
+        )
+        .await
+    {
+        Ok(made) => made,
+        Err(e) => {
+            tracing::error!("device grant: {e:#}");
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "server error",
+            );
+        }
+    };
+    let base = web_base(state.config(), &headers);
+    // The response type has no constructor: it is made from its own
+    // serialized form, which checks the addresses are URLs.
+    let response: Result<oauth2::StandardDeviceAuthorizationResponse, _> =
+        serde_json::from_value(json!({
+            "device_code": secret,
+            "user_code": code,
+            "verification_uri": format!("{base}/device"),
+            "verification_uri_complete": format!("{base}/device?code={code}"),
+            "expires_in": DEVICE_CODE_SECONDS,
+            "interval": DEVICE_INTERVAL,
+        }));
+    match response {
+        Ok(response) => {
+            tracing::info!(app = ?client.name, "an app asked for a login code");
+            api(axum::Json(response))
+        }
+        Err(e) => {
+            tracing::error!("device grant answer: {e}");
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "server error",
+            )
+        }
+    }
+}
+
+/// RFC 8628, 3.4-3.5: an app holding a device code asks for its token.
+async fn device_token(state: &AppState, headers: &HeaderMap, request: &OAuthRequest) -> Response {
+    use oauth2::DeviceCodeErrorResponseType as E;
+    let body = request.body();
+    let form: BTreeMap<String, String> = ["client_id", "client_secret", "device_code"]
+        .into_iter()
+        .filter_map(|k| {
+            body.and_then(|b| b.unique_value(k))
+                .map(|v| (k.to_string(), v.into_owned()))
+        })
+        .collect();
+    let Some(client) = device_client(state, headers, &form).await else {
+        return device_error(
+            StatusCode::UNAUTHORIZED,
+            E::Basic(oauth2::basic::BasicErrorResponseType::InvalidClient),
+            "unknown app or wrong secret",
+        );
+    };
+    let Some(secret) = form.get("device_code") else {
+        return device_error(
+            StatusCode::BAD_REQUEST,
+            E::Basic(oauth2::basic::BasicErrorResponseType::InvalidRequest),
+            "device_code is missing",
+        );
+    };
+    let answer = state
+        .db()
+        .poll_grant(heimdall_server::db::GrantKind::App, secret, DEVICE_INTERVAL)
+        .await;
+    let pending = |error, text| device_error(StatusCode::BAD_REQUEST, error, text);
+    match answer {
+        Ok(heimdall_server::db::GrantState::Approved {
+            user_id,
+            client_id,
+            scopes,
+        }) if client_id.as_deref() == Some(client.client_id.as_str()) => {
+            let token = match state
+                .db()
+                .issue_app_token(user_id, &client.client_id, &scopes)
+                .await
+            {
+                Ok(Some(token)) => token,
+                Ok(None) | Err(_) => {
+                    return api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        "server error",
+                    );
+                }
+            };
+            let mut response = oauth2::StandardTokenResponse::new(
+                oauth2::AccessToken::new(token),
+                oauth2::basic::BasicTokenType::Bearer,
+                oauth2::EmptyExtraTokenFields {},
+            );
+            response.set_expires_in(Some(&Duration::from_secs(DEVICE_SECONDS as u64)));
+            response.set_scopes(Some(
+                scopes
+                    .split_whitespace()
+                    .map(|s| oauth2::Scope::new(s.to_string()))
+                    .collect(),
+            ));
+            tracing::info!(app = ?client.name, "an app logged in with a code");
+            api(axum::Json(response))
+        }
+        Ok(heimdall_server::db::GrantState::Waiting) => pending(
+            E::AuthorizationPending,
+            "waiting for the person to approve the code",
+        ),
+        Ok(heimdall_server::db::GrantState::SlowDown) => {
+            pending(E::SlowDown, "asking too often; wait longer between tries")
+        }
+        Ok(heimdall_server::db::GrantState::Denied) => {
+            pending(E::AccessDenied, "the person did not approve the app")
+        }
+        Ok(_) => pending(E::ExpiredToken, "the code expired or was used; start again"),
+        Err(e) => {
+            tracing::error!("device grant: {e:#}");
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "server error",
+            )
+        }
+    }
+}
+
+/// What the approval pages say an app may do, for the scopes it gets.
+pub(crate) fn shown_scopes(scopes: &str, admin: bool) -> Vec<&'static str> {
+    scopes
+        .split_whitespace()
+        .filter_map(|s| describe_scope(s, admin))
+        .collect()
+}
+
+/// The scopes an account approving an app gives it: not admin, unless
+/// the account is an admin.
+pub(crate) fn scopes_for(scopes: &str, admin: bool) -> String {
+    scopes
+        .split_whitespace()
+        .filter(|s| admin || *s != "admin")
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// RFC 7009: an app gives its token back. Always "done", so nobody learns
@@ -978,7 +1178,7 @@ mod tests {
 
     #[test]
     fn redirect_uris() {
-        assert!(redirect_ok(OOB));
+        assert!(!redirect_ok("urn:ietf:wg:oauth:2.0:oob"));
         assert!(redirect_ok("https://app.example.net/callback"));
         assert!(redirect_ok("http://127.0.0.1/callback"));
         assert!(redirect_ok("org.example.app:/callback"));
@@ -1011,7 +1211,7 @@ mod tests {
             confidential: false,
             name: "App".into(),
             website: String::new(),
-            redirect_uris: vec![OOB.into()],
+            redirect_uris: vec!["http://127.0.0.1/callback".into()],
             scopes: "read talk".into(),
         };
         assert_eq!(negotiated(&client, None).as_deref(), Some("read talk"));

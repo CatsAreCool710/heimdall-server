@@ -157,9 +157,11 @@ async fn talking_to_echo_over_quic() {
     let mut out = FramedWrite::new(send, codec());
     let mut inc = FramedRead::new(recv, codec());
 
-    out.send(text_frame(&ClientMessage::Login {
+    // An OPAQUE password login, as the apps make it.
+    let (login, request) = heimdall_opaque::login_start(PASSWORD).unwrap();
+    out.send(text_frame(&ClientMessage::LoginStart {
         username: "Kim".into(),
-        password: PASSWORD.into(),
+        request,
         protocol: PROTOCOL_VERSION,
         device: None,
         key_device: None,
@@ -186,6 +188,13 @@ async fn talking_to_echo_over_quic() {
             }
         }
     };
+    let ServerMessage::LoginChallenge { response } = next().await else {
+        panic!("no login challenge")
+    };
+    let finalization = login.finish(PASSWORD, &response).unwrap();
+    out.send(text_frame(&ClientMessage::LoginFinish { finalization }))
+        .await
+        .unwrap();
     assert!(matches!(next().await, ServerMessage::Welcome { .. }));
 
     out.send(text_frame(&ClientMessage::EchoStart))

@@ -1,18 +1,23 @@
 //! The server's web pages: sign up, log in, an account page that hands a
 //! one-time login link (and QR code) to the app, and the admin page.
 //!
-//! Plain HTML forms, no JavaScript, so they work with any browser and
-//! screen reader. Security:
+//! Plain HTML forms, so they work with any browser and screen reader.
+//! Three pages run a script: log in, sign up and the password page, which
+//! check passwords with OPAQUE in the browser (see [`crate::password`]) and
+//! use passkeys. Without JavaScript they say so and offer logging in with
+//! the app instead. Security:
 //! - Sessions are random 256-bit tokens, stored hashed, in a
 //!   `__Host-` cookie that is `Secure`, `HttpOnly` and `SameSite=Strict`.
 //! - Every form a logged-in user sends carries a per-session CSRF value,
 //!   compared in constant time, and every POST must come from this site
 //!   (`Sec-Fetch-Site`, else `Origin`).
-//! - A strict Content-Security-Policy (no scripts at all), no framing, no
-//!   referrer (login links carry a token), and nothing is cached.
+//! - A strict Content-Security-Policy (no scripts at all, except this
+//!   site's own on those three pages, checked by Subresource Integrity), no
+//!   framing, no referrer (login links carry a token), and nothing is
+//!   cached.
 //! - Log-in and sign-up attempts are rate limited per client address.
-//! - Passwords are hashed with Argon2id; changing yours logs out every
-//!   other session and device.
+//! - The server never sees a password: it keeps an OPAQUE record of it.
+//!   Changing yours logs out every other session and device.
 
 use std::net::SocketAddr;
 
@@ -21,16 +26,22 @@ use axum::extract::{ConnectInfo, Form, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum_extra::extract::CookieJar;
 use axum_extra::extract::cookie::{Cookie, SameSite};
 use heimdall_proto::{AdminRequest, SignupMode};
 use maud::{DOCTYPE, Markup, PreEscaped, html};
 use serde::Deserialize;
 
-use heimdall_server::db::{AuthError, NewAccount, TokenKind, TokenUse};
+use heimdall_server::LoginStep;
+use heimdall_server::accounts;
+use heimdall_server::db::{AuthError, TokenKind, TokenUse};
 use heimdall_server::web_api::{client_addr, describe_signups, websocket_url};
 use heimdall_server::{AppState, SERVER_NAME};
+
+use crate::{passkeys, password, security};
+
+pub(crate) use heimdall_server::accounts::capitalize;
 
 const COOKIE: &str = "__Host-heimdall";
 
@@ -38,13 +49,38 @@ pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/", get(home))
         .route("/style.css", get(style))
+        .route("/assets/opaque.js", get(password::glue))
+        .route("/assets/opaque_bg.wasm", get(password::wasm))
+        .route("/assets/password.js", get(password::page_script))
         .route("/signup", get(signup_page).post(signup))
+        .route("/signup/start", post(password::signup_start))
         .route("/login", get(login_page).post(login))
-        .route("/logout", axum::routing::post(logout))
+        .route("/login/start", post(password::login_start))
+        .route("/login/code", post(security::login_code))
+        .route("/login/passkey/start", post(passkeys::login_start))
+        .route("/login/passkey/finish", post(passkeys::login_finish))
+        .route(
+            "/login/app",
+            get(security::app_login_page).post(security::app_login_start),
+        )
+        .route("/login/app/continue", post(security::app_login_continue))
+        .route("/logout", post(logout))
         .route("/account", get(account))
-        .route("/account/link", axum::routing::post(make_link))
-        .route("/account/password", axum::routing::post(change_password))
-        .route("/account/devices", axum::routing::post(forget_device))
+        .route("/account/link", post(make_link))
+        .route(
+            "/account/password",
+            get(password_page).post(change_password),
+        )
+        .route("/account/password/start", post(password::change_start))
+        .route("/account/passkeys/start", post(passkeys::add_start))
+        .route("/account/passkeys/finish", post(passkeys::add_finish))
+        .route("/account/passkeys/remove", post(security::remove_passkey))
+        .route("/account/totp", post(security::totp))
+        .route("/account/devices", post(forget_device))
+        .route(
+            "/device",
+            get(security::device_page).post(security::device_decide),
+        )
         .route("/admin", get(admin_page).post(admin_action))
         .fallback(not_found)
         .layer(middleware::from_fn(security_headers))
@@ -140,7 +176,7 @@ pub(crate) async fn not_found() -> Response {
 // --- page parts -----------------------------------------------------------
 
 /// A message at the top of a page after a form was sent.
-enum Flash {
+pub(crate) enum Flash {
     None,
     Ok(String),
     /// A problem with the form as a whole.
@@ -166,7 +202,7 @@ pub(crate) fn icon(symbol: &str) -> Markup {
     html! { span class="icon" aria-hidden="true" { span { (symbol) } } }
 }
 
-fn flash(f: &Flash) -> Markup {
+pub(crate) fn flash(f: &Flash) -> Markup {
     html! {
         @match f {
             Flash::None => {},
@@ -181,7 +217,7 @@ fn flash(f: &Flash) -> Markup {
 /// A labelled form field: label, then any hint and error, then the control
 /// itself. `control` gets the `aria-describedby` value (hint and error ids)
 /// and the `aria-invalid` value, to put on the input.
-fn field(
+pub(crate) fn field(
     f: &Flash,
     id: &str,
     label: &str,
@@ -298,7 +334,7 @@ pub(crate) fn forbidden() -> Response {
 }
 
 /// Unix time as a plain UTC date and time.
-fn when(ts: i64) -> String {
+pub(crate) fn when(ts: i64) -> String {
     chrono::DateTime::from_timestamp(ts, 0)
         .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
         .unwrap_or_default()
@@ -340,7 +376,7 @@ pub(crate) fn csrf_ok(session: &TokenUse, given: &str) -> bool {
 }
 
 /// A logged-in POST: from this site, with a session and the right CSRF value.
-async fn checked(
+pub(crate) async fn checked(
     state: &AppState,
     jar: &CookieJar,
     headers: &HeaderMap,
@@ -356,7 +392,7 @@ async fn checked(
     }
 }
 
-fn session_cookie(token: String) -> Cookie<'static> {
+pub(crate) fn session_cookie(token: String) -> Cookie<'static> {
     Cookie::build((COOKIE, token))
         .path("/")
         .secure(true)
@@ -410,20 +446,25 @@ async fn home(State(state): State<AppState>, jar: CookieJar) -> Response {
 #[derive(Deserialize)]
 struct SignupForm {
     username: String,
-    password: String,
-    confirm: String,
     #[serde(default)]
     note: String,
+    /// Set by the page's script: the OPAQUE sign-up under way, and the
+    /// record of the password. Without the script there is a password
+    /// instead, which is not used.
+    #[serde(default)]
+    signup_id: String,
+    #[serde(default)]
+    record: String,
 }
 
-fn signup_form(state: &AppState, mode: SignupMode, name: &str, note: &str, f: Flash) -> Markup {
+fn signup_form(state: &AppState, mode: SignupMode, name: &str, note: &str, f: Flash) -> Response {
     let domain = &state.config().domain;
     let title = if mode == SignupMode::Approval {
         "Ask for an account"
     } else {
         "Sign up"
     };
-    page(
+    password::with_scripts(page(
         title,
         None,
         html! {
@@ -431,10 +472,14 @@ fn signup_form(state: &AppState, mode: SignupMode, name: &str, note: &str, f: Fl
             @if mode == SignupMode::Closed {
                 p { "Sign-ups are closed. Ask an admin of this server for an account." }
             } @else {
+                (password::needs_script("Signing up here", html! { "Ask someone with the Heimdall app to send you an invitation, or sign up in the app itself." }))
+                (password::script_problem())
                 @if mode == SignupMode::Approval {
                     p { "An admin reads each request. You can log in once they approve yours." }
                 }
-                form class="card" method="post" action="/signup" {
+                form class="card" method="post" action="/signup" data-opaque="signup" {
+                    input type="hidden" name="signup_id" value="";
+                    input type="hidden" name="record" value="";
                     (field(&f, "username", "Name",
                         Some(html! { "Your address will be NAME@" (domain) ". Letters, digits, dots, dashes and underscores." }),
                         |described, invalid| html! {
@@ -443,7 +488,7 @@ fn signup_form(state: &AppState, mode: SignupMode, name: &str, note: &str, f: Fl
                                 aria-describedby=[described] aria-invalid=[invalid];
                         }))
                     (field(&f, "password", "Password",
-                        Some(html! { "At least 8 characters. A long phrase is best; a password manager is better." }),
+                        Some(html! { "At least 8 characters. A long phrase is best; a password manager is better. It never leaves this browser." }),
                         |described, invalid| html! {
                             input type="password" id="password" name="password" required minlength="8" maxlength="256"
                                 autocomplete="new-password" aria-describedby=[described] aria-invalid=[invalid];
@@ -465,14 +510,15 @@ fn signup_form(state: &AppState, mode: SignupMode, name: &str, note: &str, f: Fl
                     }
                 }
                 p { "Already have an account? " a href="/login" { "Log in" } "." }
+                (password::scripts())
             }
         },
-    )
+    ))
 }
 
 async fn signup_page(State(state): State<AppState>) -> Response {
     let mode = state.db().signup_mode().await.unwrap_or_default();
-    signup_form(&state, mode, "", "", Flash::None).into_response()
+    signup_form(&state, mode, "", "", Flash::None)
 }
 
 async fn signup(
@@ -485,52 +531,29 @@ async fn signup(
         return forbidden();
     }
     let addr = client_addr(peer, &headers);
-    if !state.allow_attempt(&addr) {
-        return slow_down();
-    }
     let mode = match state.db().signup_mode().await {
         Ok(mode) => mode,
         Err(e) => return internal(e),
     };
-    let again = |f: Flash| signup_form(&state, mode, &form.username, &form.note, f).into_response();
+    let again = |f: Flash| signup_form(&state, mode, &form.username, &form.note, f);
     if mode == SignupMode::Closed {
-        return signup_form(&state, mode, "", "", Flash::None).into_response();
+        return signup_form(&state, mode, "", "", Flash::None);
     }
-    if form.password != form.confirm {
-        return again(Flash::Field(
-            "confirm",
-            "The two passwords are different.".into(),
-        ));
-    }
-    let name = match state.config().local_name(&form.username) {
-        Ok(name) => name,
-        Err(problem) => return again(Flash::Field("username", problem)),
+    let record = heimdall_proto::from_b64(&form.record).filter(|r| !r.is_empty());
+    let (Some(record), false) = (record, form.signup_id.is_empty()) else {
+        return again(Flash::Problem(NEEDS_SCRIPT.into()));
     };
-    let kind = match mode {
-        SignupMode::Approval => NewAccount::Pending {
-            note: form.note.trim().to_string(),
-        },
-        _ => NewAccount::Active { admin: false },
-    };
-    let account = match state.db().create_account(&name, &form.password, kind).await {
-        Ok(account) => account,
-        Err(AuthError::Internal(e)) => return internal(e),
-        Err(e) => {
-            // Which field the problem is with: the database only says
-            // "invalid", and its password rules all start "passwords".
-            let text = e.to_string();
-            let field = match &e {
-                AuthError::Invalid(_) if text.starts_with("passwords") => "password",
-                AuthError::Invalid(_) | AuthError::Taken(_) => "username",
-                _ => return again(Flash::Problem(capitalize(&text))),
-            };
-            return again(Flash::Field(field, capitalize(&text)));
-        }
+    let account = match accounts::signup_finish(&state, &addr, &form.signup_id, &record).await {
+        Ok(accounts::Signed::Active(account)) | Ok(accounts::Signed::Pending(account)) => account,
+        Err(accounts::SignupError::Internal(e)) => return internal(e),
+        Err(accounts::SignupError::Problem {
+            field: Some(accounts::SignupField::Username),
+            message,
+        }) => return again(Flash::Field("username", message)),
+        Err(e) => return again(Flash::Problem(capitalize(&e.to_string()))),
     };
     let address = format!("{}@{}", account.username, state.config().domain);
     if mode == SignupMode::Approval {
-        tracing::info!(user = %account.username, addr = state.config().log_addr(&addr, false), "sign-up request");
-        state.announce_signup(&account.username).await;
         page(
             "Request sent",
             None,
@@ -541,7 +564,6 @@ async fn signup(
         )
         .into_response()
     } else {
-        tracing::info!(user = %account.username, addr = state.config().log_addr(&addr, false), "new account");
         page(
             "Account created",
             None,
@@ -554,22 +576,24 @@ async fn signup(
     }
 }
 
-fn capitalize(text: &str) -> String {
-    let mut chars = text.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect::<String>() + ".",
-        None => String::new(),
-    }
-}
+/// Said when a password form comes without what its script adds.
+const NEEDS_SCRIPT: &str = "This page needs JavaScript to check your password in the browser, and it did not run. Turn JavaScript on and reload the page, or log in with the app instead.";
 
 // --- log in and out -------------------------------------------------------
 
 #[derive(Deserialize)]
 struct LoginForm {
+    #[serde(default)]
     username: String,
-    password: String,
     #[serde(default)]
     next: String,
+    /// Set by the page's script: the OPAQUE login under way and its last
+    /// message. Without the script there is a password instead, which is
+    /// not used.
+    #[serde(default)]
+    login_id: String,
+    #[serde(default)]
+    finalization: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -581,8 +605,8 @@ struct NextPage {
 /// Where to go after logging in: only an app asking for approval, so the
 /// login form cannot be made to send people elsewhere. Nothing that could
 /// not go in a `Location` header, either.
-fn after_login(next: &str) -> &str {
-    if next.starts_with("/oauth/authorize?")
+pub(crate) fn after_login(next: &str) -> &str {
+    if (next.starts_with("/oauth/authorize?") || next == "/device" || next.starts_with("/device?"))
         && !next.chars().any(char::is_control)
         && HeaderValue::from_str(next).is_ok()
     {
@@ -599,20 +623,31 @@ pub(crate) fn login_url(next: &str) -> String {
     format!("/login?{}", url.query().unwrap_or_default())
 }
 
-fn login_form(name: &str, next: &str, f: Flash) -> Markup {
-    page(
+pub(crate) fn login_form(name: &str, next: &str, f: Flash) -> Response {
+    let app_login = if next.is_empty() {
+        "/login/app".to_string()
+    } else {
+        let mut url = url::Url::parse("http://x/login/app").expect("a valid URL");
+        url.query_pairs_mut().append_pair("next", next);
+        format!("/login/app?{}", url.query().unwrap_or_default())
+    };
+    password::with_scripts(page(
         "Log in",
         None,
         html! {
             (flash(&f))
+            (password::needs_script("Logging in with a password", html! { "You can " a href=(app_login) { "log in with the Heimdall app" } " instead: an app logged in as you lets this browser in." }))
+            (password::script_problem())
             @if !next.is_empty() {
                 p { "Log in to approve the app." }
             }
-            form class="card" method="post" action="/login" {
+            form class="card" method="post" action="/login" data-opaque="login" {
                 input type="hidden" name="next" value=(next);
+                input type="hidden" name="login_id" value="";
+                input type="hidden" name="finalization" value="";
                 (field(&f, "username", "Address", None, |described, invalid| html! {
                     input type="text" id="username" name="username" value=(name) required
-                        autocomplete="username" autocapitalize="none" spellcheck="false"
+                        autocomplete="username webauthn" autocapitalize="none" spellcheck="false"
                         aria-describedby=[described] aria-invalid=[invalid];
                 }))
                 (field(&f, "password", "Password", None, |described, invalid| html! {
@@ -623,9 +658,16 @@ fn login_form(name: &str, next: &str, f: Flash) -> Markup {
                     button type="submit" class="primary" { "Log in" }
                 }
             }
+            section class="card" data-passkeys hidden aria-labelledby="passkey-heading" {
+                h2 id="passkey-heading" { "Or use a passkey" }
+                p { "If you added a passkey to your account, log in with it: no name or password needed." }
+                button type="button" id="passkey-login" data-next=(next) { "Log in with a passkey" }
+            }
+            p { "Is the app logged in as you on another device? " a href=(app_login) { "Log in with the app" } "." }
             p { "No account yet? " a href="/signup" { "Sign up" } "." }
+            (password::scripts())
         },
-    )
+    ))
 }
 
 async fn login_page(
@@ -638,7 +680,7 @@ async fn login_page(
         return Redirect::to(next).into_response();
     }
     let next = if next == "/account" { "" } else { next };
-    login_form("", next, Flash::None).into_response()
+    login_form("", next, Flash::None)
 }
 
 async fn login(
@@ -652,59 +694,25 @@ async fn login(
         return forbidden();
     }
     let addr = client_addr(peer, &headers);
-    if !state.allow_attempt(&addr) {
-        return slow_down();
-    }
-    let name = match state.config().local_name(&form.username) {
-        Ok(name) => name,
-        Err(problem) => {
-            return login_form(
-                &form.username,
-                &form.next,
-                Flash::Field("username", problem),
-            )
-            .into_response();
-        }
+    let again = |f: Flash| login_form(&form.username, &form.next, f);
+    let finalization = heimdall_proto::from_b64(&form.finalization).filter(|f| !f.is_empty());
+    let (Some(finalization), false) = (finalization, form.login_id.is_empty()) else {
+        return again(Flash::Problem(NEEDS_SCRIPT.into()));
     };
-    if state.login_locked(&name) {
-        tracing::warn!(addr = state.config().log_addr(&addr, true), user = ?name.trim(), "web login for a locked name");
-        return login_form(
-            &form.username,
-            &form.next,
-            Flash::Problem(capitalize(&AuthError::Locked.to_string())),
-        )
-        .into_response();
-    }
-    let account = match state.db().verify(&name, &form.password).await {
-        Ok(account) => account,
-        Err(AuthError::Internal(e)) => return internal(e),
-        Err(e) => {
-            if matches!(e, AuthError::BadCredentials) {
-                state.login_failed(&name);
-                tracing::warn!(addr = state.config().log_addr(&addr, true), user = ?name.trim(), "failed web login");
-            }
-            return login_form(
-                &form.username,
-                &form.next,
-                Flash::Problem(capitalize(&e.to_string())),
-            )
-            .into_response();
-        }
-    };
-    let token = match state
-        .db()
-        .issue_token(account.id, TokenKind::Web, "Browser")
+    match state
+        .password_login_finish(&addr, &form.login_id, &finalization)
         .await
     {
-        Ok(token) => token,
-        Err(e) => return internal(e),
-    };
-    tracing::info!(user = %account.username, addr = state.config().log_addr(&addr, false), "web login");
-    (
-        jar.add(session_cookie(token)),
-        Redirect::to(after_login(&form.next)),
-    )
-        .into_response()
+        Ok(LoginStep::Done(account)) => {
+            security::logged_in(&state, &addr, jar, &account, &form.next, "web login").await
+        }
+        Ok(LoginStep::SecondFactor { id, totp, passkeys }) => {
+            security::code_page(&id, after_login(&form.next), totp, passkeys, &Flash::None)
+        }
+        Err(AuthError::Internal(e)) => internal(e),
+        Err(AuthError::TooMany) => slow_down(),
+        Err(e) => again(Flash::Problem(capitalize(&e.to_string()))),
+    }
 }
 
 #[derive(Deserialize)]
@@ -754,9 +762,13 @@ async fn account(State(state): State<AppState>, jar: CookieJar) -> Response {
     }
 }
 
-async fn account_page(state: &AppState, s: &TokenUse, f: Flash) -> Response {
+pub(crate) async fn account_page(state: &AppState, s: &TokenUse, f: Flash) -> Response {
     let devices = match state.db().devices(s.account.id).await {
         Ok(d) => d,
+        Err(e) => return internal(e),
+    };
+    let security = match security::account_section(state, s, &f).await {
+        Ok(section) => section,
         Err(e) => return internal(e),
     };
     let address = format!("{}@{}", s.account.username, state.config().domain);
@@ -807,30 +819,11 @@ async fn account_page(state: &AppState, s: &TokenUse, f: Flash) -> Response {
                 }
             }
 
+            (security)
+
             section class="card" {
-                h2 { "Change password" }
-                p { "Changing it logs out every other browser and device." }
-                form method="post" action="/account/password" {
-                    (csrf_field(s))
-                    input type="text" name="username" value=(address) autocomplete="username" hidden;
-                    (field(&f, "current", "Current password", None, |described, invalid| html! {
-                        input type="password" id="current" name="current" required autocomplete="current-password"
-                            aria-describedby=[described] aria-invalid=[invalid];
-                    }))
-                    (field(&f, "new", "New password",
-                        Some(html! { "At least 8 characters." }),
-                        |described, invalid| html! {
-                            input type="password" id="new" name="new" required minlength="8" maxlength="256"
-                                autocomplete="new-password" aria-describedby=[described] aria-invalid=[invalid];
-                        }))
-                    (field(&f, "confirm", "New password again", None, |described, invalid| html! {
-                        input type="password" id="confirm" name="confirm" required autocomplete="new-password"
-                            aria-describedby=[described] aria-invalid=[invalid];
-                    }))
-                    div class="actions" {
-                        button type="submit" class="primary" { "Change password" }
-                    }
-                }
+                h2 { "Password" }
+                p { a href="/account/password" { "Change your password, or add a passkey" } ". Changing the password logs out every other browser and device." }
             }
 
             section class="card" {
@@ -919,12 +912,91 @@ async fn make_link(
     .into_response()
 }
 
+async fn password_page(State(state): State<AppState>, jar: CookieJar) -> Response {
+    match session(&state, &jar).await {
+        Some(s) => password_view(&state, &s, Flash::None),
+        None => Redirect::to("/login").into_response(),
+    }
+}
+
+/// The password page: changing the password, and adding a passkey. Both
+/// need its script.
+fn password_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
+    let address = format!("{}@{}", s.account.username, state.config().domain);
+    password::with_scripts(page(
+        "Password and passkeys",
+        Some(s),
+        html! {
+            (flash(&f))
+            (password::needs_script("Changing your password or adding a passkey", html! { "Turn it on and reload this page." }))
+            (password::script_problem())
+            section class="card" aria-labelledby="password-heading" {
+                h2 id="password-heading" { "Change password" }
+                p { "Changing it logs out every other browser and device. Your passwords are checked here, in the browser, and never sent." }
+                form method="post" action="/account/password" data-opaque="change" {
+                    (csrf_field(s))
+                    input type="hidden" name="change_id" value="";
+                    input type="hidden" name="finalization" value="";
+                    input type="hidden" name="record" value="";
+                    input type="text" name="username" value=(address) autocomplete="username" hidden;
+                    (field(&f, "current", "Current password", None, |described, invalid| html! {
+                        input type="password" id="current" name="current" required autocomplete="current-password"
+                            aria-describedby=[described] aria-invalid=[invalid];
+                    }))
+                    (field(&f, "new", "New password",
+                        Some(html! { "At least 8 characters." }),
+                        |described, invalid| html! {
+                            input type="password" id="new" name="new" required minlength="8" maxlength="256"
+                                autocomplete="new-password" aria-describedby=[described] aria-invalid=[invalid];
+                        }))
+                    (field(&f, "confirm", "New password again", None, |described, invalid| html! {
+                        input type="password" id="confirm" name="confirm" required autocomplete="new-password"
+                            aria-describedby=[described] aria-invalid=[invalid];
+                    }))
+                    div class="actions" {
+                        button type="submit" class="primary" { "Change password" }
+                    }
+                }
+            }
+            section class="card" id="passkeys" aria-labelledby="passkeys-heading" {
+                h2 id="passkeys-heading" { "Add a passkey" }
+                p { "A passkey logs you in without a password, with your fingerprint, face, screen lock or security key. It is kept by your device or password manager." }
+                p data-passkeys hidden { "Your browser will ask where to keep it." }
+                form method="post" action="/account/passkeys/start" data-passkeys hidden {
+                    (csrf_field(s))
+                    (field(&f, "name", "A name for it", Some(html! { "So you can tell your passkeys apart, like Phone or Security key." }), |described, invalid| html! {
+                        input type="text" id="name" name="name" maxlength="60" autocomplete="off"
+                            aria-describedby=[described] aria-invalid=[invalid];
+                    }))
+                    div class="actions" {
+                        button type="submit" id="passkey-add" class="primary" { "Add a passkey" }
+                    }
+                }
+                div id="passkey-added" tabindex="-1" hidden {
+                    p role="status" class="notice done" {}
+                    div class="codes" hidden {
+                        h3 { "Your backup codes" }
+                        ol class="codes mono" {}
+                    }
+                }
+            }
+            p { a href="/account" { "Back to your account" } }
+            (password::scripts())
+        },
+    ))
+}
+
 #[derive(Deserialize)]
 struct PasswordForm {
     csrf: String,
-    current: String,
-    new: String,
-    confirm: String,
+    /// Set by the page's script: the change under way, the last message of
+    /// the login with the current password, and the new one's record.
+    #[serde(default)]
+    change_id: String,
+    #[serde(default)]
+    finalization: String,
+    #[serde(default)]
+    record: String,
 }
 
 async fn change_password(
@@ -938,56 +1010,34 @@ async fn change_password(
         Ok(s) => s,
         Err(response) => return response,
     };
-    if !state.allow_attempt(&client_addr(peer, &headers)) {
-        return slow_down();
-    }
-    if form.new != form.confirm {
-        return account_page(
-            &state,
-            &s,
-            Flash::Field("confirm", "The two new passwords are different.".into()),
-        )
-        .await;
-    }
-    if state.login_locked(&s.account.username) {
-        let problem = capitalize(&AuthError::Locked.to_string());
-        return account_page(&state, &s, Flash::Problem(problem)).await;
-    }
-    match state.db().verify(&s.account.username, &form.current).await {
-        Ok(_) => {}
-        Err(AuthError::Internal(e)) => return internal(e),
-        Err(AuthError::Busy) => {
-            let problem = capitalize(&AuthError::Busy.to_string());
-            return account_page(&state, &s, Flash::Problem(problem)).await;
-        }
-        Err(e) => {
-            if matches!(e, AuthError::BadCredentials) {
-                state.login_failed(&s.account.username);
-            }
-            return account_page(
-                &state,
-                &s,
-                Flash::Field("current", "Your current password is not right.".into()),
-            )
-            .await;
-        }
-    }
-    match state
-        .db()
-        .set_password(&s.account.username, &form.new)
-        .await
+    let addr = client_addr(peer, &headers);
+    let (Some(finalization), Some(record)) = (
+        heimdall_proto::from_b64(&form.finalization).filter(|f| !f.is_empty()),
+        heimdall_proto::from_b64(&form.record).filter(|r| !r.is_empty()),
+    ) else {
+        return password_view(&state, &s, Flash::Problem(NEEDS_SCRIPT.into()));
+    };
+    match accounts::change_password_finish(
+        &state,
+        &addr,
+        &s.account,
+        None,
+        &form.change_id,
+        &finalization,
+        &record,
+    )
+    .await
     {
         Ok(_) => {}
-        Err(AuthError::Internal(e)) => return internal(e),
-        Err(e) => {
-            let problem = Flash::Field("new", capitalize(&e.to_string()));
-            return account_page(&state, &s, problem).await;
+        Err(accounts::PasswordError::Internal(e)) => return internal(e),
+        Err(accounts::PasswordError::WrongCurrent) => {
+            let f = Flash::Field("current", "Your current password is not right.".into());
+            return password_view(&state, &s, f);
         }
+        Err(e) => return password_view(&state, &s, Flash::Problem(capitalize(&e.to_string()))),
     }
-    // Log out everything else, and start a fresh session here.
-    if let Err(e) = state.db().revoke_all_tokens(s.account.id).await {
-        return internal(e);
-    }
+    // Every login of the account ended, this browser's too: start a fresh
+    // session here.
     let token = match state
         .db()
         .issue_token(s.account.id, TokenKind::Web, "Browser")
@@ -1000,11 +1050,6 @@ async fn change_password(
         return internal(anyhow::anyhow!("new session not found"));
     };
     tracing::info!(user = %s.account.username, "changed password on the web");
-    // The app's sessions end too, so a stolen login stops working at once.
-    state.kick_account(
-        &s.account.username,
-        "your password was changed; log in again",
-    );
     let response = account_page(
         &state,
         &fresh,

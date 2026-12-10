@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use heimdall_proto::{AudioUp, ECHO_STREAM, FRAME_MS, MAX_TALK_SECONDS, ServerMessage, name_key};
+use heimdall_proto::{AudioUp, ECHO_STREAM, FRAME_MS, MAX_TALK_SECONDS, ServerMessage, user_key};
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -346,7 +346,7 @@ impl Hub {
     /// All connections of an account, by name.
     pub fn conns_of(&self, name: &str) -> Vec<ConnId> {
         self.names
-            .get(&name_key(name))
+            .get(&user_key(name))
             .map(|set| set.iter().copied().collect())
             .unwrap_or_default()
     }
@@ -479,7 +479,7 @@ impl Hub {
         self.next_conn += 1;
         let conn = self.next_conn;
         self.names
-            .entry(name_key(&who.name))
+            .entry(user_key(&who.name))
             .or_default()
             .insert(conn);
         self.ids.entry(who.id).or_default().insert(conn);
@@ -507,7 +507,7 @@ impl Hub {
             return;
         };
         user.echo.cancel_playback();
-        let key = name_key(&user.name);
+        let key = user_key(&user.name);
         if let Some(set) = self.names.get_mut(&key) {
             set.remove(&conn);
             if set.is_empty() {

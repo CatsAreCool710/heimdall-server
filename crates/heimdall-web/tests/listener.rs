@@ -75,13 +75,17 @@ async fn web_pages_on_their_own_listener() {
     assert!(doc["oauth"].is_string(), "{doc}");
 
     let (mut ws, _) = connect_async(format!("ws://{main_addr}/ws")).await.unwrap();
-    let login = serde_json::json!({
-        "type": "login",
-        "username": "Kim",
-        "password": PASSWORD,
-        "protocol": PROTOCOL_VERSION,
-    });
-    ws.send(Message::Text(login.to_string().into()))
+    // A password login starts there: the server answers with its OPAQUE
+    // challenge.
+    let (_, request) = heimdall_opaque::login_start(PASSWORD).unwrap();
+    let login = heimdall_proto::ClientMessage::LoginStart {
+        username: "Kim".into(),
+        request,
+        protocol: PROTOCOL_VERSION,
+        device: None,
+        key_device: None,
+    };
+    ws.send(Message::Text(login.to_json().into()))
         .await
         .unwrap();
     let reply = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
@@ -93,5 +97,5 @@ async fn web_pages_on_their_own_listener() {
         panic!("not a text message: {reply:?}");
     };
     let reply: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
-    assert_eq!(reply["type"], "welcome", "{reply}");
+    assert_eq!(reply["type"], "login_challenge", "{reply}");
 }

@@ -70,14 +70,68 @@ impl Site {
         req.send().await.unwrap()
     }
 
-    async fn log_in(&self, name: &str) -> Browser {
-        let res = self
-            .post(
-                "/login",
+    /// POSTs JSON, as the pages' script does; the status and the answer.
+    async fn json(
+        &self,
+        path: &str,
+        who: Option<&Browser>,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut req = self
+            .http
+            .post(format!("{}{path}", self.base))
+            .header("content-type", "application/json")
+            .body(body.to_string());
+        if let Some(b) = who {
+            req = req.header("cookie", &b.cookie);
+        }
+        let res = req.send().await.unwrap();
+        let status = res.status();
+        let text = res.text().await.unwrap();
+        (
+            status,
+            serde_json::from_str(&text).unwrap_or_else(|_| panic!("not JSON: {text}")),
+        )
+    }
+
+    /// Sends the login form as the page's script does: the OPAQUE login
+    /// first, then the form with its last message and no password.
+    async fn try_log_in(&self, name: &str, password: &str) -> reqwest::Response {
+        let (login, request) = heimdall_opaque::login_start(password).unwrap();
+        let (status, answer) = self
+            .json(
+                "/login/start",
                 None,
-                &[("username", name), ("password", PASSWORD)],
+                serde_json::json!({ "username": name, "request": heimdall_proto::to_b64(&request) }),
             )
             .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let response = heimdall_proto::from_b64(answer["response"].as_str().unwrap()).unwrap();
+        // A wrong password shows here, in the browser; send something
+        // anyway, as a broken page might, to hear the server refuse it.
+        let finalization = login
+            .finish(password, &response)
+            .unwrap_or_else(|_| vec![0; 64]);
+        let finalization = heimdall_proto::to_b64(&finalization);
+        self.post(
+            "/login",
+            None,
+            &[
+                ("username", name),
+                ("login_id", answer["id"].as_str().unwrap()),
+                ("finalization", &finalization),
+            ],
+        )
+        .await
+    }
+
+    async fn log_in(&self, name: &str) -> Browser {
+        let res = self.try_log_in(name, PASSWORD).await;
+        self.browser(res).await
+    }
+
+    /// The browser a login answered with a session cookie is.
+    async fn browser(&self, res: reqwest::Response) -> Browser {
         assert_eq!(
             res.status(),
             StatusCode::SEE_OTHER,
@@ -159,52 +213,71 @@ async fn pages_are_locked_down() {
 #[tokio::test]
 async fn sign_up_with_approval() {
     let site = start().await;
-    let signup = [
-        ("username", "Bo"),
-        ("password", PASSWORD),
-        ("confirm", PASSWORD),
-        ("note", "Kim's friend"),
-    ];
+    // As the page's script signs up: OPAQUE registration, then the form
+    // with the record.
+    async fn sign_up(site: &Site, name: &str) -> Result<String, serde_json::Value> {
+        let (setup, request) = heimdall_opaque::register_start(PASSWORD).unwrap();
+        let (status, answer) = site
+            .json(
+                "/signup/start",
+                None,
+                serde_json::json!({
+                    "username": name,
+                    "note": "Kim's friend",
+                    "request": heimdall_proto::to_b64(&request),
+                }),
+            )
+            .await;
+        if status != StatusCode::OK {
+            return Err(answer);
+        }
+        let response = heimdall_proto::from_b64(answer["response"].as_str().unwrap()).unwrap();
+        let record = heimdall_proto::to_b64(&setup.finish(PASSWORD, &response).unwrap());
+        Ok(site
+            .post(
+                "/signup",
+                None,
+                &[
+                    ("username", name),
+                    ("note", "Kim's friend"),
+                    ("signup_id", answer["id"].as_str().unwrap()),
+                    ("record", &record),
+                ],
+            )
+            .await
+            .text()
+            .await
+            .unwrap())
+    }
 
     // Closed: nothing is created.
-    site.post("/signup", None, &signup).await;
+    let closed = sign_up(&site, "Bo").await.unwrap_err();
+    assert!(
+        closed["problem"].as_str().unwrap().contains("closed"),
+        "{closed}"
+    );
     assert!(site.db.pending_signups().await.unwrap().is_empty());
 
     site.db.set_signup_mode(SignupMode::Approval).await.unwrap();
     let (_, page) = site.get("/signup", None).await;
     assert!(page.contains("Note to the admins"));
-    let mismatch = [
-        ("username", "Bo"),
-        ("password", PASSWORD),
-        ("confirm", "something else"),
-    ];
     assert!(
-        site.post("/signup", None, &mismatch)
-            .await
-            .text()
+        sign_up(&site, "Bo")
             .await
             .unwrap()
-            .contains("different")
+            .contains("waiting for an admin")
     );
-    let res = site.post("/signup", None, &signup).await;
-    assert!(res.text().await.unwrap().contains("waiting for an admin"));
+    let taken = sign_up(&site, "Bo").await.unwrap_err();
     assert!(
-        site.post("/signup", None, &signup)
-            .await
-            .text()
-            .await
-            .unwrap()
-            .contains("taken")
+        taken["problem"].as_str().unwrap().contains("taken"),
+        "{taken}"
     );
+    assert_eq!(taken["field"], "username");
+    let pending = site.db.pending_signups().await.unwrap();
+    assert_eq!(pending[0].note, "Kim's friend");
 
     // Cannot log in yet.
-    let res = site
-        .post(
-            "/login",
-            None,
-            &[("username", "Bo"), ("password", PASSWORD)],
-        )
-        .await;
+    let res = site.try_log_in("Bo", PASSWORD).await;
     assert_eq!(res.status(), StatusCode::OK);
     assert!(res.text().await.unwrap().contains("waiting for an admin"));
 
@@ -323,18 +396,41 @@ async fn changing_password_logs_out_everything_else() {
     let site = start().await;
     let first = site.log_in("Kim").await;
     let second = site.log_in("Kim").await;
-    let res = site
-        .post(
+    async fn change(site: &Site, b: &Browser, current: &str, new: &str) -> reqwest::Response {
+        let (login, login_request) = heimdall_opaque::login_start(current).unwrap();
+        let (setup, registration) = heimdall_opaque::register_start(new).unwrap();
+        let (status, answer) = site
+            .json(
+                "/account/password/start",
+                Some(b),
+                serde_json::json!({
+                    "csrf": b.csrf,
+                    "login": heimdall_proto::to_b64(&login_request),
+                    "registration": heimdall_proto::to_b64(&registration),
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let b64 = |k: &str| heimdall_proto::from_b64(answer[k].as_str().unwrap()).unwrap();
+        let finalization = login
+            .finish(current, &b64("login"))
+            .unwrap_or_else(|_| vec![0; 64]);
+        let record = setup.finish(new, &b64("registration")).unwrap();
+        site.post(
             "/account/password",
-            Some(&first),
+            Some(b),
             &[
-                ("csrf", &first.csrf),
-                ("current", PASSWORD),
-                ("new", "a new password"),
-                ("confirm", "a new password"),
+                ("csrf", &b.csrf),
+                ("change_id", answer["id"].as_str().unwrap()),
+                ("finalization", &heimdall_proto::to_b64(&finalization)),
+                ("record", &heimdall_proto::to_b64(&record)),
             ],
         )
-        .await;
+        .await
+    }
+    let wrong = change(&site, &first, "not my password", "a new password").await;
+    assert!(wrong.text().await.unwrap().contains("not right"));
+    let res = change(&site, &first, PASSWORD, "a new password").await;
     assert!(
         res.headers().contains_key("set-cookie"),
         "a fresh session for this browser"
@@ -347,6 +443,7 @@ async fn changing_password_logs_out_everything_else() {
         "the other browser is logged out"
     );
     site.db.verify("Kim", "a new password").await.unwrap();
+    assert!(site.db.verify("Kim", PASSWORD).await.is_err());
 }
 
 #[tokio::test]
@@ -354,14 +451,16 @@ async fn logins_are_rate_limited() {
     let site = start().await;
     let mut limited = false;
     for _ in 0..15 {
-        let res = site
-            .post(
-                "/login",
+        let (login, request) = heimdall_opaque::login_start("wrong password").unwrap();
+        drop(login);
+        let (status, _) = site
+            .json(
+                "/login/start",
                 None,
-                &[("username", "Kim"), ("password", "wrong password")],
+                serde_json::json!({ "username": "Kim", "request": heimdall_proto::to_b64(&request) }),
             )
             .await;
-        if res.status() == StatusCode::TOO_MANY_REQUESTS {
+        if status == StatusCode::TOO_MANY_REQUESTS {
             limited = true;
             break;
         }
@@ -413,34 +512,28 @@ async fn pages_share_a_layout_and_point_to_field_errors() {
     );
     assert!(page.contains("href=\"#main\""), "{page}");
 
-    // A problem with one field is shown by it, and the field points to it.
-    let page = site
-        .post(
-            "/login",
+    // A problem with one field is said for it, for the page's script to
+    // show by the field.
+    let (_, request) = heimdall_opaque::login_start("x password").unwrap();
+    let (status, answer) = site
+        .json(
+            "/login/start",
             None,
-            &[("username", "kim@elsewhere.example.org"), ("password", "x")],
+            serde_json::json!({
+                "username": "kim@elsewhere.example.org",
+                "request": heimdall_proto::to_b64(&request),
+            }),
         )
-        .await
-        .text()
-        .await
-        .unwrap();
-    assert!(page.contains("role=\"alert\""), "{page}");
-    assert!(page.contains("id=\"username-error\""), "{page}");
-    assert!(
-        page.contains("aria-describedby=\"username-error\" aria-invalid=\"true\""),
-        "{page}"
-    );
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(answer["field"], "username", "{answer}");
     // A wrong password does not say which field was wrong.
     let page = site
-        .post(
-            "/login",
-            None,
-            &[("username", "Kim"), ("password", "wrong")],
-        )
+        .try_log_in("Kim", "wrong password")
         .await
         .text()
         .await
         .unwrap();
     assert!(page.contains("role=\"alert\""), "{page}");
-    assert!(!page.contains("aria-invalid"), "{page}");
+    assert!(page.contains("Wrong username or password"), "{page}");
 }

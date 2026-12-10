@@ -154,9 +154,6 @@ pub struct LimitsSection {
     /// well under the memory the server may use (MemoryMax in the systemd
     /// unit).
     pub total_send_queue_mb: usize,
-    /// Passwords checked at once. Each check takes a CPU core and about
-    /// 19 MB for a fraction of a second; more logins than this wait.
-    pub password_checks: usize,
     /// Database connections. SQLite writes one at a time anyway, but reads
     /// go in parallel.
     pub database_connections: u32,
@@ -178,7 +175,6 @@ impl Default for LimitsSection {
             rooms_per_connection: crate::rooms::MAX_OPEN_ROOMS,
             send_queue_mb: crate::SEND_BUDGET >> 20,
             total_send_queue_mb: crate::TOTAL_SEND_BUDGET >> 20,
-            password_checks: crate::db::PASSWORD_CHECKS,
             database_connections: crate::db::DATABASE_CONNECTIONS,
             quic_waiting: crate::quic::PRE_LOGIN_TOTAL,
             quic_waiting_per_address: crate::quic::PRE_LOGIN_PER_ADDRESS,
@@ -205,7 +201,6 @@ impl LimitsSection {
         within("rooms_per_connection", self.rooms_per_connection, 100_000)?;
         within("send_queue_mb", self.send_queue_mb, 1024)?;
         within("total_send_queue_mb", self.total_send_queue_mb, 1 << 20)?;
-        within("password_checks", self.password_checks, 1024)?;
         within(
             "database_connections",
             self.database_connections as usize,
@@ -670,8 +665,6 @@ bind = "[::]:{port}"
 # Keep the total well under the server's memory limit (MemoryMax).
 # send_queue_mb = {send}
 # total_send_queue_mb = {total}
-# Passwords checked at once: each takes a core and about 19 MB.
-# password_checks = {checks}
 # database_connections = {db}
 # QUIC connections waiting to log in, in all and from one address.
 # quic_waiting = {waiting}
@@ -688,7 +681,6 @@ bind = "[::]:{port}"
         rooms = crate::rooms::MAX_OPEN_ROOMS,
         send = crate::SEND_BUDGET >> 20,
         total = crate::TOTAL_SEND_BUDGET >> 20,
-        checks = crate::db::PASSWORD_CHECKS,
         db = crate::db::DATABASE_CONNECTIONS,
         waiting = crate::quic::PRE_LOGIN_TOTAL,
         waiting_one = crate::quic::PRE_LOGIN_PER_ADDRESS,
@@ -712,15 +704,15 @@ mod tests {
 domain = \"example.org\"
 [limits]
 total_send_queue_mb = 2048
-password_checks = 8
+database_connections = 16
 ",
         )
         .unwrap();
         assert_eq!(c.runtime().total_send_budget, 2048 << 20);
-        assert_eq!(c.limits.password_checks, 8);
+        assert_eq!(c.limits.database_connections, 16);
         assert_eq!(c.limits.connections_per_account, crate::MAX_CONNECTIONS);
         for bad in [
-            "password_checks = 0",
+            "database_connections = 0",
             "send_queue_mb = 512
 total_send_queue_mb = 256",
             "sizes = 1",

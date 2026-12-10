@@ -141,7 +141,9 @@ enum ConfigCommand {
 
 #[derive(Subcommand)]
 enum UserCommand {
-    /// Create an account. Asks for the password.
+    /// Create an account. Asks for the password, which never leaves this
+    /// program: it is turned into an OPAQUE record here, with the server's
+    /// key, and only the record is kept.
     Add {
         name: String,
         /// Make it an admin: admins approve sign-ups and manage accounts.
@@ -152,12 +154,18 @@ enum UserCommand {
         #[arg(long)]
         password_stdin: bool,
     },
-    /// Set a new password. Asks for it.
+    /// Set a new password, as `add` does. Asks for it. Accounts from
+    /// before OPAQUE logins need this once before they can log in with a
+    /// password.
     Passwd {
         name: String,
         #[arg(long)]
         password_stdin: bool,
     },
+    /// Turn off an account's second factors (authenticator app, passkeys
+    /// and backup codes), for someone who lost them. They can log in with
+    /// their password alone, then turn them on again.
+    SecondFactorOff { name: String },
     /// Let an account approve sign-ups and manage accounts.
     MakeAdmin { name: String },
     /// Take admin rights away from an account.
@@ -197,7 +205,7 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     match args.command.unwrap_or(Command::Serve) {
         Command::Serve => run_server(&args.config).await,
-        Command::Config(cmd) => config_command(cmd, &args.config),
+        Command::Config(cmd) => config_command(cmd, &args.config).await,
         Command::User(cmd) => {
             logging::init_for_commands();
             user_command(cmd, &open_db(&args.config).await?).await
@@ -299,7 +307,6 @@ async fn run_server(config_path: &Path) -> anyhow::Result<()> {
     let file = FileConfig::load(config_path)?;
     let _log_guard = logging::init(&file.logging)?;
 
-    heimdall_server::db::set_password_checks(file.limits.password_checks);
     let db = Db::open_with(&file.database.path, file.limits.database_connections).await?;
     let listener = tokio::net::TcpListener::bind(file.server.bind)
         .await
@@ -354,7 +361,7 @@ async fn web_pages(section: &config::WebSection) -> anyhow::Result<Option<WebPag
     Ok(None)
 }
 
-fn config_command(cmd: ConfigCommand, path: &Path) -> anyhow::Result<()> {
+async fn config_command(cmd: ConfigCommand, path: &Path) -> anyhow::Result<()> {
     match cmd {
         ConfigCommand::Init { domain, force } => {
             let domain = heimdall_proto::validate_domain(&domain).map_err(anyhow::Error::msg)?;
@@ -393,6 +400,18 @@ fn config_command(cmd: ConfigCommand, path: &Path) -> anyhow::Result<()> {
                 println!("This build has no web pages, whatever the config says.");
             }
             println!("Database: {}", c.database.path.display());
+            println!(
+                "Password logins: OPAQUE (ristretto255, 3DH, Argon2id 19 MiB x 2, run by the apps)"
+            );
+            match opaque_key_state(&c.database.path).await {
+                Ok(Some(fingerprint)) => println!(
+                    "OPAQUE server key: set up, fingerprint {fingerprint}. It is in the database: back that up, as no password works without it."
+                ),
+                Ok(None) => println!(
+                    "OPAQUE server key: not made yet; the server makes it the first time it starts or an account is added."
+                ),
+                Err(e) => println!("OPAQUE server key: could not check ({e:#})"),
+            }
             println!("Talk limit: {} seconds", c.talk.max_seconds);
             println!("Log level: {}", c.logging.level);
             match &c.logging.directory {
@@ -402,6 +421,18 @@ fn config_command(cmd: ConfigCommand, path: &Path) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The fingerprint of the server's OPAQUE key, if the database exists and
+/// has one: read without changing the database.
+async fn opaque_key_state(path: &Path) -> anyhow::Result<Option<String>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    Db::open_read_only(path)
+        .await?
+        .opaque_key_fingerprint()
+        .await
 }
 
 async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
@@ -435,6 +466,14 @@ async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
                 .map_err(auth_error)?;
             println!(
                 "Password changed for {name}, and its browsers and devices logged out. If the server is running, connections already open end within 30 seconds."
+            );
+        }
+        UserCommand::SecondFactorOff { name } => {
+            if !db.clear_second_factors(&name).await? {
+                bail!("no user called {name}");
+            }
+            println!(
+                "Turned off the authenticator app, passkeys and backup codes of {name}. They log in with their password alone until they turn them on again."
             );
         }
         UserCommand::MakeAdmin { name } => {

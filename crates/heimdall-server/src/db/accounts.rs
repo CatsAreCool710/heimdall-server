@@ -4,7 +4,7 @@
 use heimdall_proto::InviteInfo;
 use sqlx::Row;
 
-use super::{AuthError, DEVICE_SECONDS, Db, check_password, hash_password, token_hash};
+use super::{AuthError, DEVICE_SECONDS, Db, token_hash};
 
 /// A server invitation just made: what to list it as, and its code, which
 /// is shown this once and never stored.
@@ -45,8 +45,9 @@ const INVITE_COLUMNS: &str =
     "i.id, i.uses_left, i.used, i.created_at, i.expires_at, u.username AS by";
 
 impl Db {
-    /// Sets a new password for the account `user_id`, as
-    /// [`Db::set_password`] does, but keeps the device token `keep` (the
+    /// Sets a new password for the account `user_id` (its new OPAQUE
+    /// record, which the app made), as [`Db::set_password`] does, but
+    /// keeps the device token `keep` (the
     /// device that made the change) logged in with a new token value, so
     /// its certificate and push subscription stay. Every other token goes.
     /// Returns the account's new auth generation, and the new token if
@@ -54,19 +55,17 @@ impl Db {
     pub async fn change_password(
         &self,
         user_id: i64,
-        password: &str,
+        record: &[u8],
         keep: Option<i64>,
     ) -> Result<(i64, Option<String>), AuthError> {
-        check_password(password)?;
-        let hash = hash_password(password.to_string()).await?;
         let fresh = super::new_secret();
         let run = async {
             let mut tx = self.pool.begin().await?;
             let generation: Option<i64> = sqlx::query_scalar(
-                "UPDATE users SET password_hash = ?, auth_generation = auth_generation + 1
+                "UPDATE users SET opaque_record = ?, auth_generation = auth_generation + 1
                   WHERE id = ? RETURNING auth_generation",
             )
-            .bind(hash)
+            .bind(record)
             .bind(user_id)
             .fetch_optional(&mut *tx)
             .await?;

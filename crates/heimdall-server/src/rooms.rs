@@ -29,8 +29,8 @@ pub type RoomConnId = u64;
 
 /// Most rooms one connection may have open.
 pub(crate) const MAX_OPEN_ROOMS: usize = 500;
-/// How many admin key handovers a channel keeps.
-const MAX_HANDOVERS: usize = 32;
+/// The longest a signed roster of a channel's admins may be.
+const MAX_ROSTER: usize = 16 * 1024;
 
 /// The length of an `owner`: a SHA-256.
 const OWNER_LEN: usize = 32;
@@ -83,8 +83,9 @@ struct LiveRoom {
     watching: HashMap<RoomConnId, String>,
     /// Who holds the floor: connection, stream, and their sealed note.
     talker: Option<(RoomConnId, u32, Vec<u8>)>,
-    /// For a channel with admins: its admin key.
-    admin_key: Option<Vec<u8>>,
+    /// For a channel with admins: their identity keys, from its newest
+    /// roster.
+    admins: Vec<Vec<u8>>,
     /// The longest turn its admins set, if shorter than the server's.
     talk_limit: Option<Duration>,
     /// How much of its history is kept: the server's setting and the
@@ -387,7 +388,7 @@ impl Rooms {
         self.rooms.get(room).is_some_and(|l| l.moved)
     }
 
-    /// The channel in `room` moved: the turn there ends, its admin key and
+    /// The channel in `room` moved: the turn there ends, its admins and
     /// history setting no longer hold, and everyone in it hears `event`.
     pub fn channel_moved(&mut self, room: &str, event: &RoomEvent) {
         let talker = self
@@ -402,7 +403,7 @@ impl Rooms {
             return;
         };
         live.moved = true;
-        live.admin_key = None;
+        live.admins = Vec::new();
         live.talk_limit = None;
         live.retention = Retention::NONE;
         live.recording = None;
@@ -431,17 +432,20 @@ impl Rooms {
         }
     }
 
-    /// A channel's admin key and longest turn, as the database has them.
-    pub fn set_channel(&mut self, room: &str, admin_key: Option<Vec<u8>>, limit: Option<Duration>) {
+    /// A channel's admins' keys and longest turn, as the database has them.
+    pub fn set_channel(&mut self, room: &str, admins: Vec<Vec<u8>>, limit: Option<Duration>) {
         if let Some(live) = self.rooms.get_mut(room) {
-            live.admin_key = admin_key;
+            live.admins = admins;
             live.talk_limit = limit;
         }
     }
 
-    /// The admin key of a channel's room.
-    pub fn admin_key(&self, room: &str) -> Option<Vec<u8>> {
-        self.rooms.get(room)?.admin_key.clone()
+    /// The identity keys of the admins of a channel's room.
+    pub fn admins(&self, room: &str) -> Vec<Vec<u8>> {
+        self.rooms
+            .get(room)
+            .map(|l| l.admins.clone())
+            .unwrap_or_default()
     }
 
     /// How much of an open room's history is kept.
@@ -697,7 +701,7 @@ impl Rooms {
     }
 }
 
-/// One lock per room, held while a channel's admin key or rules, or a
+/// One lock per room, held while a channel's admins or rules, or a
 /// conversation's history setting, are read, checked and stored (or a
 /// member let in by them), so two changes cannot both pass the version
 /// check, and an Open cannot put back a setting read before a change. Per
@@ -814,15 +818,17 @@ async fn handle_inner(
                 }
             };
             let event = match db.directory(&name).await? {
-                Some((name, identity, devices)) => RoomEvent::DirectoryEntry {
-                    name,
-                    identity: Some(identity),
-                    devices,
+                Some(entry) => RoomEvent::DirectoryEntry {
+                    name: entry.name,
+                    identity: Some(entry.identity),
+                    devices: entry.devices,
+                    device_list: entry.device_list,
                 },
                 None => RoomEvent::DirectoryEntry {
                     name: name.trim().to_string(),
                     identity: None,
                     devices: Vec::new(),
+                    device_list: None,
                 },
             };
             send(event);
@@ -830,7 +836,7 @@ async fn handle_inner(
         RoomRequest::ChannelFind { name } => {
             let query = name.clone();
             let found = match state.config.local_name(&name) {
-                Ok(name) => db.find_channel(&name).await?,
+                Ok(name) => db.find_channel(&name, &state.config.domain).await?,
                 Err(_) => None,
             };
             send(RoomEvent::Channel {
@@ -839,14 +845,7 @@ async fn handle_inner(
                 created: false,
             });
         }
-        RoomRequest::ChannelCreate { name, admin_key } => {
-            if admin_key.as_ref().is_some_and(|k| k.len() != 32) {
-                return Ok(send(RoomEvent::Error {
-                    room: None,
-                    request: None,
-                    message: "that admin key is not a key".into(),
-                }));
-            }
+        RoomRequest::ChannelCreate { name, roster } => {
             let query = name.clone();
             let name = match state.config.local_name(&name) {
                 Ok(name) => name,
@@ -858,7 +857,7 @@ async fn handle_inner(
                     }));
                 }
             };
-            let name = match heimdall_proto::validate_name(&name) {
+            let name = match heimdall_proto::validate_channel_name(&name) {
                 Ok(name) => name,
                 Err(e) => {
                     return Ok(send(RoomEvent::Error {
@@ -871,21 +870,31 @@ async fn handle_inner(
             // The same lock as Open, so nobody opens the room under what
             // was there before while the channel takes it.
             let room = heimdall_proto::channel_room_id(&name, &state.config.domain);
+            // Its first roster of admins: for this room, signed by the
+            // creator, who is on it.
+            let first = match roster {
+                None => None,
+                Some(roster) => match first_state(&room, roster) {
+                    Some(first) => Some(first),
+                    None => {
+                        return Ok(send(RoomEvent::Error {
+                            room: None,
+                            request: None,
+                            message: "that is not a first roster of admins for this channel".into(),
+                        }));
+                    }
+                },
+            };
             let _writing = state.room_locks.lock(&room).await;
             match db
-                .create_channel(
-                    &name,
-                    &state.config.domain,
-                    admin_key.as_deref(),
-                    Some(user_id),
-                )
+                .create_channel(&name, &state.config.domain, first.as_ref(), Some(user_id))
                 .await?
             {
                 Ok(Some(made)) => {
                     // The room was someone else's (an invite-only channel
                     // made there first, or one renamed away from it): its
                     // group is gone, and whoever has it open still holds
-                    // that channel's admin key and history setting. They
+                    // that channel's admins and history setting. They
                     // open it again, under this channel's rules.
                     if made.took_over {
                         state.rooms.lock().closed(&room);
@@ -908,14 +917,14 @@ async fn handle_inner(
                 }),
             }
         }
-        RoomRequest::PrivateChannelCreate { room, admin_key } => {
-            if admin_key.len() != 32 {
+        RoomRequest::PrivateChannelCreate { room, roster } => {
+            let Some(first) = first_state(&room, roster) else {
                 return Ok(send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "that admin key is not a key".into(),
+                    message: "that is not a first roster of admins for this channel".into(),
                 }));
-            }
+            };
             if !valid_room(&room) {
                 return Ok(send(RoomEvent::Error {
                     room: None,
@@ -926,10 +935,7 @@ async fn handle_inner(
             // Only a room nobody uses yet: otherwise anyone who knew a
             // contact conversation's id could make it a channel they rule.
             let _writing = state.room_locks.lock(&room).await;
-            match db
-                .create_private_channel(&room, &admin_key, user_id)
-                .await?
-            {
+            match db.create_private_channel(&room, &first, user_id).await? {
                 Ok(true) => send(RoomEvent::PrivateChannel { room }),
                 Ok(false) => send(RoomEvent::Error {
                     room: None,
@@ -1121,7 +1127,7 @@ async fn handle_inner(
             }
             let is_channel = found.is_some();
             let channel = found.and_then(|(_, s)| s);
-            let (admin_key, limit) = channel_rules(&room, &channel);
+            let (admins, limit) = channel_rules(&room, &channel);
             let talk_limit = effective_limit(state, limit);
             let retention =
                 history::retention(state, &room, is_channel.then_some(&channel)).await?;
@@ -1132,7 +1138,7 @@ async fn handle_inner(
                 let most = state.config.limits.rooms_per_connection;
                 let opened = rooms.open(conn, &room, auth_key, watch, most);
                 if opened.is_some() {
-                    rooms.set_channel(&room, admin_key, limit);
+                    rooms.set_channel(&room, admins, limit);
                     rooms.set_retention(&room, retention, true);
                     rooms.set_moved(&room, moved.is_some());
                 }
@@ -1407,7 +1413,7 @@ async fn handle_inner(
                 });
                 return Ok(());
             };
-            let Some(key) = current.admin_key.clone() else {
+            let Some(admins) = current.admins(None) else {
                 send(RoomEvent::Error {
                     room: None,
                     request: None,
@@ -1415,11 +1421,28 @@ async fn handle_inner(
                 });
                 return Ok(());
             };
-            let Some(rules) = policy.open(&key) else {
+            // Signed by one of the channel's admins, under its newest
+            // roster.
+            let Some(rules) = policy.open(&admins.roster.admins, admins.roster.index) else {
+                // Signed under a roster that has been replaced since:
+                // another admin changed the admins first. Send what the
+                // channel has now, for the change to be made again on top.
+                let stale =
+                    serde_json::from_slice::<heimdall_proto::moderation::Policy>(&policy.policy)
+                        .is_ok_and(|p| p.roster < admins.roster.index);
+                if stale {
+                    let (_, limit) = channel_rules(&room, &Some(current.clone()));
+                    send(RoomEvent::RulesOutdated {
+                        room: room.clone(),
+                        state: current,
+                        talk_limit: effective_limit(state, limit),
+                    });
+                    return Ok(());
+                }
                 send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "those rules are not signed by the channel's admin key".into(),
+                    message: "those rules are not signed by one of the channel's admins".into(),
                 });
                 return Ok(());
             };
@@ -1468,52 +1491,70 @@ async fn handle_inner(
             channel_changed(state, &room, current);
             state.rooms.lock().rule_out(&room, &ruled);
         }
-        RoomRequest::SetAdminKey {
+        RoomRequest::SetAdmins {
             room,
-            key,
-            signature,
+            roster,
+            policy,
         } => {
+            let err = |message: &str| RoomEvent::Error {
+                room: None,
+                request: None,
+                message: message.into(),
+            };
             if !open(&room) {
-                send(RoomEvent::Error {
-                    room: None,
-                    request: None,
-                    message: "open the room first".into(),
-                });
-                return Ok(());
+                return Ok(send(err("open the room first")));
+            }
+            if policy.policy.len() > MAX_POLICY || roster.roster.len() > MAX_ROSTER {
+                return Ok(send(err("those rules are too long")));
+            }
+            if !state.throttle.edit(user_id) {
+                return Ok(send(err("too many channel changes; wait a minute")));
             }
             let _writing = state.room_locks.lock(&room).await;
             let found = db.channel_by_room(&room).await?;
-            let Some((_, Some(mut current))) = found else {
-                send(RoomEvent::Error {
-                    room: None,
-                    request: None,
-                    message: "this channel has no admins".into(),
-                });
-                return Ok(());
+            let Some((name, Some(mut current))) = found else {
+                return Ok(send(err("this channel has no admins")));
             };
-            // Signed by the current admin key, at the next place in the
-            // channel's chain of handovers.
-            if key.len() != 32 || !current.hand_over(&room, key, signature) {
-                send(RoomEvent::Error {
-                    room: None,
-                    request: None,
-                    message: "only a channel admin can do that".into(),
+            let version = policy_version(&current);
+            // The next roster in the channel's chain: signed by one of its
+            // current admins, with the hash of the roster before.
+            if !current.extend(roster) {
+                // Most likely another admin changed the roster first: here
+                // is what the channel has now, to make the change again.
+                let (_, limit) = channel_rules(&room, &Some(current.clone()));
+                send(RoomEvent::RulesOutdated {
+                    room: room.clone(),
+                    state: current,
+                    talk_limit: effective_limit(state, limit),
                 });
                 return Ok(());
             }
-            // Never drop the handover from the key that signed the rules,
-            // or they could no longer be checked.
-            let signer = current.policy.as_ref().and_then(|p| {
-                current
-                    .handovers
-                    .iter()
-                    .position(|h| p.open(&h.from).is_some())
-            });
-            let excess = current.handovers.len().saturating_sub(MAX_HANDOVERS);
-            let excess = signer.map_or(excess, |i| excess.min(i));
-            current.handovers.drain(..excess);
+            // With it, the rules signed again under the new roster by one
+            // of its admins: rules signed under the old one no longer count.
+            let admins = current.admins(None);
+            let rules = admins
+                .as_ref()
+                .and_then(|a| policy.open(&a.roster.admins, a.roster.index));
+            let Some(rules) = rules else {
+                return Ok(send(err(
+                    "those rules are not signed by an admin of the new roster",
+                )));
+            };
+            if rules.room != room || rules.private != name.is_none() {
+                return Ok(send(err("those rules are for another channel")));
+            }
+            if rules.version <= version {
+                return Ok(send(err("those rules are older than the channel's")));
+            }
+            current.policy = Some(policy);
+            current.trim();
             db.set_channel_state(&room, &current).await?;
+            if rules.welcome.is_none() {
+                db.delete_welcome(&room).await?;
+            }
+            let ruled = current.clone();
             channel_changed(state, &room, current);
+            state.rooms.lock().rule_out(&room, &ruled);
         }
         RoomRequest::Watch {
             room,
@@ -1822,7 +1863,7 @@ async fn handle_inner(
                     let name = match state
                         .config
                         .local_name(&name)
-                        .and_then(|n| heimdall_proto::validate_name(&n))
+                        .and_then(|n| heimdall_proto::validate_channel_name(&n))
                     {
                         Ok(name) => name,
                         Err(e) => {
@@ -1849,9 +1890,17 @@ async fn handle_inner(
             let Some((_, Some(current))) = db.channel_by_room(&room).await? else {
                 return Ok(send(err("this channel has no admins".into())));
             };
-            let Some(key) = current.admin_key.clone() else {
+            let Some(admins) = current.admins(None) else {
                 return Ok(send(err("this channel has no admins".into())));
             };
+            // The rules for the new room, signed by one of the admins:
+            // the same admin signs the request and the move itself.
+            let Some(rules) = policy.open(&admins.roster.admins, admins.roster.index) else {
+                return Ok(send(err(
+                    "those rules are not signed by one of the channel's admins".into(),
+                )));
+            };
+            let key = policy.by.clone();
             if !signed_by(
                 &key,
                 challenge,
@@ -1861,11 +1910,6 @@ async fn handle_inner(
             ) {
                 return Ok(send(err("only a channel admin can do that".into())));
             }
-            let Some(rules) = policy.open(&key) else {
-                return Ok(send(err(
-                    "those rules are not signed by the channel's admin key".into(),
-                )));
-            };
             if rules.version != version
                 || !heimdall_proto::keys::verify(
                     &key,
@@ -1874,7 +1918,7 @@ async fn handle_inner(
                 )
             {
                 return Ok(send(err(
-                    "that move is not signed by the channel's admin key".into(),
+                    "that move is not signed by the admin who signed its rules".into(),
                 )));
             }
             if rules.room != new_room {
@@ -1890,11 +1934,10 @@ async fn handle_inner(
                     "a channel with no name is invite-only".into()
                 })));
             }
-            // The handovers sign the old room's id, so they cannot follow;
-            // members already trust the current key.
+            // The chain of rosters goes along: it names the room the
+            // channel was made in, not the one it is in.
             let moved = ChannelState {
-                admin_key: Some(key),
-                handovers: Vec::new(),
+                rosters: current.rosters.clone(),
                 policy: Some(policy),
             };
             let took_over = match db
@@ -2021,7 +2064,7 @@ fn refused_if_moved(request: &RoomRequest) -> Option<(&str, bool)> {
         | R::TalkStart { room, .. }
         | R::Kick { room, .. }
         | R::SetPolicy { room, .. }
-        | R::SetAdminKey { room, .. }
+        | R::SetAdmins { room, .. }
         | R::MoveChannel { room, .. }
         | R::Watch { room, .. }
         | R::Nudge { room, .. }
@@ -2047,34 +2090,41 @@ async fn is_channel_room(db: &crate::Db, room: &str) -> anyhow::Result<bool> {
     Ok(db.channel_by_room(room).await?.is_some())
 }
 
-/// A channel's rules as the server holds them. It trusts the oldest admin
-/// key it kept: it checked every handover itself as it came
-/// ([`ChannelState::hand_over`]), so the chain from there is its own.
+/// A channel's rules as the server holds them. It takes the chain of
+/// rosters it kept as it stands: it checked every roster itself as it came
+/// ([`ChannelState::extend`]).
 pub(crate) fn server_rules(
     c: &ChannelState,
     room: &str,
 ) -> Option<heimdall_proto::moderation::Policy> {
-    let trusted = c
-        .handovers
-        .first()
-        .map(|h| h.from.as_slice())
-        .or(c.admin_key.as_deref())?;
-    c.rules_for(room, trusted)
+    c.rules_for(room, None)
 }
 
-/// The admin key and the admins' longest turn in a channel's state.
-fn channel_rules(
+/// A new channel's state from its first roster, if it is one for `room`
+/// and not too long.
+fn first_state(
     room: &str,
-    channel: &Option<ChannelState>,
-) -> (Option<Vec<u8>>, Option<Duration>) {
+    roster: heimdall_proto::moderation::SignedRoster,
+) -> Option<ChannelState> {
+    if roster.roster.len() > MAX_ROSTER {
+        return None;
+    }
+    ChannelState::start(room, roster)
+}
+
+/// The admins' keys and the admins' longest turn in a channel's state.
+fn channel_rules(room: &str, channel: &Option<ChannelState>) -> (Vec<Vec<u8>>, Option<Duration>) {
     let Some(c) = channel else {
-        return (None, None);
+        return (Vec::new(), None);
     };
-    // Rules signed before an admin key handover still hold.
     let limit = server_rules(c, room)
         .filter(|p| p.talk_limit > 0)
         .map(|p| Duration::from_secs(p.talk_limit.into()));
-    (c.admin_key.clone(), limit)
+    let admins = c
+        .admins(None)
+        .map(|a| a.roster.admins.into_iter().map(|a| a.key).collect())
+        .unwrap_or_default();
+    (admins, limit)
 }
 
 /// The longest turn in seconds, given the admins' limit.
@@ -2083,8 +2133,8 @@ fn effective_limit(state: &AppState, limit: Option<Duration>) -> u32 {
     limit.map_or(max, |l| l.min(max)).as_secs() as u32
 }
 
-/// Whether `signature` is the channel admin's, for `action` on this
-/// connection.
+/// Whether `signature` is one of the channel's admins', made with their
+/// identity key, for `action` on this connection.
 fn is_admin(
     state: &AppState,
     challenge: &[u8],
@@ -2092,13 +2142,13 @@ fn is_admin(
     action: &str,
     signature: &[u8],
 ) -> bool {
-    let Some(key) = state.rooms.lock().admin_key(room) else {
-        return false;
-    };
-    signed_by(&key, challenge, room, action, signature)
+    let admins = state.rooms.lock().admins(room);
+    admins
+        .iter()
+        .any(|key| signed_by(key, challenge, room, action, signature))
 }
 
-/// Whether `signature` is admin key `key`'s, for `action` in `room` on the
+/// Whether `signature` is identity key `key`'s, for `action` in `room` on the
 /// connection with `challenge`.
 fn signed_by(key: &[u8], challenge: &[u8], room: &str, action: &str, signature: &[u8]) -> bool {
     let message = heimdall_proto::keys::channel_admin_message(challenge, room, action);
@@ -2107,14 +2157,14 @@ fn signed_by(key: &[u8], challenge: &[u8], room: &str, action: &str, signature: 
 
 /// Takes a channel's new state into use and tells the room.
 fn channel_changed(state: &AppState, room: &str, channel: ChannelState) {
-    let (admin_key, limit) = channel_rules(room, &Some(channel.clone()));
+    let (admins, limit) = channel_rules(room, &Some(channel.clone()));
     let talk_limit = effective_limit(state, limit);
     let retention = state
         .config
         .history
         .min(history::channel_retention(room, Some(&channel)));
     let mut rooms = state.rooms.lock();
-    rooms.set_channel(room, admin_key, limit);
+    rooms.set_channel(room, admins, limit);
     rooms.set_retention(room, retention, false);
     rooms.broadcast_all(
         room,

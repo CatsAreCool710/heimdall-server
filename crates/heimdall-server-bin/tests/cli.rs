@@ -66,6 +66,7 @@ fn admin_commands() {
     assert!(fails(&config, &["config", "init", "--domain", "x.org"]).contains("--force"));
     let check = ok(&config, &["config", "check"], None);
     assert!(check.contains("Domain: ptt.example.org"));
+    assert!(check.contains("OPAQUE server key: not made yet"), "{check}");
 
     assert!(ok(&config, &["user", "list"], None).contains("No accounts"));
     ok(
@@ -134,6 +135,16 @@ fn admin_commands() {
 ",
         ),
     );
+
+    // The passwords never leave the program: the database holds OPAQUE
+    // records, made with the server's key, which `config check` reports.
+    let check = ok(&config, &["config", "check"], None);
+    assert!(
+        check.contains("OPAQUE server key: set up, fingerprint"),
+        "{check}"
+    );
+    assert!(ok(&config, &["user", "second-factor-off", "kim"], None).contains("Turned off"));
+    assert!(fails(&config, &["user", "second-factor-off", "Nobody"]).contains("no user"));
 
     ok(&config, &["user", "delete", "Sam"], None);
     assert!(fails(&config, &["user", "delete", "Sam"]).contains("no user"));

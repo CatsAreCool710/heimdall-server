@@ -16,7 +16,10 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
 const PASSWORD: &str = "test password";
-const OOB: &str = "urn:ietf:wg:oauth:2.0:oob";
+/// Where the app waits: registered without a port, which the app picks
+/// when it asks (RFC 8252, 7.3).
+const LOOPBACK: &str = "http://127.0.0.1/callback";
+const REDIRECT: &str = "http://127.0.0.1:54321/callback";
 const VERIFIER: &str = "a-long-random-pkce-verifier-of-at-least-43-characters";
 
 struct Site {
@@ -51,6 +54,18 @@ async fn start() -> Site {
     Site { base, http, db }
 }
 
+/// Where the browser is sent back to the app, and what with.
+fn sent_back(res: &reqwest::Response) -> std::collections::BTreeMap<String, String> {
+    assert!(res.status().is_redirection(), "{}", res.status());
+    let to = res.headers()["location"].to_str().unwrap();
+    assert!(to.starts_with(REDIRECT), "{to}");
+    url::Url::parse(to)
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect()
+}
+
 fn challenge() -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(sha2::Sha256::digest(VERIFIER.as_bytes()))
@@ -83,10 +98,31 @@ impl Site {
     }
 
     async fn browser_as(&self, name: &str) -> String {
+        // As the login page's script does: OPAQUE, then the form.
+        let (login, request) = heimdall_opaque::login_start(PASSWORD).unwrap();
+        let answer = self
+            .http
+            .post(format!("{}/login/start", self.base))
+            .header("content-type", "application/json")
+            .body(
+                serde_json::json!({ "username": name, "request": heimdall_proto::to_b64(&request) })
+                    .to_string(),
+            )
+            .send()
+            .await
+            .unwrap()
+            .json_value()
+            .await;
+        let response = heimdall_proto::from_b64(answer["response"].as_str().unwrap()).unwrap();
+        let finalization = heimdall_proto::to_b64(&login.finish(PASSWORD, &response).unwrap());
         let res = self
             .http
             .post(format!("{}/login", self.base))
-            .form(&[("username", name), ("password", PASSWORD)])
+            .form(&[
+                ("username", name),
+                ("login_id", answer["id"].as_str().unwrap()),
+                ("finalization", finalization.as_str()),
+            ])
             .send()
             .await
             .unwrap();
@@ -101,7 +137,7 @@ impl Site {
             let mut q = url.query_pairs_mut();
             q.append_pair("response_type", "code")
                 .append_pair("client_id", client_id)
-                .append_pair("redirect_uri", OOB)
+                .append_pair("redirect_uri", REDIRECT)
                 .append_pair("scope", scope)
                 .append_pair("state", "xyz");
             if pkce {
@@ -112,7 +148,8 @@ impl Site {
         url.to_string()
     }
 
-    /// Approves the app in the browser and returns the code shown.
+    /// Approves the app in the browser and returns the code it is sent
+    /// back to the app with.
     async fn approve(&self, cookie: &str, url: &str) -> String {
         let page = self
             .http
@@ -133,10 +170,9 @@ impl Site {
             .send()
             .await
             .unwrap();
-        assert_eq!(done.status(), StatusCode::OK);
-        let page = done.text().await.unwrap();
-        let at = page.find("<code>").expect("a code on the page") + 6;
-        page[at..at + page[at..].find("</code>").unwrap()].to_string()
+        let back = sent_back(&done);
+        assert_eq!(back.get("state").map(String::as_str), Some("xyz"));
+        back.get("code").expect("a code for the app").clone()
     }
 
     async fn token(&self, app: &Value, code: &str) -> (StatusCode, Value) {
@@ -146,7 +182,7 @@ impl Site {
             .form(&[
                 ("grant_type", "authorization_code"),
                 ("code", code),
-                ("redirect_uri", OOB),
+                ("redirect_uri", REDIRECT),
                 ("client_id", app["client_id"].as_str().unwrap()),
                 ("client_secret", app["client_secret"].as_str().unwrap()),
                 ("code_verifier", VERIFIER),
@@ -198,7 +234,7 @@ async fn an_app_logs_in_with_oauth() {
 
     let (status, app) = site
         .register(&format!(
-            r#"{{"client_name":"Test app","redirect_uris":"{OOB}","scopes":"read talk"}}"#
+            r#"{{"client_name":"Test app","redirect_uris":"{LOOPBACK}","scopes":"read talk"}}"#
         ))
         .await;
     assert_eq!(status, StatusCode::OK, "{app}");
@@ -306,7 +342,7 @@ async fn denying_an_app_is_said_plainly() {
     let site = start().await;
     let (_, app) = site
         .register(&format!(
-            r#"{{"client_name":"Test app","redirect_uris":"{OOB}","scopes":"read"}}"#
+            r#"{{"client_name":"Test app","redirect_uris":"{LOOPBACK}","scopes":"read"}}"#
         ))
         .await;
     let url = site.authorize_url(app["client_id"].as_str().unwrap(), "read", true);
@@ -322,29 +358,24 @@ async fn denying_an_app_is_said_plainly() {
         .await
         .unwrap();
     let csrf = field(&page, "csrf");
-    let page = site
+    let res = site
         .http
         .post(&url)
         .header("cookie", &cookie)
         .form(&[("csrf", csrf.as_str()), ("decision", "deny")])
         .send()
         .await
-        .unwrap()
-        .text()
-        .await
         .unwrap();
-    // Neither done nor a problem, with an icon as every notice has.
-    assert!(page.contains("You did not allow Test app in."), "{page}");
-    assert!(
-        page.contains("<p role=\"status\" class=\"notice\"><span class=\"icon\""),
-        "{page}"
-    );
+    // The app hears it, and says it in its own words.
+    let back = sent_back(&res);
+    assert_eq!(back.get("error").map(String::as_str), Some("access_denied"));
+    assert!(!back.contains_key("code"));
 }
 
 async fn app_token(site: &Site, name: &str, scope: &str) -> String {
     let (status, app) = site
         .register(&format!(
-            r#"{{"client_name":"Test app","redirect_uris":"{OOB}","scopes":"{scope}"}}"#
+            r#"{{"client_name":"Test app","redirect_uris":"{LOOPBACK}","scopes":"{scope}"}}"#
         ))
         .await;
     assert_eq!(status, StatusCode::OK, "{app}");
@@ -499,14 +530,14 @@ async fn apps_get_only_what_they_registered_and_must_use_pkce() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     let (status, _) = site
         .register(&format!(
-            r#"{{"client_name":"Bad","redirect_uris":"{OOB}","scopes":"read write"}}"#
+            r#"{{"client_name":"Bad","redirect_uris":"{LOOPBACK}","scopes":"read write"}}"#
         ))
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 
     let (_, app) = site
         .register(&format!(
-            r#"{{"client_name":"Test app","redirect_uris":"{OOB}","scopes":"read"}}"#
+            r#"{{"client_name":"Test app","redirect_uris":"{LOOPBACK}","scopes":"read"}}"#
         ))
         .await;
     let client_id = app["client_id"].as_str().unwrap();
@@ -522,9 +553,10 @@ async fn apps_get_only_what_they_registered_and_must_use_pkce() {
             .send()
             .await
             .unwrap();
-        let page = res.text().await.unwrap();
-        assert!(!page.contains("decision"), "{url} asked for approval");
-        assert!(page.contains("not let in"), "{page}");
+        // Refused without asking: back to the app with an error.
+        let back = sent_back(&res);
+        assert!(back.contains_key("error"), "{url}: {back:?}");
+        assert!(!back.contains_key("code"), "{url}");
     }
 
     // Forms from elsewhere are refused.

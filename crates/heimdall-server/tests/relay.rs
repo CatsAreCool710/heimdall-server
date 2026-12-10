@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use heimdall_e2ee::{AccountSecret, ChannelAdmin, Link, RoomKey};
+use heimdall_e2ee::{AccountSecret, Link, RoomKey};
 use heimdall_proto::{
     AdminRequest, AudioDown, AudioUp, ClientMessage, PROTOCOL_VERSION, PushEvent, RoomCommit,
     RoomEvent, RoomRequest, ServerMessage, SignupMode,
@@ -71,6 +71,77 @@ struct Server {
 }
 
 /// Starts a server for `example.org` with accounts Kim, Sam and Ana.
+/// A channel admin in these tests: an account's identity key, the one
+/// admin on the channel's first roster.
+#[derive(Clone)]
+struct ChannelAdmin(AccountSecret);
+
+impl ChannelAdmin {
+    fn generate() -> ChannelAdmin {
+        ChannelAdmin(AccountSecret::generate())
+    }
+
+    /// The identity key the admin signs with.
+    fn public(&self) -> Vec<u8> {
+        self.0.identity_key()
+    }
+
+    fn admin(&self) -> heimdall_proto::moderation::Admin {
+        heimdall_proto::moderation::Admin {
+            address: format!(
+                "admin{}@example.org",
+                heimdall_proto::to_b64(&self.public()[..6])
+            ),
+            key: self.public(),
+        }
+    }
+
+    /// The first roster of a channel made in `room`, naming this admin.
+    fn first(&self, room: &str) -> heimdall_proto::moderation::SignedRoster {
+        let roster = heimdall_proto::moderation::NextRoster::first(room).roster(vec![self.admin()]);
+        self.0.sign_roster(&roster)
+    }
+
+    fn sign_action(&self, challenge: &[u8], room: &str, action: &str) -> Vec<u8> {
+        self.0.sign_admin_action(challenge, room, action)
+    }
+
+    fn sign_move(&self, from: &str, to: &str, version: u64) -> Vec<u8> {
+        self.0.sign_move(from, to, version)
+    }
+
+    /// Signs rules under the channel's first roster.
+    fn sign_policy(
+        &self,
+        policy: &heimdall_proto::moderation::Policy,
+    ) -> heimdall_proto::moderation::SignedPolicy {
+        self.sign_policy_under(policy, 1)
+    }
+
+    fn sign_policy_under(
+        &self,
+        policy: &heimdall_proto::moderation::Policy,
+        roster: u64,
+    ) -> heimdall_proto::moderation::SignedPolicy {
+        let mut policy = policy.clone();
+        policy.roster = roster;
+        self.0.sign_policy(&policy)
+    }
+}
+
+/// The identity keys of a channel's admins, from its newest roster.
+fn admins_of(state: &heimdall_proto::moderation::ChannelState) -> Vec<Vec<u8>> {
+    let admins = state
+        .admins(None)
+        .expect("a chain of rosters that checks out");
+    admins.roster.admins.into_iter().map(|a| a.key).collect()
+}
+
+/// The room of public channel `name` on the test server.
+fn channel_room(name: &str) -> String {
+    RoomKey::for_channel(name, "example.org").id()
+}
+
 async fn start_with(config: Config) -> Server {
     let db = Db::open_in_memory().await.unwrap();
     for name in ["Kim", "Sam", "Ana"] {
@@ -159,8 +230,32 @@ async fn quiet(ws: &mut Ws) {
     assert!(ws.audio.is_empty(), "expected silence, got audio");
 }
 
-fn password_login(name: &str, device: Option<&str>, key_device: Option<&str>) -> ClientMessage {
-    ClientMessage::Login {
+/// What a test sends first on a connection: a message, or a password
+/// login or sign-up made with OPAQUE, as the apps make them.
+enum Hello {
+    Message(ClientMessage),
+    Login {
+        username: String,
+        password: String,
+        protocol: u32,
+        device: Option<String>,
+        key_device: Option<String>,
+    },
+    Signup {
+        username: String,
+        password: String,
+        invite: Option<String>,
+    },
+}
+
+impl From<ClientMessage> for Hello {
+    fn from(msg: ClientMessage) -> Self {
+        Hello::Message(msg)
+    }
+}
+
+fn password_login(name: &str, device: Option<&str>, key_device: Option<&str>) -> Hello {
+    Hello::Login {
         username: name.into(),
         password: PASSWORD.into(),
         protocol: PROTOCOL_VERSION,
@@ -169,11 +264,74 @@ fn password_login(name: &str, device: Option<&str>, key_device: Option<&str>) ->
     }
 }
 
+/// Sends what a client sends first, and carries out the OPAQUE steps of a
+/// password login or sign-up: the reply after them (a welcome or an error).
+async fn hello_on(ws: &mut Ws, hello: Hello) -> ServerMessage {
+    match hello {
+        Hello::Message(msg) => {
+            send(ws, msg).await;
+            recv(ws).await
+        }
+        Hello::Login {
+            username,
+            password,
+            protocol,
+            device,
+            key_device,
+        } => {
+            let (client, request) = heimdall_opaque::login_start(&password).unwrap();
+            let start = ClientMessage::LoginStart {
+                username,
+                request,
+                protocol,
+                device,
+                key_device,
+            };
+            send(ws, start).await;
+            let response = match recv(ws).await {
+                ServerMessage::LoginChallenge { response } => response,
+                other => return other,
+            };
+            // A wrong password shows here, on the client. The test sends
+            // something anyway, as a broken client might, to hear the
+            // server refuse it.
+            let finalization = client
+                .finish(&password, &response)
+                .unwrap_or_else(|_| vec![0; 64]);
+            send(ws, ClientMessage::LoginFinish { finalization }).await;
+            recv(ws).await
+        }
+        Hello::Signup {
+            username,
+            password,
+            invite,
+        } => {
+            let (client, request) = heimdall_opaque::register_start(&password).unwrap();
+            let start = ClientMessage::SignupStart {
+                username,
+                request,
+                protocol: PROTOCOL_VERSION,
+                invite,
+                note: "a friend of Kim".into(),
+                device: Some("Phone".into()),
+                key_device: Some("new-device-1".into()),
+            };
+            send(ws, start).await;
+            let response = match recv(ws).await {
+                ServerMessage::SignupChallenge { response } => response,
+                other => return other,
+            };
+            let record = client.finish(&password, &response).unwrap();
+            send(ws, ClientMessage::SignupFinish { record }).await;
+            recv(ws).await
+        }
+    }
+}
+
 /// Sends the first message on a new connection and returns the reply.
-async fn first_reply(url: &str, msg: ClientMessage) -> (Ws, ServerMessage) {
+async fn first_reply(url: &str, hello: impl Into<Hello>) -> (Ws, ServerMessage) {
     let mut ws = Ws::connect(url).await;
-    send(&mut ws, msg).await;
-    let reply = recv(&mut ws).await;
+    let reply = hello_on(&mut ws, hello.into()).await;
     (ws, reply)
 }
 
@@ -318,31 +476,36 @@ async fn guessing_one_name_from_many_addresses_locks_it() {
                 audio: VecDeque::new(),
                 challenge: None,
             };
-            let mut login = password_login("Kim", None, None);
-            if let ClientMessage::Login { password: p, .. } = &mut login {
-                *p = password.into();
-            }
-            send(&mut ws, login).await;
-            match tokio::time::timeout(WAIT * 2, async { recv(&mut ws).await }).await {
-                Ok(ServerMessage::Error { message }) => message,
-                Ok(other) => format!("{other:?}"),
-                Err(_) => panic!("no answer"),
+            // Each login's first step lets the client try one password
+            // (it finds out a wrong one itself, from the server's
+            // answer), so each counts as a failure until it is proved
+            // right: a guess needs no more than the first step, and the
+            // server's answer to it comes after it is counted.
+            let (_, request) = heimdall_opaque::login_start(password).unwrap();
+            send(
+                &mut ws,
+                ClientMessage::LoginStart {
+                    username: "Kim".into(),
+                    request,
+                    protocol: PROTOCOL_VERSION,
+                    device: None,
+                    key_device: None,
+                },
+            )
+            .await;
+            match recv(&mut ws).await {
+                ServerMessage::Error { message } => message,
+                other => format!("{other:?}"),
             }
         }
     };
-    let mut tries = Vec::new();
     for n in 0..10 {
-        tries.push(tokio::spawn(attempt(n, "wrong password")));
-    }
-    for t in tries {
-        assert!(t.await.unwrap().contains("wrong"));
+        let answer = attempt(n, "wrong password").await;
+        assert!(answer.starts_with("LoginChallenge"), "{answer}");
     }
     // Locked now, even with the right password, from anywhere.
-    assert!(
-        attempt(100, PASSWORD)
-            .await
-            .contains("too many failed logins")
-    );
+    let answer = attempt(100, PASSWORD).await;
+    assert!(answer.contains("too many failed logins"), "{answer}");
     // Other names are not.
     let (_, welcome) = first_reply(&server.url, password_login("Sam", None, None)).await;
     assert!(
@@ -442,7 +605,7 @@ async fn login_rules() {
     let attempt = |user: &'static str, password: &'static str, protocol: u32| {
         let url = server.url.clone();
         async move {
-            let msg = ClientMessage::Login {
+            let msg = Hello::Login {
                 username: user.into(),
                 password: password.into(),
                 protocol,
@@ -856,7 +1019,7 @@ async fn identities_and_signed_devices_are_published() {
     .await;
     send(&mut pc, ClientMessage::SetDevice { cert: cert.clone() }).await;
     let devices = wait_for(&mut pc, |m| match m {
-        ServerMessage::Devices { devices } => Some(devices),
+        ServerMessage::Devices { devices, .. } => Some(devices),
         _ => None,
     })
     .await;
@@ -886,7 +1049,7 @@ async fn identities_and_signed_devices_are_published() {
     let phone_cert = secret.certify("kim@example.org", "kim-phone-01", &[2; 32]);
     send(&mut phone, ClientMessage::SetDevice { cert: phone_cert }).await;
     let devices = wait_for(&mut pc, |m| match m {
-        ServerMessage::Devices { devices } => Some(devices),
+        ServerMessage::Devices { devices, .. } => Some(devices),
         _ => None,
     })
     .await;
@@ -904,6 +1067,7 @@ async fn identities_and_signed_devices_are_published() {
         name,
         identity,
         devices,
+        device_list: _,
     } = recv_room(&mut phone).await
     else {
         panic!()
@@ -962,11 +1126,233 @@ async fn identities_and_signed_devices_are_published() {
         }
     }
     let devices = wait_for(&mut phone, |m| match m {
-        ServerMessage::Devices { devices } => Some(devices),
+        ServerMessage::Devices { devices, .. } => Some(devices),
         _ => None,
     })
     .await;
     assert!(devices.is_empty());
+}
+
+#[tokio::test]
+async fn signed_device_lists_are_kept_as_they_come_and_never_go_back() {
+    use heimdall_proto::keys::DeviceEntry;
+    let server = start().await;
+    let secret = AccountSecret::generate();
+    let (mut pc, _) = login_as(&server.url, "Kim", "kim-pc-0001").await;
+    let entry = |device: &str, key: u8| DeviceEntry {
+        device: device.into(),
+        key: vec![key; 32],
+    };
+    let list = |version: u64, devices: Vec<DeviceEntry>| {
+        secret.sign_device_list("kim@example.org", version, devices)
+    };
+    let devices_now = |m| match m {
+        ServerMessage::Devices { device_list, .. } => Some(device_list),
+        _ => None,
+    };
+
+    // Not before the account has keys.
+    send(
+        &mut pc,
+        ClientMessage::SetDeviceList {
+            list: list(1, vec![entry("kim-pc-0001", 1)]),
+        },
+    )
+    .await;
+    assert!(
+        matches!(recv(&mut pc).await, ServerMessage::Error { message } if message.contains("keys first"))
+    );
+    send(
+        &mut pc,
+        ClientMessage::SetIdentity {
+            identity: secret.identity_info(),
+            replace: false,
+        },
+    )
+    .await;
+    assert_eq!(wait_for(&mut pc, devices_now).await, None);
+
+    // Signed by another key, or for another account: refused.
+    for forged in [
+        AccountSecret::generate().sign_device_list(
+            "kim@example.org",
+            1,
+            vec![entry("kim-pc-0001", 1)],
+        ),
+        secret.sign_device_list("sam@example.org", 1, vec![entry("kim-pc-0001", 1)]),
+    ] {
+        send(&mut pc, ClientMessage::SetDeviceList { list: forged }).await;
+        assert!(
+            matches!(recv(&mut pc).await, ServerMessage::Error { message } if message.contains("not signed by this account"))
+        );
+    }
+
+    // The account's own list is kept as it came and sent to its devices.
+    let first = list(1, vec![entry("kim-pc-0001", 1)]);
+    send(
+        &mut pc,
+        ClientMessage::SetDeviceList {
+            list: first.clone(),
+        },
+    )
+    .await;
+    assert_eq!(wait_for(&mut pc, devices_now).await, Some(first.clone()));
+    let second = list(2, vec![entry("kim-pc-0001", 1), entry("kim-phone-01", 2)]);
+    send(
+        &mut pc,
+        ClientMessage::SetDeviceList {
+            list: second.clone(),
+        },
+    )
+    .await;
+    assert_eq!(wait_for(&mut pc, devices_now).await, Some(second.clone()));
+
+    // An older list, or the same version again, changes nothing: the
+    // answer is the list the server has.
+    for stale in [first, list(2, vec![entry("kim-pc-0001", 1)])] {
+        send(&mut pc, ClientMessage::SetDeviceList { list: stale }).await;
+        assert_eq!(wait_for(&mut pc, devices_now).await, Some(second.clone()));
+    }
+
+    // It comes with the account's keys at login and in the directory,
+    // and whoever gets it can check it against the identity key.
+    let (mut phone, welcome) = login_as(&server.url, "Kim", "kim-phone-01").await;
+    let ServerMessage::Welcome { device_list, .. } = welcome else {
+        unreachable!()
+    };
+    assert_eq!(device_list, Some(second.clone()));
+    let mut sam = connect(&server.url, "Sam").await;
+    send_room(&mut sam.ws, RoomRequest::Directory { name: "KIM".into() }).await;
+    let RoomEvent::DirectoryEntry {
+        identity,
+        device_list,
+        ..
+    } = recv_room(&mut sam.ws).await
+    else {
+        panic!()
+    };
+    let opened = device_list
+        .expect("the list")
+        .open(&identity.expect("the keys").identity_key)
+        .expect("signed by the account");
+    assert_eq!(opened.version, 2);
+    assert!(opened.has("kim-phone-01", &[2; 32]) && !opened.has("kim-phone-01", &[3; 32]));
+
+    // New keys start the list over: the old one was signed by the old key.
+    let fresh = AccountSecret::generate();
+    send(
+        &mut phone,
+        ClientMessage::SetIdentity {
+            identity: fresh.identity_info(),
+            replace: true,
+        },
+    )
+    .await;
+    assert_eq!(wait_for(&mut phone, devices_now).await, None);
+    send(
+        &mut phone,
+        ClientMessage::SetDeviceList {
+            list: fresh.sign_device_list("kim@example.org", 1, vec![entry("kim-phone-01", 2)]),
+        },
+    )
+    .await;
+    assert!(wait_for(&mut phone, devices_now).await.is_some());
+}
+
+#[tokio::test]
+async fn names_are_the_same_however_they_are_written() {
+    let server = start().await;
+    let mut kim = connect(&server.url, "Kim").await;
+    // An account is found whatever the case of its name, letters outside
+    // ASCII included, and a name that only looks different is the same.
+    server
+        .db
+        .create_user("\u{c9}milie", PASSWORD)
+        .await
+        .unwrap();
+    assert!(
+        server
+            .db
+            .create_user("\u{e9}milie", PASSWORD)
+            .await
+            .is_err(),
+        "the same name in another case is taken"
+    );
+    let (mut emilie, _) = login_as(&server.url, "\u{c9}milie", "emilie-pc-01").await;
+    send(
+        &mut emilie,
+        ClientMessage::SetIdentity {
+            identity: AccountSecret::generate().identity_info(),
+            replace: false,
+        },
+    )
+    .await;
+    wait_for(&mut emilie, |m| {
+        matches!(m, ServerMessage::Devices { .. }).then_some(())
+    })
+    .await;
+    for spelling in ["\u{e9}milie", "\u{c9}MILIE", "E\u{301}milie@example.org"] {
+        send_room(
+            &mut kim.ws,
+            RoomRequest::Directory {
+                name: spelling.into(),
+            },
+        )
+        .await;
+        let RoomEvent::DirectoryEntry { name, .. } = recv_room(&mut kim.ws).await else {
+            panic!()
+        };
+        assert_eq!(name, "\u{c9}milie", "{spelling}");
+    }
+
+    // A channel is one channel under every spelling of its name.
+    send_room(
+        &mut kim.ws,
+        RoomRequest::ChannelCreate {
+            name: "Caf\u{e9}  Lounge".into(),
+            roster: None,
+        },
+    )
+    .await;
+    let RoomEvent::Channel { name, created, .. } = recv_room(&mut kim.ws).await else {
+        panic!()
+    };
+    assert!(created);
+    let name = name.unwrap();
+    for spelling in ["CAF\u{c9} LOUNGE", " cafe\u{301} lounge "] {
+        assert_eq!(
+            RoomKey::for_channel(spelling, "example.org").id(),
+            RoomKey::for_channel(&name, "example.org").id(),
+            "{spelling}"
+        );
+        send_room(
+            &mut kim.ws,
+            RoomRequest::ChannelFind {
+                name: spelling.into(),
+            },
+        )
+        .await;
+        assert_eq!(
+            recv_room(&mut kim.ws).await,
+            RoomEvent::Channel {
+                query: spelling.into(),
+                name: Some(name.clone()),
+                created: false
+            }
+        );
+        send_room(
+            &mut kim.ws,
+            RoomRequest::ChannelCreate {
+                name: spelling.into(),
+                roster: None,
+            },
+        )
+        .await;
+        assert!(matches!(
+            recv_room(&mut kim.ws).await,
+            RoomEvent::Channel { created: false, .. }
+        ));
+    }
 }
 
 #[tokio::test]
@@ -1697,7 +2083,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
         &mut kim.ws,
         RoomRequest::ChannelCreate {
             name: "Hiking".into(),
-            admin_key: None,
+            roster: None,
         },
     )
     .await;
@@ -1713,7 +2099,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
         &mut sam.ws,
         RoomRequest::ChannelCreate {
             name: "hiking".into(),
-            admin_key: None,
+            roster: None,
         },
     )
     .await;
@@ -1789,7 +2175,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
 }
 
 #[tokio::test]
-async fn only_the_channel_admin_key_moderates() {
+async fn only_the_channel_admins_moderate() {
     use heimdall_proto::moderation::Policy;
     let server = start().await;
     let mut kim = connect(&server.url, "Kim").await;
@@ -1799,7 +2185,7 @@ async fn only_the_channel_admin_key_moderates() {
         &mut kim.ws,
         RoomRequest::ChannelCreate {
             name: "Hiking".into(),
-            admin_key: Some(admin.public()),
+            roster: Some(admin.first(&channel_room("Hiking"))),
         },
     )
     .await;
@@ -1810,7 +2196,7 @@ async fn only_the_channel_admin_key_moderates() {
     let sam_sub = sam.open(&channel).await;
     recv_room(&mut kim.ws).await; // Sam joined
 
-    // Not the admin key: nothing happens.
+    // Not an admin: nothing happens.
     let eve = ChannelAdmin::generate();
     send_room(
         &mut sam.ws,
@@ -1891,7 +2277,7 @@ async fn only_the_channel_admin_key_moderates() {
             assert_eq!(talk_limit, 10);
             let current = state
                 .policy
-                .and_then(|p| p.open(&admin.public()))
+                .and_then(|p| p.open(&[admin.admin()], 1))
                 .expect("the current rules, signed");
             assert_eq!(current.version, 2);
         }
@@ -1925,7 +2311,7 @@ async fn channels_keep_banned_accounts_out() {
         &mut kim.ws,
         RoomRequest::ChannelCreate {
             name: "Hiking".into(),
-            admin_key: Some(admin.public()),
+            roster: Some(admin.first(&channel_room("Hiking"))),
         },
     )
     .await;
@@ -1991,22 +2377,101 @@ async fn channels_keep_banned_accounts_out() {
         RoomEvent::Error { .. }
     ));
 
-    // The ban holds after the admin key is handed on.
+    // Kim makes Sam's key an admin too, and then Sam's key takes Kim's
+    // off: each a new roster, with the rules signed again under it. The
+    // ban holds through both.
     let next = ChannelAdmin::generate();
     let (_, stored) = server.db.channel_by_room(&room).await.unwrap().unwrap();
-    let place = stored.unwrap().next_handover(&room).unwrap();
-    let handover = RoomRequest::SetAdminKey {
+    let at = stored.unwrap().admins(None).unwrap().next().unwrap();
+    let both = admin
+        .0
+        .sign_roster(&at.roster(vec![admin.admin(), next.admin()]));
+    let banned = rules(2, &["ANA@example.org"], Domains::Open);
+    // Someone who is no admin cannot change the roster, nor can the rules
+    // that come with it be signed by anyone but an admin of the new one.
+    let eve = ChannelAdmin::generate();
+    send_room(
+        &mut kim.ws,
+        RoomRequest::SetAdmins {
+            room: room.clone(),
+            roster: eve.0.sign_roster(&at.roster(vec![eve.admin()])),
+            policy: eve.sign_policy_under(&banned, 2),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::RulesOutdated { .. }
+    ));
+    send_room(
+        &mut kim.ws,
+        RoomRequest::SetAdmins {
+            room: room.clone(),
+            roster: both.clone(),
+            policy: eve.sign_policy_under(&banned, 2),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::Error { .. }
+    ));
+    let change = RoomRequest::SetAdmins {
         room: room.clone(),
-        key: next.public(),
-        signature: admin.hand_over(&room, &place, &next),
+        roster: both,
+        policy: admin.sign_policy_under(&banned, 2),
     };
-    send_room(&mut kim.ws, handover.clone()).await;
+    send_room(&mut kim.ws, change.clone()).await;
     assert!(matches!(
         recv_room(&mut kim.ws).await,
         RoomEvent::ChannelChanged { .. }
     ));
-    // The same handover again is for a place in the chain already taken.
-    send_room(&mut kim.ws, handover).await;
+    // The same roster again is for a place in the chain already taken.
+    send_room(&mut kim.ws, change).await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::RulesOutdated { .. }
+    ));
+    // Rules signed under the roster before no longer count.
+    send_room(
+        &mut kim.ws,
+        RoomRequest::SetPolicy {
+            room: room.clone(),
+            policy: admin.sign_policy_under(&rules(3, &[], Domains::Open), 1),
+        },
+    )
+    .await;
+    // The admin is sent the channel's state, to make the change again.
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::RulesOutdated { .. }
+    ));
+    let (_, stored) = server.db.channel_by_room(&room).await.unwrap().unwrap();
+    let at = stored.unwrap().admins(None).unwrap().next().unwrap();
+    send_room(
+        &mut kim.ws,
+        RoomRequest::SetAdmins {
+            room: room.clone(),
+            roster: next.0.sign_roster(&at.roster(vec![next.admin()])),
+            policy: next.sign_policy_under(&rules(3, &["ANA@example.org"], Domains::Open), 3),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::ChannelChanged { .. }
+    ));
+    let (_, stored) = server.db.channel_by_room(&room).await.unwrap().unwrap();
+    assert_eq!(admins_of(&stored.unwrap()), [next.public()]);
+    // The admin taken off can do nothing more: not kick, not set rules.
+    send_room(
+        &mut kim.ws,
+        RoomRequest::SetPolicy {
+            room: room.clone(),
+            policy: admin.sign_policy_under(&rules(4, &[], Domains::Open), 3),
+        },
+    )
+    .await;
     assert!(matches!(
         recv_room(&mut kim.ws).await,
         RoomEvent::Error { .. }
@@ -2023,7 +2488,7 @@ async fn channels_keep_banned_accounts_out() {
         &mut kim.ws,
         RoomRequest::SetPolicy {
             room: room.clone(),
-            policy: next.sign_policy(&rules(2, &[], Domains::Open)),
+            policy: next.sign_policy_under(&rules(4, &[], Domains::Open), 3),
         },
     )
     .await;
@@ -2034,7 +2499,10 @@ async fn channels_keep_banned_accounts_out() {
         &mut kim.ws,
         RoomRequest::SetPolicy {
             room: room.clone(),
-            policy: next.sign_policy(&rules(3, &[], Domains::Block(vec!["example.org".into()]))),
+            policy: next.sign_policy_under(
+                &rules(5, &[], Domains::Block(vec!["example.org".into()])),
+                3,
+            ),
         },
     )
     .await;
@@ -2540,13 +3008,13 @@ async fn nudges_reach_contacts_and_channels_only_from_admins() {
     );
     quiet(&mut sam.ws).await;
 
-    // A channel: only with its admin key.
+    // A channel: only its admins.
     let admin = ChannelAdmin::generate();
     send_room(
         &mut kim.ws,
         RoomRequest::ChannelCreate {
             name: "Hiking".into(),
-            admin_key: Some(admin.public()),
+            roster: Some(admin.first(&channel_room("Hiking"))),
         },
     )
     .await;
@@ -2886,7 +3354,7 @@ async fn private_channel(kim: &mut Person, key: &RoomKey, admin: &ChannelAdmin) 
         &mut kim.ws,
         RoomRequest::PrivateChannelCreate {
             room: key.id(),
-            admin_key: admin.public(),
+            roster: admin.first(&key.id()),
         },
     )
     .await;
@@ -2942,15 +3410,24 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
     let admin = ChannelAdmin::generate();
 
     // A room already in use, by a conversation or a channel, cannot be
-    // made one; nor can a room id that is not one, or with a bad key.
-    for (room, admin_key, says) in [
-        (contact.id(), admin.public(), "in use"),
-        ("not a room".to_string(), admin.public(), "not a room id"),
-        (RoomKey::random().id(), vec![7; 5], "not a key"),
+    // made one; nor can a room id that is not one, or with a first roster
+    // made for another room.
+    for (room, roster, says) in [
+        (contact.id(), admin.first(&contact.id()), "in use"),
+        (
+            "not a room".to_string(),
+            admin.first("not a room"),
+            "not a room id",
+        ),
+        (
+            RoomKey::random().id(),
+            admin.first(&contact.id()),
+            "not a first roster",
+        ),
     ] {
         send_room(
             &mut kim.ws,
-            RoomRequest::PrivateChannelCreate { room, admin_key },
+            RoomRequest::PrivateChannelCreate { room, roster },
         )
         .await;
         error_saying(&mut kim.ws, says).await;
@@ -2961,8 +3438,8 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
     send_room(
         &mut sam.ws,
         RoomRequest::PrivateChannelCreate {
+            roster: ChannelAdmin::generate().first(&room),
             room: room.clone(),
-            admin_key: ChannelAdmin::generate().public(),
         },
     )
     .await;
@@ -2971,7 +3448,7 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
     // Kept as a channel with no name, listed nowhere.
     let (name, state) = server.db.channel_by_room(&room).await.unwrap().unwrap();
     assert_eq!(name, None);
-    assert_eq!(state.unwrap().admin_key, Some(admin.public()));
+    assert_eq!(admins_of(&state.unwrap()), [admin.public()]);
     assert!(server.db.list_channels().await.unwrap().is_empty());
     assert_eq!(server.db.count_private_channels().await.unwrap(), 1);
     send_room(&mut sam.ws, RoomRequest::ChannelFind { name: "".into() }).await;
@@ -3062,7 +3539,7 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
         &mut kim.ws,
         RoomRequest::ChannelCreate {
             name: "Hiking".into(),
-            admin_key: Some(named.public()),
+            roster: Some(named.first(&channel_room("Hiking"))),
         },
     )
     .await;
@@ -3092,7 +3569,7 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
         &mut kim.ws,
         RoomRequest::ChannelCreate {
             name: "Lobby".into(),
-            admin_key: Some(named.public()),
+            roster: Some(named.first(&channel_room("Lobby"))),
         },
     )
     .await;
@@ -3107,7 +3584,7 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
         .unwrap()
         .unwrap();
     assert_eq!(name.as_deref(), Some("Lobby"));
-    assert_eq!(state.unwrap().admin_key, Some(named.public()));
+    assert_eq!(admins_of(&state.unwrap()), [named.public()]);
     assert_eq!(
         server.db.list_channels().await.unwrap(),
         ["Hiking", "Lobby"]
@@ -3139,7 +3616,7 @@ async fn a_name_taken_back_starts_its_room_over() {
         &mut kim.ws,
         RoomRequest::ChannelCreate {
             name: "Lobby".into(),
-            admin_key: Some(admin.public()),
+            roster: Some(admin.first(&channel_room("Lobby"))),
         },
     )
     .await;
@@ -3154,8 +3631,8 @@ async fn a_name_taken_back_starts_its_room_over() {
     assert_eq!(server.db.room(&lobby.id()).await.unwrap(), None);
     assert!(server.db.rooms_with_items().await.unwrap().is_empty());
     let state = open_channel(&mut sam, &lobby).await;
-    assert_eq!(state.admin_key, Some(admin.public()));
-    // The old admin key is no use there now.
+    assert_eq!(admins_of(&state), [admin.public()]);
+    // The admin of what was there before is no admin of it now.
     send_room(
         &mut sam.ws,
         RoomRequest::Nudge {
@@ -3459,7 +3936,7 @@ async fn channels_move_to_a_new_key() {
     let refusals = [
         (
             move_request(&kim.challenge, &other, &room, &new, None, 1, 1, b"x"),
-            "only a channel admin",
+            "not signed by one of the channel's admins",
         ),
         (
             tweak(&|r| {
@@ -3595,15 +4072,12 @@ async fn channels_move_to_a_new_key() {
     assert_eq!(recv_room(&mut kim.ws).await, moved);
 
     // The channel answers in the new room, with the new rules and the
-    // admin key with no handovers.
+    // chain of rosters it had: its admins are who they were.
     assert!(server.db.channel_by_room(&room).await.unwrap().is_none());
     let state = open_channel(&mut kim, &new).await;
-    assert_eq!(state.admin_key, Some(admin.public()));
-    assert!(state.handovers.is_empty());
-    assert_eq!(
-        state.rules_for(&new.id(), &admin.public()).unwrap().version,
-        1
-    );
+    assert_eq!(admins_of(&state), [admin.public()]);
+    assert_eq!(state.rosters.len(), 1);
+    assert_eq!(state.rules_for(&new.id(), None).unwrap().version, 1);
     assert_eq!(server.db.count_private_channels().await.unwrap(), 1);
 
     // The old room still opens, says where the channel went, and keeps its
@@ -3691,7 +4165,7 @@ async fn channels_move_between_public_and_invite_only() {
     let admin = ChannelAdmin::generate();
     let create = |name: &str, admin: &ChannelAdmin| RoomRequest::ChannelCreate {
         name: name.into(),
-        admin_key: Some(admin.public()),
+        roster: Some(admin.first(&channel_room(name))),
     };
     let find = |name: &str| RoomRequest::ChannelFind { name: name.into() };
     send_room(&mut kim.ws, create("Hiking", &admin)).await;
@@ -3859,13 +4333,7 @@ async fn channels_move_between_public_and_invite_only() {
     assert!(server.db.moved_room(&private.id()).await.unwrap().is_some());
     assert_eq!(server.db.count_private_channels().await.unwrap(), 1); // Books
     let state = open_channel(&mut kim, &hiking).await;
-    assert_eq!(
-        state
-            .rules_for(&hiking.id(), &admin.public())
-            .unwrap()
-            .version,
-        2
-    );
+    assert_eq!(state.rules_for(&hiking.id(), None).unwrap().version, 2);
 
     // Deleting the channel forgets the rooms it moved away from too.
     assert!(
@@ -3881,15 +4349,11 @@ async fn channels_move_between_public_and_invite_only() {
 
 // --- accounts from the apps ---------------------------------------------
 
-fn signup(name: &str, password: &str, invite: Option<&str>) -> ClientMessage {
-    ClientMessage::Signup {
+fn signup(name: &str, password: &str, invite: Option<&str>) -> Hello {
+    Hello::Signup {
         username: name.into(),
         password: password.into(),
-        protocol: PROTOCOL_VERSION,
         invite: invite.map(Into::into),
-        note: "a friend of Kim".into(),
-        device: Some("Phone".into()),
-        key_device: Some("new-device-1".into()),
     }
 }
 
@@ -3947,10 +4411,10 @@ async fn sign_up_from_the_app_follows_the_sign_up_setting() {
         first_reply(&server.url, token_login(&token, None)).await.1,
         ServerMessage::Welcome { .. }
     ));
-    // The same rules as the web form.
+    // The same rules as the web form. (How long a password must be, the
+    // apps check: the server never sees it.)
     for (name, password, word) in [
         ("lee", PASSWORD, "taken"),
-        ("Short", "short", "8 characters"),
         ("Echo", PASSWORD, "reserved"),
         ("x@other.net", PASSWORD, "another server"),
     ] {
@@ -4257,20 +4721,58 @@ async fn changing_the_password_keeps_this_device_and_logs_out_the_others() {
         .unwrap()
         .id;
 
-    let change = |old: &str, new: &str| ClientMessage::ChangePassword {
-        old: old.into(),
-        new: new.into(),
-    };
-    send(&mut here, change("wrong password", "a new password")).await;
+    // As the apps change it: an OPAQUE login with the current password
+    // and the new one's registration, together.
+    async fn change(ws: &mut Ws, old: &str, new: &str) {
+        let (login, login_request) = heimdall_opaque::login_start(old).unwrap();
+        let (setup, registration) = heimdall_opaque::register_start(new).unwrap();
+        send(
+            ws,
+            ClientMessage::ChangePasswordStart {
+                login: login_request,
+                registration,
+            },
+        )
+        .await;
+        let (login_response, registration_response) = wait_for(ws, |m| match m {
+            ServerMessage::PasswordChallenge {
+                login,
+                registration,
+            } => Some((login, registration)),
+            _ => None,
+        })
+        .await;
+        let finalization = login
+            .finish(old, &login_response)
+            .unwrap_or_else(|_| vec![0; 64]);
+        let record = setup.finish(new, &registration_response).unwrap();
+        send(
+            ws,
+            ClientMessage::ChangePasswordFinish {
+                login: finalization,
+                record,
+            },
+        )
+        .await;
+    }
+    change(&mut here, "wrong password", "a new password").await;
     assert!(
         matches!(recv_event(&mut here).await, ServerMessage::Error { message } if message.contains("not right"))
     );
-    send(&mut here, change(PASSWORD, "short")).await;
+    // The last step alone, with nothing started, is refused.
+    send(
+        &mut here,
+        ClientMessage::ChangePasswordFinish {
+            login: vec![0; 64],
+            record: vec![0; 64],
+        },
+    )
+    .await;
     assert!(
-        matches!(recv_event(&mut here).await, ServerMessage::Error { message } if message.contains("8 characters"))
+        matches!(recv_event(&mut here).await, ServerMessage::Error { message } if message.contains("start again"))
     );
 
-    send(&mut here, change(PASSWORD, "a new password")).await;
+    change(&mut here, PASSWORD, "a new password").await;
     let new_token = wait_for(&mut here, |m| match m {
         ServerMessage::PasswordChanged { device_token } => Some(device_token),
         _ => None,
@@ -4305,7 +4807,7 @@ async fn changing_the_password_keeps_this_device_and_logs_out_the_others() {
     assert!(matches!(reply, ServerMessage::Error { .. }));
     let (_, reply) = first_reply(&server.url, token_login(&new_token, None)).await;
     assert!(matches!(reply, ServerMessage::Welcome { .. }), "{reply:?}");
-    let new_login = ClientMessage::Login {
+    let new_login = Hello::Login {
         username: "Kim".into(),
         password: "a new password".into(),
         protocol: PROTOCOL_VERSION,

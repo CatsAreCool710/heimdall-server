@@ -7,6 +7,9 @@
 //! [`heimdall_server::web_api`] module offers.
 
 mod oauth;
+mod passkeys;
+mod password;
+mod security;
 mod web;
 
 use axum::Router;

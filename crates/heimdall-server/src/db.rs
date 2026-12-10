@@ -1,30 +1,33 @@
 //! User accounts, stored in SQLite.
 //!
-//! Passwords are hashed with Argon2id. Hashing is slow on purpose, so it
-//! always runs on a blocking thread, never on the async workers.
+//! Passwords are never stored, nor seen: each account keeps an OPAQUE
+//! registration record (RFC 9807, see the heimdall-opaque crate) that its
+//! apps made, and the server's OPAQUE key is kept with its other secrets
+//! (see [`Db::opaque_key`]).
 
 use std::path::Path;
 use std::str::FromStr;
 
 use anyhow::Context;
-use argon2::Argon2;
-use argon2::password_hash::phc::PasswordHash;
-use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use heimdall_proto::moderation::ChannelState;
-use heimdall_proto::{DeviceCert, IdentityInfo, InboxItem};
+use heimdall_proto::{DeviceCert, IdentityInfo, InboxItem, SignedDeviceList};
 use sqlx::Row;
 use sqlx::sqlite::{
     SqliteAutoVacuum, SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions,
     SqliteSynchronous,
 };
 
-pub const MIN_PASSWORD_CHARS: usize = 8;
-pub const MAX_PASSWORD_CHARS: usize = 256;
+pub use heimdall_opaque::{MAX_PASSWORD_CHARS, MIN_PASSWORD_CHARS};
 
 mod accounts;
 mod messages;
+mod security;
 pub use accounts::NewInvite;
 pub use messages::{Kind, NewTurn, StoredTurn, Window};
+pub use security::{
+    BACKUP_CODES, Grant, GrantKind, GrantState, LoginRecord, StoredPasskey, TotpSecret,
+    normalize_user_code,
+};
 
 /// The schema, as sqlx migrations in `migrations/`, built into the program.
 /// Each runs once, in order, and is checksummed: a released migration must
@@ -196,17 +199,17 @@ pub struct Account {
     pub auth_generation: i64,
 }
 
+/// What the directory says of an account ([`Db::directory`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryEntry {
+    pub name: String,
+    pub identity: IdentityInfo,
+    pub devices: Vec<DeviceCert>,
+    pub device_list: Option<SignedDeviceList>,
+}
+
 /// The columns an `Account` is read from.
 const ACCOUNT_COLUMNS: &str = "id, username, disabled, admin, auth_generation";
-
-/// A new channel's moderation: its admin key, no handovers, no rules yet.
-fn new_channel_state(admin_key: &[u8]) -> ChannelState {
-    ChannelState {
-        admin_key: Some(admin_key.to_vec()),
-        handovers: Vec::new(),
-        policy: None,
-    }
-}
 
 /// A channel put in the directory by [`Db::create_channel`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -228,13 +231,13 @@ pub struct ChannelMove<'a> {
     pub new_room: &'a str,
     /// Its name in the directory, or none for an invite-only channel.
     pub name: Option<&'a str>,
-    /// Its admin key and rules in the new room.
+    /// Its admins and rules in the new room.
     pub state: &'a ChannelState,
     /// The old room's epoch the move note is sealed in.
     pub epoch: u64,
     /// The sealed move note.
     pub data: &'a [u8],
-    /// The rules version and the admin key's signature over the move.
+    /// The rules version and an admin's signature over the move.
     pub version: u64,
     pub signature: &'a [u8],
 }
@@ -352,6 +355,11 @@ pub enum AuthError {
     BadInvite,
     #[error("too many failed logins for this name; wait a quarter of an hour and try again")]
     Locked,
+    #[error("too many attempts; wait a minute and try again")]
+    TooMany,
+    /// A login's steps came too far apart, or out of order.
+    #[error("this login took too long or was already used; start again")]
+    Expired,
     #[error("server error")]
     Internal(#[from] anyhow::Error),
 }
@@ -395,6 +403,21 @@ impl Db {
         Ok(db)
     }
 
+    /// Opens the database file only to read it, as it is, for checks such
+    /// as `heimdall-server config check`: nothing is created or migrated.
+    pub async fn open_read_only(path: &Path) -> anyhow::Result<Self> {
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .read_only(true)
+            .busy_timeout(std::time::Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .with_context(|| format!("opening database {}", path.display()))?;
+        Ok(Db { pool })
+    }
+
     /// A private in-memory database, for tests.
     pub async fn open_in_memory() -> anyhow::Result<Self> {
         let options = SqliteConnectOptions::from_str("sqlite::memory:")?;
@@ -429,41 +452,56 @@ impl Db {
         Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
     }
 
-    /// Creates an ordinary, active account.
+    /// Creates an ordinary, active account with a password, for the
+    /// command line and tests (see [`Db::create_account`]).
     pub async fn create_user(&self, username: &str, password: &str) -> Result<Account, AuthError> {
         self.create_account(username, password, NewAccount::Active { admin: false })
             .await
     }
 
+    /// Creates an account with a password, for the server's own command
+    /// line (and tests): it plays both sides of OPAQUE here, with the
+    /// server's key, and keeps only the record; the password goes no
+    /// further. Apps and web pages never send passwords: they make the
+    /// record themselves ([`crate::accounts::signup_start`]).
     pub async fn create_account(
         &self,
         username: &str,
         password: &str,
         kind: NewAccount,
     ) -> Result<Account, AuthError> {
-        self.create_account_invited(username, password, kind, None)
+        let username = check_username(username)?;
+        heimdall_opaque::check_new_password(password).map_err(AuthError::Invalid)?;
+        let record = self.local_record(&username, password).await?;
+        self.create_account_with_record(&username, &record, kind, None)
             .await
     }
 
-    /// [`Db::create_account`], using up one use of the server invitation
-    /// with code `invite` if one is given: the account is only made if the
+    /// Makes the OPAQUE record for `password` here, with both sides of
+    /// OPAQUE in this process: for the command line and tests.
+    async fn local_record(&self, username: &str, password: &str) -> Result<Vec<u8>, AuthError> {
+        let key = self.opaque_key().await?;
+        let (password, id) = (password.to_string(), crate::db::opaque_credential(username));
+        // Argon2 is slow on purpose: off the async workers.
+        tokio::task::spawn_blocking(move || heimdall_opaque::register_locally(&key, &password, &id))
+            .await
+            .map_err(anyhow::Error::from)?
+            .map_err(|e| AuthError::Invalid(e.to_string()))
+    }
+
+    /// Makes an account whose password is set by the OPAQUE registration
+    /// `record`, using up one use of the server invitation with code
+    /// `invite` if one is given: the account is only made if the
     /// invitation is still good, and the invitation only used if the
     /// account is made.
-    pub async fn create_account_invited(
+    pub async fn create_account_with_record(
         &self,
         username: &str,
-        password: &str,
+        record: &[u8],
         kind: NewAccount,
         invite: Option<&str>,
     ) -> Result<Account, AuthError> {
-        let username = heimdall_proto::validate_name(username).map_err(AuthError::Invalid)?;
-        if heimdall_proto::is_echo(&username) {
-            return Err(AuthError::Invalid(format!(
-                "the name {username} is reserved"
-            )));
-        }
-        check_password(password)?;
-        let hash = hash_password(password.to_string()).await?;
+        let username = check_username(username)?;
         let (admin, pending, note) = match kind {
             NewAccount::Active { admin } => (admin, false, String::new()),
             NewAccount::Pending { note } => (false, true, note.chars().take(500).collect()),
@@ -482,9 +520,10 @@ impl Db {
                 return Err(AuthError::BadInvite);
             }
         }
-        let result = sqlx::query("INSERT INTO users (username, password_hash, admin, pending, signup_note) VALUES (?, ?, ?, ?, ?)")
+        let result = sqlx::query("INSERT INTO users (username, name_key, opaque_record, admin, pending, signup_note) VALUES (?, ?, ?, ?, ?, ?)")
             .bind(&username)
-            .bind(&hash)
+            .bind(heimdall_proto::user_key(&username))
+            .bind(record)
             .bind(admin as i64)
             .bind(pending as i64)
             .bind(note)
@@ -509,58 +548,76 @@ impl Db {
         }
     }
 
-    /// Checks a username and password. On success, records the login time.
-    pub async fn verify(&self, username: &str, password: &str) -> Result<Account, AuthError> {
-        let row = sqlx::query("SELECT id, username, password_hash, disabled, admin, auth_generation, pending FROM users WHERE username = ?")
-            .bind(username.trim())
+    /// Whether `name` is taken, by an account or a sign-up waiting for
+    /// approval.
+    pub async fn name_taken(&self, name: &str) -> anyhow::Result<bool> {
+        let found: Option<i64> = sqlx::query_scalar("SELECT 1 FROM users WHERE name_key = ?")
+            .bind(heimdall_proto::user_key(name))
             .fetch_optional(&self.pool)
-            .await
-            .map_err(anyhow::Error::from)?;
-        let Some(row) = row else {
-            // Spend the same time as a real check, so timing does not reveal
-            // which usernames exist.
-            verify_password(password.to_string(), dummy_hash().to_string()).await?;
-            return Err(AuthError::BadCredentials);
-        };
-        let hash: String = row.get("password_hash");
-        if !verify_password(password.to_string(), hash).await? {
-            return Err(AuthError::BadCredentials);
-        }
-        let account = account_from(&row);
-        if row.get::<i64, _>("pending") != 0 {
-            return Err(AuthError::Pending);
-        }
-        if account.disabled {
-            return Err(AuthError::Disabled);
-        }
-        sqlx::query("UPDATE users SET last_login_at = unixepoch() WHERE id = ?")
-            .bind(account.id)
-            .execute(&self.pool)
-            .await
-            .map_err(anyhow::Error::from)?;
-        Ok(account)
+            .await?;
+        Ok(found.is_some())
     }
 
-    /// Sets a new password. Every login of the account ends: its tokens
-    /// go, and its auth generation moves on, so connections that are open
-    /// end too.
-    pub async fn set_password(&self, username: &str, password: &str) -> Result<(), AuthError> {
-        check_password(password)?;
-        let hash = hash_password(password.to_string()).await?;
-        let mut tx = self.pool.begin().await.map_err(anyhow::Error::from)?;
-        let id: Option<i64> = sqlx::query_scalar(
-            "UPDATE users SET password_hash = ?, auth_generation = auth_generation + 1 WHERE username = ? RETURNING id",
+    /// Whether a server invitation's code is still good, without using it.
+    pub async fn invite_valid(&self, code: &str) -> anyhow::Result<bool> {
+        let found: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM invites WHERE hash = ? AND uses_left > 0 AND expires_at > unixepoch()",
         )
-        .bind(hash)
-        .bind(username.trim())
-        .fetch_optional(&mut *tx)
+        .bind(token_hash(code.trim()))
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(found.is_some())
+    }
+
+    /// Checks a username and password with both sides of an OPAQUE login
+    /// run here, as [`Db::create_account`] makes them: for tests, which
+    /// check a password was set. Logins themselves go through
+    /// [`crate::AppState`], with the password on the client.
+    #[doc(hidden)]
+    pub async fn verify(&self, username: &str, password: &str) -> Result<Account, AuthError> {
+        let key = self.opaque_key().await?;
+        let found = self.login_record(username).await?;
+        let record = found.as_ref().and_then(|f| f.record.clone());
+        let (password, id) = (password.to_string(), crate::db::opaque_credential(username));
+        let ok = tokio::task::spawn_blocking(move || {
+            let (client, request) = heimdall_opaque::login_start(&password)?;
+            let (server, response) =
+                heimdall_opaque::login_response(&key, record.as_deref(), &request, &id)?;
+            let finalization = client.finish(&password, &response)?;
+            server.finish(&finalization)
+        })
         .await
-        .map_err(anyhow::Error::from)?;
-        let Some(id) = id else {
+        .map_err(anyhow::Error::from)?
+        .is_ok();
+        match found {
+            Some(f) if ok && f.pending => Err(AuthError::Pending),
+            Some(f) if ok && f.account.disabled => Err(AuthError::Disabled),
+            Some(f) if ok => Ok(f.account),
+            _ => Err(AuthError::BadCredentials),
+        }
+    }
+
+    /// Sets a new password from the server's command line (OPAQUE run
+    /// here, as in [`Db::create_account`]). Every login of the account
+    /// ends: its tokens go, and its auth generation moves on, so
+    /// connections that are open end too.
+    pub async fn set_password(&self, username: &str, password: &str) -> Result<(), AuthError> {
+        heimdall_opaque::check_new_password(password).map_err(AuthError::Invalid)?;
+        let Some(found) = self.login_record(username).await? else {
             return Err(AuthError::Invalid(format!("no user called {username}")));
         };
+        let record = self.local_record(&found.account.username, password).await?;
+        let mut tx = self.pool.begin().await.map_err(anyhow::Error::from)?;
+        sqlx::query(
+            "UPDATE users SET opaque_record = ?, auth_generation = auth_generation + 1 WHERE id = ?",
+        )
+        .bind(record)
+        .bind(found.account.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(anyhow::Error::from)?;
         sqlx::query("DELETE FROM tokens WHERE user_id = ?")
-            .bind(id)
+            .bind(found.account.id)
             .execute(&mut *tx)
             .await
             .map_err(anyhow::Error::from)?;
@@ -572,18 +629,18 @@ impl Db {
     /// on, which ends its open connections.
     pub async fn set_disabled(&self, username: &str, disabled: bool) -> anyhow::Result<bool> {
         let done = sqlx::query(
-            "UPDATE users SET disabled = ?1, auth_generation = auth_generation + ?1 WHERE username = ?2 AND pending = 0",
+            "UPDATE users SET disabled = ?1, auth_generation = auth_generation + ?1 WHERE name_key = ?2 AND pending = 0",
         )
         .bind(disabled as i64)
-        .bind(username.trim())
+        .bind(heimdall_proto::user_key(username))
         .execute(&self.pool)
         .await?;
         Ok(done.rows_affected() > 0)
     }
 
     pub async fn delete_user(&self, username: &str) -> anyhow::Result<bool> {
-        let done = sqlx::query("DELETE FROM users WHERE username = ?")
-            .bind(username.trim())
+        let done = sqlx::query("DELETE FROM users WHERE name_key = ?")
+            .bind(heimdall_proto::user_key(username))
             .execute(&self.pool)
             .await?;
         Ok(done.rows_affected() > 0)
@@ -592,9 +649,9 @@ impl Db {
     /// An active account by name. Sign-ups still waiting for approval are
     /// not accounts yet, so they are not found.
     pub async fn find_user(&self, username: &str) -> anyhow::Result<Option<Account>> {
-        let sql = format!("SELECT {ACCOUNT_COLUMNS} FROM users WHERE username = ? AND pending = 0");
+        let sql = format!("SELECT {ACCOUNT_COLUMNS} FROM users WHERE name_key = ? AND pending = 0");
         let row = sqlx::query(&sql)
-            .bind(username.trim())
+            .bind(heimdall_proto::user_key(username))
             .fetch_optional(&self.pool)
             .await?;
         Ok(row.as_ref().map(account_from))
@@ -610,9 +667,9 @@ impl Db {
     }
 
     pub async fn set_admin(&self, username: &str, admin: bool) -> anyhow::Result<bool> {
-        let done = sqlx::query("UPDATE users SET admin = ? WHERE username = ? AND pending = 0")
+        let done = sqlx::query("UPDATE users SET admin = ? WHERE name_key = ? AND pending = 0")
             .bind(admin as i64)
-            .bind(username.trim())
+            .bind(heimdall_proto::user_key(username))
             .execute(&self.pool)
             .await?;
         Ok(done.rows_affected() > 0)
@@ -656,9 +713,9 @@ impl Db {
     /// Lets a waiting sign-up in. Returns false if there is no such request.
     pub async fn approve_signup(&self, username: &str) -> anyhow::Result<bool> {
         let done = sqlx::query(
-            "UPDATE users SET pending = 0, signup_note = '' WHERE username = ? AND pending = 1",
+            "UPDATE users SET pending = 0, signup_note = '' WHERE name_key = ? AND pending = 1",
         )
-        .bind(username.trim())
+        .bind(heimdall_proto::user_key(username))
         .execute(&self.pool)
         .await?;
         Ok(done.rows_affected() > 0)
@@ -666,8 +723,8 @@ impl Db {
 
     /// Turns a waiting sign-up away, deleting it.
     pub async fn reject_signup(&self, username: &str) -> anyhow::Result<bool> {
-        let done = sqlx::query("DELETE FROM users WHERE username = ? AND pending = 1")
-            .bind(username.trim())
+        let done = sqlx::query("DELETE FROM users WHERE name_key = ? AND pending = 1")
+            .bind(heimdall_proto::user_key(username))
             .execute(&self.pool)
             .await?;
         Ok(done.rows_affected() > 0)
@@ -1122,7 +1179,7 @@ impl Db {
     /// certificate signed with the old one worthless, so they all go.
     pub async fn set_identity(&self, user_id: i64, identity: &IdentityInfo) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query("UPDATE users SET identity = ? WHERE id = ?")
+        sqlx::query("UPDATE users SET identity = ?, device_list = NULL, device_list_version = 0 WHERE id = ?")
             .bind(serde_json::to_string(identity)?)
             .bind(user_id)
             .execute(&mut *tx)
@@ -1146,7 +1203,7 @@ impl Db {
         identity: &IdentityInfo,
     ) -> anyhow::Result<bool> {
         let mut tx = self.pool.begin().await?;
-        let done = sqlx::query("UPDATE users SET identity = ? WHERE id = ? AND identity IS ?")
+        let done = sqlx::query("UPDATE users SET identity = ?, device_list = NULL, device_list_version = 0 WHERE id = ? AND identity IS ?")
             .bind(serde_json::to_string(identity)?)
             .bind(user_id)
             .bind(expected)
@@ -1233,14 +1290,47 @@ impl Db {
             .collect())
     }
 
-    /// The directory: an account in use, by name, with its published keys
-    /// and devices. `None` for no such account, or one disabled or waiting.
-    pub async fn directory(
+    /// The account's own signed list of its devices, as it sent it.
+    pub async fn device_list(&self, user_id: i64) -> anyhow::Result<Option<SignedDeviceList>> {
+        let json: Option<String> = sqlx::query_scalar("SELECT device_list FROM users WHERE id = ?")
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .flatten();
+        Ok(json.and_then(|j| serde_json::from_str(&j).ok()))
+    }
+
+    /// Keeps the account's signed list of its devices, if `version` is
+    /// newer than the one kept. False if it is not: an old list is never
+    /// put back. The caller has checked the signature.
+    pub async fn set_device_list(
         &self,
-        name: &str,
-    ) -> anyhow::Result<Option<(String, IdentityInfo, Vec<DeviceCert>)>> {
-        let row = sqlx::query("SELECT id, username, identity FROM users WHERE username = ? AND disabled = 0 AND pending = 0")
-            .bind(name.trim())
+        user_id: i64,
+        version: u64,
+        list: &SignedDeviceList,
+    ) -> anyhow::Result<bool> {
+        let Ok(version) = i64::try_from(version) else {
+            return Ok(false);
+        };
+        let done = sqlx::query(
+            "UPDATE users SET device_list = ?, device_list_version = ? \
+              WHERE id = ? AND device_list_version < ?",
+        )
+        .bind(serde_json::to_string(list)?)
+        .bind(version)
+        .bind(user_id)
+        .bind(version)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    /// The directory: an account in use, by name, with its published keys,
+    /// its devices' certificates and its own signed list of its devices.
+    /// `None` for no such account, or one disabled or waiting.
+    pub async fn directory(&self, name: &str) -> anyhow::Result<Option<DirectoryEntry>> {
+        let row = sqlx::query("SELECT id, username, identity, device_list FROM users WHERE name_key = ? AND disabled = 0 AND pending = 0")
+            .bind(heimdall_proto::user_key(name))
             .fetch_optional(&self.pool)
             .await?;
         let Some(row) = row else { return Ok(None) };
@@ -1251,7 +1341,14 @@ impl Db {
             return Ok(None);
         };
         let devices = self.device_certs(row.get("id")).await?;
-        Ok(Some((row.get("username"), identity, devices)))
+        Ok(Some(DirectoryEntry {
+            name: row.get("username"),
+            identity,
+            devices,
+            device_list: row
+                .get::<Option<String>, _>("device_list")
+                .and_then(|j| serde_json::from_str(&j).ok()),
+        }))
     }
 
     // --- vault and inbox ------------------------------------------------
@@ -1325,9 +1422,9 @@ impl Db {
         data: &[u8],
     ) -> anyhow::Result<Option<(i64, InboxItem)>> {
         let user: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM users WHERE username = ? AND disabled = 0 AND pending = 0",
+            "SELECT id FROM users WHERE name_key = ? AND disabled = 0 AND pending = 0",
         )
-        .bind(name.trim())
+        .bind(heimdall_proto::user_key(name))
         .fetch_optional(&self.pool)
         .await?;
         let Some(user_id) = user else { return Ok(None) };
@@ -1381,13 +1478,41 @@ impl Db {
     // --- channels -------------------------------------------------------
 
     /// A channel's name as stored, if it is in the directory.
-    pub async fn find_channel(&self, name: &str) -> anyhow::Result<Option<String>> {
+    /// Names are compared as [`heimdall_proto::channel_key`] does: the
+    /// room a name gives says which channel it is.
+    pub async fn find_channel(&self, name: &str, domain: &str) -> anyhow::Result<Option<String>> {
         Ok(
-            sqlx::query_scalar("SELECT name FROM channels WHERE name = ?")
-                .bind(name.trim())
+            sqlx::query_scalar("SELECT name FROM channels WHERE name IS NOT NULL AND room_id = ?")
+                .bind(heimdall_proto::channel_room_id(name, domain))
                 .fetch_optional(&self.pool)
                 .await?,
         )
+    }
+
+    /// Stores each account's name key where it is missing: for accounts
+    /// made before names were compared by it. The server calls this as it
+    /// starts. Two old accounts whose names are now the same name keep
+    /// working by the key of the first; the other is logged, for the
+    /// operator to rename or remove.
+    pub async fn fill_name_keys(&self) -> anyhow::Result<()> {
+        let rows = sqlx::query("SELECT id, username FROM users WHERE name_key IS NULL ORDER BY id")
+            .fetch_all(&self.pool)
+            .await?;
+        for row in rows {
+            let name: String = row.get("username");
+            let done = sqlx::query("UPDATE OR IGNORE users SET name_key = ? WHERE id = ?")
+                .bind(heimdall_proto::user_key(&name))
+                .bind(row.get::<i64, _>("id"))
+                .execute(&self.pool)
+                .await?;
+            if done.rows_affected() == 0 {
+                tracing::warn!(
+                    account = %name,
+                    "this account's name is the same as another's under the new name rules; it cannot be used until one is removed"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Stores each channel's room id where it is missing or out of date:
@@ -1421,14 +1546,13 @@ impl Db {
         &self,
         name: &str,
         domain: &str,
-        admin_key: Option<&[u8]>,
+        state: Option<&ChannelState>,
         by: Option<i64>,
     ) -> anyhow::Result<Result<Option<NewChannel>, String>> {
-        let name = match heimdall_proto::validate_name(name) {
+        let name = match heimdall_proto::validate_channel_name(name) {
             Ok(name) => name,
             Err(e) => return Ok(Err(format!("bad channel name: {e}"))),
         };
-        let state = admin_key.map(new_channel_state);
         let room = heimdall_proto::channel_room_id(&name, domain);
         let mut tx = self.begin_write().await?;
         let mut took_over = false;
@@ -1458,6 +1582,15 @@ impl Db {
         // The named channel takes its room back from an invite-only one
         // made there first.
         took_over |= take_back_name_room(&mut tx, &room).await?;
+        // Another spelling of a name that is taken gives the same room.
+        let taken: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM channels WHERE room_id = ?)")
+                .bind(&room)
+                .fetch_one(&mut *tx)
+                .await?;
+        if taken {
+            return Ok(Ok(None));
+        }
         let done =
             sqlx::query("INSERT OR IGNORE INTO channels (name, state, room_id) VALUES (?, ?, ?)")
                 .bind(&name)
@@ -1483,7 +1616,7 @@ impl Db {
         Ok(Ok(Some(NewChannel { name, took_over })))
     }
 
-    /// Makes `room` an invite-only channel with `admin_key`: a channel with
+    /// Makes `room` an invite-only channel with first state `state`: a channel with
     /// no name, never listed. `Ok(true)` if it is made, `Ok(false)` if the
     /// room is already in use (a conversation or a channel: nobody may
     /// take over a room others are in), `Err` if account `by` has made as
@@ -1491,10 +1624,10 @@ impl Db {
     pub async fn create_private_channel(
         &self,
         room: &str,
-        admin_key: &[u8],
+        state: &ChannelState,
         by: i64,
     ) -> anyhow::Result<Result<bool, String>> {
-        let state = serde_json::to_string(&new_channel_state(admin_key))?;
+        let state = serde_json::to_string(state)?;
         let mut tx = self.pool.begin().await?;
         // One statement, so a room made meanwhile cannot slip in between
         // checking and adding.
@@ -1580,8 +1713,9 @@ impl Db {
     /// whose room id was not stored yet.
     pub async fn delete_channel(&self, name: &str, domain: &str) -> anyhow::Result<bool> {
         let deleted: Option<(Option<String>, String)> =
-            sqlx::query_as("DELETE FROM channels WHERE name = ? RETURNING room_id, name")
+            sqlx::query_as("DELETE FROM channels WHERE name IS NOT NULL AND (name = ? OR room_id = ?) RETURNING room_id, name")
                 .bind(name.trim())
+                .bind(heimdall_proto::channel_room_id(name, domain))
                 .fetch_optional(&self.pool)
                 .await?;
         let Some((room, name)) = deleted else {
@@ -2130,90 +2264,45 @@ impl Db {
     }
 }
 
-fn check_password(password: &str) -> Result<(), AuthError> {
-    let n = password.chars().count();
-    if n < MIN_PASSWORD_CHARS {
+/// The OPAQUE credential identifier of account `name`: its comparison key
+/// (PRECIS, as the `name_key` column), so every spelling that finds the
+/// account also reaches its password record.
+pub(crate) fn opaque_credential(name: &str) -> Vec<u8> {
+    heimdall_opaque::credential_id(&heimdall_proto::user_key(name))
+}
+
+/// A name for a new account, checked against the account name rules
+/// (`heimdall_proto::validate_name`, which also gives its stored form) and
+/// the names kept for the server itself. Every way of making an account
+/// goes through this.
+pub fn check_username(raw: &str) -> Result<String, AuthError> {
+    let username = heimdall_proto::validate_username(raw).map_err(AuthError::Invalid)?;
+    if heimdall_proto::is_echo(&username) {
         return Err(AuthError::Invalid(format!(
-            "passwords need at least {MIN_PASSWORD_CHARS} characters"
+            "the name {username} is reserved"
         )));
     }
-    if n > MAX_PASSWORD_CHARS {
-        return Err(AuthError::Invalid(format!(
-            "passwords can be at most {MAX_PASSWORD_CHARS} characters"
-        )));
-    }
-    Ok(())
+    Ok(username)
 }
 
 /// Database connections, unless the config says otherwise.
 pub const DATABASE_CONNECTIONS: u32 = 8;
 
-/// Passwords checked at once, unless the config says otherwise.
-pub const PASSWORD_CHECKS: usize = 4;
-
-/// Argon2 takes about 19 MiB and a CPU core per check: only a few at once,
-/// so a flood of logins queues instead of exhausting memory.
-static HASHING: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
-
-fn hashing() -> &'static tokio::sync::Semaphore {
-    HASHING.get_or_init(|| tokio::sync::Semaphore::new(PASSWORD_CHECKS))
-}
-
-/// Sets how many passwords are checked at once. Only the first call, made
-/// before any login, counts.
-pub fn set_password_checks(n: usize) {
-    let _ = HASHING.set(tokio::sync::Semaphore::new(n.max(1)));
-}
-
-async fn hash_password(password: String) -> anyhow::Result<String> {
-    let _permit = hashing().acquire().await?;
-    tokio::task::spawn_blocking(move || {
-        Argon2::default()
-            .hash_password(password.as_bytes())
-            .map(|h| h.to_string())
-            .map_err(|e| anyhow::anyhow!("hashing password: {e}"))
-    })
-    .await?
-}
-
-/// How long a login waits for a turn at hashing before the server says it
-/// is busy: under a flood of guesses, logins are turned away quickly
-/// instead of piling up.
-const HASHING_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-
-async fn verify_password(password: String, hash: String) -> Result<bool, AuthError> {
-    let Ok(permit) = tokio::time::timeout(HASHING_WAIT, hashing().acquire()).await else {
-        return Err(AuthError::Busy);
-    };
-    let _permit = permit.map_err(anyhow::Error::from)?;
-    let checked = tokio::task::spawn_blocking(move || {
-        let parsed = PasswordHash::new(&hash)
-            .map_err(|e| anyhow::anyhow!("stored hash is unreadable: {e}"))?;
-        anyhow::Ok(
-            Argon2::default()
-                .verify_password(password.as_bytes(), &parsed)
-                .is_ok(),
-        )
-    })
-    .await
-    .map_err(anyhow::Error::from)??;
-    Ok(checked)
-}
-
-/// A fixed hash with default parameters, used when the username is unknown.
-fn dummy_hash() -> &'static str {
-    static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    HASH.get_or_init(|| {
-        Argon2::default()
-            .hash_password(b"not a real password")
-            .unwrap()
-            .to_string()
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A channel's state as the database keeps it: it never reads it.
+    fn new_channel_state(tag: u8) -> ChannelState {
+        ChannelState {
+            rosters: vec![heimdall_proto::moderation::SignedRoster {
+                roster: vec![tag],
+                by: vec![tag; 32],
+                signature: vec![tag; 64],
+            }],
+            policy: None,
+        }
+    }
 
     #[tokio::test]
     async fn a_database_from_a_newer_server_is_refused() {
@@ -2415,10 +2504,16 @@ mod tests {
                 .is_err()
         );
         assert_eq!(
-            db.find_channel("HIKING").await.unwrap().as_deref(),
+            db.find_channel("HIKING", "example.org")
+                .await
+                .unwrap()
+                .as_deref(),
             Some("Hiking")
         );
-        assert_eq!(db.find_channel("nowhere").await.unwrap(), None);
+        assert_eq!(
+            db.find_channel("nowhere", "example.org").await.unwrap(),
+            None
+        );
         assert_eq!(db.list_channels().await.unwrap(), ["Hiking"]);
         assert!(db.delete_channel("hiking", "example.org").await.unwrap());
         assert!(db.list_channels().await.unwrap().is_empty());
@@ -2473,13 +2568,13 @@ mod tests {
     #[tokio::test]
     async fn an_unreadable_channel_state_counts_as_none() {
         let db = Db::open_in_memory().await.unwrap();
-        db.create_channel("hiking", "example.org", Some(&[1; 32]), None)
+        db.create_channel("hiking", "example.org", Some(&new_channel_state(1)), None)
             .await
             .unwrap()
             .unwrap();
-        // An admin key handover in the old form, without its place.
+        // A state that does not read.
         sqlx::query("UPDATE channels SET state = ? WHERE name = 'hiking'")
-            .bind(r#"{"admin_key":"AQ","handovers":[{"from":"AQ","to":"Ag","signature":"Aw"}]}"#)
+            .bind(r#"{"rosters":[{"roster":5}]}"#)
             .execute(&db.pool)
             .await
             .unwrap();
@@ -2562,11 +2657,31 @@ mod tests {
             signature: vec![5; 64],
         };
         db.set_device_cert("device01", kim.id, &cert).await.unwrap();
-        let (name, found, devices) = db.directory("KIM").await.unwrap().unwrap();
+        let entry = db.directory("KIM").await.unwrap().unwrap();
         assert_eq!(
-            (name.as_str(), &found, devices.as_slice()),
+            (
+                entry.name.as_str(),
+                &entry.identity,
+                entry.devices.as_slice()
+            ),
             ("Kim", &identity, [cert.clone()].as_slice())
         );
+        assert_eq!(entry.device_list, None);
+        // The account's own signed list of its devices is kept as it came,
+        // and only ever replaced by a newer one.
+        let list = |tag: u8| heimdall_proto::SignedDeviceList {
+            list: vec![tag],
+            signature: vec![tag; 64],
+        };
+        assert!(db.set_device_list(kim.id, 2, &list(2)).await.unwrap());
+        assert!(!db.set_device_list(kim.id, 2, &list(3)).await.unwrap());
+        assert!(!db.set_device_list(kim.id, 1, &list(1)).await.unwrap());
+        assert_eq!(db.device_list(kim.id).await.unwrap(), Some(list(2)));
+        assert_eq!(
+            db.directory("kim").await.unwrap().unwrap().device_list,
+            Some(list(2))
+        );
+        assert!(db.set_device_list(kim.id, 3, &list(3)).await.unwrap());
         // Another account cannot take the device id.
         let sam = db.create_user("Sam", "sam password").await.unwrap();
         assert!(
@@ -2805,7 +2920,10 @@ mod tests {
         }
         let one_more = db.create_channel("OneMore", "example.org", None, Some(kim.id));
         assert!(one_more.await.unwrap().is_err());
-        assert_eq!(db.find_channel("OneMore").await.unwrap(), None);
+        assert_eq!(
+            db.find_channel("OneMore", "example.org").await.unwrap(),
+            None
+        );
         // A name already taken costs nothing and says so.
         let taken = db.create_channel("Channel0", "example.org", None, Some(kim.id));
         assert_eq!(taken.await.unwrap(), Ok(None));
@@ -2895,7 +3013,7 @@ mod tests {
     #[tokio::test]
     async fn moves_hold_a_name_only_when_made_invite_only_and_are_counted() {
         let db = Db::open_in_memory().await.unwrap();
-        let state = new_channel_state(&[1; 32]);
+        let state = new_channel_state(1);
         let room = |name: &str| heimdall_proto::channel_room_id(name, "example.org");
         let group = |id: String| {
             let db = db.clone();
@@ -2907,7 +3025,7 @@ mod tests {
             }
         };
         let made = db
-            .create_channel("A", "example.org", Some(&[1; 32]), None)
+            .create_channel("A", "example.org", Some(&new_channel_state(1)), None)
             .await
             .unwrap()
             .unwrap()
@@ -2979,10 +3097,10 @@ mod tests {
     async fn going_public_takes_the_names_room_back() {
         let db = Db::open_in_memory().await.unwrap();
         let kim = db.create_user("Kim", "kim password").await.unwrap();
-        let state = new_channel_state(&[1; 32]);
+        let state = new_channel_state(1);
         let room = |name: &str| heimdall_proto::channel_room_id(name, "example.org");
         for private in ["p0", "p1"] {
-            db.create_private_channel(private, &[1; 32], kim.id)
+            db.create_private_channel(private, &new_channel_state(1), kim.id)
                 .await
                 .unwrap()
                 .unwrap();
@@ -2995,7 +3113,7 @@ mod tests {
         // group, history and a welcome message.
         let e = room("E");
         assert_eq!(
-            db.create_private_channel(&e, &[2; 32], kim.id)
+            db.create_private_channel(&e, &new_channel_state(2), kim.id)
                 .await
                 .unwrap(),
             Ok(true)
@@ -3010,7 +3128,7 @@ mod tests {
         assert_eq!(moved, Ok(true), "taken over");
         let (name, now) = db.channel_by_room(&e).await.unwrap().unwrap();
         assert_eq!(name.as_deref(), Some("E"));
-        assert_eq!(now.unwrap().admin_key, Some(vec![1; 32]));
+        assert_eq!(now.unwrap(), new_channel_state(1));
         assert_eq!(db.room(&e).await.unwrap(), None);
         assert!(db.rooms_with_items().await.unwrap().is_empty());
         assert!(db.welcomes(&e).await.unwrap().is_empty());

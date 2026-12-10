@@ -122,7 +122,7 @@ impl Throttle {
     pub(crate) fn deliver(&self, from: i64, to: &str) -> bool {
         // The pair first: a refusal there must not use up the overall one.
         self.delivery_pairs
-            .check_key(&(from, to.trim().to_lowercase()))
+            .check_key(&(from, heimdall_proto::user_key(to)))
             .is_ok()
             && self.deliveries.check_key(&from).is_ok()
     }
@@ -168,7 +168,7 @@ impl Throttle {
     /// Whether `username` has failed to log in too often lately for
     /// another try.
     pub(crate) fn login_locked(&self, username: &str) -> bool {
-        let key = username.trim().to_lowercase();
+        let key = heimdall_proto::user_key(username);
         let mut failures = self.failures.lock();
         match failures.get(&key) {
             Some((_, since)) if since.elapsed() >= FAILURE_WINDOW => {
@@ -182,13 +182,28 @@ impl Throttle {
 
     /// Counts a failed login for `username`.
     pub(crate) fn login_failed(&self, username: &str) {
-        let key = username.trim().to_lowercase();
+        let key = heimdall_proto::user_key(username);
         let mut failures = self.failures.lock();
         let entry = failures.entry(key).or_insert((0, Instant::now()));
         if entry.1.elapsed() >= FAILURE_WINDOW {
             *entry = (0, Instant::now());
         }
         entry.0 = entry.0.saturating_add(1);
+    }
+
+    /// Takes back one failure counted for `username`: an OPAQUE login is
+    /// counted when it starts (each start lets one password be tried,
+    /// whether or not the client comes back to finish), and taken back
+    /// when it turns out right.
+    pub(crate) fn login_succeeded(&self, username: &str) {
+        let key = heimdall_proto::user_key(username);
+        let mut failures = self.failures.lock();
+        if let Some(entry) = failures.get_mut(&key) {
+            entry.0 = entry.0.saturating_sub(1);
+            if entry.0 == 0 {
+                failures.remove(&key);
+            }
+        }
     }
 
     /// Forgets what no longer counts, so memory does not grow.

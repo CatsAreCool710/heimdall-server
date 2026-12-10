@@ -51,25 +51,42 @@ async fn without_web_pages_only_the_apps_way_in_is_there() {
     assert!(doc["oauth"].is_null(), "{doc}");
     assert_eq!(doc["domain"], "example.org");
 
-    // The apps log in over the WebSocket as ever.
+    // The apps log in over the WebSocket as ever, with OPAQUE.
     let (mut ws, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
-    let login = serde_json::json!({
-        "type": "login",
-        "username": "Kim",
-        "password": PASSWORD,
-        "protocol": PROTOCOL_VERSION,
-    });
-    ws.send(Message::Text(login.to_string().into()))
-        .await
-        .unwrap();
-    let reply = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
-        .await
-        .expect("no reply to the login")
-        .expect("connection ended")
-        .unwrap();
-    let Message::Text(text) = reply else {
-        panic!("not a text message: {reply:?}");
+    let (login, request) = heimdall_opaque::login_start(PASSWORD).unwrap();
+    let start = heimdall_proto::ClientMessage::LoginStart {
+        username: "Kim".into(),
+        request,
+        protocol: PROTOCOL_VERSION,
+        device: None,
+        key_device: None,
     };
-    let reply: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
-    assert_eq!(reply["type"], "welcome", "{reply}");
+    ws.send(Message::Text(start.to_json().into()))
+        .await
+        .unwrap();
+    async fn reply<S>(ws: &mut S) -> serde_json::Value
+    where
+        S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+            + Unpin,
+    {
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+            .await
+            .expect("no reply to the login")
+            .expect("connection ended")
+            .unwrap();
+        let Message::Text(text) = reply else {
+            panic!("not a text message: {reply:?}");
+        };
+        serde_json::from_str(text.as_str()).unwrap()
+    }
+    let challenge = reply(&mut ws).await;
+    assert_eq!(challenge["type"], "login_challenge", "{challenge}");
+    let response = heimdall_proto::from_b64(challenge["response"].as_str().unwrap()).unwrap();
+    let finalization = login.finish(PASSWORD, &response).unwrap();
+    let finish = heimdall_proto::ClientMessage::LoginFinish { finalization };
+    ws.send(Message::Text(finish.to_json().into()))
+        .await
+        .unwrap();
+    let welcome = reply(&mut ws).await;
+    assert_eq!(welcome["type"], "welcome", "{welcome}");
 }

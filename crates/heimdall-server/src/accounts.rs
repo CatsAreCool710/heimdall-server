@@ -1,13 +1,15 @@
-//! What people do with their own account: sign up, change the password,
-//! see and log out their devices, and invite others with server
+//! What people do with their own account: sign up, change the password
+//! (both with OPAQUE: the password stays on their device), manage second
+//! factors, see and log out their devices, and invite others with server
 //! invitations. The apps do it over their connection, and the web pages
 //! call the same functions, so both follow one set of rules.
 
 use heimdall_proto::{
-    DeviceInfo, InviteLink, InviteRequest, MAX_INVITE_DAYS, MAX_INVITE_USES, ServerMessage,
-    SignupMode,
+    DeviceInfo, InviteLink, InviteRequest, MAX_INVITE_DAYS, MAX_INVITE_USES, SecurityEvent,
+    SecurityRequest, ServerMessage, SignupMode,
 };
 
+use crate::auth::Step;
 use crate::db::{Account, AuthError, Db, NewAccount};
 use crate::hub::ConnId;
 use crate::{AppState, Config, admin};
@@ -46,10 +48,10 @@ pub enum SignupError {
     Internal(anyhow::Error),
 }
 
-/// What someone signing up gives.
+/// What someone signing up gives, besides the OPAQUE messages that set
+/// the password.
 pub struct Signup<'a> {
     pub username: &'a str,
-    pub password: &'a str,
     /// For the admins who approve sign-ups.
     pub note: &'a str,
     /// A server invitation's code: lets the account in at once whatever
@@ -57,10 +59,18 @@ pub struct Signup<'a> {
     pub invite: Option<&'a str>,
 }
 
-/// Makes an account as the server's sign-up setting allows, or as a
-/// server invitation does. `addr` is the client's address, counted toward
-/// the same limit as logins. Admins hear of a sign-up that waits for them.
-pub async fn signup(state: &AppState, addr: &str, s: &Signup<'_>) -> Result<Signed, SignupError> {
+/// The first step of a sign-up, as the server's sign-up setting allows or
+/// as a server invitation does: everything is checked (the name is free,
+/// the invitation good) before the person's app spends time on the
+/// password. `request` is the app's OPAQUE registration request. The
+/// server's answer, and the id to finish with. `addr` is the client's
+/// address, counted toward the same limit as logins.
+pub async fn signup_start(
+    state: &AppState,
+    addr: &str,
+    s: &Signup<'_>,
+    request: &[u8],
+) -> Result<(String, Vec<u8>), SignupError> {
     if !state.limits.allow(addr) {
         return Err(SignupError::TooMany);
     }
@@ -81,7 +91,27 @@ pub async fn signup(state: &AppState, addr: &str, s: &Signup<'_>) -> Result<Sign
         .config
         .local_name(s.username)
         .map_err(|e| problem(Some(SignupField::Username), e))?;
-    if invite.is_some_and(|c| !heimdall_proto::valid_invite_code(c)) {
+    let name = crate::db::check_username(&name)
+        .map_err(|e| problem(Some(SignupField::Username), e.to_string()))?;
+    if state
+        .db
+        .name_taken(&name)
+        .await
+        .map_err(SignupError::Internal)?
+    {
+        return Err(problem(
+            Some(SignupField::Username),
+            AuthError::Taken(name).to_string(),
+        ));
+    }
+    if let Some(code) = invite
+        && (!heimdall_proto::valid_invite_code(code)
+            || !state
+                .db
+                .invite_valid(code)
+                .await
+                .map_err(SignupError::Internal)?)
+    {
         return Err(problem(
             Some(SignupField::Invite),
             AuthError::BadInvite.to_string(),
@@ -94,27 +124,55 @@ pub async fn signup(state: &AppState, addr: &str, s: &Signup<'_>) -> Result<Sign
     } else {
         NewAccount::Active { admin: false }
     };
+    let response = heimdall_opaque::registration_response(
+        &state.auth.key,
+        request,
+        &crate::db::opaque_credential(&name),
+    )
+    .map_err(|_| problem(None, "that sign-up message is not valid".into()))?;
+    let id = state
+        .auth
+        .put(Step::Signup {
+            name,
+            kind,
+            invite: invite.map(str::to_string),
+        })
+        .map_err(|e| problem(None, e.to_string()))?;
+    Ok((id, response))
+}
+
+/// The last step of a sign-up: the app's OPAQUE record for the password.
+/// Makes the account; admins hear of a sign-up that waits for them.
+pub async fn signup_finish(
+    state: &AppState,
+    addr: &str,
+    id: &str,
+    upload: &[u8],
+) -> Result<Signed, SignupError> {
+    let problem = |field, message: String| SignupError::Problem {
+        field,
+        message: capitalize(&message),
+    };
+    let Some(Step::Signup { name, kind, invite }) = state.auth.take(id) else {
+        return Err(problem(None, AuthError::Expired.to_string()));
+    };
+    let record = heimdall_opaque::registration_record(upload)
+        .map_err(|_| problem(None, "that sign-up message is not valid".into()))?;
     let pending = matches!(kind, NewAccount::Pending { .. });
     let account = match state
         .db
-        .create_account_invited(&name, s.password, kind, invite)
+        .create_account_with_record(&name, &record, kind, invite.as_deref())
         .await
     {
         Ok(account) => account,
         Err(AuthError::Internal(e)) => return Err(SignupError::Internal(e)),
         Err(e) => {
-            // The database only says "invalid"; its password rules all
-            // start "passwords".
-            let text = e.to_string();
             let field = match &e {
-                AuthError::Invalid(_) if text.starts_with("passwords") => {
-                    Some(SignupField::Password)
-                }
                 AuthError::Invalid(_) | AuthError::Taken(_) => Some(SignupField::Username),
                 AuthError::BadInvite => Some(SignupField::Invite),
                 _ => None,
             };
-            return Err(problem(field, text));
+            return Err(problem(field, e.to_string()));
         }
     };
     let logged = state.config.log_addr(addr, false);
@@ -160,19 +218,19 @@ pub struct ThisConnection {
     pub device_token: Option<i64>,
 }
 
-/// Changes an account's password after checking the current one, with
-/// the limits a login has. Every other login of the account ends: its
-/// browsers and devices are logged out and their connections closed. The
-/// connection `this` stays, with its device token given a new value,
-/// which is returned for the device to keep.
-pub async fn change_password(
+/// The first step of changing an account's password, with the limits a
+/// login has: `login` is an OPAQUE login request with the current
+/// password, `registration` a registration request for the new one. The
+/// server's answers to both. The step waits under `key` (the caller's own,
+/// such as one per connection), or under a new id, which is returned.
+pub async fn change_password_start(
     state: &AppState,
     addr: &str,
     account: &Account,
-    this: Option<ThisConnection>,
-    current: &str,
-    new: &str,
-) -> Result<Option<String>, PasswordError> {
+    key: Option<&str>,
+    login: &[u8],
+    registration: &[u8],
+) -> Result<(String, Vec<u8>, Vec<u8>), PasswordError> {
     if !state.limits.allow(addr) {
         return Err(PasswordError::TooMany);
     }
@@ -182,18 +240,77 @@ pub async fn change_password(
             &AuthError::Locked.to_string(),
         )));
     }
-    match state.db.verify(name, current).await {
-        Ok(_) => {}
-        Err(AuthError::Internal(e)) => return Err(PasswordError::Internal(e)),
-        Err(AuthError::BadCredentials) => {
-            state.throttle.login_failed(name);
-            tracing::warn!(addr = state.config.log_addr(addr, true), user = %name, "wrong current password");
-            return Err(PasswordError::WrongCurrent);
+    let found = state
+        .db
+        .login_record(name)
+        .await
+        .map_err(PasswordError::Internal)?;
+    let record = found.and_then(|f| f.record);
+    let credential = crate::db::opaque_credential(name);
+    // Counted now, as a login is, and taken back if the password is right.
+    state.throttle.login_failed(name);
+    let invalid = |_| PasswordError::Problem("That password change message is not valid.".into());
+    let (server_login, login_response) =
+        heimdall_opaque::login_response(&state.auth.key, record.as_deref(), login, &credential)
+            .map_err(invalid)?;
+    let registration_response =
+        heimdall_opaque::registration_response(&state.auth.key, registration, &credential)
+            .map_err(invalid)?;
+    let step = Step::ChangePassword {
+        user_id: account.id,
+        login: server_login,
+    };
+    let id = match key {
+        Some(key) => {
+            state
+                .auth
+                .put_as(key, step)
+                .map_err(|e| PasswordError::Problem(capitalize(&e.to_string())))?;
+            key.to_string()
         }
-        Err(e) => return Err(PasswordError::Problem(capitalize(&e.to_string()))),
+        None => state
+            .auth
+            .put(step)
+            .map_err(|e| PasswordError::Problem(capitalize(&e.to_string())))?,
+    };
+    Ok((id, login_response, registration_response))
+}
+
+/// The last step of changing an account's password: the login's last
+/// message (proving the current password) and the new password's record.
+/// Every other login of the account ends: its browsers and devices are
+/// logged out and their connections closed. The connection `this` stays,
+/// with its device token given a new value, which is returned for the
+/// device to keep.
+pub async fn change_password_finish(
+    state: &AppState,
+    addr: &str,
+    account: &Account,
+    this: Option<ThisConnection>,
+    id: &str,
+    finalization: &[u8],
+    upload: &[u8],
+) -> Result<Option<String>, PasswordError> {
+    let name = &account.username;
+    let Some(Step::ChangePassword { user_id, login }) = state.auth.take(id) else {
+        return Err(PasswordError::Problem(capitalize(
+            &AuthError::Expired.to_string(),
+        )));
+    };
+    if user_id != account.id {
+        return Err(PasswordError::Problem(capitalize(
+            &AuthError::Expired.to_string(),
+        )));
     }
+    if login.finish(finalization).is_err() {
+        tracing::warn!(addr = state.config.log_addr(addr, true), user = %name, "wrong current password");
+        return Err(PasswordError::WrongCurrent);
+    }
+    state.throttle.login_succeeded(name);
+    let record = heimdall_opaque::registration_record(upload)
+        .map_err(|_| PasswordError::Problem("That password change message is not valid.".into()))?;
     let keep = this.and_then(|t| t.device_token);
-    let (generation, token) = match state.db.change_password(account.id, new, keep).await {
+    let (generation, token) = match state.db.change_password(account.id, &record, keep).await {
         Ok(done) => done,
         Err(AuthError::Internal(e)) => return Err(PasswordError::Internal(e)),
         Err(e) => return Err(PasswordError::Problem(capitalize(&e.to_string()))),
@@ -209,6 +326,81 @@ pub async fn change_password(
         None => hub.kick(name, message),
     }
     Ok(token)
+}
+
+/// Answers a [`SecurityRequest`] from one of the account's own apps: the
+/// events to send back, or what to tell them.
+pub async fn security(
+    state: &AppState,
+    addr: &str,
+    account: &Account,
+    request: SecurityRequest,
+) -> anyhow::Result<Result<Vec<SecurityEvent>, String>> {
+    let status = |state: &AppState| {
+        let id = account.id;
+        let db = state.db.clone();
+        async move {
+            anyhow::Ok(SecurityEvent::Status {
+                status: db.security_status(id).await?,
+            })
+        }
+    };
+    Ok(Ok(match request {
+        SecurityRequest::Status => vec![status(state).await?],
+        SecurityRequest::TotpStart => match state.totp_start(account).await {
+            Ok(setup) => vec![SecurityEvent::TotpSetup {
+                secret: setup.secret,
+                uri: setup.uri,
+            }],
+            Err(e) if e.to_string().contains("already") => return Ok(Err(e.to_string())),
+            Err(e) => return Err(e),
+        },
+        SecurityRequest::TotpConfirm { code } => match state.totp_confirm(account, &code).await? {
+            Ok(codes) => {
+                let mut events: Vec<SecurityEvent> = codes
+                    .map(|codes| SecurityEvent::BackupCodes { codes })
+                    .into_iter()
+                    .collect();
+                events.push(status(state).await?);
+                events
+            }
+            Err(problem) => return Ok(Err(problem)),
+        },
+        SecurityRequest::TotpOff { code } => match state.totp_off(account, &code).await? {
+            Ok(()) => vec![status(state).await?],
+            Err(problem) => return Ok(Err(problem)),
+        },
+        SecurityRequest::NewBackupCodes { code } => {
+            match state.new_backup_codes(account, &code).await? {
+                Ok(codes) => vec![SecurityEvent::BackupCodes { codes }, status(state).await?],
+                Err(problem) => return Ok(Err(problem)),
+            }
+        }
+        SecurityRequest::RemovePasskey { id } => {
+            if !state.db.remove_passkey(account.id, id).await? {
+                return Ok(Err(
+                    "there is no such passkey; it may be gone already".into()
+                ));
+            }
+            tracing::info!(user = %account.username, "removed a passkey");
+            vec![status(state).await?]
+        }
+        SecurityRequest::ApproveBrowser { code } => {
+            match state.approve_browser(addr, account.id, &code).await {
+                Ok(true) => {
+                    tracing::info!(user = %account.username, "approved a browser login");
+                    vec![SecurityEvent::BrowserApproved]
+                }
+                Ok(false) => {
+                    return Ok(Err(
+                        "no browser is waiting with that code; check it, or start again on the login page".into(),
+                    ));
+                }
+                Err(AuthError::Internal(e)) => return Err(e),
+                Err(e) => return Ok(Err(e.to_string())),
+            }
+        }
+    }))
 }
 
 /// An account's devices that stay logged in, newest first; `this` is the

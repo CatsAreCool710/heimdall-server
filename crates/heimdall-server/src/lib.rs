@@ -9,6 +9,7 @@
 
 pub mod accounts;
 mod admin;
+mod auth;
 pub mod config;
 pub mod db;
 pub mod history;
@@ -21,6 +22,7 @@ pub mod rooms;
 mod throttle;
 pub mod web_api;
 
+pub use auth::{CodeError, LoginStep, TotpSetup};
 pub use web_api::WebPages;
 
 use std::net::SocketAddr;
@@ -38,7 +40,7 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use axum::routing::get;
-use db::{Account, AuthError, Db, TokenKind};
+use db::{Account, Db, TokenKind};
 use futures_util::{SinkExt, StreamExt};
 use heimdall_proto::{
     AudioDown, ClientMessage, FRAME_MS, MAX_VAULT, PROTOCOL_VERSION, RoomEvent, ServerMessage,
@@ -226,8 +228,10 @@ pub struct AppState {
     web_login: bool,
     /// Per-account limits on what costs others ([`throttle`]).
     throttle: Arc<throttle::Throttle>,
+    /// The OPAQUE key, and logins between their steps.
+    auth: Arc<auth::Auth>,
     push: Option<Arc<push::Push>>,
-    /// Per room: held while a channel's admin key or rules, or a
+    /// Per room: held while a channel's admins or rules, or a
     /// conversation's history setting, are read, checked and stored, so
     /// two changes cannot both pass the version check.
     room_locks: Arc<rooms::RoomLocks>,
@@ -264,7 +268,12 @@ pub async fn serve_with(
     // Channels made before their room id was stored, or under another
     // domain, get theirs now.
     db.fill_channel_rooms(&config.domain).await?;
+    // Accounts made before names were compared by their key get theirs.
+    db.fill_name_keys().await?;
+    // Made the first time the server starts, and kept in the database.
+    let auth = Arc::new(auth::Auth::new(db.opaque_key().await?));
     let state = AppState {
+        auth,
         push,
         hub: Arc::new(Mutex::new(Hub::default())),
         rooms: Arc::new(Mutex::new(Rooms::default())),
@@ -318,12 +327,14 @@ pub async fn serve_with(
     let sweeper_limits = state.limits.clone();
     let sweeper_throttle = state.throttle.clone();
     let sweeper_push = state.push.clone();
+    let sweeper_logins = state.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(3600));
         loop {
             tick.tick().await;
             sweeper_limits.tidy();
             sweeper_throttle.tidy();
+            sweeper_logins.tidy_logins();
             if let Some(push) = &sweeper_push {
                 push.tidy();
             }
@@ -664,7 +675,7 @@ pub(crate) async fn run_session(
         key_device,
         may_admin,
         first_party,
-    }) = login(&state, first, &tx, &addr).await
+    }) = login(&state, first, &tx, &addr, &mut inbound).await
     else {
         return finish(tx, writer).await;
     };
@@ -828,9 +839,12 @@ pub(crate) struct Session<'a> {
 /// Heimdall apps. Every message is listed, so a new one must be placed.
 fn app_may(msg: &ClientMessage) -> bool {
     match msg {
-        ClientMessage::Login { .. }
+        ClientMessage::LoginStart { .. }
+        | ClientMessage::LoginFinish { .. }
+        | ClientMessage::LoginCode { .. }
         | ClientMessage::TokenLogin { .. }
-        | ClientMessage::Signup { .. }
+        | ClientMessage::SignupStart { .. }
+        | ClientMessage::SignupFinish { .. }
         | ClientMessage::ForgetDevice { device: None }
         | ClientMessage::PushSubscribe { .. }
         | ClientMessage::PushUnsubscribe
@@ -841,6 +855,7 @@ fn app_may(msg: &ClientMessage) -> bool {
         ClientMessage::Admin(_) => true,
         ClientMessage::SetIdentity { .. }
         | ClientMessage::SetDevice { .. }
+        | ClientMessage::SetDeviceList { .. }
         | ClientMessage::VaultGet
         | ClientMessage::VaultPut { .. }
         | ClientMessage::RecoveryGet
@@ -852,7 +867,9 @@ fn app_may(msg: &ClientMessage) -> bool {
         | ClientMessage::SetKeep { .. }
         | ClientMessage::ForgetDevice { device: Some(_) }
         | ClientMessage::ListDevices
-        | ClientMessage::ChangePassword { .. }
+        | ClientMessage::ChangePasswordStart { .. }
+        | ClientMessage::ChangePasswordFinish { .. }
+        | ClientMessage::Security { .. }
         | ClientMessage::Invite { .. } => false,
     }
 }
@@ -991,6 +1008,29 @@ async fn handle_inner(
             db.set_device_cert(device, user_id, &cert).await?;
             send_devices(state, user_id).await?;
         }
+        ClientMessage::SetDeviceList { list } => {
+            // Kept as it came: the server only checks that the account's
+            // identity key signed it, for this account, and that it is
+            // newer than the one it has, so an old list is never put back.
+            let Some(identity) = db.identity(user_id).await? else {
+                return Ok(send(error("publish the account's keys first")));
+            };
+            if list.list.len() > heimdall_proto::keys::MAX_DEVICE_LIST {
+                return Ok(send(error("that device list is too large")));
+            }
+            let Some(opened) = list
+                .open(&identity.identity_key)
+                .filter(|l| l.address == address_key(name, &state.config.domain))
+            else {
+                return Ok(send(error(
+                    "that device list is not signed by this account",
+                )));
+            };
+            // Not newer: another device got there first. Everyone gets
+            // what is kept, and this device makes its change again.
+            db.set_device_list(user_id, opened.version, &list).await?;
+            send_devices(state, user_id).await?;
+        }
         ClientMessage::RecoveryGet => {
             let data = db.recovery(user_id).await?;
             send(ServerMessage::Recovery { data });
@@ -1081,15 +1121,64 @@ async fn handle_inner(
             let devices = accounts::devices(db, user_id, device_token).await?;
             send(ServerMessage::DeviceList { devices });
         }
-        ClientMessage::ChangePassword { old, new } => {
+        ClientMessage::ChangePasswordStart {
+            login,
+            registration,
+        } => {
+            let Some(account) = db.account_by_id(user_id).await? else {
+                return Ok(send(error("this account is gone")));
+            };
+            // Kept for this connection's next message.
+            let key = format!("password change {conn}");
+            match accounts::change_password_start(
+                state,
+                addr,
+                &account,
+                Some(&key),
+                &login,
+                &registration,
+            )
+            .await
+            {
+                Ok((_, login, registration)) => send(ServerMessage::PasswordChallenge {
+                    login,
+                    registration,
+                }),
+                Err(accounts::PasswordError::Internal(e)) => return Err(e),
+                Err(e) => send(error(&e.to_string())),
+            }
+        }
+        ClientMessage::ChangePasswordFinish { login, record } => {
             let Some(account) = db.account_by_id(user_id).await? else {
                 return Ok(send(error("this account is gone")));
             };
             let this = accounts::ThisConnection { conn, device_token };
-            match accounts::change_password(state, addr, &account, Some(this), &old, &new).await {
+            let key = format!("password change {conn}");
+            match accounts::change_password_finish(
+                state,
+                addr,
+                &account,
+                Some(this),
+                &key,
+                &login,
+                &record,
+            )
+            .await
+            {
                 Ok(device_token) => send(ServerMessage::PasswordChanged { device_token }),
                 Err(accounts::PasswordError::Internal(e)) => return Err(e),
                 Err(e) => send(error(&e.to_string())),
+            }
+        }
+        ClientMessage::Security { request } => {
+            let Some(account) = db.account_by_id(user_id).await? else {
+                return Ok(send(error("this account is gone")));
+            };
+            match accounts::security(state, addr, &account, request).await? {
+                Ok(events) => events
+                    .into_iter()
+                    .for_each(|event| send(ServerMessage::Security { event })),
+                Err(message) => send(error(&message)),
             }
         }
         ClientMessage::Invite { request } => {
@@ -1118,9 +1207,12 @@ async fn handle_inner(
                 }),
             }
         }
-        ClientMessage::Login { .. }
+        ClientMessage::LoginStart { .. }
+        | ClientMessage::LoginFinish { .. }
+        | ClientMessage::LoginCode { .. }
         | ClientMessage::TokenLogin { .. }
-        | ClientMessage::Signup { .. } => send(error("already logged in")),
+        | ClientMessage::SignupStart { .. }
+        | ClientMessage::SignupFinish { .. } => send(error("already logged in")),
     }
     Ok(())
 }
@@ -1128,10 +1220,15 @@ async fn handle_inner(
 /// Tells all of an account's devices what its devices are now.
 async fn send_devices(state: &AppState, user_id: i64) -> anyhow::Result<()> {
     let devices = state.db.device_certs(user_id).await?;
-    state
-        .hub
-        .lock()
-        .send_account(user_id, None, &ServerMessage::Devices { devices });
+    let device_list = state.db.device_list(user_id).await?;
+    state.hub.lock().send_account(
+        user_id,
+        None,
+        &ServerMessage::Devices {
+            devices,
+            device_list,
+        },
+    );
     Ok(())
 }
 
@@ -1180,15 +1277,22 @@ struct LoggedIn {
     first_party: bool,
 }
 
-/// Checks `Login` or `TokenLogin`, or makes the account a `Signup` asks
-/// for and logs it in. Returns the session, or `None` after
-/// sending the client an error.
-async fn login(state: &AppState, first: ClientMessage, tx: &OutTx, addr: &str) -> Option<LoggedIn> {
+/// Checks a password login (`LoginStart` and the messages after it) or
+/// `TokenLogin`, or makes the account `SignupStart` asks for and logs it
+/// in. Later steps of a login come in on `inbound`. Returns the session,
+/// or `None` after sending the client an error.
+async fn login(
+    state: &AppState,
+    first: ClientMessage,
+    tx: &OutTx,
+    addr: &str,
+    inbound: &mut mpsc::Receiver<Inbound>,
+) -> Option<LoggedIn> {
     let reject = |message: String| {
         let _ = tx.send(Outbound::Text(ServerMessage::Error { message }.to_json()));
     };
     let (protocol, key_device) = match &first {
-        ClientMessage::Login {
+        ClientMessage::LoginStart {
             protocol,
             key_device,
             ..
@@ -1198,7 +1302,7 @@ async fn login(state: &AppState, first: ClientMessage, tx: &OutTx, addr: &str) -
             key_device,
             ..
         }
-        | ClientMessage::Signup {
+        | ClientMessage::SignupStart {
             protocol,
             key_device,
             ..
@@ -1232,52 +1336,20 @@ async fn login(state: &AppState, first: ClientMessage, tx: &OutTx, addr: &str) -
     let (mut first_party, mut take_over) = (true, true);
     let (mut account, device, mut device_token): (Account, Option<String>, Option<i64>) =
         match first {
-            ClientMessage::Login {
+            ClientMessage::LoginStart {
                 username,
-                password,
+                request,
                 device,
                 ..
             } => {
-                let username = match state.config.local_name(&username) {
-                    Ok(name) => name,
-                    Err(e) => {
-                        reject(e);
-                        return None;
-                    }
-                };
-                // The same limit as the web login form, per address.
-                if !state.limits.allow(addr) {
-                    tracing::warn!(addr = state.config.log_addr(addr, true), "too many logins");
-                    tokio::time::sleep(LOGIN_FAILURE_DELAY).await;
-                    reject("too many attempts; wait a minute and try again".into());
-                    return None;
-                }
-                // Guesses at one name from many addresses.
-                if state.throttle.login_locked(&username) {
-                    tracing::warn!(addr = state.config.log_addr(addr, true), user = ?username.trim(), "login for a locked name");
-                    tokio::time::sleep(LOGIN_FAILURE_DELAY).await;
-                    reject(AuthError::Locked.to_string());
-                    return None;
-                }
-                match state.db.verify(&username, &password).await {
-                    Ok(account) => (account, device, None),
-                    Err(e) => {
-                        if let AuthError::Internal(inner) = &e {
-                            tracing::error!("login error: {inner:#}");
-                        }
-                        if matches!(e, AuthError::BadCredentials) {
-                            state.throttle.login_failed(&username);
-                            tracing::warn!(addr = state.config.log_addr(addr, true), user = ?username.trim(), "failed login");
-                            tokio::time::sleep(LOGIN_FAILURE_DELAY).await;
-                        }
-                        reject(e.to_string());
-                        return None;
-                    }
+                match auth::connection_login(state, tx, addr, inbound, &username, &request).await {
+                    Some(account) => (account, device, None),
+                    None => return None,
                 }
             }
-            ClientMessage::Signup {
+            ClientMessage::SignupStart {
                 username,
-                password,
+                request,
                 invite,
                 note,
                 device,
@@ -1285,36 +1357,12 @@ async fn login(state: &AppState, first: ClientMessage, tx: &OutTx, addr: &str) -
             } => {
                 let asked = accounts::Signup {
                     username: &username,
-                    password: &password,
                     note: &note,
                     invite: invite.as_deref(),
                 };
-                match accounts::signup(state, addr, &asked).await {
-                    Ok(accounts::Signed::Active(account)) => (account, device, None),
-                    Ok(accounts::Signed::Pending(account)) => {
-                        let address = format!("{}@{}", account.username, state.config.domain);
-                        let _ = tx.send(Outbound::Text(
-                            ServerMessage::SignupPending { address }.to_json(),
-                        ));
-                        return None;
-                    }
-                    Err(e) => {
-                        match &e {
-                            accounts::SignupError::Internal(inner) => {
-                                tracing::error!("sign-up error: {inner:#}")
-                            }
-                            accounts::SignupError::TooMany => {
-                                tracing::warn!(
-                                    addr = state.config.log_addr(addr, true),
-                                    "too many sign-ups"
-                                );
-                                tokio::time::sleep(LOGIN_FAILURE_DELAY).await;
-                            }
-                            _ => {}
-                        }
-                        reject(e.to_string());
-                        return None;
-                    }
+                match auth::connection_signup(state, tx, addr, inbound, &asked, &request).await {
+                    Some(account) => (account, device, None),
+                    None => return None,
                 }
             }
             ClientMessage::TokenLogin { token, device, .. } => {
@@ -1478,6 +1526,13 @@ async fn login(state: &AppState, first: ClientMessage, tx: &OutTx, addr: &str) -
         }
     };
     let domain = state.config.domain.clone();
+    let device_list = match state.db.device_list(account.id).await {
+        Ok(list) => list,
+        Err(e) => {
+            tracing::error!("reading a device list: {e:#}");
+            None
+        }
+    };
     let mut welcome = vec![ServerMessage::Welcome {
         name: account.username.clone(),
         address: format!("{}@{domain}", account.username),
@@ -1488,6 +1543,7 @@ async fn login(state: &AppState, first: ClientMessage, tx: &OutTx, addr: &str) -
         push_key: state.push.as_ref().map(|p| p.public_key().to_string()),
         identity,
         devices,
+        device_list,
         motd,
         history: state.config.history,
         keep,
