@@ -213,6 +213,10 @@ not there to snoop on. In short (`protocol/docs/privacy.md` has the details):
 - **Invite-only channels.** The server keeps their admin key, rules and
   bans, but not their names: it lists them nowhere, and its admins see
   only how many there are.
+- **Moved channels.** A channel that moves leaves a note in its old room
+  saying where it went, sealed for its members; the server keeps it for
+  90 days without being able to read it, and knows only that the old room
+  and the new one are the same channel.
 - **Logs** hold logins, admin actions and failures, never rooms or who is in
   them.
 
@@ -246,8 +250,25 @@ Channels in the directory are found by name, so anyone on the server can
 join one. An invite-only channel's room comes from a random key instead,
 handed only to those invited: the server keeps its admin key, signed rules
 and bans like any channel's, and keeps banned accounts out, but never
-learns its name and lists it nowhere. Whether a channel is invite-only is
-set when it is made; its signed rules must say the same.
+learns its name and lists it nowhere. Its signed rules must say whether
+it is invite-only.
+
+An invite-only channel's key gets passed around, so someone banned may
+still hold it and come back from another account. Its admins shut them
+out by moving the channel to a room with a new key, sealed for the members
+of the group as it is now (the banned person was already taken out of
+it). Moving also makes a channel in the directory invite-only, or an
+invite-only one public under a free name, in the room that name gives.
+The server checks the move is signed by the channel's admin key, for the
+group's current epoch, with rules for the new room; the channel takes its
+admin key, rules and bans there (with the chain of admin key handovers
+started afresh, since it names the old room). The old room only says
+where the channel went: anyone opening it hears that after joining, and
+can still fetch the group's commits to read it, but nothing else happens
+there. It is kept for 90 days, and a name given up by a move cannot be
+taken by another channel until then; the channel itself may come back to
+it. The channel's stored history does not move: the old room's is deleted,
+and so is its welcome message, which members seal again in the new room.
 
 A channel's welcome message (what it is for, its rules) is sealed with the
 channel's keys, so the server keeps it but cannot read it; the signed rules
@@ -345,7 +366,9 @@ These work whether the server is running or not:
   NAME` starts a broken or taken-over channel's conversation over, and
   `channel reset-room ROOM` does it by room id, for an invite-only channel;
   `channel purge NAME` deletes its stored history and welcome message.
-  `room purge ROOM` does the same for any room.
+  `room purge ROOM` does the same for any room; for a room a channel moved
+  away from, it forgets the room altogether. `channel delete` also forgets
+  the rooms the channel moved away from.
 - `announce TEXT` sends an announcement to everyone; `motd TEXT` sets the
   message of the day, `motd --clear` clears it and `motd --reset` goes back
   to the config's. A running server sends them within a minute.

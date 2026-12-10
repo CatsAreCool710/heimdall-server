@@ -13,9 +13,9 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use heimdall_proto::{
-    AudioDown, AudioUp, ECHO_STREAM, MAX_GROUP_MESSAGE, MAX_HISTORY_BATCH, MAX_MESSAGE, MAX_NOTE,
-    MAX_SEALED_WELCOME, Retention, RoomCommit, RoomEvent, RoomRequest, ServerMessage, room_id,
-    valid_room, verify_room_proof,
+    AudioDown, AudioUp, ECHO_STREAM, MAX_GROUP_MESSAGE, MAX_HISTORY_BATCH, MAX_MESSAGE,
+    MAX_MOVE_NOTE, MAX_NOTE, MAX_SEALED_WELCOME, Retention, RoomCommit, RoomEvent, RoomRequest,
+    ServerMessage, room_id, valid_room, verify_room_proof,
 };
 
 use heimdall_proto::moderation::ChannelState;
@@ -92,6 +92,8 @@ struct LiveRoom {
     retention: Retention,
     /// The turn being recorded for those who miss it, if voice is kept.
     recording: Option<Recording>,
+    /// A channel moved away from this room: it is kept only to say where.
+    moved: bool,
 }
 
 /// Live state of all room connections.
@@ -367,6 +369,40 @@ impl Rooms {
             }
             None => self.broadcast(room, Some(conn), &event),
         }
+    }
+
+    /// Whether a channel moved away from the room, as the database has it.
+    pub fn set_moved(&mut self, room: &str, moved: bool) {
+        if let Some(live) = self.rooms.get_mut(room) {
+            live.moved = moved;
+        }
+    }
+
+    /// Whether a channel moved away from the room, if anyone has it open.
+    pub fn is_moved(&self, room: &str) -> bool {
+        self.rooms.get(room).is_some_and(|l| l.moved)
+    }
+
+    /// The channel in `room` moved: the turn there ends, its admin key and
+    /// history setting no longer hold, and everyone in it hears `event`.
+    pub fn channel_moved(&mut self, room: &str, event: &RoomEvent) {
+        let talker = self
+            .rooms
+            .get(room)
+            .and_then(|l| l.talker.as_ref())
+            .map(|t| t.0);
+        if let Some(talker) = talker {
+            self.talk_end(talker, Some("the channel moved"));
+        }
+        let Some(live) = self.rooms.get_mut(room) else {
+            return;
+        };
+        live.moved = true;
+        live.admin_key = None;
+        live.talk_limit = None;
+        live.retention = Retention::NONE;
+        live.recording = None;
+        self.broadcast(room, None, event);
     }
 
     /// A channel's admin key and longest turn, as the database has them.
@@ -715,6 +751,20 @@ async fn handle_inner(
     let db = &state.db;
     let send = |event: RoomEvent| state.rooms.lock().send(conn, &event);
     let open = |room: &str| state.rooms.lock().is_open(conn, room);
+    // A room a channel moved away from only says where it went.
+    if let Some((room, group)) = refused_if_moved(&request)
+        && state.rooms.lock().is_moved(room)
+    {
+        let reason = "the channel moved away from this room";
+        if group {
+            reject(state, conn, room.to_string(), reason);
+        } else {
+            send(RoomEvent::Error {
+                message: reason.into(),
+            });
+        }
+        return Ok(());
+    }
     match request {
         RoomRequest::Directory { name } => {
             let name = match state.config.local_name(&name) {
@@ -937,6 +987,7 @@ async fn handle_inner(
             let retention =
                 history::retention(state, &room, is_channel.then_some(&channel)).await?;
             let last = db.last_seq(&room).await?;
+            let moved = db.moved_room(&room).await?;
             let opened = {
                 let mut rooms = state.rooms.lock();
                 let most = state.config.limits.rooms_per_connection;
@@ -944,6 +995,7 @@ async fn handle_inner(
                 if opened.is_some() {
                     rooms.set_channel(&room, admin_key, limit);
                     rooms.set_retention(&room, retention, true);
+                    rooms.set_moved(&room, moved.is_some());
                 }
                 opened
             };
@@ -964,6 +1016,13 @@ async fn handle_inner(
             });
             if is_channel && let Some((epoch, data)) = db.welcome(&room).await? {
                 send(RoomEvent::Welcome { room, epoch, data });
+            } else if let Some((new_room, epoch, data)) = moved {
+                send(RoomEvent::Moved {
+                    room,
+                    new_room,
+                    epoch,
+                    data,
+                });
             }
         }
         RoomRequest::Leave { room } => state.rooms.lock().leave(conn, &room),
@@ -1192,21 +1251,16 @@ async fn handle_inner(
                 });
                 return Ok(());
             };
-            let version = current
-                .policy
-                .as_ref()
-                .and_then(|p| {
-                    serde_json::from_slice::<heimdall_proto::moderation::Policy>(&p.policy).ok()
-                })
-                .map_or(0, |p| p.version);
+            let version = policy_version(&current);
             if rules.room != room {
                 send(RoomEvent::Error {
                     message: "those rules are for another channel".into(),
                 });
                 return Ok(());
             }
-            // Whether a channel is invite-only is set when it is made: its
-            // room comes from a random key or from its name, for good.
+            // Whether a channel is invite-only goes with its room, which
+            // comes from a random key or from its name: only moving the
+            // channel to another room changes it.
             if rules.private != name.is_none() {
                 send(RoomEvent::Error {
                     message: if rules.private {
@@ -1498,6 +1552,168 @@ async fn handle_inner(
                 );
             }
         }
+        RoomRequest::MoveChannel {
+            room,
+            new_room,
+            auth_key,
+            name,
+            policy,
+            epoch,
+            data,
+            signature,
+        } => {
+            if !open(&room) {
+                return Ok(send(RoomEvent::Error {
+                    message: "open the room first".into(),
+                }));
+            }
+            if data.len() > MAX_MOVE_NOTE {
+                return Ok(send(RoomEvent::Error {
+                    message: "that move note is too large".into(),
+                }));
+            }
+            if policy.policy.len() > MAX_POLICY {
+                return Ok(send(RoomEvent::Error {
+                    message: "those rules are too long".into(),
+                }));
+            }
+            // The new room's id is a hash of its auth key, as for Open.
+            if auth_key.len() != 32 || room_id(&auth_key) != new_room {
+                return Ok(send(RoomEvent::Error {
+                    message: "that key is not the new room's".into(),
+                }));
+            }
+            // Checked before both rooms are locked: one room twice would
+            // wait on itself.
+            if new_room == room {
+                return Ok(send(RoomEvent::Error {
+                    message: "that room is already in use".into(),
+                }));
+            }
+            if !state.throttle.edit(user_id) {
+                return Ok(send(RoomEvent::Error {
+                    message: "too many channel changes; wait a minute".into(),
+                }));
+            }
+            // Made public, its room must be the one its name gives.
+            let name = match name {
+                None => None,
+                Some(name) => {
+                    let name = match state
+                        .config
+                        .local_name(&name)
+                        .and_then(|n| heimdall_proto::validate_name(&n))
+                    {
+                        Ok(name) => name,
+                        Err(e) => {
+                            return Ok(send(RoomEvent::Error {
+                                message: format!("bad channel name: {e}"),
+                            }));
+                        }
+                    };
+                    if heimdall_proto::channel_room_id(&name, &state.config.domain) != new_room {
+                        return Ok(send(RoomEvent::Error {
+                            message: "a public channel's room must be the one its name gives"
+                                .into(),
+                        }));
+                    }
+                    Some(name)
+                }
+            };
+            // Both rooms, always in the same order, so two moves cannot
+            // each hold one and wait for the other.
+            let (first, second) = if room < new_room {
+                (&room, &new_room)
+            } else {
+                (&new_room, &room)
+            };
+            let _first = state.room_locks.lock(first).await;
+            let _second = state.room_locks.lock(second).await;
+            let Some((_, Some(current))) = db.channel_by_room(&room).await? else {
+                return Ok(send(RoomEvent::Error {
+                    message: "this channel has no admins".into(),
+                }));
+            };
+            let Some(key) = current.admin_key.clone() else {
+                return Ok(send(RoomEvent::Error {
+                    message: "this channel has no admins".into(),
+                }));
+            };
+            if !signed_by(
+                &key,
+                challenge,
+                &room,
+                &format!("move {new_room}"),
+                &signature,
+            ) {
+                return Ok(send(RoomEvent::Error {
+                    message: "only a channel admin can do that".into(),
+                }));
+            }
+            let Some(rules) = policy.open(&key) else {
+                return Ok(send(RoomEvent::Error {
+                    message: "those rules are not signed by the channel's admin key".into(),
+                }));
+            };
+            if rules.room != new_room {
+                return Ok(send(RoomEvent::Error {
+                    message: "those rules are for another room".into(),
+                }));
+            }
+            if rules.version <= policy_version(&current) {
+                return Ok(send(RoomEvent::Error {
+                    message: "those rules are older than the channel's".into(),
+                }));
+            }
+            if rules.private != name.is_none() {
+                return Ok(send(RoomEvent::Error {
+                    message: if rules.private {
+                        "a channel with a name is not invite-only".into()
+                    } else {
+                        "a channel with no name is invite-only".into()
+                    },
+                }));
+            }
+            // The handovers sign the old room's id, so they cannot follow;
+            // members already trust the current key.
+            let moved = ChannelState {
+                admin_key: Some(key),
+                handovers: Vec::new(),
+                policy: Some(policy),
+            };
+            let came_back = match db
+                .move_channel(&crate::db::ChannelMove {
+                    room: &room,
+                    new_room: &new_room,
+                    name: name.as_deref(),
+                    state: &moved,
+                    epoch,
+                    data: &data,
+                })
+                .await?
+            {
+                Ok(came_back) => came_back,
+                Err(message) => return Ok(send(RoomEvent::Error { message })),
+            };
+            {
+                let mut rooms = state.rooms.lock();
+                // Anyone still in the room it comes back to had it as a
+                // moved room: they open it again as the channel's.
+                if came_back {
+                    rooms.closed(&new_room);
+                }
+                rooms.channel_moved(
+                    &room,
+                    &RoomEvent::Moved {
+                        room: room.clone(),
+                        new_room: new_room.clone(),
+                        epoch,
+                        data,
+                    },
+                );
+            }
+            channel_changed(state, &new_room, moved);
+        }
         RoomRequest::SetRetention { room, retention } => {
             if !open(&room) {
                 return Ok(send(RoomEvent::Error {
@@ -1562,6 +1778,38 @@ async fn person_window(
     }))
 }
 
+/// The room of a request refused in a room a channel moved away from, and
+/// whether it changes the group (refused with `Rejected`, which the device
+/// waits for, rather than an error).
+fn refused_if_moved(request: &RoomRequest) -> Option<(&str, bool)> {
+    use RoomRequest as R;
+    Some(match request {
+        R::Create { room, .. } | R::Commit { room, .. } => (room, true),
+        R::SetWelcome { room, .. }
+        | R::Post { room, .. }
+        | R::TalkStart { room, .. }
+        | R::Kick { room, .. }
+        | R::SetPolicy { room, .. }
+        | R::SetAdminKey { room, .. }
+        | R::MoveChannel { room, .. }
+        | R::Watch { room, .. }
+        | R::Nudge { room, .. }
+        | R::Message { room, .. }
+        | R::Remove { room, .. }
+        | R::SetRetention { room, .. } => (room, false),
+        _ => return None,
+    })
+}
+
+/// The version of a channel's current rules, 0 if it has none.
+fn policy_version(channel: &ChannelState) -> u64 {
+    channel
+        .policy
+        .as_ref()
+        .and_then(|p| serde_json::from_slice::<heimdall_proto::moderation::Policy>(&p.policy).ok())
+        .map_or(0, |p| p.version)
+}
+
 /// Whether `room` is a channel's room: one in the directory, or an
 /// invite-only one.
 async fn is_channel_room(db: &crate::Db, room: &str) -> anyhow::Result<bool> {
@@ -1616,8 +1864,14 @@ fn is_admin(
     let Some(key) = state.rooms.lock().admin_key(room) else {
         return false;
     };
+    signed_by(&key, challenge, room, action, signature)
+}
+
+/// Whether `signature` is admin key `key`'s, for `action` in `room` on the
+/// connection with `challenge`.
+fn signed_by(key: &[u8], challenge: &[u8], room: &str, action: &str, signature: &[u8]) -> bool {
     let message = heimdall_proto::keys::channel_admin_message(challenge, room, action);
-    heimdall_proto::keys::verify(&key, &message, signature)
+    heimdall_proto::keys::verify(key, &message, signature)
 }
 
 /// Takes a channel's new state into use and tells the room.

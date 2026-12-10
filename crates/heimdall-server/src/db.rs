@@ -188,6 +188,53 @@ fn new_channel_state(admin_key: &[u8]) -> ChannelState {
     }
 }
 
+/// A channel's move to a new room, as [`Db::move_channel`] makes it.
+pub struct ChannelMove<'a> {
+    /// The room it is in now.
+    pub room: &'a str,
+    /// The room it moves to.
+    pub new_room: &'a str,
+    /// Its name in the directory, or none for an invite-only channel.
+    pub name: Option<&'a str>,
+    /// Its admin key and rules in the new room.
+    pub state: &'a ChannelState,
+    /// The old room's epoch the move note is sealed in.
+    pub epoch: u64,
+    /// The sealed move note.
+    pub data: &'a [u8],
+}
+
+/// The rooms the channel now in `room` moved away from, following the
+/// chain back: each moved to the next, and the last to `room`.
+async fn moved_from(conn: &mut sqlx::SqliteConnection, room: &str) -> anyhow::Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "WITH RECURSIVE chain(room) AS (
+             SELECT room FROM moved_rooms WHERE new_room = ?
+             UNION SELECT m.room FROM moved_rooms m JOIN chain c ON m.new_room = c.room)
+         SELECT room FROM chain",
+    )
+    .bind(room)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// Deletes everything kept for a room: its group, commits, push watches,
+/// stored history and settings, welcome message and moved record.
+async fn forget_room(conn: &mut sqlx::SqliteConnection, room: &str) -> anyhow::Result<()> {
+    for sql in [
+        "DELETE FROM moved_rooms WHERE room = ?",
+        "DELETE FROM rooms WHERE id = ?",
+        "DELETE FROM room_commits WHERE room_id = ?",
+        "DELETE FROM room_watches WHERE room_id = ?",
+        "DELETE FROM room_items WHERE room = ?",
+        "DELETE FROM room_retention WHERE room = ?",
+        "DELETE FROM room_welcome WHERE room = ?",
+    ] {
+        sqlx::query(sql).bind(room).execute(&mut *conn).await?;
+    }
+    Ok(())
+}
+
 /// Counts a channel made by account `user_id`, within `tx`: `Err` (with
 /// why, for the person) if it has made as many as it may. Counted, never
 /// recorded: the directory names nobody.
@@ -1279,6 +1326,19 @@ impl Db {
         let state = admin_key.map(new_channel_state);
         let room = heimdall_proto::channel_room_id(&name, domain);
         let mut tx = self.pool.begin().await?;
+        // A channel that had the name moved away lately: its old room still
+        // says where it went, to members who were away.
+        let moved: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM moved_rooms WHERE room = ?)")
+                .bind(&room)
+                .fetch_one(&mut *tx)
+                .await?;
+        if moved {
+            return Ok(Err(format!(
+                "a channel called that moved away lately; the name is free again {} days after",
+                heimdall_proto::MOVED_ROOM_DAYS
+            )));
+        }
         // Anyone can work out a channel's room from its name, so someone
         // may have made an invite-only channel of it first, to hold its
         // rules. The named channel takes the room back.
@@ -1337,7 +1397,8 @@ impl Db {
         let done = sqlx::query(
             "INSERT INTO channels (name, state, room_id) SELECT NULL, ?1, ?2
               WHERE NOT EXISTS (SELECT 1 FROM rooms WHERE id = ?2)
-                AND NOT EXISTS (SELECT 1 FROM channels WHERE room_id = ?2)",
+                AND NOT EXISTS (SELECT 1 FROM channels WHERE room_id = ?2)
+                AND NOT EXISTS (SELECT 1 FROM moved_rooms WHERE room = ?2)",
         )
         .bind(state)
         .bind(room)
@@ -1423,6 +1484,12 @@ impl Db {
             return Ok(false);
         };
         let room = room.unwrap_or_else(|| heimdall_proto::channel_room_id(&name, domain));
+        // The rooms it moved away from go too: they only said where it went.
+        let mut conn = self.pool.acquire().await?;
+        for old in moved_from(&mut conn, &room).await? {
+            forget_room(&mut conn, &old).await?;
+        }
+        drop(conn);
         self.purge_room(&room).await?;
         // Its conversation ends too: a channel made later with the name
         // starts a new one, and those still in it are not left in a room
@@ -1517,7 +1584,8 @@ impl Db {
     ) -> anyhow::Result<Option<u64>> {
         let mut tx = self.pool.begin().await?;
         let done = sqlx::query(
-            "UPDATE rooms SET epoch = epoch + 1, group_info = ?, updated_at = unixepoch() WHERE id = ? AND epoch = ?",
+            "UPDATE rooms SET epoch = epoch + 1, group_info = ?, updated_at = unixepoch()
+              WHERE id = ?2 AND epoch = ?3 AND NOT EXISTS (SELECT 1 FROM moved_rooms WHERE room = ?2)",
         )
         .bind(group_info)
         .bind(id)
@@ -1619,12 +1687,141 @@ impl Db {
             .execute(&mut *tx)
             .await?;
         // Sealed with the old group's keys, which nobody in the new one has.
-        sqlx::query("DELETE FROM room_welcome WHERE room = ?")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        for sql in [
+            "DELETE FROM room_welcome WHERE room = ?",
+            "DELETE FROM moved_rooms WHERE room = ?",
+        ] {
+            sqlx::query(sql).bind(id).execute(&mut *tx).await?;
+        }
         tx.commit().await?;
         Ok(done.rows_affected() > 0)
+    }
+
+    // --- moved channels -------------------------------------------------
+
+    /// Where the channel that was in `room` went, if it moved: the new
+    /// room, the epoch its note is sealed in, and the sealed note.
+    pub async fn moved_room(&self, room: &str) -> anyhow::Result<Option<(String, u64, Vec<u8>)>> {
+        let row: Option<(String, i64, Vec<u8>)> =
+            sqlx::query_as("SELECT new_room, epoch, data FROM moved_rooms WHERE room = ?")
+                .bind(room)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.map(|(new_room, epoch, data)| (new_room, epoch as u64, data)))
+    }
+
+    /// Moves the channel in `m.room` to `m.new_room`, in one transaction:
+    /// the channel takes the new room, name (none for invite-only) and
+    /// state, and the old room is kept only to say where it went, with its
+    /// stored history, welcome message and push watches gone. `Ok(Err)`
+    /// says why not. `Ok(Ok(true))` if the new room was one this channel
+    /// had moved away from before, now forgotten so it can come back.
+    pub async fn move_channel(&self, m: &ChannelMove<'_>) -> anyhow::Result<Result<bool, String>> {
+        let mut tx = self.pool.begin().await?;
+        let mut came_back = false;
+        let moved: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM moved_rooms WHERE room = ?)")
+                .bind(m.new_room)
+                .fetch_one(&mut *tx)
+                .await?;
+        if moved {
+            // Only a channel going public again, back to its own name's
+            // room, may take a room it moved away from. Another channel's
+            // keeps the name until it is forgotten.
+            let own = moved_from(&mut tx, m.room)
+                .await?
+                .iter()
+                .any(|r| r == m.new_room);
+            if !(own && m.name.is_some()) {
+                return Ok(Err(if m.name.is_some() {
+                    format!(
+                        "a channel called that moved away lately; the name is free again {} days after",
+                        heimdall_proto::MOVED_ROOM_DAYS
+                    )
+                } else {
+                    "that room is already in use".into()
+                }));
+            }
+            forget_room(&mut tx, m.new_room).await?;
+            came_back = true;
+        }
+        let used: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM rooms WHERE id = ?1)
+                 OR EXISTS (SELECT 1 FROM channels WHERE room_id = ?1)",
+        )
+        .bind(m.new_room)
+        .fetch_one(&mut *tx)
+        .await?;
+        if used {
+            return Ok(Err("that room is already in use".into()));
+        }
+        if let Some(name) = m.name {
+            let taken: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM channels WHERE name = ? AND room_id IS NOT ?)",
+            )
+            .bind(name)
+            .bind(m.room)
+            .fetch_one(&mut *tx)
+            .await?;
+            if taken {
+                return Ok(Err("another channel has that name".into()));
+            }
+        }
+        // One statement, so a commit cannot slip in between checking the
+        // epoch and keeping the note sealed in it.
+        let kept = sqlx::query(
+            "INSERT INTO moved_rooms (room, new_room, epoch, data, moved_at)
+             SELECT ?1, ?2, ?3, ?4, unixepoch()
+              WHERE EXISTS (SELECT 1 FROM rooms WHERE id = ?1 AND epoch = ?3)",
+        )
+        .bind(m.room)
+        .bind(m.new_room)
+        .bind(m.epoch as i64)
+        .bind(m.data)
+        .execute(&mut *tx)
+        .await?;
+        if kept.rows_affected() == 0 {
+            return Ok(Err("the group has moved on".into()));
+        }
+        let done =
+            sqlx::query("UPDATE channels SET room_id = ?, name = ?, state = ? WHERE room_id = ?")
+                .bind(m.new_room)
+                .bind(m.name)
+                .bind(serde_json::to_string(m.state)?)
+                .bind(m.room)
+                .execute(&mut *tx)
+                .await?;
+        if done.rows_affected() == 0 {
+            return Ok(Err("that is not a channel".into()));
+        }
+        // The channel's history does not move with it, and the welcome
+        // message is sealed with the old room's keys.
+        for sql in [
+            "DELETE FROM room_items WHERE room = ?",
+            "DELETE FROM room_retention WHERE room = ?",
+            "DELETE FROM room_welcome WHERE room = ?",
+            "DELETE FROM room_watches WHERE room_id = ?",
+        ] {
+            sqlx::query(sql).bind(m.room).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(Ok(came_back))
+    }
+
+    /// Forgets the rooms channels moved away from before `before` (a Unix
+    /// time): their groups, commits and notes. Returns how many.
+    pub async fn sweep_moved_rooms(&self, before: i64) -> anyhow::Result<usize> {
+        let mut tx = self.pool.begin().await?;
+        let rooms: Vec<String> =
+            sqlx::query_scalar("SELECT room FROM moved_rooms WHERE moved_at < ?")
+                .bind(before)
+                .fetch_all(&mut *tx)
+                .await?;
+        for room in &rooms {
+            forget_room(&mut tx, room).await?;
+        }
+        tx.commit().await?;
+        Ok(rooms.len())
     }
 
     // --- room push watches ----------------------------------------------
@@ -1703,7 +1900,10 @@ impl Db {
             .execute(&self.pool)
             .await?;
         for sql in [
-            "DELETE FROM room_commits WHERE created_at < unixepoch() - 30 * 86400",
+            // A moved room's are kept as long as it is: members who were
+            // away need them to read where the channel went.
+            "DELETE FROM room_commits WHERE created_at < unixepoch() - 30 * 86400
+               AND room_id NOT IN (SELECT room FROM moved_rooms)",
             "DELETE FROM devices WHERE token_id IS NULL AND last_seen < unixepoch() - 90 * 86400",
             "DELETE FROM inbox WHERE created_at < unixepoch() - 30 * 86400",
             "DELETE FROM room_watches WHERE room_id NOT IN (SELECT id FROM rooms)",
@@ -1714,6 +1914,9 @@ impl Db {
         ] {
             sqlx::query(sql).execute(&self.pool).await?;
         }
+        let days = heimdall_proto::MOVED_ROOM_DAYS as i64;
+        self.sweep_moved_rooms(crate::history::now() - days * 86400)
+            .await?;
         Ok(())
     }
 

@@ -3231,3 +3231,500 @@ async fn channel_welcome_messages_are_kept_sealed() {
     assert!(server.db.reset_room(&room).await.unwrap());
     assert_eq!(server.db.welcome(&room).await.unwrap(), None);
 }
+
+// --- moving channels -----------------------------------------------------
+
+/// A request moving the channel in room `from` to `to`, signed by `admin`
+/// on the connection with `challenge`, with rules of `version` for the new
+/// room.
+#[allow(clippy::too_many_arguments)]
+fn move_request(
+    challenge: &[u8],
+    admin: &ChannelAdmin,
+    from: &str,
+    to: &RoomKey,
+    name: Option<&str>,
+    version: u64,
+    epoch: u64,
+    data: &[u8],
+) -> RoomRequest {
+    use heimdall_proto::moderation::Policy;
+    RoomRequest::MoveChannel {
+        room: from.into(),
+        new_room: to.id(),
+        auth_key: to.auth_key(),
+        name: name.map(Into::into),
+        policy: admin.sign_policy(&Policy {
+            room: to.id(),
+            version,
+            private: name.is_none(),
+            ..Policy::default()
+        }),
+        epoch,
+        data: data.to_vec(),
+        signature: admin.sign_action(challenge, from, &format!("move {}", to.id())),
+    }
+}
+
+/// Opens `key`'s room and returns the channel state it says it has.
+async fn open_channel(
+    person: &mut Person,
+    key: &RoomKey,
+) -> heimdall_proto::moderation::ChannelState {
+    let open = person.open_request(key, None);
+    send_room(&mut person.ws, open).await;
+    match recv_room(&mut person.ws).await {
+        RoomEvent::Opened {
+            channel: Some(channel),
+            ..
+        } => channel,
+        other => panic!("expected a channel's room, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn channels_move_to_a_new_key() {
+    use heimdall_proto::moderation::Policy;
+    let server = start().await;
+    let (mut kim, mut sam, contact) = two_in_a_room(&server).await;
+    let admin = ChannelAdmin::generate();
+    let channel = RoomKey::random();
+    let room = channel.id();
+    private_channel(&mut kim, &channel, &admin).await;
+    kim.open(&channel).await;
+    start_group(&mut kim, &channel).await;
+    sam.open(&channel).await;
+    recv_room(&mut kim.ws).await; // Sam joined
+    send_room(
+        &mut kim.ws,
+        RoomRequest::Commit {
+            room: room.clone(),
+            epoch: 0,
+            commit: vec![1],
+            group_info: vec![2],
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::Accepted { epoch: 1, .. }
+    ));
+    recv_room(&mut sam.ws).await; // the commit
+
+    let new = RoomKey::random();
+    let good = || {
+        move_request(
+            &kim.challenge,
+            &admin,
+            &room,
+            &new,
+            None,
+            1,
+            1,
+            b"sealed note",
+        )
+    };
+    let tweak = |f: &dyn Fn(&mut RoomRequest)| {
+        let mut request = good();
+        f(&mut request);
+        request
+    };
+    let other = ChannelAdmin::generate();
+    let refusals = [
+        (
+            move_request(&kim.challenge, &other, &room, &new, None, 1, 1, b"x"),
+            "only a channel admin",
+        ),
+        (
+            tweak(&|r| {
+                if let RoomRequest::MoveChannel { signature, .. } = r {
+                    *signature = admin.sign_action(&kim.challenge, &room, "move elsewhere");
+                }
+            }),
+            "only a channel admin",
+        ),
+        (
+            move_request(&kim.challenge, &admin, &room, &new, None, 1, 0, b"x"),
+            "moved on",
+        ),
+        (
+            tweak(&|r| {
+                if let RoomRequest::MoveChannel { auth_key, .. } = r {
+                    *auth_key = RoomKey::random().auth_key();
+                }
+            }),
+            "not the new room's",
+        ),
+        (
+            tweak(&|r| {
+                if let RoomRequest::MoveChannel { policy, .. } = r {
+                    *policy = admin.sign_policy(&Policy {
+                        room: room.clone(),
+                        version: 1,
+                        private: true,
+                        ..Policy::default()
+                    });
+                }
+            }),
+            "another room",
+        ),
+        (
+            tweak(&|r| {
+                if let RoomRequest::MoveChannel { policy, .. } = r {
+                    *policy = other.sign_policy(&Policy {
+                        room: new.id(),
+                        version: 1,
+                        private: true,
+                        ..Policy::default()
+                    });
+                }
+            }),
+            "not signed",
+        ),
+        (
+            move_request(&kim.challenge, &admin, &room, &new, None, 0, 1, b"x"),
+            "older",
+        ),
+        (
+            tweak(&|r| {
+                if let RoomRequest::MoveChannel { policy, .. } = r {
+                    *policy = admin.sign_policy(&Policy {
+                        room: new.id(),
+                        version: 1,
+                        private: false,
+                        ..Policy::default()
+                    });
+                }
+            }),
+            "invite-only",
+        ),
+        (
+            move_request(&kim.challenge, &admin, &room, &contact, None, 1, 1, b"x"),
+            "in use",
+        ),
+        (
+            move_request(
+                &kim.challenge,
+                &admin,
+                &room,
+                &new,
+                None,
+                1,
+                1,
+                &vec![0; heimdall_proto::MAX_MOVE_NOTE + 1],
+            ),
+            "too large",
+        ),
+    ];
+    // Not to the room it is in, whose key Kim has.
+    let same = move_request(&kim.challenge, &admin, &room, &channel, None, 1, 1, b"x");
+    for (request, says) in refusals.into_iter().chain([(same, "in use")]) {
+        send_room(&mut kim.ws, request).await;
+        error_saying(&mut kim.ws, says).await;
+    }
+    quiet(&mut sam.ws).await;
+    assert!(server.db.moved_room(&room).await.unwrap().is_none());
+
+    // Sam is talking as it moves: the turn ends, and the room hears where
+    // the channel went.
+    sam.talk_start(&channel, b"note").await;
+    recv_room(&mut kim.ws).await; // talk started
+    send_room(&mut kim.ws, good()).await;
+    let moved = RoomEvent::Moved {
+        room: room.clone(),
+        new_room: new.id(),
+        epoch: 1,
+        data: b"sealed note".to_vec(),
+    };
+    assert!(matches!(
+        recv_room(&mut sam.ws).await,
+        RoomEvent::TalkEnded {
+            reason: Some(_),
+            ..
+        }
+    ));
+    assert_eq!(recv_room(&mut sam.ws).await, moved);
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::TalkEnded { .. }
+    ));
+    assert_eq!(recv_room(&mut kim.ws).await, moved);
+
+    // The channel answers in the new room, with the new rules and the
+    // admin key with no handovers.
+    assert!(server.db.channel_by_room(&room).await.unwrap().is_none());
+    let state = open_channel(&mut kim, &new).await;
+    assert_eq!(state.admin_key, Some(admin.public()));
+    assert!(state.handovers.is_empty());
+    assert_eq!(
+        state.rules_for(&new.id(), &admin.public()).unwrap().version,
+        1
+    );
+    assert_eq!(server.db.count_private_channels().await.unwrap(), 1);
+
+    // The old room still opens, says where the channel went, and keeps its
+    // commits for those who were away.
+    let mut ana = connect(&server.url, "Ana").await;
+    ana.open(&channel).await;
+    assert_eq!(recv_room(&mut ana.ws).await, moved);
+    send_room(
+        &mut ana.ws,
+        RoomRequest::Fetch {
+            room: room.clone(),
+            from_epoch: Some(0),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_room(&mut ana.ws).await,
+        RoomEvent::State { epoch: Some(1), commits, .. } if commits.len() == 1
+    ));
+    recv_room(&mut sam.ws).await; // Ana joined
+    recv_room(&mut kim.ws).await;
+
+    // But nothing more happens in it.
+    send_room(
+        &mut kim.ws,
+        RoomRequest::Commit {
+            room: room.clone(),
+            epoch: 1,
+            commit: vec![1],
+            group_info: vec![2],
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::Rejected { reason, .. } if reason.contains("moved")
+    ));
+    assert_eq!(
+        server.db.commit_room(&room, 1, &[1], &[2]).await.unwrap(),
+        None
+    );
+    for request in [
+        RoomRequest::TalkStart {
+            room: room.clone(),
+            note: vec![1],
+            admin: None,
+            owner: None,
+        },
+        RoomRequest::Message {
+            room: room.clone(),
+            data: vec![1],
+            owner: None,
+        },
+        RoomRequest::Post {
+            room: room.clone(),
+            to: None,
+            data: vec![1],
+        },
+        RoomRequest::SetWelcome {
+            room: room.clone(),
+            epoch: 1,
+            data: vec![1],
+            admin: None,
+        },
+    ] {
+        send_room(&mut sam.ws, request).await;
+        error_saying(&mut sam.ws, "moved").await;
+    }
+    quiet(&mut kim.ws).await;
+
+    // Kept for a while, then forgotten.
+    let now = chrono::Utc::now().timestamp();
+    assert_eq!(server.db.sweep_moved_rooms(now - 86400).await.unwrap(), 0);
+    assert_eq!(server.db.sweep_moved_rooms(now + 1).await.unwrap(), 1);
+    assert!(server.db.moved_room(&room).await.unwrap().is_none());
+    assert!(server.db.room(&room).await.unwrap().is_none());
+    assert!(server.db.room_commits(&room, 0).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn channels_move_between_public_and_invite_only() {
+    let server = start().await;
+    let mut kim = connect(&server.url, "Kim").await;
+    let mut sam = connect(&server.url, "Sam").await;
+    let admin = ChannelAdmin::generate();
+    let create = |name: &str, admin: &ChannelAdmin| RoomRequest::ChannelCreate {
+        name: name.into(),
+        admin_key: Some(admin.public()),
+    };
+    let find = |name: &str| RoomRequest::ChannelFind { name: name.into() };
+    send_room(&mut kim.ws, create("Hiking", &admin)).await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::Channel { created: true, .. }
+    ));
+    let hiking = RoomKey::for_channel("Hiking", "example.org");
+    kim.open(&hiking).await;
+    start_group(&mut kim, &hiking).await;
+
+    // Made invite-only: the name is found no more, and its room says
+    // where the channel went.
+    let private = RoomKey::random();
+    let request = move_request(
+        &kim.challenge,
+        &admin,
+        &hiking.id(),
+        &private,
+        None,
+        1,
+        0,
+        b"note",
+    );
+    send_room(&mut kim.ws, request).await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::Moved { new_room, .. } if new_room == private.id()
+    ));
+    send_room(&mut sam.ws, find("Hiking")).await;
+    assert!(matches!(
+        recv_room(&mut sam.ws).await,
+        RoomEvent::Channel { name: None, .. }
+    ));
+    assert_eq!(
+        server.db.moved_room(&hiking.id()).await.unwrap(),
+        Some((private.id(), 0, b"note".to_vec()))
+    );
+    assert!(server.db.list_channels().await.unwrap().is_empty());
+    assert_eq!(server.db.count_private_channels().await.unwrap(), 1);
+    // Nobody can take the name while its old room says where it went.
+    send_room(&mut sam.ws, create("Hiking", &ChannelAdmin::generate())).await;
+    error_saying(&mut sam.ws, "moved away").await;
+
+    open_channel(&mut kim, &private).await;
+    start_group(&mut kim, &private).await;
+
+    // Made public, it must go to its name's room, and a free name.
+    let lobby_admin = ChannelAdmin::generate();
+    send_room(&mut sam.ws, create("Lobby", &lobby_admin)).await;
+    recv_room(&mut sam.ws).await;
+    let lobby = RoomKey::for_channel("Lobby", "example.org");
+    for (request, says) in [
+        (
+            move_request(
+                &kim.challenge,
+                &admin,
+                &private.id(),
+                &lobby,
+                Some("Lobby"),
+                2,
+                0,
+                b"x",
+            ),
+            "in use",
+        ),
+        (
+            move_request(
+                &kim.challenge,
+                &admin,
+                &private.id(),
+                &RoomKey::random(),
+                Some("Lobby"),
+                2,
+                0,
+                b"x",
+            ),
+            "its name gives",
+        ),
+        (
+            move_request(
+                &kim.challenge,
+                &admin,
+                &private.id(),
+                &hiking,
+                Some("Hiking"),
+                1,
+                0,
+                b"x",
+            ),
+            "older",
+        ),
+    ] {
+        send_room(&mut kim.ws, request).await;
+        error_saying(&mut kim.ws, says).await;
+    }
+    // Another channel that gave up a name holds it for a while.
+    let books_admin = ChannelAdmin::generate();
+    send_room(&mut sam.ws, create("Books", &books_admin)).await;
+    recv_room(&mut sam.ws).await;
+    let books = RoomKey::for_channel("Books", "example.org");
+    sam.open(&books).await;
+    start_group(&mut sam, &books).await;
+    let request = move_request(
+        &sam.challenge,
+        &books_admin,
+        &books.id(),
+        &RoomKey::random(),
+        None,
+        1,
+        0,
+        b"x",
+    );
+    send_room(&mut sam.ws, request).await;
+    assert!(matches!(
+        recv_room(&mut sam.ws).await,
+        RoomEvent::Moved { .. }
+    ));
+    let request = move_request(
+        &kim.challenge,
+        &admin,
+        &private.id(),
+        &books,
+        Some("Books"),
+        2,
+        0,
+        b"x",
+    );
+    send_room(&mut kim.ws, request).await;
+    error_saying(&mut kim.ws, "moved away").await;
+
+    // Back to its own name: its old room there is forgotten, and those
+    // still in it open it again as the channel's.
+    let request = move_request(
+        &kim.challenge,
+        &admin,
+        &private.id(),
+        &hiking,
+        Some("Hiking"),
+        2,
+        0,
+        b"back",
+    );
+    send_room(&mut kim.ws, request).await;
+    assert_eq!(
+        wait_room(&mut kim.ws, |e| matches!(e, RoomEvent::Closed { .. })).await,
+        RoomEvent::Closed { room: hiking.id() }
+    );
+    assert!(matches!(
+        wait_room(&mut kim.ws, |e| matches!(e, RoomEvent::Moved { .. })).await,
+        RoomEvent::Moved { room, new_room, .. } if room == private.id() && new_room == hiking.id()
+    ));
+    send_room(&mut sam.ws, find("hiking")).await;
+    assert!(matches!(
+        recv_room(&mut sam.ws).await,
+        RoomEvent::Channel { name: Some(name), .. } if name == "Hiking"
+    ));
+    assert_eq!(server.db.moved_room(&hiking.id()).await.unwrap(), None);
+    assert!(server.db.moved_room(&private.id()).await.unwrap().is_some());
+    assert_eq!(server.db.count_private_channels().await.unwrap(), 1); // Books
+    let state = open_channel(&mut kim, &hiking).await;
+    assert_eq!(
+        state
+            .rules_for(&hiking.id(), &admin.public())
+            .unwrap()
+            .version,
+        2
+    );
+
+    // Deleting the channel forgets the rooms it moved away from too.
+    assert!(
+        server
+            .db
+            .delete_channel("Hiking", "example.org")
+            .await
+            .unwrap()
+    );
+    assert_eq!(server.db.moved_room(&private.id()).await.unwrap(), None);
+    assert!(server.db.room(&private.id()).await.unwrap().is_none());
+}
