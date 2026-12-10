@@ -104,16 +104,3 @@ CREATE TABLE room_watches (
     auth     BLOB NOT NULL,
     PRIMARY KEY (room_id, watch)
 );
--- Passes already shown, by a hash of their input.
-CREATE TABLE spent_passes (
-    day  INTEGER NOT NULL,
-    hash BLOB NOT NULL,
-    PRIMARY KEY (day, hash)
-);
--- How many passes each account was given today, to limit them.
-CREATE TABLE pass_counts (
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    day     INTEGER NOT NULL,
-    issued  INTEGER NOT NULL,
-    PRIMARY KEY (user_id, day)
-);

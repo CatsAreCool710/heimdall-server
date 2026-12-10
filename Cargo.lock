@@ -1566,7 +1566,6 @@ dependencies = [
  "openmls_basic_credential",
  "openmls_rust_crypto",
  "openmls_sqlx_storage",
- "openmls_traits",
  "rand 0.8.8",
  "serde",
  "serde_json",

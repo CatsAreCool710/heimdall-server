@@ -3,7 +3,7 @@
 //! same connections are kept in [`crate::rooms`]. Every method runs under
 //! one lock and never awaits.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -127,20 +127,6 @@ impl Hub {
             .collect()
     }
 
-    pub fn name_of(&self, conn: ConnId) -> Option<String> {
-        self.users.get(&conn).map(|u| u.name.clone())
-    }
-
-    /// How many accounts are online right now.
-    pub fn online_count(&self) -> usize {
-        self.names.len()
-    }
-
-    /// Device tokens with a live connection.
-    pub fn connected_devices(&self) -> HashSet<i64> {
-        self.users.values().filter_map(|u| u.device).collect()
-    }
-
     pub fn send(&self, conn: ConnId, msg: &ServerMessage) {
         if let Some(user) = self.users.get(&conn) {
             // A full queue means the client is not keeping up; dropping is
@@ -210,6 +196,29 @@ impl Hub {
             self.send(
                 conn,
                 &ServerMessage::Error {
+                    message: message.to_string(),
+                },
+            );
+            if let Some(user) = self.users.get(&conn) {
+                let _ = user.tx.try_send(Outbound::Close);
+            }
+            self.disconnect(conn);
+        }
+    }
+
+    /// Ends the sessions that logged in with a device token, which was
+    /// just revoked.
+    pub fn kick_device(&mut self, user_id: i64, device: i64, message: &str) {
+        let conns: Vec<ConnId> = self
+            .users
+            .iter()
+            .filter(|(_, u)| u.id == user_id && u.device == Some(device))
+            .map(|(c, _)| *c)
+            .collect();
+        for conn in conns {
+            self.send(
+                conn,
+                &ServerMessage::Notice {
                     message: message.to_string(),
                 },
             );

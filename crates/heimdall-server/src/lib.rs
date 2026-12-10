@@ -55,6 +55,12 @@ pub(crate) const LOGIN_FAILURE_DELAY: Duration = Duration::from_secs(1);
 /// through nginx, whose default `proxy_read_timeout` is 60 seconds.
 const PING_INTERVAL: Duration = Duration::from_secs(25);
 
+/// A client that sends nothing, not even a pong, for this long is gone.
+const IDLE_LIMIT: Duration = Duration::from_secs(90);
+
+/// Connections one account may have at once.
+const MAX_CONNECTIONS: usize = 20;
+
 /// Server settings.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -306,7 +312,7 @@ async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::channel::<Outbound>(CLIENT_QUEUE);
 
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         let mut ping = tokio::time::interval(PING_INTERVAL);
         ping.tick().await; // the first tick is immediate
         loop {
@@ -367,7 +373,7 @@ async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
     let challenge = heimdall_proto::keys::random_challenge();
     let room_conn = {
         let mut rooms = state.rooms.lock().unwrap();
-        let room_conn = rooms.connect(tx.clone(), format!("{name}@{}", state.config.domain));
+        let room_conn = rooms.connect(tx.clone(), address_key(&name, &state.config.domain));
         rooms.send(
             room_conn,
             &RoomEvent::Ready {
@@ -379,26 +385,41 @@ async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
     let mut budget = (rooms::MESSAGES_PER_MINUTE, Instant::now());
     let mut frames = (rooms::FRAMES_PER_SECOND, Instant::now());
 
-    while let Some(Ok(msg)) = stream.next().await {
+    let mut writer_done = false;
+    loop {
+        let msg = tokio::select! {
+            msg = tokio::time::timeout(IDLE_LIMIT, stream.next()) => match msg {
+                Ok(Some(Ok(msg))) => msg,
+                _ => break,
+            },
+            // Kicked (the queue was closed), or the socket broke.
+            _ = &mut writer => {
+                writer_done = true;
+                break;
+            }
+        };
         if !state.hub.lock().unwrap().is_online(conn) {
             break; // the account was disabled
+        }
+        if let Message::Text(_) = &msg {
+            // Every message counts, not just room requests.
+            if budget.1.elapsed() >= Duration::from_secs(60) {
+                budget = (rooms::MESSAGES_PER_MINUTE, Instant::now());
+            }
+            if budget.0 == 0 {
+                state.hub.lock().unwrap().send(
+                    conn,
+                    &ServerMessage::Error {
+                        message: "slow down".into(),
+                    },
+                );
+                continue;
+            }
+            budget.0 -= 1;
         }
         match msg {
             Message::Text(text) => match ClientMessage::from_json(text.as_str()) {
                 Ok(ClientMessage::Room { request }) => {
-                    if budget.1.elapsed() >= Duration::from_secs(60) {
-                        budget = (rooms::MESSAGES_PER_MINUTE, Instant::now());
-                    }
-                    if budget.0 == 0 {
-                        state.rooms.lock().unwrap().send(
-                            room_conn,
-                            &RoomEvent::Error {
-                                message: "slow down".into(),
-                            },
-                        );
-                        continue;
-                    }
-                    budget.0 -= 1;
                     rooms::handle(&state, room_conn, &challenge, request).await
                 }
                 Ok(msg) => {
@@ -438,7 +459,20 @@ async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
     state.rooms.lock().unwrap().disconnect(room_conn);
     state.hub.lock().unwrap().disconnect(conn);
     tracing::info!(conn, user = %name, "disconnected");
-    finish(tx, writer).await
+    if writer_done {
+        // We closed (a kick): let the client answer the close before the
+        // socket goes, or it may lose what was sent just before.
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(Ok(msg)) = stream.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        })
+        .await;
+    } else {
+        finish(tx, writer).await
+    }
 }
 
 /// Closes a connection once what is queued for it is sent.
@@ -632,16 +666,23 @@ async fn handle_inner(
             Err(message) => send(error(&message)),
         },
         ClientMessage::ForgetDevice => {
-            if let Some(id) = device_token {
-                db.revoke_token(id).await?;
-            }
             if let Some(id) = key_device {
                 db.forget_device(id, user_id).await?;
                 send_devices(state, user_id).await?;
             }
-            send(ServerMessage::Notice {
-                message: "This device is logged out.".into(),
-            });
+            match device_token {
+                Some(id) => {
+                    db.revoke_token(id).await?;
+                    state.hub.lock().unwrap().kick_device(
+                        user_id,
+                        id,
+                        "This device is logged out.",
+                    );
+                }
+                None => send(ServerMessage::Notice {
+                    message: "This device is logged out.".into(),
+                }),
+            }
         }
         ClientMessage::Login { .. } | ClientMessage::TokenLogin { .. } => {
             send(error("already logged in"))
@@ -784,9 +825,9 @@ async fn login(
         }
         ClientMessage::TokenLogin { token, device, .. } => {
             let found = match state.db.use_token(&token, TokenKind::Device).await {
-                Ok(Some(found)) => Some((found, None)),
+                Ok(Some(found)) => Some((found, None, true)),
                 Ok(None) => match state.db.use_token(&token, TokenKind::Link).await {
-                    Ok(found) => found.map(|f| (f, device)),
+                    Ok(found) => found.map(|f| (f, device, false)),
                     Err(e) => {
                         tracing::error!("token login: {e:#}");
                         None
@@ -798,10 +839,9 @@ async fn login(
                 }
             };
             match found {
-                Some((found, device)) => {
-                    let existing = device.is_none().then_some(found.token_id);
-                    // A link token used without asking to stay logged in is
-                    // simply used up.
+                Some((found, device, is_device)) => {
+                    // A link token is used up: only a device token stays.
+                    let existing = is_device.then_some(found.token_id);
                     (found.account, device, existing)
                 }
                 None => {
@@ -875,6 +915,13 @@ async fn login(
         }
     };
 
+    let full = state.hub.lock().unwrap().conns_of_id(account.id).len() >= MAX_CONNECTIONS;
+    if full {
+        reject(format!(
+            "this account already has {MAX_CONNECTIONS} connections; close some first"
+        ));
+        return None;
+    }
     let conn = {
         let mut hub = state.hub.lock().unwrap();
         let conn = hub.login(

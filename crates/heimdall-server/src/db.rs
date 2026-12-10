@@ -44,6 +44,9 @@ pub enum PushTo {
 /// Most notes an inbox holds before new ones are turned away.
 pub const MAX_INBOX: usize = 200;
 
+/// Push watches one room may have.
+const MAX_WATCHES_PER_ROOM: i64 = 64;
+
 fn push_target_from(r: &sqlx::sqlite::SqliteRow) -> PushTarget {
     PushTarget {
         to: PushTo::Device(r.get("token_id")),
@@ -562,15 +565,6 @@ impl Db {
         Ok(Some(found))
     }
 
-    /// Revokes a token given the token itself.
-    pub async fn revoke_token_value(&self, token: &str) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM tokens WHERE hash = ?")
-            .bind(token_hash(token))
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
     pub async fn revoke_token(&self, token_id: i64) -> anyhow::Result<()> {
         sqlx::query("DELETE FROM tokens WHERE id = ?")
             .bind(token_id)
@@ -896,6 +890,7 @@ impl Db {
     pub async fn create_channel(
         &self,
         name: &str,
+        domain: &str,
         admin_key: Option<&[u8]>,
     ) -> anyhow::Result<Result<Option<String>, String>> {
         let name = match heimdall_proto::validate_name(name) {
@@ -907,11 +902,19 @@ impl Db {
             handovers: Vec::new(),
             policy: None,
         });
+        let mut tx = self.pool.begin().await?;
         let done = sqlx::query("INSERT OR IGNORE INTO channels (name, state) VALUES (?, ?)")
             .bind(&name)
             .bind(state.map(|s| serde_json::to_string(&s)).transpose()?)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        // Anyone can work out a channel's room before the channel exists;
+        // one made closable then must not stay deletable by its maker.
+        sqlx::query("UPDATE rooms SET closable = 0 WHERE id = ?")
+            .bind(heimdall_proto::channel_room_id(&name, domain))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(Ok((done.rows_affected() == 1).then_some(name)))
     }
 
@@ -1081,13 +1084,6 @@ impl Db {
         Ok(done.rows_affected() > 0)
     }
 
-    /// How many rooms there are, for the admin overview.
-    pub async fn room_count(&self) -> anyhow::Result<i64> {
-        Ok(sqlx::query_scalar("SELECT COUNT(*) FROM rooms")
-            .fetch_one(&self.pool)
-            .await?)
-    }
-
     // --- room push watches ----------------------------------------------
 
     pub async fn watch(
@@ -1097,9 +1093,15 @@ impl Db {
         endpoint: &str,
         p256dh: &[u8],
         auth: &[u8],
-    ) -> anyhow::Result<()> {
-        sqlx::query(
-            "INSERT INTO room_watches (room_id, watch, endpoint, p256dh, auth) VALUES (?, ?, ?, ?, ?)
+    ) -> anyhow::Result<bool> {
+        // Only for a room that exists, and a few per room: a watch costs a
+        // push for every talk turn.
+        let done = sqlx::query(
+            "INSERT INTO room_watches (room_id, watch, endpoint, p256dh, auth)
+             SELECT ?1, ?2, ?3, ?4, ?5
+             WHERE EXISTS (SELECT 1 FROM rooms WHERE id = ?1)
+               AND ((SELECT COUNT(*) FROM room_watches WHERE room_id = ?1) < ?6
+                    OR EXISTS (SELECT 1 FROM room_watches WHERE room_id = ?1 AND watch = ?2))
              ON CONFLICT (room_id, watch) DO UPDATE SET endpoint = excluded.endpoint, p256dh = excluded.p256dh, auth = excluded.auth",
         )
         .bind(room)
@@ -1107,9 +1109,10 @@ impl Db {
         .bind(endpoint)
         .bind(p256dh)
         .bind(auth)
+        .bind(MAX_WATCHES_PER_ROOM)
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(done.rows_affected() > 0)
     }
 
     pub async fn unwatch(&self, room: &str, watch: &str) -> anyhow::Result<()> {
@@ -1154,6 +1157,7 @@ impl Db {
             "DELETE FROM room_commits WHERE created_at < unixepoch() - 30 * 86400",
             "DELETE FROM devices WHERE token_id IS NULL AND last_seen < unixepoch() - 90 * 86400",
             "DELETE FROM inbox WHERE created_at < unixepoch() - 30 * 86400",
+            "DELETE FROM room_watches WHERE room_id NOT IN (SELECT id FROM rooms)",
         ] {
             sqlx::query(sql).execute(&self.pool).await?;
         }
@@ -1318,18 +1322,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_channel_room_made_early_cannot_be_closed() {
+        let db = Db::open_in_memory().await.unwrap();
+        let room = heimdall_proto::channel_room_id("Hiking", "example.org");
+        assert!(db.create_room(&room, &[1; 32], &[1], true).await.unwrap());
+        db.create_channel("Hiking", "example.org", None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!db.delete_room(&room).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn channel_directory_names_nobody() {
         let db = Db::open_in_memory().await.unwrap();
         assert_eq!(
-            db.create_channel(" Hiking ", None).await.unwrap(),
+            db.create_channel(" Hiking ", "example.org", None)
+                .await
+                .unwrap(),
             Ok(Some("Hiking".into()))
         );
         assert_eq!(
-            db.create_channel("hiking", None).await.unwrap(),
+            db.create_channel("hiking", "example.org", None)
+                .await
+                .unwrap(),
             Ok(None),
             "taken"
         );
-        assert!(db.create_channel("a@b", None).await.unwrap().is_err());
+        assert!(
+            db.create_channel("a@b", "example.org", None)
+                .await
+                .unwrap()
+                .is_err()
+        );
         assert_eq!(
             db.find_channel("HIKING").await.unwrap().as_deref(),
             Some("Hiking")

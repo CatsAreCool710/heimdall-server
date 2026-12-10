@@ -299,7 +299,10 @@ async fn login_rules() {
         attempt("Nobody", PASSWORD, PROTOCOL_VERSION).await,
         "wrong username or password"
     ));
-    assert!(is_error(attempt("Kim", PASSWORD, 1).await, "protocol"));
+    assert!(is_error(
+        attempt("Kim", PASSWORD, PROTOCOL_VERSION + 1).await,
+        "protocol"
+    ));
     assert!(is_error(
         attempt("Kim@other.net", PASSWORD, PROTOCOL_VERSION).await,
         "another server"
@@ -1851,6 +1854,17 @@ async fn sleeping_devices_get_encrypted_push() {
     };
     send_room(&mut phone, open).await;
     recv_room(&mut phone).await;
+    // Watches are only kept for rooms that exist.
+    let create = RoomRequest::Create {
+        room: room.id(),
+        group_info: vec![1],
+        closable: false,
+    };
+    send_room(&mut phone, create).await;
+    assert!(matches!(
+        recv_room(&mut phone).await,
+        RoomEvent::Accepted { .. }
+    ));
     let watch = RoomRequest::Watch {
         room: room.id(),
         watch: "watch-1".into(),

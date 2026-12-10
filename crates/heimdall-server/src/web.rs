@@ -827,7 +827,14 @@ async fn forget_device(
         Err(response) => return response,
     };
     let f = match state.db.revoke_device(s.account.id, form.device).await {
-        Ok(true) => Flash::Ok("That device is logged out. If it is connected now, it stays connected until it disconnects.".into()),
+        Ok(true) => {
+            state.hub.lock().unwrap().kick_device(
+                s.account.id,
+                form.device,
+                "This device was logged out from the account page.",
+            );
+            Flash::Ok("That device is logged out.".into())
+        }
         Ok(false) => Flash::Problem("That device was already logged out.".into()),
         Err(e) => return internal(e),
     };
