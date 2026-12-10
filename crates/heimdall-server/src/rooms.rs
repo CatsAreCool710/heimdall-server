@@ -185,7 +185,7 @@ impl Rooms {
         let Some(live) = self.rooms.get(room) else {
             return;
         };
-        let rules = channel.rules_for(room);
+        let rules = server_rules(channel, room);
         let out: Vec<RoomConnId> = live
             .subs
             .values()
@@ -756,7 +756,7 @@ async fn handle_inner(
             let found = db.channel_by_room(&room).await?;
             if let Some((_, channel)) = &found {
                 let account = state.rooms.lock().account(conn);
-                let rules = channel.as_ref().and_then(|c| c.rules_for(&room));
+                let rules = channel.as_ref().and_then(|c| server_rules(c, &room));
                 if rules.is_some_and(|r| !r.allows(&account)) {
                     send(RoomEvent::Banned { room });
                     return Ok(());
@@ -1041,22 +1041,14 @@ async fn handle_inner(
                 });
                 return Ok(());
             };
-            let message = heimdall_proto::moderation::handover_message(&room, &key);
-            let Some(old) = current.admin_key.clone().filter(|old| {
-                key.len() == 32 && heimdall_proto::keys::verify(old, &message, &signature)
-            }) else {
+            // Signed by the current admin key, at the next place in the
+            // channel's chain of handovers.
+            if key.len() != 32 || !current.hand_over(&room, key, signature) {
                 send(RoomEvent::Error {
                     message: "only a channel admin can do that".into(),
                 });
                 return Ok(());
-            };
-            current
-                .handovers
-                .push(heimdall_proto::moderation::Handover {
-                    from: old,
-                    to: key.clone(),
-                    signature,
-                });
+            }
             // Never drop the handover from the key that signed the rules,
             // or they could no longer be checked.
             let signer = current.policy.as_ref().and_then(|p| {
@@ -1068,7 +1060,6 @@ async fn handle_inner(
             let excess = current.handovers.len().saturating_sub(MAX_HANDOVERS);
             let excess = signer.map_or(excess, |i| excess.min(i));
             current.handovers.drain(..excess);
-            current.admin_key = Some(key);
             db.set_channel_state(&name, &current).await?;
             channel_changed(state, &room, current);
         }
@@ -1130,6 +1121,18 @@ async fn is_channel_room(db: &crate::Db, room: &str) -> anyhow::Result<bool> {
     Ok(db.channel_by_room(room).await?.is_some())
 }
 
+/// A channel's rules as the server holds them. It trusts the oldest admin
+/// key it kept: it checked every handover itself as it came
+/// ([`ChannelState::hand_over`]), so the chain from there is its own.
+fn server_rules(c: &ChannelState, room: &str) -> Option<heimdall_proto::moderation::Policy> {
+    let trusted = c
+        .handovers
+        .first()
+        .map(|h| h.from.as_slice())
+        .or(c.admin_key.as_deref())?;
+    c.rules_for(room, trusted)
+}
+
 /// The admin key and the admins' longest turn in a channel's state.
 fn channel_rules(
     room: &str,
@@ -1139,8 +1142,7 @@ fn channel_rules(
         return (None, None);
     };
     // Rules signed before an admin key handover still hold.
-    let limit = c
-        .rules_for(room)
+    let limit = server_rules(c, room)
         .filter(|p| p.talk_limit > 0)
         .map(|p| Duration::from_secs(p.talk_limit.into()));
     (c.admin_key.clone(), limit)

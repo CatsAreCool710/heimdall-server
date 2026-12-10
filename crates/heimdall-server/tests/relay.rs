@@ -1958,16 +1958,24 @@ async fn channels_keep_banned_accounts_out() {
 
     // The ban holds after the admin key is handed on.
     let next = ChannelAdmin::generate();
-    send_room(
-        &mut kim.ws,
-        RoomRequest::SetAdminKey {
-            room: room.clone(),
-            key: next.public(),
-            signature: admin.hand_over(&room, &next),
-        },
-    )
-    .await;
-    recv_room(&mut kim.ws).await;
+    let (_, stored) = server.db.channel_by_room(&room).await.unwrap().unwrap();
+    let place = stored.unwrap().next_handover(&room).unwrap();
+    let handover = RoomRequest::SetAdminKey {
+        room: room.clone(),
+        key: next.public(),
+        signature: admin.hand_over(&room, &place, &next),
+    };
+    send_room(&mut kim.ws, handover.clone()).await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::ChannelChanged { .. }
+    ));
+    // The same handover again is for a place in the chain already taken.
+    send_room(&mut kim.ws, handover).await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::Error { .. }
+    ));
     let open = ana.open_request(&channel, None);
     send_room(&mut ana.ws, open).await;
     assert_eq!(

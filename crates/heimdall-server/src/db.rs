@@ -1277,10 +1277,17 @@ impl Db {
             .await?;
         Ok(row.map(|row| {
             let state: Option<String> = row.get("state");
-            (
-                row.get("name"),
-                state.and_then(|s| serde_json::from_str(&s).ok()),
-            )
+            let name: String = row.get("name");
+            // Kept in an older form, or damaged: the channel is treated as
+            // having no admins rather than failing every request for it.
+            let state = state.and_then(|s| match serde_json::from_str(&s) {
+                Ok(state) => Some(state),
+                Err(e) => {
+                    tracing::warn!(channel = %name, "unreadable channel state, taken as none: {e}");
+                    None
+                }
+            });
+            (name, state)
         }))
     }
 
@@ -1871,6 +1878,25 @@ mod tests {
         assert_eq!(kept.len() as u64, MAX_FETCH_COMMITS);
         assert_eq!(kept[0].0, total - MAX_FETCH_COMMITS, "the oldest go");
         assert_eq!(kept.last().unwrap().0, total - 1);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_channel_state_counts_as_none() {
+        let db = Db::open_in_memory().await.unwrap();
+        db.create_channel("hiking", "example.org", Some(&[1; 32]), None)
+            .await
+            .unwrap()
+            .unwrap();
+        // An admin key handover in the old form, without its place.
+        sqlx::query("UPDATE channels SET state = ? WHERE name = 'hiking'")
+            .bind(r#"{"admin_key":"AQ","handovers":[{"from":"AQ","to":"Ag","signature":"Aw"}]}"#)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let room = heimdall_proto::channel_room_id("hiking", "example.org");
+        let (name, state) = db.channel_by_room(&room).await.unwrap().unwrap();
+        assert_eq!(name, "hiking");
+        assert_eq!(state, None);
     }
 
     #[tokio::test]
