@@ -94,6 +94,10 @@ struct LiveRoom {
     recording: Option<Recording>,
     /// A channel moved away from this room: it is kept only to say where.
     moved: bool,
+    /// The epoch of the welcome message copies members sent lately, and
+    /// whose accounts sent one: one copy each per epoch. In memory only,
+    /// never stored.
+    welcome_from: Option<(u64, Vec<i64>)>,
 }
 
 /// Live state of all room connections.
@@ -403,6 +407,28 @@ impl Rooms {
         live.retention = Retention::NONE;
         live.recording = None;
         self.broadcast(room, None, event);
+    }
+
+    /// Whether account `user_id` may add a copy of the room's welcome
+    /// message sealed in `epoch`: each account one per epoch, so a single
+    /// account cannot fill every place kept for copies.
+    pub fn may_add_welcome(&self, room: &str, epoch: u64, user_id: i64) -> bool {
+        self.rooms
+            .get(room)
+            .and_then(|l| l.welcome_from.as_ref())
+            .is_none_or(|(e, from)| *e != epoch || !from.contains(&user_id))
+    }
+
+    /// Account `user_id` added a copy of the room's welcome message sealed
+    /// in `epoch`.
+    pub fn added_welcome(&mut self, room: &str, epoch: u64, user_id: i64) {
+        let Some(live) = self.rooms.get_mut(room) else {
+            return;
+        };
+        match &mut live.welcome_from {
+            Some((e, from)) if *e == epoch => from.push(user_id),
+            other => *other = Some((epoch, vec![user_id])),
+        }
     }
 
     /// A channel's admin key and longest turn, as the database has them.
@@ -808,6 +834,18 @@ async fn handle_inner(
                 Ok(name) => name,
                 Err(message) => return Ok(send(RoomEvent::Error { message })),
             };
+            let name = match heimdall_proto::validate_name(&name) {
+                Ok(name) => name,
+                Err(e) => {
+                    return Ok(send(RoomEvent::Error {
+                        message: format!("bad channel name: {e}"),
+                    }));
+                }
+            };
+            // The same lock as Open, so nobody opens the room under what
+            // was there before while the channel takes it.
+            let room = heimdall_proto::channel_room_id(&name, &state.config.domain);
+            let _writing = state.room_locks.lock(&room).await;
             match db
                 .create_channel(
                     &name,
@@ -817,11 +855,21 @@ async fn handle_inner(
                 )
                 .await?
             {
-                Ok(Some(stored)) => send(RoomEvent::Channel {
-                    query,
-                    name: Some(stored),
-                    created: true,
-                }),
+                Ok(Some(made)) => {
+                    // The room was someone else's (an invite-only channel
+                    // made there first, or one renamed away from it): its
+                    // group is gone, and whoever has it open still holds
+                    // that channel's admin key and history setting. They
+                    // open it again, under this channel's rules.
+                    if made.took_over {
+                        state.rooms.lock().closed(&room);
+                    }
+                    send(RoomEvent::Channel {
+                        query,
+                        name: Some(made.name),
+                        created: true,
+                    })
+                }
                 Ok(None) => send(RoomEvent::Channel {
                     query,
                     name: None,
@@ -877,9 +925,20 @@ async fn handle_inner(
                 }));
             }
             let _writing = state.room_locks.lock(&room).await;
-            if !is_channel_room(db, &room).await? {
+            let Some((_, channel)) = db.channel_by_room(&room).await? else {
                 return Ok(send(RoomEvent::Error {
                     message: "only a channel has a welcome message".into(),
+                }));
+            };
+            // The admins' signed rules pin the message by its hash; with
+            // none pinned there is nothing to keep, whoever sends it.
+            let pinned = channel
+                .as_ref()
+                .and_then(|c| server_rules(c, &room))
+                .and_then(|p| p.welcome);
+            if pinned.is_none() {
+                return Ok(send(RoomEvent::Error {
+                    message: "this channel's rules have no welcome message".into(),
                 }));
             }
             if db.room(&room).await?.map(|(_, e, _)| e) != Some(epoch) {
@@ -887,17 +946,27 @@ async fn handle_inner(
                     message: "the group has moved on".into(),
                 }));
             }
-            // Any member may seal the message again for a newer epoch, as
-            // the group changes; only an admin may change it within one.
-            let newer = db.welcome(&room).await?.is_none_or(|(e, _)| e < epoch);
+            // Members seal the message again for each new epoch, as the
+            // group changes. The server cannot read a copy to check it
+            // against the pinned hash, so it does not keep only the first:
+            // anyone who can open the channel could send a wrong one first,
+            // and the real one would never be kept. It keeps a few, one per
+            // account, and devices take the one that matches. An admin's
+            // signed copy is a new message and replaces them all.
             let by_admin =
-                || admin.is_some_and(|sig| is_admin(state, challenge, &room, "welcome", &sig));
-            if !newer && !by_admin() {
-                // Another member sealed it for this epoch first: usual,
-                // and nothing to say.
+                admin.is_some_and(|sig| is_admin(state, challenge, &room, "welcome", &sig));
+            if !by_admin && !state.rooms.lock().may_add_welcome(&room, epoch, user_id) {
+                // This account sent one for this epoch already.
                 return Ok(());
             }
-            db.set_welcome(&room, epoch, &data).await?;
+            if !db.add_welcome(&room, epoch, &data, by_admin).await? {
+                // As many as are kept, or the same again: usual, and
+                // nothing to say.
+                return Ok(());
+            }
+            if !by_admin {
+                state.rooms.lock().added_welcome(&room, epoch, user_id);
+            }
             state.rooms.lock().broadcast_all(
                 &room,
                 &RoomEvent::Welcome {
@@ -1014,8 +1083,15 @@ async fn handle_inner(
                 retention,
                 last,
             });
-            if is_channel && let Some((epoch, data)) = db.welcome(&room).await? {
-                send(RoomEvent::Welcome { room, epoch, data });
+            if is_channel {
+                // Every copy kept: the device takes the one the rules pin.
+                for (epoch, data) in db.welcomes(&room).await? {
+                    send(RoomEvent::Welcome {
+                        room: room.clone(),
+                        epoch,
+                        data,
+                    });
+                }
             } else if let Some((new_room, epoch, data)) = moved {
                 send(RoomEvent::Moved {
                     room,
@@ -1452,7 +1528,14 @@ async fn handle_inner(
                 && db.room(&room).await?.is_some()
                 && state.throttle.store(user_id, data.len());
             let seq = if keep {
-                let seq = db.store_text(&room, owner.as_deref(), at, &data).await?;
+                // The room lock is not held for a message, so the channel
+                // may have moved away since it was checked: then it is not
+                // kept there, nor sent on.
+                let Some(seq) = db.store_text(&room, owner.as_deref(), at, &data).await? else {
+                    return Ok(send(RoomEvent::Error {
+                        message: "the channel moved away from this room".into(),
+                    }));
+                };
                 db.prune_room(&room, retention, at).await?;
                 seq
             } else {
@@ -1681,7 +1764,7 @@ async fn handle_inner(
                 handovers: Vec::new(),
                 policy: Some(policy),
             };
-            let came_back = match db
+            let took_over = match db
                 .move_channel(&crate::db::ChannelMove {
                     room: &room,
                     new_room: &new_room,
@@ -1692,14 +1775,15 @@ async fn handle_inner(
                 })
                 .await?
             {
-                Ok(came_back) => came_back,
+                Ok(took_over) => took_over,
                 Err(message) => return Ok(send(RoomEvent::Error { message })),
             };
             {
                 let mut rooms = state.rooms.lock();
-                // Anyone still in the room it comes back to had it as a
-                // moved room: they open it again as the channel's.
-                if came_back {
+                // Anyone still in the room it takes over had it as a moved
+                // room, or as someone else's: they open it again as the
+                // channel's.
+                if took_over {
                     rooms.closed(&new_room);
                 }
                 rooms.channel_moved(

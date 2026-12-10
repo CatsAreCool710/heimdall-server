@@ -67,6 +67,24 @@ pub const MAX_CHANNELS_PER_ACCOUNT: i64 = 100;
 /// 256 KiB, and a room stays until it is closed.
 pub const MAX_ROOMS_PER_DAY: i64 = 100;
 
+/// Moves to or from a public name one channel may make in
+/// [`NAME_MOVE_DAYS`] days. A move away from a name can keep that name
+/// from being taken for [`heimdall_proto::MOVED_ROOM_DAYS`], so without a
+/// limit moves could be used to hold one name after another. Moves from
+/// one invite-only room to another (to shut out someone banned) hold no
+/// name and are not counted.
+pub const MAX_NAME_MOVES: i64 = 5;
+
+/// The days [`MAX_NAME_MOVES`] is counted over, from a channel's first
+/// counted move.
+pub const NAME_MOVE_DAYS: i64 = 30;
+
+/// Copies of a channel's welcome message kept for one epoch. The server
+/// cannot read them to tell which one the rules pin, so it keeps a few
+/// from different members rather than only the first, which anyone in
+/// the room could send to shut out the real one.
+pub const MAX_WELCOME_COPIES: i64 = 3;
+
 fn push_target_from(r: &sqlx::sqlite::SqliteRow) -> PushTarget {
     PushTarget {
         to: PushTo::Device(r.get("token_id")),
@@ -188,6 +206,18 @@ fn new_channel_state(admin_key: &[u8]) -> ChannelState {
     }
 }
 
+/// A channel put in the directory by [`Db::create_channel`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewChannel {
+    /// Its name as stored.
+    pub name: String,
+    /// Its room was in use, by an invite-only channel made there first or
+    /// as a room a channel was renamed away from, and was taken back: its
+    /// group and everything stored for it are gone, so whoever has it open
+    /// must open it again.
+    pub took_over: bool,
+}
+
 /// A channel's move to a new room, as [`Db::move_channel`] makes it.
 pub struct ChannelMove<'a> {
     /// The room it is in now.
@@ -233,6 +263,29 @@ async fn forget_room(conn: &mut sqlx::SqliteConnection, room: &str) -> anyhow::R
         sqlx::query(sql).bind(room).execute(&mut *conn).await?;
     }
     Ok(())
+}
+
+/// Takes the room a public channel's name gives back from an invite-only
+/// channel made there first, within `tx`. Anyone can work out the room
+/// from the name, so someone may have made it an invite-only channel of
+/// their own to hold its rules. That channel goes, and so does everything
+/// kept for the room under it: its group (made under the other channel's
+/// rules), history and history setting, welcome message and push watches.
+/// True if there was one.
+async fn take_back_name_room(
+    conn: &mut sqlx::SqliteConnection,
+    room: &str,
+) -> anyhow::Result<bool> {
+    let squatted = sqlx::query("DELETE FROM channels WHERE room_id = ? AND name IS NULL")
+        .bind(room)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected()
+        > 0;
+    if squatted {
+        forget_room(conn, room).await?;
+    }
+    Ok(squatted)
 }
 
 /// Counts a channel made by account `user_id`, within `tx`: `Err` (with
@@ -355,6 +408,18 @@ impl Db {
             .run(&self.pool)
             .await
             .context("updating the database schema (is the server older than the database?)")
+    }
+
+    /// Begins a transaction that reads before it writes. IMMEDIATE takes
+    /// the write lock at the start, waiting the busy timeout for it if
+    /// another connection holds it. A plain (deferred) transaction would
+    /// read first and only then ask for the lock, and in WAL mode it fails
+    /// at once with SQLITE_BUSY if another connection wrote in between:
+    /// waiting cannot help, since what it read may be out of date.
+    /// Transactions whose first statement writes take the lock there and
+    /// have no such trouble, so they begin plainly.
+    async fn begin_write(&self) -> anyhow::Result<sqlx::Transaction<'static, sqlx::Sqlite>> {
+        Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
     }
 
     /// Creates an ordinary, active account.
@@ -1308,7 +1373,7 @@ impl Db {
         Ok(())
     }
 
-    /// Puts a channel in the directory. `Ok(Some(name))` if it is new,
+    /// Puts a channel in the directory. `Ok(Some(..))` if it is new,
     /// `Ok(None)` if the name was taken, `Err` if it is no good or account
     /// `by` has made as many as it may. `by` is None for the server's own
     /// commands, which have no limit.
@@ -1318,42 +1383,41 @@ impl Db {
         domain: &str,
         admin_key: Option<&[u8]>,
         by: Option<i64>,
-    ) -> anyhow::Result<Result<Option<String>, String>> {
+    ) -> anyhow::Result<Result<Option<NewChannel>, String>> {
         let name = match heimdall_proto::validate_name(name) {
             Ok(name) => name,
             Err(e) => return Ok(Err(format!("bad channel name: {e}"))),
         };
         let state = admin_key.map(new_channel_state);
         let room = heimdall_proto::channel_room_id(&name, domain);
-        let mut tx = self.pool.begin().await?;
-        // A channel that had the name moved away lately: its old room still
-        // says where it went, to members who were away.
-        let moved: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM moved_rooms WHERE room = ?)")
+        let mut tx = self.begin_write().await?;
+        let mut took_over = false;
+        // A channel that had the name moved away lately. Made invite-only,
+        // its old room keeps the name, to tell members who were away where
+        // it went. Renamed to another public name, it does not: members
+        // who were away still have the old room, but the name is free, or
+        // renames could hold any number of names (see `move_channel`).
+        let holds: Option<bool> =
+            sqlx::query_scalar("SELECT holds_name FROM moved_rooms WHERE room = ?")
                 .bind(&room)
-                .fetch_one(&mut *tx)
+                .fetch_optional(&mut *tx)
                 .await?;
-        if moved {
-            return Ok(Err(format!(
-                "a channel called that moved away lately; the name is free again {} days after",
-                heimdall_proto::MOVED_ROOM_DAYS
-            )));
+        match holds {
+            Some(true) => {
+                return Ok(Err(format!(
+                    "a channel called that moved away lately; the name is free again {} days after",
+                    heimdall_proto::MOVED_ROOM_DAYS
+                )));
+            }
+            Some(false) => {
+                forget_room(&mut tx, &room).await?;
+                took_over = true;
+            }
+            None => {}
         }
-        // Anyone can work out a channel's room from its name, so someone
-        // may have made an invite-only channel of it first, to hold its
-        // rules. The named channel takes the room back.
-        let squatted = sqlx::query("DELETE FROM channels WHERE room_id = ? AND name IS NULL")
-            .bind(&room)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected()
-            > 0;
-        if squatted {
-            sqlx::query("DELETE FROM room_welcome WHERE room = ?")
-                .bind(&room)
-                .execute(&mut *tx)
-                .await?;
-        }
+        // The named channel takes its room back from an invite-only one
+        // made there first.
+        took_over |= take_back_name_room(&mut tx, &room).await?;
         let done =
             sqlx::query("INSERT OR IGNORE INTO channels (name, state, room_id) VALUES (?, ?, ?)")
                 .bind(&name)
@@ -1376,7 +1440,7 @@ impl Db {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        Ok(Ok(Some(name)))
+        Ok(Ok(Some(NewChannel { name, took_over })))
     }
 
     /// Makes `room` an invite-only channel with `admin_key`: a channel with
@@ -1614,30 +1678,53 @@ impl Db {
 
     // --- welcome messages -----------------------------------------------
 
-    /// A channel's stored welcome message: the epoch it is sealed in, and
-    /// the sealed bytes.
-    pub async fn welcome(&self, room: &str) -> anyhow::Result<Option<(u64, Vec<u8>)>> {
-        let row: Option<(i64, Vec<u8>)> =
-            sqlx::query_as("SELECT epoch, data FROM room_welcome WHERE room = ?")
+    /// A channel's stored copies of its welcome message, oldest first:
+    /// the epoch each is sealed in, and the sealed bytes.
+    pub async fn welcomes(&self, room: &str) -> anyhow::Result<Vec<(u64, Vec<u8>)>> {
+        let rows: Vec<(i64, Vec<u8>)> =
+            sqlx::query_as("SELECT epoch, data FROM room_welcome WHERE room = ? ORDER BY id")
                 .bind(room)
-                .fetch_optional(&self.pool)
+                .fetch_all(&self.pool)
                 .await?;
-        Ok(row.map(|(epoch, data)| (epoch as u64, data)))
+        Ok(rows
+            .into_iter()
+            .map(|(epoch, data)| (epoch as u64, data))
+            .collect())
     }
 
-    /// Keeps `data` as the room's welcome message, sealed in `epoch`,
-    /// in place of any other.
-    pub async fn set_welcome(&self, room: &str, epoch: u64, data: &[u8]) -> anyhow::Result<()> {
-        sqlx::query(
-            "INSERT INTO room_welcome (room, epoch, data) VALUES (?, ?, ?)
-             ON CONFLICT (room) DO UPDATE SET epoch = excluded.epoch, data = excluded.data",
+    /// Keeps `data`, sealed in `epoch`, as a copy of the room's welcome
+    /// message; copies sealed in an older epoch go. With `admin` (an
+    /// admin's new message) it takes the place of every other copy.
+    /// Otherwise it is one more, kept only if the room has fewer than
+    /// [`MAX_WELCOME_COPIES`] and not the same bytes already. Whether it
+    /// was kept.
+    pub async fn add_welcome(
+        &self,
+        room: &str,
+        epoch: u64,
+        data: &[u8],
+        admin: bool,
+    ) -> anyhow::Result<bool> {
+        let mut tx = self.begin_write().await?;
+        sqlx::query("DELETE FROM room_welcome WHERE room = ? AND (epoch < ? OR ?)")
+            .bind(room)
+            .bind(epoch as i64)
+            .bind(admin)
+            .execute(&mut *tx)
+            .await?;
+        let done = sqlx::query(
+            "INSERT INTO room_welcome (room, epoch, data) SELECT ?1, ?2, ?3
+              WHERE (SELECT COUNT(*) FROM room_welcome WHERE room = ?1) < ?4
+                AND NOT EXISTS (SELECT 1 FROM room_welcome WHERE room = ?1 AND data = ?3)",
         )
         .bind(room)
         .bind(epoch as i64)
         .bind(data)
-        .execute(&self.pool)
+        .bind(MAX_WELCOME_COPIES)
+        .execute(&mut *tx)
         .await?;
-        Ok(())
+        tx.commit().await?;
+        Ok(done.rows_affected() > 0)
     }
 
     /// Forgets a room's welcome message.
@@ -1714,25 +1801,51 @@ impl Db {
     /// the channel takes the new room, name (none for invite-only) and
     /// state, and the old room is kept only to say where it went, with its
     /// stored history, welcome message and push watches gone. `Ok(Err)`
-    /// says why not. `Ok(Ok(true))` if the new room was one this channel
-    /// had moved away from before, now forgotten so it can come back.
+    /// says why not. `Ok(Ok(true))` if the new room was in use and was
+    /// taken over (a room this channel or another moved away from, or one
+    /// a public name gives that others used first), so whoever has it
+    /// open must open it again.
+    ///
+    /// Whether the old room keeps its name from being taken: only when a
+    /// public channel is made invite-only. Members who were away open the
+    /// name's room, and must find the note there saying where the channel
+    /// went, not a stranger's channel with the name. A rename from one
+    /// public name to another does not hold the old name: anyone may make a
+    /// channel with it, which forgets the note (members still in the old
+    /// room are told it closed). Otherwise one admin could hold a name per
+    /// rename. A move from one invite-only room to another, as when shutting
+    /// out someone banned, has no name to hold.
+    ///
+    /// Moves to or from a public name are counted, at most
+    /// [`MAX_NAME_MOVES`] per channel in [`NAME_MOVE_DAYS`], so names
+    /// cannot be churned through by moving back and forth. Moves between
+    /// invite-only rooms are not, so banning is never held up.
     pub async fn move_channel(&self, m: &ChannelMove<'_>) -> anyhow::Result<Result<bool, String>> {
-        let mut tx = self.pool.begin().await?;
-        let mut came_back = false;
-        let moved: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM moved_rooms WHERE room = ?)")
-                .bind(m.new_room)
-                .fetch_one(&mut *tx)
+        let mut tx = self.begin_write().await?;
+        let old_name: Option<Option<String>> =
+            sqlx::query_scalar("SELECT name FROM channels WHERE room_id = ?")
+                .bind(m.room)
+                .fetch_optional(&mut *tx)
                 .await?;
-        if moved {
-            // Only a channel going public again, back to its own name's
-            // room, may take a room it moved away from. Another channel's
-            // keeps the name until it is forgotten.
+        let Some(old_name) = old_name else {
+            return Ok(Err("that is not a channel".into()));
+        };
+        let mut took_over = false;
+        let holds: Option<bool> =
+            sqlx::query_scalar("SELECT holds_name FROM moved_rooms WHERE room = ?")
+                .bind(m.new_room)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if let Some(holds) = holds {
+            // Only a channel going public may take a room a channel moved
+            // away from: its own, back to its name, or one whose name is
+            // not held. Another channel's held name stays held until it is
+            // forgotten.
             let own = moved_from(&mut tx, m.room)
                 .await?
                 .iter()
                 .any(|r| r == m.new_room);
-            if !(own && m.name.is_some()) {
+            if m.name.is_none() || (holds && !own) {
                 return Ok(Err(if m.name.is_some() {
                     format!(
                         "a channel called that moved away lately; the name is free again {} days after",
@@ -1743,7 +1856,27 @@ impl Db {
                 }));
             }
             forget_room(&mut tx, m.new_room).await?;
-            came_back = true;
+            took_over = true;
+        }
+        if m.name.is_some() {
+            // As for a channel made with the name: an invite-only channel
+            // made in its room first gives it back.
+            took_over |= take_back_name_room(&mut tx, m.new_room).await?;
+            // So does a group started there that no channel owns: anyone
+            // who knows the name can start one. The channel's members start
+            // the room's group afresh as they follow the move, so whoever
+            // started it is not left a member of it.
+            let unowned: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM rooms WHERE id = ?1)
+                    AND NOT EXISTS (SELECT 1 FROM channels WHERE room_id = ?1)",
+            )
+            .bind(m.new_room)
+            .fetch_one(&mut *tx)
+            .await?;
+            if unowned {
+                forget_room(&mut tx, m.new_room).await?;
+                took_over = true;
+            }
         }
         let used: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM rooms WHERE id = ?1)
@@ -1767,33 +1900,50 @@ impl Db {
                 return Ok(Err("another channel has that name".into()));
             }
         }
+        if old_name.is_some() || m.name.is_some() {
+            // A fixed window from the first counted move: the count starts
+            // again once it is over.
+            let counted = sqlx::query(
+                "UPDATE channels SET
+                    moves_made = CASE WHEN moves_since > unixepoch() - ?2 THEN moves_made + 1 ELSE 1 END,
+                    moves_since = CASE WHEN moves_since > unixepoch() - ?2 THEN moves_since ELSE unixepoch() END
+                  WHERE room_id = ?1 AND (moves_since <= unixepoch() - ?2 OR moves_made < ?3)",
+            )
+            .bind(m.room)
+            .bind(NAME_MOVE_DAYS * 86400)
+            .bind(MAX_NAME_MOVES)
+            .execute(&mut *tx)
+            .await?;
+            if counted.rows_affected() == 0 {
+                return Ok(Err(format!(
+                    "this channel has moved to or from a public name {MAX_NAME_MOVES} times in {NAME_MOVE_DAYS} days, as many as it may; try again later"
+                )));
+            }
+        }
         // One statement, so a commit cannot slip in between checking the
         // epoch and keeping the note sealed in it.
         let kept = sqlx::query(
-            "INSERT INTO moved_rooms (room, new_room, epoch, data, moved_at)
-             SELECT ?1, ?2, ?3, ?4, unixepoch()
+            "INSERT INTO moved_rooms (room, new_room, epoch, data, moved_at, holds_name)
+             SELECT ?1, ?2, ?3, ?4, unixepoch(), ?5
               WHERE EXISTS (SELECT 1 FROM rooms WHERE id = ?1 AND epoch = ?3)",
         )
         .bind(m.room)
         .bind(m.new_room)
         .bind(m.epoch as i64)
         .bind(m.data)
+        .bind(old_name.is_some() && m.name.is_none())
         .execute(&mut *tx)
         .await?;
         if kept.rows_affected() == 0 {
             return Ok(Err("the group has moved on".into()));
         }
-        let done =
-            sqlx::query("UPDATE channels SET room_id = ?, name = ?, state = ? WHERE room_id = ?")
-                .bind(m.new_room)
-                .bind(m.name)
-                .bind(serde_json::to_string(m.state)?)
-                .bind(m.room)
-                .execute(&mut *tx)
-                .await?;
-        if done.rows_affected() == 0 {
-            return Ok(Err("that is not a channel".into()));
-        }
+        sqlx::query("UPDATE channels SET room_id = ?, name = ?, state = ? WHERE room_id = ?")
+            .bind(m.new_room)
+            .bind(m.name)
+            .bind(serde_json::to_string(m.state)?)
+            .bind(m.room)
+            .execute(&mut *tx)
+            .await?;
         // The channel's history does not move with it, and the welcome
         // message is sealed with the old room's keys.
         for sql in [
@@ -1805,13 +1955,13 @@ impl Db {
             sqlx::query(sql).bind(m.room).execute(&mut *tx).await?;
         }
         tx.commit().await?;
-        Ok(Ok(came_back))
+        Ok(Ok(took_over))
     }
 
     /// Forgets the rooms channels moved away from before `before` (a Unix
     /// time): their groups, commits and notes. Returns how many.
     pub async fn sweep_moved_rooms(&self, before: i64) -> anyhow::Result<usize> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let rooms: Vec<String> =
             sqlx::query_scalar("SELECT room FROM moved_rooms WHERE moved_at < ?")
                 .bind(before)
@@ -2195,7 +2345,10 @@ mod tests {
             db.create_channel(" Hiking ", "example.org", None, None)
                 .await
                 .unwrap(),
-            Ok(Some("Hiking".into()))
+            Ok(Some(NewChannel {
+                name: "Hiking".into(),
+                took_over: false
+            }))
         );
         assert_eq!(
             db.create_channel("hiking", "example.org", None, None)
@@ -2596,7 +2749,8 @@ mod tests {
         for i in 0..MAX_CHANNELS_PER_ACCOUNT {
             let name = format!("Channel{i}");
             let made = db.create_channel(&name, "example.org", None, Some(kim.id));
-            assert_eq!(made.await.unwrap(), Ok(Some(name)));
+            let made = made.await.unwrap().unwrap().unwrap();
+            assert_eq!(made.name, name);
         }
         let one_more = db.create_channel("OneMore", "example.org", None, Some(kim.id));
         assert!(one_more.await.unwrap().is_err());
@@ -2663,5 +2817,199 @@ mod tests {
         );
         // Logging in with the password again may.
         assert!(claim(Some(laptop), true).await.unwrap());
+    }
+
+    /// Moves the channel in `from` to `to`, with `name` for a public one.
+    async fn try_move(
+        db: &Db,
+        from: &str,
+        to: &str,
+        name: Option<&str>,
+        state: &ChannelState,
+    ) -> Result<bool, String> {
+        db.move_channel(&ChannelMove {
+            room: from,
+            new_room: to,
+            name,
+            state,
+            epoch: 0,
+            data: b"note",
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn moves_hold_a_name_only_when_made_invite_only_and_are_counted() {
+        let db = Db::open_in_memory().await.unwrap();
+        let state = new_channel_state(&[1; 32]);
+        let room = |name: &str| heimdall_proto::channel_room_id(name, "example.org");
+        let group = |id: String| {
+            let db = db.clone();
+            async move {
+                assert_eq!(
+                    db.create_room(&id, &[1], &[1], false, None).await.unwrap(),
+                    Ok(true)
+                );
+            }
+        };
+        let made = db
+            .create_channel("A", "example.org", Some(&[1; 32]), None)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!made.took_over);
+        group(room("A")).await;
+
+        // Renamed: the old name is free for anyone at once, and taking it
+        // forgets the note there.
+        let (a, b) = (room("A"), room("B"));
+        assert_eq!(try_move(&db, &a, &b, Some("B"), &state).await, Ok(false));
+        // A message on its way as the channel moved is not kept there.
+        assert_eq!(db.store_text(&a, None, 1, b"late").await.unwrap(), None);
+        assert!(db.rooms_with_items().await.unwrap().is_empty());
+        let made = db
+            .create_channel("a", "example.org", None, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(made.took_over, "the old room was in use");
+        assert_eq!(db.moved_room(&a).await.unwrap(), None);
+        assert_eq!(db.room(&a).await.unwrap(), None, "its group is gone");
+
+        // Made invite-only: the old name is held, for members who were
+        // away to find where it went.
+        group(b.clone()).await;
+        assert_eq!(try_move(&db, &b, "p0", None, &state).await, Ok(false));
+        let refused = db.create_channel("B", "example.org", None, None).await;
+        assert!(refused.unwrap().unwrap_err().contains("moved away"));
+
+        // Moves between invite-only rooms (as when banning) are never
+        // counted.
+        for i in 0..2 * MAX_NAME_MOVES {
+            group(format!("p{i}")).await;
+            let (from, to) = (format!("p{i}"), format!("p{}", i + 1));
+            let moved = try_move(&db, &from, &to, None, &state).await;
+            assert_eq!(moved, Ok(false), "move {i}");
+        }
+        // Moves to or from a name are: two so far, three more may go.
+        let mut at = format!("p{}", 2 * MAX_NAME_MOVES);
+        for (i, to) in ["C", "q1", "D", "q2"].into_iter().enumerate() {
+            group(at.clone()).await;
+            let (to_room, name) = if to.starts_with('q') {
+                (to.to_string(), None)
+            } else {
+                (room(to), Some(to))
+            };
+            let moved = try_move(&db, &at, &to_room, name, &state).await;
+            if i < 3 {
+                assert_eq!(moved, Ok(false), "move to {to}");
+                at = to_room;
+            } else {
+                assert!(moved.unwrap_err().contains("public name"), "move to {to}");
+            }
+        }
+        // Once the days are over, it may move again.
+        sqlx::query("UPDATE channels SET moves_since = moves_since - ? WHERE room_id = ?")
+            .bind(NAME_MOVE_DAYS * 86400)
+            .bind(&at)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let moved = try_move(&db, &at, "q2", None, &state).await;
+        assert_eq!(moved, Ok(false));
+    }
+
+    #[tokio::test]
+    async fn going_public_takes_the_names_room_back() {
+        let db = Db::open_in_memory().await.unwrap();
+        let kim = db.create_user("Kim", "kim password").await.unwrap();
+        let state = new_channel_state(&[1; 32]);
+        let room = |name: &str| heimdall_proto::channel_room_id(name, "example.org");
+        for private in ["p0", "p1"] {
+            db.create_private_channel(private, &[1; 32], kim.id)
+                .await
+                .unwrap()
+                .unwrap();
+            db.create_room(private, &[1], &[1], false, None)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        // Someone made the name's room an invite-only channel first, with a
+        // group, history and a welcome message.
+        let e = room("E");
+        assert_eq!(
+            db.create_private_channel(&e, &[2; 32], kim.id)
+                .await
+                .unwrap(),
+            Ok(true)
+        );
+        db.create_room(&e, &[1], &[1], false, None)
+            .await
+            .unwrap()
+            .unwrap();
+        db.store_text(&e, None, 1, b"theirs").await.unwrap();
+        db.add_welcome(&e, 0, b"theirs", false).await.unwrap();
+        let moved = try_move(&db, "p0", &e, Some("E"), &state).await;
+        assert_eq!(moved, Ok(true), "taken over");
+        let (name, now) = db.channel_by_room(&e).await.unwrap().unwrap();
+        assert_eq!(name.as_deref(), Some("E"));
+        assert_eq!(now.unwrap().admin_key, Some(vec![1; 32]));
+        assert_eq!(db.room(&e).await.unwrap(), None);
+        assert!(db.rooms_with_items().await.unwrap().is_empty());
+        assert!(db.welcomes(&e).await.unwrap().is_empty());
+        assert_eq!(db.count_private_channels().await.unwrap(), 1);
+
+        // Or started a group there, with no channel: it is started over.
+        let f = room("F");
+        db.create_room(&f, &[1], &[1], true, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let moved = try_move(&db, "p1", &f, Some("F"), &state).await;
+        assert_eq!(moved, Ok(true));
+        assert_eq!(db.room(&f).await.unwrap(), None);
+        // A group in a room another channel has is not taken over.
+        db.create_room(&f, &[1], &[1], false, None)
+            .await
+            .unwrap()
+            .unwrap();
+        db.create_channel("G", "example.org", None, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        db.create_room(&room("G"), &[1], &[1], false, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let moved = try_move(&db, &f, &room("G"), Some("G"), &state).await;
+        assert!(moved.is_err());
+        assert!(db.room(&room("G")).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn transactions_that_read_first_do_not_fail_when_busy() {
+        // Many connections making channels at once: each reads before it
+        // writes, which in a deferred transaction can fail outright.
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_with(&dir.path().join("heimdall.db"), 8)
+            .await
+            .unwrap();
+        let made = futures_util::future::join_all((0..64).map(|i| {
+            let db = db.clone();
+            async move {
+                db.create_channel(&format!("C{i}"), "example.org", None, None)
+                    .await
+            }
+        }))
+        .await;
+        for made in made {
+            assert!(made.unwrap().unwrap().is_some());
+        }
+        assert_eq!(db.list_channels().await.unwrap().len(), 64);
     }
 }

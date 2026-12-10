@@ -813,12 +813,16 @@ fn shown_code(response: &Response, client: &OAuthClient) -> Option<Response> {
             p class="hint" { "It works once, within ten minutes." }
         },
         None if pairs.get("error").is_some_and(|e| e == "access_denied") => {
-            html! { p role="status" class="notice done" { "You did not allow " (client.name) " in." } }
+            // Neither done nor a problem: the person chose not to.
+            html! { p role="status" class="notice" { (web::icon("i")) span { "You did not allow " (client.name) " in." } } }
         }
         None => html! {
             p role="alert" class="notice problem" {
-                (client.name) " asked for something it may not have, so it was not let in ("
-                (pairs.get("error").map(String::as_str).unwrap_or("unknown error")) ")."
+                (web::icon("!"))
+                span {
+                    (client.name) " asked for something it may not have, so it was not let in ("
+                    (pairs.get("error").map(String::as_str).unwrap_or("unknown error")) ")."
+                }
             }
         },
     };

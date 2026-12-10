@@ -162,18 +162,33 @@ const STYLE_URL: &str = concat!("/style.css?v=", env!("CARGO_PKG_VERSION"));
 tokio::task_local! {
     /// The server's domain while a request is handled, for the page header.
     static DOMAIN: String;
+    /// The path of the page being handled, so the header's link to it can
+    /// say it is the current page.
+    static PATH: String;
 }
 
-/// Makes the server's domain known to [`page`] for the whole request, so
-/// every page, error pages included, can show it in its header.
+/// Makes the server's domain and the request's path known to [`page`] for
+/// the whole request, so every page, error pages included, can show the
+/// domain in its header and mark its own link there.
 pub(crate) async fn with_domain(
     State(state): State<AppState>,
     request: Request,
     next: Next,
 ) -> Response {
+    let path = request.uri().path().to_string();
     DOMAIN
-        .scope(state.config.domain.clone(), next.run(request))
+        .scope(
+            state.config.domain.clone(),
+            PATH.scope(path, next.run(request)),
+        )
         .await
+}
+
+/// A link in the site header: marked as the current page (for screen
+/// readers, and underlined) when it is the one being shown.
+fn nav_link(href: &str, label: &str) -> Markup {
+    let current = PATH.try_with(|p| p == href).unwrap_or(false);
+    html! { li { a href=(href) aria-current=[current.then_some("page")] { (label) } } }
 }
 
 /// The page for addresses that have none.
@@ -210,7 +225,7 @@ impl Flash {
 
 /// A round icon beside a message, so it is not told by colour alone.
 /// Hidden from screen readers: the message's own words say the same.
-fn icon(symbol: &str) -> Markup {
+pub(crate) fn icon(symbol: &str) -> Markup {
     html! { span class="icon" aria-hidden="true" { span { (symbol) } } }
 }
 
@@ -287,15 +302,15 @@ pub(crate) fn page(title: &str, session: Option<&TokenUse>, body: Markup) -> Mar
                         }
                         nav aria-label="Site" {
                             ul {
-                                li { a href="/" { "Home" } }
+                                (nav_link("/", "Home"))
                                 @if let Some(s) = session {
-                                    li { a href="/account" { "Your account" } }
+                                    (nav_link("/account", "Your account"))
                                     @if s.account.admin {
-                                        li { a href="/admin" { "Admin" } }
+                                        (nav_link("/admin", "Admin"))
                                     }
                                 } @else {
-                                    li { a href="/login" { "Log in" } }
-                                    li { a href="/signup" { "Sign up" } }
+                                    (nav_link("/login", "Log in"))
+                                    (nav_link("/signup", "Sign up"))
                                 }
                             }
                         }
@@ -1245,8 +1260,8 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
             section class="card" {
                 h2 { "Waiting for approval (" (pending.len()) ")" }
                 @if pending.is_empty() {
-                    p { "No requests waiting." }
-                }
+                    p { "Nobody is waiting." }
+                } @else {
                 ul class="rows" {
                     @for p in &pending {
                         li {
@@ -1264,6 +1279,7 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
                             }
                         }
                     }
+                }
                 }
             }
 

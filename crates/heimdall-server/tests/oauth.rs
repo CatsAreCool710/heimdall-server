@@ -296,6 +296,46 @@ async fn an_app_logs_in_with_oauth() {
 
 /// Registers an app, has `name` approve it for `scope`, and returns its
 /// access token.
+#[tokio::test]
+async fn denying_an_app_is_said_plainly() {
+    let site = start().await;
+    let (_, app) = site
+        .register(&format!(
+            r#"{{"client_name":"Test app","redirect_uris":"{OOB}","scopes":"read"}}"#
+        ))
+        .await;
+    let url = site.authorize_url(app["client_id"].as_str().unwrap(), "read", true);
+    let cookie = site.browser().await;
+    let page = site
+        .http
+        .get(&url)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let csrf = field(&page, "csrf");
+    let page = site
+        .http
+        .post(&url)
+        .header("cookie", &cookie)
+        .form(&[("csrf", csrf.as_str()), ("decision", "deny")])
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    // Neither done nor a problem, with an icon as every notice has.
+    assert!(page.contains("You did not allow Test app in."), "{page}");
+    assert!(
+        page.contains("<p role=\"status\" class=\"notice\"><span class=\"icon\""),
+        "{page}"
+    );
+}
+
 async fn app_token(site: &Site, name: &str, scope: &str) -> String {
     let (status, app) = site
         .register(&format!(

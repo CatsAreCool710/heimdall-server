@@ -188,7 +188,8 @@ async fn store_recording(state: &AppState, r: Recording) -> anyhow::Result<()> {
     if !state.throttle.store(r.user_id, r.note.len() + r.bytes) {
         return Ok(());
     }
-    let turn = state
+    // None: the channel moved away from the room as the turn went on.
+    let Some(turn) = state
         .db
         .store_turn(crate::db::NewTurn {
             room: &r.room,
@@ -199,7 +200,10 @@ async fn store_recording(state: &AppState, r: Recording) -> anyhow::Result<()> {
             epoch: r.epoch,
             millis: r.millis,
         })
-        .await?;
+        .await?
+    else {
+        return Ok(());
+    };
     let retention = state.rooms.lock().retention(&r.room);
     if let Some(retention) = retention
         && let Err(e) = state.db.prune_room(&r.room, retention, now()).await

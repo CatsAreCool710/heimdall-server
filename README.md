@@ -265,16 +265,26 @@ admin key, rules and bans there (with the chain of admin key handovers
 started afresh, since it names the old room). The old room only says
 where the channel went: anyone opening it hears that after joining, and
 can still fetch the group's commits to read it, but nothing else happens
-there. It is kept for 90 days, and a name given up by a move cannot be
-taken by another channel until then; the channel itself may come back to
-it. The channel's stored history does not move: the old room's is deleted,
-and so is its welcome message, which members seal again in the new room.
+there. It is kept for 90 days. A name given up by making the channel
+invite-only cannot be taken by another channel until then, so members who
+were away find where it went; the channel itself may come back to it. A
+name given up by renaming the channel is free at once: otherwise renames
+could hold any number of names. Moves to or from a public name are limited
+to 5 per channel in 30 days; moves between invite-only rooms, as for
+banning, are not limited. Going public takes the name's room back from an
+invite-only channel or a group someone started there first. The channel's
+stored history does not move: the old room's is deleted, and so is its
+welcome message, which members seal again in the new room.
 
 A channel's welcome message (what it is for, its rules) is sealed with the
 channel's keys, so the server keeps it but cannot read it; the signed rules
 carry its hash, so members know an admin wrote it and the server cannot
-hand back another. Members seal it again as the group moves on; only an
-admin can change it. Whoever opens the room gets it right after joining.
+hand back another. The server keeps none unless the rules pin one. Members
+seal it again as the group moves on; since the server cannot tell a right
+copy from a wrong one, it keeps up to 3 for each epoch, one per account,
+and devices use the one that matches. Only an admin can change it, which
+replaces every copy. Whoever opens the room gets the copies right after
+joining.
 
 ## End-to-end encryption
 

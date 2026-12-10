@@ -243,6 +243,17 @@ async fn admin_page_is_for_admins_and_needs_csrf() {
     assert_eq!(site.db.signup_mode().await.unwrap(), SignupMode::Closed);
 
     let root = site.log_in("Root").await;
+    // With nobody waiting it says so, with no empty list; and the header
+    // marks this page's own link as the current one.
+    let (status, page) = site.get("/admin", Some(&root)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("Nobody is waiting."), "{page}");
+    assert!(!page.contains("<ul class=\"rows\"></ul>"), "{page}");
+    assert!(
+        page.contains("<a href=\"/admin\" aria-current=\"page\">"),
+        "{page}"
+    );
+    assert_eq!(page.matches("aria-current").count(), 1, "{page}");
     // Wrong or missing CSRF value: refused.
     for csrf in ["", "guess", &kim.csrf] {
         let res = site

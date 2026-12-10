@@ -3099,6 +3099,59 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
 }
 
 #[tokio::test]
+async fn a_name_taken_back_starts_its_room_over() {
+    let server = start().await;
+    let mut kim = connect(&server.url, "Kim").await;
+    let mut sam = connect(&server.url, "Sam").await;
+    // Sam makes the name's room an invite-only channel first, and uses it.
+    let lobby = RoomKey::for_channel("Lobby", "example.org");
+    let squatter = ChannelAdmin::generate();
+    private_channel(&mut sam, &lobby, &squatter).await;
+    sam.open(&lobby).await;
+    start_group(&mut sam, &lobby).await;
+    server
+        .db
+        .store_text(&lobby.id(), None, 1, b"sealed")
+        .await
+        .unwrap();
+
+    // The named channel takes it back: Sam is put out of the room, whose
+    // group and history are gone, and opens it again under its rules.
+    let admin = ChannelAdmin::generate();
+    send_room(
+        &mut kim.ws,
+        RoomRequest::ChannelCreate {
+            name: "Lobby".into(),
+            admin_key: Some(admin.public()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::Channel { created: true, .. }
+    ));
+    assert_eq!(
+        recv_room(&mut sam.ws).await,
+        RoomEvent::Closed { room: lobby.id() }
+    );
+    assert_eq!(server.db.room(&lobby.id()).await.unwrap(), None);
+    assert!(server.db.rooms_with_items().await.unwrap().is_empty());
+    let state = open_channel(&mut sam, &lobby).await;
+    assert_eq!(state.admin_key, Some(admin.public()));
+    // The old admin key is no use there now.
+    send_room(
+        &mut sam.ws,
+        RoomRequest::Nudge {
+            room: lobby.id(),
+            data: vec![1],
+            admin: Some(squatter.sign_action(&sam.challenge, &lobby.id(), "nudge")),
+        },
+    )
+    .await;
+    error_saying(&mut sam.ws, "admin").await;
+}
+
+#[tokio::test]
 async fn channel_welcome_messages_are_kept_sealed() {
     use heimdall_proto::moderation::Policy;
     let server = start().await;
@@ -3134,7 +3187,25 @@ async fn channel_welcome_messages_are_kept_sealed() {
     sam.open(&channel).await;
     recv_room(&mut kim.ws).await; // Sam joined
 
-    // The first copy is taken from any member, and goes to the room.
+    // Rules that pin no welcome message: none is kept, from anyone.
+    send_room(&mut sam.ws, welcome(0, b"unasked", None)).await;
+    error_saying(&mut sam.ws, "no welcome message").await;
+    let rules = |version, welcome: Option<Vec<u8>>| RoomRequest::SetPolicy {
+        room: room.clone(),
+        policy: admin.sign_policy(&Policy {
+            room: room.clone(),
+            version,
+            private: true,
+            welcome,
+            ..Policy::default()
+        }),
+    };
+    send_room(&mut kim.ws, rules(1, Some(vec![7; 32]))).await;
+    for ws in [&mut kim.ws, &mut sam.ws] {
+        wait_room(ws, |e| matches!(e, RoomEvent::ChannelChanged { .. })).await;
+    }
+
+    // A copy is taken from any member, and goes to the room.
     send_room(&mut sam.ws, welcome(0, b"sealed 0", None)).await;
     for ws in [&mut kim.ws, &mut sam.ws] {
         assert_eq!(
@@ -3146,8 +3217,16 @@ async fn channel_welcome_messages_are_kept_sealed() {
             }
         );
     }
-    // Another in the same epoch, from a member: quietly not taken.
+    // The server cannot tell which copy is right, so one sent first does
+    // not keep out another: Kim's is taken too. But one each per epoch.
+    send_room(&mut sam.ws, welcome(0, b"sam again", None)).await;
     send_room(&mut kim.ws, welcome(0, b"other", None)).await;
+    for ws in [&mut kim.ws, &mut sam.ws] {
+        assert!(matches!(
+            recv_room(ws).await,
+            RoomEvent::Welcome { epoch: 0, data, .. } if data == b"other"
+        ));
+    }
     // Not the room's epoch: refused.
     send_room(&mut kim.ws, welcome(3, b"ahead", None)).await;
     error_saying(&mut kim.ws, "moved on").await;
@@ -3158,7 +3237,8 @@ async fn channel_welcome_messages_are_kept_sealed() {
     .await;
     error_saying(&mut kim.ws, "too long").await;
     quiet(&mut sam.ws).await;
-    // In the same epoch, an admin's new message is taken.
+    // In the same epoch, an admin's new message is taken, in place of
+    // every other copy.
     let signed = admin.sign_action(&sam.challenge, &room, "welcome");
     send_room(&mut sam.ws, welcome(0, b"new", Some(signed))).await;
     assert!(matches!(
@@ -3166,9 +3246,13 @@ async fn channel_welcome_messages_are_kept_sealed() {
         RoomEvent::Welcome { epoch: 0, data, .. } if data == b"new"
     ));
     recv_room(&mut sam.ws).await;
+    assert_eq!(
+        server.db.welcomes(&room).await.unwrap(),
+        [(0, b"new".to_vec())]
+    );
 
     // The group moves on: the old epoch is stale, a copy for the new one
-    // is taken from any member.
+    // is taken from any member, and the older copies go.
     send_room(
         &mut kim.ws,
         RoomRequest::Commit {
@@ -3192,8 +3276,12 @@ async fn channel_welcome_messages_are_kept_sealed() {
         RoomEvent::Welcome { epoch: 1, .. }
     ));
     recv_room(&mut sam.ws).await;
+    assert_eq!(
+        server.db.welcomes(&room).await.unwrap(),
+        [(1, b"sealed 1".to_vec())]
+    );
 
-    // Whoever opens the room next hears it right after Opened.
+    // Whoever opens the room next hears every copy right after Opened.
     let mut ana = connect(&server.url, "Ana").await;
     ana.open(&channel).await;
     assert_eq!(
@@ -3204,32 +3292,51 @@ async fn channel_welcome_messages_are_kept_sealed() {
             data: b"sealed 1".to_vec()
         }
     );
+    // Only a few copies are kept for an epoch.
+    server.db.create_user("Bo", PASSWORD).await.unwrap();
+    let mut bo = connect(&server.url, "Bo").await;
+    bo.open(&channel).await;
+    recv_room(&mut bo.ws).await; // the copy kept
+    for (who, data) in [
+        (&mut ana, b"ana 1"),
+        (&mut kim, b"kim 1"),
+        (&mut bo, b"bo 1!"),
+    ] {
+        send_room(&mut who.ws, welcome(1, data, None)).await;
+    }
+    for ws in [&mut kim.ws, &mut sam.ws, &mut ana.ws, &mut bo.ws] {
+        while ws.pull(Duration::from_millis(250)).await {}
+        ws.room.clear();
+    }
+    let kept = server.db.welcomes(&room).await.unwrap();
+    assert_eq!(kept.len(), heimdall_server::db::MAX_WELCOME_COPIES as usize);
+    assert_eq!(kept[0], (1, b"sealed 1".to_vec()), "the first stays");
 
-    // Rules with no welcome message take the kept one away.
-    send_room(
-        &mut kim.ws,
-        RoomRequest::SetPolicy {
-            room: room.clone(),
-            policy: admin.sign_policy(&Policy {
-                room: room.clone(),
-                version: 1,
-                private: true,
-                ..Policy::default()
-            }),
-        },
-    )
-    .await;
+    // Rules with no welcome message take the kept ones away, and no more
+    // are taken.
+    send_room(&mut kim.ws, rules(2, None)).await;
     wait_room(&mut kim.ws, |e| {
         matches!(e, RoomEvent::ChannelChanged { .. })
     })
     .await;
-    assert_eq!(server.db.welcome(&room).await.unwrap(), None);
+    assert!(server.db.welcomes(&room).await.unwrap().is_empty());
+    wait_room(&mut sam.ws, |e| {
+        matches!(e, RoomEvent::ChannelChanged { .. })
+    })
+    .await;
     send_room(&mut sam.ws, welcome(1, b"again", None)).await;
-    wait_room(&mut sam.ws, |e| matches!(e, RoomEvent::Welcome { .. })).await;
+    error_saying(&mut sam.ws, "no welcome message").await;
     // Starting the conversation over forgets it too: it was sealed with
     // the old group's keys.
+    assert!(
+        server
+            .db
+            .add_welcome(&room, 1, b"kept", false)
+            .await
+            .unwrap()
+    );
     assert!(server.db.reset_room(&room).await.unwrap());
-    assert_eq!(server.db.welcome(&room).await.unwrap(), None);
+    assert!(server.db.welcomes(&room).await.unwrap().is_empty());
 }
 
 // --- moving channels -----------------------------------------------------

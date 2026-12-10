@@ -151,8 +151,11 @@ fn batch<T>(
 }
 
 impl Db {
-    /// Stores an item under the room's next sequence number, and returns it.
-    async fn store(&self, item: NewItem<'_>) -> anyhow::Result<u64> {
+    /// Stores an item under the room's next sequence number, and returns
+    /// it. None if a channel moved away from the room: a message or turn
+    /// still on its way as the channel moved is not kept there. Checked in
+    /// the statement that numbers it, so a move cannot slip in between.
+    async fn store(&self, item: NewItem<'_>) -> anyhow::Result<Option<u64>> {
         let NewItem {
             room,
             kind,
@@ -164,13 +167,17 @@ impl Db {
             millis,
         } = item;
         let mut tx = self.pool.begin().await?;
-        let seq: i64 = sqlx::query_scalar(
-            "INSERT INTO room_seq (room, next) VALUES (?, 1)
+        let seq: Option<i64> = sqlx::query_scalar(
+            "INSERT INTO room_seq (room, next) SELECT ?1, 1
+              WHERE NOT EXISTS (SELECT 1 FROM moved_rooms WHERE room = ?1)
              ON CONFLICT (room) DO UPDATE SET next = next + 1 RETURNING next",
         )
         .bind(room)
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
+        let Some(seq) = seq else {
+            return Ok(None);
+        };
         let size = data.len() + frames.map_or(0, <[u8]>::len);
         sqlx::query(
             "INSERT INTO room_items (room, seq, at, kind, owner, data, frames, epoch, millis, size)
@@ -189,17 +196,18 @@ impl Db {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(seq as u64)
+        Ok(Some(seq as u64))
     }
 
-    /// Keeps a sealed text message. Returns its sequence number.
+    /// Keeps a sealed text message. Returns its sequence number, or None
+    /// if a channel moved away from the room.
     pub async fn store_text(
         &self,
         room: &str,
         owner: Option<&[u8]>,
         at: i64,
         data: &[u8],
-    ) -> anyhow::Result<u64> {
+    ) -> anyhow::Result<Option<u64>> {
         self.store(NewItem {
             room,
             kind: Kind::Text,
@@ -213,11 +221,11 @@ impl Db {
         .await
     }
 
-    /// Keeps a voice turn.
-    pub async fn store_turn(&self, turn: NewTurn<'_>) -> anyhow::Result<TurnInfo> {
+    /// Keeps a voice turn. None if a channel moved away from the room.
+    pub async fn store_turn(&self, turn: NewTurn<'_>) -> anyhow::Result<Option<TurnInfo>> {
         let packed = pack(turn.frames)?;
         let size = (turn.note.len() + packed.len()) as u32;
-        let seq = self
+        let Some(seq) = self
             .store(NewItem {
                 room: turn.room,
                 kind: Kind::Voice,
@@ -228,15 +236,18 @@ impl Db {
                 epoch: turn.epoch,
                 millis: turn.millis,
             })
-            .await?;
-        Ok(TurnInfo {
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(TurnInfo {
             seq,
             at: turn.at,
             millis: turn.millis,
             size,
             epoch: turn.epoch,
             note: turn.note.to_vec(),
-        })
+        }))
     }
 
     /// The last sequence number the room has given out, 0 for none.
@@ -641,7 +652,7 @@ mod tests {
                 .store_text("r", None, now - 10 + i, &[i as u8])
                 .await
                 .unwrap();
-            assert_eq!(seq, i as u64 + 1);
+            assert_eq!(seq, Some(i as u64 + 1));
         }
         let turn = db
             .store_turn(NewTurn {
@@ -654,6 +665,7 @@ mod tests {
                 millis: 1500,
             })
             .await
+            .unwrap()
             .unwrap();
         assert_eq!(turn.seq, 6, "one sequence for text and voice");
         assert_eq!(db.last_seq("r").await.unwrap(), 6);
@@ -706,7 +718,7 @@ mod tests {
         // The sequence goes on after deletions.
         assert_eq!(
             db.store_text("r", Some(&[9; 32]), now, b"x").await.unwrap(),
-            7
+            Some(7)
         );
 
         assert_eq!(db.owner("r", 7).await.unwrap(), Some(Some(vec![9; 32])));
