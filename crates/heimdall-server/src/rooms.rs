@@ -9,6 +9,7 @@
 //! channels' rules: an account they ban is refused and put out.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use heimdall_proto::{
@@ -539,6 +540,44 @@ impl Rooms {
     }
 }
 
+/// One lock per channel room, held while its admin key or rules are read,
+/// checked and stored (or a member let in by them), so two admins' changes
+/// cannot both pass the version check. Per room, so a busy channel does
+/// not hold up every other room's Open. Unused locks are dropped.
+#[derive(Default)]
+pub(crate) struct RoomLocks {
+    locks: parking_lot::Mutex<(HashMap<String, Weak<tokio::sync::Mutex<()>>>, usize)>,
+}
+
+impl RoomLocks {
+    pub(crate) async fn lock(&self, room: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut guard = self.locks.lock();
+            let (locks, prune_at) = &mut *guard;
+            let lock = match locks.get(room).and_then(Weak::upgrade) {
+                Some(lock) => lock,
+                None => {
+                    let lock = Arc::new(tokio::sync::Mutex::new(()));
+                    locks.insert(room.to_string(), Arc::downgrade(&lock));
+                    lock
+                }
+            };
+            // Now and then, once the map has doubled, forget unused ones.
+            if locks.len() > *prune_at {
+                locks.retain(|_, l| l.strong_count() > 0);
+                *prune_at = (locks.len() * 2).max(64);
+            }
+            lock
+        };
+        lock.lock_owned().await
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.locks.lock().0.len()
+    }
+}
+
 fn reject(state: &AppState, conn: RoomConnId, room: String, reason: &str) {
     state.rooms.lock().send(
         conn,
@@ -710,7 +749,7 @@ async fn handle_inner(
             }
             // Held until the room is open, so new rules cannot slip in
             // between checking them and opening.
-            let _writing = state.channel_writes.lock().await;
+            let _writing = state.room_locks.lock(&room).await;
             let found = db.channel_by_room(&room).await?;
             if let Some((_, channel)) = &found {
                 let account = state.rooms.lock().account(conn);
@@ -931,7 +970,7 @@ async fn handle_inner(
                 });
                 return Ok(());
             }
-            let _writing = state.channel_writes.lock().await;
+            let _writing = state.room_locks.lock(&room).await;
             let Some((name, Some(mut current))) = db.channel_by_room(&room).await? else {
                 send(RoomEvent::Error {
                     message: "this channel has no admins".into(),
@@ -991,7 +1030,7 @@ async fn handle_inner(
                 });
                 return Ok(());
             }
-            let _writing = state.channel_writes.lock().await;
+            let _writing = state.room_locks.lock(&room).await;
             let found = db.channel_by_room(&room).await?;
             let Some((name, Some(mut current))) = found else {
                 send(RoomEvent::Error {
@@ -1140,4 +1179,26 @@ fn channel_changed(state: &AppState, room: &str, channel: ChannelState) {
             talk_limit,
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn room_locks_are_per_room_and_dropped_when_unused() {
+        let locks = RoomLocks::default();
+        let a = locks.lock("a").await;
+        // Another room is not held up.
+        let b = tokio::time::timeout(Duration::from_secs(1), locks.lock("b")).await;
+        assert!(b.is_ok());
+        // The same room waits.
+        let again = tokio::time::timeout(Duration::from_millis(50), locks.lock("a")).await;
+        assert!(again.is_err());
+        drop((a, b));
+        for i in 0..200 {
+            drop(locks.lock(&format!("room {i}")).await);
+        }
+        assert!(locks.len() <= 128, "{} kept", locks.len());
+    }
 }

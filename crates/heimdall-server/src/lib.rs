@@ -195,9 +195,10 @@ pub(crate) struct AppState {
     /// Per-account limits on what costs others ([`throttle`]).
     throttle: Arc<throttle::Throttle>,
     push: Option<Arc<push::Push>>,
-    /// Held while a channel's admin key or rules are read, checked and
-    /// stored, so two admins' changes cannot both pass the version check.
-    channel_writes: Arc<tokio::sync::Mutex<()>>,
+    /// Per channel room: held while its admin key or rules are read,
+    /// checked and stored, so two admins' changes cannot both pass the
+    /// version check.
+    room_locks: Arc<rooms::RoomLocks>,
     /// QUIC, once it is listening.
     quic: Arc<std::sync::OnceLock<quic::QuicInfo>>,
     /// What waits to go out to every connection together.
@@ -223,7 +224,7 @@ pub async fn serve(listener: TcpListener, config: Config, db: Db) -> anyhow::Res
         config: config.clone(),
         limits: Arc::new(web::Limits::default()),
         throttle: Arc::default(),
-        channel_writes: Arc::new(tokio::sync::Mutex::new(())),
+        room_locks: Arc::default(),
         quic: Arc::default(),
         send_budget: hub::SendBudget::new(config.total_send_budget),
     };
