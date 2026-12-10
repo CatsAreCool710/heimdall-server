@@ -2,7 +2,10 @@
 
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
-use heimdall_proto::{AdminRequest, ClientMessage, PROTOCOL_VERSION, ServerMessage};
+use heimdall_proto::{
+    AdminRequest, ClientMessage, DeviceCert, IdentityInfo, PROTOCOL_VERSION, RoomEvent,
+    RoomRequest, ServerMessage,
+};
 use heimdall_server::db::{Db, NewAccount};
 use heimdall_server::{Config, serve};
 use reqwest::StatusCode;
@@ -19,25 +22,28 @@ const VERIFIER: &str = "a-long-random-pkce-verifier-of-at-least-43-characters";
 struct Site {
     base: String,
     http: reqwest::Client,
+    db: Db,
 }
 
+/// A server with Root, an admin, and Kim, who is not.
 async fn start() -> Site {
     let db = Db::open_in_memory().await.unwrap();
     db.create_account("Root", PASSWORD, NewAccount::Active { admin: true })
         .await
         .unwrap();
+    db.create_user("Kim", PASSWORD).await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let config = Config {
         domain: "example.org".into(),
         ..Config::default()
     };
-    tokio::spawn(serve(listener, config, db));
+    tokio::spawn(serve(listener, config, db.clone()));
     let http = reqwest::Client::builder()
         .redirect(Policy::none())
         .build()
         .unwrap();
-    Site { base, http }
+    Site { base, http, db }
 }
 
 fn challenge() -> String {
@@ -68,10 +74,14 @@ impl Site {
     }
 
     async fn browser(&self) -> String {
+        self.browser_as("Root").await
+    }
+
+    async fn browser_as(&self, name: &str) -> String {
         let res = self
             .http
             .post(format!("{}/login", self.base))
-            .form(&[("username", "Root"), ("password", PASSWORD)])
+            .form(&[("username", name), ("password", PASSWORD)])
             .send()
             .await
             .unwrap();
@@ -269,6 +279,170 @@ async fn an_app_logs_in_with_oauth() {
     assert_eq!(res.status(), StatusCode::OK);
     let (status, _) = site.me(&access).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // And its connection goes with it.
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Close(_) = msg {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        ended.is_ok(),
+        "the app stayed connected after its token went"
+    );
+}
+
+/// Registers an app, has `name` approve it for `scope`, and returns its
+/// access token.
+async fn app_token(site: &Site, name: &str, scope: &str) -> String {
+    let (status, app) = site
+        .register(&format!(
+            r#"{{"client_name":"Test app","redirect_uris":"{OOB}","scopes":"{scope}"}}"#
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{app}");
+    let client_id = app["client_id"].as_str().unwrap().to_string();
+    let cookie = site.browser_as(name).await;
+    let code = site
+        .approve(&cookie, &site.authorize_url(&client_id, scope, true))
+        .await;
+    let (status, token) = site.token(&app, &code).await;
+    assert_eq!(status, StatusCode::OK, "{token}");
+    token["access_token"].as_str().unwrap().to_string()
+}
+
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn ws_send(ws: &mut Socket, msg: ClientMessage) {
+    ws.send(Message::Text(msg.to_json().into())).await.unwrap();
+}
+
+/// The next message, past the room connection's `Ready`.
+async fn ws_recv(ws: &mut Socket) -> ServerMessage {
+    loop {
+        let next = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+            .await
+            .expect("timed out waiting for a message");
+        let Some(Ok(Message::Text(text))) = next else {
+            panic!("connection ended");
+        };
+        match ServerMessage::from_json(text.as_str()).unwrap() {
+            ServerMessage::Room {
+                event: RoomEvent::Ready { .. },
+            } => continue,
+            msg => return msg,
+        }
+    }
+}
+
+#[tokio::test]
+async fn apps_may_talk_but_not_change_the_account() {
+    let site = start().await;
+    let access = app_token(&site, "Root", "read talk").await;
+    let ws_url = format!("{}/ws", site.base.replace("http://", "ws://"));
+    let (mut ws, _) = connect_async(&ws_url).await.unwrap();
+    ws_send(
+        &mut ws,
+        ClientMessage::TokenLogin {
+            token: access,
+            protocol: PROTOCOL_VERSION,
+            device: None,
+            key_device: Some("root-phone-01".into()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        ws_recv(&mut ws).await,
+        ServerMessage::Welcome { .. }
+    ));
+
+    let identity = IdentityInfo {
+        identity_key: vec![1; 32],
+        inbox_key: vec![2; 32],
+        signature: vec![3; 64],
+    };
+    let refused = [
+        ClientMessage::SetIdentity {
+            identity,
+            replace: true,
+        },
+        ClientMessage::SetDevice {
+            cert: DeviceCert {
+                address: "root@example.org".into(),
+                device: "root-phone-01".into(),
+                key: vec![4; 32],
+                signature: vec![5; 64],
+            },
+        },
+        ClientMessage::VaultGet,
+        ClientMessage::VaultPut {
+            version: 0,
+            data: b"sealed".to_vec(),
+        },
+        ClientMessage::RecoveryGet,
+        ClientMessage::RecoveryPut {
+            data: b"sealed".to_vec(),
+        },
+        ClientMessage::InboxAck { id: 1 },
+        ClientMessage::LinkStart {
+            message: b"spake".to_vec(),
+        },
+        ClientMessage::LinkFetch,
+        ClientMessage::LinkAnswer {
+            message: b"spake".to_vec(),
+            sealed: b"secret".to_vec(),
+        },
+    ];
+    for msg in refused {
+        let name = format!("{msg:?}");
+        ws_send(&mut ws, msg).await;
+        match ws_recv(&mut ws).await {
+            ServerMessage::Error { message } => {
+                assert!(
+                    message.contains("approved through OAuth"),
+                    "{name}: {message}"
+                )
+            }
+            other => panic!("{name} was not refused: {other:?}"),
+        }
+    }
+    assert_eq!(site.db.identity(1).await.unwrap(), None);
+
+    // Talking is what it is for.
+    ws_send(&mut ws, ClientMessage::EchoStart).await;
+    assert!(matches!(
+        ws_recv(&mut ws).await,
+        ServerMessage::EchoGranted { .. }
+    ));
+    ws_send(
+        &mut ws,
+        ClientMessage::Room {
+            request: RoomRequest::Directory { name: "Kim".into() },
+        },
+    )
+    .await;
+    assert!(matches!(
+        ws_recv(&mut ws).await,
+        ServerMessage::Room {
+            event: RoomEvent::DirectoryEntry { .. }
+        }
+    ));
+}
+
+#[tokio::test]
+async fn admin_is_not_granted_to_someone_who_is_not_one() {
+    let site = start().await;
+    let access = app_token(&site, "Kim", "read talk admin").await;
+    let (status, me) = site.me(&access).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(me["admin"], false);
+    // Made an admin later: the app, approved before, still is not one.
+    assert!(site.db.set_admin("Kim", true).await.unwrap());
+    let (_, me) = site.me(&access).await;
+    assert_eq!(me["admin"], false, "{me}");
 }
 
 #[tokio::test]

@@ -33,8 +33,8 @@ use rustls::sign::CertifiedKey;
 use tokio::sync::mpsc;
 use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
 
-use crate::hub::Outbound;
-use crate::{AppState, CLIENT_QUEUE, Inbound, LOGIN_TIMEOUT, QuicConfig, run_session};
+use crate::hub::{Outbound, out_queue};
+use crate::{AppState, INBOUND_QUEUE, Inbound, LOGIN_TIMEOUT, QuicConfig, run_session};
 
 /// The settings the certificate and its key are kept under (DER, base64).
 const CERT_SETTING: &str = "quic_cert";
@@ -232,8 +232,9 @@ async fn connection(state: AppState, incoming: quinn::Incoming) {
         }
     };
 
-    let (tx, mut rx) = mpsc::channel::<Outbound>(CLIENT_QUEUE);
+    let (tx, mut rx) = out_queue(state.config.send_budget);
     let out_conn = conn.clone();
+    let write_timeout = state.config.write_timeout;
     let writer = tokio::spawn(async move {
         let mut frames = FramedWrite::new(send, codec());
         let mut last_audio: Option<tokio::time::Instant> = None;
@@ -243,7 +244,14 @@ async fn connection(state: AppState, incoming: quinn::Incoming) {
                     if let Some(at) = last_audio.take() {
                         tokio::time::sleep_until(at + AFTER_AUDIO).await;
                     }
-                    frames.send(frame(FRAME_TEXT, text.as_bytes())).await
+                    // A client that stops reading fills the stream's window;
+                    // it is let go rather than waited on for ever.
+                    tokio::time::timeout(
+                        write_timeout,
+                        frames.send(frame(FRAME_TEXT, text.as_bytes())),
+                    )
+                    .await
+                    .is_ok_and(|r| r.is_ok())
                 }
                 Outbound::Binary(audio) => {
                     // Too large for a datagram, or the client takes none:
@@ -251,16 +259,26 @@ async fn connection(state: AppState, incoming: quinn::Incoming) {
                     match out_conn.send_datagram(Bytes::copy_from_slice(&audio)) {
                         Ok(()) => {
                             last_audio = Some(tokio::time::Instant::now());
-                            Ok(())
+                            true
                         }
-                        Err(_) => frames.send(frame(FRAME_BINARY, &audio)).await,
+                        Err(_) => tokio::time::timeout(
+                            write_timeout,
+                            frames.send(frame(FRAME_BINARY, &audio)),
+                        )
+                        .await
+                        .is_ok_and(|r| r.is_ok()),
                     }
                 }
                 Outbound::Close => break,
             };
-            if sent.is_err() {
+            if !sent {
                 break;
             }
+        }
+        if rx.over_budget() {
+            tracing::info!("closing a QUIC connection that stopped reading");
+            out_conn.close(1u32.into(), b"too slow");
+            return;
         }
         // Let the client read everything before the connection goes.
         let mut send = frames.into_inner();
@@ -269,8 +287,9 @@ async fn connection(state: AppState, incoming: quinn::Incoming) {
         out_conn.close(0u32.into(), b"bye");
     });
 
-    let (in_tx, from_client) = mpsc::channel::<Inbound>(CLIENT_QUEUE);
-    tokio::spawn(async move {
+    let (in_tx, from_client) = mpsc::channel::<Inbound>(INBOUND_QUEUE);
+    let session_conn = conn.clone();
+    let reader = tokio::spawn(async move {
         let mut frames = FramedRead::new(recv, codec());
         loop {
             let item = tokio::select! {
@@ -289,7 +308,11 @@ async fn connection(state: AppState, incoming: quinn::Incoming) {
         }
     });
 
-    run_session(state, addr, from_client, tx, writer, None).await
+    run_session(state, addr, from_client, tx, writer, None).await;
+    // The session is over: stop reading, and close the connection if the
+    // writer did not get to (it may have been cut short).
+    reader.abort();
+    session_conn.close(0u32.into(), b"bye");
 }
 
 #[cfg(test)]

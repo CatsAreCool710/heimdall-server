@@ -47,6 +47,13 @@ pub const MAX_INBOX: usize = 200;
 /// Push watches one room may have.
 const MAX_WATCHES_PER_ROOM: i64 = 64;
 
+/// Channels one account may put in the directory, ever.
+pub const MAX_CHANNELS_PER_ACCOUNT: i64 = 100;
+
+/// Rooms one account may start in a day. Each keeps a GroupInfo of up to
+/// 256 KiB, and a room stays until it is closed.
+pub const MAX_ROOMS_PER_DAY: i64 = 100;
+
 fn push_target_from(r: &sqlx::sqlite::SqliteRow) -> PushTarget {
     PushTarget {
         to: PushTo::Device(r.get("token_id")),
@@ -93,6 +100,10 @@ pub struct TokenUse {
     pub csrf: String,
     /// What the token may do, space separated: `read`, `talk`, `admin`.
     pub scopes: String,
+    /// Given to another app through OAuth, rather than to a Heimdall app
+    /// the person logged in to themselves. Such apps may talk, but not
+    /// change the account's keys, devices or what it keeps.
+    pub app: bool,
 }
 
 impl TokenUse {
@@ -549,7 +560,7 @@ impl Db {
         kind: TokenKind,
     ) -> anyhow::Result<Option<TokenUse>> {
         let sql = format!(
-            "SELECT t.id AS token_id, t.csrf, t.scopes, u.{} FROM tokens t JOIN users u ON u.id = t.user_id
+            "SELECT t.id AS token_id, t.csrf, t.scopes, t.client_id IS NOT NULL AS app, u.{} FROM tokens t JOIN users u ON u.id = t.user_id
               WHERE t.hash = ? AND t.kind = ? AND t.expires_at > unixepoch() AND u.pending = 0 AND u.disabled = 0",
             ACCOUNT_COLUMNS.replace(", ", ", u.")
         );
@@ -564,6 +575,7 @@ impl Db {
             account: account_from(&row),
             csrf: row.get("csrf"),
             scopes: row.get("scopes"),
+            app: row.get::<i64, _>("app") != 0,
         };
         match kind {
             TokenKind::Link => {
@@ -586,6 +598,17 @@ impl Db {
             TokenKind::Web => {}
         }
         Ok(Some(found))
+    }
+
+    /// Whether a token is still there and unexpired: a login checks this
+    /// again once it is in, in case the token was revoked meanwhile.
+    pub async fn token_alive(&self, token_id: i64) -> anyhow::Result<bool> {
+        let found: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM tokens WHERE id = ? AND expires_at > unixepoch()")
+                .bind(token_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(found.is_some())
     }
 
     pub async fn revoke_token(&self, token_id: i64) -> anyhow::Result<()> {
@@ -776,15 +799,22 @@ impl Db {
     }
 
     /// Revokes a token an app holds (RFC 7009): only that app's own.
-    pub async fn revoke_app_token(&self, client_id: &str, token: &str) -> anyhow::Result<()> {
-        sqlx::query(
-            "DELETE FROM tokens WHERE hash = ? AND client_id = (SELECT id FROM oauth_clients WHERE client_id = ?)",
+    /// Returns the account and token id, if there was one, so its
+    /// connections can be closed.
+    pub async fn revoke_app_token(
+        &self,
+        client_id: &str,
+        token: &str,
+    ) -> anyhow::Result<Option<(i64, i64)>> {
+        let row = sqlx::query(
+            "DELETE FROM tokens WHERE hash = ? AND client_id = (SELECT id FROM oauth_clients WHERE client_id = ?)
+             RETURNING user_id, id",
         )
         .bind(token_hash(token))
         .bind(client_id)
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await?;
-        Ok(())
+        Ok(row.map(|r| (r.get("user_id"), r.get("id"))))
     }
 
     // --- identities and devices -----------------------------------------
@@ -797,6 +827,17 @@ impl Db {
             .await?
             .flatten();
         Ok(json.and_then(|j| serde_json::from_str(&j).ok()))
+    }
+
+    /// An account's published keys as stored, for [`Db::replace_identity`].
+    pub async fn identity_stored(&self, user_id: i64) -> anyhow::Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT identity FROM users WHERE id = ?")
+                .bind(user_id)
+                .fetch_optional(&self.pool)
+                .await?
+                .flatten(),
+        )
     }
 
     /// Publishes an account's keys. A new identity makes every device
@@ -816,24 +857,59 @@ impl Db {
         Ok(())
     }
 
+    /// Publishes an account's keys only if what is stored is still
+    /// `expected` (as [`Db::identity_stored`] gave it), so two devices
+    /// changing them at once cannot both think they won. False if another
+    /// got there first.
+    pub async fn replace_identity(
+        &self,
+        user_id: i64,
+        expected: Option<&str>,
+        identity: &IdentityInfo,
+    ) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let done = sqlx::query("UPDATE users SET identity = ? WHERE id = ? AND identity IS ?")
+            .bind(serde_json::to_string(identity)?)
+            .bind(user_id)
+            .bind(expected)
+            .execute(&mut *tx)
+            .await?;
+        if done.rows_affected() == 0 {
+            return Ok(false);
+        }
+        sqlx::query("UPDATE devices SET cert = NULL WHERE user_id = ?")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// Records that an app install with device id `id` logged in to
     /// `user_id`, with the device token it stays logged in with, if any.
-    /// Returns false if the id belongs to another account.
+    /// Returns false if the id belongs to another account, or, unless
+    /// `take_over` (a login with the password or a one-time link), to
+    /// another device token of the same account: a device's saved login
+    /// must not let it claim another device's id, and then forget that
+    /// device's certificate.
     pub async fn register_device(
         &self,
         id: &str,
         user_id: i64,
         token_id: Option<i64>,
+        take_over: bool,
     ) -> anyhow::Result<bool> {
         let done = sqlx::query(
             "INSERT INTO devices (id, user_id, token_id) VALUES (?, ?, ?)
              ON CONFLICT (id) DO UPDATE SET last_seen = unixepoch(),
                     token_id = COALESCE(excluded.token_id, devices.token_id)
-              WHERE devices.user_id = excluded.user_id",
+              WHERE devices.user_id = excluded.user_id
+                AND (? OR devices.token_id IS NULL OR devices.token_id IS excluded.token_id)",
         )
         .bind(id)
         .bind(user_id)
         .bind(token_id)
+        .bind(take_over)
         .execute(&self.pool)
         .await?;
         Ok(done.rows_affected() == 1)
@@ -1036,13 +1112,38 @@ impl Db {
         )
     }
 
+    /// Stores each channel's room id where it is missing or out of date:
+    /// for channels made before it was kept with them, or after the
+    /// server's domain changed. It is worked out from the name and the
+    /// domain, which the database does not know, so the server calls this
+    /// as it starts.
+    pub async fn fill_channel_rooms(&self, domain: &str) -> anyhow::Result<()> {
+        let rows = sqlx::query("SELECT id, name, room_id FROM channels")
+            .fetch_all(&self.pool)
+            .await?;
+        for row in rows {
+            let room = heimdall_proto::channel_room_id(&row.get::<String, _>("name"), domain);
+            if row.get::<Option<String>, _>("room_id").as_deref() != Some(room.as_str()) {
+                sqlx::query("UPDATE channels SET room_id = ? WHERE id = ?")
+                    .bind(room)
+                    .bind(row.get::<i64, _>("id"))
+                    .execute(&self.pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Puts a channel in the directory. `Ok(Some(name))` if it is new,
-    /// `Ok(None)` if the name was taken, `Err` if it is no good.
+    /// `Ok(None)` if the name was taken, `Err` if it is no good or account
+    /// `by` has made as many as it may. `by` is None for the server's own
+    /// commands, which have no limit.
     pub async fn create_channel(
         &self,
         name: &str,
         domain: &str,
         admin_key: Option<&[u8]>,
+        by: Option<i64>,
     ) -> anyhow::Result<Result<Option<String>, String>> {
         let name = match heimdall_proto::validate_name(name) {
             Ok(name) => name,
@@ -1053,20 +1154,41 @@ impl Db {
             handovers: Vec::new(),
             policy: None,
         });
+        let room = heimdall_proto::channel_room_id(&name, domain);
         let mut tx = self.pool.begin().await?;
-        let done = sqlx::query("INSERT OR IGNORE INTO channels (name, state) VALUES (?, ?)")
-            .bind(&name)
-            .bind(state.map(|s| serde_json::to_string(&s)).transpose()?)
+        let done =
+            sqlx::query("INSERT OR IGNORE INTO channels (name, state, room_id) VALUES (?, ?, ?)")
+                .bind(&name)
+                .bind(state.map(|s| serde_json::to_string(&s)).transpose()?)
+                .bind(&room)
+                .execute(&mut *tx)
+                .await?;
+        if done.rows_affected() == 0 {
+            return Ok(Ok(None));
+        }
+        if let Some(user_id) = by {
+            // Counted, never recorded: the directory names nobody.
+            let counted = sqlx::query(
+                "UPDATE users SET channels_made = channels_made + 1 WHERE id = ? AND channels_made < ?",
+            )
+            .bind(user_id)
+            .bind(MAX_CHANNELS_PER_ACCOUNT)
             .execute(&mut *tx)
             .await?;
+            if counted.rows_affected() == 0 {
+                return Ok(Err(format!(
+                    "you have made {MAX_CHANNELS_PER_ACCOUNT} channels, as many as one account may; ask an admin if you need more"
+                )));
+            }
+        }
         // Anyone can work out a channel's room before the channel exists;
         // one made closable then must not stay deletable by its maker.
         sqlx::query("UPDATE rooms SET closable = 0 WHERE id = ?")
-            .bind(heimdall_proto::channel_room_id(&name, domain))
+            .bind(&room)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        Ok(Ok((done.rows_affected() == 1).then_some(name)))
+        Ok(Ok(Some(name)))
     }
 
     /// Every channel's name. Who is in them, the server does not know.
@@ -1082,20 +1204,18 @@ impl Db {
     pub async fn channel_by_room(
         &self,
         room: &str,
-        domain: &str,
     ) -> anyhow::Result<Option<(String, Option<ChannelState>)>> {
-        let rows = sqlx::query("SELECT name, state FROM channels")
-            .fetch_all(&self.pool)
+        let row = sqlx::query("SELECT name, state FROM channels WHERE room_id = ?")
+            .bind(room)
+            .fetch_optional(&self.pool)
             .await?;
-        for row in rows {
-            let name: String = row.get("name");
-            if heimdall_proto::channel_room_id(&name, domain) == room {
-                let state: Option<String> = row.get("state");
-                let state = state.and_then(|s| serde_json::from_str(&s).ok());
-                return Ok(Some((name, state)));
-            }
-        }
-        Ok(None)
+        Ok(row.map(|row| {
+            let state: Option<String> = row.get("state");
+            (
+                row.get("name"),
+                state.and_then(|s| serde_json::from_str(&s).ok()),
+            )
+        }))
     }
 
     pub async fn set_channel_state(&self, name: &str, state: &ChannelState) -> anyhow::Result<()> {
@@ -1148,22 +1268,47 @@ impl Db {
             .collect())
     }
 
-    /// Starts a room at epoch 0, unless it exists.
+    /// Starts a room at epoch 0, unless it exists: `Ok(true)` if it is
+    /// new, `Ok(false)` if it was there, `Err` if account `by` has started
+    /// as many today as it may. `by` is None where there is no limit.
     pub async fn create_room(
         &self,
         id: &str,
         auth_key: &[u8],
         group_info: &[u8],
         closable: bool,
-    ) -> anyhow::Result<bool> {
+        by: Option<i64>,
+    ) -> anyhow::Result<Result<bool, String>> {
+        let mut tx = self.pool.begin().await?;
         let done = sqlx::query("INSERT OR IGNORE INTO rooms (id, auth_key, epoch, group_info, closable) VALUES (?, ?, 0, ?, ?)")
             .bind(id)
             .bind(auth_key)
             .bind(group_info)
             .bind(closable)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
-        Ok(done.rows_affected() == 1)
+        if done.rows_affected() == 0 {
+            return Ok(Ok(false));
+        }
+        if let Some(user_id) = by {
+            // A count for today, not which rooms: rooms name nobody.
+            let counted = sqlx::query(
+                "UPDATE users SET rooms_today = CASE WHEN rooms_day = unixepoch() / 86400 THEN rooms_today + 1 ELSE 1 END,
+                        rooms_day = unixepoch() / 86400
+                  WHERE id = ? AND (rooms_day != unixepoch() / 86400 OR rooms_today < ?)",
+            )
+            .bind(user_id)
+            .bind(MAX_ROOMS_PER_DAY)
+            .execute(&mut *tx)
+            .await?;
+            if counted.rows_affected() == 0 {
+                return Ok(Err(format!(
+                    "you have started {MAX_ROOMS_PER_DAY} conversations today, as many as one account may; try again tomorrow"
+                )));
+            }
+        }
+        tx.commit().await?;
+        Ok(Ok(true))
     }
 
     /// Accepts a commit made in `epoch` if the room is still in it, and
@@ -1480,8 +1625,13 @@ mod tests {
     async fn a_channel_room_made_early_cannot_be_closed() {
         let db = Db::open_in_memory().await.unwrap();
         let room = heimdall_proto::channel_room_id("Hiking", "example.org");
-        assert!(db.create_room(&room, &[1; 32], &[1], true).await.unwrap());
-        db.create_channel("Hiking", "example.org", None)
+        assert_eq!(
+            db.create_room(&room, &[1; 32], &[1], true, None)
+                .await
+                .unwrap(),
+            Ok(true)
+        );
+        db.create_channel("Hiking", "example.org", None, None)
             .await
             .unwrap()
             .unwrap();
@@ -1492,20 +1642,20 @@ mod tests {
     async fn channel_directory_names_nobody() {
         let db = Db::open_in_memory().await.unwrap();
         assert_eq!(
-            db.create_channel(" Hiking ", "example.org", None)
+            db.create_channel(" Hiking ", "example.org", None, None)
                 .await
                 .unwrap(),
             Ok(Some("Hiking".into()))
         );
         assert_eq!(
-            db.create_channel("hiking", "example.org", None)
+            db.create_channel("hiking", "example.org", None, None)
                 .await
                 .unwrap(),
             Ok(None),
             "taken"
         );
         assert!(
-            db.create_channel("a@b", "example.org", None)
+            db.create_channel("a@b", "example.org", None, None)
                 .await
                 .unwrap()
                 .is_err()
@@ -1523,16 +1673,12 @@ mod tests {
     #[tokio::test]
     async fn rooms_take_the_first_commit_of_each_epoch() {
         let db = Db::open_in_memory().await.unwrap();
-        assert!(db.create_room("r", b"auth", b"info0", true).await.unwrap());
-        assert!(
-            !db.create_room("r", b"other", b"x", true).await.unwrap(),
-            "made once"
-        );
-        assert!(
-            db.create_room("channel", b"auth", b"info0", false)
-                .await
-                .unwrap()
-        );
+        let made = db.create_room("r", b"auth", b"info0", true, None);
+        assert_eq!(made.await.unwrap(), Ok(true));
+        let again = db.create_room("r", b"other", b"x", true, None);
+        assert_eq!(again.await.unwrap(), Ok(false), "made once");
+        let channel = db.create_room("channel", b"auth", b"info0", false, None);
+        assert_eq!(channel.await.unwrap(), Ok(true));
         assert!(!db.delete_room("channel").await.unwrap(), "channels stay");
         assert_eq!(
             db.commit_room("r", 0, b"c0", b"info1").await.unwrap(),
@@ -1568,7 +1714,11 @@ mod tests {
             "not until keys are published"
         );
         db.set_identity(kim.id, &identity).await.unwrap();
-        assert!(db.register_device("device01", kim.id, None).await.unwrap());
+        assert!(
+            db.register_device("device01", kim.id, None, true)
+                .await
+                .unwrap()
+        );
         let cert = DeviceCert {
             address: "kim@a.org".into(),
             device: "device01".into(),
@@ -1583,7 +1733,11 @@ mod tests {
         );
         // Another account cannot take the device id.
         let sam = db.create_user("Sam", "sam password").await.unwrap();
-        assert!(!db.register_device("device01", sam.id, None).await.unwrap());
+        assert!(
+            !db.register_device("device01", sam.id, None, true)
+                .await
+                .unwrap()
+        );
         // Starting over drops the old certificates.
         db.set_identity(kim.id, &identity).await.unwrap();
         assert!(db.device_certs(kim.id).await.unwrap().is_empty());
@@ -1801,5 +1955,81 @@ mod tests {
         }
         let db = Db::open(&path).await.unwrap();
         db.verify("Kim", "correct horse").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn accounts_make_only_so_many_channels_and_rooms() {
+        let db = Db::open_in_memory().await.unwrap();
+        let kim = db.create_user("Kim", "kim password").await.unwrap();
+        for i in 0..MAX_CHANNELS_PER_ACCOUNT {
+            let name = format!("Channel{i}");
+            let made = db.create_channel(&name, "example.org", None, Some(kim.id));
+            assert_eq!(made.await.unwrap(), Ok(Some(name)));
+        }
+        let one_more = db.create_channel("OneMore", "example.org", None, Some(kim.id));
+        assert!(one_more.await.unwrap().is_err());
+        assert_eq!(db.find_channel("OneMore").await.unwrap(), None);
+        // A name already taken costs nothing and says so.
+        let taken = db.create_channel("Channel0", "example.org", None, Some(kim.id));
+        assert_eq!(taken.await.unwrap(), Ok(None));
+        let room = heimdall_proto::channel_room_id("Channel7", "example.org");
+        assert_eq!(
+            db.channel_by_room(&room).await.unwrap().map(|(n, _)| n),
+            Some("Channel7".into())
+        );
+
+        for i in 0..MAX_ROOMS_PER_DAY {
+            let id = format!("room{i}");
+            let made = db.create_room(&id, b"a", b"g", true, Some(kim.id));
+            assert_eq!(made.await.unwrap(), Ok(true));
+        }
+        let made = db.create_room("one-more", b"a", b"g", true, Some(kim.id));
+        assert!(made.await.unwrap().is_err());
+        assert_eq!(db.room("one-more").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn channel_rooms_are_filled_in_for_the_domain() {
+        let db = Db::open_in_memory().await.unwrap();
+        db.create_channel("Hiking", "example.org", None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        // As a channel made before room ids were stored, or under another
+        // domain, would have it.
+        sqlx::query("UPDATE channels SET room_id = NULL")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        db.fill_channel_rooms("example.net").await.unwrap();
+        let room = heimdall_proto::channel_room_id("Hiking", "example.net");
+        assert!(db.channel_by_room(&room).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_saved_login_cannot_take_another_devices_id() {
+        let db = Db::open_in_memory().await.unwrap();
+        let kim = db.create_user("Kim", "kim password").await.unwrap();
+        let phone = db
+            .issue_token(kim.id, TokenKind::Device, "Phone")
+            .await
+            .unwrap();
+        let phone = db.use_token(&phone, TokenKind::Device).await.unwrap();
+        let phone = phone.unwrap().token_id;
+        let laptop = db
+            .issue_token(kim.id, TokenKind::Device, "Laptop")
+            .await
+            .unwrap();
+        let laptop = db.use_token(&laptop, TokenKind::Device).await.unwrap();
+        let laptop = laptop.unwrap().token_id;
+        let claim = |token, take_over| db.register_device("phone-device", kim.id, token, take_over);
+        assert!(claim(Some(phone), false).await.unwrap());
+        assert!(claim(Some(phone), false).await.unwrap(), "its own again");
+        assert!(
+            !claim(Some(laptop), false).await.unwrap(),
+            "another device's saved login"
+        );
+        // Logging in with the password again may.
+        assert!(claim(Some(laptop), true).await.unwrap());
     }
 }

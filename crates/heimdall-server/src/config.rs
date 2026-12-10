@@ -278,6 +278,8 @@ impl FileConfig {
                 cert: self.quic.cert.clone(),
                 key: self.quic.key.clone(),
             }),
+            send_budget: crate::SEND_BUDGET,
+            write_timeout: crate::WRITE_TIMEOUT,
         }
     }
 }

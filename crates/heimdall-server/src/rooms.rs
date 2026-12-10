@@ -15,12 +15,11 @@ use heimdall_proto::{
     AudioDown, AudioUp, ECHO_STREAM, MAX_GROUP_MESSAGE, MAX_NOTE, RoomCommit, RoomEvent,
     RoomRequest, ServerMessage, room_id, valid_room, verify_room_proof,
 };
-use tokio::sync::mpsc;
 
 use heimdall_proto::moderation::ChannelState;
 
 use crate::AppState;
-use crate::hub::Outbound;
+use crate::hub::{OutTx, Outbound};
 
 pub type RoomConnId = u64;
 
@@ -54,7 +53,7 @@ const MAX_FETCH_BYTES: usize = 1 << 20;
 const FLOOR_COOLDOWN: Duration = Duration::from_secs(3);
 
 struct RoomConn {
-    tx: mpsc::Sender<Outbound>,
+    tx: OutTx,
     /// Whose it is: the account's address.
     account: String,
     /// Room id to this connection's number in it.
@@ -91,8 +90,8 @@ pub struct Rooms {
     rooms: HashMap<String, LiveRoom>,
 }
 
-fn send_to(tx: &mpsc::Sender<Outbound>, event: &RoomEvent) {
-    let _ = tx.try_send(Outbound::Text(wrap(event)));
+fn send_to(tx: &OutTx, event: &RoomEvent) {
+    let _ = tx.send(Outbound::Text(wrap(event)));
 }
 
 /// A room event as sent: in a `ServerMessage::Room`.
@@ -104,7 +103,7 @@ fn wrap(event: &RoomEvent) -> String {
 }
 
 impl Rooms {
-    pub fn connect(&mut self, tx: mpsc::Sender<Outbound>, account: String) -> RoomConnId {
+    pub fn connect(&mut self, tx: OutTx, account: String) -> RoomConnId {
         self.next_conn += 1;
         self.conns.insert(
             self.next_conn,
@@ -134,7 +133,7 @@ impl Rooms {
         let json = wrap(event);
         for conn in live.subs.values().filter(|c| Some(**c) != except) {
             if let Some(c) = self.conns.get(conn) {
-                let _ = c.tx.try_send(Outbound::Text(json.clone()));
+                let _ = c.tx.send(Outbound::Text(json.clone()));
             }
         }
     }
@@ -510,7 +509,7 @@ impl Rooms {
         .encode();
         for target in live.subs.values().filter(|c| **c != conn) {
             if let Some(c) = self.conns.get(target) {
-                let _ = c.tx.try_send(Outbound::Binary(frame.clone()));
+                let _ = c.tx.send(Outbound::Binary(frame.clone()));
             }
         }
     }
@@ -552,13 +551,15 @@ fn reject(state: &AppState, conn: RoomConnId, room: String, reason: &str) {
 
 /// Handles one request; failures in the database are logged and reported
 /// as a server error.
+/// `user_id` is the connection's account, for its limits.
 pub(crate) async fn handle(
     state: &AppState,
     conn: RoomConnId,
+    user_id: i64,
     challenge: &[u8],
     request: RoomRequest,
 ) {
-    if let Err(e) = handle_inner(state, conn, challenge, request).await {
+    if let Err(e) = handle_inner(state, conn, user_id, challenge, request).await {
         tracing::error!("room request: {e:#}");
         state.rooms.lock().send(
             conn,
@@ -574,6 +575,7 @@ pub(crate) async fn handle(
 async fn handle_inner(
     state: &AppState,
     conn: RoomConnId,
+    user_id: i64,
     challenge: &[u8],
     request: RoomRequest,
 ) -> anyhow::Result<()> {
@@ -624,7 +626,12 @@ async fn handle_inner(
                 Err(message) => return Ok(send(RoomEvent::Error { message })),
             };
             match db
-                .create_channel(&name, &state.config.domain, admin_key.as_deref())
+                .create_channel(
+                    &name,
+                    &state.config.domain,
+                    admin_key.as_deref(),
+                    Some(user_id),
+                )
                 .await?
             {
                 Ok(Some(stored)) => send(RoomEvent::Channel {
@@ -697,7 +704,7 @@ async fn handle_inner(
             // Held until the room is open, so new rules cannot slip in
             // between checking them and opening.
             let _writing = state.channel_writes.lock().await;
-            let found = db.channel_by_room(&room, &state.config.domain).await?;
+            let found = db.channel_by_room(&room).await?;
             if let Some((_, channel)) = &found {
                 let account = state.rooms.lock().account(conn);
                 if channel.as_ref().is_some_and(|c| !c.allows(&account)) {
@@ -739,7 +746,7 @@ async fn handle_inner(
                 return Ok(());
             }
             // Channels' rooms are made so nobody can close them.
-            if is_channel_room(state, db, &room).await? || !db.delete_room(&room).await? {
+            if is_channel_room(db, &room).await? || !db.delete_room(&room).await? {
                 send(RoomEvent::Error {
                     message: "that room cannot be closed".into(),
                 });
@@ -801,7 +808,7 @@ async fn handle_inner(
             }
             // A channel's room must not be deletable: whoever made it
             // could otherwise wipe it for everyone.
-            if closable && is_channel_room(state, db, &room).await? {
+            if closable && is_channel_room(db, &room).await? {
                 reject(state, conn, room, "a channel's room cannot be closable");
                 return Ok(());
             }
@@ -810,13 +817,13 @@ async fn handle_inner(
                 reject(state, conn, room, "open the room again");
                 return Ok(());
             };
-            if db
-                .create_room(&room, &auth_key, &group_info, closable)
+            match db
+                .create_room(&room, &auth_key, &group_info, closable, Some(user_id))
                 .await?
             {
-                send(RoomEvent::Accepted { room, epoch: 0 });
-            } else {
-                reject(state, conn, room, "someone else started it first");
+                Ok(true) => send(RoomEvent::Accepted { room, epoch: 0 }),
+                Ok(false) => reject(state, conn, room, "someone else started it first"),
+                Err(message) => reject(state, conn, room, &message),
             }
         }
         RoomRequest::Commit {
@@ -905,9 +912,7 @@ async fn handle_inner(
                 return Ok(());
             }
             let _writing = state.channel_writes.lock().await;
-            let Some((name, Some(mut current))) =
-                db.channel_by_room(&room, &state.config.domain).await?
-            else {
+            let Some((name, Some(mut current))) = db.channel_by_room(&room).await? else {
                 send(RoomEvent::Error {
                     message: "this channel has no admins".into(),
                 });
@@ -967,7 +972,7 @@ async fn handle_inner(
                 return Ok(());
             }
             let _writing = state.channel_writes.lock().await;
-            let found = db.channel_by_room(&room, &state.config.domain).await?;
+            let found = db.channel_by_room(&room).await?;
             let Some((name, Some(mut current))) = found else {
                 send(RoomEvent::Error {
                     message: "this channel has no admins".into(),
@@ -1051,13 +1056,8 @@ async fn handle_inner(
 }
 
 /// Whether `room` is the room of a channel in the directory.
-async fn is_channel_room(state: &AppState, db: &crate::Db, room: &str) -> anyhow::Result<bool> {
-    let domain = &state.config.domain;
-    Ok(db
-        .list_channels()
-        .await?
-        .iter()
-        .any(|name| heimdall_proto::channel_room_id(name, domain) == room))
+async fn is_channel_room(db: &crate::Db, room: &str) -> anyhow::Result<bool> {
+    Ok(db.channel_by_room(room).await?.is_some())
 }
 
 /// The admin key and the admins' longest turn in a channel's state.

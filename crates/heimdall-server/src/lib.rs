@@ -39,7 +39,7 @@ use heimdall_proto::{
     AudioDown, ClientMessage, FRAME_MS, MAX_VAULT, PROTOCOL_VERSION, RoomEvent, ServerMessage,
     address_key, split_address,
 };
-use hub::{ConnId, ECHO_DELAY, EchoPlayback, Hub, Outbound};
+use hub::{ConnId, ECHO_DELAY, EchoPlayback, Hub, OutTx, Outbound, out_queue};
 use rooms::Rooms;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -47,9 +47,21 @@ use tokio::sync::mpsc;
 /// Name and version reported in `Welcome`.
 pub const SERVER_NAME: &str = concat!("Heimdall ", env!("CARGO_PKG_VERSION"));
 
-/// How many outgoing messages may queue up for one slow client before new
-/// ones are dropped.
-pub(crate) const CLIENT_QUEUE: usize = 512;
+/// How many bytes may wait to go out to one client before it is taken to
+/// have stopped reading and is disconnected: room for a vault and a large
+/// Fetch at once, many times over.
+pub const SEND_BUDGET: usize = 8 * 1024 * 1024;
+
+/// How long one write to a client may take before it is taken to have
+/// stopped reading and is disconnected.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How many incoming messages may wait to be handled. Reading stops while
+/// they do, so a fast sender is slowed down instead of filling memory.
+pub(crate) const INBOUND_QUEUE: usize = 8;
+
+/// How long a closing connection has to send what is queued for it.
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
 
 /// How long a new connection has to log in.
 pub(crate) const LOGIN_TIMEOUT: Duration = Duration::from_secs(15);
@@ -93,6 +105,10 @@ pub struct Config {
     pub log_addresses: config::LogAddresses,
     /// QUIC, the clients' first choice; None for the WebSocket alone.
     pub quic: Option<QuicConfig>,
+    /// Bytes that may wait to go out to one client ([`SEND_BUDGET`]).
+    pub send_budget: usize,
+    /// Longest one write to a client may take ([`WRITE_TIMEOUT`]).
+    pub write_timeout: Duration,
 }
 
 /// Where and how to take QUIC connections.
@@ -119,6 +135,8 @@ impl Default for Config {
             push_allow_local: false,
             log_addresses: config::LogAddresses::Failures,
             quic: None,
+            send_budget: SEND_BUDGET,
+            write_timeout: WRITE_TIMEOUT,
         }
     }
 }
@@ -170,6 +188,9 @@ pub async fn serve(listener: TcpListener, config: Config, db: Db) -> anyhow::Res
     } else {
         None
     };
+    // Channels made before their room id was stored, or under another
+    // domain, get theirs now.
+    db.fill_channel_rooms(&config.domain).await?;
     let state = AppState {
         push,
         hub: Arc::new(Mutex::new(Hub::default())),
@@ -309,7 +330,6 @@ async fn play_echo(
     let text = |msg: ServerMessage| Outbound::Text(msg.to_json());
     if tx
         .send(text(ServerMessage::EchoStarted { stream }))
-        .await
         .is_err()
     {
         return;
@@ -329,18 +349,15 @@ async fn play_echo(
                 }
                 .encode(),
             ))
-            .await
             .is_err()
         {
             return;
         }
     }
-    let _ = tx
-        .send(text(ServerMessage::EchoEnded {
-            stream,
-            reason: None,
-        }))
-        .await;
+    let _ = tx.send(text(ServerMessage::EchoEnded {
+        stream,
+        reason: None,
+    }));
 }
 
 /// The client's address. Behind a reverse proxy on the same machine the TCP
@@ -369,7 +386,8 @@ async fn ws_handler(
 
 async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
     let (mut sink, mut stream) = socket.split();
-    let (tx, mut rx) = mpsc::channel::<Outbound>(CLIENT_QUEUE);
+    let (tx, mut rx) = out_queue(state.config.send_budget);
+    let write_timeout = state.config.write_timeout;
 
     let writer = tokio::spawn(async move {
         let mut ping = tokio::time::interval(PING_INTERVAL);
@@ -383,15 +401,26 @@ async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
                 },
                 _ = ping.tick() => Message::Ping(Default::default()),
             };
-            if sink.send(msg).await.is_err() {
-                break;
+            // A client that stops reading fills the socket's buffers; it is
+            // let go rather than waited on for ever.
+            match tokio::time::timeout(write_timeout, sink.send(msg)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    tracing::info!("closing a connection that stopped reading");
+                    return;
+                }
             }
         }
-        let _ = sink.close().await;
+        if rx.over_budget() {
+            tracing::info!("closing a connection that stopped reading");
+            return;
+        }
+        let _ = tokio::time::timeout(write_timeout, sink.close()).await;
     });
 
-    let (in_tx, inbound) = mpsc::channel::<Inbound>(CLIENT_QUEUE);
-    tokio::spawn(async move {
+    let (in_tx, inbound) = mpsc::channel::<Inbound>(INBOUND_QUEUE);
+    let reader = tokio::spawn(async move {
         while let Some(Ok(msg)) = stream.next().await {
             let item = match msg {
                 Message::Text(text) => Inbound::Text(text.to_string()),
@@ -404,7 +433,9 @@ async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
             }
         }
     });
-    run_session(state, addr, inbound, tx, writer, Some(IDLE_LIMIT)).await
+    run_session(state, addr, inbound, tx, writer, Some(IDLE_LIMIT)).await;
+    // Whatever ended the session, stop reading: the socket goes with it.
+    reader.abort();
 }
 
 /// What came in on a connection, whatever carries it. The channel ends
@@ -424,7 +455,7 @@ pub(crate) async fn run_session(
     state: AppState,
     addr: String,
     mut inbound: mpsc::Receiver<Inbound>,
-    tx: mpsc::Sender<Outbound>,
+    tx: OutTx,
     mut writer: tokio::task::JoinHandle<()>,
     idle: Option<Duration>,
 ) {
@@ -432,7 +463,7 @@ pub(crate) async fn run_session(
         Ok(Some(Inbound::Text(text))) => ClientMessage::from_json(&text),
         Ok(_) => return finish(tx, writer).await,
         Err(_) => {
-            let _ = tx.try_send(Outbound::Text(
+            let _ = tx.send(Outbound::Text(
                 ServerMessage::Error {
                     message: "timed out waiting for login".into(),
                 }
@@ -444,7 +475,7 @@ pub(crate) async fn run_session(
     let first = match first {
         Ok(msg) => msg,
         Err(e) => {
-            let _ = tx.try_send(Outbound::Text(
+            let _ = tx.send(Outbound::Text(
                 ServerMessage::Error {
                     message: e.to_string(),
                 }
@@ -461,6 +492,7 @@ pub(crate) async fn run_session(
         device_token,
         key_device,
         may_admin,
+        first_party,
     }) = login(&state, first, &tx, &addr).await
     else {
         return finish(tx, writer).await;
@@ -518,7 +550,7 @@ pub(crate) async fn run_session(
         match msg {
             Inbound::Text(text) => match ClientMessage::from_json(&text) {
                 Ok(ClientMessage::Room { request }) => {
-                    rooms::handle(&state, room_conn, &challenge, request).await
+                    rooms::handle(&state, room_conn, user_id, &challenge, request).await
                 }
                 Ok(msg) => {
                     let session = Session {
@@ -528,6 +560,7 @@ pub(crate) async fn run_session(
                         device_token,
                         key_device: key_device.as_deref(),
                         may_admin,
+                        first_party,
                     };
                     handle_message(&state, &session, msg).await
                 }
@@ -583,11 +616,14 @@ async fn next_inbound(
     }
 }
 
-/// Closes a connection once what is queued for it is sent.
-async fn finish(tx: mpsc::Sender<Outbound>, writer: tokio::task::JoinHandle<()>) {
-    let _ = tx.send(Outbound::Close).await;
+/// Closes a connection once what is queued for it is sent, or after
+/// [`CLOSE_WAIT`] if the client is not taking it.
+async fn finish(tx: OutTx, mut writer: tokio::task::JoinHandle<()>) {
+    let _ = tx.send(Outbound::Close);
     drop(tx);
-    let _ = writer.await;
+    if tokio::time::timeout(CLOSE_WAIT, &mut writer).await.is_err() {
+        writer.abort();
+    }
 }
 
 /// Who a logged-in connection is.
@@ -600,6 +636,40 @@ pub(crate) struct Session<'a> {
     pub(crate) key_device: Option<&'a str>,
     /// Whether this login may use admin rights (an app's token may not).
     pub(crate) may_admin: bool,
+    /// Logged in by a Heimdall app itself, with the password, a one-time
+    /// link or the device token it got that way; not by another app with
+    /// an OAuth token, which may not change the account ([`app_may`]).
+    pub(crate) first_party: bool,
+}
+
+/// Whether another app, logged in with an OAuth token, may send `msg`.
+/// Such apps may talk: rooms, Echo, push and their own logout. What
+/// changes or reads the account itself (its keys, devices, vault, recovery
+/// copy, inbox and linking new devices) stays with the person's own
+/// Heimdall apps. Every message is listed, so a new one must be placed.
+fn app_may(msg: &ClientMessage) -> bool {
+    match msg {
+        ClientMessage::Login { .. }
+        | ClientMessage::TokenLogin { .. }
+        | ClientMessage::ForgetDevice
+        | ClientMessage::PushSubscribe { .. }
+        | ClientMessage::PushUnsubscribe
+        | ClientMessage::EchoStart
+        | ClientMessage::EchoEnd
+        | ClientMessage::Room { .. } => true,
+        // Needs the admin scope as well, checked on its own.
+        ClientMessage::Admin(_) => true,
+        ClientMessage::SetIdentity { .. }
+        | ClientMessage::SetDevice { .. }
+        | ClientMessage::VaultGet
+        | ClientMessage::VaultPut { .. }
+        | ClientMessage::RecoveryGet
+        | ClientMessage::RecoveryPut { .. }
+        | ClientMessage::InboxAck { .. }
+        | ClientMessage::LinkStart { .. }
+        | ClientMessage::LinkFetch
+        | ClientMessage::LinkAnswer { .. } => false,
+    }
 }
 
 async fn handle_message(state: &AppState, session: &Session<'_>, msg: ClientMessage) {
@@ -628,12 +698,18 @@ async fn handle_inner(
         device_token,
         key_device,
         may_admin,
+        first_party,
     } = *session;
     let db = &state.db;
     let send = |msg: ServerMessage| state.hub.lock().send(conn, &msg);
     let error = |message: &str| ServerMessage::Error {
         message: message.to_string(),
     };
+    if !first_party && !app_may(&msg) {
+        return Ok(send(error(
+            "apps approved through OAuth cannot change this account's keys, devices or saved data; use a Heimdall app you logged in to yourself",
+        )));
+    }
     match msg {
         // Handled by the connection loop, which keeps the room budget.
         ClientMessage::Room { .. } => {}
@@ -660,7 +736,9 @@ async fn handle_inner(
             if !identity.verify() {
                 return Ok(send(error("those keys do not check out")));
             }
-            let old = db.identity(user_id).await?;
+            let stored = db.identity_stored(user_id).await?;
+            let old: Option<heimdall_proto::IdentityInfo> =
+                stored.as_deref().and_then(|s| serde_json::from_str(s).ok());
             if let Some(old) = &old
                 && *old != identity
                 && !replace
@@ -671,7 +749,17 @@ async fn handle_inner(
                 }));
             }
             let starting_over = old.is_some_and(|old| old != identity);
-            db.set_identity(user_id, &identity).await?;
+            // Only if nobody changed them since they were read: two devices
+            // at once must not both think theirs were kept.
+            if !db
+                .replace_identity(user_id, stored.as_deref(), &identity)
+                .await?
+            {
+                if let Some(now) = db.identity(user_id).await? {
+                    send(ServerMessage::IdentityChanged { identity: now });
+                }
+                return Ok(());
+            }
             if starting_over {
                 tracing::info!(user = %name, "the account changed its keys");
                 // The other devices no longer have the keys: their logins
@@ -856,18 +944,14 @@ struct LoggedIn {
     /// The app install's device id, once registered.
     key_device: Option<String>,
     may_admin: bool,
+    first_party: bool,
 }
 
 /// Checks `Login` or `TokenLogin`. Returns the session, or `None` after
 /// sending the client an error.
-async fn login(
-    state: &AppState,
-    first: ClientMessage,
-    tx: &mpsc::Sender<Outbound>,
-    addr: &str,
-) -> Option<LoggedIn> {
+async fn login(state: &AppState, first: ClientMessage, tx: &OutTx, addr: &str) -> Option<LoggedIn> {
     let reject = |message: String| {
-        let _ = tx.try_send(Outbound::Text(ServerMessage::Error { message }.to_json()));
+        let _ = tx.send(Outbound::Text(ServerMessage::Error { message }.to_json()));
     };
     let (protocol, key_device) = match &first {
         ClientMessage::Login {
@@ -903,6 +987,10 @@ async fn login(
     // What the login may do: a password login everything, a token what it
     // was given.
     let mut scopes = db::ALL_SCOPES.to_string();
+    // Whether it is the person's own Heimdall app, not another app with an
+    // OAuth token; and whether it may take over a device id another device
+    // token holds (a login with the password or a one-time link may).
+    let (mut first_party, mut take_over) = (true, true);
     let (mut account, device, mut device_token): (Account, Option<String>, Option<i64>) =
         match first {
             ClientMessage::Login {
@@ -932,7 +1020,7 @@ async fn login(
                             tracing::error!("login error: {inner:#}");
                         }
                         if matches!(e, AuthError::BadCredentials) {
-                            tracing::warn!(addr = state.config.log_addr(addr, true), user = %username.trim(), "failed login");
+                            tracing::warn!(addr = state.config.log_addr(addr, true), user = ?username.trim(), "failed login");
                             tokio::time::sleep(LOGIN_FAILURE_DELAY).await;
                         }
                         reject(e.to_string());
@@ -962,6 +1050,8 @@ async fn login(
                     }
                     Some((found, device, is_device)) => {
                         scopes = found.scopes.clone();
+                        first_party = !found.app;
+                        take_over = !is_device;
                         // A link token is used up: only a device token stays.
                         let existing = is_device.then_some(found.token_id);
                         (found.account, device, existing)
@@ -979,6 +1069,15 @@ async fn login(
             }
             _ => unreachable!(),
         };
+
+    // Before a token is issued for it: a login that will be refused must
+    // not leave one behind. Checked again under the hub's lock below.
+    let too_many =
+        || format!("this account already has {MAX_CONNECTIONS} connections; close some first");
+    if state.hub.lock().conns_of_id(account.id).len() >= MAX_CONNECTIONS {
+        reject(too_many());
+        return None;
+    }
 
     let mut new_token = None;
     if let Some(label) = device {
@@ -1001,25 +1100,6 @@ async fn login(
             Err(e) => tracing::error!("issuing a device token: {e:#}"),
         }
     }
-
-    let key_device = match key_device {
-        Some(id) => match state
-            .db
-            .register_device(&id, account.id, device_token)
-            .await
-        {
-            Ok(true) => Some(id),
-            Ok(false) => {
-                tracing::warn!(user = %account.username, "device id belongs to another account");
-                None
-            }
-            Err(e) => {
-                tracing::error!("registering a device: {e:#}");
-                None
-            }
-        },
-        None => None,
-    };
 
     let loaded = async {
         anyhow::Ok((
@@ -1045,40 +1125,102 @@ async fn login(
         // Counted under the same lock as the login, so logins at the same
         // moment cannot all slip under the limit.
         if hub.conns_of_id(account.id).len() >= MAX_CONNECTIONS {
-            reject(format!(
-                "this account already has {MAX_CONNECTIONS} connections; close some first"
-            ));
+            None
+        } else {
+            let conn = hub.login(
+                tx.clone(),
+                account.id,
+                account.username.clone(),
+                account.admin,
+                device_token,
+            );
+            let domain = state.config.domain.clone();
+            hub.send(
+                conn,
+                &ServerMessage::Welcome {
+                    name: account.username.clone(),
+                    address: format!("{}@{domain}", account.username),
+                    domain,
+                    server: SERVER_NAME.into(),
+                    admin: account.admin,
+                    device_token: new_token.clone(),
+                    push_key: state.push.as_ref().map(|p| p.public_key().to_string()),
+                    identity,
+                    devices,
+                },
+            );
+            if !inbox.is_empty() {
+                hub.send(conn, &ServerMessage::Inbox { items: inbox });
+            }
+            if hub.link_waiting(account.id) {
+                hub.send(conn, &ServerMessage::LinkWaiting);
+            }
+            Some(conn)
+        }
+    };
+    let Some(conn) = conn else {
+        // The token just issued would only be left lying about.
+        if new_token.is_some()
+            && let Some(id) = device_token
+            && let Err(e) = state.db.revoke_token(id).await
+        {
+            tracing::error!("revoking an unused device token: {e:#}");
+        }
+        reject(too_many());
+        return None;
+    };
+
+    // The account may have been disabled, or the token revoked, while this
+    // login was being checked: too early for that to kick this connection,
+    // which was not in the hub yet. Now it is, so a later change kicks it,
+    // and an earlier one shows here.
+    let still_valid = async {
+        let active = state
+            .db
+            .account_by_id(account.id)
+            .await?
+            .is_some_and(|a| !a.disabled);
+        let token = match device_token {
+            Some(id) => state.db.token_alive(id).await?,
+            None => true,
+        };
+        anyhow::Ok(active && token)
+    };
+    match still_valid.await {
+        Ok(true) => {}
+        Ok(false) => {
+            state.hub.lock().disconnect(conn);
+            reject("this login was revoked or the account disabled while logging in".into());
             return None;
         }
-        let conn = hub.login(
-            tx.clone(),
-            account.id,
-            account.username.clone(),
-            account.admin,
-            device_token,
-        );
-        let domain = state.config.domain.clone();
-        hub.send(
-            conn,
-            &ServerMessage::Welcome {
-                name: account.username.clone(),
-                address: format!("{}@{domain}", account.username),
-                domain,
-                server: SERVER_NAME.into(),
-                admin: account.admin,
-                device_token: new_token,
-                push_key: state.push.as_ref().map(|p| p.public_key().to_string()),
-                identity,
-                devices,
-            },
-        );
-        if !inbox.is_empty() {
-            hub.send(conn, &ServerMessage::Inbox { items: inbox });
+        Err(e) => {
+            tracing::error!("checking a login again: {e:#}");
+            state.hub.lock().disconnect(conn);
+            reject("server error".into());
+            return None;
         }
-        if hub.link_waiting(account.id) {
-            hub.send(conn, &ServerMessage::LinkWaiting);
-        }
-        conn
+    }
+
+    // Only the person's own Heimdall apps are devices: another app cannot
+    // publish a certificate, so it has no use for a device id, and must not
+    // claim (and then forget) another device's.
+    let key_device = match key_device {
+        Some(id) if first_party => match state
+            .db
+            .register_device(&id, account.id, device_token, take_over)
+            .await
+        {
+            Ok(true) => Some(id),
+            Ok(false) => {
+                tracing::warn!(user = %account.username, "device id belongs to another account or device");
+                None
+            }
+            Err(e) => {
+                tracing::error!("registering a device: {e:#}");
+                None
+            }
+        },
+        _ => None,
     };
     if account.admin {
         match admin::admin_state(state).await {
@@ -1105,5 +1247,6 @@ async fn login(
         device_token,
         key_device,
         may_admin,
+        first_party,
     })
 }

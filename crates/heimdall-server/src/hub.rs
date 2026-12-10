@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use heimdall_proto::{AudioUp, ECHO_STREAM, FRAME_MS, MAX_TALK_SECONDS, ServerMessage, name_key};
@@ -28,6 +28,113 @@ pub enum Outbound {
     Binary(Vec<u8>),
     /// Close the connection after sending what is queued.
     Close,
+}
+
+/// What a queued message is counted as: its bytes, and a little for the
+/// queue's own bookkeeping, so that many tiny messages count too.
+const QUEUED_OVERHEAD: usize = 64;
+
+impl Outbound {
+    fn cost(&self) -> usize {
+        match self {
+            Outbound::Text(s) => s.len() + QUEUED_OVERHEAD,
+            Outbound::Binary(b) => b.len() + QUEUED_OVERHEAD,
+            Outbound::Close => 0,
+        }
+    }
+}
+
+/// What is waiting to go out to one connection, shared by both ends.
+struct Queued {
+    bytes: AtomicUsize,
+    budget: usize,
+    /// Set once the queue ran over its budget: the connection is closing.
+    over: AtomicBool,
+    wake: tokio::sync::Notify,
+}
+
+/// The sending end of a connection's outgoing queue. The queue is counted
+/// in bytes, not messages: a client that stops reading must not make the
+/// server hold on to everything sent its way (one vault is half a
+/// megabyte). Past the budget the connection is closed, and the client
+/// can come back and fetch what it missed.
+#[derive(Clone)]
+pub struct OutTx {
+    tx: mpsc::UnboundedSender<Outbound>,
+    queued: Arc<Queued>,
+}
+
+/// The writer's end of a connection's outgoing queue.
+pub struct OutRx {
+    rx: mpsc::UnboundedReceiver<Outbound>,
+    queued: Arc<Queued>,
+}
+
+/// A connection's outgoing queue, holding at most `budget` bytes.
+pub fn out_queue(budget: usize) -> (OutTx, OutRx) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let queued = Arc::new(Queued {
+        bytes: AtomicUsize::new(0),
+        budget,
+        over: AtomicBool::new(false),
+        wake: tokio::sync::Notify::new(),
+    });
+    (
+        OutTx {
+            tx,
+            queued: queued.clone(),
+        },
+        OutRx { rx, queued },
+    )
+}
+
+impl OutTx {
+    /// Queues a message without waiting. Err if the connection is closing,
+    /// or this message would take its queue over the budget, which closes
+    /// it.
+    #[allow(clippy::result_unit_err)]
+    pub fn send(&self, msg: Outbound) -> Result<(), ()> {
+        let q = &self.queued;
+        if q.over.load(Ordering::SeqCst) {
+            return Err(());
+        }
+        let cost = msg.cost();
+        let before = q.bytes.fetch_add(cost, Ordering::SeqCst);
+        if before + cost > q.budget {
+            q.bytes.fetch_sub(cost, Ordering::SeqCst);
+            q.over.store(true, Ordering::SeqCst);
+            q.wake.notify_one();
+            return Err(());
+        }
+        self.tx.send(msg).map_err(|_| {
+            q.bytes.fetch_sub(cost, Ordering::SeqCst);
+        })
+    }
+}
+
+impl OutRx {
+    /// The next message to write, or None once the connection should
+    /// close: every sender is gone, or the queue ran over its budget.
+    pub async fn recv(&mut self) -> Option<Outbound> {
+        if self.over_budget() {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            _ = self.queued.wake.notified() => None,
+            msg = self.rx.recv() => {
+                if let Some(m) = &msg {
+                    self.queued.bytes.fetch_sub(m.cost(), Ordering::SeqCst);
+                }
+                msg
+            }
+        }
+    }
+
+    /// Whether the queue ran over its budget.
+    pub fn over_budget(&self) -> bool {
+        self.queued.over.load(Ordering::SeqCst)
+    }
 }
 
 #[derive(Default)]
@@ -56,7 +163,7 @@ struct User {
     admin: bool,
     /// The device token this connection logged in with, if any.
     device: Option<i64>,
-    tx: mpsc::Sender<Outbound>,
+    tx: OutTx,
     echo: Echo,
 }
 
@@ -80,7 +187,7 @@ pub struct Hub {
 
 /// A playback the caller should start with [`crate::play_echo`].
 pub struct EchoPlayback {
-    pub tx: mpsc::Sender<Outbound>,
+    pub tx: OutTx,
     pub stream: u32,
     pub frames: Vec<(u32, Vec<u8>)>,
     pub cancel: Arc<AtomicBool>,
@@ -112,7 +219,7 @@ impl Hub {
                 },
             );
             if let Some(user) = self.users.get(&conn) {
-                let _ = user.tx.try_send(Outbound::Close);
+                let _ = user.tx.send(Outbound::Close);
             }
             self.disconnect(conn);
         }
@@ -129,9 +236,9 @@ impl Hub {
 
     pub fn send(&self, conn: ConnId, msg: &ServerMessage) {
         if let Some(user) = self.users.get(&conn) {
-            // A full queue means the client is not keeping up; dropping is
-            // better than stalling everyone else.
-            let _ = user.tx.try_send(Outbound::Text(msg.to_json()));
+            // A full queue means the client is not keeping up: it is
+            // closed rather than stall everyone else.
+            let _ = user.tx.send(Outbound::Text(msg.to_json()));
         }
     }
 
@@ -148,7 +255,7 @@ impl Hub {
     /// stay: people use the app on more than one device.
     pub fn login(
         &mut self,
-        tx: mpsc::Sender<Outbound>,
+        tx: OutTx,
         id: i64,
         name: String,
         admin: bool,
@@ -200,7 +307,7 @@ impl Hub {
                 },
             );
             if let Some(user) = self.users.get(&conn) {
-                let _ = user.tx.try_send(Outbound::Close);
+                let _ = user.tx.send(Outbound::Close);
             }
             self.disconnect(conn);
         }
@@ -223,7 +330,7 @@ impl Hub {
                 },
             );
             if let Some(user) = self.users.get(&conn) {
-                let _ = user.tx.try_send(Outbound::Close);
+                let _ = user.tx.send(Outbound::Close);
             }
             self.disconnect(conn);
         }
@@ -325,7 +432,7 @@ impl Hub {
                 stream,
                 reason: Some(reason.to_string()),
             };
-            let _ = user.tx.try_send(Outbound::Text(msg.to_json()));
+            let _ = user.tx.send(Outbound::Text(msg.to_json()));
         }
         let frames = std::mem::take(&mut user.echo.recording);
         if frames.is_empty() {

@@ -78,7 +78,10 @@ data keeps its connection.
   files and the apps check it like any HTTPS site. The keys are readable
   by root only, so `packaging/certbot-deploy-hook.sh` copies each renewal
   to `/etc/heimdall/tls`, readable by the server, which loads the new files
-  by itself within ten minutes. Set nothing, and the server makes its own
+  by itself within ten minutes. Run the hook once by hand with
+  `HEIMDALL_CERT_NAME` set to the certificate's name: it keeps the name in
+  `/etc/heimdall/tls/cert-name`, so later renewals of other certificates
+  on the host are left alone. Set nothing, and the server makes its own
   certificate and publishes its fingerprint in the discovery document
   (served over HTTPS by nginx); the apps then accept exactly that one.
 
@@ -170,14 +173,16 @@ Scopes:
 - `read`: `GET /api/v1/accounts/verify_credentials` (the account's name,
   address, and whether it is an admin).
 - `talk`: log in to the WebSocket with the token (`TokenLogin`) and use
-  conversations, like the Heimdall apps.
+  rooms, Echo and push. Unlike the Heimdall apps, such an app cannot change
+  the account: its keys, devices, vault, recovery copy and inbox, and
+  linking devices, stay with apps the person logged in to themselves.
 - `admin`: server administration over the WebSocket, for admins. Without
   it, an admin's app sees a plain account.
 
 Tokens last a year from last use, like device tokens, and show on the
 account page under the app's name, where they can be logged out. None of
-this reaches what is said: an app still has to be linked from one of the
-person's devices before it can decrypt anything.
+this reaches what is said: an app with a token is not one of the person's
+devices, cannot be linked as one, and so cannot decrypt anything.
 
 ## Privacy
 

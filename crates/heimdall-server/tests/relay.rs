@@ -2146,3 +2146,54 @@ async fn discovery_points_at_another_host() {
     assert_eq!(doc["domain"], "example.net");
     assert_eq!(doc["websocket"], "wss://heimdall.example.net/ws");
 }
+
+#[tokio::test]
+async fn a_client_that_stops_reading_is_let_go() {
+    // A small budget, so the test need not queue megabytes.
+    let server = start_with(Config {
+        domain: "example.org".into(),
+        send_budget: 512 * 1024,
+        write_timeout: Duration::from_secs(1),
+        ..Config::default()
+    })
+    .await;
+    let mut kim = login(&server.url, "Kim").await;
+    send(
+        &mut kim,
+        ClientMessage::VaultPut {
+            version: 0,
+            data: vec![7; 100 * 1024],
+        },
+    )
+    .await;
+    loop {
+        if let ServerMessage::VaultSaved { .. } = recv(&mut kim).await {
+            break;
+        }
+    }
+    // Ask for far more than the budget and the socket's buffers hold, and
+    // read none of it.
+    const ASKED: usize = 200;
+    for _ in 0..ASKED {
+        send(&mut kim, ClientMessage::VaultGet).await;
+    }
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    // What made it out before the server gave up, then the end.
+    let mut vaults = 0;
+    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match kim.inner.next().await {
+                Some(Ok(Message::Text(t))) => {
+                    if let Ok(ServerMessage::Vault { .. }) = ServerMessage::from_json(t.as_str()) {
+                        vaults += 1;
+                    }
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "the connection stayed open");
+    assert!(vaults < ASKED, "every reply was queued: {vaults}");
+}

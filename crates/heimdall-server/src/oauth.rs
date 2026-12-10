@@ -14,7 +14,9 @@
 //!   to copy into the app, for apps with no browser of their own.
 //!
 //! None of this reaches conversations: those are end-to-end encrypted, and
-//! a new app still has to be linked from one of the person's devices.
+//! an app with a token is not one of the person's devices. It cannot be
+//! linked as one, nor change the account's keys, devices or vault (see
+//! `app_may` in the crate root).
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -247,7 +249,25 @@ impl StoredGrant {
 
 #[async_trait]
 impl Authorizer for Store<'_> {
-    async fn authorize(&mut self, grant: Grant) -> Result<String, ()> {
+    async fn authorize(&mut self, mut grant: Grant) -> Result<String, ()> {
+        // The approval page leaves admin out for someone who is not an
+        // admin, so the grant must too: otherwise making them an admin
+        // later would quietly make the app one.
+        let owner: i64 = grant.owner_id.parse().map_err(|_| ())?;
+        let account = self
+            .db
+            .account_by_id(owner)
+            .await
+            .map_err(|e| tracing::error!("reading an OAuth owner: {e:#}"))?
+            .ok_or(())?;
+        if !account.admin {
+            let kept: Vec<&str> = grant.scope.iter().filter(|s| *s != "admin").collect();
+            // Nothing left that the person saw and allowed.
+            if kept.is_empty() {
+                return Err(());
+            }
+            grant.scope = kept.join(" ").parse().map_err(|_| ())?;
+        }
         let code = crate::db::new_secret();
         let json = serde_json::to_string(&StoredGrant::of(&grant)).map_err(|_| ())?;
         let until = grant
@@ -360,7 +380,7 @@ fn describe_scope(scope: &str, admin: bool) -> Option<&'static str> {
     Some(match scope {
         "read" => "See your address and whether you are an admin.",
         "talk" => {
-            "Log in as you to talk and listen. It can only hear conversations once you link it from one of your devices, as with any new device."
+            "Log in as you to join conversations it has the keys for, and talk and listen in them. It cannot open your conversations, contacts or channels, and cannot change your account's keys or devices."
         }
         "admin" if admin => "Manage this server: sign-ups and accounts.",
         _ => return None,
@@ -667,7 +687,7 @@ async fn register(
         .await
     {
         Ok((client_id, secret)) => {
-            tracing::info!(app = %name, "OAuth app registered");
+            tracing::info!(app = ?name, "OAuth app registered");
             api(axum::Json(json!({
                 "id": client_id,
                 "name": name,
@@ -869,8 +889,16 @@ async fn revoke(State(state): State<AppState>, headers: HeaderMap, body: Bytes) 
             "unknown app or wrong secret",
         );
     }
-    if let Err(e) = state.db.revoke_app_token(&client_id, token).await {
-        tracing::error!("revoking an OAuth token: {e:#}");
+    match state.db.revoke_app_token(&client_id, token).await {
+        // Its connections end with it.
+        Ok(Some((user_id, token_id))) => {
+            state
+                .hub
+                .lock()
+                .kick_device(user_id, token_id, "This app was logged out.")
+        }
+        Ok(None) => {}
+        Err(e) => tracing::error!("revoking an OAuth token: {e:#}"),
     }
     api(axum::Json(json!({})))
 }

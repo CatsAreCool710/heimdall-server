@@ -52,11 +52,27 @@ impl Default for Limits {
 
 impl Limits {
     pub(crate) fn allow(&self, addr: &str) -> bool {
-        self.forms.check_key(&addr.to_string()).is_ok()
+        self.forms.check_key(&limit_key(addr)).is_ok()
     }
 
     pub(crate) fn tidy(&self) {
         self.forms.retain_recent();
+    }
+}
+
+/// Whose attempts an address counts toward. One IPv6 host usually has a
+/// whole /64 to pick addresses from, so those count as one.
+fn limit_key(addr: &str) -> String {
+    match addr.trim().parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => {
+                let s = v6.segments();
+                format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+            }
+        },
+        Ok(ip) => ip.to_string(),
+        Err(_) => addr.to_string(),
     }
 }
 
@@ -492,9 +508,13 @@ struct NextPage {
 }
 
 /// Where to go after logging in: only an app asking for approval, so the
-/// login form cannot be made to send people elsewhere.
+/// login form cannot be made to send people elsewhere. Nothing that could
+/// not go in a `Location` header, either.
 fn after_login(next: &str) -> &str {
-    if next.starts_with("/oauth/authorize?") {
+    if next.starts_with("/oauth/authorize?")
+        && !next.chars().any(char::is_control)
+        && HeaderValue::from_str(next).is_ok()
+    {
         next
     } else {
         "/account"
@@ -568,7 +588,7 @@ async fn login(
         Err(AuthError::Internal(e)) => return internal(e),
         Err(e) => {
             if matches!(e, AuthError::BadCredentials) {
-                tracing::warn!(addr = state.config.log_addr(&addr, true), user = %name.trim(), "failed web login");
+                tracing::warn!(addr = state.config.log_addr(&addr, true), user = ?name.trim(), "failed web login");
             }
             return login_form(
                 &form.username,
@@ -1068,5 +1088,30 @@ mod tests {
         assert!(same_site(&h));
         h.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
         assert!(!same_site(&h));
+    }
+
+    #[test]
+    fn an_ipv6_host_counts_as_its_64() {
+        assert_eq!(
+            limit_key("2001:db8:1:2:aaaa::1"),
+            limit_key("2001:db8:1:2:bbbb::9")
+        );
+        assert_ne!(limit_key("2001:db8:1:2::1"), limit_key("2001:db8:1:3::1"));
+        assert_eq!(limit_key("::ffff:192.0.2.7"), "192.0.2.7");
+        assert_eq!(limit_key("192.0.2.7"), "192.0.2.7");
+    }
+
+    #[test]
+    fn after_login_goes_only_to_an_approval_page() {
+        assert_eq!(
+            after_login("/oauth/authorize?client_id=x"),
+            "/oauth/authorize?client_id=x"
+        );
+        assert_eq!(after_login("https://example.net/"), "/account");
+        assert_eq!(
+            after_login("/oauth/authorize?x=\r\nSet-Cookie: a"),
+            "/account"
+        );
+        assert_eq!(after_login("/oauth/authorize?x=\u{7f}"), "/account");
     }
 }
