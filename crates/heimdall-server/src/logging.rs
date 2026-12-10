@@ -2,7 +2,7 @@
 //!
 //! Logs always go to standard error, which systemd forwards to the journal
 //! (`journalctl -u heimdall`). With `logging.directory` set they also go to
-//! a file per day there. `RUST_LOG` overrides the configured level.
+//! a file per day there, keeping the last 14. `RUST_LOG` overrides the configured level.
 //!
 //! What gets logged at `info`: startup and settings, logins and logouts with
 //! the client's address, failed logins, new accounts, channel and contact
@@ -15,6 +15,9 @@ use tracing_subscriber::fmt::writer::MakeWriterExt;
 
 use crate::config::{LogFormat, LoggingSection};
 
+/// Daily log files kept; older ones are deleted.
+const KEEP_DAYS: usize = 14;
+
 /// Keeps the log file writer flushing; hold it until the program exits.
 pub struct LogGuard(#[allow(dead_code)] Option<WorkerGuard>);
 
@@ -25,7 +28,11 @@ pub fn init(settings: &LoggingSection) -> anyhow::Result<LogGuard> {
     let (file, guard) = match &settings.directory {
         Some(dir) => {
             std::fs::create_dir_all(dir)?;
-            let appender = tracing_appender::rolling::daily(dir, "heimdall.log");
+            let appender = tracing_appender::rolling::RollingFileAppender::builder()
+                .rotation(tracing_appender::rolling::Rotation::DAILY)
+                .filename_prefix("heimdall.log")
+                .max_log_files(KEEP_DAYS)
+                .build(dir)?;
             let (writer, guard) = tracing_appender::non_blocking(appender);
             (Some(writer), Some(guard))
         }

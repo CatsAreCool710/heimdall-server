@@ -156,8 +156,9 @@ pub struct LoggingSection {
     /// `info,heimdall_server=debug`. `RUST_LOG` overrides it.
     #[serde(default = "default_level")]
     pub level: String,
-    /// Also write logs to files in this directory, one per day. Logs always
-    /// go to standard error too, which systemd sends to the journal.
+    /// Also write logs to files in this directory, one per day, keeping
+    /// the last 14. Logs always go to standard error too, which systemd
+    /// sends to the journal.
     #[serde(default)]
     pub directory: Option<PathBuf>,
     #[serde(default)]
@@ -329,7 +330,7 @@ enabled = true
 # "info,heimdall_server=debug". The RUST_LOG environment variable wins.
 level = "info"
 # Logs always go to standard error (the journal under systemd). Set a
-# directory to also keep daily log files there.
+# directory to also keep daily log files there (the last 14 days).
 # directory = "/var/log/heimdall"
 # "text" or "json".
 format = "text"

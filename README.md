@@ -337,8 +337,8 @@ restarts.
 
 Logs go to standard error, which systemd sends to the journal
 (`journalctl -u heimdall -f`). Set `[logging] directory` to also keep a log
-file per day, and `format = "json"` for machine-readable lines. The level
-comes from `[logging] level` unless `RUST_LOG` is set. At `info` you get
+file per day (the last 14 are kept), and `format = "json"` for
+machine-readable lines. The level comes from `[logging] level` unless `RUST_LOG` is set. At `info` you get
 startup, logins and failed logins with the client's address, sign-ups and
 admin actions. Nothing about rooms is logged.
 
