@@ -204,6 +204,10 @@ pub enum AuthError {
     Taken(String),
     #[error("{0}")]
     Invalid(String),
+    #[error("the server is busy; try again in a moment")]
+    Busy,
+    #[error("too many failed logins for this name; wait a quarter of an hour and try again")]
+    Locked,
     #[error("server error")]
     Internal(#[from] anyhow::Error),
 }
@@ -311,7 +315,7 @@ impl Db {
         let Some(row) = row else {
             // Spend the same time as a real check, so timing does not reveal
             // which usernames exist.
-            let _ = verify_password(password.to_string(), dummy_hash().to_string()).await;
+            verify_password(password.to_string(), dummy_hash().to_string()).await?;
             return Err(AuthError::BadCredentials);
         };
         let hash: String = row.get("password_hash");
@@ -1578,16 +1582,28 @@ async fn hash_password(password: String) -> anyhow::Result<String> {
     .await?
 }
 
-async fn verify_password(password: String, hash: String) -> anyhow::Result<bool> {
-    let _permit = HASHING.acquire().await?;
-    tokio::task::spawn_blocking(move || {
+/// How long a login waits for a turn at hashing before the server says it
+/// is busy: under a flood of guesses, logins are turned away quickly
+/// instead of piling up.
+const HASHING_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+async fn verify_password(password: String, hash: String) -> Result<bool, AuthError> {
+    let Ok(permit) = tokio::time::timeout(HASHING_WAIT, HASHING.acquire()).await else {
+        return Err(AuthError::Busy);
+    };
+    let _permit = permit.map_err(anyhow::Error::from)?;
+    let checked = tokio::task::spawn_blocking(move || {
         let parsed = PasswordHash::new(&hash)
             .map_err(|e| anyhow::anyhow!("stored hash is unreadable: {e}"))?;
-        Ok(Argon2::default()
-            .verify_password(password.as_bytes(), &parsed)
-            .is_ok())
+        anyhow::Ok(
+            Argon2::default()
+                .verify_password(password.as_bytes(), &parsed)
+                .is_ok(),
+        )
     })
-    .await?
+    .await
+    .map_err(anyhow::Error::from)??;
+    Ok(checked)
 }
 
 /// A fixed hash with default parameters, used when the username is unknown.

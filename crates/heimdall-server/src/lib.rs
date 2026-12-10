@@ -1103,6 +1103,13 @@ async fn login(state: &AppState, first: ClientMessage, tx: &OutTx, addr: &str) -
                     reject("too many attempts; wait a minute and try again".into());
                     return None;
                 }
+                // Guesses at one name from many addresses.
+                if state.throttle.login_locked(&username) {
+                    tracing::warn!(addr = state.config.log_addr(addr, true), user = ?username.trim(), "login for a locked name");
+                    tokio::time::sleep(LOGIN_FAILURE_DELAY).await;
+                    reject(AuthError::Locked.to_string());
+                    return None;
+                }
                 match state.db.verify(&username, &password).await {
                     Ok(account) => (account, device, None),
                     Err(e) => {
@@ -1110,6 +1117,7 @@ async fn login(state: &AppState, first: ClientMessage, tx: &OutTx, addr: &str) -
                             tracing::error!("login error: {inner:#}");
                         }
                         if matches!(e, AuthError::BadCredentials) {
+                            state.throttle.login_failed(&username);
                             tracing::warn!(addr = state.config.log_addr(addr, true), user = ?username.trim(), "failed login");
                             tokio::time::sleep(LOGIN_FAILURE_DELAY).await;
                         }

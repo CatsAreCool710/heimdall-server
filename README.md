@@ -319,6 +319,13 @@ restarts.
   app reconnects and catches up.
 - **Connecting over QUIC:** addresses are checked with a Retry, and
   connections not logged in yet are capped (see Connections above).
+- **Logging in:** 10 tries a minute per address (an IPv6 /64), and 30 per
+  IPv6 /48; after 10 wrong passwords for one name within a quarter of an
+  hour, that name cannot log in with a password, from anywhere, until the
+  quarter hour is over (saved logins on devices keep working). Checking
+  passwords is slow on purpose, so only a few run at once; when they are
+  all busy for two seconds the server answers that it is busy rather than
+  let logins pile up.
 - **Push:** see Push notifications above.
 - **Conversations:** one account may change its groups (an MLS commit)
   at most 30 times a minute, and the server keeps only each room's last

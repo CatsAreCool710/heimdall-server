@@ -297,6 +297,60 @@ async fn ended(ws: &mut Ws) -> String {
 }
 
 #[tokio::test]
+async fn guessing_one_name_from_many_addresses_locks_it() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let server = start().await;
+    // As if through nginx, from a new address each time.
+    let attempt = |n: u32, password: &'static str| {
+        let url = server.url.clone();
+        async move {
+            let mut request = url.into_client_request().unwrap();
+            let addr = format!("192.0.2.{n}");
+            request
+                .headers_mut()
+                .insert("x-real-ip", addr.parse().unwrap());
+            let (inner, _) = connect_async(request).await.unwrap();
+            let mut ws = Ws {
+                inner,
+                account: VecDeque::new(),
+                room: VecDeque::new(),
+                audio: VecDeque::new(),
+                challenge: None,
+            };
+            let mut login = password_login("Kim", None, None);
+            if let ClientMessage::Login { password: p, .. } = &mut login {
+                *p = password.into();
+            }
+            send(&mut ws, login).await;
+            match tokio::time::timeout(WAIT * 2, async { recv(&mut ws).await }).await {
+                Ok(ServerMessage::Error { message }) => message,
+                Ok(other) => format!("{other:?}"),
+                Err(_) => panic!("no answer"),
+            }
+        }
+    };
+    let mut tries = Vec::new();
+    for n in 0..10 {
+        tries.push(tokio::spawn(attempt(n, "wrong password")));
+    }
+    for t in tries {
+        assert!(t.await.unwrap().contains("wrong"));
+    }
+    // Locked now, even with the right password, from anywhere.
+    assert!(
+        attempt(100, PASSWORD)
+            .await
+            .contains("too many failed logins")
+    );
+    // Other names are not.
+    let (_, welcome) = first_reply(&server.url, password_login("Sam", None, None)).await;
+    assert!(
+        matches!(welcome, ServerMessage::Welcome { .. }),
+        "{welcome:?}"
+    );
+}
+
+#[tokio::test]
 async fn changes_made_outside_the_server_end_open_connections() {
     // As the command line does: straight to the database.
     let server = start_with(Config {
