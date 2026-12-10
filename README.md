@@ -2,7 +2,17 @@
 
 The server for Heimdall, a privacy-first push-to-talk app: channels and
 contacts, live voice with talk tones, end-to-end encrypted, on a server you
-host yourself that cannot hear what is said. Early version.
+host yourself that cannot hear what is said.
+
+## Very experimental
+
+Heimdall is very experimental. It has not been released, its encryption
+and login code have not had an independent security audit, and its
+protocol, database and saved files still change in ways that break what
+came before: an update can mean setting passwords again, linking devices
+again and losing local history. Don't rely on it yet to keep anything
+private or to reach anyone when it matters. It's written with AI help; see
+[How Heimdall is made](#how-heimdall-is-made).
 
 ## Layout
 
@@ -603,6 +613,24 @@ builds without them: `cargo clippy -p heimdall-server-bin
 - No federation yet, only the addresses, discovery document and signed
   channel rules it will use. Servers will vouch for each other with signed
   requests, not OAuth.
+
+## How Heimdall is made
+
+Much of Heimdall's code and documentation is written with AI coding tools,
+mainly Claude, directed by its maintainer, a programmer who uses a screen
+reader every day. The maintainer reviews the AI's changes before they go in,
+and changes are formatted, linted and tested on Windows and Linux before
+they're committed. Security-sensitive parts are built on established
+libraries (OpenMLS, SFrame, OPAQUE, WebAuthn, SQLCipher and others) rather
+than written from scratch, and AI reviews of the design and code are run
+along the way, but none of that replaces an independent audit.
+
+AI can get things wrong in ways that aren't obvious, including in security
+code. If something looks wrong, reads oddly or doesn't work with your screen
+reader, please report it.
+
+If software made with AI isn't for you, that's completely fine, and no hard
+feelings.
 
 ## Contributing
 

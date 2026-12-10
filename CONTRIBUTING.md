@@ -98,6 +98,18 @@ Use well-known, maintained crates rather than writing our own, above all
 for cryptography. `cargo deny check` vets new ones; Dependabot proposes
 updates as pull requests into `dev` each week.
 
+## Using AI tools
+
+Heimdall itself is written with a lot of help from AI coding tools; see the
+[README](README.md#how-heimdall-is-made). Contributions made with them are
+welcome too, on the same terms as any other:
+
+- Say in the pull request that you used one, and which.
+- You're responsible for the change: read all of it, build it, test it, and
+  be ready to explain it.
+- Changes to encryption, login or what the server can see need a clear
+  explanation of why they're safe, whoever or whatever wrote them.
+
 ## Privacy and accessibility
 
 Two rules hold for every change:
