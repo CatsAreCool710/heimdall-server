@@ -91,6 +91,28 @@ pub struct TokenUse {
     pub account: Account,
     /// For web sessions: the value forms must echo back.
     pub csrf: String,
+    /// What the token may do, space separated: `read`, `talk`, `admin`.
+    pub scopes: String,
+}
+
+impl TokenUse {
+    pub fn allows(&self, scope: &str) -> bool {
+        self.scopes.split_whitespace().any(|s| s == scope)
+    }
+}
+
+/// Every scope: what first-party device tokens get.
+pub const ALL_SCOPES: &str = "read talk admin";
+
+/// An app registered for OAuth.
+#[derive(Debug, Clone)]
+pub struct OAuthClient {
+    pub client_id: String,
+    pub confidential: bool,
+    pub name: String,
+    pub website: String,
+    pub redirect_uris: Vec<String>,
+    pub scopes: String,
 }
 
 /// A device that stays logged in, as its owner sees it.
@@ -527,7 +549,7 @@ impl Db {
         kind: TokenKind,
     ) -> anyhow::Result<Option<TokenUse>> {
         let sql = format!(
-            "SELECT t.id AS token_id, t.csrf, u.{} FROM tokens t JOIN users u ON u.id = t.user_id
+            "SELECT t.id AS token_id, t.csrf, t.scopes, u.{} FROM tokens t JOIN users u ON u.id = t.user_id
               WHERE t.hash = ? AND t.kind = ? AND t.expires_at > unixepoch() AND u.pending = 0 AND u.disabled = 0",
             ACCOUNT_COLUMNS.replace(", ", ", u.")
         );
@@ -541,6 +563,7 @@ impl Db {
             token_id: row.get("token_id"),
             account: account_from(&row),
             csrf: row.get("csrf"),
+            scopes: row.get("scopes"),
         };
         match kind {
             TokenKind::Link => {
@@ -633,6 +656,134 @@ impl Db {
         sqlx::query("DELETE FROM tokens WHERE expires_at <= unixepoch()")
             .execute(&self.pool)
             .await?;
+        Ok(())
+    }
+
+    // --- OAuth apps -------------------------------------------------------
+
+    /// Registers an app. Returns its client id, and its secret if it
+    /// asked for one (a confidential client).
+    pub async fn register_client(
+        &self,
+        name: &str,
+        website: &str,
+        redirect_uris: &[String],
+        scopes: &str,
+        confidential: bool,
+    ) -> anyhow::Result<(String, Option<String>)> {
+        let client_id = new_secret();
+        let secret = confidential.then(new_secret);
+        sqlx::query(
+            "INSERT INTO oauth_clients (client_id, secret_hash, name, website, redirect_uris, scopes) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&client_id)
+        .bind(secret.as_deref().map(token_hash))
+        .bind(name)
+        .bind(website)
+        .bind(redirect_uris.join("
+"))
+        .bind(scopes)
+        .execute(&self.pool)
+        .await?;
+        Ok((client_id, secret))
+    }
+
+    pub async fn oauth_client(&self, client_id: &str) -> anyhow::Result<Option<OAuthClient>> {
+        let row = sqlx::query(
+            "SELECT client_id, secret_hash IS NOT NULL AS confidential, name, website, redirect_uris, scopes
+               FROM oauth_clients WHERE client_id = ?",
+        )
+        .bind(client_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| OAuthClient {
+            client_id: r.get("client_id"),
+            confidential: r.get::<i64, _>("confidential") != 0,
+            name: r.get("name"),
+            website: r.get("website"),
+            redirect_uris: r
+                .get::<String, _>("redirect_uris")
+                .lines()
+                .map(str::to_string)
+                .collect(),
+            scopes: r.get("scopes"),
+        }))
+    }
+
+    /// Whether `secret` is the app's secret.
+    pub async fn client_secret_ok(&self, client_id: &str, secret: &[u8]) -> anyhow::Result<bool> {
+        use subtle::ConstantTimeEq;
+        let stored: Option<Option<Vec<u8>>> =
+            sqlx::query_scalar("SELECT secret_hash FROM oauth_clients WHERE client_id = ?")
+                .bind(client_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        let Some(Some(stored)) = stored else {
+            return Ok(false);
+        };
+        let given = token_hash(&String::from_utf8_lossy(secret));
+        Ok(bool::from(stored.ct_eq(&given)))
+    }
+
+    /// Keeps an authorization code until `expires_at`.
+    pub async fn save_code(
+        &self,
+        code: &str,
+        grant_json: &str,
+        expires_at: i64,
+    ) -> anyhow::Result<()> {
+        sqlx::query("INSERT INTO oauth_codes (hash, grant_json, expires_at) VALUES (?, ?, ?)")
+            .bind(token_hash(code))
+            .bind(grant_json)
+            .bind(expires_at)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Uses up an authorization code: only the first try gets its grant.
+    pub async fn take_code(&self, code: &str) -> anyhow::Result<Option<String>> {
+        Ok(sqlx::query_scalar(
+            "DELETE FROM oauth_codes WHERE hash = ? AND expires_at > unixepoch() RETURNING grant_json",
+        )
+        .bind(token_hash(code))
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// Gives an app a token for an account. It works like a device token
+    /// (the account page lists it, by the app's name) but only for
+    /// `scopes`. None if the app is gone.
+    pub async fn issue_app_token(
+        &self,
+        user_id: i64,
+        client_id: &str,
+        scopes: &str,
+    ) -> anyhow::Result<Option<String>> {
+        let token = new_secret();
+        let done = sqlx::query(
+            "INSERT INTO tokens (hash, user_id, kind, label, client_id, scopes, expires_at)
+             SELECT ?, ?, 'device', substr(name, 1, 100), id, ?, unixepoch() + ? FROM oauth_clients WHERE client_id = ?",
+        )
+        .bind(token_hash(&token))
+        .bind(user_id)
+        .bind(scopes)
+        .bind(DEVICE_SECONDS)
+        .bind(client_id)
+        .execute(&self.pool)
+        .await?;
+        Ok((done.rows_affected() == 1).then_some(token))
+    }
+
+    /// Revokes a token an app holds (RFC 7009): only that app's own.
+    pub async fn revoke_app_token(&self, client_id: &str, token: &str) -> anyhow::Result<()> {
+        sqlx::query(
+            "DELETE FROM tokens WHERE hash = ? AND client_id = (SELECT id FROM oauth_clients WHERE client_id = ?)",
+        )
+        .bind(token_hash(token))
+        .bind(client_id)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -1158,6 +1309,10 @@ impl Db {
             "DELETE FROM devices WHERE token_id IS NULL AND last_seen < unixepoch() - 90 * 86400",
             "DELETE FROM inbox WHERE created_at < unixepoch() - 30 * 86400",
             "DELETE FROM room_watches WHERE room_id NOT IN (SELECT id FROM rooms)",
+            "DELETE FROM oauth_codes WHERE expires_at <= unixepoch()",
+            // Apps registered a month ago that nobody logged in with.
+            "DELETE FROM oauth_clients WHERE created_at < unixepoch() - 30 * 86400
+               AND id NOT IN (SELECT client_id FROM tokens WHERE client_id IS NOT NULL)",
         ] {
             sqlx::query(sql).execute(&self.pool).await?;
         }

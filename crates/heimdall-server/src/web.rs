@@ -75,7 +75,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .layer(middleware::from_fn(security_headers))
 }
 
-async fn security_headers(request: Request, next: Next) -> Response {
+pub(crate) async fn security_headers(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     let h = response.headers_mut();
     let set = |h: &mut HeaderMap, name: header::HeaderName, value: &'static str| {
@@ -149,7 +149,7 @@ fn flash(f: &Flash) -> Markup {
     }
 }
 
-fn page(title: &str, session: Option<&TokenUse>, body: Markup) -> Markup {
+pub(crate) fn page(title: &str, session: Option<&TokenUse>, body: Markup) -> Markup {
     html! {
         (DOCTYPE)
         html lang="en" {
@@ -186,11 +186,11 @@ fn page(title: &str, session: Option<&TokenUse>, body: Markup) -> Markup {
     }
 }
 
-fn csrf_field(session: &TokenUse) -> Markup {
+pub(crate) fn csrf_field(session: &TokenUse) -> Markup {
     html! { input type="hidden" name="csrf" value=(session.csrf); }
 }
 
-fn status_page(status: StatusCode, title: &str, text: &str) -> Response {
+pub(crate) fn status_page(status: StatusCode, title: &str, text: &str) -> Response {
     (
         status,
         page(title, None, html! { p role="alert" { (text) } }),
@@ -198,7 +198,7 @@ fn status_page(status: StatusCode, title: &str, text: &str) -> Response {
         .into_response()
 }
 
-fn slow_down() -> Response {
+pub(crate) fn slow_down() -> Response {
     status_page(
         StatusCode::TOO_MANY_REQUESTS,
         "Too many tries",
@@ -206,7 +206,7 @@ fn slow_down() -> Response {
     )
 }
 
-fn forbidden() -> Response {
+pub(crate) fn forbidden() -> Response {
     status_page(
         StatusCode::FORBIDDEN,
         "Request refused",
@@ -240,7 +240,7 @@ fn when(ts: i64) -> String {
 /// Whether a POST came from a page on this site. Browsers send
 /// `Sec-Fetch-Site`; older ones at least `Origin`. Requests with neither
 /// are not from a browser, so there is no cross-site forgery to stop.
-fn same_site(headers: &HeaderMap) -> bool {
+pub(crate) fn same_site(headers: &HeaderMap) -> bool {
     if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
         return matches!(site, "same-origin" | "none");
     }
@@ -254,7 +254,7 @@ fn same_site(headers: &HeaderMap) -> bool {
     origin == format!("https://{host}") || origin == format!("http://{host}")
 }
 
-async fn session(state: &AppState, jar: &CookieJar) -> Option<TokenUse> {
+pub(crate) async fn session(state: &AppState, jar: &CookieJar) -> Option<TokenUse> {
     let token = jar.get(COOKIE)?.value().to_string();
     match state.db.use_token(&token, TokenKind::Web).await {
         Ok(found) => found,
@@ -265,7 +265,7 @@ async fn session(state: &AppState, jar: &CookieJar) -> Option<TokenUse> {
     }
 }
 
-fn csrf_ok(session: &TokenUse, given: &str) -> bool {
+pub(crate) fn csrf_ok(session: &TokenUse, given: &str) -> bool {
     use subtle::ConstantTimeEq;
     !session.csrf.is_empty() && bool::from(session.csrf.as_bytes().ct_eq(given.as_bytes()))
 }
@@ -298,7 +298,7 @@ fn session_cookie(token: String) -> Cookie<'static> {
         .build()
 }
 
-fn internal(e: anyhow::Error) -> Response {
+pub(crate) fn internal(e: anyhow::Error) -> Response {
     tracing::error!("web page: {e:#}");
     status_page(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -481,15 +481,44 @@ fn capitalize(text: &str) -> String {
 struct LoginForm {
     username: String,
     password: String,
+    #[serde(default)]
+    next: String,
 }
 
-fn login_form(name: &str, f: Flash) -> Markup {
+#[derive(Deserialize, Default)]
+struct NextPage {
+    #[serde(default)]
+    next: String,
+}
+
+/// Where to go after logging in: only an app asking for approval, so the
+/// login form cannot be made to send people elsewhere.
+fn after_login(next: &str) -> &str {
+    if next.starts_with("/oauth/authorize?") {
+        next
+    } else {
+        "/account"
+    }
+}
+
+/// The login page, coming back to `next` (an app's approval page).
+pub(crate) fn login_url(next: &str) -> String {
+    let mut url = url::Url::parse("http://x/login").expect("a valid URL");
+    url.query_pairs_mut().append_pair("next", next);
+    format!("/login?{}", url.query().unwrap_or_default())
+}
+
+fn login_form(name: &str, next: &str, f: Flash) -> Markup {
     page(
         "Log in",
         None,
         html! {
             (flash(&f))
+            @if !next.is_empty() {
+                p { "Log in to approve the app." }
+            }
             form method="post" action="/login" {
+                input type="hidden" name="next" value=(next);
                 label for="username" { "Address" }
                 input type="text" id="username" name="username" value=(name) required
                     autocomplete="username" autocapitalize="none" spellcheck="false";
@@ -501,11 +530,17 @@ fn login_form(name: &str, f: Flash) -> Markup {
     )
 }
 
-async fn login_page(State(state): State<AppState>, jar: CookieJar) -> Response {
+async fn login_page(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    axum::extract::Query(NextPage { next }): axum::extract::Query<NextPage>,
+) -> Response {
+    let next = after_login(&next);
     if session(&state, &jar).await.is_some() {
-        return Redirect::to("/account").into_response();
+        return Redirect::to(next).into_response();
     }
-    login_form("", Flash::None).into_response()
+    let next = if next == "/account" { "" } else { next };
+    login_form("", next, Flash::None).into_response()
 }
 
 async fn login(
@@ -524,7 +559,9 @@ async fn login(
     }
     let name = match state.config.local_name(&form.username) {
         Ok(name) => name,
-        Err(problem) => return login_form(&form.username, Flash::Problem(problem)).into_response(),
+        Err(problem) => {
+            return login_form(&form.username, &form.next, Flash::Problem(problem)).into_response();
+        }
     };
     let account = match state.db.verify(&name, &form.password).await {
         Ok(account) => account,
@@ -533,8 +570,12 @@ async fn login(
             if matches!(e, AuthError::BadCredentials) {
                 tracing::warn!(addr = state.config.log_addr(&addr, true), user = %name.trim(), "failed web login");
             }
-            return login_form(&form.username, Flash::Problem(capitalize(&e.to_string())))
-                .into_response();
+            return login_form(
+                &form.username,
+                &form.next,
+                Flash::Problem(capitalize(&e.to_string())),
+            )
+            .into_response();
         }
     };
     let token = match state
@@ -546,7 +587,11 @@ async fn login(
         Err(e) => return internal(e),
     };
     tracing::info!(user = %account.username, addr = state.config.log_addr(&addr, false), "web login");
-    (jar.add(session_cookie(token)), Redirect::to("/account")).into_response()
+    (
+        jar.add(session_cookie(token)),
+        Redirect::to(after_login(&form.next)),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -616,11 +661,11 @@ async fn account_page(state: &AppState, s: &TokenUse, f: Flash) -> Response {
                 button type="submit" { "Make a login link" }
             }
 
-            h2 { "Devices" }
+            h2 { "Apps and devices" }
             @if devices.is_empty() {
                 p { "No app is staying logged in as you." }
             } @else {
-                p { "These apps stay logged in as you. Log out any you do not recognise, then change your password." }
+                p { "These apps stay logged in as you, including other apps you approved. Log out any you do not recognise, then change your password." }
                 ul {
                     @for d in &devices {
                         li {

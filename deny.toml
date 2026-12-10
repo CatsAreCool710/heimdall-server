@@ -10,6 +10,9 @@ version = 2
 yanked = "deny"
 # Each exception says why it does not affect Heimdall and when to drop it.
 ignore = [
+    # chrono: unmaintained, no known flaw. oxide-auth (OAuth) takes and
+    # gives its time type, so it stays until oxide-auth moves off it.
+    { id = "RUSTSEC-2026-0543", reason = "oxide-auth's API uses chrono; unmaintained, not vulnerable" },
     # curve25519-dalek 4: wrong results in the AVX-512 backend, which 4.x
     # only builds on nightly Rust. We build on stable (rust-toolchain.toml).
     # Gone once OpenMLS and spake2 move to curve25519-dalek 5.

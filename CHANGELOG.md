@@ -13,6 +13,10 @@ The first version of the server:
 - Rooms on each device's logged-in connection: MLS commit ordering, floor
   control, and channel moderation checked by signature; the server
   refuses or puts out accounts a channel's rules ban.
+- OAuth 2 for other apps, Mastodon style (oxide-auth): app registration,
+  an approval page, authorization codes with PKCE, scoped tokens (`read`,
+  `talk`, `admin`) that the account page lists and logs out, revocation,
+  and `/api/v1/accounts/verify_credentials`.
 - Push notifications (Web Push / UnifiedPush) for phones.
 - Runs as its own system user, refuses to run as root, and ships a locked
   down systemd unit, an Arch package and an install script.

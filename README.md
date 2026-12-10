@@ -119,6 +119,42 @@ Content-Security-Policy with no scripts, no framing and no referrer (login
 links carry a token); log-in and sign-up attempts rate limited per address;
 Argon2id password hashes. Login links work once, for ten minutes.
 
+## Apps: OAuth and the API
+
+Other apps log in for people the way Mastodon apps do, with OAuth 2, so
+they never see a password:
+
+1. The app registers: `POST /api/v1/apps` with `client_name`,
+   `redirect_uris` and `scopes` (JSON or a form, Mastodon's field names).
+   It gets a `client_id` and `client_secret`; with
+   `"token_endpoint_auth_method": "none"` it is a public app with no
+   secret.
+2. It sends the person to `/oauth/authorize` (authorization code, PKCE with
+   S256 required). They log in if needed and see what the app asks for,
+   then Allow or Deny.
+3. It trades the code at `/oauth/token` for a token, and can give the token
+   back at `/oauth/revoke`.
+
+`/.well-known/oauth-authorization-server` lists the endpoints, and the
+discovery document points to it. The redirect URI
+`urn:ietf:wg:oauth:2.0:oob` shows the code on the page for the person to
+copy, for apps with no browser of their own; loopback (`http://127.0.0.1`,
+any port) and an app's own scheme (`org.example.app:/callback`) work too.
+
+Scopes:
+
+- `read`: `GET /api/v1/accounts/verify_credentials` (the account's name,
+  address, and whether it is an admin).
+- `talk`: log in to the WebSocket with the token (`TokenLogin`) and use
+  conversations, like the Heimdall apps.
+- `admin`: server administration over the WebSocket, for admins. Without
+  it, an admin's app sees a plain account.
+
+Tokens last a year from last use, like device tokens, and show on the
+account page under the app's name, where they can be logged out. None of
+this reaches what is said: an app still has to be linked from one of the
+person's devices before it can decrypt anything.
+
 ## Privacy
 
 The server is built so that what it would be most tempting to snoop on is
@@ -248,7 +284,8 @@ as real clients. The admin commands are tested by running the built binary.
   name can join it, and the server, which keeps the names, could too. No
   invite-only channels yet.
 - No federation yet, only the addresses, discovery document and signed
-  channel rules it will use.
+  channel rules it will use. Servers will vouch for each other with signed
+  requests, not OAuth.
 
 ## Contributing
 

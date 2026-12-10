@@ -12,6 +12,7 @@ pub mod config;
 pub mod db;
 pub mod hub;
 pub mod logging;
+mod oauth;
 mod push;
 pub mod rooms;
 mod web;
@@ -188,6 +189,7 @@ pub async fn serve(listener: TcpListener, config: Config, db: Db) -> anyhow::Res
         .route("/ws", get(ws_handler))
         .route("/.well-known/heimdall", get(well_known))
         .merge(web::routes())
+        .merge(oauth::routes())
         .with_state(state);
     axum::serve(
         listener,
@@ -209,7 +211,26 @@ async fn well_known(State(state): State<AppState>, headers: HeaderMap) -> impl I
         "server": SERVER_NAME,
         "signups": state.db.signup_mode().await.unwrap_or_default(),
         "push_key": state.push.as_ref().map(|p| p.public_key().to_string()),
+        "web": web_base(&state.config, &headers),
+        "oauth": format!("{}/.well-known/oauth-authorization-server", web_base(&state.config, &headers)),
     }))
+}
+
+/// Where the web pages and the API are: the WebSocket's host, over HTTP(S).
+pub(crate) fn web_base(config: &Config, headers: &HeaderMap) -> String {
+    let ws = websocket_url(config, headers);
+    let base = match ws.split_once("://") {
+        Some(("ws", rest)) => format!("http://{rest}"),
+        Some((_, rest)) => format!("https://{rest}"),
+        None => ws.clone(),
+    };
+    match base
+        .find('/')
+        .and_then(|i| base[i + 2..].find('/').map(|j| i + 2 + j))
+    {
+        Some(path) => base[..path].to_string(),
+        None => base,
+    }
 }
 
 /// Where clients connect: `websocket_url` from the config, or else the
@@ -363,6 +384,7 @@ async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
         name,
         device_token,
         key_device,
+        may_admin,
     }) = login(&state, first, &tx, &addr).await
     else {
         return finish(tx, writer).await;
@@ -429,6 +451,7 @@ async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
                         name: &name,
                         device_token,
                         key_device: key_device.as_deref(),
+                        may_admin,
                     };
                     handle_message(&state, &session, msg).await
                 }
@@ -490,6 +513,8 @@ pub(crate) struct Session<'a> {
     pub(crate) name: &'a str,
     pub(crate) device_token: Option<i64>,
     pub(crate) key_device: Option<&'a str>,
+    /// Whether this login may use admin rights (an app's token may not).
+    pub(crate) may_admin: bool,
 }
 
 async fn handle_message(state: &AppState, session: &Session<'_>, msg: ClientMessage) {
@@ -517,6 +542,7 @@ async fn handle_inner(
         name,
         device_token,
         key_device,
+        may_admin,
     } = *session;
     let db = &state.db;
     let send = |msg: ServerMessage| state.hub.lock().unwrap().send(conn, &msg);
@@ -656,6 +682,9 @@ async fn handle_inner(
                 ));
             }
         }
+        ClientMessage::Admin(_) if !may_admin => send(error(
+            "this app was not given admin rights when you approved it",
+        )),
         ClientMessage::Admin(request) => match admin::apply(state, user_id, request).await {
             Ok(Some(message)) => {
                 send(ServerMessage::Notice { message });
@@ -743,6 +772,7 @@ struct LoggedIn {
     device_token: Option<i64>,
     /// The app install's device id, once registered.
     key_device: Option<String>,
+    may_admin: bool,
 }
 
 /// Checks `Login` or `TokenLogin`. Returns the session, or `None` after
@@ -787,76 +817,85 @@ async fn login(
 
     // Check who it is: (account, device label to issue a token for, device
     // token already in use).
-    let (account, device, mut device_token): (Account, Option<String>, Option<i64>) = match first {
-        ClientMessage::Login {
-            username,
-            password,
-            device,
-            ..
-        } => {
-            let username = match state.config.local_name(&username) {
-                Ok(name) => name,
-                Err(e) => {
-                    reject(e);
+    // What the login may do: a password login everything, a token what it
+    // was given.
+    let mut scopes = db::ALL_SCOPES.to_string();
+    let (mut account, device, mut device_token): (Account, Option<String>, Option<i64>) =
+        match first {
+            ClientMessage::Login {
+                username,
+                password,
+                device,
+                ..
+            } => {
+                let username = match state.config.local_name(&username) {
+                    Ok(name) => name,
+                    Err(e) => {
+                        reject(e);
+                        return None;
+                    }
+                };
+                // The same limit as the web login form, per address.
+                if !state.limits.allow(addr) {
+                    tracing::warn!(addr = state.config.log_addr(addr, true), "too many logins");
+                    tokio::time::sleep(LOGIN_FAILURE_DELAY).await;
+                    reject("too many attempts; wait a minute and try again".into());
                     return None;
                 }
-            };
-            // The same limit as the web login form, per address.
-            if !state.limits.allow(addr) {
-                tracing::warn!(addr = state.config.log_addr(addr, true), "too many logins");
-                tokio::time::sleep(LOGIN_FAILURE_DELAY).await;
-                reject("too many attempts; wait a minute and try again".into());
-                return None;
-            }
-            match state.db.verify(&username, &password).await {
-                Ok(account) => (account, device, None),
-                Err(e) => {
-                    if let AuthError::Internal(inner) = &e {
-                        tracing::error!("login error: {inner:#}");
+                match state.db.verify(&username, &password).await {
+                    Ok(account) => (account, device, None),
+                    Err(e) => {
+                        if let AuthError::Internal(inner) = &e {
+                            tracing::error!("login error: {inner:#}");
+                        }
+                        if matches!(e, AuthError::BadCredentials) {
+                            tracing::warn!(addr = state.config.log_addr(addr, true), user = %username.trim(), "failed login");
+                            tokio::time::sleep(LOGIN_FAILURE_DELAY).await;
+                        }
+                        reject(e.to_string());
+                        return None;
                     }
-                    if matches!(e, AuthError::BadCredentials) {
-                        tracing::warn!(addr = state.config.log_addr(addr, true), user = %username.trim(), "failed login");
-                        tokio::time::sleep(LOGIN_FAILURE_DELAY).await;
-                    }
-                    reject(e.to_string());
-                    return None;
                 }
             }
-        }
-        ClientMessage::TokenLogin { token, device, .. } => {
-            let found = match state.db.use_token(&token, TokenKind::Device).await {
-                Ok(Some(found)) => Some((found, None, true)),
-                Ok(None) => match state.db.use_token(&token, TokenKind::Link).await {
-                    Ok(found) => found.map(|f| (f, device, false)),
+            ClientMessage::TokenLogin { token, device, .. } => {
+                let found = match state.db.use_token(&token, TokenKind::Device).await {
+                    Ok(Some(found)) => Some((found, None, true)),
+                    Ok(None) => match state.db.use_token(&token, TokenKind::Link).await {
+                        Ok(found) => found.map(|f| (f, device, false)),
+                        Err(e) => {
+                            tracing::error!("token login: {e:#}");
+                            None
+                        }
+                    },
                     Err(e) => {
                         tracing::error!("token login: {e:#}");
                         None
                     }
-                },
-                Err(e) => {
-                    tracing::error!("token login: {e:#}");
-                    None
-                }
-            };
-            match found {
-                Some((found, device, is_device)) => {
-                    // A link token is used up: only a device token stays.
-                    let existing = is_device.then_some(found.token_id);
-                    (found.account, device, existing)
-                }
-                None => {
-                    tracing::warn!(
-                        addr = state.config.log_addr(addr, true),
-                        "failed token login"
-                    );
-                    tokio::time::sleep(LOGIN_FAILURE_DELAY).await;
-                    reject("that login link or saved login is no longer valid; log in with your password".into());
-                    return None;
+                };
+                match found {
+                    Some((found, _, _)) if !found.allows("talk") => {
+                        reject("this app was not given the right to talk; approve it again with talk ticked".into());
+                        return None;
+                    }
+                    Some((found, device, is_device)) => {
+                        scopes = found.scopes.clone();
+                        // A link token is used up: only a device token stays.
+                        let existing = is_device.then_some(found.token_id);
+                        (found.account, device, existing)
+                    }
+                    None => {
+                        tracing::warn!(
+                            addr = state.config.log_addr(addr, true),
+                            "failed token login"
+                        );
+                        tokio::time::sleep(LOGIN_FAILURE_DELAY).await;
+                        reject("that login link or saved login is no longer valid; log in with your password".into());
+                        return None;
+                    }
                 }
             }
-        }
-        _ => unreachable!(),
-    };
+            _ => unreachable!(),
+        };
 
     let mut new_token = None;
     if let Some(label) = device {
@@ -922,6 +961,9 @@ async fn login(
         ));
         return None;
     }
+    let may_admin = scopes.split_whitespace().any(|s| s == "admin");
+    // An app without admin rights sees the account as a plain one.
+    account.admin &= may_admin;
     let conn = {
         let mut hub = state.hub.lock().unwrap();
         let conn = hub.login(
@@ -978,5 +1020,6 @@ async fn login(
         name: account.username,
         device_token,
         key_device,
+        may_admin,
     })
 }

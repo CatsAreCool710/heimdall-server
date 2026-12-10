@@ -35,6 +35,11 @@ subtle = "2.6.1"
 web-push-native = "0.6.0"
 reqwest = { version = "0.13.5", default-features = false, features = ["native-tls"] }
 http = "1.6.0"
+oxide-auth = "0.6.1"
+oxide-auth-async = "0.2.1"
+oxide-auth-axum = "0.6.0"
+async-trait = "0.1"
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 
 [dev-dependencies]
 heimdall-e2ee = { path = "../../protocol/crates/heimdall-e2ee" }
