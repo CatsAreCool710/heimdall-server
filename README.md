@@ -91,6 +91,12 @@ data keeps its connection.
 Either way the TLS is 1.3 with post-quantum key exchange (aws-lc-rs), and
 what is said is end-to-end encrypted inside it.
 
+Every new QUIC connection first gets a Retry, which costs one round trip
+when connecting: the client has to show it really is at the address it
+claims before the server does any work for it. Connections that have not
+logged in yet are limited to 16 per address (an IPv6 /64 counts as one)
+and 256 in all, and must log in within 15 seconds.
+
 ## Trying it out
 
 Without installing, from a folder of your choice:
@@ -302,6 +308,8 @@ restarts.
   to all of them together. A connection past its own share, or the one
   with the most waiting when the total runs out, is closed at once; its
   app reconnects and catches up.
+- **Connecting over QUIC:** addresses are checked with a Retry, and
+  connections not logged in yet are capped (see Connections above).
 - **Conversations:** one account may change its groups (an MLS commit)
   at most 30 times a minute, and the server keeps only each room's last
   64 commits, as many as a device catching up can use.

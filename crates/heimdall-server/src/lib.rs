@@ -460,7 +460,7 @@ async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
             }
         }
     });
-    run_session(state, addr, inbound, tx, writer, Some(IDLE_LIMIT)).await;
+    run_session(state, addr, inbound, tx, writer, Some(IDLE_LIMIT), None).await;
     // Whatever ended the session, stop reading: the socket goes with it.
     reader.abort();
 }
@@ -477,7 +477,8 @@ pub(crate) enum Inbound {
 /// One device's connection, from login to the end, over any transport:
 /// what comes in arrives on `inbound`, what goes out is queued on `tx`
 /// for the `writer` task. With `idle`, a connection silent that long is
-/// dropped (QUIC has its own idle timeout).
+/// dropped (QUIC has its own idle timeout). `pre_login` is the place the
+/// connection holds among those not logged in yet, let go at login.
 pub(crate) async fn run_session(
     state: AppState,
     addr: String,
@@ -485,6 +486,7 @@ pub(crate) async fn run_session(
     tx: OutTx,
     mut writer: tokio::task::JoinHandle<()>,
     idle: Option<Duration>,
+    pre_login: Option<quic::PreLoginSlot>,
 ) {
     let first = match tokio::time::timeout(LOGIN_TIMEOUT, inbound.recv()).await {
         Ok(Some(Inbound::Text(text))) => ClientMessage::from_json(&text),
@@ -524,6 +526,7 @@ pub(crate) async fn run_session(
     else {
         return finish(tx, writer).await;
     };
+    drop(pre_login);
     tracing::info!(conn, user = %name, addr = state.config.log_addr(&addr, false), "logged in");
 
     // Conversations happen on this same connection.

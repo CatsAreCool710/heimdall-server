@@ -62,7 +62,7 @@ impl Limits {
 
 /// Whose attempts an address counts toward. One IPv6 host usually has a
 /// whole /64 to pick addresses from, so those count as one.
-fn limit_key(addr: &str) -> String {
+pub(crate) fn limit_key(addr: &str) -> String {
     match addr.trim().parse::<std::net::IpAddr>() {
         Ok(std::net::IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
             Some(v4) => v4.to_string(),

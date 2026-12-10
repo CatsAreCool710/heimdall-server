@@ -13,11 +13,19 @@
 //!   (served over HTTPS) and accept only that certificate.
 //!
 //! Everything said is end-to-end encrypted inside this anyway.
+//!
+//! Before anything else, every new connection is sent a QUIC Retry, which
+//! costs one round trip: the client must show it receives packets at the
+//! address it claims, so a forged address cannot make the server do a
+//! handshake or count against someone else. Connections not logged in yet
+//! are capped per address (an IPv6 /64 counts as one) and in all, and must
+//! finish the handshake and log in within [`LOGIN_TIMEOUT`].
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
@@ -30,7 +38,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
 
 use crate::hub::{Outbound, out_queue};
@@ -46,6 +54,15 @@ const KEEP_ALIVE: Duration = Duration::from_secs(25);
 /// A stream message waits this long after the last datagram, so the end of
 /// a turn cannot overtake the turn's last audio.
 const AFTER_AUDIO: Duration = Duration::from_millis(60);
+/// Connections that have not logged in yet, from one address (an IPv6
+/// /64), and from everywhere together.
+const PRE_LOGIN_PER_ADDRESS: usize = 16;
+const PRE_LOGIN_TOTAL: usize = 256;
+/// Bytes a client may send ahead on its stream, and on the connection,
+/// before the server has taken them. The largest message (1 MiB) still
+/// gets through, a window at a time.
+const STREAM_WINDOW: u32 = 256 * 1024;
+const RECEIVE_WINDOW: u32 = 1024 * 1024;
 /// Bytes quinn may hold unacknowledged for one connection.
 const SEND_WINDOW: u64 = 1024 * 1024;
 /// How often certificate files are checked for a renewal.
@@ -179,6 +196,8 @@ pub(crate) async fn start(state: AppState, quic: &QuicConfig) -> anyhow::Result<
         .keep_alive_interval(Some(KEEP_ALIVE))
         .max_concurrent_bidi_streams(1u32.into())
         .max_concurrent_uni_streams(0u32.into())
+        .stream_receive_window(STREAM_WINDOW.into())
+        .receive_window(RECEIVE_WINDOW.into())
         .datagram_receive_buffer_size(Some(64 * 1024))
         // What quinn itself holds for a client beyond the connection's
         // queue, which the send budgets count: kept small, so a client
@@ -186,13 +205,39 @@ pub(crate) async fn start(state: AppState, quic: &QuicConfig) -> anyhow::Result<
         .send_window(SEND_WINDOW)
         .datagram_send_buffer_size(64 * 1024);
     config.transport_config(Arc::new(transport));
+    // Handshakes waiting to be taken: the accept loop answers each at
+    // once, so these only fill under a flood.
+    config
+        .max_incoming(2 * PRE_LOGIN_TOTAL)
+        .incoming_buffer_size_total(16 * 1024 * 1024);
     let endpoint = quinn::Endpoint::server(config, bind)
         .with_context(|| format!("listening for QUIC on UDP {bind}"))?;
     let port = endpoint.local_addr()?.port();
     tracing::info!("QUIC on UDP {}", endpoint.local_addr()?);
+    let gate = Arc::new(PreLogin::default());
     tokio::spawn(async move {
         while let Some(incoming) = endpoint.accept().await {
-            tokio::spawn(connection(state.clone(), incoming));
+            // First prove the address: a Retry, which the client answers
+            // from it with the token it carries.
+            if !incoming.remote_address_validated() && incoming.may_retry() {
+                if let Err(e) = incoming.retry() {
+                    e.into_incoming().ignore();
+                }
+                continue;
+            }
+            let addr = incoming.remote_address().ip().to_canonical().to_string();
+            match gate.admit(&addr) {
+                Some(slot) => {
+                    tokio::spawn(connection(state.clone(), incoming, addr, slot));
+                }
+                None => {
+                    tracing::debug!(
+                        addr = state.config.log_addr(&addr, true),
+                        "too many QUIC connections not logged in"
+                    );
+                    incoming.refuse();
+                }
+            }
         }
     });
     Ok(QuicInfo { port, cert_sha256 })
@@ -222,16 +267,75 @@ fn inbound(frame: &[u8]) -> Option<Inbound> {
     }
 }
 
-async fn connection(state: AppState, incoming: quinn::Incoming) {
-    let addr = incoming.remote_address().ip().to_string();
-    let conn = match incoming.await {
-        Ok(conn) => conn,
-        Err(e) => {
+/// Connections not logged in yet, counted per address and in all.
+struct PreLogin {
+    total: Arc<Semaphore>,
+    per_address: Mutex<HashMap<String, usize>>,
+}
+
+impl Default for PreLogin {
+    fn default() -> Self {
+        PreLogin {
+            total: Arc::new(Semaphore::new(PRE_LOGIN_TOTAL)),
+            per_address: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl PreLogin {
+    /// A place for a new connection from `addr`, or None if there are
+    /// too many waiting to log in.
+    fn admit(self: &Arc<Self>, addr: &str) -> Option<PreLoginSlot> {
+        let key = crate::web::limit_key(addr);
+        let mut per_address = self.per_address.lock();
+        let count = per_address.entry(key.clone()).or_default();
+        if *count >= PRE_LOGIN_PER_ADDRESS {
+            return None;
+        }
+        let permit = self.total.clone().try_acquire_owned().ok()?;
+        *count += 1;
+        Some(PreLoginSlot {
+            _permit: permit,
+            gate: self.clone(),
+            key,
+        })
+    }
+}
+
+/// Held by a connection until it has logged in (or gone).
+pub(crate) struct PreLoginSlot {
+    _permit: OwnedSemaphorePermit,
+    gate: Arc<PreLogin>,
+    key: String,
+}
+
+impl Drop for PreLoginSlot {
+    fn drop(&mut self) {
+        let mut per_address = self.gate.per_address.lock();
+        if let Some(count) = per_address.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                per_address.remove(&self.key);
+            }
+        }
+    }
+}
+
+async fn connection(state: AppState, incoming: quinn::Incoming, addr: String, slot: PreLoginSlot) {
+    // The handshake and opening the stream share the login's time limit.
+    let deadline = tokio::time::Instant::now() + LOGIN_TIMEOUT;
+    let conn = match tokio::time::timeout_at(deadline, incoming).await {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(e)) => {
             tracing::debug!("QUIC handshake failed: {e}");
             return;
         }
+        Err(_) => {
+            tracing::debug!("QUIC handshake timed out");
+            return;
+        }
     };
-    let (send, recv) = match tokio::time::timeout(LOGIN_TIMEOUT, conn.accept_bi()).await {
+    let (send, recv) = match tokio::time::timeout_at(deadline, conn.accept_bi()).await {
         Ok(Ok(streams)) => streams,
         _ => {
             conn.close(0u32.into(), b"no stream");
@@ -326,7 +430,7 @@ async fn connection(state: AppState, incoming: quinn::Incoming) {
         }
     });
 
-    run_session(state, addr, from_client, tx, writer, None).await;
+    run_session(state, addr, from_client, tx, writer, None, Some(slot)).await;
     // The session is over: stop reading, and close the connection if the
     // writer did not get to (it may have been cut short).
     reader.abort();
@@ -345,6 +449,34 @@ mod tests {
         assert!(matches!(inbound(&f), Some(Inbound::Binary(b)) if b == [1, 2]));
         assert!(inbound(&[9, 1]).is_none());
         assert!(inbound(&[]).is_none());
+    }
+
+    #[test]
+    fn connections_not_logged_in_are_capped() {
+        let gate = Arc::new(PreLogin::default());
+        // One IPv6 host picks addresses from its whole /64.
+        let mut held: Vec<PreLoginSlot> = (0..PRE_LOGIN_PER_ADDRESS)
+            .map(|i| gate.admit(&format!("2001:db8:1:2::{i:x}")).unwrap())
+            .collect();
+        assert!(gate.admit("2001:db8:1:2::ffff").is_none());
+        assert!(gate.admit("2001:db8:1:3::1").is_some(), "another /64");
+        held.pop();
+        assert!(
+            gate.admit("2001:db8:1:2::ffff").is_some(),
+            "a place came free"
+        );
+        drop(held);
+        assert!(gate.per_address.lock().is_empty());
+        // And in all, from any number of addresses.
+        let held: Vec<PreLoginSlot> = (0..PRE_LOGIN_TOTAL)
+            .map(|i| {
+                gate.admit(&format!("10.0.{}.{}", i / 256, i % 256))
+                    .unwrap()
+            })
+            .collect();
+        assert!(gate.admit("192.0.2.1").is_none());
+        drop(held);
+        assert!(gate.admit("192.0.2.1").is_some());
     }
 
     #[test]
