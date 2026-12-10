@@ -118,7 +118,8 @@ The server speaks plain HTTP on `127.0.0.1:7373`: the WebSocket at `/ws`,
 the discovery document, and the web pages. Put nginx in front for TLS:
 `packaging/nginx.conf` shows the server on its own host plus the one
 location the users' domain needs for discovery. QUIC listens on UDP 7373
-of every address by default, directly (see above).
+of every address, IPv6 and IPv4 (`[::]:7373`), by default, directly (see
+above); where IPv6 is turned off it falls back to IPv4 alone.
 
 ## Accounts, sign-ups and admins
 

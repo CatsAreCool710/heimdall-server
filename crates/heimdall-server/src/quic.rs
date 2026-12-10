@@ -22,6 +22,7 @@
 //! finish the handshake and log in within [`LOGIN_TIMEOUT`].
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -210,7 +211,9 @@ pub(crate) async fn start(state: AppState, quic: &QuicConfig) -> anyhow::Result<
     config
         .max_incoming(2 * PRE_LOGIN_TOTAL)
         .incoming_buffer_size_total(16 * 1024 * 1024);
-    let endpoint = quinn::Endpoint::server(config, bind)
+    let socket = bind_udp(bind).with_context(|| format!("listening for QUIC on UDP {bind}"))?;
+    let runtime = quinn::default_runtime().context("no async runtime for QUIC")?;
+    let endpoint = quinn::Endpoint::new(Default::default(), Some(config), socket, runtime)
         .with_context(|| format!("listening for QUIC on UDP {bind}"))?;
     let port = endpoint.local_addr()?.port();
     tracing::info!("QUIC on UDP {}", endpoint.local_addr()?);
@@ -241,6 +244,27 @@ pub(crate) async fn start(state: AppState, quic: &QuicConfig) -> anyhow::Result<
         }
     });
     Ok(QuicInfo { port, cert_sha256 })
+}
+
+/// A UDP socket on `addr`. The IPv6 "any" address (the default) takes
+/// IPv4 as well, whatever the system's default for that; where IPv6 is
+/// turned off, it falls back to IPv4's "any" address on the same port.
+fn bind_udp(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let dual_stack = || {
+        let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+        socket.set_only_v6(false)?;
+        socket.bind(&addr.into())?;
+        std::io::Result::Ok(socket.into())
+    };
+    match addr {
+        SocketAddr::V6(v6) if v6.ip().is_unspecified() => dual_stack().or_else(|e| {
+            let v4 = SocketAddr::from(([0, 0, 0, 0], addr.port()));
+            tracing::warn!("cannot listen on UDP {addr} ({e}), so IPv4 only: {v4}");
+            std::net::UdpSocket::bind(v4)
+        }),
+        _ => std::net::UdpSocket::bind(addr),
+    }
 }
 
 fn codec() -> LengthDelimitedCodec {
@@ -477,6 +501,20 @@ mod tests {
         assert!(gate.admit("192.0.2.1").is_none());
         drop(held);
         assert!(gate.admit("192.0.2.1").is_some());
+    }
+
+    #[test]
+    fn the_ipv6_any_address_takes_ipv4_too() {
+        let socket = bind_udp("[::]:0".parse().unwrap()).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        client.send_to(b"hi", ("127.0.0.1", port)).unwrap();
+        let mut buf = [0; 8];
+        let (n, _) = socket.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"hi");
     }
 
     #[test]

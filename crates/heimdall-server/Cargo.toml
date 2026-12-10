@@ -46,6 +46,7 @@ rcgen = "0.14.12"
 tokio-util = { version = "0.7.20", features = ["codec"] }
 bytes = "1"
 parking_lot = "0.12.5"
+socket2 = "0.6.5"
 
 [dev-dependencies]
 heimdall-e2ee = { path = "../../protocol/crates/heimdall-e2ee" }
