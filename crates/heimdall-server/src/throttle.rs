@@ -158,6 +158,16 @@ mod tests {
     }
 
     #[test]
+    fn watches_are_limited_per_account() {
+        let t = Throttle::default();
+        for _ in 0..WATCH_BURST {
+            assert!(t.watch(1));
+        }
+        assert!(!t.watch(1));
+        assert!(t.watch(2));
+    }
+
+    #[test]
     fn failed_logins_lock_a_name() {
         let t = Throttle::default();
         for _ in 0..MAX_LOGIN_FAILURES {

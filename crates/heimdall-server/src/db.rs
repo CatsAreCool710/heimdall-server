@@ -47,6 +47,9 @@ pub const MAX_INBOX: usize = 200;
 /// Push watches one room may have.
 const MAX_WATCHES_PER_ROOM: i64 = 64;
 
+/// Days a push watch lasts unless its device sets it again.
+pub const WATCH_DAYS: i64 = 30;
+
 /// How many of a room's latest commits are kept: as many as one Fetch
 /// passes on. A device further behind joins afresh from the GroupInfo.
 pub const MAX_FETCH_COMMITS: u64 = 64;
@@ -1404,12 +1407,13 @@ impl Db {
         // Only for a room that exists, and a few per room: a watch costs a
         // push for every talk turn.
         let done = sqlx::query(
-            "INSERT INTO room_watches (room_id, watch, endpoint, p256dh, auth)
-             SELECT ?1, ?2, ?3, ?4, ?5
+            "INSERT INTO room_watches (room_id, watch, endpoint, p256dh, auth, refreshed_at)
+             SELECT ?1, ?2, ?3, ?4, ?5, unixepoch()
              WHERE EXISTS (SELECT 1 FROM rooms WHERE id = ?1)
                AND ((SELECT COUNT(*) FROM room_watches WHERE room_id = ?1) < ?6
                     OR EXISTS (SELECT 1 FROM room_watches WHERE room_id = ?1 AND watch = ?2))
-             ON CONFLICT (room_id, watch) DO UPDATE SET endpoint = excluded.endpoint, p256dh = excluded.p256dh, auth = excluded.auth",
+             ON CONFLICT (room_id, watch) DO UPDATE SET endpoint = excluded.endpoint, p256dh = excluded.p256dh, auth = excluded.auth,
+                    refreshed_at = excluded.refreshed_at",
         )
         .bind(room)
         .bind(watch)
@@ -1458,8 +1462,13 @@ impl Db {
 
     /// Drops what has served its time: commits older than a month (devices
     /// that far behind join afresh), devices not seen for three months that
-    /// no device token keeps, and unread inbox items after a month.
+    /// no device token keeps, unread inbox items after a month, and push
+    /// watches not set again for [`WATCH_DAYS`].
     pub async fn sweep(&self) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM room_watches WHERE refreshed_at < unixepoch() - ? * 86400")
+            .bind(WATCH_DAYS)
+            .execute(&self.pool)
+            .await?;
         for sql in [
             "DELETE FROM room_commits WHERE created_at < unixepoch() - 30 * 86400",
             "DELETE FROM devices WHERE token_id IS NULL AND last_seen < unixepoch() - 90 * 86400",
@@ -1725,6 +1734,51 @@ mod tests {
         assert_eq!(kept.len() as u64, MAX_FETCH_COMMITS);
         assert_eq!(kept[0].0, total - MAX_FETCH_COMMITS, "the oldest go");
         assert_eq!(kept.last().unwrap().0, total - 1);
+    }
+
+    #[tokio::test]
+    async fn push_watches_not_set_again_expire() {
+        let db = Db::open_in_memory().await.unwrap();
+        db.create_room("r", b"auth", b"info", false, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            db.watch("r", "old", "https://a.example.org/1", b"k", b"a")
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.watch("r", "new", "https://a.example.org/2", b"k", b"a")
+                .await
+                .unwrap()
+        );
+        let age = |watch: &'static str, days: i64| {
+            sqlx::query(
+                "UPDATE room_watches SET refreshed_at = unixepoch() - ? * 86400 WHERE watch = ?",
+            )
+            .bind(days)
+            .bind(watch)
+            .execute(&db.pool)
+        };
+        age("old", WATCH_DAYS + 1).await.unwrap();
+        age("new", WATCH_DAYS - 1).await.unwrap();
+        // Setting a watch again starts its time over.
+        assert!(
+            db.watch("r", "new", "https://a.example.org/2", b"k", b"a")
+                .await
+                .unwrap()
+        );
+        age("new", 0).await.unwrap();
+        db.sweep().await.unwrap();
+        let left: Vec<String> = db
+            .watches("r")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(w, _)| w)
+            .collect();
+        assert_eq!(left, ["new"]);
     }
 
     #[tokio::test]

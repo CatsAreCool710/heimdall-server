@@ -281,7 +281,11 @@ the device (RFC 8291) and signed with the server's
 VAPID key (RFC 8292), made on first start and published in `Welcome` and
 the discovery document. Endpoints must be `https` on public addresses; the
 server checks again when resolving them, so users cannot point it inside its
-own network. Set `[push] enabled = false` to turn it off. The phone app that
+own network. A watch lasts 30 days unless the phone sets it again, one
+account may set at most 600 an hour, and the server sends at most 32
+pushes at once and 10 a second to any one push host (after a burst of 100),
+so watches cannot be used to flood someone's URL. Set
+`[push] enabled = false` to turn it off. The phone app that
 uses this is still to come.
 
 ## Managing it
@@ -311,6 +315,7 @@ restarts.
   app reconnects and catches up.
 - **Connecting over QUIC:** addresses are checked with a Retry, and
   connections not logged in yet are capped (see Connections above).
+- **Push:** see Push notifications above.
 - **Conversations:** one account may change its groups (an MLS commit)
   at most 30 times a minute, and the server keeps only each room's last
   64 commits, as many as a device catching up can use.

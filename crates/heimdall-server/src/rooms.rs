@@ -1048,6 +1048,14 @@ async fn handle_inner(
                 });
                 return Ok(());
             }
+            // Watches are stored without their account, so it is how fast
+            // one may set them that is limited, not how many it has.
+            if !state.throttle.watch(user_id) {
+                send(RoomEvent::Error {
+                    message: "too many push watches set; try again later".into(),
+                });
+                return Ok(());
+            }
             match push.check(&endpoint, &p256dh, &auth) {
                 Ok((p256dh, auth)) => {
                     if !db.watch(&room, &watch, &endpoint, &p256dh, &auth).await? {

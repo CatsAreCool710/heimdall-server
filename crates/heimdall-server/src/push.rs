@@ -16,10 +16,12 @@
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use heimdall_proto::PushEvent;
 use web_push_native::jwt_simple::algorithms::{ECDSAP256PublicKeyLike, ES256KeyPair};
 use web_push_native::{Auth, WebPushBuilder, p256};
@@ -33,6 +35,15 @@ const KEY_SETTING: &str = "vapid_private_key";
 /// the same device.
 const COOLDOWN: Duration = Duration::from_secs(60);
 
+/// Pushes being sent at once, whatever they are for.
+const CONCURRENT: usize = 32;
+/// How long a push waits for its turn before it is dropped.
+const QUEUE_WAIT: Duration = Duration::from_secs(10);
+/// Pushes to one host per second, after a burst. Endpoints come from users,
+/// so without this many watches on one URL would have the server flood it.
+const PER_HOST_PER_SECOND: u32 = 10;
+const PER_HOST_BURST: u32 = 100;
+
 pub(crate) struct Push {
     key: ES256KeyPair,
     public_key: String,
@@ -40,6 +51,8 @@ pub(crate) struct Push {
     allow_local: bool,
     http: reqwest::Client,
     recent: Mutex<HashMap<PushTo, Instant>>,
+    sending: tokio::sync::Semaphore,
+    per_host: DefaultKeyedRateLimiter<String>,
 }
 
 impl Push {
@@ -77,6 +90,11 @@ impl Push {
             allow_local: config.push_allow_local,
             http,
             recent: Mutex::new(HashMap::new()),
+            sending: tokio::sync::Semaphore::new(CONCURRENT),
+            per_host: RateLimiter::keyed(
+                Quota::per_second(NonZeroU32::new(PER_HOST_PER_SECOND).unwrap())
+                    .allow_burst(NonZeroU32::new(PER_HOST_BURST).unwrap()),
+            ),
         })
     }
 
@@ -104,6 +122,11 @@ impl Push {
             return Err("the auth secret must be 16 bytes".into());
         }
         Ok((p256dh, auth))
+    }
+
+    /// Forgets hosts not pushed to lately.
+    pub(crate) fn tidy(&self) {
+        self.per_host.retain_recent();
     }
 
     /// Whether `to` was woken too recently to be woken again.
@@ -135,6 +158,15 @@ impl Push {
                 tracing::warn!("could not make a push message: {e:#}");
                 return;
             }
+        };
+        let host = request.url().host_str().unwrap_or_default().to_lowercase();
+        if self.per_host.check_key(&host).is_err() {
+            tracing::debug!("too many pushes to one host; dropping one");
+            return;
+        }
+        let Ok(Ok(_permit)) = tokio::time::timeout(QUEUE_WAIT, self.sending.acquire()).await else {
+            tracing::debug!("too many pushes at once; dropping one");
+            return;
         };
         match self.http.execute(request).await {
             Ok(res) if res.status().is_success() => {

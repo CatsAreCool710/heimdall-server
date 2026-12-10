@@ -243,12 +243,16 @@ pub async fn serve(listener: TcpListener, config: Config, db: Db) -> anyhow::Res
     let sweeper_db = state.db.clone();
     let sweeper_limits = state.limits.clone();
     let sweeper_throttle = state.throttle.clone();
+    let sweeper_push = state.push.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(3600));
         loop {
             tick.tick().await;
             sweeper_limits.tidy();
             sweeper_throttle.tidy();
+            if let Some(push) = &sweeper_push {
+                push.tidy();
+            }
             if let Err(e) = sweeper_db.sweep_tokens().await {
                 tracing::warn!("dropping expired tokens: {e:#}");
             }
