@@ -164,10 +164,14 @@ pub struct Account {
     pub username: String,
     pub disabled: bool,
     pub admin: bool,
+    /// Moves on whenever all the account's logins must end (a new
+    /// password, logging out everywhere, being disabled). A login that
+    /// read an older one is no longer valid.
+    pub auth_generation: i64,
 }
 
 /// The columns an `Account` is read from.
-const ACCOUNT_COLUMNS: &str = "id, username, disabled, admin";
+const ACCOUNT_COLUMNS: &str = "id, username, disabled, admin, auth_generation";
 
 fn account_from(r: &sqlx::sqlite::SqliteRow) -> Account {
     Account {
@@ -175,6 +179,7 @@ fn account_from(r: &sqlx::sqlite::SqliteRow) -> Account {
         username: r.get("username"),
         disabled: r.get::<i64, _>("disabled") != 0,
         admin: r.get::<i64, _>("admin") != 0,
+        auth_generation: r.get("auth_generation"),
     }
 }
 
@@ -287,6 +292,7 @@ impl Db {
                 username,
                 disabled: false,
                 admin,
+                auth_generation: 0,
             }),
             Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
                 Err(AuthError::Taken(username))
@@ -297,7 +303,7 @@ impl Db {
 
     /// Checks a username and password. On success, records the login time.
     pub async fn verify(&self, username: &str, password: &str) -> Result<Account, AuthError> {
-        let row = sqlx::query("SELECT id, username, password_hash, disabled, admin, pending FROM users WHERE username = ?")
+        let row = sqlx::query("SELECT id, username, password_hash, disabled, admin, auth_generation, pending FROM users WHERE username = ?")
             .bind(username.trim())
             .fetch_optional(&self.pool)
             .await
@@ -327,27 +333,43 @@ impl Db {
         Ok(account)
     }
 
+    /// Sets a new password. Every login of the account ends: its tokens
+    /// go, and its auth generation moves on, so connections that are open
+    /// end too.
     pub async fn set_password(&self, username: &str, password: &str) -> Result<(), AuthError> {
         check_password(password)?;
         let hash = hash_password(password.to_string()).await?;
-        let done = sqlx::query("UPDATE users SET password_hash = ? WHERE username = ?")
-            .bind(hash)
-            .bind(username.trim())
-            .execute(&self.pool)
+        let mut tx = self.pool.begin().await.map_err(anyhow::Error::from)?;
+        let id: Option<i64> = sqlx::query_scalar(
+            "UPDATE users SET password_hash = ?, auth_generation = auth_generation + 1 WHERE username = ? RETURNING id",
+        )
+        .bind(hash)
+        .bind(username.trim())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(anyhow::Error::from)?;
+        let Some(id) = id else {
+            return Err(AuthError::Invalid(format!("no user called {username}")));
+        };
+        sqlx::query("DELETE FROM tokens WHERE user_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
             .await
             .map_err(anyhow::Error::from)?;
-        if done.rows_affected() == 0 {
-            return Err(AuthError::Invalid(format!("no user called {username}")));
-        }
+        tx.commit().await.map_err(anyhow::Error::from)?;
         Ok(())
     }
 
+    /// Disables or enables an account. Disabling moves its auth generation
+    /// on, which ends its open connections.
     pub async fn set_disabled(&self, username: &str, disabled: bool) -> anyhow::Result<bool> {
-        let done = sqlx::query("UPDATE users SET disabled = ? WHERE username = ? AND pending = 0")
-            .bind(disabled as i64)
-            .bind(username.trim())
-            .execute(&self.pool)
-            .await?;
+        let done = sqlx::query(
+            "UPDATE users SET disabled = ?1, auth_generation = auth_generation + ?1 WHERE username = ?2 AND pending = 0",
+        )
+        .bind(disabled as i64)
+        .bind(username.trim())
+        .execute(&self.pool)
+        .await?;
         Ok(done.rows_affected() > 0)
     }
 
@@ -626,13 +648,46 @@ impl Db {
         Ok(())
     }
 
-    /// Ends every session and device of an account.
+    /// Ends every session and device of an account, open connections too
+    /// (its auth generation moves on).
     pub async fn revoke_all_tokens(&self, user_id: i64) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
         sqlx::query("DELETE FROM tokens WHERE user_id = ?")
             .bind(user_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        sqlx::query("UPDATE users SET auth_generation = auth_generation + 1 WHERE id = ?")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(())
+    }
+
+    /// The accounts in use (not waiting for approval) among `ids`, by id.
+    pub async fn accounts_by_ids(
+        &self,
+        ids: &[i64],
+    ) -> anyhow::Result<std::collections::HashMap<i64, Account>> {
+        let sql = format!(
+            "SELECT {ACCOUNT_COLUMNS} FROM users WHERE pending = 0 AND id IN (SELECT value FROM json_each(?))"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(serde_json::to_string(ids)?)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.iter().map(account_from).map(|a| (a.id, a)).collect())
+    }
+
+    /// Which of the tokens `ids` are still there and unexpired.
+    pub async fn live_tokens(&self, ids: &[i64]) -> anyhow::Result<std::collections::HashSet<i64>> {
+        let found: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM tokens WHERE expires_at > unixepoch() AND id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(serde_json::to_string(ids)?)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(found.into_iter().collect())
     }
 
     /// Logs out every device and browser of an account but the one with
@@ -1594,6 +1649,72 @@ mod tests {
             db.create_user("KIM", "another one").await,
             Err(AuthError::Taken(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn ending_every_login_moves_the_auth_generation_on() {
+        let db = Db::open_in_memory().await.unwrap();
+        let kim = db.create_user("Kim", "first password").await.unwrap();
+        let generation = |db: &Db| {
+            let db = db.clone();
+            async move {
+                db.account_by_id(kim.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .auth_generation
+            }
+        };
+        assert_eq!(generation(&db).await, 0);
+        let token = db
+            .issue_token(kim.id, TokenKind::Device, "phone")
+            .await
+            .unwrap();
+        db.set_password("kim", "second password").await.unwrap();
+        assert_eq!(generation(&db).await, 1);
+        assert!(
+            db.use_token(&token, TokenKind::Device)
+                .await
+                .unwrap()
+                .is_none(),
+            "a new password logs every device out"
+        );
+        assert_eq!(
+            db.verify("Kim", "second password")
+                .await
+                .unwrap()
+                .auth_generation,
+            1
+        );
+        db.revoke_all_tokens(kim.id).await.unwrap();
+        assert_eq!(generation(&db).await, 2);
+        db.set_disabled("Kim", true).await.unwrap();
+        assert_eq!(generation(&db).await, 3);
+        db.set_disabled("Kim", false).await.unwrap();
+        assert_eq!(generation(&db).await, 3, "enabling ends nothing");
+        db.set_admin("Kim", true).await.unwrap();
+        assert_eq!(generation(&db).await, 3);
+        let found = db.accounts_by_ids(&[kim.id, 999]).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(found[&kim.id].admin);
+        let token = db
+            .issue_token(kim.id, TokenKind::Device, "phone")
+            .await
+            .unwrap();
+        let id = db
+            .use_token(&token, TokenKind::Device)
+            .await
+            .unwrap()
+            .unwrap()
+            .token_id;
+        assert_eq!(
+            db.live_tokens(&[id, 999])
+                .await
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [id]
+        );
     }
 
     #[tokio::test]

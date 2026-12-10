@@ -273,6 +273,87 @@ async fn wait_for<T>(ws: &mut Ws, mut pick: impl FnMut(ServerMessage) -> Option<
 
 // --- logging in ---------------------------------------------------------
 
+/// Waits for the server to end a connection, with the error it gives.
+async fn ended(ws: &mut Ws) -> String {
+    let mut error = None;
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match ws.inner.next().await {
+                Some(Ok(Message::Text(t))) => {
+                    if let Ok(ServerMessage::Error { message }) =
+                        ServerMessage::from_json(t.as_str())
+                    {
+                        error = Some(message);
+                    }
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "the connection stayed open");
+    error.expect("told why")
+}
+
+#[tokio::test]
+async fn changes_made_outside_the_server_end_open_connections() {
+    // As the command line does: straight to the database.
+    let server = start_with(Config {
+        domain: "example.org".into(),
+        session_check: Duration::from_millis(200),
+        ..Config::default()
+    })
+    .await;
+    // A device token revoked behind the server's back ends its device's
+    // connection only.
+    let url = server.url.clone();
+    let device_login = |label: &'static str| {
+        let url = url.clone();
+        async move {
+            let (ws, welcome) =
+                first_reply(&url, password_login("Kim", Some(label), Some(label))).await;
+            assert!(
+                matches!(welcome, ServerMessage::Welcome { .. }),
+                "{welcome:?}"
+            );
+            ws
+        }
+    };
+    let mut phone = device_login("kim-phone").await;
+    let mut laptop = device_login("kim-laptop").await;
+    let kim_id = server.db.find_user("Kim").await.unwrap().unwrap().id;
+    let devices = server.db.devices(kim_id).await.unwrap();
+    let phone_token = devices
+        .iter()
+        .find(|d| d.label == "kim-phone")
+        .map(|d| d.id);
+    server
+        .db
+        .revoke_token(phone_token.expect("the phone's token"))
+        .await
+        .unwrap();
+    assert!(ended(&mut phone).await.contains("logged out"));
+    send(&mut laptop, ClientMessage::VaultGet).await;
+    wait_for(&mut laptop, |m| {
+        matches!(m, ServerMessage::Vault { .. }).then_some(())
+    })
+    .await;
+
+    let mut sam = login(&server.url, "Sam").await;
+    let mut ana = login(&server.url, "Ana").await;
+    server
+        .db
+        .set_password("Kim", "a new password")
+        .await
+        .unwrap();
+    assert!(ended(&mut laptop).await.contains("password"));
+    server.db.set_disabled("Sam", true).await.unwrap();
+    assert!(ended(&mut sam).await.contains("disabled"));
+    server.db.delete_user("Ana").await.unwrap();
+    assert!(ended(&mut ana).await.contains("deleted"));
+}
+
 #[tokio::test]
 async fn login_rules() {
     let server = start().await;

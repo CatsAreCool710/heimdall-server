@@ -129,7 +129,7 @@ pub(crate) async fn admin_state(state: &AppState) -> anyhow::Result<ServerMessag
 pub(crate) async fn broadcast_state(state: &AppState) {
     match admin_state(state).await {
         Ok(msg) => {
-            let hub = state.hub.lock();
+            let mut hub = state.hub.lock();
             for conn in hub.admin_conns() {
                 hub.send(conn, &msg);
             }
@@ -141,7 +141,7 @@ pub(crate) async fn broadcast_state(state: &AppState) {
 /// Tells online admins that someone asked for an account.
 pub(crate) async fn announce_signup(state: &AppState, name: &str) {
     {
-        let hub = state.hub.lock();
+        let mut hub = state.hub.lock();
         let notice = ServerMessage::Notice {
             message: format!("{name} asked for an account."),
         };

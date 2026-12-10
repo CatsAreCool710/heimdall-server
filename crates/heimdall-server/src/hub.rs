@@ -264,10 +264,41 @@ struct User {
     name: String,
     /// Gets told about new sign-ups.
     admin: bool,
+    /// Whether this login may use admin rights at all (an app's token may
+    /// not), for when the account is made an admin or stops being one.
+    may_admin: bool,
     /// The device token this connection logged in with, if any.
     device: Option<i64>,
+    /// The account's auth generation when it logged in: a password change,
+    /// logging out everywhere or disabling the account moves it on, and
+    /// ends this connection.
+    auth_generation: i64,
+    /// While the login is being checked one last time: what was sent to
+    /// it meanwhile, to go out after `Welcome`.
+    held: Option<Vec<String>>,
     tx: OutTx,
     echo: Echo,
+}
+
+/// Who a logged-in connection is, for checking it is still allowed in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub conn: ConnId,
+    pub user_id: i64,
+    pub device: Option<i64>,
+    pub auth_generation: i64,
+    pub admin: bool,
+    pub may_admin: bool,
+}
+
+/// Who logs in, for [`Hub::login`].
+pub struct LoginInfo {
+    pub id: i64,
+    pub name: String,
+    pub admin: bool,
+    pub may_admin: bool,
+    pub device: Option<i64>,
+    pub auth_generation: i64,
 }
 
 /// A new device waiting to be linked by one the account already has.
@@ -337,16 +368,75 @@ impl Hub {
             .collect()
     }
 
-    pub fn send(&self, conn: ConnId, msg: &ServerMessage) {
-        if let Some(user) = self.users.get(&conn) {
-            // A full queue means the client is not keeping up: it is
-            // closed rather than stall everyone else.
-            let _ = user.tx.send(Outbound::Text(msg.to_json()));
+    pub fn send(&mut self, conn: ConnId, msg: &ServerMessage) {
+        if let Some(user) = self.users.get_mut(&conn) {
+            match &mut user.held {
+                // Not welcomed yet: it goes out after Welcome.
+                Some(held) => held.push(msg.to_json()),
+                // A full queue means the client is not keeping up: it is
+                // closed rather than stall everyone else.
+                None => {
+                    let _ = user.tx.send(Outbound::Text(msg.to_json()));
+                }
+            }
         }
     }
 
+    /// Lets a connection [`Hub::login`] added start: sends `welcome`,
+    /// then what came for it meanwhile. False if it is gone already.
+    pub fn welcome(&mut self, conn: ConnId, welcome: &[ServerMessage]) -> bool {
+        let Some(user) = self.users.get_mut(&conn) else {
+            return false;
+        };
+        let held = user.held.take().unwrap_or_default();
+        for msg in welcome {
+            let _ = user.tx.send(Outbound::Text(msg.to_json()));
+        }
+        for json in held {
+            let _ = user.tx.send(Outbound::Text(json));
+        }
+        true
+    }
+
+    /// Every logged-in connection, for checking them against the database.
+    pub fn sessions(&self) -> Vec<SessionInfo> {
+        self.users
+            .iter()
+            .map(|(&conn, u)| SessionInfo {
+                conn,
+                user_id: u.id,
+                device: u.device,
+                auth_generation: u.auth_generation,
+                admin: u.admin,
+                may_admin: u.may_admin,
+            })
+            .collect()
+    }
+
+    /// Gives a connection admin rights, or takes them away: it hears about
+    /// sign-ups, or stops hearing.
+    pub fn set_admin(&mut self, conn: ConnId, admin: bool) {
+        if let Some(user) = self.users.get_mut(&conn) {
+            user.admin = admin && user.may_admin;
+        }
+    }
+
+    /// Ends one connection, telling it why.
+    pub fn kick_conn(&mut self, conn: ConnId, message: &str) {
+        self.send(
+            conn,
+            &ServerMessage::Error {
+                message: message.to_string(),
+            },
+        );
+        if let Some(user) = self.users.get(&conn) {
+            let _ = user.tx.send(Outbound::Close);
+        }
+        self.disconnect(conn);
+    }
+
     /// Sends to every connection of an account but `except`.
-    pub fn send_account(&self, user_id: i64, except: Option<ConnId>, msg: &ServerMessage) {
+    pub fn send_account(&mut self, user_id: i64, except: Option<ConnId>, msg: &ServerMessage) {
         for conn in self.conns_of_id(user_id) {
             if Some(conn) != except {
                 self.send(conn, msg);
@@ -355,25 +445,25 @@ impl Hub {
     }
 
     /// Adds a logged-in connection. Other connections of the same account
-    /// stay: people use the app on more than one device.
-    pub fn login(
-        &mut self,
-        tx: OutTx,
-        id: i64,
-        name: String,
-        admin: bool,
-        device: Option<i64>,
-    ) -> ConnId {
+    /// stay: people use the app on more than one device. Nothing goes out
+    /// to it until [`Hub::welcome`].
+    pub fn login(&mut self, tx: OutTx, who: LoginInfo) -> ConnId {
         self.next_conn += 1;
         let conn = self.next_conn;
-        self.names.entry(name_key(&name)).or_default().insert(conn);
+        self.names
+            .entry(name_key(&who.name))
+            .or_default()
+            .insert(conn);
         self.users.insert(
             conn,
             User {
-                id,
-                name,
-                admin,
-                device,
+                id: who.id,
+                name: who.name,
+                admin: who.admin && who.may_admin,
+                may_admin: who.may_admin,
+                device: who.device,
+                auth_generation: who.auth_generation,
+                held: Some(Vec::new()),
                 tx,
                 echo: Echo::default(),
             },
@@ -625,6 +715,41 @@ mod tests {
         drop(b_rx);
         assert_eq!(global.queued(), 0);
         assert!(global.queues.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn nothing_reaches_a_login_before_its_welcome() {
+        let global = SendBudget::new(1 << 20);
+        let (tx, mut rx) = out_queue(1 << 20, &global);
+        let mut hub = Hub::default();
+        let conn = hub.login(
+            tx,
+            LoginInfo {
+                id: 1,
+                name: "Kim".into(),
+                admin: true,
+                may_admin: false,
+                device: None,
+                auth_generation: 0,
+            },
+        );
+        assert!(
+            hub.admin_conns().is_empty(),
+            "no admin rights for this login"
+        );
+        hub.send_account(1, None, &ServerMessage::LinkWaiting);
+        let welcome = ServerMessage::Notice {
+            message: "welcome".into(),
+        };
+        assert!(hub.welcome(conn, std::slice::from_ref(&welcome)));
+        let first = rx.recv().await;
+        assert!(matches!(first, Some(Outbound::Text(t)) if t == welcome.to_json()));
+        let second = rx.recv().await;
+        assert!(
+            matches!(second, Some(Outbound::Text(t)) if t == ServerMessage::LinkWaiting.to_json())
+        );
+        hub.disconnect(conn);
+        assert!(!hub.welcome(conn, &[welcome]), "gone");
     }
 
     #[tokio::test]

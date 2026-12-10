@@ -292,10 +292,14 @@ uses this is still to come.
 
 These work whether the server is running or not:
 
-- `user add NAME [--admin]`, `user passwd NAME`, `user list`,
-  `user make-admin NAME`, `user remove-admin NAME`, `user disable NAME`
-  (also logs out its devices), `user enable NAME`, `user delete NAME`.
-  `--password-stdin` reads the password from standard input for scripts.
+- `user add NAME [--admin]`, `user passwd NAME` (also logs out its
+  browsers and devices), `user list`, `user make-admin NAME`,
+  `user remove-admin NAME`, `user disable NAME` (also logs out its
+  devices), `user enable NAME`, `user delete NAME`. `--password-stdin`
+  reads the password from standard input for scripts. A running server
+  checks its open connections every 30 seconds, so a password changed or
+  an account disabled or deleted here ends them within that time, and
+  admin rights given or taken show up in them.
 - `signups list`, `signups close`, `signups require-approval`,
   `signups open`, `signups approve NAME`, `signups reject NAME`.
 - `channel list`: names only; `channel delete NAME`; `channel reset NAME`
