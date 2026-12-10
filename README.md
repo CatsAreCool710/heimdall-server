@@ -264,6 +264,20 @@ Each computer keeps its keys in a small database in the app's data folder
 (`%APPDATA%\Heimdall\keys` on Windows, `~/.local/share/heimdall/keys` on
 Linux). Logging out for good deletes them.
 
+## Stored history
+
+The server keeps conversations' messages and recorded talk turns, sealed,
+for members who were away, and announcements and the message of the day
+from its admins. It cannot open what it keeps and does not store who
+sent it. The `[history]` section of the config sets the most it keeps:
+by default 30 days and 10,000 messages, and 24 hours and 50 turns, per
+conversation, with at most 1024 MB of voice in all. Channels' admins and
+the two people in a contact conversation can keep less, down to nothing;
+each person can also ask to be given less. Turns shorter than half a
+second are not kept. `[announcements] keep_days` (7 by default) is how
+long announcements wait for those who were away, and `server.motd` or
+`server.motd_file` sets a message of the day.
+
 ## Status
 
 Available, away or busy, plus an optional short message, shown to your
@@ -303,7 +317,12 @@ These work whether the server is running or not:
 - `signups list`, `signups close`, `signups require-approval`,
   `signups open`, `signups approve NAME`, `signups reject NAME`.
 - `channel list`: names only; `channel delete NAME`; `channel reset NAME`
-  starts a broken or taken-over channel's conversation over.
+  starts a broken or taken-over channel's conversation over;
+  `channel purge NAME` deletes its stored history. `room purge ROOM` does
+  the same for any room.
+- `announce TEXT` sends an announcement to everyone; `motd TEXT` sets the
+  message of the day, `motd --clear` clears it and `motd --reset` goes back
+  to the config's. A running server sends them within a minute.
 - `config init --domain DOMAIN`, `config check`.
 
 ## Limits
@@ -329,6 +348,9 @@ restarts.
 - **Notes for someone's inbox** (contact requests, invitations): 20 for
   one account, then 6 a minute; 100 in all, then 60 a minute.
 - **Push:** see Push notifications above.
+- **Messages and history:** 30 messages a minute per account; a nudge
+  every 5 seconds per connection, and one a minute to a channel; 120
+  history requests a minute, in bursts of up to 600.
 - **Conversations:** one account may change its groups (an MLS commit)
   at most 30 times a minute, and the server keeps only each room's last
   64 commits, as many as a device catching up can use.
