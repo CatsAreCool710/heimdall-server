@@ -12,6 +12,8 @@
 //! Endpoints come from users, so the server would otherwise POST wherever
 //! it is told: only `https` endpoints on public addresses are used, checked
 //! again when the name is resolved, and redirects are not followed.
+//! TLS is rustls, checking certificates against the system's roots, so the
+//! server links no OpenSSL.
 
 use parking_lot::Mutex;
 use std::collections::HashMap;

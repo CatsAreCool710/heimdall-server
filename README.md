@@ -28,7 +28,7 @@ or, in a clone made without it, `git submodule update --init`.
 
 Needs Rust (1.91 or newer, from your distribution or rustup) and a C
 compiler. On Arch: `pacman -S rust git base-devel`; on Debian or Ubuntu:
-`apt install cargo git build-essential pkg-config libssl-dev`.
+`apt install cargo git build-essential pkg-config`.
 
 ```
 cargo build --release -p heimdall-server
