@@ -232,6 +232,7 @@ impl Person {
                 room: key.id(),
                 note: note.to_vec(),
                 admin: None,
+                owner: None,
             },
         )
         .await;
@@ -1555,6 +1556,7 @@ async fn talk_reaches_the_room_one_at_a_time() {
             room: key.id(),
             note: b"sealed: sam".to_vec(),
             admin: None,
+            owner: None,
         },
     )
     .await;
@@ -1585,6 +1587,7 @@ async fn talk_reaches_the_room_one_at_a_time() {
             room: elsewhere.id(),
             note: vec![],
             admin: None,
+            owner: None,
         },
     )
     .await;
@@ -1975,6 +1978,7 @@ async fn channels_keep_banned_accounts_out() {
             room: room.clone(),
             note: vec![1],
             admin: None,
+            owner: None,
         },
     )
     .await;
@@ -2578,12 +2582,19 @@ async fn messages_are_stored_numbered_and_removed() {
     let server = start().await;
     let (mut kim, mut sam, key) = two_in_a_room(&server).await;
     let room = key.id();
+    // Kim's device alone knows the token; the server keeps its hash.
+    let token = b"kim's deletion token".to_vec();
+    let owner = {
+        use sha2::Digest;
+        sha2::Sha256::digest(&token).to_vec()
+    };
     for text in [b"one".as_slice(), b"two"] {
         send_room(
             &mut kim.ws,
             RoomRequest::Message {
                 room: room.clone(),
                 data: text.to_vec(),
+                owner: Some(owner.clone()),
             },
         )
         .await;
@@ -2621,13 +2632,14 @@ async fn messages_are_stored_numbered_and_removed() {
         }
         other => panic!("expected history, got {other:?}"),
     }
-    // Only the sender removes their own.
+    // Only the sender removes their own: a wrong token does not.
     send_room(
         &mut sam.ws,
         RoomRequest::Remove {
             room: room.clone(),
             seq: 1,
             admin: None,
+            token: Some(b"a guess".to_vec()),
         },
     )
     .await;
@@ -2641,6 +2653,7 @@ async fn messages_are_stored_numbered_and_removed() {
             room: room.clone(),
             seq: 1,
             admin: None,
+            token: Some(token),
         },
     )
     .await;
@@ -2673,6 +2686,7 @@ async fn messages_are_stored_numbered_and_removed() {
         RoomRequest::Message {
             room: room.clone(),
             data: b"live only".to_vec(),
+            owner: None,
         },
     )
     .await;

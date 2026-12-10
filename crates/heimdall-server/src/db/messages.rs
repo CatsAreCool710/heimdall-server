@@ -68,7 +68,8 @@ impl Window {
 /// `epoch`.
 pub struct NewTurn<'a> {
     pub room: &'a str,
-    pub poster: i64,
+    /// The SHA-256 of the token that deletes it, if the talker gave one.
+    pub owner: Option<&'a [u8]>,
     pub at: i64,
     pub note: &'a [u8],
     pub frames: &'a [Vec<u8>],
@@ -80,7 +81,7 @@ pub struct NewTurn<'a> {
 struct NewItem<'a> {
     room: &'a str,
     kind: Kind,
-    poster: i64,
+    owner: Option<&'a [u8]>,
     at: i64,
     data: &'a [u8],
     frames: Option<&'a [u8]>,
@@ -135,7 +136,7 @@ impl Db {
         let NewItem {
             room,
             kind,
-            poster,
+            owner,
             at,
             data,
             frames,
@@ -152,14 +153,14 @@ impl Db {
         .await?;
         let size = data.len() + frames.map_or(0, <[u8]>::len);
         sqlx::query(
-            "INSERT INTO room_items (room, seq, at, kind, poster, data, frames, epoch, millis, size)
+            "INSERT INTO room_items (room, seq, at, kind, owner, data, frames, epoch, millis, size)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(room)
         .bind(seq)
         .bind(at)
         .bind(kind as i64)
-        .bind(poster)
+        .bind(owner)
         .bind(data)
         .bind(frames)
         .bind(epoch as i64)
@@ -175,14 +176,14 @@ impl Db {
     pub async fn store_text(
         &self,
         room: &str,
-        poster: i64,
+        owner: Option<&[u8]>,
         at: i64,
         data: &[u8],
     ) -> anyhow::Result<u64> {
         self.store(NewItem {
             room,
             kind: Kind::Text,
-            poster,
+            owner,
             at,
             data,
             frames: None,
@@ -200,7 +201,7 @@ impl Db {
             .store(NewItem {
                 room: turn.room,
                 kind: Kind::Voice,
-                poster: turn.poster,
+                owner: turn.owner,
                 at: turn.at,
                 data: turn.note,
                 frames: Some(&packed),
@@ -346,10 +347,10 @@ impl Db {
         }))
     }
 
-    /// Who posted a stored item, if it is there.
-    pub async fn poster(&self, room: &str, seq: u64) -> anyhow::Result<Option<Option<i64>>> {
+    /// The hash of the token that deletes a stored item, if it is there.
+    pub async fn owner(&self, room: &str, seq: u64) -> anyhow::Result<Option<Option<Vec<u8>>>> {
         Ok(
-            sqlx::query_scalar("SELECT poster FROM room_items WHERE room = ? AND seq = ?")
+            sqlx::query_scalar("SELECT owner FROM room_items WHERE room = ? AND seq = ?")
                 .bind(room)
                 .bind(seq as i64)
                 .fetch_optional(&self.pool)
@@ -581,7 +582,7 @@ mod tests {
         let now = 1_000_000;
         for i in 0..5 {
             let seq = db
-                .store_text("r", 1, now - 10 + i, &[i as u8])
+                .store_text("r", None, now - 10 + i, &[i as u8])
                 .await
                 .unwrap();
             assert_eq!(seq, i as u64 + 1);
@@ -589,7 +590,7 @@ mod tests {
         let turn = db
             .store_turn(NewTurn {
                 room: "r",
-                poster: 2,
+                owner: None,
                 at: now,
                 note: b"note",
                 frames: &[vec![1, 2], vec![], vec![3]],
@@ -647,11 +648,14 @@ mod tests {
         assert_eq!(got.iter().map(|m| m.seq).collect::<Vec<_>>(), [3, 4, 5]);
         assert!(db.missed("r", 0, 10, voice).await.unwrap().is_empty());
         // The sequence goes on after deletions.
-        assert_eq!(db.store_text("r", 1, now, b"x").await.unwrap(), 7);
+        assert_eq!(
+            db.store_text("r", Some(&[9; 32]), now, b"x").await.unwrap(),
+            7
+        );
 
-        assert_eq!(db.poster("r", 7).await.unwrap(), Some(Some(1)));
+        assert_eq!(db.owner("r", 7).await.unwrap(), Some(Some(vec![9; 32])));
         assert!(db.remove_item("r", 7).await.unwrap());
-        assert_eq!(db.poster("r", 7).await.unwrap(), None);
+        assert_eq!(db.owner("r", 7).await.unwrap(), None);
         assert_eq!(db.purge_room("r").await.unwrap(), 3);
     }
 
@@ -679,7 +683,7 @@ mod tests {
         for at in 0..4 {
             db.store_turn(NewTurn {
                 room: "r",
-                poster: kim,
+                owner: None,
                 at,
                 note: b"n",
                 frames: &[vec![0; 96]],

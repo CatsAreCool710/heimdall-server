@@ -31,6 +31,9 @@ pub type RoomConnId = u64;
 pub(crate) const MAX_OPEN_ROOMS: usize = 500;
 /// How many admin key handovers a channel keeps.
 const MAX_HANDOVERS: usize = 32;
+
+/// The length of an `owner`: a SHA-256.
+const OWNER_LEN: usize = 32;
 /// The longest a channel's signed rules may be.
 const MAX_POLICY: usize = 64 * 1024;
 
@@ -455,6 +458,7 @@ impl Rooms {
         note: Vec<u8>,
         takeover: bool,
         epoch: Option<u64>,
+        owner: Option<Vec<u8>>,
     ) -> Option<HashSet<String>> {
         let c = self.conns.get(&conn)?;
         let Some(from) = c.rooms.get(room).copied() else {
@@ -515,12 +519,9 @@ impl Rooms {
         let stream = self.next_stream;
         live.talker = Some((conn, stream, note.clone()));
         live.recording = match epoch {
-            Some(epoch) if live.retention.keeps_voice() => Some(Recording::new(
-                room,
-                self.conns.get(&conn)?.user_id,
-                note.clone(),
-                epoch,
-            )),
+            Some(epoch) if live.retention.keeps_voice() => {
+                Some(Recording::new(room, owner, note.clone(), epoch))
+            }
             _ => None,
         };
         let listening: HashSet<String> = live.watching.values().cloned().collect();
@@ -1021,7 +1022,13 @@ async fn handle_inner(
             }
             state.rooms.lock().post(conn, &room, to, data);
         }
-        RoomRequest::TalkStart { room, note, admin } => {
+        RoomRequest::TalkStart {
+            room,
+            note,
+            admin,
+            owner,
+        } => {
+            let owner = owner.filter(|o| o.len() == OWNER_LEN);
             let takeover = admin.is_some_and(|sig| is_admin(state, challenge, &room, "talk", &sig));
             if note.len() > MAX_NOTE {
                 send(RoomEvent::Error {
@@ -1044,7 +1051,7 @@ async fn handle_inner(
             let listening = state
                 .rooms
                 .lock()
-                .talk_start(conn, &room, note, takeover, epoch);
+                .talk_start(conn, &room, note, takeover, epoch, owner);
             if let Some(listening) = listening {
                 tokio::spawn(crate::push::talk(state.clone(), room, listening));
             }
@@ -1259,7 +1266,8 @@ async fn handle_inner(
                 },
             );
         }
-        RoomRequest::Message { room, data } => {
+        RoomRequest::Message { room, data, owner } => {
+            let owner = owner.filter(|o| o.len() == OWNER_LEN);
             if !open(&room) {
                 return Ok(send(RoomEvent::Error {
                     message: "open the room first".into(),
@@ -1282,7 +1290,7 @@ async fn handle_inner(
                 .retention(&room)
                 .unwrap_or(Retention::NONE);
             let seq = if retention.keeps_text() {
-                let seq = db.store_text(&room, user_id, at, &data).await?;
+                let seq = db.store_text(&room, owner.as_deref(), at, &data).await?;
                 db.prune_room(&room, retention, at).await?;
                 seq
             } else {
@@ -1335,7 +1343,12 @@ async fn handle_inner(
                 None => send(RoomEvent::Removed { room, seq }),
             }
         }
-        RoomRequest::Remove { room, seq, admin } => {
+        RoomRequest::Remove {
+            room,
+            seq,
+            admin,
+            token,
+        } => {
             if !open(&room) {
                 return Ok(send(RoomEvent::Error {
                     message: "open the room first".into(),
@@ -1344,9 +1357,18 @@ async fn handle_inner(
             let by_admin = admin.is_some_and(|sig| {
                 is_admin(state, challenge, &room, &format!("remove {seq}"), &sig)
             });
-            match db.poster(&room, seq).await? {
+            let proves = |owner: &Option<Vec<u8>>| {
+                use sha2::Digest;
+                match (owner, &token) {
+                    (Some(owner), Some(token)) => {
+                        sha2::Sha256::digest(token).as_slice() == owner.as_slice()
+                    }
+                    _ => false,
+                }
+            };
+            match db.owner(&room, seq).await? {
                 None => return Ok(send(RoomEvent::Removed { room, seq })),
-                Some(poster) if by_admin || poster == Some(user_id) => {}
+                Some(owner) if by_admin || proves(&owner) => {}
                 Some(_) => {
                     return Ok(send(RoomEvent::Error {
                         message: "only its sender or a channel admin can remove that".into(),

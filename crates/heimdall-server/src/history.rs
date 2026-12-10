@@ -35,7 +35,7 @@ pub(crate) fn now() -> i64 {
 /// server cannot open.
 pub struct Recording {
     room: String,
-    poster: i64,
+    owner: Option<Vec<u8>>,
     note: Vec<u8>,
     epoch: u64,
     at: i64,
@@ -45,10 +45,10 @@ pub struct Recording {
 }
 
 impl Recording {
-    pub fn new(room: &str, poster: i64, note: Vec<u8>, epoch: u64) -> Recording {
+    pub fn new(room: &str, owner: Option<Vec<u8>>, note: Vec<u8>, epoch: u64) -> Recording {
         Recording {
             room: room.to_string(),
-            poster,
+            owner,
             note,
             epoch,
             at: now(),
@@ -116,7 +116,7 @@ pub(crate) fn start_recorder(state: &AppState) {
                 .db
                 .store_turn(crate::db::NewTurn {
                     room: &r.room,
-                    poster: r.poster,
+                    owner: r.owner.as_deref(),
                     at: r.at,
                     note: &r.note,
                     frames: &r.frames,
