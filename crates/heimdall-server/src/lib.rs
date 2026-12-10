@@ -89,7 +89,7 @@ const IDLE_LIMIT: Duration = Duration::from_secs(90);
 pub const SESSION_CHECK: Duration = Duration::from_secs(30);
 
 /// Connections one account may have at once.
-const MAX_CONNECTIONS: usize = 20;
+pub const MAX_CONNECTIONS: usize = 20;
 
 /// Server settings.
 #[derive(Debug, Clone)]
@@ -126,6 +126,9 @@ pub struct Config {
     pub write_timeout: Duration,
     /// How often logged-in connections are checked ([`SESSION_CHECK`]).
     pub session_check: Duration,
+    /// What depends on the server's size. Its send queue sizes are the
+    /// two budgets above.
+    pub limits: config::LimitsSection,
 }
 
 /// Where and how to take QUIC connections.
@@ -156,6 +159,7 @@ impl Default for Config {
             total_send_budget: TOTAL_SEND_BUDGET,
             write_timeout: WRITE_TIMEOUT,
             session_check: SESSION_CHECK,
+            limits: config::LimitsSection::default(),
         }
     }
 }
@@ -427,7 +431,8 @@ async fn play_echo(
                     seq,
                     payload,
                 }
-                .encode(),
+                .encode()
+                .into(),
             ))
             .is_err()
         {
@@ -476,7 +481,7 @@ async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
             let msg = tokio::select! {
                 out = rx.recv() => match out {
                     Some(Outbound::Text(s)) => Message::Text(s.into()),
-                    Some(Outbound::Binary(b)) => Message::Binary(b.into()),
+                    Some(Outbound::Binary(b)) => Message::Binary(b),
                     Some(Outbound::Close) | None => break,
                 },
                 _ = ping.tick() => Message::Ping(Default::default()),
@@ -1171,9 +1176,9 @@ async fn login(state: &AppState, first: ClientMessage, tx: &OutTx, addr: &str) -
 
     // Before a token is issued for it: a login that will be refused must
     // not leave one behind. Checked again under the hub's lock below.
-    let too_many =
-        || format!("this account already has {MAX_CONNECTIONS} connections; close some first");
-    if state.hub.lock().conns_of_id(account.id).len() >= MAX_CONNECTIONS {
+    let most = state.config.limits.connections_per_account;
+    let too_many = || format!("this account already has {most} connections; close some first");
+    if state.hub.lock().conns_of_id(account.id).len() >= most {
         reject(too_many());
         return None;
     }
@@ -1234,7 +1239,7 @@ async fn login(state: &AppState, first: ClientMessage, tx: &OutTx, addr: &str) -
         let mut hub = state.hub.lock();
         // Counted under the same lock as the login, so logins at the same
         // moment cannot all slip under the limit.
-        (hub.conns_of_id(account.id).len() < MAX_CONNECTIONS).then(|| {
+        (hub.conns_of_id(account.id).len() < most).then(|| {
             hub.login(
                 tx.clone(),
                 hub::LoginInfo {

@@ -13,7 +13,9 @@ use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use heimdall_proto::moderation::ChannelState;
 use heimdall_proto::{DeviceCert, IdentityInfo, InboxItem};
 use sqlx::Row;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
+};
 
 pub const MIN_PASSWORD_CHARS: usize = 8;
 pub const MAX_PASSWORD_CHARS: usize = 256;
@@ -221,13 +223,23 @@ impl Db {
     /// Opens (creating if needed) the database file and brings the schema up
     /// to date.
     pub async fn open(path: &Path) -> anyhow::Result<Self> {
+        Self::open_with(path, DATABASE_CONNECTIONS).await
+    }
+
+    /// [`Db::open`], with up to `connections` connections to the file.
+    pub async fn open_with(path: &Path, connections: u32) -> anyhow::Result<Self> {
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
+            // In WAL mode, NORMAL cannot corrupt the database: a power cut
+            // can only lose the last moments' changes. FULL would wait on
+            // the disk at every write.
+            .synchronous(SqliteSynchronous::Normal)
+            .busy_timeout(std::time::Duration::from_secs(5))
             .foreign_keys(true);
         let pool = SqlitePoolOptions::new()
-            .max_connections(4)
+            .max_connections(connections.max(1))
             .connect_with(options)
             .await
             .with_context(|| format!("opening database {}", path.display()))?;
@@ -1574,12 +1586,28 @@ fn check_password(password: &str) -> Result<(), AuthError> {
     Ok(())
 }
 
+/// Database connections, unless the config says otherwise.
+pub const DATABASE_CONNECTIONS: u32 = 8;
+
+/// Passwords checked at once, unless the config says otherwise.
+pub const PASSWORD_CHECKS: usize = 4;
+
 /// Argon2 takes about 19 MiB and a CPU core per check: only a few at once,
 /// so a flood of logins queues instead of exhausting memory.
-static HASHING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+static HASHING: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+
+fn hashing() -> &'static tokio::sync::Semaphore {
+    HASHING.get_or_init(|| tokio::sync::Semaphore::new(PASSWORD_CHECKS))
+}
+
+/// Sets how many passwords are checked at once. Only the first call, made
+/// before any login, counts.
+pub fn set_password_checks(n: usize) {
+    let _ = HASHING.set(tokio::sync::Semaphore::new(n.max(1)));
+}
 
 async fn hash_password(password: String) -> anyhow::Result<String> {
-    let _permit = HASHING.acquire().await?;
+    let _permit = hashing().acquire().await?;
     tokio::task::spawn_blocking(move || {
         Argon2::default()
             .hash_password(password.as_bytes())
@@ -1595,7 +1623,7 @@ async fn hash_password(password: String) -> anyhow::Result<String> {
 const HASHING_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 async fn verify_password(password: String, hash: String) -> Result<bool, AuthError> {
-    let Ok(permit) = tokio::time::timeout(HASHING_WAIT, HASHING.acquire()).await else {
+    let Ok(permit) = tokio::time::timeout(HASHING_WAIT, hashing().acquire()).await else {
         return Err(AuthError::Busy);
     };
     let _permit = permit.map_err(anyhow::Error::from)?;

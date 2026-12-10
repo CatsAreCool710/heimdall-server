@@ -188,7 +188,8 @@ async fn run_server(config_path: &Path) -> anyhow::Result<()> {
     let file = FileConfig::load(config_path)?;
     let _log_guard = logging::init(&file.logging)?;
 
-    let db = Db::open(&file.database.path).await?;
+    heimdall_server::db::set_password_checks(file.limits.password_checks);
+    let db = Db::open_with(&file.database.path, file.limits.database_connections).await?;
     let listener = tokio::net::TcpListener::bind(file.server.bind)
         .await
         .with_context(|| format!("listening on {}", file.server.bind))?;

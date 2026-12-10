@@ -333,6 +333,59 @@ restarts.
   at most 30 times a minute, and the server keeps only each room's last
   64 commits, as many as a device catching up can use.
 
+The sizes that depend on how big the server is can be changed in the
+`[limits]` section of the config: see below.
+
+## Large servers
+
+The defaults suit a few thousand people on a small machine (2 cores,
+2 GB). What grows with a server:
+
+- **Bandwidth, mostly.** Audio is about 60 kbit/s for each person
+  listening to someone talk, with all overheads. The server sends each
+  listener their own copy, so one person talking in a channel of 500 sends
+  about 30 Mbit/s. Outgoing bandwidth is usually the first limit to hit;
+  CPU and memory barely move with audio.
+- **Memory.** Each connection costs little while it keeps up; what can
+  grow is what waits to go out to slow clients, which
+  `total_send_queue_mb` caps. Keep that well under the server's memory
+  limit (`MemoryMax` in the systemd unit, 1 GB as shipped).
+- **Logins.** Checking a password takes a core and about 19 MB for a
+  moment. After a restart, every app logs in again at once with its saved
+  device login, which skips the password check; only password logins
+  queue for `password_checks`.
+- **Open files.** One per connection; the systemd unit allows 65,536.
+
+For a server of tens of thousands, on 8 cores and 8 GB:
+
+```toml
+[limits]
+total_send_queue_mb = 2048
+password_checks = 8
+database_connections = 16
+quic_waiting = 4096
+pushes_at_once = 256
+pushes_per_second_per_service = 200
+push_burst = 2000
+```
+
+and in the systemd unit (`systemctl edit heimdall`):
+
+```ini
+[Service]
+MemoryMax=6G
+TasksMax=4096
+LimitNOFILE=262144
+```
+
+The database is SQLite in WAL mode, which keeps up with a server this
+size: the server writes on logins, contact and channel changes, and
+group changes, never for audio. Put it on an SSD.
+
+The push limits matter most when one push service (such as the one most
+Android phones use) carries most of the server's notifications: a big
+channel going live sends one push per watching phone.
+
 ## Logs
 
 Logs go to standard error, which systemd sends to the journal

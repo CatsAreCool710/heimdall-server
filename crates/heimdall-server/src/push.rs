@@ -38,13 +38,13 @@ const KEY_SETTING: &str = "vapid_private_key";
 const COOLDOWN: Duration = Duration::from_secs(60);
 
 /// Pushes being sent at once, whatever they are for.
-const CONCURRENT: usize = 32;
+pub(crate) const CONCURRENT: usize = 32;
 /// How long a push waits for its turn before it is dropped.
 const QUEUE_WAIT: Duration = Duration::from_secs(10);
 /// Pushes to one host per second, after a burst. Endpoints come from users,
 /// so without this many watches on one URL would have the server flood it.
-const PER_HOST_PER_SECOND: u32 = 10;
-const PER_HOST_BURST: u32 = 100;
+pub(crate) const PER_HOST_PER_SECOND: u32 = 10;
+pub(crate) const PER_HOST_BURST: u32 = 100;
 
 pub(crate) struct Push {
     key: ES256KeyPair,
@@ -92,10 +92,14 @@ impl Push {
             allow_local: config.push_allow_local,
             http,
             recent: Mutex::new(HashMap::new()),
-            sending: tokio::sync::Semaphore::new(CONCURRENT),
+            sending: tokio::sync::Semaphore::new(config.limits.pushes_at_once),
+            // Checked non-zero when the config was read.
             per_host: RateLimiter::keyed(
-                Quota::per_second(NonZeroU32::new(PER_HOST_PER_SECOND).unwrap())
-                    .allow_burst(NonZeroU32::new(PER_HOST_BURST).unwrap()),
+                Quota::per_second(
+                    NonZeroU32::new(config.limits.pushes_per_second_per_service)
+                        .unwrap_or(NonZeroU32::MIN),
+                )
+                .allow_burst(NonZeroU32::new(config.limits.push_burst).unwrap_or(NonZeroU32::MIN)),
             ),
         })
     }

@@ -26,7 +26,7 @@ use crate::hub::{OutTx, Outbound};
 pub type RoomConnId = u64;
 
 /// Most rooms one connection may have open.
-const MAX_OPEN_ROOMS: usize = 500;
+pub(crate) const MAX_OPEN_ROOMS: usize = 500;
 /// How many admin key handovers a channel keeps.
 const MAX_HANDOVERS: usize = 32;
 /// The longest a channel's signed rules may be.
@@ -215,16 +215,17 @@ impl Rooms {
     }
 
     /// Opens a room for a connection that proved it may. Returns its number
-    /// in the room and the others', or `None` if it has too many open.
+    /// in the room and the others', or `None` if it has `most` open.
     pub fn open(
         &mut self,
         conn: RoomConnId,
         room: &str,
         auth_key: Vec<u8>,
         watch: Option<String>,
+        most: usize,
     ) -> Option<(u32, Vec<u32>)> {
         let c = self.conns.get(&conn)?;
-        if !c.rooms.contains_key(room) && c.rooms.len() >= MAX_OPEN_ROOMS {
+        if !c.rooms.contains_key(room) && c.rooms.len() >= most {
             return None;
         }
         self.conns
@@ -508,6 +509,7 @@ impl Rooms {
             payload: up.payload,
         }
         .encode();
+        let frame = bytes::Bytes::from(frame);
         for target in live.subs.values().filter(|c| **c != conn) {
             if let Some(c) = self.conns.get(target) {
                 let _ = c.tx.send(Outbound::Binary(frame.clone()));
@@ -767,7 +769,8 @@ async fn handle_inner(
             let talk_limit = effective_limit(state, limit);
             let opened = {
                 let mut rooms = state.rooms.lock();
-                let opened = rooms.open(conn, &room, auth_key, watch);
+                let most = state.config.limits.rooms_per_connection;
+                let opened = rooms.open(conn, &room, auth_key, watch, most);
                 if opened.is_some() {
                     rooms.set_channel(&room, admin_key, limit);
                 }

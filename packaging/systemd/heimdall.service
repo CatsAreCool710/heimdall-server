@@ -92,7 +92,9 @@ SystemCallFilter=~@privileged @resources @mount @debug @cpu-emulation @obsolete 
 SystemCallErrorNumber=EPERM
 #
 # Limits: one open file per connection, so allow plenty; cap memory and
-# tasks so a flood cannot take the machine down with it.
+# tasks so a flood cannot take the machine down with it. For a large
+# server, raise these with "systemctl edit heimdall" together with the
+# [limits] section of the config: see "Large servers" in the README.
 LimitNOFILE=65536
 TasksMax=512
 MemoryMax=1G

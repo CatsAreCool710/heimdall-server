@@ -24,6 +24,102 @@ pub struct FileConfig {
     pub quic: QuicSection,
     #[serde(default)]
     pub logging: LoggingSection,
+    #[serde(default)]
+    pub limits: LimitsSection,
+}
+
+/// What depends on the server's size. The defaults suit a few thousand
+/// people on a small machine (2 cores, 2 GB); see "Large servers" in the
+/// README for more.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LimitsSection {
+    /// Connections one account may have at once (its devices and apps).
+    pub connections_per_account: usize,
+    /// Conversations one connection may have open at once.
+    pub rooms_per_connection: usize,
+    /// Megabytes that may wait to go out to one slow client before it is
+    /// disconnected.
+    pub send_queue_mb: usize,
+    /// Megabytes that may wait to go out to all clients together. Keep it
+    /// well under the memory the server may use (MemoryMax in the systemd
+    /// unit).
+    pub total_send_queue_mb: usize,
+    /// Passwords checked at once. Each check takes a CPU core and about
+    /// 19 MB for a fraction of a second; more logins than this wait.
+    pub password_checks: usize,
+    /// Database connections. SQLite writes one at a time anyway, but reads
+    /// go in parallel.
+    pub database_connections: u32,
+    /// QUIC connections waiting to log in, in all and from one address.
+    pub quic_waiting: usize,
+    pub quic_waiting_per_address: usize,
+    /// Push notifications being sent at once.
+    pub pushes_at_once: usize,
+    /// Push notifications a second to one push service (such as one
+    /// UnifiedPush or Firebase host), after a burst of `push_burst`.
+    pub pushes_per_second_per_service: u32,
+    pub push_burst: u32,
+}
+
+impl Default for LimitsSection {
+    fn default() -> Self {
+        LimitsSection {
+            connections_per_account: crate::MAX_CONNECTIONS,
+            rooms_per_connection: crate::rooms::MAX_OPEN_ROOMS,
+            send_queue_mb: crate::SEND_BUDGET >> 20,
+            total_send_queue_mb: crate::TOTAL_SEND_BUDGET >> 20,
+            password_checks: crate::db::PASSWORD_CHECKS,
+            database_connections: crate::db::DATABASE_CONNECTIONS,
+            quic_waiting: crate::quic::PRE_LOGIN_TOTAL,
+            quic_waiting_per_address: crate::quic::PRE_LOGIN_PER_ADDRESS,
+            pushes_at_once: crate::push::CONCURRENT,
+            pushes_per_second_per_service: crate::push::PER_HOST_PER_SECOND,
+            push_burst: crate::push::PER_HOST_BURST,
+        }
+    }
+}
+
+impl LimitsSection {
+    fn check(&self) -> anyhow::Result<()> {
+        let within = |name: &str, value: usize, max: usize| {
+            if value == 0 || value > max {
+                bail!("limits.{name} must be between 1 and {max}");
+            }
+            Ok(())
+        };
+        within(
+            "connections_per_account",
+            self.connections_per_account,
+            1000,
+        )?;
+        within("rooms_per_connection", self.rooms_per_connection, 100_000)?;
+        within("send_queue_mb", self.send_queue_mb, 1024)?;
+        within("total_send_queue_mb", self.total_send_queue_mb, 1 << 20)?;
+        within("password_checks", self.password_checks, 1024)?;
+        within(
+            "database_connections",
+            self.database_connections as usize,
+            256,
+        )?;
+        within("quic_waiting", self.quic_waiting, 1 << 20)?;
+        within(
+            "quic_waiting_per_address",
+            self.quic_waiting_per_address,
+            1 << 20,
+        )?;
+        within("pushes_at_once", self.pushes_at_once, 100_000)?;
+        within(
+            "pushes_per_second_per_service",
+            self.pushes_per_second_per_service as usize,
+            1_000_000,
+        )?;
+        within("push_burst", self.push_burst as usize, 1_000_000)?;
+        if self.send_queue_mb > self.total_send_queue_mb {
+            bail!("limits.send_queue_mb cannot be more than limits.total_send_queue_mb");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -262,6 +358,7 @@ impl FileConfig {
         }
         tracing_subscriber::EnvFilter::try_new(&config.logging.level)
             .map_err(|e| anyhow::anyhow!("logging.level: {e}"))?;
+        config.limits.check()?;
         Ok(config)
     }
 
@@ -281,10 +378,11 @@ impl FileConfig {
                 cert: self.quic.cert.clone(),
                 key: self.quic.key.clone(),
             }),
-            send_budget: crate::SEND_BUDGET,
-            total_send_budget: crate::TOTAL_SEND_BUDGET,
+            send_budget: self.limits.send_queue_mb << 20,
+            total_send_budget: self.limits.total_send_queue_mb << 20,
             write_timeout: crate::WRITE_TIMEOUT,
             session_check: crate::SESSION_CHECK,
+            limits: self.limits.clone(),
         }
     }
 }
@@ -355,15 +453,80 @@ bind = "[::]:{port}"
 # apps trust it through the discovery document.
 # cert = "/etc/heimdall/tls/fullchain.pem"
 # key = "/etc/heimdall/tls/privkey.pem"
+
+[limits]
+# The defaults suit a few thousand people on a small machine. For a large
+# server, raise them with the machine: see "Large servers" in the README.
+# connections_per_account = {connections}
+# rooms_per_connection = {rooms}
+# Megabytes waiting to go out to one slow client, and to all of them.
+# Keep the total well under the server's memory limit (MemoryMax).
+# send_queue_mb = {send}
+# total_send_queue_mb = {total}
+# Passwords checked at once: each takes a core and about 19 MB.
+# password_checks = {checks}
+# database_connections = {db}
+# QUIC connections waiting to log in, in all and from one address.
+# quic_waiting = {waiting}
+# quic_waiting_per_address = {waiting_one}
+# Push notifications at once, and per second to one push service.
+# pushes_at_once = {pushes}
+# pushes_per_second_per_service = {push_rate}
+# push_burst = {push_burst}
 "#,
         port = heimdall_proto::DEFAULT_PORT,
         max = heimdall_proto::MAX_TALK_SECONDS,
+        connections = crate::MAX_CONNECTIONS,
+        rooms = crate::rooms::MAX_OPEN_ROOMS,
+        send = crate::SEND_BUDGET >> 20,
+        total = crate::TOTAL_SEND_BUDGET >> 20,
+        checks = crate::db::PASSWORD_CHECKS,
+        db = crate::db::DATABASE_CONNECTIONS,
+        waiting = crate::quic::PRE_LOGIN_TOTAL,
+        waiting_one = crate::quic::PRE_LOGIN_PER_ADDRESS,
+        pushes = crate::push::CONCURRENT,
+        push_rate = crate::push::PER_HOST_PER_SECOND,
+        push_burst = crate::push::PER_HOST_BURST,
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limits_can_be_raised_and_are_checked() {
+        let c = FileConfig::parse(&sample("example.org")).unwrap();
+        assert_eq!(c.limits, LimitsSection::default());
+        assert_eq!(c.runtime().send_budget, crate::SEND_BUDGET);
+        let c = FileConfig::parse(
+            "[server]
+domain = \"example.org\"
+[limits]
+total_send_queue_mb = 2048
+password_checks = 8
+",
+        )
+        .unwrap();
+        assert_eq!(c.runtime().total_send_budget, 2048 << 20);
+        assert_eq!(c.limits.password_checks, 8);
+        assert_eq!(c.limits.connections_per_account, crate::MAX_CONNECTIONS);
+        for bad in [
+            "password_checks = 0",
+            "send_queue_mb = 512
+total_send_queue_mb = 256",
+            "sizes = 1",
+        ] {
+            let text = format!(
+                "[server]
+domain = \"example.org\"
+[limits]
+{bad}
+"
+            );
+            assert!(FileConfig::parse(&text).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn sample_parses() {

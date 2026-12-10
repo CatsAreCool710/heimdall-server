@@ -27,7 +27,9 @@ pub const LINK_WAIT: Duration = Duration::from_secs(10 * 60);
 
 pub enum Outbound {
     Text(String),
-    Binary(Vec<u8>),
+    /// Shared, not copied, between everyone it goes to: one talker's
+    /// audio goes to the whole channel 50 times a second.
+    Binary(bytes::Bytes),
     /// Close the connection after sending what is queued.
     Close,
 }
@@ -315,6 +317,8 @@ pub struct Hub {
     users: HashMap<ConnId, User>,
     /// Name key to the account's connections.
     names: HashMap<String, BTreeSet<ConnId>>,
+    /// Account id to its connections.
+    ids: HashMap<i64, BTreeSet<ConnId>>,
     /// Per account id.
     waiting: HashMap<i64, Waiting>,
 }
@@ -361,11 +365,10 @@ impl Hub {
 
     /// All connections of an account, by id.
     pub fn conns_of_id(&self, user_id: i64) -> Vec<ConnId> {
-        self.users
-            .iter()
-            .filter(|(_, u)| u.id == user_id)
-            .map(|(c, _)| *c)
-            .collect()
+        self.ids
+            .get(&user_id)
+            .map(|set| set.iter().copied().collect())
+            .unwrap_or_default()
     }
 
     pub fn send(&mut self, conn: ConnId, msg: &ServerMessage) {
@@ -454,6 +457,7 @@ impl Hub {
             .entry(name_key(&who.name))
             .or_default()
             .insert(conn);
+        self.ids.entry(who.id).or_default().insert(conn);
         self.users.insert(
             conn,
             User {
@@ -482,6 +486,12 @@ impl Hub {
             set.remove(&conn);
             if set.is_empty() {
                 self.names.remove(&key);
+            }
+        }
+        if let Some(set) = self.ids.get_mut(&user.id) {
+            set.remove(&conn);
+            if set.is_empty() {
+                self.ids.remove(&user.id);
             }
         }
         if self.waiting.get(&user.id).is_some_and(|w| w.conn == conn) {

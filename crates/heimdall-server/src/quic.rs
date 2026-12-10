@@ -57,8 +57,8 @@ const KEEP_ALIVE: Duration = Duration::from_secs(25);
 const AFTER_AUDIO: Duration = Duration::from_millis(60);
 /// Connections that have not logged in yet, from one address (an IPv6
 /// /64), and from everywhere together.
-const PRE_LOGIN_PER_ADDRESS: usize = 16;
-const PRE_LOGIN_TOTAL: usize = 256;
+pub(crate) const PRE_LOGIN_PER_ADDRESS: usize = 16;
+pub(crate) const PRE_LOGIN_TOTAL: usize = 256;
 /// Bytes a client may send ahead on its stream, and on the connection,
 /// before the server has taken them. The largest message (1 MiB) still
 /// gets through, a window at a time.
@@ -209,7 +209,7 @@ pub(crate) async fn start(state: AppState, quic: &QuicConfig) -> anyhow::Result<
     // Handshakes waiting to be taken: the accept loop answers each at
     // once, so these only fill under a flood.
     config
-        .max_incoming(2 * PRE_LOGIN_TOTAL)
+        .max_incoming(2 * state.config.limits.quic_waiting)
         .incoming_buffer_size_total(16 * 1024 * 1024);
     let socket = bind_udp(bind).with_context(|| format!("listening for QUIC on UDP {bind}"))?;
     let runtime = quinn::default_runtime().context("no async runtime for QUIC")?;
@@ -217,7 +217,11 @@ pub(crate) async fn start(state: AppState, quic: &QuicConfig) -> anyhow::Result<
         .with_context(|| format!("listening for QUIC on UDP {bind}"))?;
     let port = endpoint.local_addr()?.port();
     tracing::info!("QUIC on UDP {}", endpoint.local_addr()?);
-    let gate = Arc::new(PreLogin::default());
+    let limits = &state.config.limits;
+    let gate = Arc::new(PreLogin::new(
+        limits.quic_waiting,
+        limits.quic_waiting_per_address,
+    ));
     tokio::spawn(async move {
         while let Some(incoming) = endpoint.accept().await {
             // First prove the address: a Retry, which the client answers
@@ -295,13 +299,21 @@ fn inbound(frame: &[u8]) -> Option<Inbound> {
 struct PreLogin {
     total: Arc<Semaphore>,
     per_address: Mutex<HashMap<String, usize>>,
+    most_per_address: usize,
 }
 
 impl Default for PreLogin {
     fn default() -> Self {
+        PreLogin::new(PRE_LOGIN_TOTAL, PRE_LOGIN_PER_ADDRESS)
+    }
+}
+
+impl PreLogin {
+    fn new(total: usize, per_address: usize) -> Self {
         PreLogin {
-            total: Arc::new(Semaphore::new(PRE_LOGIN_TOTAL)),
+            total: Arc::new(Semaphore::new(total)),
             per_address: Mutex::new(HashMap::new()),
+            most_per_address: per_address,
         }
     }
 }
@@ -313,7 +325,7 @@ impl PreLogin {
         let key = crate::web::limit_key(addr);
         let mut per_address = self.per_address.lock();
         let count = per_address.entry(key.clone()).or_default();
-        if *count >= PRE_LOGIN_PER_ADDRESS {
+        if *count >= self.most_per_address {
             return None;
         }
         let permit = self.total.clone().try_acquire_owned().ok()?;
@@ -392,7 +404,7 @@ async fn connection(state: AppState, incoming: quinn::Incoming, addr: String, sl
                     Outbound::Binary(audio) => {
                         // Too large for a datagram, or the client takes none:
                         // on the stream.
-                        match out_conn.send_datagram(Bytes::copy_from_slice(&audio)) {
+                        match out_conn.send_datagram(audio.clone()) {
                             Ok(()) => {
                                 last_audio = Some(tokio::time::Instant::now());
                                 true
