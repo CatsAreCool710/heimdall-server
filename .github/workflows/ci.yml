@@ -33,6 +33,24 @@ jobs:
       - run: scripts/check.sh
         shell: bash
 
+  linux-package:
+    name: Linux server archive
+    # The oldest supported Ubuntu, so the server runs on older glibc too.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: Swatinem/rust-cache@v2
+      - run: scripts/package-linux.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: heimdall-server-linux
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+
   msrv:
     name: Oldest supported Rust (1.91)
     runs-on: ubuntu-latest

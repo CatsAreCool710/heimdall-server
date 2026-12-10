@@ -19,3 +19,6 @@
 *.db
 *.db-shm
 *.db-wal
+
+# Linux release archives (scripts/package-linux.sh)
+/dist

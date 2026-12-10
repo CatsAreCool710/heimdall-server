@@ -2,6 +2,8 @@
 # Builds the Heimdall server from this checkout and installs it as a systemd
 # service running as its own user, heimdall, on any systemd Linux.
 # On Arch, packaging/arch/PKGBUILD makes a proper package instead.
+# From a release archive (scripts/package-linux.sh), it installs the server
+# in the archive instead of building one.
 #
 #   scripts/install.sh ptt.example.org
 #
@@ -15,13 +17,18 @@ if [ -z "$domain" ]; then
 fi
 cd "$(dirname "$0")/.."
 
-if [ ! -f protocol/Cargo.toml ]; then
-    git submodule update --init
+if [ -f Cargo.toml ]; then
+    if [ ! -f protocol/Cargo.toml ]; then
+        git submodule update --init
+    fi
+    HEIMDALL_DEFAULT_CONFIG=/etc/heimdall/heimdall.toml cargo build --locked --release -p heimdall-server
+    bin=${CARGO_TARGET_DIR:-target}/release/heimdall-server
+else
+    # A release archive: the server is built already.
+    bin=./heimdall-server
 fi
 
-HEIMDALL_DEFAULT_CONFIG=/etc/heimdall/heimdall.toml cargo build --locked --release -p heimdall-server
-
-sudo install -m 755 target/release/heimdall-server /usr/bin/heimdall-server
+sudo install -m 755 "$bin" /usr/bin/heimdall-server
 sudo install -Dm 644 packaging/systemd/heimdall.sysusers /usr/lib/sysusers.d/heimdall.conf
 sudo install -Dm 644 packaging/systemd/heimdall.tmpfiles /usr/lib/tmpfiles.d/heimdall.conf
 sudo install -Dm 644 packaging/systemd/heimdall.service /usr/lib/systemd/system/heimdall.service
