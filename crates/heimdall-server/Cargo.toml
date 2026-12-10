@@ -33,7 +33,7 @@ url = "2.5.9"
 qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
 subtle = "2.6.1"
 web-push-native = "0.6.0"
-reqwest = { version = "0.13.5", default-features = false, features = ["native-tls"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
 http = "1.6.0"
 oxide-auth = "0.6.1"
 oxide-auth-async = "0.2.1"
@@ -46,6 +46,7 @@ rcgen = "0.14.12"
 tokio-util = { version = "0.7.20", features = ["codec"] }
 bytes = "1"
 parking_lot = "0.12.5"
+socket2 = "0.6.5"
 
 [dev-dependencies]
 heimdall-e2ee = { path = "../../protocol/crates/heimdall-e2ee" }

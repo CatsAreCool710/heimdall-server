@@ -28,7 +28,7 @@ or, in a clone made without it, `git submodule update --init`.
 
 Needs Rust (1.91 or newer, from your distribution or rustup) and a C
 compiler. On Arch: `pacman -S rust git base-devel`; on Debian or Ubuntu:
-`apt install cargo git build-essential pkg-config libssl-dev`.
+`apt install cargo git build-essential pkg-config`.
 
 ```
 cargo build --release -p heimdall-server
@@ -61,6 +61,9 @@ sudo systemctl enable --now heimdall
 ```
 
 The service is locked down: check it with `systemd-analyze security heimdall`.
+Its memory is capped at 1 GiB; if it is ever stopped for that, or crashes,
+systemd starts it again, waiting a little longer each time (up to a
+minute), and never gives up.
 
 ### Connections: QUIC first, the WebSocket behind nginx
 
@@ -88,6 +91,12 @@ data keeps its connection.
 Either way the TLS is 1.3 with post-quantum key exchange (aws-lc-rs), and
 what is said is end-to-end encrypted inside it.
 
+Every new QUIC connection first gets a Retry, which costs one round trip
+when connecting: the client has to show it really is at the address it
+claims before the server does any work for it. Connections that have not
+logged in yet are limited to 16 per address (an IPv6 /64 counts as one)
+and 256 in all, and must log in within 15 seconds.
+
 ## Trying it out
 
 Without installing, from a folder of your choice:
@@ -109,7 +118,8 @@ The server speaks plain HTTP on `127.0.0.1:7373`: the WebSocket at `/ws`,
 the discovery document, and the web pages. Put nginx in front for TLS:
 `packaging/nginx.conf` shows the server on its own host plus the one
 location the users' domain needs for discovery. QUIC listens on UDP 7373
-of every address by default, directly (see above).
+of every address, IPv6 and IPv4 (`[::]:7373`), by default, directly (see
+above); where IPv6 is turned off it falls back to IPv4 alone.
 
 ## Accounts, sign-ups and admins
 
@@ -271,29 +281,64 @@ the device (RFC 8291) and signed with the server's
 VAPID key (RFC 8292), made on first start and published in `Welcome` and
 the discovery document. Endpoints must be `https` on public addresses; the
 server checks again when resolving them, so users cannot point it inside its
-own network. Set `[push] enabled = false` to turn it off. The phone app that
+own network. A watch lasts 30 days unless the phone sets it again, one
+account may set at most 600 an hour, and the server sends at most 32
+pushes at once and 10 a second to any one push host (after a burst of 100),
+so watches cannot be used to flood someone's URL. Set
+`[push] enabled = false` to turn it off. The phone app that
 uses this is still to come.
 
 ## Managing it
 
 These work whether the server is running or not:
 
-- `user add NAME [--admin]`, `user passwd NAME`, `user list`,
-  `user make-admin NAME`, `user remove-admin NAME`, `user disable NAME`
-  (also logs out its devices), `user enable NAME`, `user delete NAME`.
-  `--password-stdin` reads the password from standard input for scripts.
+- `user add NAME [--admin]`, `user passwd NAME` (also logs out its
+  browsers and devices), `user list`, `user make-admin NAME`,
+  `user remove-admin NAME`, `user disable NAME` (also logs out its
+  devices), `user enable NAME`, `user delete NAME`. `--password-stdin`
+  reads the password from standard input for scripts. A running server
+  checks its open connections every 30 seconds, so a password changed or
+  an account disabled or deleted here ends them within that time, and
+  admin rights given or taken show up in them.
 - `signups list`, `signups close`, `signups require-approval`,
   `signups open`, `signups approve NAME`, `signups reject NAME`.
 - `channel list`: names only; `channel delete NAME`; `channel reset NAME`
   starts a broken or taken-over channel's conversation over.
 - `config init --domain DOMAIN`, `config check`.
 
+## Limits
+
+So that one account, or a flood of connections, cannot take the server
+down for everyone, it keeps some limits. All are counted in memory only,
+record nothing about who did what, and start over when the server
+restarts.
+
+- **What waits to go out:** at most 8 MiB to one connection and 256 MiB
+  to all of them together. A connection past its own share, or the one
+  with the most waiting when the total runs out, is closed at once; its
+  app reconnects and catches up.
+- **Connecting over QUIC:** addresses are checked with a Retry, and
+  connections not logged in yet are capped (see Connections above).
+- **Logging in:** 10 tries a minute per address (an IPv6 /64), and 30 per
+  IPv6 /48; after 10 wrong passwords for one name within a quarter of an
+  hour, that name cannot log in with a password, from anywhere, until the
+  quarter hour is over (saved logins on devices keep working). Checking
+  passwords is slow on purpose, so only a few run at once; when they are
+  all busy for two seconds the server answers that it is busy rather than
+  let logins pile up.
+- **Notes for someone's inbox** (contact requests, invitations): 20 for
+  one account, then 6 a minute; 100 in all, then 60 a minute.
+- **Push:** see Push notifications above.
+- **Conversations:** one account may change its groups (an MLS commit)
+  at most 30 times a minute, and the server keeps only each room's last
+  64 commits, as many as a device catching up can use.
+
 ## Logs
 
 Logs go to standard error, which systemd sends to the journal
 (`journalctl -u heimdall -f`). Set `[logging] directory` to also keep a log
-file per day, and `format = "json"` for machine-readable lines. The level
-comes from `[logging] level` unless `RUST_LOG` is set. At `info` you get
+file per day (the last 14 are kept), and `format = "json"` for
+machine-readable lines. The level comes from `[logging] level` unless `RUST_LOG` is set. At `info` you get
 startup, logins and failed logins with the client's address, sign-ups and
 admin actions. Nothing about rooms is logged.
 

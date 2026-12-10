@@ -94,8 +94,9 @@ pub struct QuicSection {
     /// WebSocket.
     #[serde(default = "yes")]
     pub enabled: bool,
-    /// UDP address to listen on. QUIC does not go through nginx: open this
-    /// port in the firewall.
+    /// UDP address to listen on, `[::]:7373` by default: every address,
+    /// IPv6 and IPv4. QUIC does not go through nginx: open this port in
+    /// the firewall.
     #[serde(default = "default_quic_bind")]
     pub bind: SocketAddr,
     /// The host clients reach QUIC at, when not the WebSocket's host.
@@ -122,8 +123,9 @@ impl Default for QuicSection {
     }
 }
 
+/// Every address, IPv6 and IPv4 (IPv4 alone where IPv6 is off).
 fn default_quic_bind() -> SocketAddr {
-    SocketAddr::from(([0, 0, 0, 0], heimdall_proto::DEFAULT_PORT))
+    SocketAddr::from(([0u16; 8], heimdall_proto::DEFAULT_PORT))
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -154,8 +156,9 @@ pub struct LoggingSection {
     /// `info,heimdall_server=debug`. `RUST_LOG` overrides it.
     #[serde(default = "default_level")]
     pub level: String,
-    /// Also write logs to files in this directory, one per day. Logs always
-    /// go to standard error too, which systemd sends to the journal.
+    /// Also write logs to files in this directory, one per day, keeping
+    /// the last 14. Logs always go to standard error too, which systemd
+    /// sends to the journal.
     #[serde(default)]
     pub directory: Option<PathBuf>,
     #[serde(default)]
@@ -279,7 +282,9 @@ impl FileConfig {
                 key: self.quic.key.clone(),
             }),
             send_budget: crate::SEND_BUDGET,
+            total_send_budget: crate::TOTAL_SEND_BUDGET,
             write_timeout: crate::WRITE_TIMEOUT,
+            session_check: crate::SESSION_CHECK,
         }
     }
 }
@@ -325,7 +330,7 @@ enabled = true
 # "info,heimdall_server=debug". The RUST_LOG environment variable wins.
 level = "info"
 # Logs always go to standard error (the journal under systemd). Set a
-# directory to also keep daily log files there.
+# directory to also keep daily log files there (the last 14 days).
 # directory = "/var/log/heimdall"
 # "text" or "json".
 format = "text"
@@ -340,7 +345,8 @@ addresses = "failures"
 # networks. They fall back to the WebSocket when UDP is blocked.
 enabled = true
 # It does not go through nginx: open this UDP port in the firewall.
-bind = "0.0.0.0:{port}"
+# "[::]" is every address, IPv6 and IPv4 (IPv4 only where IPv6 is off).
+bind = "[::]:{port}"
 # The host the apps reach it at, if not the WebSocket's host.
 # host = "heimdall.{domain}"
 # A certificate, such as Let's Encrypt's. Renewals are picked up by
@@ -367,6 +373,8 @@ mod tests {
         assert_eq!(c.talk.max_seconds, 60);
         assert_eq!(c.logging.format, LogFormat::Text);
         assert_eq!(c.runtime().domain, "ptt.example.org");
+        assert_eq!(c.quic.bind, default_quic_bind());
+        assert_eq!(c.quic.bind.to_string(), "[::]:7373");
     }
 
     #[test]

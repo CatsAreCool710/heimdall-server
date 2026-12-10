@@ -9,6 +9,7 @@
 //! channels' rules: an account they ban is refused and put out.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use heimdall_proto::{
@@ -19,6 +20,7 @@ use heimdall_proto::{
 use heimdall_proto::moderation::ChannelState;
 
 use crate::AppState;
+use crate::db::MAX_FETCH_COMMITS;
 use crate::hub::{OutTx, Outbound};
 
 pub type RoomConnId = u64;
@@ -43,9 +45,8 @@ const MAX_WATCH: usize = 64;
 /// Longest push endpoint URL.
 const MAX_ENDPOINT: usize = 1024;
 
-/// Most commits one Fetch passes on, and most bytes of them. Further
-/// behind, the device joins afresh from the GroupInfo instead.
-const MAX_FETCH_COMMITS: u64 = 64;
+/// Most bytes of commits one Fetch passes on ([`MAX_FETCH_COMMITS`] at
+/// most). Further behind, the device joins afresh from the GroupInfo.
 const MAX_FETCH_BYTES: usize = 1 << 20;
 
 /// After the server cuts a turn for running too long, the same connection
@@ -184,7 +185,7 @@ impl Rooms {
         let Some(live) = self.rooms.get(room) else {
             return;
         };
-        let rules = channel.rules_for(room);
+        let rules = server_rules(channel, room);
         let out: Vec<RoomConnId> = live
             .subs
             .values()
@@ -539,6 +540,47 @@ impl Rooms {
     }
 }
 
+/// One lock per channel room, held while its admin key or rules are read,
+/// checked and stored (or a member let in by them), so two admins' changes
+/// cannot both pass the version check. Per room, so a busy channel does
+/// not hold up every other room's Open. Unused locks are dropped.
+#[derive(Default)]
+pub(crate) struct RoomLocks {
+    /// The locks by room, and the size at which unused ones are dropped.
+    locks: parking_lot::Mutex<(HashMap<String, Weak<RoomLock>>, usize)>,
+}
+
+type RoomLock = tokio::sync::Mutex<()>;
+
+impl RoomLocks {
+    pub(crate) async fn lock(&self, room: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut guard = self.locks.lock();
+            let (locks, prune_at) = &mut *guard;
+            let lock = match locks.get(room).and_then(Weak::upgrade) {
+                Some(lock) => lock,
+                None => {
+                    let lock = Arc::new(tokio::sync::Mutex::new(()));
+                    locks.insert(room.to_string(), Arc::downgrade(&lock));
+                    lock
+                }
+            };
+            // Now and then, once the map has doubled, forget unused ones.
+            if locks.len() > *prune_at {
+                locks.retain(|_, l| l.strong_count() > 0);
+                *prune_at = (locks.len() * 2).max(64);
+            }
+            lock
+        };
+        lock.lock_owned().await
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.locks.lock().0.len()
+    }
+}
+
 fn reject(state: &AppState, conn: RoomConnId, room: String, reason: &str) {
     state.rooms.lock().send(
         conn,
@@ -658,6 +700,13 @@ async fn handle_inner(
                 Ok(name) => name,
                 Err(message) => return Ok(send(RoomEvent::Error { message })),
             };
+            // Anyone may leave a note for anyone, so how fast is limited,
+            // for each recipient and in all (in memory, nothing stored).
+            if !state.throttle.deliver(user_id, &name) {
+                return Ok(send(RoomEvent::Error {
+                    message: format!("too many notes for {}; wait a minute", to.trim()),
+                }));
+            }
             match db.deliver(&name, &data).await? {
                 Some((user_id, item)) => {
                     send(RoomEvent::Delivered { to });
@@ -703,11 +752,11 @@ async fn handle_inner(
             }
             // Held until the room is open, so new rules cannot slip in
             // between checking them and opening.
-            let _writing = state.channel_writes.lock().await;
+            let _writing = state.room_locks.lock(&room).await;
             let found = db.channel_by_room(&room).await?;
             if let Some((_, channel)) = &found {
                 let account = state.rooms.lock().account(conn);
-                let rules = channel.as_ref().and_then(|c| c.rules_for(&room));
+                let rules = channel.as_ref().and_then(|c| server_rules(c, &room));
                 if rules.is_some_and(|r| !r.allows(&account)) {
                     send(RoomEvent::Banned { room });
                     return Ok(());
@@ -841,6 +890,18 @@ async fn handle_inner(
                 reject(state, conn, room, "the commit is too large");
                 return Ok(());
             }
+            // Each commit goes to everyone in the room and is kept for a
+            // while: one account may not make them faster than devices
+            // joining and tidying ever need to.
+            if !state.throttle.commit(user_id) {
+                reject(
+                    state,
+                    conn,
+                    room,
+                    "too many changes to the group; wait a minute",
+                );
+                return Ok(());
+            }
             match db.commit_room(&room, epoch, &commit, &group_info).await? {
                 Some(new_epoch) => {
                     let rooms = state.rooms.lock();
@@ -912,7 +973,7 @@ async fn handle_inner(
                 });
                 return Ok(());
             }
-            let _writing = state.channel_writes.lock().await;
+            let _writing = state.room_locks.lock(&room).await;
             let Some((name, Some(mut current))) = db.channel_by_room(&room).await? else {
                 send(RoomEvent::Error {
                     message: "this channel has no admins".into(),
@@ -972,7 +1033,7 @@ async fn handle_inner(
                 });
                 return Ok(());
             }
-            let _writing = state.channel_writes.lock().await;
+            let _writing = state.room_locks.lock(&room).await;
             let found = db.channel_by_room(&room).await?;
             let Some((name, Some(mut current))) = found else {
                 send(RoomEvent::Error {
@@ -980,22 +1041,14 @@ async fn handle_inner(
                 });
                 return Ok(());
             };
-            let message = heimdall_proto::moderation::handover_message(&room, &key);
-            let Some(old) = current.admin_key.clone().filter(|old| {
-                key.len() == 32 && heimdall_proto::keys::verify(old, &message, &signature)
-            }) else {
+            // Signed by the current admin key, at the next place in the
+            // channel's chain of handovers.
+            if key.len() != 32 || !current.hand_over(&room, key, signature) {
                 send(RoomEvent::Error {
                     message: "only a channel admin can do that".into(),
                 });
                 return Ok(());
-            };
-            current
-                .handovers
-                .push(heimdall_proto::moderation::Handover {
-                    from: old,
-                    to: key.clone(),
-                    signature,
-                });
+            }
             // Never drop the handover from the key that signed the rules,
             // or they could no longer be checked.
             let signer = current.policy.as_ref().and_then(|p| {
@@ -1007,7 +1060,6 @@ async fn handle_inner(
             let excess = current.handovers.len().saturating_sub(MAX_HANDOVERS);
             let excess = signer.map_or(excess, |i| excess.min(i));
             current.handovers.drain(..excess);
-            current.admin_key = Some(key);
             db.set_channel_state(&name, &current).await?;
             channel_changed(state, &room, current);
         }
@@ -1036,6 +1088,14 @@ async fn handle_inner(
                 });
                 return Ok(());
             }
+            // Watches are stored without their account, so it is how fast
+            // one may set them that is limited, not how many it has.
+            if !state.throttle.watch(user_id) {
+                send(RoomEvent::Error {
+                    message: "too many push watches set; try again later".into(),
+                });
+                return Ok(());
+            }
             match push.check(&endpoint, &p256dh, &auth) {
                 Ok((p256dh, auth)) => {
                     if !db.watch(&room, &watch, &endpoint, &p256dh, &auth).await? {
@@ -1061,6 +1121,18 @@ async fn is_channel_room(db: &crate::Db, room: &str) -> anyhow::Result<bool> {
     Ok(db.channel_by_room(room).await?.is_some())
 }
 
+/// A channel's rules as the server holds them. It trusts the oldest admin
+/// key it kept: it checked every handover itself as it came
+/// ([`ChannelState::hand_over`]), so the chain from there is its own.
+fn server_rules(c: &ChannelState, room: &str) -> Option<heimdall_proto::moderation::Policy> {
+    let trusted = c
+        .handovers
+        .first()
+        .map(|h| h.from.as_slice())
+        .or(c.admin_key.as_deref())?;
+    c.rules_for(room, trusted)
+}
+
 /// The admin key and the admins' longest turn in a channel's state.
 fn channel_rules(
     room: &str,
@@ -1070,8 +1142,7 @@ fn channel_rules(
         return (None, None);
     };
     // Rules signed before an admin key handover still hold.
-    let limit = c
-        .rules_for(room)
+    let limit = server_rules(c, room)
         .filter(|p| p.talk_limit > 0)
         .map(|p| Duration::from_secs(p.talk_limit.into()));
     (c.admin_key.clone(), limit)
@@ -1113,4 +1184,26 @@ fn channel_changed(state: &AppState, room: &str, channel: ChannelState) {
             talk_limit,
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn room_locks_are_per_room_and_dropped_when_unused() {
+        let locks = RoomLocks::default();
+        let a = locks.lock("a").await;
+        // Another room is not held up.
+        let b = tokio::time::timeout(Duration::from_secs(1), locks.lock("b")).await;
+        assert!(b.is_ok());
+        // The same room waits.
+        let again = tokio::time::timeout(Duration::from_millis(50), locks.lock("a")).await;
+        assert!(again.is_err());
+        drop((a, b));
+        for i in 0..200 {
+            drop(locks.lock(&format!("room {i}")).await);
+        }
+        assert!(locks.len() <= 128, "{} kept", locks.len());
+    }
 }

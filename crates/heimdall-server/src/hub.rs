@@ -4,12 +4,14 @@
 //! one lock and never awaits.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use heimdall_proto::{AudioUp, ECHO_STREAM, FRAME_MS, MAX_TALK_SECONDS, ServerMessage, name_key};
+use parking_lot::Mutex;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 pub type ConnId = u64;
 
@@ -44,13 +46,84 @@ impl Outbound {
     }
 }
 
+/// The bytes waiting to go out to every connection together. Each
+/// connection has its own budget too, but thousands of connections each
+/// just under theirs would still exhaust memory: past this one, the
+/// connection with the most waiting is closed (its client comes back and
+/// fetches what it missed).
+pub struct SendBudget {
+    limit: usize,
+    total: AtomicUsize,
+    next_id: AtomicU64,
+    /// Every open queue, to find the largest when the budget runs out.
+    queues: Mutex<HashMap<u64, Weak<Queued>>>,
+}
+
+impl SendBudget {
+    pub fn new(limit: usize) -> Arc<SendBudget> {
+        Arc::new(SendBudget {
+            limit,
+            total: AtomicUsize::new(0),
+            next_id: AtomicU64::new(0),
+            queues: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Bytes waiting to go out, on every connection together.
+    pub fn queued(&self) -> usize {
+        self.total.load(Ordering::SeqCst)
+    }
+
+    /// Closes the connections with the most waiting until `cost` more
+    /// fits, or until `me` is the one closed. Call without holding any
+    /// queue's lock.
+    fn shed(&self, me: &Queued, cost: usize) {
+        let queues = self.queues.lock();
+        while self.queued() + cost > self.limit {
+            let largest = queues
+                .values()
+                .filter_map(Weak::upgrade)
+                .filter(|q| !q.closed.is_cancelled())
+                .max_by_key(|q| q.state.lock().bytes);
+            let Some(largest) = largest else { break };
+            tracing::info!(
+                queued = self.queued(),
+                "the server's send budget is full; closing the connection with the most waiting"
+            );
+            largest.release(&mut largest.state.lock());
+            if largest.id == me.id {
+                break;
+            }
+        }
+    }
+}
+
 /// What is waiting to go out to one connection, shared by both ends.
 struct Queued {
-    bytes: AtomicUsize,
+    id: u64,
     budget: usize,
-    /// Set once the queue ran over its budget: the connection is closing.
-    over: AtomicBool,
-    wake: tokio::sync::Notify,
+    /// Bytes waiting, under a lock so that releasing them all when the
+    /// connection is closed cannot race a message being taken off.
+    state: Mutex<QueueState>,
+    /// Cancelled once the queue ran over its budget, or the server's: the
+    /// connection is closing, and its writer stops at once.
+    closed: CancellationToken,
+    global: Arc<SendBudget>,
+}
+
+struct QueueState {
+    bytes: usize,
+}
+
+impl Queued {
+    /// Gives this queue's bytes back to the server's budget and closes it.
+    fn release(&self, state: &mut QueueState) {
+        if !self.closed.is_cancelled() {
+            self.global.total.fetch_sub(state.bytes, Ordering::SeqCst);
+            state.bytes = 0;
+            self.closed.cancel();
+        }
+    }
 }
 
 /// The sending end of a connection's outgoing queue. The queue is counted
@@ -70,15 +143,21 @@ pub struct OutRx {
     queued: Arc<Queued>,
 }
 
-/// A connection's outgoing queue, holding at most `budget` bytes.
-pub fn out_queue(budget: usize) -> (OutTx, OutRx) {
+/// A connection's outgoing queue, holding at most `budget` bytes, and
+/// counted in the server's `global` budget too.
+pub fn out_queue(budget: usize, global: &Arc<SendBudget>) -> (OutTx, OutRx) {
     let (tx, rx) = mpsc::unbounded_channel();
     let queued = Arc::new(Queued {
-        bytes: AtomicUsize::new(0),
+        id: global.next_id.fetch_add(1, Ordering::SeqCst),
         budget,
-        over: AtomicBool::new(false),
-        wake: tokio::sync::Notify::new(),
+        state: Mutex::new(QueueState { bytes: 0 }),
+        closed: CancellationToken::new(),
+        global: global.clone(),
     });
+    global
+        .queues
+        .lock()
+        .insert(queued.id, Arc::downgrade(&queued));
     (
         OutTx {
             tx,
@@ -95,19 +174,23 @@ impl OutTx {
     #[allow(clippy::result_unit_err)]
     pub fn send(&self, msg: Outbound) -> Result<(), ()> {
         let q = &self.queued;
-        if q.over.load(Ordering::SeqCst) {
-            return Err(());
-        }
         let cost = msg.cost();
-        let before = q.bytes.fetch_add(cost, Ordering::SeqCst);
-        if before + cost > q.budget {
-            q.bytes.fetch_sub(cost, Ordering::SeqCst);
-            q.over.store(true, Ordering::SeqCst);
-            q.wake.notify_one();
+        if q.global.queued() + cost > q.global.limit {
+            q.global.shed(q, cost);
+        }
+        let mut state = q.state.lock();
+        if q.closed.is_cancelled() {
             return Err(());
         }
+        if state.bytes + cost > q.budget {
+            q.release(&mut state);
+            return Err(());
+        }
+        state.bytes += cost;
+        q.global.total.fetch_add(cost, Ordering::SeqCst);
         self.tx.send(msg).map_err(|_| {
-            q.bytes.fetch_sub(cost, Ordering::SeqCst);
+            state.bytes -= cost;
+            q.global.total.fetch_sub(cost, Ordering::SeqCst);
         })
     }
 }
@@ -119,21 +202,41 @@ impl OutRx {
         if self.over_budget() {
             return None;
         }
-        tokio::select! {
+        let msg = tokio::select! {
             biased;
-            _ = self.queued.wake.notified() => None,
-            msg = self.rx.recv() => {
-                if let Some(m) = &msg {
-                    self.queued.bytes.fetch_sub(m.cost(), Ordering::SeqCst);
-                }
-                msg
-            }
+            _ = self.queued.closed.cancelled() => return None,
+            msg = self.rx.recv() => msg?,
+        };
+        let q = &self.queued;
+        let mut state = q.state.lock();
+        if q.closed.is_cancelled() {
+            // Its bytes were given back with the rest when it closed.
+            return None;
         }
+        state.bytes -= msg.cost();
+        q.global.total.fetch_sub(msg.cost(), Ordering::SeqCst);
+        Some(msg)
     }
 
-    /// Whether the queue ran over its budget.
+    /// Whether the queue ran over its budget, or the server's.
     pub fn over_budget(&self) -> bool {
-        self.queued.over.load(Ordering::SeqCst)
+        self.queued.closed.is_cancelled()
+    }
+
+    /// Finishes once the queue runs over its budget: a writer stuck on a
+    /// client that stopped reading waits on this as well, to stop at once.
+    pub async fn overflowed(&self) {
+        self.queued.closed.cancelled().await
+    }
+}
+
+impl Drop for OutRx {
+    fn drop(&mut self) {
+        let q = &self.queued;
+        // Whatever is still queued goes with the receiver, and nothing
+        // more may be queued.
+        q.release(&mut q.state.lock());
+        q.global.queues.lock().remove(&q.id);
     }
 }
 
@@ -161,10 +264,41 @@ struct User {
     name: String,
     /// Gets told about new sign-ups.
     admin: bool,
+    /// Whether this login may use admin rights at all (an app's token may
+    /// not), for when the account is made an admin or stops being one.
+    may_admin: bool,
     /// The device token this connection logged in with, if any.
     device: Option<i64>,
+    /// The account's auth generation when it logged in: a password change,
+    /// logging out everywhere or disabling the account moves it on, and
+    /// ends this connection.
+    auth_generation: i64,
+    /// While the login is being checked one last time: what was sent to
+    /// it meanwhile, to go out after `Welcome`.
+    held: Option<Vec<String>>,
     tx: OutTx,
     echo: Echo,
+}
+
+/// Who a logged-in connection is, for checking it is still allowed in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub conn: ConnId,
+    pub user_id: i64,
+    pub device: Option<i64>,
+    pub auth_generation: i64,
+    pub admin: bool,
+    pub may_admin: bool,
+}
+
+/// Who logs in, for [`Hub::login`].
+pub struct LoginInfo {
+    pub id: i64,
+    pub name: String,
+    pub admin: bool,
+    pub may_admin: bool,
+    pub device: Option<i64>,
+    pub auth_generation: i64,
 }
 
 /// A new device waiting to be linked by one the account already has.
@@ -234,16 +368,75 @@ impl Hub {
             .collect()
     }
 
-    pub fn send(&self, conn: ConnId, msg: &ServerMessage) {
-        if let Some(user) = self.users.get(&conn) {
-            // A full queue means the client is not keeping up: it is
-            // closed rather than stall everyone else.
-            let _ = user.tx.send(Outbound::Text(msg.to_json()));
+    pub fn send(&mut self, conn: ConnId, msg: &ServerMessage) {
+        if let Some(user) = self.users.get_mut(&conn) {
+            match &mut user.held {
+                // Not welcomed yet: it goes out after Welcome.
+                Some(held) => held.push(msg.to_json()),
+                // A full queue means the client is not keeping up: it is
+                // closed rather than stall everyone else.
+                None => {
+                    let _ = user.tx.send(Outbound::Text(msg.to_json()));
+                }
+            }
         }
     }
 
+    /// Lets a connection [`Hub::login`] added start: sends `welcome`,
+    /// then what came for it meanwhile. False if it is gone already.
+    pub fn welcome(&mut self, conn: ConnId, welcome: &[ServerMessage]) -> bool {
+        let Some(user) = self.users.get_mut(&conn) else {
+            return false;
+        };
+        let held = user.held.take().unwrap_or_default();
+        for msg in welcome {
+            let _ = user.tx.send(Outbound::Text(msg.to_json()));
+        }
+        for json in held {
+            let _ = user.tx.send(Outbound::Text(json));
+        }
+        true
+    }
+
+    /// Every logged-in connection, for checking them against the database.
+    pub fn sessions(&self) -> Vec<SessionInfo> {
+        self.users
+            .iter()
+            .map(|(&conn, u)| SessionInfo {
+                conn,
+                user_id: u.id,
+                device: u.device,
+                auth_generation: u.auth_generation,
+                admin: u.admin,
+                may_admin: u.may_admin,
+            })
+            .collect()
+    }
+
+    /// Gives a connection admin rights, or takes them away: it hears about
+    /// sign-ups, or stops hearing.
+    pub fn set_admin(&mut self, conn: ConnId, admin: bool) {
+        if let Some(user) = self.users.get_mut(&conn) {
+            user.admin = admin && user.may_admin;
+        }
+    }
+
+    /// Ends one connection, telling it why.
+    pub fn kick_conn(&mut self, conn: ConnId, message: &str) {
+        self.send(
+            conn,
+            &ServerMessage::Error {
+                message: message.to_string(),
+            },
+        );
+        if let Some(user) = self.users.get(&conn) {
+            let _ = user.tx.send(Outbound::Close);
+        }
+        self.disconnect(conn);
+    }
+
     /// Sends to every connection of an account but `except`.
-    pub fn send_account(&self, user_id: i64, except: Option<ConnId>, msg: &ServerMessage) {
+    pub fn send_account(&mut self, user_id: i64, except: Option<ConnId>, msg: &ServerMessage) {
         for conn in self.conns_of_id(user_id) {
             if Some(conn) != except {
                 self.send(conn, msg);
@@ -252,25 +445,25 @@ impl Hub {
     }
 
     /// Adds a logged-in connection. Other connections of the same account
-    /// stay: people use the app on more than one device.
-    pub fn login(
-        &mut self,
-        tx: OutTx,
-        id: i64,
-        name: String,
-        admin: bool,
-        device: Option<i64>,
-    ) -> ConnId {
+    /// stay: people use the app on more than one device. Nothing goes out
+    /// to it until [`Hub::welcome`].
+    pub fn login(&mut self, tx: OutTx, who: LoginInfo) -> ConnId {
         self.next_conn += 1;
         let conn = self.next_conn;
-        self.names.entry(name_key(&name)).or_default().insert(conn);
+        self.names
+            .entry(name_key(&who.name))
+            .or_default()
+            .insert(conn);
         self.users.insert(
             conn,
             User {
-                id,
-                name,
-                admin,
-                device,
+                id: who.id,
+                name: who.name,
+                admin: who.admin && who.may_admin,
+                may_admin: who.may_admin,
+                device: who.device,
+                auth_generation: who.auth_generation,
+                held: Some(Vec::new()),
                 tx,
                 echo: Echo::default(),
             },
@@ -485,5 +678,91 @@ impl Hub {
             .into_iter()
             .filter_map(|conn| self.echo_end(conn, Some("time limit reached")))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(n: usize) -> Outbound {
+        Outbound::Text("x".repeat(n))
+    }
+
+    #[tokio::test]
+    async fn queues_count_toward_the_servers_budget() {
+        let global = SendBudget::new(1000);
+        let (a, mut a_rx) = out_queue(10_000, &global);
+        let (b, mut b_rx) = out_queue(10_000, &global);
+        assert!(a.send(text(500)).is_ok());
+        assert!(b.send(text(100)).is_ok());
+        assert_eq!(global.queued(), 500 + 100 + 2 * QUEUED_OVERHEAD);
+        // Over the server's budget: the fullest queue goes, not this one.
+        assert!(b.send(text(400)).is_ok());
+        assert!(a_rx.over_budget());
+        assert!(a.send(text(1)).is_err());
+        assert!(a_rx.recv().await.is_none());
+        assert_eq!(global.queued(), 500 + 2 * QUEUED_OVERHEAD);
+        // Taking messages off gives their bytes back.
+        assert!(b_rx.recv().await.is_some());
+        assert!(b_rx.recv().await.is_some());
+        assert_eq!(global.queued(), 0);
+        drop(a_rx);
+        assert_eq!(global.queued(), 0, "nothing given back twice");
+        // A queue that is the fullest itself is the one closed.
+        assert!(b.send(text(2000)).is_err());
+        assert!(b_rx.over_budget());
+        drop(b_rx);
+        assert_eq!(global.queued(), 0);
+        assert!(global.queues.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn nothing_reaches_a_login_before_its_welcome() {
+        let global = SendBudget::new(1 << 20);
+        let (tx, mut rx) = out_queue(1 << 20, &global);
+        let mut hub = Hub::default();
+        let conn = hub.login(
+            tx,
+            LoginInfo {
+                id: 1,
+                name: "Kim".into(),
+                admin: true,
+                may_admin: false,
+                device: None,
+                auth_generation: 0,
+            },
+        );
+        assert!(
+            hub.admin_conns().is_empty(),
+            "no admin rights for this login"
+        );
+        hub.send_account(1, None, &ServerMessage::LinkWaiting);
+        let welcome = ServerMessage::Notice {
+            message: "welcome".into(),
+        };
+        assert!(hub.welcome(conn, std::slice::from_ref(&welcome)));
+        let first = rx.recv().await;
+        assert!(matches!(first, Some(Outbound::Text(t)) if t == welcome.to_json()));
+        let second = rx.recv().await;
+        assert!(
+            matches!(second, Some(Outbound::Text(t)) if t == ServerMessage::LinkWaiting.to_json())
+        );
+        hub.disconnect(conn);
+        assert!(!hub.welcome(conn, &[welcome]), "gone");
+    }
+
+    #[tokio::test]
+    async fn a_queue_over_its_own_budget_wakes_its_writer() {
+        let global = SendBudget::new(1 << 20);
+        let (tx, rx) = out_queue(1000, &global);
+        assert!(tx.send(text(500)).is_ok());
+        let waiting = tokio::spawn(async move { rx.overflowed().await });
+        assert!(tx.send(text(500)).is_err());
+        tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("the writer was woken")
+            .unwrap();
+        assert_eq!(global.queued(), 0);
     }
 }

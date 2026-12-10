@@ -281,7 +281,7 @@ async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
                 .await
                 .map_err(auth_error)?;
             println!(
-                "Password changed for {name}. A session that is already logged in stays logged in."
+                "Password changed for {name}, and its browsers and devices logged out. If the server is running, connections already open end within 30 seconds."
             );
         }
         UserCommand::MakeAdmin { name } => {
@@ -294,7 +294,9 @@ async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
             if !db.set_admin(&name, false).await? {
                 bail!("no user called {name}");
             }
-            println!("{name} is no longer an admin.");
+            println!(
+                "{name} is no longer an admin. Admin requests stop working at once; an open connection stops hearing about sign-ups within 30 seconds."
+            );
         }
         UserCommand::Disable { name } => {
             let account = db
@@ -304,7 +306,7 @@ async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
             db.set_disabled(&name, true).await?;
             db.revoke_all_tokens(account.id).await?;
             println!(
-                "Disabled {name} and logged out their devices. A connection already open stays until it drops."
+                "Disabled {name} and logged out their devices. If the server is running, connections already open end within 30 seconds."
             );
         }
         UserCommand::Enable { name } => {
@@ -317,7 +319,9 @@ async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
             if !db.delete_user(&name).await? {
                 bail!("no user called {name}");
             }
-            println!("Deleted {name}.");
+            println!(
+                "Deleted {name}. If the server is running, connections already open end within 30 seconds."
+            );
         }
         UserCommand::List => {
             let users = db.list_users().await?;

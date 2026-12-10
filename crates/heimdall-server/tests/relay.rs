@@ -273,6 +273,141 @@ async fn wait_for<T>(ws: &mut Ws, mut pick: impl FnMut(ServerMessage) -> Option<
 
 // --- logging in ---------------------------------------------------------
 
+/// Waits for the server to end a connection, with the error it gives.
+async fn ended(ws: &mut Ws) -> String {
+    let mut error = None;
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match ws.inner.next().await {
+                Some(Ok(Message::Text(t))) => {
+                    if let Ok(ServerMessage::Error { message }) =
+                        ServerMessage::from_json(t.as_str())
+                    {
+                        error = Some(message);
+                    }
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "the connection stayed open");
+    error.expect("told why")
+}
+
+#[tokio::test]
+async fn guessing_one_name_from_many_addresses_locks_it() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let server = start().await;
+    // As if through nginx, from a new address each time.
+    let attempt = |n: u32, password: &'static str| {
+        let url = server.url.clone();
+        async move {
+            let mut request = url.into_client_request().unwrap();
+            let addr = format!("192.0.2.{n}");
+            request
+                .headers_mut()
+                .insert("x-real-ip", addr.parse().unwrap());
+            let (inner, _) = connect_async(request).await.unwrap();
+            let mut ws = Ws {
+                inner,
+                account: VecDeque::new(),
+                room: VecDeque::new(),
+                audio: VecDeque::new(),
+                challenge: None,
+            };
+            let mut login = password_login("Kim", None, None);
+            if let ClientMessage::Login { password: p, .. } = &mut login {
+                *p = password.into();
+            }
+            send(&mut ws, login).await;
+            match tokio::time::timeout(WAIT * 2, async { recv(&mut ws).await }).await {
+                Ok(ServerMessage::Error { message }) => message,
+                Ok(other) => format!("{other:?}"),
+                Err(_) => panic!("no answer"),
+            }
+        }
+    };
+    let mut tries = Vec::new();
+    for n in 0..10 {
+        tries.push(tokio::spawn(attempt(n, "wrong password")));
+    }
+    for t in tries {
+        assert!(t.await.unwrap().contains("wrong"));
+    }
+    // Locked now, even with the right password, from anywhere.
+    assert!(
+        attempt(100, PASSWORD)
+            .await
+            .contains("too many failed logins")
+    );
+    // Other names are not.
+    let (_, welcome) = first_reply(&server.url, password_login("Sam", None, None)).await;
+    assert!(
+        matches!(welcome, ServerMessage::Welcome { .. }),
+        "{welcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn changes_made_outside_the_server_end_open_connections() {
+    // As the command line does: straight to the database.
+    let server = start_with(Config {
+        domain: "example.org".into(),
+        session_check: Duration::from_millis(200),
+        ..Config::default()
+    })
+    .await;
+    // A device token revoked behind the server's back ends its device's
+    // connection only.
+    let url = server.url.clone();
+    let device_login = |label: &'static str| {
+        let url = url.clone();
+        async move {
+            let (ws, welcome) =
+                first_reply(&url, password_login("Kim", Some(label), Some(label))).await;
+            assert!(
+                matches!(welcome, ServerMessage::Welcome { .. }),
+                "{welcome:?}"
+            );
+            ws
+        }
+    };
+    let mut phone = device_login("kim-phone").await;
+    let mut laptop = device_login("kim-laptop").await;
+    let kim_id = server.db.find_user("Kim").await.unwrap().unwrap().id;
+    let devices = server.db.devices(kim_id).await.unwrap();
+    let phone_token = devices
+        .iter()
+        .find(|d| d.label == "kim-phone")
+        .map(|d| d.id);
+    server
+        .db
+        .revoke_token(phone_token.expect("the phone's token"))
+        .await
+        .unwrap();
+    assert!(ended(&mut phone).await.contains("logged out"));
+    send(&mut laptop, ClientMessage::VaultGet).await;
+    wait_for(&mut laptop, |m| {
+        matches!(m, ServerMessage::Vault { .. }).then_some(())
+    })
+    .await;
+
+    let mut sam = login(&server.url, "Sam").await;
+    let mut ana = login(&server.url, "Ana").await;
+    server
+        .db
+        .set_password("Kim", "a new password")
+        .await
+        .unwrap();
+    assert!(ended(&mut laptop).await.contains("password"));
+    server.db.set_disabled("Sam", true).await.unwrap();
+    assert!(ended(&mut sam).await.contains("disabled"));
+    server.db.delete_user("Ana").await.unwrap();
+    assert!(ended(&mut ana).await.contains("deleted"));
+}
+
 #[tokio::test]
 async fn login_rules() {
     let server = start().await;
@@ -950,6 +1085,36 @@ async fn vaults_sync_between_devices() {
 }
 
 #[tokio::test]
+async fn notes_for_one_account_are_rate_limited() {
+    let server = start().await;
+    let mut sam = connect(&server.url, "Sam").await;
+    let deliver = |to: &str| RoomRequest::Deliver {
+        to: to.into(),
+        data: b"note".to_vec(),
+    };
+    let mut delivered = 0;
+    loop {
+        send_room(&mut sam.ws, deliver("Kim")).await;
+        match recv_room(&mut sam.ws).await {
+            RoomEvent::Delivered { .. } => delivered += 1,
+            RoomEvent::Error { message } => {
+                assert!(message.contains("too many notes"), "{message}");
+                break;
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(delivered <= 100, "no limit");
+    }
+    assert_eq!(delivered, 20);
+    // Someone else can still be reached.
+    send_room(&mut sam.ws, deliver("Ana")).await;
+    assert!(matches!(
+        recv_room(&mut sam.ws).await,
+        RoomEvent::Delivered { .. }
+    ));
+}
+
+#[tokio::test]
 async fn notes_wait_in_the_inbox_and_reach_every_device() {
     let server = start().await;
     let mut sam = connect(&server.url, "Sam").await;
@@ -1220,6 +1385,48 @@ async fn room_groups_are_kept_in_order() {
             group_info: Some(b"info after sam joins".to_vec())
         }
     );
+}
+
+#[tokio::test]
+async fn commits_are_rate_limited_per_account() {
+    let server = start().await;
+    let mut kim = connect(&server.url, "Kim").await;
+    let key = RoomKey::random();
+    kim.open(&key).await;
+    send_room(
+        &mut kim.ws,
+        RoomRequest::Create {
+            room: key.id(),
+            group_info: b"info".to_vec(),
+            closable: true,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::Accepted { epoch: 0, .. }
+    ));
+    let mut epoch = 0;
+    let limited = loop {
+        send_room(
+            &mut kim.ws,
+            RoomRequest::Commit {
+                room: key.id(),
+                epoch,
+                commit: b"c".to_vec(),
+                group_info: b"info".to_vec(),
+            },
+        )
+        .await;
+        match recv_room(&mut kim.ws).await {
+            RoomEvent::Accepted { epoch: next, .. } => epoch = next,
+            RoomEvent::Rejected { reason, .. } => break reason,
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(epoch <= 64, "no limit");
+    };
+    assert!(limited.contains("too many"), "{limited}");
+    assert_eq!(epoch, 30, "a minute's worth got in");
 }
 
 #[tokio::test]
@@ -1751,16 +1958,24 @@ async fn channels_keep_banned_accounts_out() {
 
     // The ban holds after the admin key is handed on.
     let next = ChannelAdmin::generate();
-    send_room(
-        &mut kim.ws,
-        RoomRequest::SetAdminKey {
-            room: room.clone(),
-            key: next.public(),
-            signature: admin.hand_over(&room, &next),
-        },
-    )
-    .await;
-    recv_room(&mut kim.ws).await;
+    let (_, stored) = server.db.channel_by_room(&room).await.unwrap().unwrap();
+    let place = stored.unwrap().next_handover(&room).unwrap();
+    let handover = RoomRequest::SetAdminKey {
+        room: room.clone(),
+        key: next.public(),
+        signature: admin.hand_over(&room, &place, &next),
+    };
+    send_room(&mut kim.ws, handover.clone()).await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::ChannelChanged { .. }
+    ));
+    // The same handover again is for a place in the chain already taken.
+    send_room(&mut kim.ws, handover).await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::Error { .. }
+    ));
     let open = ana.open_request(&channel, None);
     send_room(&mut ana.ws, open).await;
     assert_eq!(
@@ -2147,19 +2362,12 @@ async fn discovery_points_at_another_host() {
     assert_eq!(doc["websocket"], "wss://heimdall.example.net/ws");
 }
 
-#[tokio::test]
-async fn a_client_that_stops_reading_is_let_go() {
-    // A small budget, so the test need not queue megabytes.
-    let server = start_with(Config {
-        domain: "example.org".into(),
-        send_budget: 512 * 1024,
-        write_timeout: Duration::from_secs(1),
-        ..Config::default()
-    })
-    .await;
-    let mut kim = login(&server.url, "Kim").await;
+/// Fills a queue that `kim` never reads: asks for its vault (100 KiB) far
+/// more often than any budget holds. Returns how many vaults still came
+/// through and whether the connection ended within `within`.
+async fn stop_reading(kim: &mut Ws, within: Duration) -> (usize, bool) {
     send(
-        &mut kim,
+        kim,
         ClientMessage::VaultPut {
             version: 0,
             data: vec![7; 100 * 1024],
@@ -2167,7 +2375,7 @@ async fn a_client_that_stops_reading_is_let_go() {
     )
     .await;
     loop {
-        if let ServerMessage::VaultSaved { .. } = recv(&mut kim).await {
+        if let ServerMessage::VaultSaved { .. } = recv(kim).await {
             break;
         }
     }
@@ -2175,12 +2383,12 @@ async fn a_client_that_stops_reading_is_let_go() {
     // read none of it.
     const ASKED: usize = 200;
     for _ in 0..ASKED {
-        send(&mut kim, ClientMessage::VaultGet).await;
+        send(kim, ClientMessage::VaultGet).await;
     }
     tokio::time::sleep(Duration::from_secs(4)).await;
     // What made it out before the server gave up, then the end.
     let mut vaults = 0;
-    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+    let ended = tokio::time::timeout(within, async {
         loop {
             match kim.inner.next().await {
                 Some(Ok(Message::Text(t))) => {
@@ -2194,6 +2402,46 @@ async fn a_client_that_stops_reading_is_let_go() {
         }
     })
     .await;
-    assert!(ended.is_ok(), "the connection stayed open");
     assert!(vaults < ASKED, "every reply was queued: {vaults}");
+    (vaults, ended.is_ok())
+}
+
+#[tokio::test]
+async fn a_client_that_stops_reading_is_let_go() {
+    // A small budget, so the test need not queue megabytes. The write
+    // timeout is long: running over the budget must end the connection
+    // at once, not after a stuck write gives up.
+    let server = start_with(Config {
+        domain: "example.org".into(),
+        send_budget: 512 * 1024,
+        write_timeout: Duration::from_secs(60),
+        ..Config::default()
+    })
+    .await;
+    let mut kim = login(&server.url, "Kim").await;
+    let (_, ended) = stop_reading(&mut kim, Duration::from_secs(10)).await;
+    assert!(ended, "the connection stayed open");
+}
+
+#[tokio::test]
+async fn the_server_wide_send_budget_closes_the_fullest_queue() {
+    // Each connection could queue plenty, but all of them together little.
+    let server = start_with(Config {
+        domain: "example.org".into(),
+        send_budget: 64 * 1024 * 1024,
+        total_send_budget: 1024 * 1024,
+        write_timeout: Duration::from_secs(60),
+        ..Config::default()
+    })
+    .await;
+    let mut sam = login(&server.url, "Sam").await;
+    let mut kim = login(&server.url, "Kim").await;
+    let (_, ended) = stop_reading(&mut kim, Duration::from_secs(10)).await;
+    assert!(ended, "the connection stayed open");
+    // Everyone else carries on.
+    send(&mut sam, ClientMessage::VaultGet).await;
+    wait_for(&mut sam, |m| {
+        matches!(m, ServerMessage::Vault { .. }).then_some(())
+    })
+    .await;
 }

@@ -16,6 +16,7 @@ mod oauth;
 mod push;
 mod quic;
 pub mod rooms;
+mod throttle;
 mod web;
 
 use std::net::SocketAddr;
@@ -52,6 +53,11 @@ pub const SERVER_NAME: &str = concat!("Heimdall ", env!("CARGO_PKG_VERSION"));
 /// Fetch at once, many times over.
 pub const SEND_BUDGET: usize = 8 * 1024 * 1024;
 
+/// How many bytes may wait to go out to all clients together. Past this,
+/// the connection with the most waiting is closed. Well under the memory
+/// the systemd unit allows (`MemoryMax=1G`).
+pub const TOTAL_SEND_BUDGET: usize = 256 * 1024 * 1024;
+
 /// How long one write to a client may take before it is taken to have
 /// stopped reading and is disconnected.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -75,6 +81,12 @@ const PING_INTERVAL: Duration = Duration::from_secs(25);
 
 /// A client that sends nothing, not even a pong, for this long is gone.
 const IDLE_LIMIT: Duration = Duration::from_secs(90);
+
+/// How often every logged-in connection is checked against the database:
+/// an account disabled, deleted or given a new password, or a token
+/// revoked, by the command line while the server runs, ends its
+/// connections within this long. An admin added or removed is updated.
+pub const SESSION_CHECK: Duration = Duration::from_secs(30);
 
 /// Connections one account may have at once.
 const MAX_CONNECTIONS: usize = 20;
@@ -107,8 +119,13 @@ pub struct Config {
     pub quic: Option<QuicConfig>,
     /// Bytes that may wait to go out to one client ([`SEND_BUDGET`]).
     pub send_budget: usize,
+    /// Bytes that may wait to go out to all clients together
+    /// ([`TOTAL_SEND_BUDGET`]).
+    pub total_send_budget: usize,
     /// Longest one write to a client may take ([`WRITE_TIMEOUT`]).
     pub write_timeout: Duration,
+    /// How often logged-in connections are checked ([`SESSION_CHECK`]).
+    pub session_check: Duration,
 }
 
 /// Where and how to take QUIC connections.
@@ -136,7 +153,9 @@ impl Default for Config {
             log_addresses: config::LogAddresses::Failures,
             quic: None,
             send_budget: SEND_BUDGET,
+            total_send_budget: TOTAL_SEND_BUDGET,
             write_timeout: WRITE_TIMEOUT,
+            session_check: SESSION_CHECK,
         }
     }
 }
@@ -173,16 +192,22 @@ pub(crate) struct AppState {
     db: Db,
     config: Arc<Config>,
     limits: Arc<web::Limits>,
+    /// Per-account limits on what costs others ([`throttle`]).
+    throttle: Arc<throttle::Throttle>,
     push: Option<Arc<push::Push>>,
-    /// Held while a channel's admin key or rules are read, checked and
-    /// stored, so two admins' changes cannot both pass the version check.
-    channel_writes: Arc<tokio::sync::Mutex<()>>,
+    /// Per channel room: held while its admin key or rules are read,
+    /// checked and stored, so two admins' changes cannot both pass the
+    /// version check.
+    room_locks: Arc<rooms::RoomLocks>,
     /// QUIC, once it is listening.
     quic: Arc<std::sync::OnceLock<quic::QuicInfo>>,
+    /// What waits to go out to every connection together.
+    send_budget: Arc<hub::SendBudget>,
 }
 
 /// Runs the server on an already bound listener until the process stops.
 pub async fn serve(listener: TcpListener, config: Config, db: Db) -> anyhow::Result<()> {
+    let config = Arc::new(config);
     let push = if config.push_enabled {
         Some(Arc::new(push::Push::load(&db, &config).await?))
     } else {
@@ -196,10 +221,12 @@ pub async fn serve(listener: TcpListener, config: Config, db: Db) -> anyhow::Res
         hub: Arc::new(Mutex::new(Hub::default())),
         rooms: Arc::new(Mutex::new(Rooms::default())),
         db,
-        config: Arc::new(config),
+        config: config.clone(),
         limits: Arc::new(web::Limits::default()),
-        channel_writes: Arc::new(tokio::sync::Mutex::new(())),
+        throttle: Arc::default(),
+        room_locks: Arc::default(),
         quic: Arc::default(),
+        send_budget: hub::SendBudget::new(config.total_send_budget),
     };
     if let Some(q) = state.config.quic.clone() {
         // Without QUIC, clients still get in over the WebSocket.
@@ -223,13 +250,31 @@ pub async fn serve(listener: TcpListener, config: Config, db: Db) -> anyhow::Res
         }
     });
 
+    let checker = state.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(checker.config.session_check);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            if let Err(e) = check_sessions(&checker).await {
+                tracing::warn!("checking logged-in connections: {e:#}");
+            }
+        }
+    });
+
     let sweeper_db = state.db.clone();
     let sweeper_limits = state.limits.clone();
+    let sweeper_throttle = state.throttle.clone();
+    let sweeper_push = state.push.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(3600));
         loop {
             tick.tick().await;
             sweeper_limits.tidy();
+            sweeper_throttle.tidy();
+            if let Some(push) = &sweeper_push {
+                push.tidy();
+            }
             if let Err(e) = sweeper_db.sweep_tokens().await {
                 tracing::warn!("dropping expired tokens: {e:#}");
             }
@@ -250,6 +295,41 @@ pub async fn serve(listener: TcpListener, config: Config, db: Db) -> anyhow::Res
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .await?;
+    Ok(())
+}
+
+/// Checks every logged-in connection against the database, for changes
+/// made where the running server could not see them (the command line):
+/// connections whose account is gone, disabled or has moved its auth
+/// generation on, or whose device token is gone, are ended; admin rights
+/// given or taken are updated.
+async fn check_sessions(state: &AppState) -> anyhow::Result<()> {
+    let sessions = state.hub.lock().sessions();
+    if sessions.is_empty() {
+        return Ok(());
+    }
+    let mut ids: Vec<i64> = sessions.iter().map(|s| s.user_id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let tokens: Vec<i64> = sessions.iter().filter_map(|s| s.device).collect();
+    let accounts = state.db.accounts_by_ids(&ids).await?;
+    let live = state.db.live_tokens(&tokens).await?;
+    let mut hub = state.hub.lock();
+    for s in sessions {
+        match accounts.get(&s.user_id) {
+            Some(a) if !a.disabled && a.auth_generation == s.auth_generation => {
+                if s.device.is_some_and(|d| !live.contains(&d)) {
+                    hub.kick_conn(s.conn, "This device was logged out.");
+                } else if (a.admin && s.may_admin) != s.admin {
+                    hub.set_admin(s.conn, a.admin);
+                }
+            }
+            _ => hub.kick_conn(
+                s.conn,
+                "This login has ended: the account was disabled or deleted, or its password changed. Log in again.",
+            ),
+        }
+    }
     Ok(())
 }
 
@@ -386,7 +466,7 @@ async fn ws_handler(
 
 async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
     let (mut sink, mut stream) = socket.split();
-    let (tx, mut rx) = out_queue(state.config.send_budget);
+    let (tx, mut rx) = out_queue(state.config.send_budget, &state.send_budget);
     let write_timeout = state.config.write_timeout;
 
     let writer = tokio::spawn(async move {
@@ -402,8 +482,16 @@ async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
                 _ = ping.tick() => Message::Ping(Default::default()),
             };
             // A client that stops reading fills the socket's buffers; it is
-            // let go rather than waited on for ever.
-            match tokio::time::timeout(write_timeout, sink.send(msg)).await {
+            // let go rather than waited on for ever, and at once if its
+            // queue runs over meanwhile.
+            let sent = tokio::select! {
+                sent = tokio::time::timeout(write_timeout, sink.send(msg)) => sent,
+                _ = rx.overflowed() => {
+                    tracing::info!("closing a connection that stopped reading");
+                    return;
+                }
+            };
+            match sent {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => break,
                 Err(_) => {
@@ -433,7 +521,7 @@ async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
             }
         }
     });
-    run_session(state, addr, inbound, tx, writer, Some(IDLE_LIMIT)).await;
+    run_session(state, addr, inbound, tx, writer, Some(IDLE_LIMIT), None).await;
     // Whatever ended the session, stop reading: the socket goes with it.
     reader.abort();
 }
@@ -450,7 +538,8 @@ pub(crate) enum Inbound {
 /// One device's connection, from login to the end, over any transport:
 /// what comes in arrives on `inbound`, what goes out is queued on `tx`
 /// for the `writer` task. With `idle`, a connection silent that long is
-/// dropped (QUIC has its own idle timeout).
+/// dropped (QUIC has its own idle timeout). `pre_login` is the place the
+/// connection holds among those not logged in yet, let go at login.
 pub(crate) async fn run_session(
     state: AppState,
     addr: String,
@@ -458,6 +547,7 @@ pub(crate) async fn run_session(
     tx: OutTx,
     mut writer: tokio::task::JoinHandle<()>,
     idle: Option<Duration>,
+    pre_login: Option<quic::PreLoginSlot>,
 ) {
     let first = match tokio::time::timeout(LOGIN_TIMEOUT, inbound.recv()).await {
         Ok(Some(Inbound::Text(text))) => ClientMessage::from_json(&text),
@@ -497,6 +587,7 @@ pub(crate) async fn run_session(
     else {
         return finish(tx, writer).await;
     };
+    drop(pre_login);
     tracing::info!(conn, user = %name, addr = state.config.log_addr(&addr, false), "logged in");
 
     // Conversations happen on this same connection.
@@ -1013,6 +1104,13 @@ async fn login(state: &AppState, first: ClientMessage, tx: &OutTx, addr: &str) -
                     reject("too many attempts; wait a minute and try again".into());
                     return None;
                 }
+                // Guesses at one name from many addresses.
+                if state.throttle.login_locked(&username) {
+                    tracing::warn!(addr = state.config.log_addr(addr, true), user = ?username.trim(), "login for a locked name");
+                    tokio::time::sleep(LOGIN_FAILURE_DELAY).await;
+                    reject(AuthError::Locked.to_string());
+                    return None;
+                }
                 match state.db.verify(&username, &password).await {
                     Ok(account) => (account, device, None),
                     Err(e) => {
@@ -1020,6 +1118,7 @@ async fn login(state: &AppState, first: ClientMessage, tx: &OutTx, addr: &str) -
                             tracing::error!("login error: {inner:#}");
                         }
                         if matches!(e, AuthError::BadCredentials) {
+                            state.throttle.login_failed(&username);
                             tracing::warn!(addr = state.config.log_addr(addr, true), user = ?username.trim(), "failed login");
                             tokio::time::sleep(LOGIN_FAILURE_DELAY).await;
                         }
@@ -1108,10 +1207,21 @@ async fn login(state: &AppState, first: ClientMessage, tx: &OutTx, addr: &str) -
             state.db.inbox(account.id).await?,
         ))
     };
+    // The token just issued, if this login is refused after all: it would
+    // only be left lying about.
+    let drop_new_token = || async {
+        if new_token.is_some()
+            && let Some(id) = device_token
+            && let Err(e) = state.db.revoke_token(id).await
+        {
+            tracing::error!("revoking an unused device token: {e:#}");
+        }
+    };
     let (identity, devices, inbox) = match loaded.await {
         Ok(found) => found,
         Err(e) => {
             tracing::error!("loading an account: {e:#}");
+            drop_new_token().await;
             reject("server error".into());
             return None;
         }
@@ -1124,81 +1234,82 @@ async fn login(state: &AppState, first: ClientMessage, tx: &OutTx, addr: &str) -
         let mut hub = state.hub.lock();
         // Counted under the same lock as the login, so logins at the same
         // moment cannot all slip under the limit.
-        if hub.conns_of_id(account.id).len() >= MAX_CONNECTIONS {
-            None
-        } else {
-            let conn = hub.login(
+        (hub.conns_of_id(account.id).len() < MAX_CONNECTIONS).then(|| {
+            hub.login(
                 tx.clone(),
-                account.id,
-                account.username.clone(),
-                account.admin,
-                device_token,
-            );
-            let domain = state.config.domain.clone();
-            hub.send(
-                conn,
-                &ServerMessage::Welcome {
+                hub::LoginInfo {
+                    id: account.id,
                     name: account.username.clone(),
-                    address: format!("{}@{domain}", account.username),
-                    domain,
-                    server: SERVER_NAME.into(),
                     admin: account.admin,
-                    device_token: new_token.clone(),
-                    push_key: state.push.as_ref().map(|p| p.public_key().to_string()),
-                    identity,
-                    devices,
+                    may_admin,
+                    device: device_token,
+                    auth_generation: account.auth_generation,
                 },
-            );
-            if !inbox.is_empty() {
-                hub.send(conn, &ServerMessage::Inbox { items: inbox });
-            }
-            if hub.link_waiting(account.id) {
-                hub.send(conn, &ServerMessage::LinkWaiting);
-            }
-            Some(conn)
-        }
+            )
+        })
     };
     let Some(conn) = conn else {
-        // The token just issued would only be left lying about.
-        if new_token.is_some()
-            && let Some(id) = device_token
-            && let Err(e) = state.db.revoke_token(id).await
-        {
-            tracing::error!("revoking an unused device token: {e:#}");
-        }
+        drop_new_token().await;
         reject(too_many());
         return None;
     };
 
-    // The account may have been disabled, or the token revoked, while this
-    // login was being checked: too early for that to kick this connection,
-    // which was not in the hub yet. Now it is, so a later change kicks it,
-    // and an earlier one shows here.
+    // The account may have been disabled, its password changed, or the
+    // token revoked, while this login was being checked: too early for
+    // that to kick this connection, which was not in the hub yet. Now it
+    // is, so a later change kicks it, and an earlier one shows here: the
+    // account's auth generation has moved on since it was read with the
+    // password or token. Nothing goes out to the connection, not even
+    // Welcome with its new token, until this has passed.
     let still_valid = async {
-        let active = state
-            .db
-            .account_by_id(account.id)
-            .await?
-            .is_some_and(|a| !a.disabled);
+        let current = state.db.account_by_id(account.id).await?;
+        let active =
+            current.is_some_and(|a| !a.disabled && a.auth_generation == account.auth_generation);
         let token = match device_token {
             Some(id) => state.db.token_alive(id).await?,
             None => true,
         };
         anyhow::Ok(active && token)
     };
-    match still_valid.await {
-        Ok(true) => {}
-        Ok(false) => {
-            state.hub.lock().disconnect(conn);
-            reject("this login was revoked or the account disabled while logging in".into());
-            return None;
-        }
+    let refused = match still_valid.await {
+        Ok(true) => None,
+        Ok(false) => Some("this login was revoked or the account disabled while logging in"),
         Err(e) => {
             tracing::error!("checking a login again: {e:#}");
-            state.hub.lock().disconnect(conn);
-            reject("server error".into());
-            return None;
+            Some("server error")
         }
+    };
+    let domain = state.config.domain.clone();
+    let mut welcome = vec![ServerMessage::Welcome {
+        name: account.username.clone(),
+        address: format!("{}@{domain}", account.username),
+        domain,
+        server: SERVER_NAME.into(),
+        admin: account.admin,
+        device_token: new_token.clone(),
+        push_key: state.push.as_ref().map(|p| p.public_key().to_string()),
+        identity,
+        devices,
+    }];
+    if !inbox.is_empty() {
+        welcome.push(ServerMessage::Inbox { items: inbox });
+    }
+    let welcomed = refused.is_none() && {
+        let mut hub = state.hub.lock();
+        if hub.link_waiting(account.id) {
+            welcome.push(ServerMessage::LinkWaiting);
+        }
+        hub.welcome(conn, &welcome)
+    };
+    if !welcomed {
+        state.hub.lock().disconnect(conn);
+        drop_new_token().await;
+        reject(
+            refused
+                .unwrap_or("this login was ended while logging in")
+                .into(),
+        );
+        return None;
     }
 
     // Only the person's own Heimdall apps are devices: another app cannot
@@ -1226,7 +1337,7 @@ async fn login(state: &AppState, first: ClientMessage, tx: &OutTx, addr: &str) -
         match admin::admin_state(state).await {
             Ok(msg) => {
                 let waiting = matches!(&msg, ServerMessage::AdminState { pending, .. } if !pending.is_empty());
-                let hub = state.hub.lock();
+                let mut hub = state.hub.lock();
                 hub.send(conn, &msg);
                 if waiting {
                     hub.send(
