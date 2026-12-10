@@ -437,7 +437,11 @@ impl Db {
         MIGRATOR
             .run(&self.pool)
             .await
-            .context("updating the database schema (is the server older than the database?)")
+            .context("updating the database schema (is the server older than the database?)")?;
+        // Accounts made before names were compared by their key get
+        // theirs here, so the command line finds them as well as the
+        // server does, even before the server has run.
+        self.fill_name_keys().await
     }
 
     /// Begins a transaction that reads before it writes. IMMEDIATE takes
@@ -1510,8 +1514,8 @@ impl Db {
     }
 
     /// Stores each account's name key where it is missing: for accounts
-    /// made before names were compared by it. The server calls this as it
-    /// starts. Two old accounts whose names are now the same name keep
+    /// made before names were compared by it. Done each time the database
+    /// is opened. Two old accounts whose names are now the same name keep
     /// working by the key of the first; the other is logged, for the
     /// operator to rename or remove.
     pub async fn fill_name_keys(&self) -> anyhow::Result<()> {
@@ -2322,6 +2326,24 @@ mod tests {
             }],
             policy: None,
         }
+    }
+
+    #[tokio::test]
+    async fn accounts_from_before_name_keys_are_found_once_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("heimdall.db");
+        let db = Db::open(&path).await.unwrap();
+        db.create_user("Kim", "a password for kim").await.unwrap();
+        // As an account made before name keys were kept.
+        sqlx::query("UPDATE users SET name_key = NULL")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(db.find_user("kim").await.unwrap().is_none());
+        drop(db);
+        // Opening it, as the command line does, fills the key in.
+        let db = Db::open(&path).await.unwrap();
+        assert!(db.find_user("KIM").await.unwrap().is_some());
     }
 
     #[tokio::test]

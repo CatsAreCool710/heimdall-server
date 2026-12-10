@@ -268,8 +268,6 @@ pub async fn serve_with(
     // Channels made before their room id was stored, or under another
     // domain, get theirs now.
     db.fill_channel_rooms(&config.domain).await?;
-    // Accounts made before names were compared by their key get theirs.
-    db.fill_name_keys().await?;
     // Made the first time the server starts, and kept in the database.
     let auth = Arc::new(auth::Auth::new(db.opaque_key().await?));
     let state = AppState {
