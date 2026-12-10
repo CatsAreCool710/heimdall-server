@@ -213,6 +213,8 @@ impl Db {
             at: turn.at,
             millis: turn.millis,
             size,
+            epoch: turn.epoch,
+            note: turn.note.to_vec(),
         })
     }
 
@@ -289,7 +291,7 @@ impl Db {
     ) -> anyhow::Result<Vec<TurnInfo>> {
         let floor = self.floor(room, Kind::Voice, window).await?;
         let rows = sqlx::query(
-            "SELECT seq, at, millis, size FROM room_items
+            "SELECT seq, at, millis, size, epoch, data FROM room_items
              WHERE room = ? AND kind = 1 AND seq > ? AND seq >= ? AND at >= ?
              ORDER BY seq LIMIT ?",
         )
@@ -307,6 +309,8 @@ impl Db {
                 at: r.get(1),
                 millis: r.get::<i64, _>(2) as u32,
                 size: r.get::<i64, _>(3) as u32,
+                epoch: r.get::<i64, _>(4) as u64,
+                note: r.get(5),
             })
             .collect())
     }
