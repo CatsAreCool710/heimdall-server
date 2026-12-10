@@ -546,8 +546,11 @@ impl Rooms {
 /// not hold up every other room's Open. Unused locks are dropped.
 #[derive(Default)]
 pub(crate) struct RoomLocks {
-    locks: parking_lot::Mutex<(HashMap<String, Weak<tokio::sync::Mutex<()>>>, usize)>,
+    /// The locks by room, and the size at which unused ones are dropped.
+    locks: parking_lot::Mutex<(HashMap<String, Weak<RoomLock>>, usize)>,
 }
+
+type RoomLock = tokio::sync::Mutex<()>;
 
 impl RoomLocks {
     pub(crate) async fn lock(&self, room: &str) -> tokio::sync::OwnedMutexGuard<()> {
