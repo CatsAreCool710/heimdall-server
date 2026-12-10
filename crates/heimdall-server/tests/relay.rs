@@ -1085,6 +1085,36 @@ async fn vaults_sync_between_devices() {
 }
 
 #[tokio::test]
+async fn notes_for_one_account_are_rate_limited() {
+    let server = start().await;
+    let mut sam = connect(&server.url, "Sam").await;
+    let deliver = |to: &str| RoomRequest::Deliver {
+        to: to.into(),
+        data: b"note".to_vec(),
+    };
+    let mut delivered = 0;
+    loop {
+        send_room(&mut sam.ws, deliver("Kim")).await;
+        match recv_room(&mut sam.ws).await {
+            RoomEvent::Delivered { .. } => delivered += 1,
+            RoomEvent::Error { message } => {
+                assert!(message.contains("too many notes"), "{message}");
+                break;
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(delivered <= 100, "no limit");
+    }
+    assert_eq!(delivered, 20);
+    // Someone else can still be reached.
+    send_room(&mut sam.ws, deliver("Ana")).await;
+    assert!(matches!(
+        recv_room(&mut sam.ws).await,
+        RoomEvent::Delivered { .. }
+    ));
+}
+
+#[tokio::test]
 async fn notes_wait_in_the_inbox_and_reach_every_device() {
     let server = start().await;
     let mut sam = connect(&server.url, "Sam").await;

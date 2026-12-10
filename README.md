@@ -326,6 +326,8 @@ restarts.
   passwords is slow on purpose, so only a few run at once; when they are
   all busy for two seconds the server answers that it is busy rather than
   let logins pile up.
+- **Notes for someone's inbox** (contact requests, invitations): 20 for
+  one account, then 6 a minute; 100 in all, then 60 a minute.
 - **Push:** see Push notifications above.
 - **Conversations:** one account may change its groups (an MLS commit)
   at most 30 times a minute, and the server keeps only each room's last

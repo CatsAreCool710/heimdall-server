@@ -658,6 +658,13 @@ async fn handle_inner(
                 Ok(name) => name,
                 Err(message) => return Ok(send(RoomEvent::Error { message })),
             };
+            // Anyone may leave a note for anyone, so how fast is limited,
+            // for each recipient and in all (in memory, nothing stored).
+            if !state.throttle.deliver(user_id, &name) {
+                return Ok(send(RoomEvent::Error {
+                    message: format!("too many notes for {}; wait a minute", to.trim()),
+                }));
+            }
             match db.deliver(&name, &data).await? {
                 Some((user_id, item)) => {
                     send(RoomEvent::Delivered { to });
