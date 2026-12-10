@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use heimdall_proto::{
     AudioDown, AudioUp, ECHO_STREAM, MAX_GROUP_MESSAGE, MAX_HISTORY_BATCH, MAX_MESSAGE, MAX_NOTE,
-    Retention, RoomCommit, RoomEvent, RoomRequest, ServerMessage, room_id, valid_room,
-    verify_room_proof,
+    MAX_SEALED_WELCOME, Retention, RoomCommit, RoomEvent, RoomRequest, ServerMessage, room_id,
+    valid_room, verify_room_proof,
 };
 
 use heimdall_proto::moderation::ChannelState;
@@ -780,6 +780,83 @@ async fn handle_inner(
                 Err(message) => send(RoomEvent::Error { message }),
             }
         }
+        RoomRequest::PrivateChannelCreate { room, admin_key } => {
+            if admin_key.len() != 32 {
+                return Ok(send(RoomEvent::Error {
+                    message: "that admin key is not a key".into(),
+                }));
+            }
+            if !valid_room(&room) {
+                return Ok(send(RoomEvent::Error {
+                    message: "not a room id".into(),
+                }));
+            }
+            // Only a room nobody uses yet: otherwise anyone who knew a
+            // contact conversation's id could make it a channel they rule.
+            let _writing = state.room_locks.lock(&room).await;
+            match db
+                .create_private_channel(&room, &admin_key, user_id)
+                .await?
+            {
+                Ok(true) => send(RoomEvent::PrivateChannel { room }),
+                Ok(false) => send(RoomEvent::Error {
+                    message: "that room is already in use".into(),
+                }),
+                Err(message) => send(RoomEvent::Error { message }),
+            }
+        }
+        RoomRequest::SetWelcome {
+            room,
+            epoch,
+            data,
+            admin,
+        } => {
+            if !open(&room) {
+                return Ok(send(RoomEvent::Error {
+                    message: "open the room first".into(),
+                }));
+            }
+            if data.len() > MAX_SEALED_WELCOME {
+                return Ok(send(RoomEvent::Error {
+                    message: "that welcome message is too long".into(),
+                }));
+            }
+            if !state.throttle.edit(user_id) {
+                return Ok(send(RoomEvent::Error {
+                    message: "too many welcome messages; wait a minute".into(),
+                }));
+            }
+            let _writing = state.room_locks.lock(&room).await;
+            if !is_channel_room(db, &room).await? {
+                return Ok(send(RoomEvent::Error {
+                    message: "only a channel has a welcome message".into(),
+                }));
+            }
+            if db.room(&room).await?.map(|(_, e, _)| e) != Some(epoch) {
+                return Ok(send(RoomEvent::Error {
+                    message: "the group has moved on".into(),
+                }));
+            }
+            // Any member may seal the message again for a newer epoch, as
+            // the group changes; only an admin may change it within one.
+            let newer = db.welcome(&room).await?.is_none_or(|(e, _)| e < epoch);
+            let by_admin =
+                || admin.is_some_and(|sig| is_admin(state, challenge, &room, "welcome", &sig));
+            if !newer && !by_admin() {
+                // Another member sealed it for this epoch first: usual,
+                // and nothing to say.
+                return Ok(());
+            }
+            db.set_welcome(&room, epoch, &data).await?;
+            state.rooms.lock().broadcast_all(
+                &room,
+                &RoomEvent::Welcome {
+                    room: room.clone(),
+                    epoch,
+                    data,
+                },
+            );
+        }
         RoomRequest::Deliver { to, data } => {
             if data.len() > MAX_NOTE {
                 send(RoomEvent::Error {
@@ -870,20 +947,23 @@ async fn handle_inner(
                 }
                 opened
             };
-            match opened {
-                Some((sub, others)) => send(RoomEvent::Opened {
-                    room,
-                    sub,
-                    exists: stored.is_some(),
-                    others,
-                    talk_limit,
-                    channel,
-                    retention,
-                    last,
-                }),
-                None => send(RoomEvent::Error {
+            let Some((sub, others)) = opened else {
+                return Ok(send(RoomEvent::Error {
                     message: "too many rooms open".into(),
-                }),
+                }));
+            };
+            send(RoomEvent::Opened {
+                room: room.clone(),
+                sub,
+                exists: stored.is_some(),
+                others,
+                talk_limit,
+                channel,
+                retention,
+                last,
+            });
+            if is_channel && let Some((epoch, data)) = db.welcome(&room).await? {
+                send(RoomEvent::Welcome { room, epoch, data });
             }
         }
         RoomRequest::Leave { room } => state.rooms.lock().leave(conn, &room),
@@ -1125,6 +1205,18 @@ async fn handle_inner(
                 });
                 return Ok(());
             }
+            // Whether a channel is invite-only is set when it is made: its
+            // room comes from a random key or from its name, for good.
+            if rules.private != name.is_none() {
+                send(RoomEvent::Error {
+                    message: if rules.private {
+                        "this channel is not invite-only".into()
+                    } else {
+                        "this channel is invite-only".into()
+                    },
+                });
+                return Ok(());
+            }
             if rules.version <= version {
                 // Another admin got there first: send what the channel has
                 // now, for the change to be made again on top of it.
@@ -1137,7 +1229,11 @@ async fn handle_inner(
                 return Ok(());
             }
             current.policy = Some(policy);
-            db.set_channel_state(&name, &current).await?;
+            db.set_channel_state(&room, &current).await?;
+            // The admins took the welcome message away.
+            if rules.welcome.is_none() {
+                db.delete_welcome(&room).await?;
+            }
             let ruled = current.clone();
             channel_changed(state, &room, current);
             state.rooms.lock().rule_out(&room, &ruled);
@@ -1155,7 +1251,7 @@ async fn handle_inner(
             }
             let _writing = state.room_locks.lock(&room).await;
             let found = db.channel_by_room(&room).await?;
-            let Some((name, Some(mut current))) = found else {
+            let Some((_, Some(mut current))) = found else {
                 send(RoomEvent::Error {
                     message: "this channel has no admins".into(),
                 });
@@ -1180,7 +1276,7 @@ async fn handle_inner(
             let excess = current.handovers.len().saturating_sub(MAX_HANDOVERS);
             let excess = signer.map_or(excess, |i| excess.min(i));
             current.handovers.drain(..excess);
-            db.set_channel_state(&name, &current).await?;
+            db.set_channel_state(&room, &current).await?;
             channel_changed(state, &room, current);
         }
         RoomRequest::Watch {
@@ -1466,7 +1562,8 @@ async fn person_window(
     }))
 }
 
-/// Whether `room` is the room of a channel in the directory.
+/// Whether `room` is a channel's room: one in the directory, or an
+/// invite-only one.
 async fn is_channel_room(db: &crate::Db, room: &str) -> anyhow::Result<bool> {
     Ok(db.channel_by_room(room).await?.is_some())
 }

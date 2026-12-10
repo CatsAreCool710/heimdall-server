@@ -115,6 +115,7 @@ fn admin_commands() {
     // in one, or what anyone's lists hold.
     assert!(ok(&config, &["channel", "list"], None).contains("No channels"));
     assert!(fails(&config, &["channel", "members", "Hiking"]).contains("unrecognized"));
+    assert!(fails(&config, &["channel", "reset-room", "nowhere"]).contains("not a channel"));
     assert!(fails(&config, &["user", "show", "Sam"]).contains("unrecognized"));
 
     // Sign-ups.

@@ -208,7 +208,11 @@ not there to snoop on. In short (`protocol/docs/privacy.md` has the details):
   with your account's key, so only your devices can read it; the server
   stores its size. Contact invitations go to an inbox, sealed to the
   person invited.
-- **What is said.** All audio is end-to-end encrypted (below).
+- **What is said.** All audio is end-to-end encrypted (below), and so is
+  a channel's welcome message.
+- **Invite-only channels.** The server keeps their admin key, rules and
+  bans, but not their names: it lists them nowhere, and its admins see
+  only how many there are.
 - **Logs** hold logins, admin actions and failures, never rooms or who is in
   them.
 
@@ -237,6 +241,19 @@ turn length, taking the floor and kicks by checking signatures, and bans and
 server rules by keeping those accounts out of the channel; members
 also take banned people out of the encrypted group. See
 `protocol/docs/encryption.md`.
+
+Channels in the directory are found by name, so anyone on the server can
+join one. An invite-only channel's room comes from a random key instead,
+handed only to those invited: the server keeps its admin key, signed rules
+and bans like any channel's, and keeps banned accounts out, but never
+learns its name and lists it nowhere. Whether a channel is invite-only is
+set when it is made; its signed rules must say the same.
+
+A channel's welcome message (what it is for, its rules) is sealed with the
+channel's keys, so the server keeps it but cannot read it; the signed rules
+carry its hash, so members know an admin wrote it and the server cannot
+hand back another. Members seal it again as the group moves on; only an
+admin can change it. Whoever opens the room gets it right after joining.
 
 ## End-to-end encryption
 
@@ -323,11 +340,12 @@ These work whether the server is running or not:
   admin rights given or taken show up in them.
 - `signups list`, `signups close`, `signups require-approval`,
   `signups open`, `signups approve NAME`, `signups reject NAME`.
-- `channel list`: names only; `channel delete NAME` (with its stored
-  history); `channel reset NAME`
-  starts a broken or taken-over channel's conversation over;
-  `channel purge NAME` deletes its stored history. `room purge ROOM` does
-  the same for any room.
+- `channel list`: names only, and how many invite-only channels there
+  are; `channel delete NAME` (with its stored history); `channel reset
+  NAME` starts a broken or taken-over channel's conversation over, and
+  `channel reset-room ROOM` does it by room id, for an invite-only channel;
+  `channel purge NAME` deletes its stored history and welcome message.
+  `room purge ROOM` does the same for any room.
 - `announce TEXT` sends an announcement to everyone; `motd TEXT` sets the
   message of the day, `motd --clear` clears it and `motd --reset` goes back
   to the config's. A running server sends them within a minute.
@@ -444,9 +462,9 @@ as real clients. The admin commands are tested by running the built binary.
 
 ## Not done yet
 
-- Channels are found by name, so anyone on the server who knows a channel's
-  name can join it, and the server, which keeps the names, could too. No
-  invite-only channels yet.
+- An invite-only channel cannot be taken off the server with `channel
+  delete`, which takes a name; `channel reset-room` and `room purge` work on
+  it by room id.
 - No federation yet, only the addresses, discovery document and signed
   channel rules it will use. Servers will vouch for each other with signed
   requests, not OAuth.

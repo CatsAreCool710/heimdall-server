@@ -81,7 +81,8 @@ enum Command {
 #[derive(Subcommand)]
 enum RoomCommand {
     /// Delete everything a conversation has stored (its text messages and
-    /// voice turns), by room id. For a channel, use `channel purge`.
+    /// voice turns), by room id. For a channel in the directory, `channel
+    /// purge` takes its name; an invite-only channel has only its room id.
     Purge { room: String },
 }
 
@@ -151,7 +152,7 @@ enum UserCommand {
 
 #[derive(Subcommand)]
 enum ChannelCommand {
-    /// List channel names.
+    /// List channel names, and count invite-only channels, which have none.
     List,
     /// Take a channel out of the directory and delete its stored history.
     /// Its conversation goes on for those already in it; nobody new can
@@ -161,6 +162,9 @@ enum ChannelCommand {
     /// that was broken or taken over. Members join the new one the next
     /// time they connect.
     Reset { name: String },
+    /// Like `reset`, by room id: for an invite-only channel, whose name the
+    /// server does not know.
+    ResetRoom { room: String },
     /// Delete everything a channel's conversation has stored: its text
     /// messages and voice turns.
     Purge { name: String },
@@ -419,11 +423,16 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
     match cmd {
         ChannelCommand::List => {
             let channels = db.list_channels().await?;
-            if channels.is_empty() {
+            let private = db.count_private_channels().await?;
+            if channels.is_empty() && private == 0 {
                 println!("No channels yet.");
             }
             for name in channels {
                 println!("{name}");
+            }
+            // A count only: the server knows nothing else to show of them.
+            if private > 0 {
+                println!("{private} invite-only, not listed.");
             }
         }
         ChannelCommand::Reset { name } => {
@@ -435,6 +444,19 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
                 );
             } else {
                 println!("{} had no conversation yet.", name.trim());
+            }
+        }
+        ChannelCommand::ResetRoom { room } => {
+            let room = room.trim();
+            if db.channel_by_room(room).await?.is_none() {
+                anyhow::bail!("{room} is not a channel's room");
+            }
+            if db.reset_room(room).await? {
+                println!(
+                    "Started {room} over. Members join the new conversation the next time they connect."
+                );
+            } else {
+                println!("{room} had no conversation yet.");
             }
         }
         ChannelCommand::Purge { name } => {

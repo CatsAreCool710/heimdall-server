@@ -179,6 +179,37 @@ pub struct Account {
 /// The columns an `Account` is read from.
 const ACCOUNT_COLUMNS: &str = "id, username, disabled, admin, auth_generation";
 
+/// A new channel's moderation: its admin key, no handovers, no rules yet.
+fn new_channel_state(admin_key: &[u8]) -> ChannelState {
+    ChannelState {
+        admin_key: Some(admin_key.to_vec()),
+        handovers: Vec::new(),
+        policy: None,
+    }
+}
+
+/// Counts a channel made by account `user_id`, within `tx`: `Err` (with
+/// why, for the person) if it has made as many as it may. Counted, never
+/// recorded: the directory names nobody.
+async fn count_channel(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    user_id: i64,
+) -> anyhow::Result<Result<(), String>> {
+    let counted = sqlx::query(
+        "UPDATE users SET channels_made = channels_made + 1 WHERE id = ? AND channels_made < ?",
+    )
+    .bind(user_id)
+    .bind(MAX_CHANNELS_PER_ACCOUNT)
+    .execute(&mut **tx)
+    .await?;
+    if counted.rows_affected() == 0 {
+        return Ok(Err(format!(
+            "you have made {MAX_CHANNELS_PER_ACCOUNT} channels, as many as one account may; ask an admin if you need more"
+        )));
+    }
+    Ok(Ok(()))
+}
+
 fn account_from(r: &sqlx::sqlite::SqliteRow) -> Account {
     Account {
         id: r.get("id"),
@@ -1213,7 +1244,8 @@ impl Db {
     /// domain, which the database does not know, so the server calls this
     /// as it starts.
     pub async fn fill_channel_rooms(&self, domain: &str) -> anyhow::Result<()> {
-        let rows = sqlx::query("SELECT id, name, room_id FROM channels")
+        // Invite-only channels have no name: their room is all there is.
+        let rows = sqlx::query("SELECT id, name, room_id FROM channels WHERE name IS NOT NULL")
             .fetch_all(&self.pool)
             .await?;
         for row in rows {
@@ -1244,13 +1276,24 @@ impl Db {
             Ok(name) => name,
             Err(e) => return Ok(Err(format!("bad channel name: {e}"))),
         };
-        let state = admin_key.map(|key| ChannelState {
-            admin_key: Some(key.to_vec()),
-            handovers: Vec::new(),
-            policy: None,
-        });
+        let state = admin_key.map(new_channel_state);
         let room = heimdall_proto::channel_room_id(&name, domain);
         let mut tx = self.pool.begin().await?;
+        // Anyone can work out a channel's room from its name, so someone
+        // may have made an invite-only channel of it first, to hold its
+        // rules. The named channel takes the room back.
+        let squatted = sqlx::query("DELETE FROM channels WHERE room_id = ? AND name IS NULL")
+            .bind(&room)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            > 0;
+        if squatted {
+            sqlx::query("DELETE FROM room_welcome WHERE room = ?")
+                .bind(&room)
+                .execute(&mut *tx)
+                .await?;
+        }
         let done =
             sqlx::query("INSERT OR IGNORE INTO channels (name, state, room_id) VALUES (?, ?, ?)")
                 .bind(&name)
@@ -1261,20 +1304,10 @@ impl Db {
         if done.rows_affected() == 0 {
             return Ok(Ok(None));
         }
-        if let Some(user_id) = by {
-            // Counted, never recorded: the directory names nobody.
-            let counted = sqlx::query(
-                "UPDATE users SET channels_made = channels_made + 1 WHERE id = ? AND channels_made < ?",
-            )
-            .bind(user_id)
-            .bind(MAX_CHANNELS_PER_ACCOUNT)
-            .execute(&mut *tx)
-            .await?;
-            if counted.rows_affected() == 0 {
-                return Ok(Err(format!(
-                    "you have made {MAX_CHANNELS_PER_ACCOUNT} channels, as many as one account may; ask an admin if you need more"
-                )));
-            }
+        if let Some(user_id) = by
+            && let Err(e) = count_channel(&mut tx, user_id).await?
+        {
+            return Ok(Err(e));
         }
         // Anyone can work out a channel's room before the channel exists;
         // one made closable then must not stay deletable by its maker.
@@ -1286,33 +1319,80 @@ impl Db {
         Ok(Ok(Some(name)))
     }
 
-    /// Every channel's name. Who is in them, the server does not know.
+    /// Makes `room` an invite-only channel with `admin_key`: a channel with
+    /// no name, never listed. `Ok(true)` if it is made, `Ok(false)` if the
+    /// room is already in use (a conversation or a channel: nobody may
+    /// take over a room others are in), `Err` if account `by` has made as
+    /// many channels as it may.
+    pub async fn create_private_channel(
+        &self,
+        room: &str,
+        admin_key: &[u8],
+        by: i64,
+    ) -> anyhow::Result<Result<bool, String>> {
+        let state = serde_json::to_string(&new_channel_state(admin_key))?;
+        let mut tx = self.pool.begin().await?;
+        // One statement, so a room made meanwhile cannot slip in between
+        // checking and adding.
+        let done = sqlx::query(
+            "INSERT INTO channels (name, state, room_id) SELECT NULL, ?1, ?2
+              WHERE NOT EXISTS (SELECT 1 FROM rooms WHERE id = ?2)
+                AND NOT EXISTS (SELECT 1 FROM channels WHERE room_id = ?2)",
+        )
+        .bind(state)
+        .bind(room)
+        .execute(&mut *tx)
+        .await?;
+        if done.rows_affected() == 0 {
+            return Ok(Ok(false));
+        }
+        if let Err(e) = count_channel(&mut tx, by).await? {
+            return Ok(Err(e));
+        }
+        tx.commit().await?;
+        Ok(Ok(true))
+    }
+
+    /// Every listed channel's name: invite-only ones are not listed. Who
+    /// is in them, the server does not know.
     pub async fn list_channels(&self) -> anyhow::Result<Vec<String>> {
         Ok(
-            sqlx::query_scalar("SELECT name FROM channels ORDER BY name")
+            sqlx::query_scalar("SELECT name FROM channels WHERE name IS NOT NULL ORDER BY name")
                 .fetch_all(&self.pool)
                 .await?,
         )
     }
 
-    /// The channel whose room is `room`, if any: its name and moderation.
+    /// How many invite-only channels there are: a count, nothing more.
+    pub async fn count_private_channels(&self) -> anyhow::Result<i64> {
+        Ok(
+            sqlx::query_scalar("SELECT COUNT(*) FROM channels WHERE name IS NULL")
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    /// The channel whose room is `room`, if any: its name (none for an
+    /// invite-only channel) and moderation.
     pub async fn channel_by_room(
         &self,
         room: &str,
-    ) -> anyhow::Result<Option<(String, Option<ChannelState>)>> {
+    ) -> anyhow::Result<Option<(Option<String>, Option<ChannelState>)>> {
         let row = sqlx::query("SELECT name, state FROM channels WHERE room_id = ?")
             .bind(room)
             .fetch_optional(&self.pool)
             .await?;
         Ok(row.map(|row| {
             let state: Option<String> = row.get("state");
-            let name: String = row.get("name");
+            let name: Option<String> = row.get("name");
             // Kept in an older form, or damaged: the channel is treated as
             // having no admins rather than failing every request for it.
             let state = state.and_then(|s| match serde_json::from_str(&s) {
                 Ok(state) => Some(state),
                 Err(e) => {
-                    tracing::warn!(channel = %name, "unreadable channel state, taken as none: {e}");
+                    // The room id, not a name: invite-only channels have
+                    // none, and a room id is in the log either way.
+                    tracing::warn!(room, "unreadable channel state, taken as none: {e}");
                     None
                 }
             });
@@ -1320,10 +1400,11 @@ impl Db {
         }))
     }
 
-    pub async fn set_channel_state(&self, name: &str, state: &ChannelState) -> anyhow::Result<()> {
-        sqlx::query("UPDATE channels SET state = ? WHERE name = ?")
+    /// Stores the moderation of the channel whose room is `room`.
+    pub async fn set_channel_state(&self, room: &str, state: &ChannelState) -> anyhow::Result<()> {
+        sqlx::query("UPDATE channels SET state = ? WHERE room_id = ?")
             .bind(serde_json::to_string(state)?)
-            .bind(name)
+            .bind(room)
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -1463,6 +1544,43 @@ impl Db {
         Ok(Some(epoch + 1))
     }
 
+    // --- welcome messages -----------------------------------------------
+
+    /// A channel's stored welcome message: the epoch it is sealed in, and
+    /// the sealed bytes.
+    pub async fn welcome(&self, room: &str) -> anyhow::Result<Option<(u64, Vec<u8>)>> {
+        let row: Option<(i64, Vec<u8>)> =
+            sqlx::query_as("SELECT epoch, data FROM room_welcome WHERE room = ?")
+                .bind(room)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.map(|(epoch, data)| (epoch as u64, data)))
+    }
+
+    /// Keeps `data` as the room's welcome message, sealed in `epoch`,
+    /// in place of any other.
+    pub async fn set_welcome(&self, room: &str, epoch: u64, data: &[u8]) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO room_welcome (room, epoch, data) VALUES (?, ?, ?)
+             ON CONFLICT (room) DO UPDATE SET epoch = excluded.epoch, data = excluded.data",
+        )
+        .bind(room)
+        .bind(epoch as i64)
+        .bind(data)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Forgets a room's welcome message.
+    pub async fn delete_welcome(&self, room: &str) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM room_welcome WHERE room = ?")
+            .bind(room)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Deletes a room that may be closed, with its commits and push
     /// watches, and in any case its stored history: a room with history
     /// but no group (or one already gone) is closed all the same. False if
@@ -1497,6 +1615,11 @@ impl Db {
             .execute(&mut *tx)
             .await?;
         sqlx::query("DELETE FROM room_watches WHERE room_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        // Sealed with the old group's keys, which nobody in the new one has.
+        sqlx::query("DELETE FROM room_welcome WHERE room = ?")
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -1955,7 +2078,7 @@ mod tests {
             .unwrap();
         let room = heimdall_proto::channel_room_id("hiking", "example.org");
         let (name, state) = db.channel_by_room(&room).await.unwrap().unwrap();
-        assert_eq!(name, "hiking");
+        assert_eq!(name.as_deref(), Some("hiking"));
         assert_eq!(state, None);
     }
 
@@ -2281,7 +2404,7 @@ mod tests {
         let room = heimdall_proto::channel_room_id("Channel7", "example.org");
         assert_eq!(
             db.channel_by_room(&room).await.unwrap().map(|(n, _)| n),
-            Some("Channel7".into())
+            Some(Some("Channel7".into()))
         );
 
         for i in 0..MAX_ROOMS_PER_DAY {

@@ -383,12 +383,14 @@ impl Db {
         Ok(done.rows_affected() > 0)
     }
 
-    /// Deletes everything a room has stored. Returns how many items.
+    /// Deletes everything a room has stored: its history, its history
+    /// settings and its welcome message. Returns how many history items.
     pub async fn purge_room(&self, room: &str) -> anyhow::Result<u64> {
         let done = sqlx::query("DELETE FROM room_items WHERE room = ?")
             .bind(room)
             .execute(&self.pool)
             .await?;
+        self.delete_welcome(room).await?;
         sqlx::query("DELETE FROM room_retention WHERE room = ?")
             .bind(room)
             .execute(&self.pool)

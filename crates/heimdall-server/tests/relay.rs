@@ -2873,3 +2873,361 @@ async fn announcements_and_the_message_of_the_day_reach_everyone() {
         ServerMessage::Error { .. }
     ));
 }
+
+// --- invite-only channels and welcome messages ---------------------------
+
+/// Makes `key`'s room an invite-only channel with `admin`'s key, as Kim.
+async fn private_channel(kim: &mut Person, key: &RoomKey, admin: &ChannelAdmin) {
+    send_room(
+        &mut kim.ws,
+        RoomRequest::PrivateChannelCreate {
+            room: key.id(),
+            admin_key: admin.public(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::PrivateChannel { room: key.id() }
+    );
+}
+
+/// Starts the group of a channel's room `key`, which `person` has open.
+async fn start_group(person: &mut Person, key: &RoomKey) {
+    send_room(
+        &mut person.ws,
+        RoomRequest::Create {
+            room: key.id(),
+            group_info: b"group info".to_vec(),
+            closable: false,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_room(&mut person.ws).await,
+        RoomEvent::Accepted { epoch: 0, .. }
+    ));
+}
+
+/// The next room event, which must be an error saying `says`.
+async fn error_saying(ws: &mut Ws, says: &str) {
+    match recv_room(ws).await {
+        RoomEvent::Error { message } if message.contains(says) => {}
+        other => panic!("expected an error saying {says:?}, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn invite_only_channels_are_moderated_but_never_listed() {
+    use heimdall_proto::moderation::Policy;
+    let server = start().await;
+    let (mut kim, mut sam, contact) = two_in_a_room(&server).await;
+    let admin = ChannelAdmin::generate();
+
+    // A room already in use, by a conversation or a channel, cannot be
+    // made one; nor can a room id that is not one, or with a bad key.
+    for (room, admin_key, says) in [
+        (contact.id(), admin.public(), "in use"),
+        ("not a room".to_string(), admin.public(), "not a room id"),
+        (RoomKey::random().id(), vec![7; 5], "not a key"),
+    ] {
+        send_room(
+            &mut kim.ws,
+            RoomRequest::PrivateChannelCreate { room, admin_key },
+        )
+        .await;
+        error_saying(&mut kim.ws, says).await;
+    }
+    let channel = RoomKey::random();
+    let room = channel.id();
+    private_channel(&mut kim, &channel, &admin).await;
+    send_room(
+        &mut sam.ws,
+        RoomRequest::PrivateChannelCreate {
+            room: room.clone(),
+            admin_key: ChannelAdmin::generate().public(),
+        },
+    )
+    .await;
+    error_saying(&mut sam.ws, "in use").await;
+
+    // Kept as a channel with no name, listed nowhere.
+    let (name, state) = server.db.channel_by_room(&room).await.unwrap().unwrap();
+    assert_eq!(name, None);
+    assert_eq!(state.unwrap().admin_key, Some(admin.public()));
+    assert!(server.db.list_channels().await.unwrap().is_empty());
+    assert_eq!(server.db.count_private_channels().await.unwrap(), 1);
+    send_room(&mut sam.ws, RoomRequest::ChannelFind { name: "".into() }).await;
+    assert!(matches!(
+        recv_room(&mut sam.ws).await,
+        RoomEvent::Channel { name: None, .. }
+    ));
+
+    // Opened like a contact conversation, but nobody can close it.
+    kim.open(&channel).await;
+    send_room(
+        &mut kim.ws,
+        RoomRequest::Create {
+            room: room.clone(),
+            group_info: vec![1],
+            closable: true,
+        },
+    )
+    .await;
+    assert!(
+        matches!(recv_room(&mut kim.ws).await, RoomEvent::Rejected { reason, .. } if reason.contains("cannot be closable"))
+    );
+    kim.open(&channel).await;
+    start_group(&mut kim, &channel).await;
+    let mut ana = connect(&server.url, "Ana").await;
+    ana.open(&channel).await;
+    recv_room(&mut kim.ws).await; // Ana joined
+    send_room(&mut ana.ws, RoomRequest::Close { room: room.clone() }).await;
+    error_saying(&mut ana.ws, "cannot be closed").await;
+
+    // Its rules must say it is invite-only.
+    let rules = |version, private, banned: &[&str]| Policy {
+        room: room.clone(),
+        version,
+        private,
+        banned: banned.iter().map(|b| b.to_string()).collect(),
+        ..Policy::default()
+    };
+    send_room(
+        &mut kim.ws,
+        RoomRequest::SetPolicy {
+            room: room.clone(),
+            policy: admin.sign_policy(&rules(1, false, &["ana@example.org"])),
+        },
+    )
+    .await;
+    error_saying(&mut kim.ws, "is invite-only").await;
+
+    // Banned, Ana is put out and kept out.
+    send_room(
+        &mut kim.ws,
+        RoomRequest::SetPolicy {
+            room: room.clone(),
+            policy: admin.sign_policy(&rules(1, true, &["ana@example.org"])),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_room(&mut ana.ws).await,
+        RoomEvent::ChannelChanged { .. }
+    ));
+    assert_eq!(
+        recv_room(&mut ana.ws).await,
+        RoomEvent::Banned { room: room.clone() }
+    );
+    let open = ana.open_request(&channel, None);
+    send_room(&mut ana.ws, open).await;
+    assert_eq!(
+        recv_room(&mut ana.ws).await,
+        RoomEvent::Banned { room: room.clone() }
+    );
+    // Its admins nudge it, as any channel's.
+    sam.open(&channel).await;
+    send_room(
+        &mut sam.ws,
+        RoomRequest::Nudge {
+            room: room.clone(),
+            data: vec![1],
+            admin: None,
+        },
+    )
+    .await;
+    error_saying(&mut sam.ws, "admins").await;
+
+    // A channel in the directory cannot say it is invite-only.
+    let named = ChannelAdmin::generate();
+    send_room(
+        &mut kim.ws,
+        RoomRequest::ChannelCreate {
+            name: "Hiking".into(),
+            admin_key: Some(named.public()),
+        },
+    )
+    .await;
+    wait_room(&mut kim.ws, |e| matches!(e, RoomEvent::Channel { .. })).await;
+    let hiking = RoomKey::for_channel("Hiking", "example.org");
+    kim.open(&hiking).await;
+    send_room(
+        &mut kim.ws,
+        RoomRequest::SetPolicy {
+            room: hiking.id(),
+            policy: named.sign_policy(&Policy {
+                room: hiking.id(),
+                version: 1,
+                private: true,
+                ..Policy::default()
+            }),
+        },
+    )
+    .await;
+    error_saying(&mut kim.ws, "not invite-only").await;
+
+    // Anyone can work out a named channel's room, and make it an
+    // invite-only one first: the named channel takes it back.
+    let lobby = RoomKey::for_channel("Lobby", "example.org");
+    private_channel(&mut sam, &lobby, &ChannelAdmin::generate()).await;
+    send_room(
+        &mut kim.ws,
+        RoomRequest::ChannelCreate {
+            name: "Lobby".into(),
+            admin_key: Some(named.public()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        wait_room(&mut kim.ws, |e| matches!(e, RoomEvent::Channel { .. })).await,
+        RoomEvent::Channel { created: true, .. }
+    ));
+    let (name, state) = server
+        .db
+        .channel_by_room(&lobby.id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(name.as_deref(), Some("Lobby"));
+    assert_eq!(state.unwrap().admin_key, Some(named.public()));
+    assert_eq!(
+        server.db.list_channels().await.unwrap(),
+        ["Hiking", "Lobby"]
+    );
+    assert_eq!(server.db.count_private_channels().await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn channel_welcome_messages_are_kept_sealed() {
+    use heimdall_proto::moderation::Policy;
+    let server = start().await;
+    let (mut kim, mut sam, contact) = two_in_a_room(&server).await;
+    let admin = ChannelAdmin::generate();
+    let channel = RoomKey::random();
+    let room = channel.id();
+    let welcome = |epoch, data: &[u8], admin: Option<Vec<u8>>| RoomRequest::SetWelcome {
+        room: room.clone(),
+        epoch,
+        data: data.to_vec(),
+        admin,
+    };
+
+    // Only a channel has one.
+    send_room(
+        &mut kim.ws,
+        RoomRequest::SetWelcome {
+            room: contact.id(),
+            epoch: 0,
+            data: vec![1],
+            admin: None,
+        },
+    )
+    .await;
+    error_saying(&mut kim.ws, "only a channel").await;
+    send_room(&mut kim.ws, welcome(0, b"hi", None)).await;
+    error_saying(&mut kim.ws, "open the room").await;
+
+    private_channel(&mut kim, &channel, &admin).await;
+    kim.open(&channel).await;
+    start_group(&mut kim, &channel).await;
+    sam.open(&channel).await;
+    recv_room(&mut kim.ws).await; // Sam joined
+
+    // The first copy is taken from any member, and goes to the room.
+    send_room(&mut sam.ws, welcome(0, b"sealed 0", None)).await;
+    for ws in [&mut kim.ws, &mut sam.ws] {
+        assert_eq!(
+            recv_room(ws).await,
+            RoomEvent::Welcome {
+                room: room.clone(),
+                epoch: 0,
+                data: b"sealed 0".to_vec()
+            }
+        );
+    }
+    // Another in the same epoch, from a member: quietly not taken.
+    send_room(&mut kim.ws, welcome(0, b"other", None)).await;
+    // Not the room's epoch: refused.
+    send_room(&mut kim.ws, welcome(3, b"ahead", None)).await;
+    error_saying(&mut kim.ws, "moved on").await;
+    send_room(
+        &mut kim.ws,
+        welcome(0, &vec![0; heimdall_proto::MAX_SEALED_WELCOME + 1], None),
+    )
+    .await;
+    error_saying(&mut kim.ws, "too long").await;
+    quiet(&mut sam.ws).await;
+    // In the same epoch, an admin's new message is taken.
+    let signed = admin.sign_action(&sam.challenge, &room, "welcome");
+    send_room(&mut sam.ws, welcome(0, b"new", Some(signed))).await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::Welcome { epoch: 0, data, .. } if data == b"new"
+    ));
+    recv_room(&mut sam.ws).await;
+
+    // The group moves on: the old epoch is stale, a copy for the new one
+    // is taken from any member.
+    send_room(
+        &mut kim.ws,
+        RoomRequest::Commit {
+            room: room.clone(),
+            epoch: 0,
+            commit: vec![1],
+            group_info: vec![2],
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::Accepted { epoch: 1, .. }
+    ));
+    recv_room(&mut sam.ws).await; // the commit
+    send_room(&mut sam.ws, welcome(0, b"stale", None)).await;
+    error_saying(&mut sam.ws, "moved on").await;
+    send_room(&mut sam.ws, welcome(1, b"sealed 1", None)).await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::Welcome { epoch: 1, .. }
+    ));
+    recv_room(&mut sam.ws).await;
+
+    // Whoever opens the room next hears it right after Opened.
+    let mut ana = connect(&server.url, "Ana").await;
+    ana.open(&channel).await;
+    assert_eq!(
+        recv_room(&mut ana.ws).await,
+        RoomEvent::Welcome {
+            room: room.clone(),
+            epoch: 1,
+            data: b"sealed 1".to_vec()
+        }
+    );
+
+    // Rules with no welcome message take the kept one away.
+    send_room(
+        &mut kim.ws,
+        RoomRequest::SetPolicy {
+            room: room.clone(),
+            policy: admin.sign_policy(&Policy {
+                room: room.clone(),
+                version: 1,
+                private: true,
+                ..Policy::default()
+            }),
+        },
+    )
+    .await;
+    wait_room(&mut kim.ws, |e| {
+        matches!(e, RoomEvent::ChannelChanged { .. })
+    })
+    .await;
+    assert_eq!(server.db.welcome(&room).await.unwrap(), None);
+    send_room(&mut sam.ws, welcome(1, b"again", None)).await;
+    wait_room(&mut sam.ws, |e| matches!(e, RoomEvent::Welcome { .. })).await;
+    // Starting the conversation over forgets it too: it was sealed with
+    // the old group's keys.
+    assert!(server.db.reset_room(&room).await.unwrap());
+    assert_eq!(server.db.welcome(&room).await.unwrap(), None);
+}
