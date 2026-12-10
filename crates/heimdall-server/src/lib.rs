@@ -1185,12 +1185,16 @@ async fn login(state: &AppState, first: ClientMessage, tx: &OutTx, addr: &str) -
                         Ok(found) => found.map(|f| (f, device, false)),
                         Err(e) => {
                             tracing::error!("token login: {e:#}");
-                            None
+                            // Not "no longer valid": clients forget a
+                            // login they are told that about.
+                            reject("server error".into());
+                            return None;
                         }
                     },
                     Err(e) => {
                         tracing::error!("token login: {e:#}");
-                        None
+                        reject("server error".into());
+                        return None;
                     }
                 };
                 match found {
