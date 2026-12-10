@@ -19,6 +19,7 @@ use heimdall_proto::{
 use heimdall_proto::moderation::ChannelState;
 
 use crate::AppState;
+use crate::db::MAX_FETCH_COMMITS;
 use crate::hub::{OutTx, Outbound};
 
 pub type RoomConnId = u64;
@@ -43,9 +44,8 @@ const MAX_WATCH: usize = 64;
 /// Longest push endpoint URL.
 const MAX_ENDPOINT: usize = 1024;
 
-/// Most commits one Fetch passes on, and most bytes of them. Further
-/// behind, the device joins afresh from the GroupInfo instead.
-const MAX_FETCH_COMMITS: u64 = 64;
+/// Most bytes of commits one Fetch passes on ([`MAX_FETCH_COMMITS`] at
+/// most). Further behind, the device joins afresh from the GroupInfo.
 const MAX_FETCH_BYTES: usize = 1 << 20;
 
 /// After the server cuts a turn for running too long, the same connection
@@ -839,6 +839,18 @@ async fn handle_inner(
             }
             if commit.len() > MAX_GROUP_MESSAGE || group_info.len() > MAX_GROUP_MESSAGE {
                 reject(state, conn, room, "the commit is too large");
+                return Ok(());
+            }
+            // Each commit goes to everyone in the room and is kept for a
+            // while: one account may not make them faster than devices
+            // joining and tidying ever need to.
+            if !state.throttle.commit(user_id) {
+                reject(
+                    state,
+                    conn,
+                    room,
+                    "too many changes to the group; wait a minute",
+                );
                 return Ok(());
             }
             match db.commit_room(&room, epoch, &commit, &group_info).await? {

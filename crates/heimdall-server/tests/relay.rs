@@ -1223,6 +1223,48 @@ async fn room_groups_are_kept_in_order() {
 }
 
 #[tokio::test]
+async fn commits_are_rate_limited_per_account() {
+    let server = start().await;
+    let mut kim = connect(&server.url, "Kim").await;
+    let key = RoomKey::random();
+    kim.open(&key).await;
+    send_room(
+        &mut kim.ws,
+        RoomRequest::Create {
+            room: key.id(),
+            group_info: b"info".to_vec(),
+            closable: true,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::Accepted { epoch: 0, .. }
+    ));
+    let mut epoch = 0;
+    let limited = loop {
+        send_room(
+            &mut kim.ws,
+            RoomRequest::Commit {
+                room: key.id(),
+                epoch,
+                commit: b"c".to_vec(),
+                group_info: b"info".to_vec(),
+            },
+        )
+        .await;
+        match recv_room(&mut kim.ws).await {
+            RoomEvent::Accepted { epoch: next, .. } => epoch = next,
+            RoomEvent::Rejected { reason, .. } => break reason,
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(epoch <= 64, "no limit");
+    };
+    assert!(limited.contains("too many"), "{limited}");
+    assert_eq!(epoch, 30, "a minute's worth got in");
+}
+
+#[tokio::test]
 async fn posts_reach_the_room_or_one_connection() {
     let server = start().await;
     let mut kim = connect(&server.url, "Kim").await;

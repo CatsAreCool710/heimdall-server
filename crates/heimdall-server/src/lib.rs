@@ -16,6 +16,7 @@ mod oauth;
 mod push;
 mod quic;
 pub mod rooms;
+mod throttle;
 mod web;
 
 use std::net::SocketAddr;
@@ -173,6 +174,8 @@ pub(crate) struct AppState {
     db: Db,
     config: Arc<Config>,
     limits: Arc<web::Limits>,
+    /// Per-account limits on what costs others ([`throttle`]).
+    throttle: Arc<throttle::Throttle>,
     push: Option<Arc<push::Push>>,
     /// Held while a channel's admin key or rules are read, checked and
     /// stored, so two admins' changes cannot both pass the version check.
@@ -198,6 +201,7 @@ pub async fn serve(listener: TcpListener, config: Config, db: Db) -> anyhow::Res
         db,
         config: Arc::new(config),
         limits: Arc::new(web::Limits::default()),
+        throttle: Arc::default(),
         channel_writes: Arc::new(tokio::sync::Mutex::new(())),
         quic: Arc::default(),
     };
@@ -225,11 +229,13 @@ pub async fn serve(listener: TcpListener, config: Config, db: Db) -> anyhow::Res
 
     let sweeper_db = state.db.clone();
     let sweeper_limits = state.limits.clone();
+    let sweeper_throttle = state.throttle.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(3600));
         loop {
             tick.tick().await;
             sweeper_limits.tidy();
+            sweeper_throttle.tidy();
             if let Err(e) = sweeper_db.sweep_tokens().await {
                 tracing::warn!("dropping expired tokens: {e:#}");
             }

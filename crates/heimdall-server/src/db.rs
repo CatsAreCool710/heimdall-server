@@ -47,6 +47,10 @@ pub const MAX_INBOX: usize = 200;
 /// Push watches one room may have.
 const MAX_WATCHES_PER_ROOM: i64 = 64;
 
+/// How many of a room's latest commits are kept: as many as one Fetch
+/// passes on. A device further behind joins afresh from the GroupInfo.
+pub const MAX_FETCH_COMMITS: u64 = 64;
+
 /// Channels one account may put in the directory, ever.
 pub const MAX_CHANNELS_PER_ACCOUNT: i64 = 100;
 
@@ -1338,6 +1342,13 @@ impl Db {
             .bind(commit)
             .execute(&mut *tx)
             .await?;
+        // Older commits than a Fetch passes on are of no use to anyone, and
+        // would otherwise pile up for a month.
+        sqlx::query("DELETE FROM room_commits WHERE room_id = ? AND epoch < ?")
+            .bind(id)
+            .bind((epoch + 1).saturating_sub(MAX_FETCH_COMMITS) as i64)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(Some(epoch + 1))
     }
@@ -1696,6 +1707,24 @@ mod tests {
         assert!(db.delete_room("r").await.unwrap());
         assert_eq!(db.room("r").await.unwrap(), None);
         assert!(db.room_commits("r", 0).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rooms_keep_only_the_commits_a_fetch_can_use() {
+        let db = Db::open_in_memory().await.unwrap();
+        db.create_room("r", b"auth", b"info", false, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let total = MAX_FETCH_COMMITS + 10;
+        for epoch in 0..total {
+            let made = db.commit_room("r", epoch, b"c", b"info").await.unwrap();
+            assert_eq!(made, Some(epoch + 1));
+        }
+        let kept = db.room_commits("r", 0).await.unwrap();
+        assert_eq!(kept.len() as u64, MAX_FETCH_COMMITS);
+        assert_eq!(kept[0].0, total - MAX_FETCH_COMMITS, "the oldest go");
+        assert_eq!(kept.last().unwrap().0, total - 1);
     }
 
     #[tokio::test]
