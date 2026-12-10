@@ -1343,6 +1343,10 @@ impl Db {
         };
         let room = room.unwrap_or_else(|| heimdall_proto::channel_room_id(&name, domain));
         self.purge_room(&room).await?;
+        // Its conversation ends too: a channel made later with the name
+        // starts a new one, and those still in it are not left in a room
+        // with no rules.
+        self.reset_room(&room).await?;
         Ok(true)
     }
 

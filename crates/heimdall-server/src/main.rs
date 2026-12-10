@@ -445,7 +445,7 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
         ChannelCommand::Delete { name } => {
             if db.delete_channel(&name, domain).await? {
                 println!(
-                    "Took {} out of the directory and deleted its stored history.",
+                    "Took {} out of the directory and deleted its conversation and stored history.",
                     name.trim()
                 );
             } else {
