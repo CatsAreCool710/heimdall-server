@@ -20,6 +20,9 @@ use sqlx::sqlite::{
 pub const MIN_PASSWORD_CHARS: usize = 8;
 pub const MAX_PASSWORD_CHARS: usize = 256;
 
+mod messages;
+pub use messages::{Kind, NewTurn, StoredTurn, Window};
+
 /// The schema, as sqlx migrations in `migrations/`, built into the program.
 /// Each runs once, in order, and is checksummed: a released migration must
 /// never change, so schema changes are always a new file.
@@ -510,6 +513,14 @@ impl Db {
         sqlx::query("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
             .bind(key)
             .bind(value)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_setting(&self, key: &str) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM settings WHERE key = ?")
+            .bind(key)
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -1448,6 +1459,7 @@ impl Db {
             .bind(id)
             .execute(&self.pool)
             .await?;
+        self.purge_room(id).await?;
         Ok(done.rows_affected() > 0)
     }
 

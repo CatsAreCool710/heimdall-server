@@ -1,0 +1,722 @@
+//! Stored history: sealed text messages and voice turns the server keeps
+//! for a while but cannot open, how long each conversation keeps them, and
+//! the server's own announcements.
+
+use bytes::{Bytes, BytesMut};
+use heimdall_proto::{Retention, StoredMessage, TurnInfo};
+use sqlx::Row;
+use tokio_util::codec::{Decoder, Encoder, LengthDelimitedCodec};
+
+use super::Db;
+
+/// What a stored item is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Text = 0,
+    Voice = 1,
+}
+
+/// A stored voice turn, to send to a device that plays it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredTurn {
+    pub seq: u64,
+    pub at: i64,
+    pub epoch: u64,
+    pub note: Vec<u8>,
+    pub frames: Vec<Vec<u8>>,
+}
+
+/// What a person may be given of a room's history: items no older than
+/// `since`, and no more than the newest `count` of their kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Window {
+    pub since: i64,
+    pub count: u32,
+}
+
+impl Window {
+    /// Lets nothing through.
+    const NOTHING: Window = Window {
+        since: i64::MAX,
+        count: 0,
+    };
+
+    /// The text a retention lets through, as of `now`.
+    pub fn text(retention: Retention, now: i64) -> Window {
+        if !retention.keeps_text() {
+            return Window::NOTHING;
+        }
+        Window {
+            since: now.saturating_sub(i64::from(retention.text_days).saturating_mul(86_400)),
+            count: retention.text_count,
+        }
+    }
+
+    /// The voice turns a retention lets through, as of `now`.
+    pub fn voice(retention: Retention, now: i64) -> Window {
+        if !retention.keeps_voice() {
+            return Window::NOTHING;
+        }
+        Window {
+            since: now.saturating_sub(i64::from(retention.voice_hours).saturating_mul(3_600)),
+            count: retention.voice_count,
+        }
+    }
+}
+
+/// A voice turn to store: its sealed talk note and frames, recorded in
+/// `epoch`.
+pub struct NewTurn<'a> {
+    pub room: &'a str,
+    pub poster: i64,
+    pub at: i64,
+    pub note: &'a [u8],
+    pub frames: &'a [Vec<u8>],
+    pub epoch: u64,
+    pub millis: u32,
+}
+
+/// One item to store.
+struct NewItem<'a> {
+    room: &'a str,
+    kind: Kind,
+    poster: i64,
+    at: i64,
+    data: &'a [u8],
+    frames: Option<&'a [u8]>,
+    epoch: u64,
+    millis: u32,
+}
+
+fn codec() -> LengthDelimitedCodec {
+    LengthDelimitedCodec::builder()
+        .length_field_length(4)
+        .max_frame_length(heimdall_proto::MAX_MESSAGE)
+        .new_codec()
+}
+
+/// A turn's frames as one blob, each with its length in front.
+fn pack(frames: &[Vec<u8>]) -> anyhow::Result<Vec<u8>> {
+    let mut codec = codec();
+    let mut out = BytesMut::new();
+    for frame in frames {
+        codec.encode(Bytes::copy_from_slice(frame), &mut out)?;
+    }
+    Ok(out.to_vec())
+}
+
+fn unpack(blob: &[u8]) -> anyhow::Result<Vec<Vec<u8>>> {
+    let mut codec = codec();
+    let mut buf = BytesMut::from(blob);
+    let mut frames = Vec::new();
+    while let Some(frame) = codec.decode(&mut buf)? {
+        frames.push(frame.to_vec());
+    }
+    anyhow::ensure!(
+        buf.is_empty(),
+        "a stored turn ends in the middle of a frame"
+    );
+    Ok(frames)
+}
+
+fn retention_of(row: &sqlx::sqlite::SqliteRow, at: usize) -> Retention {
+    let n = |i: usize| row.get::<i64, _>(at + i).clamp(0, i64::from(u32::MAX)) as u32;
+    Retention {
+        text_days: n(0),
+        text_count: n(1),
+        voice_hours: n(2),
+        voice_count: n(3),
+    }
+}
+
+impl Db {
+    /// Stores an item under the room's next sequence number, and returns it.
+    async fn store(&self, item: NewItem<'_>) -> anyhow::Result<u64> {
+        let NewItem {
+            room,
+            kind,
+            poster,
+            at,
+            data,
+            frames,
+            epoch,
+            millis,
+        } = item;
+        let mut tx = self.pool.begin().await?;
+        let seq: i64 = sqlx::query_scalar(
+            "INSERT INTO room_seq (room, next) VALUES (?, 1)
+             ON CONFLICT (room) DO UPDATE SET next = next + 1 RETURNING next",
+        )
+        .bind(room)
+        .fetch_one(&mut *tx)
+        .await?;
+        let size = data.len() + frames.map_or(0, <[u8]>::len);
+        sqlx::query(
+            "INSERT INTO room_items (room, seq, at, kind, poster, data, frames, epoch, millis, size)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(room)
+        .bind(seq)
+        .bind(at)
+        .bind(kind as i64)
+        .bind(poster)
+        .bind(data)
+        .bind(frames)
+        .bind(epoch as i64)
+        .bind(i64::from(millis))
+        .bind(size as i64)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(seq as u64)
+    }
+
+    /// Keeps a sealed text message. Returns its sequence number.
+    pub async fn store_text(
+        &self,
+        room: &str,
+        poster: i64,
+        at: i64,
+        data: &[u8],
+    ) -> anyhow::Result<u64> {
+        self.store(NewItem {
+            room,
+            kind: Kind::Text,
+            poster,
+            at,
+            data,
+            frames: None,
+            epoch: 0,
+            millis: 0,
+        })
+        .await
+    }
+
+    /// Keeps a voice turn.
+    pub async fn store_turn(&self, turn: NewTurn<'_>) -> anyhow::Result<TurnInfo> {
+        let packed = pack(turn.frames)?;
+        let size = (turn.note.len() + packed.len()) as u32;
+        let seq = self
+            .store(NewItem {
+                room: turn.room,
+                kind: Kind::Voice,
+                poster: turn.poster,
+                at: turn.at,
+                data: turn.note,
+                frames: Some(&packed),
+                epoch: turn.epoch,
+                millis: turn.millis,
+            })
+            .await?;
+        Ok(TurnInfo {
+            seq,
+            at: turn.at,
+            millis: turn.millis,
+            size,
+        })
+    }
+
+    /// The last sequence number the room has given out, 0 for none.
+    pub async fn last_seq(&self, room: &str) -> anyhow::Result<u64> {
+        let next: Option<i64> = sqlx::query_scalar("SELECT next FROM room_seq WHERE room = ?")
+            .bind(room)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(next.unwrap_or(0) as u64)
+    }
+
+    /// The lowest sequence number of `kind` that `window` still lets
+    /// through: the newest `count` of them.
+    async fn floor(&self, room: &str, kind: Kind, window: Window) -> anyhow::Result<i64> {
+        if window.count == 0 {
+            return Ok(i64::MAX);
+        }
+        let floor: Option<i64> = sqlx::query_scalar(
+            "SELECT seq FROM room_items WHERE room = ? AND kind = ?
+             ORDER BY seq DESC LIMIT 1 OFFSET ?",
+        )
+        .bind(room)
+        .bind(kind as i64)
+        .bind(i64::from(window.count) - 1)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(floor.unwrap_or(0))
+    }
+
+    /// Stored text messages after `after`, oldest first, at most `limit`,
+    /// within `window`. Also says whether more follow.
+    pub async fn history(
+        &self,
+        room: &str,
+        after: u64,
+        limit: u32,
+        window: Window,
+    ) -> anyhow::Result<(Vec<StoredMessage>, bool)> {
+        let floor = self.floor(room, Kind::Text, window).await?;
+        let rows = sqlx::query(
+            "SELECT seq, at, data FROM room_items
+             WHERE room = ? AND kind = 0 AND seq > ? AND seq >= ? AND at >= ?
+             ORDER BY seq LIMIT ?",
+        )
+        .bind(room)
+        .bind(after as i64)
+        .bind(floor)
+        .bind(window.since)
+        .bind(i64::from(limit) + 1)
+        .fetch_all(&self.pool)
+        .await?;
+        let more = rows.len() > limit as usize;
+        let messages = rows
+            .into_iter()
+            .take(limit as usize)
+            .map(|r| StoredMessage {
+                seq: r.get::<i64, _>(0) as u64,
+                at: r.get(1),
+                data: r.get(2),
+            })
+            .collect();
+        Ok((messages, more))
+    }
+
+    /// Stored voice turns after `after`, oldest first, at most `limit`,
+    /// within `window`.
+    pub async fn missed(
+        &self,
+        room: &str,
+        after: u64,
+        limit: u32,
+        window: Window,
+    ) -> anyhow::Result<Vec<TurnInfo>> {
+        let floor = self.floor(room, Kind::Voice, window).await?;
+        let rows = sqlx::query(
+            "SELECT seq, at, millis, size FROM room_items
+             WHERE room = ? AND kind = 1 AND seq > ? AND seq >= ? AND at >= ?
+             ORDER BY seq LIMIT ?",
+        )
+        .bind(room)
+        .bind(after as i64)
+        .bind(floor)
+        .bind(window.since)
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| TurnInfo {
+                seq: r.get::<i64, _>(0) as u64,
+                at: r.get(1),
+                millis: r.get::<i64, _>(2) as u32,
+                size: r.get::<i64, _>(3) as u32,
+            })
+            .collect())
+    }
+
+    /// One stored voice turn, if `window` lets it through.
+    pub async fn turn(
+        &self,
+        room: &str,
+        seq: u64,
+        window: Window,
+    ) -> anyhow::Result<Option<StoredTurn>> {
+        let floor = self.floor(room, Kind::Voice, window).await?;
+        let row = sqlx::query(
+            "SELECT at, epoch, data, frames FROM room_items
+             WHERE room = ? AND kind = 1 AND seq = ? AND seq >= ? AND at >= ?",
+        )
+        .bind(room)
+        .bind(seq as i64)
+        .bind(floor)
+        .bind(window.since)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let frames: Option<Vec<u8>> = row.get(3);
+        Ok(Some(StoredTurn {
+            seq,
+            at: row.get(0),
+            epoch: row.get::<i64, _>(1) as u64,
+            note: row.get(2),
+            frames: unpack(&frames.unwrap_or_default())?,
+        }))
+    }
+
+    /// Who posted a stored item, if it is there.
+    pub async fn poster(&self, room: &str, seq: u64) -> anyhow::Result<Option<Option<i64>>> {
+        Ok(
+            sqlx::query_scalar("SELECT poster FROM room_items WHERE room = ? AND seq = ?")
+                .bind(room)
+                .bind(seq as i64)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    /// Deletes one stored item. False if it was not there.
+    pub async fn remove_item(&self, room: &str, seq: u64) -> anyhow::Result<bool> {
+        let done = sqlx::query("DELETE FROM room_items WHERE room = ? AND seq = ?")
+            .bind(room)
+            .bind(seq as i64)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Deletes everything a room has stored. Returns how many items.
+    pub async fn purge_room(&self, room: &str) -> anyhow::Result<u64> {
+        let done = sqlx::query("DELETE FROM room_items WHERE room = ?")
+            .bind(room)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("DELETE FROM room_retention WHERE room = ?")
+            .bind(room)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected())
+    }
+
+    /// Deletes what a room keeps beyond `retention`.
+    pub async fn prune_room(
+        &self,
+        room: &str,
+        retention: Retention,
+        now: i64,
+    ) -> anyhow::Result<()> {
+        for (kind, window) in [
+            (Kind::Text, Window::text(retention, now)),
+            (Kind::Voice, Window::voice(retention, now)),
+        ] {
+            let floor = self.floor(room, kind, window).await?;
+            sqlx::query(
+                "DELETE FROM room_items WHERE room = ? AND kind = ? AND (seq < ? OR at < ?)",
+            )
+            .bind(room)
+            .bind(kind as i64)
+            .bind(floor)
+            .bind(window.since)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Rooms that have something stored.
+    pub async fn rooms_with_items(&self) -> anyhow::Result<Vec<String>> {
+        Ok(sqlx::query_scalar("SELECT DISTINCT room FROM room_items")
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    /// Deletes the oldest voice turns until all of them take at most
+    /// `bytes`.
+    pub async fn cap_voice(&self, bytes: u64) -> anyhow::Result<()> {
+        let total: i64 =
+            sqlx::query_scalar("SELECT COALESCE(SUM(size), 0) FROM room_items WHERE kind = 1")
+                .fetch_one(&self.pool)
+                .await?;
+        let mut over = total - bytes.min(i64::MAX as u64) as i64;
+        if over <= 0 {
+            return Ok(());
+        }
+        let oldest =
+            sqlx::query("SELECT room, seq, size FROM room_items WHERE kind = 1 ORDER BY at, seq")
+                .fetch_all(&self.pool)
+                .await?;
+        for row in oldest {
+            if over <= 0 {
+                break;
+            }
+            let (room, seq, size): (String, i64, i64) = (row.get(0), row.get(1), row.get(2));
+            self.remove_item(&room, seq as u64).await?;
+            over -= size;
+        }
+        Ok(())
+    }
+
+    /// The lowest setting the people in a contact conversation chose, or
+    /// `None` if nobody chose one.
+    pub async fn room_retention(&self, room: &str) -> anyhow::Result<Option<Retention>> {
+        let row = sqlx::query(
+            "SELECT MIN(text_days), MIN(text_count), MIN(voice_hours), MIN(voice_count), COUNT(*)
+             FROM room_retention WHERE room = ?",
+        )
+        .bind(room)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok((row.get::<i64, _>(4) > 0).then(|| retention_of(&row, 0)))
+    }
+
+    pub async fn set_room_retention(
+        &self,
+        room: &str,
+        user_id: i64,
+        retention: Retention,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO room_retention (room, user_id, text_days, text_count, voice_hours, voice_count)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT (room, user_id) DO UPDATE SET text_days = excluded.text_days,
+               text_count = excluded.text_count, voice_hours = excluded.voice_hours,
+               voice_count = excluded.voice_count",
+        )
+        .bind(room)
+        .bind(user_id)
+        .bind(i64::from(retention.text_days))
+        .bind(i64::from(retention.text_count))
+        .bind(i64::from(retention.voice_hours))
+        .bind(i64::from(retention.voice_count))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// What an account wants its server to keep for it.
+    pub async fn keep(&self, user_id: i64) -> anyhow::Result<Retention> {
+        let text: Option<String> = sqlx::query_scalar("SELECT keep FROM users WHERE id = ?")
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .flatten();
+        Ok(text
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or(Retention::ANY))
+    }
+
+    pub async fn set_keep(&self, user_id: i64, keep: Retention) -> anyhow::Result<()> {
+        sqlx::query("UPDATE users SET keep = ? WHERE id = ?")
+            .bind(serde_json::to_string(&keep)?)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Keeps an announcement until `expires`. Returns its id.
+    pub async fn add_announcement(&self, at: i64, text: &str, expires: i64) -> anyhow::Result<i64> {
+        Ok(sqlx::query_scalar(
+            "INSERT INTO announcements (at, text, expires) VALUES (?, ?, ?) RETURNING id",
+        )
+        .bind(at)
+        .bind(text)
+        .bind(expires)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// Announcements after `after` that have not expired, oldest first.
+    pub async fn announcements_after(
+        &self,
+        after: i64,
+        now: i64,
+    ) -> anyhow::Result<Vec<(i64, i64, String)>> {
+        Ok(sqlx::query_as(
+            "SELECT id, at, text FROM announcements WHERE id > ? AND expires > ? ORDER BY id",
+        )
+        .bind(after)
+        .bind(now)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// The newest announcement's id, 0 for none.
+    pub async fn last_announcement_id(&self) -> anyhow::Result<i64> {
+        Ok(
+            sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM announcements")
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    /// The newest announcement an account was given.
+    pub async fn seen_announcement(&self, user_id: i64) -> anyhow::Result<i64> {
+        Ok(
+            sqlx::query_scalar("SELECT last_announcement FROM users WHERE id = ?")
+                .bind(user_id)
+                .fetch_optional(&self.pool)
+                .await?
+                .unwrap_or(0),
+        )
+    }
+
+    pub async fn set_seen_announcement(&self, user_id: i64, id: i64) -> anyhow::Result<()> {
+        sqlx::query("UPDATE users SET last_announcement = MAX(last_announcement, ?) WHERE id = ?")
+            .bind(id)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Deletes announcements that have expired.
+    pub async fn sweep_announcements(&self, now: i64) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM announcements WHERE expires <= ?")
+            .bind(now)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keep(text_days: u32, text_count: u32, voice_hours: u32, voice_count: u32) -> Retention {
+        Retention {
+            text_days,
+            text_count,
+            voice_hours,
+            voice_count,
+        }
+    }
+
+    #[tokio::test]
+    async fn history_is_numbered_filtered_and_pruned() {
+        let db = Db::open_in_memory().await.unwrap();
+        let now = 1_000_000;
+        for i in 0..5 {
+            let seq = db
+                .store_text("r", 1, now - 10 + i, &[i as u8])
+                .await
+                .unwrap();
+            assert_eq!(seq, i as u64 + 1);
+        }
+        let turn = db
+            .store_turn(NewTurn {
+                room: "r",
+                poster: 2,
+                at: now,
+                note: b"note",
+                frames: &[vec![1, 2], vec![], vec![3]],
+                epoch: 7,
+                millis: 1500,
+            })
+            .await
+            .unwrap();
+        assert_eq!(turn.seq, 6, "one sequence for text and voice");
+        assert_eq!(db.last_seq("r").await.unwrap(), 6);
+
+        let all = Window::text(Retention::ANY, now);
+        let (got, more) = db.history("r", 0, 3, all).await.unwrap();
+        assert_eq!(got.iter().map(|m| m.seq).collect::<Vec<_>>(), [1, 2, 3]);
+        assert!(more);
+        let (got, more) = db.history("r", 3, 3, all).await.unwrap();
+        assert_eq!(got.iter().map(|m| m.seq).collect::<Vec<_>>(), [4, 5]);
+        assert!(!more);
+        // A person who keeps only the newest two is given only those.
+        let two = Window::text(keep(30, 2, 0, 0), now);
+        let (got, _) = db.history("r", 0, 10, two).await.unwrap();
+        assert_eq!(got.iter().map(|m| m.seq).collect::<Vec<_>>(), [4, 5]);
+        // Nothing for someone who keeps none.
+        let (got, _) = db
+            .history("r", 0, 10, Window::text(Retention::NONE, now))
+            .await
+            .unwrap();
+        assert!(got.is_empty());
+
+        let voice = Window::voice(Retention::ANY, now);
+        assert_eq!(
+            db.missed("r", 0, 10, voice).await.unwrap(),
+            std::slice::from_ref(&turn)
+        );
+        let stored = db.turn("r", 6, voice).await.unwrap().unwrap();
+        assert_eq!(stored.frames, [vec![1, 2], vec![], vec![3]]);
+        assert_eq!(
+            (stored.epoch, stored.note.as_slice()),
+            (7, b"note".as_slice())
+        );
+        assert!(
+            db.turn("r", 5, voice).await.unwrap().is_none(),
+            "text is not a turn"
+        );
+        assert!(
+            db.turn("r", 6, Window::voice(Retention::NONE, now))
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Pruning to three texts and no voice.
+        db.prune_room("r", keep(30, 3, 0, 0), now).await.unwrap();
+        let (got, _) = db.history("r", 0, 10, all).await.unwrap();
+        assert_eq!(got.iter().map(|m| m.seq).collect::<Vec<_>>(), [3, 4, 5]);
+        assert!(db.missed("r", 0, 10, voice).await.unwrap().is_empty());
+        // The sequence goes on after deletions.
+        assert_eq!(db.store_text("r", 1, now, b"x").await.unwrap(), 7);
+
+        assert_eq!(db.poster("r", 7).await.unwrap(), Some(Some(1)));
+        assert!(db.remove_item("r", 7).await.unwrap());
+        assert_eq!(db.poster("r", 7).await.unwrap(), None);
+        assert_eq!(db.purge_room("r").await.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_lowest_setting_holds_and_voice_has_a_cap() {
+        let db = Db::open_in_memory().await.unwrap();
+        let kim = db.create_user("kim", "password1").await.unwrap().id;
+        let bo = db.create_user("bo", "password1").await.unwrap().id;
+        assert_eq!(db.room_retention("r").await.unwrap(), None);
+        db.set_room_retention("r", kim, keep(7, 100, 24, 50))
+            .await
+            .unwrap();
+        db.set_room_retention("r", bo, keep(30, 10, 0, 50))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.room_retention("r").await.unwrap(),
+            Some(keep(7, 10, 0, 50))
+        );
+
+        assert_eq!(db.keep(kim).await.unwrap(), Retention::ANY);
+        db.set_keep(kim, keep(1, 2, 3, 4)).await.unwrap();
+        assert_eq!(db.keep(kim).await.unwrap(), keep(1, 2, 3, 4));
+
+        for at in 0..4 {
+            db.store_turn(NewTurn {
+                room: "r",
+                poster: kim,
+                at,
+                note: b"n",
+                frames: &[vec![0; 96]],
+                epoch: 0,
+                millis: 600,
+            })
+            .await
+            .unwrap();
+        }
+        db.cap_voice(250).await.unwrap();
+        let left = db
+            .missed("r", 0, 10, Window::voice(Retention::ANY, 10))
+            .await
+            .unwrap();
+        assert_eq!(
+            left.iter().map(|t| t.seq).collect::<Vec<_>>(),
+            [3, 4],
+            "oldest go first"
+        );
+    }
+
+    #[tokio::test]
+    async fn announcements_wait_for_who_missed_them() {
+        let db = Db::open_in_memory().await.unwrap();
+        let kim = db.create_user("kim", "password1").await.unwrap().id;
+        let one = db.add_announcement(10, "one", 100).await.unwrap();
+        let two = db.add_announcement(20, "two", 50).await.unwrap();
+        assert_eq!(db.seen_announcement(kim).await.unwrap(), 0);
+        let waiting = db.announcements_after(0, 40).await.unwrap();
+        assert_eq!(waiting.len(), 2);
+        db.set_seen_announcement(kim, one).await.unwrap();
+        assert_eq!(db.announcements_after(one, 40).await.unwrap()[0].0, two);
+        // Expired ones are not given, and are swept.
+        assert!(db.announcements_after(one, 60).await.unwrap().is_empty());
+        db.sweep_announcements(60).await.unwrap();
+        assert_eq!(db.last_announcement_id().await.unwrap(), one);
+        db.set_seen_announcement(kim, 0).await.unwrap();
+        assert_eq!(
+            db.seen_announcement(kim).await.unwrap(),
+            one,
+            "never goes back"
+        );
+    }
+}

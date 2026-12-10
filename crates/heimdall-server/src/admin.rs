@@ -100,6 +100,19 @@ async fn run(
                 .map_err(internal)?;
             format!("Enabled {}.", account.username)
         }
+        AdminRequest::Announce { text } => {
+            crate::history::announce(state, &text).await?;
+            "Announcement sent.".to_string()
+        }
+        AdminRequest::SetMotd { motd } => {
+            let cleared = motd.as_deref().is_none_or(|m| m.trim().is_empty());
+            crate::history::set_motd(state, motd.as_deref()).await?;
+            if cleared {
+                "The message of the day is cleared.".to_string()
+            } else {
+                "The message of the day is set.".to_string()
+            }
+        }
     }))
 }
 

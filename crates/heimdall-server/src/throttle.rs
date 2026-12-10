@@ -29,6 +29,20 @@ const DELIVERY_BURST: u32 = 100;
 const WATCHES_PER_HOUR: u32 = 600;
 const WATCH_BURST: u32 = 600;
 
+/// Text messages one account may send per minute.
+pub(crate) const MESSAGES_PER_MINUTE: u32 = 30;
+
+/// One nudge per connection this often.
+const NUDGE_EVERY: Duration = Duration::from_secs(5);
+
+/// One nudge to a whole channel this often.
+const CHANNEL_NUDGE_EVERY: Duration = Duration::from_secs(60);
+
+/// History, missed-voice and turn requests one account may make per
+/// minute, after a burst: catching up on many conversations at once.
+const HISTORY_PER_MINUTE: u32 = 120;
+const HISTORY_BURST: u32 = 600;
+
 /// Failed logins one username may have in [`FAILURE_WINDOW`] before more
 /// tries are refused until the window ends, whoever makes them.
 pub(crate) const MAX_LOGIN_FAILURES: u32 = 10;
@@ -43,6 +57,10 @@ pub(crate) struct Throttle {
     delivery_pairs: DefaultKeyedRateLimiter<(i64, String)>,
     deliveries: DefaultKeyedRateLimiter<i64>,
     watches: DefaultKeyedRateLimiter<i64>,
+    messages: DefaultKeyedRateLimiter<i64>,
+    nudges: DefaultKeyedRateLimiter<u64>,
+    channel_nudges: DefaultKeyedRateLimiter<String>,
+    history: DefaultKeyedRateLimiter<i64>,
     /// Lowercased username to its failures and when the first of them was.
     failures: Mutex<HashMap<String, (u32, Instant)>>,
 }
@@ -60,6 +78,14 @@ impl Default for Throttle {
             ),
             watches: RateLimiter::keyed(
                 Quota::per_hour(nz(WATCHES_PER_HOUR)).allow_burst(nz(WATCH_BURST)),
+            ),
+            messages: RateLimiter::keyed(Quota::per_minute(nz(MESSAGES_PER_MINUTE))),
+            nudges: RateLimiter::keyed(Quota::with_period(NUDGE_EVERY).expect("not zero")),
+            channel_nudges: RateLimiter::keyed(
+                Quota::with_period(CHANNEL_NUDGE_EVERY).expect("not zero"),
+            ),
+            history: RateLimiter::keyed(
+                Quota::per_minute(nz(HISTORY_PER_MINUTE)).allow_burst(nz(HISTORY_BURST)),
             ),
             failures: Mutex::new(HashMap::new()),
         }
@@ -84,6 +110,24 @@ impl Throttle {
     /// Whether account `user_id` may set another push watch now.
     pub(crate) fn watch(&self, user_id: i64) -> bool {
         self.watches.check_key(&user_id).is_ok()
+    }
+
+    /// Whether account `user_id` may send another text message now.
+    pub(crate) fn message(&self, user_id: i64) -> bool {
+        self.messages.check_key(&user_id).is_ok()
+    }
+
+    /// Whether room connection `conn` may nudge now, and, for a channel,
+    /// whether the channel may be nudged.
+    pub(crate) fn nudge(&self, conn: u64, channel: Option<&str>) -> bool {
+        // The connection first: a refusal there must not use up the channel's.
+        self.nudges.check_key(&conn).is_ok()
+            && channel.is_none_or(|room| self.channel_nudges.check_key(&room.to_string()).is_ok())
+    }
+
+    /// Whether account `user_id` may ask for more stored history now.
+    pub(crate) fn history(&self, user_id: i64) -> bool {
+        self.history.check_key(&user_id).is_ok()
     }
 
     /// Whether `username` has failed to log in too often lately for
@@ -118,6 +162,10 @@ impl Throttle {
         self.delivery_pairs.retain_recent();
         self.deliveries.retain_recent();
         self.watches.retain_recent();
+        self.messages.retain_recent();
+        self.nudges.retain_recent();
+        self.channel_nudges.retain_recent();
+        self.history.retain_recent();
         self.failures
             .lock()
             .retain(|_, (_, since)| since.elapsed() < FAILURE_WINDOW);

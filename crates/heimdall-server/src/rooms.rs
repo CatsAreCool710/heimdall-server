@@ -13,14 +13,16 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use heimdall_proto::{
-    AudioDown, AudioUp, ECHO_STREAM, MAX_GROUP_MESSAGE, MAX_NOTE, RoomCommit, RoomEvent,
-    RoomRequest, ServerMessage, room_id, valid_room, verify_room_proof,
+    AudioDown, AudioUp, ECHO_STREAM, MAX_GROUP_MESSAGE, MAX_HISTORY_BATCH, MAX_MESSAGE, MAX_NOTE,
+    Retention, RoomCommit, RoomEvent, RoomRequest, ServerMessage, room_id, valid_room,
+    verify_room_proof,
 };
 
 use heimdall_proto::moderation::ChannelState;
 
 use crate::AppState;
-use crate::db::MAX_FETCH_COMMITS;
+use crate::db::{MAX_FETCH_COMMITS, Window};
+use crate::history::{self, Recording};
 use crate::hub::{OutTx, Outbound};
 
 pub type RoomConnId = u64;
@@ -57,6 +59,8 @@ struct RoomConn {
     tx: OutTx,
     /// Whose it is: the account's address.
     account: String,
+    /// The account's id, for what it stores.
+    user_id: i64,
     /// Room id to this connection's number in it.
     rooms: HashMap<String, u32>,
     /// The auth keys rooms were opened with, for creating them.
@@ -80,6 +84,11 @@ struct LiveRoom {
     admin_key: Option<Vec<u8>>,
     /// The longest turn its admins set, if shorter than the server's.
     talk_limit: Option<Duration>,
+    /// How much of its history is kept: the server's setting and the
+    /// conversation's together.
+    retention: Retention,
+    /// The turn being recorded for those who miss it, if voice is kept.
+    recording: Option<Recording>,
 }
 
 /// Live state of all room connections.
@@ -89,6 +98,8 @@ pub struct Rooms {
     next_stream: u32,
     conns: HashMap<RoomConnId, RoomConn>,
     rooms: HashMap<String, LiveRoom>,
+    /// Where finished recordings go to be stored.
+    recorder: Option<tokio::sync::mpsc::UnboundedSender<Recording>>,
 }
 
 fn send_to(tx: &OutTx, event: &RoomEvent) {
@@ -104,13 +115,19 @@ fn wrap(event: &RoomEvent) -> String {
 }
 
 impl Rooms {
-    pub fn connect(&mut self, tx: OutTx, account: String) -> RoomConnId {
+    /// Sends finished recordings of turns to `recorder`, to be stored.
+    pub fn set_recorder(&mut self, recorder: tokio::sync::mpsc::UnboundedSender<Recording>) {
+        self.recorder = Some(recorder);
+    }
+
+    pub fn connect(&mut self, tx: OutTx, account: String, user_id: i64) -> RoomConnId {
         self.next_conn += 1;
         self.conns.insert(
             self.next_conn,
             RoomConn {
                 tx,
                 account,
+                user_id,
                 rooms: HashMap::new(),
                 keys: HashMap::new(),
                 talk: None,
@@ -362,8 +379,54 @@ impl Rooms {
         self.rooms.get(room)?.admin_key.clone()
     }
 
+    /// How much of an open room's history is kept.
+    pub fn retention(&self, room: &str) -> Option<Retention> {
+        Some(self.rooms.get(room)?.retention)
+    }
+
+    /// Sets how much of a room's history is kept, and tells the room if
+    /// that changed. `quiet`: as a room is opened, nothing has changed.
+    pub fn set_retention(&mut self, room: &str, retention: Retention, quiet: bool) {
+        let Some(live) = self.rooms.get_mut(room) else {
+            return;
+        };
+        if live.retention == retention {
+            return;
+        }
+        if quiet {
+            live.retention = retention;
+            return;
+        }
+        live.retention = retention;
+        if !retention.keeps_voice() {
+            live.recording = None;
+        }
+        self.broadcast(
+            room,
+            None,
+            &RoomEvent::RetentionChanged {
+                room: room.to_string(),
+                retention,
+            },
+        );
+    }
+
+    /// Whose account a connection is.
+    pub fn user_id(&self, conn: RoomConnId) -> Option<i64> {
+        Some(self.conns.get(&conn)?.user_id)
+    }
+
+    /// Connection `conn`'s number in the room, if it has it open.
+    pub fn sub(&self, conn: RoomConnId, room: &str) -> Option<u32> {
+        self.conns.get(&conn)?.rooms.get(room).copied()
+    }
+
     pub fn broadcast_all(&self, room: &str, event: &RoomEvent) {
         self.broadcast(room, None, event);
+    }
+
+    pub fn broadcast_except(&self, room: &str, except: RoomConnId, event: &RoomEvent) {
+        self.broadcast(room, Some(except), event);
     }
 
     /// Puts connection number `sub` out of `room`. False if there is none.
@@ -383,12 +446,15 @@ impl Rooms {
 
     /// `takeover`: a channel admin asks, and takes the floor from whoever
     /// has it.
+    /// `epoch`: the room's group epoch now, stored with the recording of
+    /// the turn, if voice is kept.
     pub fn talk_start(
         &mut self,
         conn: RoomConnId,
         room: &str,
         note: Vec<u8>,
         takeover: bool,
+        epoch: Option<u64>,
     ) -> Option<HashSet<String>> {
         let c = self.conns.get(&conn)?;
         let Some(from) = c.rooms.get(room).copied() else {
@@ -448,6 +514,15 @@ impl Rooms {
         self.next_stream = self.next_stream.wrapping_add(1) & !ECHO_STREAM;
         let stream = self.next_stream;
         live.talker = Some((conn, stream, note.clone()));
+        live.recording = match epoch {
+            Some(epoch) if live.retention.keeps_voice() => Some(Recording::new(
+                room,
+                self.conns.get(&conn)?.user_id,
+                note.clone(),
+                epoch,
+            )),
+            _ => None,
+        };
         let listening: HashSet<String> = live.watching.values().cloned().collect();
         self.conns.get_mut(&conn)?.talk = Some((room.to_string(), stream, Instant::now()));
         self.send(
@@ -480,6 +555,12 @@ impl Rooms {
             && live.talker.as_ref().is_some_and(|(c, _, _)| *c == conn)
         {
             live.talker = None;
+            // Kept unless it was a stray key press.
+            if let Some(recording) = live.recording.take().filter(Recording::worth_keeping)
+                && let Some(recorder) = &self.recorder
+            {
+                let _ = recorder.send(recording);
+            }
         }
         let event = RoomEvent::TalkEnded {
             room: room.clone(),
@@ -492,7 +573,7 @@ impl Rooms {
         }
     }
 
-    pub fn audio(&self, conn: RoomConnId, bytes: &[u8]) {
+    pub fn audio(&mut self, conn: RoomConnId, bytes: &[u8]) {
         let Ok(up) = AudioUp::decode(bytes) else {
             return;
         };
@@ -500,9 +581,12 @@ impl Rooms {
         let Some((room, stream, _)) = self.conns.get(&conn).and_then(|c| c.talk.as_ref()) else {
             return;
         };
-        let Some(live) = self.rooms.get(room) else {
+        let Some(live) = self.rooms.get_mut(room) else {
             return;
         };
+        if let Some(recording) = &mut live.recording {
+            recording.add(&up.payload);
+        }
         let frame = AudioDown {
             stream: *stream,
             seq: up.seq,
@@ -764,15 +848,20 @@ async fn handle_inner(
                     return Ok(());
                 }
             }
+            let is_channel = found.is_some();
             let channel = found.and_then(|(_, s)| s);
             let (admin_key, limit) = channel_rules(&room, &channel);
             let talk_limit = effective_limit(state, limit);
+            let retention =
+                history::retention(state, &room, is_channel.then_some(&channel)).await?;
+            let last = db.last_seq(&room).await?;
             let opened = {
                 let mut rooms = state.rooms.lock();
                 let most = state.config.limits.rooms_per_connection;
                 let opened = rooms.open(conn, &room, auth_key, watch, most);
                 if opened.is_some() {
                     rooms.set_channel(&room, admin_key, limit);
+                    rooms.set_retention(&room, retention, true);
                 }
                 opened
             };
@@ -784,6 +873,8 @@ async fn handle_inner(
                     others,
                     talk_limit,
                     channel,
+                    retention,
+                    last,
                 }),
                 None => send(RoomEvent::Error {
                     message: "too many rooms open".into(),
@@ -938,7 +1029,22 @@ async fn handle_inner(
                 });
                 return Ok(());
             }
-            let listening = state.rooms.lock().talk_start(conn, &room, note, takeover);
+            // The group's epoch now goes with a recording of the turn,
+            // for devices to find its keys when they play it later.
+            let keeps_voice = state
+                .rooms
+                .lock()
+                .retention(&room)
+                .is_some_and(Retention::keeps_voice);
+            let epoch = if keeps_voice {
+                db.room(&room).await?.map(|(_, epoch, _)| epoch)
+            } else {
+                None
+            };
+            let listening = state
+                .rooms
+                .lock()
+                .talk_start(conn, &room, note, takeover, epoch);
             if let Some(listening) = listening {
                 tokio::spawn(crate::push::talk(state.clone(), room, listening));
             }
@@ -1115,8 +1221,202 @@ async fn handle_inner(
                 db.unwatch(&room, &watch).await?;
             }
         }
+        RoomRequest::Nudge { room, data, admin } => {
+            if !open(&room) {
+                return Ok(send(RoomEvent::Error {
+                    message: "open the room first".into(),
+                }));
+            }
+            if data.len() > MAX_NOTE {
+                return Ok(send(RoomEvent::Error {
+                    message: "that note is too large".into(),
+                }));
+            }
+            // A whole channel only by its admins.
+            let channel = is_channel_room(db, &room).await?;
+            if channel && !admin.is_some_and(|sig| is_admin(state, challenge, &room, "nudge", &sig))
+            {
+                return Ok(send(RoomEvent::Error {
+                    message: "only a channel's admins can nudge it".into(),
+                }));
+            }
+            if !state.throttle.nudge(conn, channel.then_some(room.as_str())) {
+                return Ok(send(RoomEvent::Error {
+                    message: "you nudged a moment ago; wait a little".into(),
+                }));
+            }
+            let rooms = state.rooms.lock();
+            let Some(from) = rooms.sub(conn, &room) else {
+                return Ok(());
+            };
+            rooms.broadcast_except(
+                &room,
+                conn,
+                &RoomEvent::Nudged {
+                    room: room.clone(),
+                    from,
+                    data,
+                },
+            );
+        }
+        RoomRequest::Message { room, data } => {
+            if !open(&room) {
+                return Ok(send(RoomEvent::Error {
+                    message: "open the room first".into(),
+                }));
+            }
+            if data.len() > MAX_MESSAGE {
+                return Ok(send(RoomEvent::Error {
+                    message: "that message is too long".into(),
+                }));
+            }
+            if !state.throttle.message(user_id) {
+                return Ok(send(RoomEvent::Error {
+                    message: "you are sending messages too fast; wait a minute".into(),
+                }));
+            }
+            let at = history::now();
+            let retention = state
+                .rooms
+                .lock()
+                .retention(&room)
+                .unwrap_or(Retention::NONE);
+            let seq = if retention.keeps_text() {
+                let seq = db.store_text(&room, user_id, at, &data).await?;
+                db.prune_room(&room, retention, at).await?;
+                seq
+            } else {
+                0
+            };
+            // The sender too: it learns the number its message got.
+            state.rooms.lock().broadcast_all(
+                &room,
+                &RoomEvent::Message {
+                    room: room.clone(),
+                    seq,
+                    at,
+                    data,
+                },
+            );
+        }
+        RoomRequest::History { room, after, limit } => {
+            let Some(window) = person_window(state, conn, user_id, &room, false).await? else {
+                return Ok(());
+            };
+            let limit = limit.clamp(1, MAX_HISTORY_BATCH);
+            let (messages, more) = db.history(&room, after, limit, window).await?;
+            send(RoomEvent::History {
+                room,
+                messages,
+                more,
+            });
+        }
+        RoomRequest::Missed { room, after } => {
+            let Some(window) = person_window(state, conn, user_id, &room, true).await? else {
+                return Ok(());
+            };
+            let turns = db.missed(&room, after, MAX_HISTORY_BATCH, window).await?;
+            send(RoomEvent::Missed { room, turns });
+        }
+        RoomRequest::FetchTurn { room, seq } => {
+            let Some(window) = person_window(state, conn, user_id, &room, true).await? else {
+                return Ok(());
+            };
+            match db.turn(&room, seq, window).await? {
+                Some(turn) => send(RoomEvent::Turn {
+                    room,
+                    seq,
+                    at: turn.at,
+                    epoch: turn.epoch,
+                    note: turn.note,
+                    frames: turn.frames,
+                }),
+                // Deleted meanwhile: the device stops showing it.
+                None => send(RoomEvent::Removed { room, seq }),
+            }
+        }
+        RoomRequest::Remove { room, seq, admin } => {
+            if !open(&room) {
+                return Ok(send(RoomEvent::Error {
+                    message: "open the room first".into(),
+                }));
+            }
+            let by_admin = admin.is_some_and(|sig| {
+                is_admin(state, challenge, &room, &format!("remove {seq}"), &sig)
+            });
+            match db.poster(&room, seq).await? {
+                None => return Ok(send(RoomEvent::Removed { room, seq })),
+                Some(poster) if by_admin || poster == Some(user_id) => {}
+                Some(_) => {
+                    return Ok(send(RoomEvent::Error {
+                        message: "only its sender or a channel admin can remove that".into(),
+                    }));
+                }
+            }
+            if db.remove_item(&room, seq).await? {
+                state.rooms.lock().broadcast_all(
+                    &room,
+                    &RoomEvent::Removed {
+                        room: room.clone(),
+                        seq,
+                    },
+                );
+            }
+        }
+        RoomRequest::SetRetention { room, retention } => {
+            if !open(&room) {
+                return Ok(send(RoomEvent::Error {
+                    message: "open the room first".into(),
+                }));
+            }
+            if is_channel_room(db, &room).await? {
+                return Ok(send(RoomEvent::Error {
+                    message: "a channel's history is set in its rules, by its admins".into(),
+                }));
+            }
+            db.set_room_retention(&room, user_id, retention).await?;
+            let now = history::retention(state, &room, None).await?;
+            db.prune_room(&room, now, history::now()).await?;
+            state.rooms.lock().set_retention(&room, now, false);
+        }
     }
     Ok(())
+}
+
+/// What of a room's stored history this connection may be given: the
+/// room's setting lowered by the person's own, for text or for voice.
+/// `None` (and the connection told) if it may not ask now.
+async fn person_window(
+    state: &AppState,
+    conn: RoomConnId,
+    user_id: i64,
+    room: &str,
+    voice: bool,
+) -> anyhow::Result<Option<Window>> {
+    let send = |event: RoomEvent| state.rooms.lock().send(conn, &event);
+    let retention = {
+        let rooms = state.rooms.lock();
+        rooms.retention(room).filter(|_| rooms.is_open(conn, room))
+    };
+    let Some(retention) = retention else {
+        send(RoomEvent::Error {
+            message: "open the room first".into(),
+        });
+        return Ok(None);
+    };
+    if !state.throttle.history(user_id) {
+        send(RoomEvent::Error {
+            message: "too many history requests; wait a minute".into(),
+        });
+        return Ok(None);
+    }
+    let keep = history::person(retention, state.db.keep(user_id).await?);
+    let now = history::now();
+    Ok(Some(if voice {
+        Window::voice(keep, now)
+    } else {
+        Window::text(keep, now)
+    }))
 }
 
 /// Whether `room` is the room of a channel in the directory.
@@ -1127,7 +1427,10 @@ async fn is_channel_room(db: &crate::Db, room: &str) -> anyhow::Result<bool> {
 /// A channel's rules as the server holds them. It trusts the oldest admin
 /// key it kept: it checked every handover itself as it came
 /// ([`ChannelState::hand_over`]), so the chain from there is its own.
-fn server_rules(c: &ChannelState, room: &str) -> Option<heimdall_proto::moderation::Policy> {
+pub(crate) fn server_rules(
+    c: &ChannelState,
+    room: &str,
+) -> Option<heimdall_proto::moderation::Policy> {
     let trusted = c
         .handovers
         .first()
@@ -1177,8 +1480,13 @@ fn is_admin(
 fn channel_changed(state: &AppState, room: &str, channel: ChannelState) {
     let (admin_key, limit) = channel_rules(room, &Some(channel.clone()));
     let talk_limit = effective_limit(state, limit);
+    let retention = state
+        .config
+        .history
+        .min(history::channel_retention(room, Some(&channel)));
     let mut rooms = state.rooms.lock();
     rooms.set_channel(room, admin_key, limit);
+    rooms.set_retention(room, retention, false);
     rooms.broadcast_all(
         room,
         &RoomEvent::ChannelChanged {

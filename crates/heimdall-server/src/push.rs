@@ -117,13 +117,10 @@ impl Push {
         auth: &str,
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
         check_endpoint(endpoint, self.allow_local)?;
-        let p256dh = URL_SAFE_NO_PAD
-            .decode(p256dh.trim_end_matches('='))
-            .map_err(|_| "bad p256dh key".to_string())?;
+        let p256dh =
+            heimdall_proto::from_b64(p256dh).ok_or_else(|| "bad p256dh key".to_string())?;
         p256::PublicKey::from_sec1_bytes(&p256dh).map_err(|_| "bad p256dh key".to_string())?;
-        let auth = URL_SAFE_NO_PAD
-            .decode(auth.trim_end_matches('='))
-            .map_err(|_| "bad auth secret".to_string())?;
+        let auth = heimdall_proto::from_b64(auth).ok_or_else(|| "bad auth secret".to_string())?;
         if auth.len() != 16 {
             return Err("the auth secret must be 16 bytes".into());
         }

@@ -161,7 +161,7 @@ async fn self_made(
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    hex::encode(bytes)
 }
 
 /// Starts listening (UDP). Returns what clients need to know.

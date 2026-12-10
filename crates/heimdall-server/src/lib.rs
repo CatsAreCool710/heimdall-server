@@ -10,6 +10,7 @@
 mod admin;
 pub mod config;
 pub mod db;
+pub mod history;
 pub mod hub;
 pub mod logging;
 mod oauth;
@@ -129,6 +130,14 @@ pub struct Config {
     /// What depends on the server's size. Its send queue sizes are the
     /// two budgets above.
     pub limits: config::LimitsSection,
+    /// The most history the server keeps ([`config::HistorySection`]).
+    pub history: heimdall_proto::Retention,
+    /// Bytes all stored voice may take.
+    pub voice_total: u64,
+    /// Days announcements wait for those who were not logged in.
+    pub announcement_days: u32,
+    /// The message of the day from the config.
+    pub motd: Option<String>,
 }
 
 /// Where and how to take QUIC connections.
@@ -160,6 +169,10 @@ impl Default for Config {
             write_timeout: WRITE_TIMEOUT,
             session_check: SESSION_CHECK,
             limits: config::LimitsSection::default(),
+            history: config::HistorySection::default().retention(),
+            voice_total: config::HistorySection::default().voice_total_mb << 20,
+            announcement_days: config::AnnouncementsSection::default().keep_days,
+            motd: None,
         }
     }
 }
@@ -232,6 +245,8 @@ pub async fn serve(listener: TcpListener, config: Config, db: Db) -> anyhow::Res
         quic: Arc::default(),
         send_budget: hub::SendBudget::new(config.total_send_budget),
     };
+    history::start_recorder(&state);
+    history::start_sweeper(&state);
     if let Some(q) = state.config.quic.clone() {
         // Without QUIC, clients still get in over the WebSocket.
         match quic::start(state.clone(), &q).await {
@@ -369,18 +384,18 @@ async fn well_known(State(state): State<AppState>, headers: HeaderMap) -> impl I
 /// Where the web pages and the API are: the WebSocket's host, over HTTP(S).
 pub(crate) fn web_base(config: &Config, headers: &HeaderMap) -> String {
     let ws = websocket_url(config, headers);
-    let base = match ws.split_once("://") {
-        Some(("ws", rest)) => format!("http://{rest}"),
-        Some((_, rest)) => format!("https://{rest}"),
-        None => ws.clone(),
+    let Ok(mut url) = url::Url::parse(&ws) else {
+        return ws;
     };
-    match base
-        .find('/')
-        .and_then(|i| base[i + 2..].find('/').map(|j| i + 2 + j))
-    {
-        Some(path) => base[..path].to_string(),
-        None => base,
+    let scheme = if url.scheme() == "ws" {
+        "http"
+    } else {
+        "https"
+    };
+    if url.set_scheme(scheme).is_err() {
+        return ws;
     }
+    url.origin().ascii_serialization()
 }
 
 /// Where clients connect: `websocket_url` from the config, or else the
@@ -606,7 +621,11 @@ pub(crate) async fn run_session(
     let challenge = heimdall_proto::keys::random_challenge();
     let room_conn = {
         let mut rooms = state.rooms.lock();
-        let room_conn = rooms.connect(tx.clone(), address_key(&name, &state.config.domain));
+        let room_conn = rooms.connect(
+            tx.clone(),
+            address_key(&name, &state.config.domain),
+            user_id,
+        );
         rooms.send(
             room_conn,
             &RoomEvent::Ready {
@@ -771,7 +790,8 @@ fn app_may(msg: &ClientMessage) -> bool {
         | ClientMessage::InboxAck { .. }
         | ClientMessage::LinkStart { .. }
         | ClientMessage::LinkFetch
-        | ClientMessage::LinkAnswer { .. } => false,
+        | ClientMessage::LinkAnswer { .. }
+        | ClientMessage::SetKeep { .. } => false,
     }
 }
 
@@ -817,6 +837,14 @@ async fn handle_inner(
         // Handled by the connection loop, which keeps the room budget.
         ClientMessage::Room { .. } => {}
         ClientMessage::EchoStart => state.hub.lock().echo_start(conn),
+        ClientMessage::SetKeep { keep } => {
+            db.set_keep(user_id, keep).await?;
+            // The person's other devices show it too.
+            state
+                .hub
+                .lock()
+                .send_account(user_id, None, &ServerMessage::Keep { keep });
+        }
         ClientMessage::EchoEnd => {
             if let Some(playback) = state.hub.lock().echo_end(conn, None) {
                 spawn_echo(playback);
@@ -1217,6 +1245,9 @@ async fn login(state: &AppState, first: ClientMessage, tx: &OutTx, addr: &str) -
             state.db.identity(account.id).await?,
             state.db.device_certs(account.id).await?,
             state.db.inbox(account.id).await?,
+            history::current_motd(state).await?,
+            state.db.keep(account.id).await?,
+            history::waiting_announcements(state, account.id).await?,
         ))
     };
     // The token just issued, if this login is refused after all: it would
@@ -1229,7 +1260,7 @@ async fn login(state: &AppState, first: ClientMessage, tx: &OutTx, addr: &str) -
             tracing::error!("revoking an unused device token: {e:#}");
         }
     };
-    let (identity, devices, inbox) = match loaded.await {
+    let (identity, devices, inbox, motd, keep, announcements) = match loaded.await {
         Ok(found) => found,
         Err(e) => {
             tracing::error!("loading an account: {e:#}");
@@ -1302,7 +1333,18 @@ async fn login(state: &AppState, first: ClientMessage, tx: &OutTx, addr: &str) -
         push_key: state.push.as_ref().map(|p| p.public_key().to_string()),
         identity,
         devices,
+        motd,
+        history: state.config.history,
+        keep,
     }];
+    let last_announcement = announcements
+        .iter()
+        .filter_map(|a| match a {
+            ServerMessage::Announcement { id, .. } => Some(*id),
+            _ => None,
+        })
+        .max();
+    welcome.extend(announcements);
     if !inbox.is_empty() {
         welcome.push(ServerMessage::Inbox { items: inbox });
     }
@@ -1322,6 +1364,12 @@ async fn login(state: &AppState, first: ClientMessage, tx: &OutTx, addr: &str) -
                 .into(),
         );
         return None;
+    }
+
+    if let Some(id) = last_announcement
+        && let Err(e) = state.db.set_seen_announcement(account.id, id).await
+    {
+        tracing::error!("noting announcements given: {e:#}");
     }
 
     // Only the person's own Heimdall apps are devices: another app cannot

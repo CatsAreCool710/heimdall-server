@@ -26,6 +26,61 @@ pub struct FileConfig {
     pub logging: LoggingSection,
     #[serde(default)]
     pub limits: LimitsSection,
+    #[serde(default)]
+    pub history: HistorySection,
+    #[serde(default)]
+    pub announcements: AnnouncementsSection,
+}
+
+/// How much of conversations' history the server keeps, at most: sealed
+/// text messages and voice turns it cannot open. Conversations and people
+/// can only lower it. Zero keeps none: the server is live only.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct HistorySection {
+    pub text_days: u32,
+    pub text_per_conversation: u32,
+    pub voice_hours: u32,
+    pub voice_per_conversation: u32,
+    /// Megabytes all stored voice may take; the oldest turns go first.
+    pub voice_total_mb: u64,
+}
+
+impl Default for HistorySection {
+    fn default() -> Self {
+        HistorySection {
+            text_days: 30,
+            text_per_conversation: 10_000,
+            voice_hours: 24,
+            voice_per_conversation: 50,
+            voice_total_mb: 1024,
+        }
+    }
+}
+
+impl HistorySection {
+    pub fn retention(&self) -> heimdall_proto::Retention {
+        heimdall_proto::Retention {
+            text_days: self.text_days,
+            text_count: self.text_per_conversation,
+            voice_hours: self.voice_hours,
+            voice_count: self.voice_per_conversation,
+        }
+    }
+}
+
+/// Announcements from the server's admins to every user.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AnnouncementsSection {
+    /// Days an announcement waits for those who were not logged in.
+    pub keep_days: u32,
+}
+
+impl Default for AnnouncementsSection {
+    fn default() -> Self {
+        AnnouncementsSection { keep_days: 7 }
+    }
 }
 
 /// What depends on the server's size. The defaults suit a few thousand
@@ -138,6 +193,15 @@ pub struct ServerSection {
     /// users addressed as `kim@example.org`.
     #[serde(default)]
     pub websocket_url: Option<String>,
+    /// The message of the day, sent at login: what the server is for, its
+    /// rules, who runs it. Admins can change it while the server runs,
+    /// which overrides this until `heimdall-server motd --reset`.
+    #[serde(default)]
+    pub motd: Option<String>,
+    /// The message of the day from a file, for a longer one. Relative to
+    /// the config file.
+    #[serde(default)]
+    pub motd_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -323,6 +387,17 @@ impl FileConfig {
                 *path = base.join(&*path);
             }
         }
+        if let Some(file) = &config.server.motd_file {
+            let file = if file.is_relative() {
+                base.join(file)
+            } else {
+                file.clone()
+            };
+            let text = std::fs::read_to_string(&file)
+                .with_context(|| format!("reading server.motd_file {}", file.display()))?;
+            config.server.motd = Some(text.trim().to_string());
+            config.server.motd_file = Some(file);
+        }
         if config.database.path.is_relative() {
             config.database.path = base.join(&config.database.path);
         }
@@ -359,6 +434,20 @@ impl FileConfig {
         tracing_subscriber::EnvFilter::try_new(&config.logging.level)
             .map_err(|e| anyhow::anyhow!("logging.level: {e}"))?;
         config.limits.check()?;
+        if config.server.motd.is_some() && config.server.motd_file.is_some() {
+            bail!("server.motd and server.motd_file: set one or the other");
+        }
+        if let Some(motd) = &config.server.motd
+            && motd.chars().count() > heimdall_proto::MAX_ANNOUNCEMENT_CHARS
+        {
+            bail!(
+                "server.motd is longer than {} characters",
+                heimdall_proto::MAX_ANNOUNCEMENT_CHARS
+            );
+        }
+        if config.announcements.keep_days == 0 || config.announcements.keep_days > 365 {
+            bail!("announcements.keep_days must be between 1 and 365");
+        }
         Ok(config)
     }
 
@@ -383,6 +472,10 @@ impl FileConfig {
             write_timeout: crate::WRITE_TIMEOUT,
             session_check: crate::SESSION_CHECK,
             limits: self.limits.clone(),
+            history: self.history.retention(),
+            voice_total: self.history.voice_total_mb.saturating_mul(1 << 20),
+            announcement_days: self.announcements.keep_days,
+            motd: self.server.motd.clone().filter(|m| !m.trim().is_empty()),
         }
     }
 }
@@ -407,6 +500,12 @@ bind = "127.0.0.1:{port}"
 # heimdall.{domain}. Left out, it is wss:// plus whichever host answered.
 # websocket_url = "wss://heimdall.{domain}/ws"
 
+# The message of the day, sent at login: what the server is for, its
+# rules, who runs it. Or motd_file for a longer one. Admins can change it
+# from the web admin page while the server runs.
+# motd = "Welcome to {domain}. Be kind."
+# motd_file = "motd.txt"
+
 [database]
 # SQLite file. A relative path is relative to this config file.
 path = "heimdall.db"
@@ -422,6 +521,22 @@ max_seconds = {max}
 enabled = true
 # How push services can contact you, sent with each push.
 # contact = "mailto:admin@{domain}"
+
+[history]
+# Text messages and voice turns the server keeps for those who were away.
+# They are sealed on the devices: the server keeps the bytes for a while
+# but cannot read or play them. These are the most it keeps; channels and
+# people can choose less. Zero keeps none: the server is live only.
+text_days = 30
+text_per_conversation = 10000
+voice_hours = 24
+voice_per_conversation = 50
+# Megabytes all stored voice may take; the oldest turns go first.
+voice_total_mb = 1024
+
+[announcements]
+# Days an announcement from the admins waits for those not logged in.
+keep_days = 7
 
 [logging]
 # A level (error, warn, info, debug, trace) or a filter such as

@@ -39,7 +39,9 @@ oxide-auth = "0.6.1"
 oxide-auth-async = "0.2.1"
 oxide-auth-axum = "0.6.0"
 async-trait = "0.1"
-chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "alloc"] }
+hex = "0.4.3"
+ipnet = "2.12.0"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
 rcgen = "0.14.12"

@@ -73,8 +73,9 @@ impl Limits {
 fn site_key(addr: &str) -> Option<String> {
     match addr.trim().parse::<std::net::IpAddr>() {
         Ok(std::net::IpAddr::V6(v6)) if v6.to_ipv4_mapped().is_none() => {
-            let s = v6.segments();
-            Some(format!("{:x}:{:x}:{:x}::/48", s[0], s[1], s[2]))
+            ipnet::Ipv6Net::new(v6, 48)
+                .ok()
+                .map(|net| net.trunc().to_string())
         }
         _ => None,
     }
@@ -252,23 +253,9 @@ pub(crate) fn forbidden() -> Response {
 
 /// Unix time as a plain UTC date and time.
 fn when(ts: i64) -> String {
-    let days = ts.div_euclid(86_400);
-    let secs = ts.rem_euclid(86_400);
-    // Days to civil date (Howard Hinnant's algorithm).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!(
-        "{y}-{m:02}-{d:02} {:02}:{:02} UTC",
-        secs / 3600,
-        secs % 3600 / 60
-    )
+    chrono::DateTime::from_timestamp(ts, 0)
+        .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
+        .unwrap_or_default()
 }
 
 // --- request checks -------------------------------------------------------
@@ -977,6 +964,8 @@ struct AdminForm {
     name: String,
     #[serde(default)]
     mode: String,
+    #[serde(default)]
+    text: String,
 }
 
 async fn admin_action(
@@ -1005,6 +994,10 @@ async fn admin_action(
         "reject" => AdminRequest::Reject { name },
         "disable" => AdminRequest::Disable { name },
         "enable" => AdminRequest::Enable { name },
+        "announce" => AdminRequest::Announce { text: form.text },
+        "motd" => AdminRequest::SetMotd {
+            motd: Some(form.text).filter(|t| !t.trim().is_empty()),
+        },
         _ => return admin_view(&state, &s, Flash::Problem("Unknown action.".into())).await,
     };
     let f = match admin::apply(&state, s.account.id, request).await {
@@ -1019,10 +1012,11 @@ async fn admin_action(
 }
 
 async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
-    let (mode, pending, accounts) = match tokio::try_join!(
+    let (mode, pending, accounts, motd) = match tokio::try_join!(
         state.db.signup_mode(),
         state.db.pending_signups(),
-        state.db.account_list()
+        state.db.account_list(),
+        crate::history::current_motd(state)
     ) {
         Ok(all) => all,
         Err(e) => return internal(e),
@@ -1055,6 +1049,28 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
                         input type="radio" id={ "mode-" (value) } name="mode" value=(value) checked[mode.as_str() == value];
                         label for={ "mode-" (value) } { (label) }
                     }
+                }
+                button type="submit" { "Save" }
+            }
+
+            h2 { "Announce" }
+            p { "An announcement goes to every user: now to those logged in, and to the others when they next log in, for " (state.config.announcement_days) " days. It comes from the server, so it is not end-to-end encrypted." }
+            form method="post" action="/admin" {
+                (csrf_field(s))
+                input type="hidden" name="action" value="announce";
+                label for="announce-text" { "Announcement" }
+                textarea id="announce-text" name="text" rows="4" maxlength=(heimdall_proto::MAX_ANNOUNCEMENT_CHARS) required {}
+                button type="submit" { "Send to everyone" }
+            }
+
+            h2 { "Message of the day" }
+            p { "Sent at login: what this server is for, its rules, who runs it. The apps read it when it changes. Leave it empty for none." }
+            form method="post" action="/admin" {
+                (csrf_field(s))
+                input type="hidden" name="action" value="motd";
+                label for="motd-text" { "Message of the day" }
+                textarea id="motd-text" name="text" rows="6" maxlength=(heimdall_proto::MAX_ANNOUNCEMENT_CHARS) {
+                    (motd.unwrap_or_default())
                 }
                 button type="submit" { "Save" }
             }

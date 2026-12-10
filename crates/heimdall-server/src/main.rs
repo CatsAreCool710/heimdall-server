@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 use heimdall_proto::SignupMode;
 use heimdall_server::config::{self, FileConfig};
 use heimdall_server::db::{AuthError, Db, NewAccount};
-use heimdall_server::{SERVER_NAME, logging, serve};
+use heimdall_server::{SERVER_NAME, history, logging, serve};
 
 /// The config file when neither `--config` nor `HEIMDALL_CONFIG` names one.
 /// Packages set `HEIMDALL_DEFAULT_CONFIG` at build time, such as
@@ -58,6 +58,31 @@ enum Command {
     /// Sign-ups: whether they are allowed, and the requests waiting.
     #[command(subcommand)]
     Signups(SignupsCommand),
+    /// Send an announcement to every user: now to those logged in, at their
+    /// next login to the others. It comes from the server, not end-to-end
+    /// encrypted.
+    Announce { text: String },
+    /// Show or set the message of the day, sent at login.
+    Motd {
+        /// The new message of the day.
+        text: Option<String>,
+        /// Clear it: no message of the day.
+        #[arg(long, conflicts_with_all = ["text", "reset"])]
+        clear: bool,
+        /// Go back to the one in the config file.
+        #[arg(long, conflicts_with = "text")]
+        reset: bool,
+    },
+    /// Stored conversations, which the server keeps sealed and cannot read.
+    #[command(subcommand)]
+    Room(RoomCommand),
+}
+
+#[derive(Subcommand)]
+enum RoomCommand {
+    /// Delete everything a conversation has stored (its text messages and
+    /// voice turns), by room id. For a channel, use `channel purge`.
+    Purge { room: String },
 }
 
 #[derive(Subcommand)]
@@ -135,6 +160,9 @@ enum ChannelCommand {
     /// that was broken or taken over. Members join the new one the next
     /// time they connect.
     Reset { name: String },
+    /// Delete everything a channel's conversation has stored: its text
+    /// messages and voice turns.
+    Purge { name: String },
 }
 
 #[tokio::main]
@@ -155,6 +183,44 @@ async fn main() -> anyhow::Result<()> {
         Command::Signups(cmd) => {
             logging::init_for_commands();
             signups_command(cmd, &open_db(&args.config).await?).await
+        }
+        Command::Announce { text } => {
+            logging::init_for_commands();
+            let keep_days = FileConfig::load(&args.config)?.announcements.keep_days;
+            let db = open_db(&args.config).await?;
+            history::store_announcement(&db, &text, keep_days).await?;
+            println!(
+                "Announced. Users logged in hear it within a minute; the others when they log in in the next {keep_days} days."
+            );
+            Ok(())
+        }
+        Command::Motd { text, clear, reset } => {
+            logging::init_for_commands();
+            let config = FileConfig::load(&args.config)?;
+            let db = open_db(&args.config).await?;
+            if reset {
+                history::reset_motd(&db).await?;
+            } else if clear {
+                history::store_motd(&db, "").await?;
+            } else if let Some(text) = text {
+                history::store_motd(&db, &text).await?;
+            }
+            let motd = match db.setting("motd").await? {
+                Some(set) => Some(set).filter(|m| !m.is_empty()),
+                None => config.server.motd.clone(),
+            };
+            match motd {
+                Some(motd) => println!("The message of the day:\n{motd}"),
+                None => println!("There is no message of the day."),
+            }
+            Ok(())
+        }
+        Command::Room(RoomCommand::Purge { room }) => {
+            logging::init_for_commands();
+            let db = open_db(&args.config).await?;
+            let gone = db.purge_room(room.trim()).await?;
+            println!("Deleted {gone} stored items.");
+            Ok(())
         }
     }
 }
@@ -369,6 +435,11 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
             } else {
                 println!("{} had no conversation yet.", name.trim());
             }
+        }
+        ChannelCommand::Purge { name } => {
+            let room = heimdall_proto::channel_room_id(&name, domain);
+            let gone = db.purge_room(&room).await?;
+            println!("Deleted {gone} stored items from {}.", name.trim());
         }
         ChannelCommand::Delete { name } => {
             if db.delete_channel(&name).await? {

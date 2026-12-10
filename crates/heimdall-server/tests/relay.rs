@@ -2472,3 +2472,366 @@ async fn the_server_wide_send_budget_closes_the_fullest_queue() {
     })
     .await;
 }
+
+// --- messages, nudges, stored history --------------------------------------
+
+/// Kim and Sam in a contact conversation whose group exists.
+async fn two_in_a_room(server: &Server) -> (Person, Person, RoomKey) {
+    let mut kim = connect(&server.url, "Kim").await;
+    let mut sam = connect(&server.url, "Sam").await;
+    let key = RoomKey::random();
+    kim.open(&key).await;
+    send_room(
+        &mut kim.ws,
+        RoomRequest::Create {
+            room: key.id(),
+            group_info: b"group info".to_vec(),
+            closable: true,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::Accepted { .. }
+    ));
+    sam.open(&key).await;
+    recv_room(&mut kim.ws).await; // Sam joined
+    (kim, sam, key)
+}
+
+#[tokio::test]
+async fn nudges_reach_contacts_and_channels_only_from_admins() {
+    let server = start().await;
+    let (mut kim, mut sam, key) = two_in_a_room(&server).await;
+    send_room(
+        &mut kim.ws,
+        RoomRequest::Nudge {
+            room: key.id(),
+            data: b"sealed nudge".to_vec(),
+            admin: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_room(&mut sam.ws).await,
+        RoomEvent::Nudged { data, .. } if data == b"sealed nudge"
+    ));
+    quiet(&mut kim.ws).await;
+    // Again at once: too soon.
+    send_room(
+        &mut kim.ws,
+        RoomRequest::Nudge {
+            room: key.id(),
+            data: vec![],
+            admin: None,
+        },
+    )
+    .await;
+    assert!(
+        matches!(recv_room(&mut kim.ws).await, RoomEvent::Error { message } if message.contains("wait"))
+    );
+    quiet(&mut sam.ws).await;
+
+    // A channel: only with its admin key.
+    let admin = ChannelAdmin::generate();
+    send_room(
+        &mut kim.ws,
+        RoomRequest::ChannelCreate {
+            name: "Hiking".into(),
+            admin_key: Some(admin.public()),
+        },
+    )
+    .await;
+    recv_room(&mut kim.ws).await;
+    let channel = RoomKey::for_channel("Hiking", "example.org");
+    let room = channel.id();
+    let mut ana = connect(&server.url, "Ana").await;
+    ana.open(&channel).await;
+    sam.open(&channel).await;
+    recv_room(&mut ana.ws).await; // Sam joined
+    send_room(
+        &mut sam.ws,
+        RoomRequest::Nudge {
+            room: room.clone(),
+            data: vec![1],
+            admin: None,
+        },
+    )
+    .await;
+    assert!(
+        matches!(recv_room(&mut sam.ws).await, RoomEvent::Error { message } if message.contains("admins"))
+    );
+    send_room(
+        &mut sam.ws,
+        RoomRequest::Nudge {
+            room: room.clone(),
+            data: vec![2],
+            admin: Some(admin.sign_action(&sam.challenge, &room, "nudge")),
+        },
+    )
+    .await;
+    assert!(matches!(recv_room(&mut ana.ws).await, RoomEvent::Nudged { data, .. } if data == [2]));
+}
+
+#[tokio::test]
+async fn messages_are_stored_numbered_and_removed() {
+    let server = start().await;
+    let (mut kim, mut sam, key) = two_in_a_room(&server).await;
+    let room = key.id();
+    for text in [b"one".as_slice(), b"two"] {
+        send_room(
+            &mut kim.ws,
+            RoomRequest::Message {
+                room: room.clone(),
+                data: text.to_vec(),
+            },
+        )
+        .await;
+    }
+    for (seq, text) in [(1, b"one".as_slice()), (2, b"two")] {
+        for ws in [&mut kim.ws, &mut sam.ws] {
+            match recv_room(ws).await {
+                RoomEvent::Message { seq: got, data, .. } => {
+                    assert_eq!((got, data.as_slice()), (seq, text));
+                }
+                other => panic!("expected a message, got {other:?}"),
+            }
+        }
+    }
+    // Ana joins later and catches up; nothing past what was asked.
+    let mut ana = connect(&server.url, "Ana").await;
+    ana.open(&key).await;
+    send_room(
+        &mut ana.ws,
+        RoomRequest::History {
+            room: room.clone(),
+            after: 1,
+            limit: 10,
+        },
+    )
+    .await;
+    match recv_room(&mut ana.ws).await {
+        RoomEvent::History { messages, more, .. } => {
+            assert_eq!(messages.len(), 1);
+            assert_eq!(
+                (messages[0].seq, messages[0].data.as_slice()),
+                (2, b"two".as_slice())
+            );
+            assert!(!more);
+        }
+        other => panic!("expected history, got {other:?}"),
+    }
+    // Only the sender removes their own.
+    send_room(
+        &mut sam.ws,
+        RoomRequest::Remove {
+            room: room.clone(),
+            seq: 1,
+            admin: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        wait_room(&mut sam.ws, |e| !matches!(e, RoomEvent::Joined { .. })).await,
+        RoomEvent::Error { .. }
+    ));
+    send_room(
+        &mut kim.ws,
+        RoomRequest::Remove {
+            room: room.clone(),
+            seq: 1,
+            admin: None,
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_room(&mut sam.ws).await,
+        RoomEvent::Removed {
+            room: room.clone(),
+            seq: 1
+        }
+    );
+
+    // Sam keeps no text: nothing is stored from then on, for anyone.
+    send_room(
+        &mut sam.ws,
+        RoomRequest::SetRetention {
+            room: room.clone(),
+            retention: heimdall_proto::Retention {
+                text_days: 0,
+                ..heimdall_proto::Retention::ANY
+            },
+        },
+    )
+    .await;
+    assert!(matches!(
+        wait_room(&mut kim.ws, |e| matches!(e, RoomEvent::RetentionChanged { .. })).await,
+        RoomEvent::RetentionChanged { retention, .. } if !retention.keeps_text()
+    ));
+    send_room(
+        &mut kim.ws,
+        RoomRequest::Message {
+            room: room.clone(),
+            data: b"live only".to_vec(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        wait_room(&mut sam.ws, |e| matches!(e, RoomEvent::Message { .. })).await,
+        RoomEvent::Message { seq: 0, .. }
+    ));
+    send_room(
+        &mut ana.ws,
+        RoomRequest::History {
+            room,
+            after: 0,
+            limit: 10,
+        },
+    )
+    .await;
+    assert!(matches!(
+        wait_room(&mut ana.ws, |e| matches!(e, RoomEvent::History { .. })).await,
+        RoomEvent::History { messages, .. } if messages.is_empty()
+    ));
+}
+
+/// The next room event `pick` matches, skipping others.
+async fn wait_room(ws: &mut Ws, pick: impl Fn(&RoomEvent) -> bool) -> RoomEvent {
+    loop {
+        let event = recv_room(ws).await;
+        if pick(&event) {
+            return event;
+        }
+    }
+}
+
+#[tokio::test]
+async fn turns_are_recorded_for_those_who_miss_them() {
+    let server = start().await;
+    let (mut kim, mut sam, key) = two_in_a_room(&server).await;
+    let room = key.id();
+    kim.talk_start(&key, b"sealed talk note").await;
+    send_frames(&mut kim.ws, 3, 9).await;
+    for _ in 0..3 {
+        recv_audio(&mut sam.ws).await;
+    }
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    send_room(&mut kim.ws, RoomRequest::TalkEnd).await;
+    let turn = match wait_room(&mut sam.ws, |e| matches!(e, RoomEvent::TurnStored { .. })).await {
+        RoomEvent::TurnStored { turn, .. } => turn,
+        _ => unreachable!(),
+    };
+    assert!(turn.millis >= 500);
+    wait_room(&mut kim.ws, |e| matches!(e, RoomEvent::TurnStored { .. })).await;
+
+    // A stray key press is not kept.
+    kim.talk_start(&key, b"oops").await;
+    send_frames(&mut kim.ws, 1, 1).await;
+    send_room(&mut kim.ws, RoomRequest::TalkEnd).await;
+
+    let mut ana = connect(&server.url, "Ana").await;
+    ana.open(&key).await;
+    send_room(
+        &mut ana.ws,
+        RoomRequest::Missed {
+            room: room.clone(),
+            after: 0,
+        },
+    )
+    .await;
+    match recv_room(&mut ana.ws).await {
+        RoomEvent::Missed { turns, .. } => assert_eq!(turns, std::slice::from_ref(&turn)),
+        other => panic!("expected missed turns, got {other:?}"),
+    }
+    send_room(
+        &mut ana.ws,
+        RoomRequest::FetchTurn {
+            room: room.clone(),
+            seq: turn.seq,
+        },
+    )
+    .await;
+    match recv_room(&mut ana.ws).await {
+        RoomEvent::Turn {
+            note,
+            frames,
+            epoch,
+            ..
+        } => {
+            assert_eq!(note, b"sealed talk note");
+            assert_eq!(frames, vec![vec![9u8; 20]; 3]);
+            assert_eq!(epoch, 0);
+        }
+        other => panic!("expected the turn, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn announcements_and_the_message_of_the_day_reach_everyone() {
+    let server = start_with(Config {
+        domain: "example.org".into(),
+        motd: Some("Be kind.".into()),
+        ..Config::default()
+    })
+    .await;
+    let (_, welcome) = login_as(&server.url, "Sam", "sam-device").await;
+    assert!(matches!(welcome, ServerMessage::Welcome { motd: Some(m), .. } if m == "Be kind."));
+    server.db.set_admin("Kim", true).await.unwrap();
+    let mut kim = login(&server.url, "Kim").await;
+    let mut sam = login(&server.url, "Sam").await;
+    send(
+        &mut kim,
+        ClientMessage::Admin(AdminRequest::Announce {
+            text: "Maintenance tonight.".into(),
+        }),
+    )
+    .await;
+    let got = wait_for(&mut sam, |m| match m {
+        ServerMessage::Announcement { text, .. } => Some(text),
+        _ => None,
+    })
+    .await;
+    assert_eq!(got, "Maintenance tonight.");
+
+    // Ana was away: she gets it at login, once.
+    let (mut ana, _) = login_as(&server.url, "Ana", "ana-device").await;
+    let got = wait_for(&mut ana, |m| match m {
+        ServerMessage::Announcement { text, .. } => Some(text),
+        _ => None,
+    })
+    .await;
+    assert_eq!(got, "Maintenance tonight.");
+    drop(ana);
+    let (mut ana, _) = login_as(&server.url, "Ana", "ana-device").await;
+    while ana.pull(Duration::from_millis(250)).await {}
+    assert!(
+        !ana.account
+            .iter()
+            .any(|m| matches!(m, ServerMessage::Announcement { .. })),
+        "only once"
+    );
+
+    send(
+        &mut kim,
+        ClientMessage::Admin(AdminRequest::SetMotd {
+            motd: Some("New rules.".into()),
+        }),
+    )
+    .await;
+    let got = wait_for(&mut sam, |m| match m {
+        ServerMessage::Motd { motd } => Some(motd),
+        _ => None,
+    })
+    .await;
+    assert_eq!(got.as_deref(), Some("New rules."));
+    // Not admins: refused.
+    send(
+        &mut sam,
+        ClientMessage::Admin(AdminRequest::Announce { text: "hi".into() }),
+    )
+    .await;
+    assert!(matches!(
+        recv_event(&mut sam).await,
+        ServerMessage::Error { .. }
+    ));
+}
