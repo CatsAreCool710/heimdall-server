@@ -184,7 +184,7 @@ impl Rooms {
         let Some(live) = self.rooms.get(room) else {
             return;
         };
-        let rules = channel.rules();
+        let rules = channel.rules_for(room);
         let out: Vec<RoomConnId> = live
             .subs
             .values()
@@ -707,13 +707,14 @@ async fn handle_inner(
             let found = db.channel_by_room(&room).await?;
             if let Some((_, channel)) = &found {
                 let account = state.rooms.lock().account(conn);
-                if channel.as_ref().is_some_and(|c| !c.allows(&account)) {
+                let rules = channel.as_ref().and_then(|c| c.rules_for(&room));
+                if rules.is_some_and(|r| !r.allows(&account)) {
                     send(RoomEvent::Banned { room });
                     return Ok(());
                 }
             }
             let channel = found.and_then(|(_, s)| s);
-            let (admin_key, limit) = channel_rules(&channel);
+            let (admin_key, limit) = channel_rules(&room, &channel);
             let talk_limit = effective_limit(state, limit);
             let opened = {
                 let mut rooms = state.rooms.lock();
@@ -946,7 +947,7 @@ async fn handle_inner(
             if rules.version <= version {
                 // Another admin got there first: send what the channel has
                 // now, for the change to be made again on top of it.
-                let (_, limit) = channel_rules(&Some(current.clone()));
+                let (_, limit) = channel_rules(&room, &Some(current.clone()));
                 send(RoomEvent::RulesOutdated {
                     room: room.clone(),
                     state: current,
@@ -1061,13 +1062,16 @@ async fn is_channel_room(db: &crate::Db, room: &str) -> anyhow::Result<bool> {
 }
 
 /// The admin key and the admins' longest turn in a channel's state.
-fn channel_rules(channel: &Option<ChannelState>) -> (Option<Vec<u8>>, Option<Duration>) {
+fn channel_rules(
+    room: &str,
+    channel: &Option<ChannelState>,
+) -> (Option<Vec<u8>>, Option<Duration>) {
     let Some(c) = channel else {
         return (None, None);
     };
     // Rules signed before an admin key handover still hold.
     let limit = c
-        .rules()
+        .rules_for(room)
         .filter(|p| p.talk_limit > 0)
         .map(|p| Duration::from_secs(p.talk_limit.into()));
     (c.admin_key.clone(), limit)
@@ -1097,7 +1101,7 @@ fn is_admin(
 
 /// Takes a channel's new state into use and tells the room.
 fn channel_changed(state: &AppState, room: &str, channel: ChannelState) {
-    let (admin_key, limit) = channel_rules(&Some(channel.clone()));
+    let (admin_key, limit) = channel_rules(room, &Some(channel.clone()));
     let talk_limit = effective_limit(state, limit);
     let mut rooms = state.rooms.lock();
     rooms.set_channel(room, admin_key, limit);
