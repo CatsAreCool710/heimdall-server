@@ -15,7 +15,9 @@
 //! Everything said is end-to-end encrypted inside this anyway.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+
+use parking_lot::RwLock;
 use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
@@ -62,7 +64,7 @@ struct Current(RwLock<Arc<CertifiedKey>>);
 
 impl ResolvesServerCert for Current {
     fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        Some(self.0.read().unwrap().clone())
+        Some(self.0.read().clone())
     }
 }
 
@@ -99,7 +101,7 @@ fn watch_files(current: Arc<Current>, cert: PathBuf, key: PathBuf, provider: Arc
             }
             match load_files(&cert, &key, &provider) {
                 Ok(fresh) => {
-                    *current.0.write().unwrap() = Arc::new(fresh);
+                    *current.0.write() = Arc::new(fresh);
                     seen = now;
                     tracing::info!("loaded the renewed QUIC certificate");
                 }

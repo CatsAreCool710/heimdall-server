@@ -13,9 +13,9 @@
 //! it is told: only `https` endpoints on public addresses are used, checked
 //! again when the name is resolved, and redirects are not followed.
 
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -108,7 +108,7 @@ impl Push {
 
     /// Whether `to` was woken too recently to be woken again.
     fn cooling_down(&self, to: &PushTo) -> bool {
-        let mut recent = self.recent.lock().unwrap();
+        let mut recent = self.recent.lock();
         let now = Instant::now();
         recent.retain(|_, at| now.duration_since(*at) < COOLDOWN);
         let key = to.clone();

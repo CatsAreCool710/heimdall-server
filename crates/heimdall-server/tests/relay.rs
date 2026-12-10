@@ -333,6 +333,46 @@ fn token_login(token: &str, device: Option<&str>) -> ClientMessage {
     }
 }
 
+/// Many logins at the same moment: no more than the limit get in, however
+/// they interleave.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_connection_limit_holds_under_simultaneous_logins() {
+    const LIMIT: usize = 20;
+    let server = start().await;
+    let kim = server.db.find_user("Kim").await.unwrap().unwrap();
+    let mut tokens = Vec::new();
+    for _ in 0..LIMIT + 6 {
+        // Saved logins: password logins are rate limited per address.
+        let token = server
+            .db
+            .issue_token(kim.id, TokenKind::Device, "a device")
+            .await
+            .unwrap();
+        tokens.push(token);
+    }
+    let tries: Vec<_> = tokens
+        .into_iter()
+        .map(|token| {
+            let url = server.url.clone();
+            tokio::spawn(async move { first_reply(&url, token_login(&token, None)).await })
+        })
+        .collect();
+    let mut kept = Vec::new();
+    let mut welcomed = 0;
+    for t in tries {
+        let (ws, reply) = t.await.unwrap();
+        match reply {
+            ServerMessage::Welcome { .. } => welcomed += 1,
+            ServerMessage::Error { message } => {
+                assert!(message.contains("connections"), "{message}")
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        kept.push(ws);
+    }
+    assert_eq!(welcomed, LIMIT);
+}
+
 #[tokio::test]
 async fn sign_ups_waiting_for_approval_cannot_log_in() {
     let server = start().await;

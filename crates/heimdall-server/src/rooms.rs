@@ -541,7 +541,7 @@ impl Rooms {
 }
 
 fn reject(state: &AppState, conn: RoomConnId, room: String, reason: &str) {
-    state.rooms.lock().unwrap().send(
+    state.rooms.lock().send(
         conn,
         &RoomEvent::Rejected {
             room,
@@ -560,7 +560,7 @@ pub(crate) async fn handle(
 ) {
     if let Err(e) = handle_inner(state, conn, challenge, request).await {
         tracing::error!("room request: {e:#}");
-        state.rooms.lock().unwrap().send(
+        state.rooms.lock().send(
             conn,
             &RoomEvent::Error {
                 message: "server error".into(),
@@ -578,8 +578,8 @@ async fn handle_inner(
     request: RoomRequest,
 ) -> anyhow::Result<()> {
     let db = &state.db;
-    let send = |event: RoomEvent| state.rooms.lock().unwrap().send(conn, &event);
-    let open = |room: &str| state.rooms.lock().unwrap().is_open(conn, room);
+    let send = |event: RoomEvent| state.rooms.lock().send(conn, &event);
+    let open = |room: &str| state.rooms.lock().is_open(conn, room);
     match request {
         RoomRequest::Directory { name } => {
             let name = match state.config.local_name(&name) {
@@ -654,9 +654,9 @@ async fn handle_inner(
             match db.deliver(&name, &data).await? {
                 Some((user_id, item)) => {
                     send(RoomEvent::Delivered { to });
-                    let online = !state.hub.lock().unwrap().conns_of_id(user_id).is_empty();
+                    let online = !state.hub.lock().conns_of_id(user_id).is_empty();
                     let msg = heimdall_proto::ServerMessage::Inbox { items: vec![item] };
-                    state.hub.lock().unwrap().send_account(user_id, None, &msg);
+                    state.hub.lock().send_account(user_id, None, &msg);
                     if !online {
                         tokio::spawn(crate::push::inbox(state.clone(), user_id));
                     }
@@ -699,7 +699,7 @@ async fn handle_inner(
             let _writing = state.channel_writes.lock().await;
             let found = db.channel_by_room(&room, &state.config.domain).await?;
             if let Some((_, channel)) = &found {
-                let account = state.rooms.lock().unwrap().account(conn);
+                let account = state.rooms.lock().account(conn);
                 if channel.as_ref().is_some_and(|c| !c.allows(&account)) {
                     send(RoomEvent::Banned { room });
                     return Ok(());
@@ -709,7 +709,7 @@ async fn handle_inner(
             let (admin_key, limit) = channel_rules(&channel);
             let talk_limit = effective_limit(state, limit);
             let opened = {
-                let mut rooms = state.rooms.lock().unwrap();
+                let mut rooms = state.rooms.lock();
                 let opened = rooms.open(conn, &room, auth_key, watch);
                 if opened.is_some() {
                     rooms.set_channel(&room, admin_key, limit);
@@ -730,7 +730,7 @@ async fn handle_inner(
                 }),
             }
         }
-        RoomRequest::Leave { room } => state.rooms.lock().unwrap().leave(conn, &room),
+        RoomRequest::Leave { room } => state.rooms.lock().leave(conn, &room),
         RoomRequest::Close { room } => {
             if !open(&room) {
                 send(RoomEvent::Error {
@@ -745,7 +745,7 @@ async fn handle_inner(
                 });
                 return Ok(());
             }
-            state.rooms.lock().unwrap().closed(&room);
+            state.rooms.lock().closed(&room);
         }
         RoomRequest::Fetch { room, from_epoch } => {
             if !open(&room) {
@@ -806,7 +806,7 @@ async fn handle_inner(
                 return Ok(());
             }
             // The auth key it was opened with was checked against the proof.
-            let Some(auth_key) = state.rooms.lock().unwrap().pending_key(conn, &room) else {
+            let Some(auth_key) = state.rooms.lock().pending_key(conn, &room) else {
                 reject(state, conn, room, "open the room again");
                 return Ok(());
             };
@@ -835,7 +835,7 @@ async fn handle_inner(
             }
             match db.commit_room(&room, epoch, &commit, &group_info).await? {
                 Some(new_epoch) => {
-                    let rooms = state.rooms.lock().unwrap();
+                    let rooms = state.rooms.lock();
                     // The sender hears first, so its next commit cannot overtake.
                     rooms.send(
                         conn,
@@ -856,7 +856,7 @@ async fn handle_inner(
                 });
                 return Ok(());
             }
-            state.rooms.lock().unwrap().post(conn, &room, to, data);
+            state.rooms.lock().post(conn, &room, to, data);
         }
         RoomRequest::TalkStart { room, note, admin } => {
             let takeover = admin.is_some_and(|sig| is_admin(state, challenge, &room, "talk", &sig));
@@ -866,16 +866,12 @@ async fn handle_inner(
                 });
                 return Ok(());
             }
-            let listening = state
-                .rooms
-                .lock()
-                .unwrap()
-                .talk_start(conn, &room, note, takeover);
+            let listening = state.rooms.lock().talk_start(conn, &room, note, takeover);
             if let Some(listening) = listening {
                 tokio::spawn(crate::push::talk(state.clone(), room, listening));
             }
         }
-        RoomRequest::TalkEnd => state.rooms.lock().unwrap().talk_end(conn, None),
+        RoomRequest::TalkEnd => state.rooms.lock().talk_end(conn, None),
         RoomRequest::Kick {
             room,
             sub,
@@ -893,7 +889,7 @@ async fn handle_inner(
                 });
                 return Ok(());
             }
-            state.rooms.lock().unwrap().kick(&room, sub);
+            state.rooms.lock().kick(&room, sub);
         }
         RoomRequest::SetPolicy { room, policy } => {
             if !open(&room) {
@@ -957,7 +953,7 @@ async fn handle_inner(
             db.set_channel_state(&name, &current).await?;
             let ruled = current.clone();
             channel_changed(state, &room, current);
-            state.rooms.lock().unwrap().rule_out(&room, &ruled);
+            state.rooms.lock().rule_out(&room, &ruled);
         }
         RoomRequest::SetAdminKey {
             room,
@@ -1092,7 +1088,7 @@ fn is_admin(
     action: &str,
     signature: &[u8],
 ) -> bool {
-    let Some(key) = state.rooms.lock().unwrap().admin_key(room) else {
+    let Some(key) = state.rooms.lock().admin_key(room) else {
         return false;
     };
     let message = heimdall_proto::keys::channel_admin_message(challenge, room, action);
@@ -1103,7 +1099,7 @@ fn is_admin(
 fn channel_changed(state: &AppState, room: &str, channel: ChannelState) {
     let (admin_key, limit) = channel_rules(&Some(channel.clone()));
     let talk_limit = effective_limit(state, limit);
-    let mut rooms = state.rooms.lock().unwrap();
+    let mut rooms = state.rooms.lock();
     rooms.set_channel(room, admin_key, limit);
     rooms.broadcast_all(
         room,

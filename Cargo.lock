@@ -1768,6 +1768,7 @@ dependencies = [
  "oxide-auth",
  "oxide-auth-async",
  "oxide-auth-axum",
+ "parking_lot",
  "qrcode",
  "quinn",
  "rcgen",

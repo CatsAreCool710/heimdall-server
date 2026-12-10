@@ -19,8 +19,12 @@ pub mod rooms;
 mod web;
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+
+// No lock poisoning: a panic in one connection must not take the hub
+// down for every other.
+use parking_lot::Mutex;
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -192,8 +196,8 @@ pub async fn serve(listener: TcpListener, config: Config, db: Db) -> anyhow::Res
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         loop {
             tick.tick().await;
-            sweeper_rooms.lock().unwrap().expire_talks(max_talk);
-            let playbacks = sweeper_hub.lock().unwrap().expire(max_talk);
+            sweeper_rooms.lock().expire_talks(max_talk);
+            let playbacks = sweeper_hub.lock().expire(max_talk);
             playbacks.into_iter().for_each(spawn_echo);
         }
     });
@@ -466,7 +470,7 @@ pub(crate) async fn run_session(
     // Conversations happen on this same connection.
     let challenge = heimdall_proto::keys::random_challenge();
     let room_conn = {
-        let mut rooms = state.rooms.lock().unwrap();
+        let mut rooms = state.rooms.lock();
         let room_conn = rooms.connect(tx.clone(), address_key(&name, &state.config.domain));
         rooms.send(
             room_conn,
@@ -492,7 +496,7 @@ pub(crate) async fn run_session(
                 break;
             }
         };
-        if !state.hub.lock().unwrap().is_online(conn) {
+        if !state.hub.lock().is_online(conn) {
             break; // the account was disabled
         }
         if let Inbound::Text(_) = &msg {
@@ -501,7 +505,7 @@ pub(crate) async fn run_session(
                 budget = (rooms::MESSAGES_PER_MINUTE, Instant::now());
             }
             if budget.0 == 0 {
-                state.hub.lock().unwrap().send(
+                state.hub.lock().send(
                     conn,
                     &ServerMessage::Error {
                         message: "slow down".into(),
@@ -527,7 +531,7 @@ pub(crate) async fn run_session(
                     };
                     handle_message(&state, &session, msg).await
                 }
-                Err(e) => state.hub.lock().unwrap().send(
+                Err(e) => state.hub.lock().send(
                     conn,
                     &ServerMessage::Error {
                         message: e.to_string(),
@@ -541,8 +545,8 @@ pub(crate) async fn run_session(
                 // Faster than anyone talks: dropped.
                 if frames.0 > 0 {
                     frames.0 -= 1;
-                    if !state.hub.lock().unwrap().audio(conn, &bytes) {
-                        state.rooms.lock().unwrap().audio(room_conn, &bytes);
+                    if !state.hub.lock().audio(conn, &bytes) {
+                        state.rooms.lock().audio(room_conn, &bytes);
                     }
                 }
             }
@@ -550,8 +554,8 @@ pub(crate) async fn run_session(
         }
     }
 
-    state.rooms.lock().unwrap().disconnect(room_conn);
-    state.hub.lock().unwrap().disconnect(conn);
+    state.rooms.lock().disconnect(room_conn);
+    state.hub.lock().disconnect(conn);
     tracing::info!(conn, user = %name, "disconnected");
     if writer_done {
         // We closed (a kick): let the client answer the close before the
@@ -601,7 +605,7 @@ pub(crate) struct Session<'a> {
 async fn handle_message(state: &AppState, session: &Session<'_>, msg: ClientMessage) {
     if let Err(e) = handle_inner(state, session, msg).await {
         tracing::error!("account request: {e:#}");
-        state.hub.lock().unwrap().send(
+        state.hub.lock().send(
             session.conn,
             &ServerMessage::Error {
                 message: "server error".into(),
@@ -626,16 +630,16 @@ async fn handle_inner(
         may_admin,
     } = *session;
     let db = &state.db;
-    let send = |msg: ServerMessage| state.hub.lock().unwrap().send(conn, &msg);
+    let send = |msg: ServerMessage| state.hub.lock().send(conn, &msg);
     let error = |message: &str| ServerMessage::Error {
         message: message.to_string(),
     };
     match msg {
         // Handled by the connection loop, which keeps the room budget.
         ClientMessage::Room { .. } => {}
-        ClientMessage::EchoStart => state.hub.lock().unwrap().echo_start(conn),
+        ClientMessage::EchoStart => state.hub.lock().echo_start(conn),
         ClientMessage::EchoEnd => {
-            if let Some(playback) = state.hub.lock().unwrap().echo_end(conn, None) {
+            if let Some(playback) = state.hub.lock().echo_end(conn, None) {
                 spawn_echo(playback);
             }
         }
@@ -673,13 +677,13 @@ async fn handle_inner(
                 // The other devices no longer have the keys: their logins
                 // go too, so a lost one cannot come back and start over.
                 db.revoke_tokens_except(user_id, device_token).await?;
-                state.hub.lock().unwrap().kick_others(
+                state.hub.lock().kick_others(
                     user_id,
                     conn,
                     "This account's keys were changed on another device. Log in again and link this device.",
                 );
             } else {
-                state.hub.lock().unwrap().send_account(
+                state.hub.lock().send_account(
                     user_id,
                     Some(conn),
                     &ServerMessage::IdentityChanged { identity },
@@ -727,7 +731,7 @@ async fn handle_inner(
             match db.put_vault(user_id, version, &data).await? {
                 Ok(version) => {
                     send(ServerMessage::VaultSaved { version });
-                    state.hub.lock().unwrap().send_account(
+                    state.hub.lock().send_account(
                         user_id,
                         Some(conn),
                         &ServerMessage::VaultChanged { version },
@@ -741,11 +745,11 @@ async fn handle_inner(
             if message.len() > 256 {
                 return Ok(send(error("that linking message is too large")));
             }
-            state.hub.lock().unwrap().link_start(conn, message);
+            state.hub.lock().link_start(conn, message);
         }
         ClientMessage::LinkFetch => {
             // The hub's lock must be let go before replying.
-            let waiting = state.hub.lock().unwrap().link_fetch(conn);
+            let waiting = state.hub.lock().link_fetch(conn);
             match waiting {
                 Some(message) => send(ServerMessage::LinkPending { message }),
                 None => send(error(
@@ -757,7 +761,7 @@ async fn handle_inner(
             if message.len() > 256 || sealed.len() > 256 {
                 return Ok(send(error("that linking answer is too large")));
             }
-            if !state.hub.lock().unwrap().link_answer(conn, message, sealed) {
+            if !state.hub.lock().link_answer(conn, message, sealed) {
                 send(error(
                     "the new device is no longer waiting; start again on it",
                 ));
@@ -783,11 +787,10 @@ async fn handle_inner(
             match device_token {
                 Some(id) => {
                     db.revoke_token(id).await?;
-                    state.hub.lock().unwrap().kick_device(
-                        user_id,
-                        id,
-                        "This device is logged out.",
-                    );
+                    state
+                        .hub
+                        .lock()
+                        .kick_device(user_id, id, "This device is logged out.");
                 }
                 None => send(ServerMessage::Notice {
                     message: "This device is logged out.".into(),
@@ -807,7 +810,6 @@ async fn send_devices(state: &AppState, user_id: i64) -> anyhow::Result<()> {
     state
         .hub
         .lock()
-        .unwrap()
         .send_account(user_id, None, &ServerMessage::Devices { devices });
     Ok(())
 }
@@ -1035,18 +1037,19 @@ async fn login(
         }
     };
 
-    let full = state.hub.lock().unwrap().conns_of_id(account.id).len() >= MAX_CONNECTIONS;
-    if full {
-        reject(format!(
-            "this account already has {MAX_CONNECTIONS} connections; close some first"
-        ));
-        return None;
-    }
     let may_admin = scopes.split_whitespace().any(|s| s == "admin");
     // An app without admin rights sees the account as a plain one.
     account.admin &= may_admin;
     let conn = {
-        let mut hub = state.hub.lock().unwrap();
+        let mut hub = state.hub.lock();
+        // Counted under the same lock as the login, so logins at the same
+        // moment cannot all slip under the limit.
+        if hub.conns_of_id(account.id).len() >= MAX_CONNECTIONS {
+            reject(format!(
+                "this account already has {MAX_CONNECTIONS} connections; close some first"
+            ));
+            return None;
+        }
         let conn = hub.login(
             tx.clone(),
             account.id,
@@ -1081,7 +1084,7 @@ async fn login(
         match admin::admin_state(state).await {
             Ok(msg) => {
                 let waiting = matches!(&msg, ServerMessage::AdminState { pending, .. } if !pending.is_empty());
-                let hub = state.hub.lock().unwrap();
+                let hub = state.hub.lock();
                 hub.send(conn, &msg);
                 if waiting {
                     hub.send(

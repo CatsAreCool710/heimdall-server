@@ -842,7 +842,7 @@ async fn change_password(
     };
     tracing::info!(user = %s.account.username, "changed password on the web");
     // The app's sessions end too, so a stolen login stops working at once.
-    state.hub.lock().unwrap().kick(
+    state.hub.lock().kick(
         &s.account.username,
         "your password was changed; log in again",
     );
@@ -873,7 +873,7 @@ async fn forget_device(
     };
     let f = match state.db.revoke_device(s.account.id, form.device).await {
         Ok(true) => {
-            state.hub.lock().unwrap().kick_device(
+            state.hub.lock().kick_device(
                 s.account.id,
                 form.device,
                 "This device was logged out from the account page.",
