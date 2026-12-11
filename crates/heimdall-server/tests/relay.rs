@@ -1074,7 +1074,7 @@ async fn owners_run_the_server_and_choose_its_admins() {
         }),
     )
     .await;
-    admin_refused(&mut kim.ws, "the longest turn can be").await;
+    admin_refused(&mut kim.ws, "the talk time limit can be").await;
     // The owner names the server: everyone hears, and new logins are
     // welcomed with it.
     send(
