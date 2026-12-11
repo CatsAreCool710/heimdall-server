@@ -167,6 +167,9 @@ pub struct Config {
     pub motd: Option<String>,
     /// Who may make server invitations, and for how long.
     pub invites: config::InvitesSection,
+    /// Who may make channels, how many and how big, and which everyone
+    /// joins: the first values, until the owners change them.
+    pub channels: heimdall_proto::ChannelRules,
     /// How long until it is back, as a stopping server tells the apps
     /// ([`RESTART_SECONDS`]).
     pub restart_seconds: u32,
@@ -212,6 +215,7 @@ impl Default for Config {
             announcement_days: config::AnnouncementsSection::default().keep_days,
             motd: None,
             invites: config::InvitesSection::default(),
+            channels: heimdall_proto::ChannelRules::default(),
             restart_seconds: RESTART_SECONDS,
             trusted_proxies: Vec::new(),
             proxy_header: config::ProxyHeader::default(),
@@ -514,7 +518,7 @@ pub async fn serve_until(
 /// Checks every logged-in connection against the database, for changes
 /// made where the running server could not see them (the command line):
 /// connections whose account is gone, disabled or has moved its auth
-/// generation on, or whose device token is gone, are ended; admin rights
+/// generation on, or whose device token is gone, are ended; staff roles
 /// given or taken are updated.
 async fn check_sessions(state: &AppState) -> anyhow::Result<()> {
     let sessions = state.hub.lock().sessions();
@@ -535,9 +539,8 @@ async fn check_sessions(state: &AppState) -> anyhow::Result<()> {
             Some(a) if !a.disabled && a.auth_generation == s.auth_generation => {
                 if s.device.is_some_and(|d| !live.contains(&d)) {
                     hub.kick_conn(s.conn, "This device was logged out.");
-                } else if (a.admin && s.may_admin, a.owner && s.may_admin) != (s.admin, s.owner)
-                {
-                    new_admins |= hub.set_admin(s.conn, a.admin, a.owner) && a.admin;
+                } else if a.role.filter(|_| s.may_admin) != s.role {
+                    new_admins |= hub.set_role(s.conn, a.role) && a.role.is_some();
                 }
             }
             _ => hub.kick_conn(
@@ -547,7 +550,7 @@ async fn check_sessions(state: &AppState) -> anyhow::Result<()> {
         }
         }
     }
-    // A new admin gets what admins see, as at login.
+    // New staff get what their role sees, as at login.
     if new_admins {
         admin::broadcast_state(state).await;
     }
@@ -978,7 +981,7 @@ pub(crate) async fn run_session(
         match msg {
             Inbound::Text(text) => match ClientMessage::from_json(&text) {
                 Ok(ClientMessage::Room { request }) => {
-                    rooms::handle(&state, room_conn, user_id, &challenge, request).await
+                    rooms::handle(&state, room_conn, user_id, may_admin, &challenge, request).await
                 }
                 Ok(msg) => {
                     let session = Session {
@@ -1092,6 +1095,7 @@ fn app_may(msg: &ClientMessage) -> bool {
         | ClientMessage::PushUnsubscribe
         | ClientMessage::EchoStart
         | ClientMessage::EchoEnd
+        | ClientMessage::Report { .. }
         | ClientMessage::Room { .. } => true,
         // Needs the admin scope as well, checked on its own.
         ClientMessage::Admin(_) => true,
@@ -1411,12 +1415,31 @@ async fn handle_inner(
             "this app was not given admin rights when you approved it",
         )),
         ClientMessage::Admin(request) => match admin::apply(state, user_id, request).await {
-            Ok(Some(message)) => {
+            Ok(admin::Answer::Done(message)) => {
                 send(ServerMessage::Notice { message });
-                // Every admin online, this one included, gets the new state.
+                // All staff online, this one included, get the new state.
                 admin::broadcast_state(state).await;
             }
-            Ok(None) => send(admin::admin_state(state).await?),
+            Ok(admin::Answer::State) => {
+                let role = db
+                    .account_by_id(user_id)
+                    .await?
+                    .and_then(|a| a.role)
+                    .unwrap_or(heimdall_proto::ServerRole::Moderator);
+                send(admin::admin_state(state, role).await?)
+            }
+            Ok(admin::Answer::Channels(channels)) => {
+                send(ServerMessage::ServerChannels { channels })
+            }
+            Err(message) => send(error(&message)),
+        },
+        ClientMessage::Report {
+            about,
+            room,
+            reason,
+            quoted,
+        } => match report(state, user_id, name, about, room, reason, quoted).await? {
+            Ok(()) => send(ServerMessage::Reported),
             Err(message) => send(error(&message)),
         },
         ClientMessage::ForgetDevice { device: Some(id) } if Some(id) != device_token => {
@@ -1509,7 +1532,11 @@ async fn handle_inner(
             }
         }
         ClientMessage::Invite { request } => {
-            let admin = may_admin && db.account_by_id(user_id).await?.is_some_and(|a| a.admin);
+            let admin = may_admin
+                && db
+                    .account_by_id(user_id)
+                    .await?
+                    .is_some_and(|a| a.is_admin());
             let who = accounts::Inviter { user_id, admin };
             match accounts::invite(state, who, request).await? {
                 Ok(answer) => send(answer),
@@ -1553,6 +1580,75 @@ async fn handle_inner(
         | ClientMessage::SignupFinish { .. } => send(error("already logged in")),
     }
     Ok(())
+}
+
+/// Keeps a report for the server's moderators and tells those online.
+/// `Err` says what is wrong with it. What it says is never logged.
+async fn report(
+    state: &AppState,
+    user_id: i64,
+    name: &str,
+    about: String,
+    room: Option<String>,
+    reason: String,
+    quoted: Option<String>,
+) -> anyhow::Result<Result<(), String>> {
+    use heimdall_proto::MAX_REPORT_TEXT;
+    let about = about.trim();
+    let (who, domain) = heimdall_proto::split_address(about);
+    if who.is_empty() || domain.is_none_or(|d| heimdall_proto::validate_domain(d).is_err()) {
+        return Ok(Err(
+            "say whom the report is about by their full address, as name@domain".into(),
+        ));
+    }
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return Ok(Err("say what happened, for the moderators".into()));
+    }
+    let quoted = quoted.as_deref().map(str::trim).filter(|q| !q.is_empty());
+    if reason.chars().count() > MAX_REPORT_TEXT
+        || quoted.is_some_and(|q| q.chars().count() > MAX_REPORT_TEXT)
+    {
+        return Ok(Err(format!(
+            "a report and what it quotes can each be at most {MAX_REPORT_TEXT} characters"
+        )));
+    }
+    if room
+        .as_deref()
+        .is_some_and(|r| !heimdall_proto::valid_room(r))
+    {
+        return Ok(Err("not a room id".into()));
+    }
+    if !state.throttle.report(user_id) {
+        return Ok(Err(
+            "you have sent many reports lately; try again later".into()
+        ));
+    }
+    let channel = match &room {
+        Some(room) => state.db.channel_by_room(room).await?.and_then(|(n, _)| n),
+        None => None,
+    };
+    let from = format!("{name}@{}", state.config.domain);
+    state
+        .db
+        .add_report(&db::NewReport {
+            from: &from,
+            about,
+            room: room.as_deref(),
+            channel: channel.as_deref(),
+            reason,
+            quoted,
+        })
+        .await?;
+    // Nobody named, and nothing it says.
+    tracing::info!("a report was made");
+    admin::tell_staff(
+        state,
+        heimdall_proto::ServerRole::Moderator,
+        "A new report is waiting.".into(),
+    );
+    admin::broadcast_state(state).await;
+    Ok(Ok(()))
 }
 
 /// Tells all of an account's devices what its devices are now.
@@ -1848,8 +1944,7 @@ async fn login(
 
     let may_admin = scopes.split_whitespace().any(|s| s == "admin");
     // An app without admin rights sees the account as a plain one.
-    account.admin &= may_admin;
-    account.owner &= may_admin;
+    account.role = account.role.filter(|_| may_admin);
     let conn = {
         let mut hub = state.hub.lock();
         // Counted under the same lock as the login, so logins at the same
@@ -1860,8 +1955,7 @@ async fn login(
                 hub::LoginInfo {
                     id: account.id,
                     name: account.username.clone(),
-                    admin: account.admin,
-                    owner: account.owner,
+                    role: account.role,
                     may_admin,
                     device: device_token,
                     auth_generation: account.auth_generation,
@@ -1914,8 +2008,8 @@ async fn login(
         address: format!("{}@{domain}", account.username),
         domain,
         server: SERVER_NAME.into(),
-        admin: account.admin,
-        owner: account.owner,
+        role: account.role,
+        auto_join: state.settings().channels.auto_join,
         device_token: new_token.clone(),
         push_key: state.push.as_ref().map(|p| p.public_key().to_string()),
         identity,
@@ -1994,8 +2088,8 @@ async fn login(
         },
         _ => None,
     };
-    if account.admin {
-        match admin::admin_state(state).await {
+    if let Some(role) = account.role {
+        match admin::admin_state(state, role).await {
             Ok(msg) => {
                 let waiting = matches!(&msg, ServerMessage::AdminState { pending, .. } if !pending.is_empty());
                 let mut hub = state.hub.lock();

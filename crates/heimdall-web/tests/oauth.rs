@@ -287,11 +287,11 @@ async fn an_app_logs_in_with_oauth() {
         let Some(Ok(Message::Text(text))) = ws.next().await else {
             panic!("connection ended");
         };
-        if let Ok(ServerMessage::Welcome { admin, .. }) = serde_json::from_str(&text) {
-            admin_seen = Some(admin);
+        if let Ok(ServerMessage::Welcome { role, .. }) = serde_json::from_str(&text) {
+            admin_seen = Some(role);
         }
     }
-    assert_eq!(admin_seen, Some(false));
+    assert_eq!(admin_seen, Some(None));
     let admin = ClientMessage::Admin(AdminRequest::State);
     ws.send(Message::Text(admin.to_json().into()))
         .await

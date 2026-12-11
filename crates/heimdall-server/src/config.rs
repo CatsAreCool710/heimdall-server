@@ -33,6 +33,8 @@ pub struct FileConfig {
     #[serde(default)]
     pub invites: InvitesSection,
     #[serde(default)]
+    pub channels: ChannelsSection,
+    #[serde(default)]
     pub web: WebSection,
 }
 
@@ -111,6 +113,36 @@ impl Default for InvitesSection {
             members: false,
             days: 7,
             per_member: 5,
+        }
+    }
+}
+
+/// Channels: who may make them, how many and how big, and which everyone
+/// joins. The first values of what the owners change from the apps.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ChannelsSection {
+    /// Who may make public channels: "everyone", "staff" or "nobody".
+    pub public: heimdall_proto::ChannelMakers,
+    /// Who may make invite-only channels.
+    pub private: heimdall_proto::ChannelMakers,
+    /// Most channels one account may have; 0 for no limit. Server staff
+    /// are not limited.
+    pub per_account: u32,
+    /// Most members one channel may have; 0 for no limit.
+    pub members: u32,
+    /// Public channels everyone joins once. None by default.
+    pub auto_join: Vec<String>,
+}
+
+impl ChannelsSection {
+    pub fn rules(&self) -> heimdall_proto::ChannelRules {
+        heimdall_proto::ChannelRules {
+            public: self.public,
+            private: self.private,
+            per_account: self.per_account,
+            members: self.members,
+            auto_join: self.auto_join.clone(),
         }
     }
 }
@@ -607,6 +639,7 @@ impl FileConfig {
             text_total: self.history.text_total_mb.saturating_mul(1 << 20),
             announcement_days: self.announcements.keep_days,
             invites: self.invites.clone(),
+            channels: self.channels.rules(),
             motd: self.server.motd.clone().filter(|m| !m.trim().is_empty()),
             restart_seconds: self.server.restart_seconds,
             trusted_proxies: self
@@ -669,7 +702,7 @@ backup_before_migrate = true
 
 # The server's owners change these from the apps (Admin, Server
 # settings): its name, who may sign up, the longest turn, history,
-# invitations and how long announcements wait. What they set is kept in
+# invitations, how long announcements wait and the channel rules. What they set is kept in
 # the database and wins; until they set one, it is as here.
 
 [talk]
@@ -711,6 +744,19 @@ per_member = 5
 [announcements]
 # Days an announcement from the admins waits for those not logged in.
 keep_days = 7
+
+[channels]
+# Who may make public channels, and invite-only ones: "everyone", "staff"
+# (the server's moderators, admins and owners) or "nobody".
+public = "everyone"
+private = "everyone"
+# Most channels one account may have, and members one channel may have
+# (accounts that opened it in the last 30 days); 0 for no limit. The
+# server's staff may have any number of channels, but count as members.
+per_account = 0
+members = 0
+# Public channels everyone joins once, such as ["Lobby"]. None by default.
+auto_join = []
 
 [web]
 # The web pages: sign-up, log-in, the account and admin pages, and the

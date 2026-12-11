@@ -200,9 +200,13 @@ enum UserCommand {
         admin: bool,
         /// Make it an owner, and so an admin: owners also restart the
         /// server, set its longest turn and sign-up mode, and choose its
-        /// admins.
+        /// staff.
         #[arg(long)]
         owner: bool,
+        /// Make it a moderator: moderators handle reports, close channels
+        /// and keep someone out of one.
+        #[arg(long, conflicts_with_all = ["admin", "owner"])]
+        moderator: bool,
         /// Read the password from the first line of standard input instead
         /// of asking, for scripts.
         #[arg(long)]
@@ -231,6 +235,12 @@ enum UserCommand {
     MakeOwner { name: String },
     /// Take owner rights away from an account; it stays an admin.
     RemoveOwner { name: String },
+    /// Make an account one of the server's moderators: they handle
+    /// reports, close channels and keep someone out of one.
+    MakeModerator { name: String },
+    /// Take an account's moderator rights away. An admin or owner keeps
+    /// theirs.
+    RemoveModerator { name: String },
     /// Stop an account from logging in, without deleting it.
     Disable { name: String },
     /// Let a disabled account log in again.
@@ -775,6 +785,7 @@ async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
             name,
             admin,
             owner,
+            moderator,
             password_stdin,
         } => {
             let password = read_new_password(password_stdin)?;
@@ -791,6 +802,9 @@ async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
             if owner {
                 db.set_owner(&account.username, true).await?;
             }
+            if moderator {
+                db.set_moderator(&account.username, true).await?;
+            }
             println!(
                 "Created {}{}.",
                 account.username,
@@ -798,6 +812,8 @@ async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
                     ", the server's owner"
                 } else if admin {
                     ", an admin"
+                } else if moderator {
+                    ", a moderator"
                 } else {
                     ""
                 }
@@ -925,6 +941,22 @@ async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
             }
             println!("{name} no longer owns the server, and stays an admin.");
         }
+        UserCommand::MakeModerator { name } => {
+            if !db.set_moderator(&name, true).await? {
+                bail!("no user called {name}");
+            }
+            println!(
+                "{name} is a moderator. Their app offers the moderators' tools within 30 seconds."
+            );
+        }
+        UserCommand::RemoveModerator { name } => {
+            if !db.set_moderator(&name, false).await? {
+                bail!("no user called {name}");
+            }
+            println!(
+                "{name} is no longer a moderator. If they are an admin or owner, they stay one."
+            );
+        }
         UserCommand::List => {
             let users = db.list_users().await?;
             if users.is_empty() {
@@ -932,10 +964,8 @@ async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
             }
             for u in users {
                 let mut notes = Vec::new();
-                if u.owner {
-                    notes.push("owner");
-                } else if u.admin {
-                    notes.push("admin");
+                if let Some(role) = u.role {
+                    notes.push(role.name());
                 }
                 if u.disabled {
                     notes.push("disabled");

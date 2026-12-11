@@ -6,7 +6,9 @@
 //! domain, addresses, certificates, storage, limits, logging, push) is
 //! set only in the config file, on the server itself.
 
-use heimdall_proto::{InviteRules, Retention, ServerSettings, SettingsChange};
+use heimdall_proto::{
+    ChannelMakers, ChannelRules, InviteRules, Retention, ServerSettings, SettingsChange,
+};
 
 use crate::{Config, Db};
 
@@ -15,6 +17,7 @@ const TALK: &str = "talk_seconds";
 const HISTORY: &str = "history";
 const INVITES: &str = "invites";
 const ANNOUNCEMENT_DAYS: &str = "announcement_days";
+const CHANNELS: &str = "channel_rules";
 // Who may sign up keeps the key the command line also sets
 // (`Db::signup_mode`).
 
@@ -31,6 +34,7 @@ pub fn from_config(config: &Config) -> ServerSettings {
             per_member: config.invites.per_member,
         },
         announcement_days: config.announcement_days,
+        channels: config.channels.clone(),
     }
 }
 
@@ -58,6 +62,9 @@ pub async fn load(db: &Db, config: &Config) -> anyhow::Result<ServerSettings> {
         .and_then(|v| v.parse().ok())
     {
         s.announcement_days = v;
+    }
+    if let Some(v) = db.setting(CHANNELS).await? {
+        s.channels = serde_json::from_str::<ChannelRules>(&v).unwrap_or(first.channels.clone());
     }
     if let Err(problem) = s.check() {
         tracing::warn!(
@@ -96,6 +103,10 @@ pub async fn save(db: &Db, change: &SettingsChange, next: &ServerSettings) -> an
     }
     if change.announcement_days.is_some() {
         db.set_setting(ANNOUNCEMENT_DAYS, &next.announcement_days.to_string())
+            .await?;
+    }
+    if change.channels() {
+        db.set_setting(CHANNELS, &serde_json::to_string(&next.channels)?)
             .await?;
     }
     Ok(())
@@ -152,11 +163,70 @@ pub fn describe(before: &ServerSettings, after: &ServerSettings) -> String {
             after.announcement_days
         ));
     }
+    said.extend(describe_channels(&before.channels, &after.channels));
     if said.is_empty() {
         "Nothing changed.".into()
     } else {
         said.join(" ")
     }
+}
+
+/// Who `makers` lets make a kind of channel, in words.
+fn makers_words(makers: ChannelMakers) -> &'static str {
+    match makers {
+        ChannelMakers::Everyone => "everyone",
+        ChannelMakers::Staff => "only the server's staff",
+        ChannelMakers::Nobody => "nobody",
+    }
+}
+
+/// A limit in words: a number, or none.
+fn limit_words(limit: u32) -> String {
+    if limit == 0 {
+        "no limit".into()
+    } else {
+        limit.to_string()
+    }
+}
+
+/// What changed in the channel rules, a sentence each.
+fn describe_channels(before: &ChannelRules, after: &ChannelRules) -> Vec<String> {
+    let mut said = Vec::new();
+    if before.public != after.public {
+        said.push(format!(
+            "Public channels can now be made by {}.",
+            makers_words(after.public)
+        ));
+    }
+    if before.private != after.private {
+        said.push(format!(
+            "Invite-only channels can now be made by {}.",
+            makers_words(after.private)
+        ));
+    }
+    if before.per_account != after.per_account {
+        said.push(format!(
+            "Channels one account may have: {}.",
+            limit_words(after.per_account)
+        ));
+    }
+    if before.members != after.members {
+        said.push(format!(
+            "Members one channel may have: {}.",
+            limit_words(after.members)
+        ));
+    }
+    if before.auto_join != after.auto_join {
+        said.push(if after.auto_join.is_empty() {
+            "Nobody is joined to any channel by the server now.".into()
+        } else {
+            format!(
+                "Everyone joins these channels once: {}.",
+                after.auto_join.join(", ")
+            )
+        });
+    }
+    said
 }
 
 #[cfg(test)]
@@ -184,5 +254,36 @@ mod tests {
         let back = load(&db, &config).await.unwrap();
         assert_eq!(back.talk_seconds, first.talk_seconds);
         assert_eq!(back.name.as_deref(), Some("Hilltop"));
+    }
+
+    #[tokio::test]
+    async fn channel_rules_are_kept_and_described() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("h.db")).await.unwrap();
+        let config = Config::default();
+        let first = load(&db, &config).await.unwrap();
+        assert!(
+            first.channels.auto_join.is_empty(),
+            "none joined by default"
+        );
+        let change = SettingsChange {
+            public_channels: Some(ChannelMakers::Staff),
+            members_per_channel: Some(50),
+            auto_join: Some(vec!["Lobby".into()]),
+            ..Default::default()
+        };
+        let next = first.changed(&change).unwrap();
+        save(&db, &change, &next).await.unwrap();
+        assert_eq!(load(&db, &config).await.unwrap().channels, next.channels);
+        let said = describe(&first, &next);
+        assert!(
+            said.contains("Public channels can now be made by only the server's staff."),
+            "{said}"
+        );
+        assert!(said.contains("Members one channel may have: 50."), "{said}");
+        assert!(
+            said.contains("Everyone joins these channels once: Lobby."),
+            "{said}"
+        );
     }
 }

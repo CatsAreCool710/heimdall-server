@@ -221,7 +221,7 @@ impl Db {
     /// OPAQUE record, or `None` for no such account.
     pub async fn login_record(&self, username: &str) -> anyhow::Result<Option<LoginRecord>> {
         let row = sqlx::query(
-            "SELECT id, username, disabled, admin, owner, auth_generation, pending, opaque_record
+            "SELECT id, username, disabled, admin, owner, moderator, auth_generation, pending, opaque_record
                FROM users WHERE name_key = ?",
         )
         .bind(heimdall_proto::user_key(username))

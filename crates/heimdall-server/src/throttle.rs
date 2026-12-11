@@ -71,6 +71,9 @@ const EDIT_BURST: u32 = 300;
 const STORED_KIB_PER_HOUR: u32 = 64 * 1024;
 const STORED_KIB_BURST: u32 = 16 * 1024;
 
+/// Reports one account may send to the server's moderators per hour.
+const REPORTS_PER_HOUR: u32 = 10;
+
 /// Failed logins one username may have from one address (an IPv6 /64
 /// counts as one) in [`FAILURE_WINDOW`] before more tries from there are
 /// refused until the window ends.
@@ -106,6 +109,7 @@ pub(crate) struct Throttle {
     history: DefaultKeyedRateLimiter<i64>,
     edits: DefaultKeyedRateLimiter<i64>,
     stored: DefaultKeyedRateLimiter<i64>,
+    reports: DefaultKeyedRateLimiter<i64>,
     /// (username key, address key) to its failures and when the first of
     /// them was.
     failures: Mutex<HashMap<(String, String), (u32, Instant)>>,
@@ -155,6 +159,7 @@ impl Default for Throttle {
             stored: RateLimiter::keyed(
                 Quota::per_hour(nz(STORED_KIB_PER_HOUR)).allow_burst(nz(STORED_KIB_BURST)),
             ),
+            reports: RateLimiter::keyed(Quota::per_hour(nz(REPORTS_PER_HOUR))),
             failures: Mutex::new(HashMap::new()),
             name_guesses: RateLimiter::keyed(
                 Quota::with_period(NAME_GUESS_EVERY)
@@ -218,6 +223,11 @@ impl Throttle {
     /// conversation's history setting now.
     pub(crate) fn edit(&self, user_id: i64) -> bool {
         self.edits.check_key(&user_id).is_ok()
+    }
+
+    /// Whether account `user_id` may send another report now.
+    pub(crate) fn report(&self, user_id: i64) -> bool {
+        self.reports.check_key(&user_id).is_ok()
     }
 
     /// Whether account `user_id` may have `bytes` more stored now. If not,

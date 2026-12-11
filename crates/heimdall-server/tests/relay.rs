@@ -8,7 +8,7 @@ use futures_util::{SinkExt, StreamExt};
 use heimdall_e2ee::{AccountSecret, Link, RoomKey};
 use heimdall_proto::{
     AdminRequest, AudioDown, AudioUp, ClientMessage, PROTOCOL_VERSION, PushEvent, RoomCommit,
-    RoomEvent, RoomRequest, ServerMessage, SettingsChange, SignupMode,
+    RoomEvent, RoomRequest, ServerMessage, ServerRole, SettingsChange, SignupMode,
 };
 use heimdall_server::db::{Db, NewAccount, TokenKind};
 use heimdall_server::{Config, serve_with};
@@ -93,6 +93,7 @@ impl ChannelAdmin {
                 heimdall_proto::to_b64(&self.public()[..6])
             ),
             key: self.public(),
+            level: heimdall_proto::moderation::Level::Owner,
         }
     }
 
@@ -670,7 +671,13 @@ async fn admin_rights_given_or_taken_reach_open_connections() {
     // Made an admin from the command line: told so, with what admins see.
     server.db.set_admin("Kim", true).await.unwrap();
     wait_for(&mut kim, |m| {
-        matches!(m, ServerMessage::AdminChanged { admin: true, .. }).then_some(())
+        matches!(
+            m,
+            ServerMessage::AdminChanged {
+                role: Some(ServerRole::Admin)
+            }
+        )
+        .then_some(())
     })
     .await;
     wait_for(&mut kim, |m| {
@@ -680,7 +687,7 @@ async fn admin_rights_given_or_taken_reach_open_connections() {
     // And told when it is taken away.
     server.db.set_admin("Kim", false).await.unwrap();
     wait_for(&mut kim, |m| {
-        matches!(m, ServerMessage::AdminChanged { admin: false, .. }).then_some(())
+        matches!(m, ServerMessage::AdminChanged { role: None }).then_some(())
     })
     .await;
 }
@@ -816,7 +823,7 @@ async fn devices_stay_logged_in_until_forgotten() {
     let (ws, reply) = first_reply(&server.url, password_login("Kim", Some("Laptop"), None)).await;
     let ServerMessage::Welcome {
         device_token: Some(token),
-        admin: false,
+        role: None,
         ..
     } = reply
     else {
@@ -985,7 +992,7 @@ async fn only_admins_administer() {
     )
     .await;
     assert!(
-        matches!(recv_event(&mut sam).await, ServerMessage::Error { message } if message.contains("only admins"))
+        matches!(recv_event(&mut sam).await, ServerMessage::Error { message } if message.contains("only the server's staff"))
     );
     assert_eq!(server.db.signup_mode().await.unwrap(), SignupMode::Closed);
 
@@ -1002,7 +1009,7 @@ async fn only_admins_administer() {
     server.db.set_admin("Kim", false).await.unwrap();
     send(&mut kim, ClientMessage::Admin(AdminRequest::State)).await;
     assert!(
-        matches!(recv_event(&mut kim).await, ServerMessage::Error { message } if message.contains("only admins"))
+        matches!(recv_event(&mut kim).await, ServerMessage::Error { message } if message.contains("only the server's staff"))
     );
 }
 
@@ -1039,9 +1046,9 @@ async fn owners_run_the_server_and_choose_its_admins() {
                 ..Default::default()
             },
         },
-        AdminRequest::SetAdmin {
+        AdminRequest::SetRole {
             name: "Ana".into(),
-            admin: true,
+            role: Some(ServerRole::Admin),
         },
         AdminRequest::CancelRestart,
     ] {
@@ -1153,9 +1160,9 @@ async fn owners_run_the_server_and_choose_its_admins() {
     let mut ana = login(&server.url, "Ana").await;
     send(
         &mut kim.ws,
-        ClientMessage::Admin(AdminRequest::SetAdmin {
+        ClientMessage::Admin(AdminRequest::SetRole {
             name: "Ana".into(),
-            admin: true,
+            role: Some(ServerRole::Admin),
         }),
     )
     .await;
@@ -1163,19 +1170,18 @@ async fn owners_run_the_server_and_choose_its_admins() {
         matches!(
             m,
             ServerMessage::AdminChanged {
-                admin: true,
-                owner: false
+                role: Some(ServerRole::Admin)
             }
         )
         .then_some(())
     })
     .await;
-    // An owner's admin rights are not taken.
+    // An owner's role is not taken.
     send(
         &mut kim.ws,
-        ClientMessage::Admin(AdminRequest::SetAdmin {
+        ClientMessage::Admin(AdminRequest::SetRole {
             name: "Kim".into(),
-            admin: false,
+            role: None,
         }),
     )
     .await;
@@ -2860,7 +2866,7 @@ async fn a_planned_restart_is_told_to_everyone_and_can_be_called_off() {
     .await;
     loop {
         if let ServerMessage::Error { message } = recv_event(&mut sam).await {
-            assert!(message.contains("only admins"), "{message}");
+            assert!(message.contains("only the server's staff"), "{message}");
             break;
         }
     }
@@ -3136,7 +3142,7 @@ async fn only_the_channel_admins_moderate() {
     )
     .await;
     assert!(
-        matches!(recv_room(&mut sam.ws).await, RoomEvent::Error { room: None, request: None, message } if message.contains("only a channel admin"))
+        matches!(recv_room(&mut sam.ws).await, RoomEvent::Error { room: None, request: None, message } if message.contains("only the channel's staff"))
     );
     let rules = |version| Policy {
         room: room.clone(),
@@ -4885,7 +4891,7 @@ async fn channels_move_to_a_new_key() {
     let refusals = [
         (
             move_request(&kim.challenge, &other, &room, &new, None, 1, 1, b"x"),
-            "not signed by one of the channel's admins",
+            "not signed by one of the channel's admins or owners",
         ),
         (
             tweak(&|r| {
@@ -4893,7 +4899,7 @@ async fn channels_move_to_a_new_key() {
                     *signature = admin.sign_action(&kim.challenge, &room, "move elsewhere");
                 }
             }),
-            "only a channel admin",
+            "only one of the channel's owners",
         ),
         (
             move_request(&kim.challenge, &admin, &room, &new, None, 1, 0, b"x"),
@@ -5958,5 +5964,633 @@ async fn admins_approve_bots_after_reading_what_they_do() {
             bot: false,
             pending: false
         }
+    );
+}
+
+// --- server staff and channel tools ---------------------------------------
+
+/// One of a channel's staff at `level`, signing with `key`'s identity key,
+/// as the account `name` on the test server.
+fn staff(
+    key: &ChannelAdmin,
+    name: &str,
+    level: heimdall_proto::moderation::Level,
+) -> heimdall_proto::moderation::Admin {
+    heimdall_proto::moderation::Admin {
+        address: format!("{name}@example.org"),
+        key: key.public(),
+        level,
+    }
+}
+
+/// Makes public channel `name` as `person`, with no staff, and opens it.
+async fn plain_channel(person: &mut Person, name: &str) -> RoomKey {
+    send_room(
+        &mut person.ws,
+        RoomRequest::ChannelCreate {
+            name: name.into(),
+            roster: None,
+            rules: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_room(&mut person.ws).await,
+        RoomEvent::Channel { created: true, .. }
+    ));
+    let key = RoomKey::for_channel(name, "example.org");
+    person.open(&key).await;
+    key
+}
+
+/// Sends an admin request and waits for the error saying `says`.
+async fn admin_says_no(ws: &mut Ws, request: AdminRequest, says: &str) {
+    send(ws, ClientMessage::Admin(request)).await;
+    admin_refused(ws, says).await;
+}
+
+/// Sends an admin request that changes something, and waits for the
+/// state that follows it.
+async fn admin_done(ws: &mut Ws, request: AdminRequest) -> ServerMessage {
+    send(ws, ClientMessage::Admin(request)).await;
+    admin_state(ws).await
+}
+
+/// The server's channels, as staff list them.
+async fn server_channels(ws: &mut Ws) -> Vec<heimdall_proto::ServerChannel> {
+    send(ws, ClientMessage::Admin(AdminRequest::Channels)).await;
+    wait_for(ws, |m| match m {
+        ServerMessage::ServerChannels { channels } => Some(channels),
+        _ => None,
+    })
+    .await
+}
+
+/// Forgets the room events that arrived so far.
+async fn drain(ws: &mut Ws) {
+    while ws.pull(Duration::from_millis(200)).await {}
+    ws.room.clear();
+}
+
+/// Waits for a room error saying `says`, skipping other events.
+async fn room_error(ws: &mut Ws, says: &str) {
+    wait_room(
+        ws,
+        |e| matches!(e, RoomEvent::Error { message, .. } if message.contains(says)),
+    )
+    .await;
+}
+
+/// The next room event that is not someone joining or leaving.
+async fn next_room_news(ws: &mut Ws) -> RoomEvent {
+    wait_room(ws, |e| {
+        !matches!(e, RoomEvent::Joined { .. } | RoomEvent::Left { .. })
+    })
+    .await
+}
+
+#[tokio::test]
+async fn each_server_role_may_do_what_it_needs_and_no_more() {
+    let server = start().await;
+    server.db.set_owner("Kim", true).await.unwrap();
+    server.db.set_admin("Ana", true).await.unwrap();
+    server.db.set_moderator("Sam", true).await.unwrap();
+    let mut kim = connect(&server.url, "Kim").await;
+    let (mut sam, welcome) = login_as(&server.url, "Sam", "sam-device").await;
+    assert!(matches!(
+        welcome,
+        ServerMessage::Welcome {
+            role: Some(ServerRole::Moderator),
+            ..
+        }
+    ));
+    // A moderator sees the settings, reports and blocked names, but not
+    // the accounts, sign-ups or bot requests.
+    match admin_state(&mut sam).await {
+        ServerMessage::AdminState {
+            accounts, pending, ..
+        } => assert!(accounts.is_empty() && pending.is_empty()),
+        _ => unreachable!(),
+    }
+    let mut ana = login(&server.url, "Ana").await;
+    match admin_state(&mut ana).await {
+        ServerMessage::AdminState { accounts, .. } => {
+            assert!(
+                accounts
+                    .iter()
+                    .any(|a| a.name == "Sam" && a.role == Some(ServerRole::Moderator))
+            );
+            assert!(
+                accounts
+                    .iter()
+                    .any(|a| a.name == "Kim" && a.role == Some(ServerRole::Owner))
+            );
+        }
+        _ => unreachable!(),
+    }
+    admin_state(&mut kim.ws).await;
+
+    // A moderator lists and closes channels, and deals with reports...
+    let club = plain_channel(&mut kim, "Club").await;
+    let listed = server_channels(&mut sam).await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name.as_deref(), Some("Club"));
+    assert_eq!((listed[0].members, listed[0].online), (1, 1));
+    admin_says_no(
+        &mut sam,
+        AdminRequest::DismissReport { id: 99 },
+        "gone already",
+    )
+    .await;
+    // ...but does not manage accounts, block names or announce.
+    for request in [
+        AdminRequest::Disable { name: "Ana".into() },
+        AdminRequest::BlockName {
+            name: "Spam".into(),
+        },
+        AdminRequest::Announce { text: "hi".into() },
+    ] {
+        admin_says_no(&mut sam, request, "only the server's admins and owners").await;
+    }
+    admin_done(&mut sam, AdminRequest::CloseChannel { room: club.id() }).await;
+    assert_eq!(
+        next_room_news(&mut kim.ws).await,
+        RoomEvent::Closed { room: club.id() }
+    );
+
+    // An admin blocks names, but does not change the server's settings or
+    // staff.
+    send(
+        &mut ana,
+        ClientMessage::Admin(AdminRequest::BlockName {
+            name: "Spam".into(),
+        }),
+    )
+    .await;
+    wait_for(&mut ana, |m| {
+        matches!(m, ServerMessage::AdminState { blocked_names, .. } if blocked_names == ["Spam"])
+            .then_some(())
+    })
+    .await;
+    for request in [
+        AdminRequest::SetSettings {
+            change: SettingsChange {
+                talk_seconds: Some(30),
+                ..Default::default()
+            },
+        },
+        AdminRequest::SetRole {
+            name: "Sam".into(),
+            role: None,
+        },
+    ] {
+        admin_says_no(&mut ana, request, "only the server's owners").await;
+    }
+
+    // The owner makes the moderator an admin, and back: their apps hear
+    // at once. Owners are made on the server, never here.
+    admin_done(
+        &mut kim.ws,
+        AdminRequest::SetRole {
+            name: "Sam".into(),
+            role: Some(ServerRole::Admin),
+        },
+    )
+    .await;
+    wait_for(&mut sam, |m| {
+        (m == ServerMessage::AdminChanged {
+            role: Some(ServerRole::Admin),
+        })
+        .then_some(())
+    })
+    .await;
+    match admin_state(&mut sam).await {
+        ServerMessage::AdminState { accounts, .. } => assert!(!accounts.is_empty()),
+        _ => unreachable!(),
+    }
+    admin_done(
+        &mut kim.ws,
+        AdminRequest::SetRole {
+            name: "Sam".into(),
+            role: None,
+        },
+    )
+    .await;
+    wait_for(&mut sam, |m| {
+        (m == ServerMessage::AdminChanged { role: None }).then_some(())
+    })
+    .await;
+    admin_says_no(
+        &mut kim.ws,
+        AdminRequest::SetRole {
+            name: "Ana".into(),
+            role: Some(ServerRole::Owner),
+        },
+        "owners are made on the server itself",
+    )
+    .await;
+    admin_says_no(
+        &mut kim.ws,
+        AdminRequest::SetRole {
+            name: "Kim".into(),
+            role: Some(ServerRole::Moderator),
+        },
+        "owns the server",
+    )
+    .await;
+    admin_says_no(&mut sam, AdminRequest::Channels, "only the server's staff").await;
+}
+
+#[tokio::test]
+async fn nobody_on_a_channels_staff_acts_on_someone_above_them() {
+    use heimdall_proto::moderation::Level;
+    let server = start().await;
+    server.db.create_user("Bo", PASSWORD).await.unwrap();
+    let (kim_key, sam_key, ana_key) = (
+        ChannelAdmin::generate(),
+        ChannelAdmin::generate(),
+        ChannelAdmin::generate(),
+    );
+    let room = channel_room("Levels");
+    let team = vec![
+        staff(&kim_key, "Kim", Level::Owner),
+        staff(&sam_key, "Sam", Level::Moderator),
+        staff(&ana_key, "Ana", Level::Admin),
+    ];
+    let mut kim = connect(&server.url, "Kim").await;
+    send_room(
+        &mut kim.ws,
+        RoomRequest::ChannelCreate {
+            name: "Levels".into(),
+            roster: Some(kim_key.0.sign_roster(
+                &heimdall_proto::moderation::NextRoster::first(&room).roster(team.clone()),
+            )),
+            rules: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::Channel { created: true, .. }
+    ));
+    let channel = RoomKey::for_channel("Levels", "example.org");
+    let mut sam = connect(&server.url, "Sam").await;
+    let mut ana = connect(&server.url, "Ana").await;
+    let mut bo = connect(&server.url, "Bo").await;
+    let kim_sub = kim.open(&channel).await;
+    sam.open(&channel).await;
+    ana.open(&channel).await;
+    let bo_sub = bo.open(&channel).await;
+
+    // The moderator cannot put the owner out, but puts out a member.
+    let kick = |by: &ChannelAdmin, challenge: &[u8], sub: u32| RoomRequest::Kick {
+        room: room.clone(),
+        sub,
+        signature: by.sign_action(challenge, &room, &format!("kick {sub}")),
+    };
+    send_room(&mut sam.ws, kick(&sam_key, &sam.challenge, kim_sub)).await;
+    room_error(&mut sam.ws, "above you").await;
+    send_room(&mut sam.ws, kick(&sam_key, &sam.challenge, bo_sub)).await;
+    assert_eq!(
+        next_room_news(&mut bo.ws).await,
+        RoomEvent::Kicked { room: room.clone() }
+    );
+
+    // Nor take the floor from the owner; the admin takes it from the
+    // moderator.
+    drain(&mut kim.ws).await;
+    kim.talk_start(&channel, b"kim").await;
+    let take_over = |by: &ChannelAdmin, challenge: &[u8]| RoomRequest::TalkStart {
+        room: room.clone(),
+        note: b"over".to_vec(),
+        admin: Some(by.sign_action(challenge, &room, "talk")),
+        owner: None,
+    };
+    send_room(&mut sam.ws, take_over(&sam_key, &sam.challenge)).await;
+    room_error(&mut sam.ws, "above you").await;
+    send_room(&mut kim.ws, RoomRequest::TalkEnd).await;
+    wait_room(&mut sam.ws, |e| matches!(e, RoomEvent::TalkEnded { .. })).await;
+    drain(&mut sam.ws).await;
+    sam.talk_start(&channel, b"sam").await;
+    send_room(&mut ana.ws, take_over(&ana_key, &ana.challenge)).await;
+    wait_room(&mut ana.ws, |e| matches!(e, RoomEvent::TalkGranted { .. })).await;
+    wait_room(&mut sam.ws, |e| {
+        matches!(
+            e,
+            RoomEvent::TalkEnded {
+                reason: Some(_),
+                ..
+            }
+        )
+    })
+    .await;
+    send_room(&mut ana.ws, RoomRequest::TalkEnd).await;
+
+    // An admin changes only moderators on the roster.
+    let (_, stored) = server.db.channel_by_room(&room).await.unwrap().unwrap();
+    let at = stored.unwrap().admins(None).unwrap().next().unwrap();
+    let mut more = team.clone();
+    more.push(staff(&ChannelAdmin::generate(), "Bo", Level::Admin));
+    send_room(
+        &mut ana.ws,
+        RoomRequest::SetAdmins {
+            room: room.clone(),
+            roster: ana_key.0.sign_roster(&at.roster(more)),
+            policy: ana_key.sign_policy_under(
+                &heimdall_proto::moderation::Policy {
+                    room: room.clone(),
+                    version: 1,
+                    ..Default::default()
+                },
+                2,
+            ),
+        },
+    )
+    .await;
+    room_error(&mut ana.ws, "only its moderators").await;
+
+    // Only an owner closes the channel; everyone in it is told.
+    let close = |by: &ChannelAdmin, challenge: &[u8]| RoomRequest::CloseChannel {
+        room: room.clone(),
+        signature: by.sign_action(challenge, &room, "close"),
+    };
+    send_room(&mut ana.ws, close(&ana_key, &ana.challenge)).await;
+    room_error(&mut ana.ws, "owners can close").await;
+    send_room(&mut kim.ws, close(&kim_key, &kim.challenge)).await;
+    for ws in [&mut kim.ws, &mut sam.ws, &mut ana.ws] {
+        wait_room(ws, |e| matches!(e, RoomEvent::Closed { .. })).await;
+    }
+    assert!(server.db.channel_by_room(&room).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn moderators_keep_someone_out_of_a_channel_until_allowed_back() {
+    let server = start().await;
+    server.db.set_moderator("Sam", true).await.unwrap();
+    let mut kim = connect(&server.url, "Kim").await;
+    let mut ana = connect(&server.url, "Ana").await;
+    let mut sam = login(&server.url, "Sam").await;
+    admin_state(&mut sam).await;
+    let club = plain_channel(&mut kim, "Club").await;
+    ana.open(&club).await;
+
+    admin_done(
+        &mut sam,
+        AdminRequest::RemoveFromChannel {
+            room: club.id(),
+            name: "Ana".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        next_room_news(&mut ana.ws).await,
+        RoomEvent::Kicked { room: club.id() }
+    );
+    let open = ana.open_request(&club, None);
+    send_room(&mut ana.ws, open.clone()).await;
+    refused(&mut ana.ws, &club.id(), "open", "keep you out").await;
+    let listed = server_channels(&mut sam).await;
+    assert_eq!(listed[0].removed, ["Ana"]);
+    assert_eq!(listed[0].members, 2, "she opened it before");
+    admin_says_no(
+        &mut sam,
+        AdminRequest::RemoveFromChannel {
+            room: club.id(),
+            name: "Sam".into(),
+        },
+        "yourself",
+    )
+    .await;
+
+    admin_done(
+        &mut sam,
+        AdminRequest::AllowInChannel {
+            room: club.id(),
+            name: "ana".into(),
+        },
+    )
+    .await;
+    ana.open(&club).await;
+
+    // Closed by staff: everyone in it is told, and the name may be made
+    // again.
+    admin_done(&mut sam, AdminRequest::CloseChannel { room: club.id() }).await;
+    for ws in [&mut kim.ws, &mut ana.ws] {
+        assert_eq!(
+            next_room_news(ws).await,
+            RoomEvent::Closed { room: club.id() }
+        );
+    }
+    assert!(server_channels(&mut sam).await.is_empty());
+    plain_channel(&mut kim, "Club").await;
+}
+
+#[tokio::test]
+async fn blocked_names_cannot_be_made_until_unblocked() {
+    let server = start().await;
+    server.db.set_admin("Ana", true).await.unwrap();
+    let mut ana = login(&server.url, "Ana").await;
+    admin_state(&mut ana).await;
+    let mut sam = connect(&server.url, "Sam").await;
+    admin_done(
+        &mut ana,
+        AdminRequest::BlockName {
+            name: "Spam".into(),
+        },
+    )
+    .await;
+    send_room(
+        &mut sam.ws,
+        RoomRequest::ChannelCreate {
+            name: "SPAM".into(),
+            roster: None,
+            rules: None,
+        },
+    )
+    .await;
+    error_saying(&mut sam.ws, "That name can't be used on this server.").await;
+    admin_done(
+        &mut ana,
+        AdminRequest::UnblockName {
+            name: "spam".into(),
+        },
+    )
+    .await;
+    plain_channel(&mut sam, "SPAM").await;
+}
+
+#[tokio::test]
+async fn a_full_channel_takes_no_new_members_not_even_staff() {
+    let server = start().await;
+    server.db.set_owner("Kim", true).await.unwrap();
+    server.db.set_moderator("Ana", true).await.unwrap();
+    let mut kim = connect(&server.url, "Kim").await;
+    admin_state(&mut kim.ws).await;
+    admin_done(
+        &mut kim.ws,
+        AdminRequest::SetSettings {
+            change: SettingsChange {
+                members_per_channel: Some(2),
+                ..Default::default()
+            },
+        },
+    )
+    .await;
+    let club = plain_channel(&mut kim, "Club").await;
+    let mut sam = connect(&server.url, "Sam").await;
+    sam.open(&club).await;
+    let mut ana = connect(&server.url, "Ana").await;
+    let open = ana.open_request(&club, None);
+    send_room(&mut ana.ws, open).await;
+    refused(&mut ana.ws, &club.id(), "open", "This channel is full.").await;
+    // Those counted already come back.
+    send_room(&mut sam.ws, RoomRequest::Leave { room: club.id() }).await;
+    sam.open(&club).await;
+}
+
+#[tokio::test]
+async fn owners_say_who_makes_channels_and_how_many() {
+    let server = start().await;
+    server.db.set_owner("Kim", true).await.unwrap();
+    let mut kim = connect(&server.url, "Kim").await;
+    admin_state(&mut kim.ws).await;
+    let change = |change: SettingsChange| AdminRequest::SetSettings { change };
+    admin_done(
+        &mut kim.ws,
+        change(SettingsChange {
+            channels_per_account: Some(1),
+            private_channels: Some(heimdall_proto::ChannelMakers::Staff),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let create = |name: &str| RoomRequest::ChannelCreate {
+        name: name.into(),
+        roster: None,
+        rules: None,
+    };
+    let mut sam = connect(&server.url, "Sam").await;
+    plain_channel(&mut sam, "One").await;
+    send_room(&mut sam.ws, create("Two")).await;
+    error_saying(&mut sam.ws, "as many as one account may have").await;
+    // Staff are not limited.
+    plain_channel(&mut kim, "Three").await;
+    plain_channel(&mut kim, "Four").await;
+    // Invite-only channels are for staff alone here.
+    let admin = ChannelAdmin::generate();
+    let key = RoomKey::random();
+    send_room(
+        &mut sam.ws,
+        RoomRequest::PrivateChannelCreate {
+            room: key.id(),
+            roster: admin.first(&key.id()),
+            rules: None,
+        },
+    )
+    .await;
+    error_saying(
+        &mut sam.ws,
+        "Only the server's staff can make invite-only channels here.",
+    )
+    .await;
+    private_channel(&mut kim, &key, &admin).await;
+    // And public ones for nobody.
+    admin_done(
+        &mut kim.ws,
+        change(SettingsChange {
+            public_channels: Some(heimdall_proto::ChannelMakers::Nobody),
+            ..Default::default()
+        }),
+    )
+    .await;
+    send_room(&mut kim.ws, create("Five")).await;
+    error_saying(
+        &mut kim.ws,
+        "Nobody can make public channels on this server.",
+    )
+    .await;
+}
+
+/// Log lines written while this test runs, on its thread: the server's
+/// tasks run there too.
+#[derive(Clone, Default)]
+struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn reports_reach_moderators_and_stay_out_of_logs() {
+    let logs = LogBuf::default();
+    let writer = logs.clone();
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let server = start().await;
+    server.db.set_moderator("Sam", true).await.unwrap();
+    let mut sam = login(&server.url, "Sam").await;
+    admin_state(&mut sam).await;
+    let mut kim = connect(&server.url, "Kim").await;
+    let club = plain_channel(&mut kim, "Club").await;
+    let report = |about: &str, reason: &str| ClientMessage::Report {
+        about: about.into(),
+        room: Some(club.id()),
+        reason: reason.into(),
+        quoted: Some("the very secret words".into()),
+    };
+
+    for (bad, says) in [
+        (report("Ana", "rude"), "full address"),
+        (report("ana@example.org", "  "), "say what happened"),
+        (
+            report(
+                "ana@example.org",
+                &"x".repeat(heimdall_proto::MAX_REPORT_TEXT + 1),
+            ),
+            "at most",
+        ),
+    ] {
+        send(&mut kim.ws, bad).await;
+        admin_refused(&mut kim.ws, says).await;
+    }
+    send(&mut kim.ws, report("ana@example.org", "a secret reason")).await;
+    wait_for(&mut kim.ws, |m| {
+        (m == ServerMessage::Reported).then_some(())
+    })
+    .await;
+    let ServerMessage::AdminState { reports, .. } = admin_state(&mut sam).await else {
+        unreachable!()
+    };
+    assert_eq!(reports.len(), 1);
+    let kept = &reports[0];
+    assert_eq!(kept.from, "Kim@example.org");
+    assert_eq!(kept.about, "ana@example.org");
+    assert_eq!(kept.channel.as_deref(), Some("Club"));
+    assert_eq!(kept.reason, "a secret reason");
+    assert_eq!(kept.quoted.as_deref(), Some("the very secret words"));
+
+    let ServerMessage::AdminState { reports, .. } =
+        admin_done(&mut sam, AdminRequest::DismissReport { id: kept.id }).await
+    else {
+        unreachable!()
+    };
+    assert!(reports.is_empty());
+
+    let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert!(logged.contains("a report was made"), "{logged}");
+    assert!(
+        !logged.contains("secret"),
+        "what a report says reached the logs: {logged}"
     );
 }

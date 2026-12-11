@@ -278,7 +278,7 @@ pub(crate) fn page(title: &str, session: Option<&TokenUse>, body: Markup) -> Mar
                                 (nav_link("/", "Home"))
                                 @if let Some(s) = session {
                                     (nav_link("/account", "Your account"))
-                                    @if s.account.admin {
+                                    @if s.account.is_admin() {
                                         (nav_link("/admin", "Admin"))
                                     }
                                 } @else {
@@ -785,7 +785,7 @@ pub(crate) async fn account_page(state: &AppState, s: &TokenUse, f: Flash) -> Re
         html! {
             (flash(&f))
             p class="lead" { "Your address is " strong { (address) } "." }
-            @if s.account.admin {
+            @if s.account.is_admin() {
                 p { "You are an admin of this server. " a href="/admin" { "Manage sign-ups and accounts" } "." }
             }
 
@@ -1085,7 +1085,7 @@ async fn forget_device(
 
 async fn admin_page(State(state): State<AppState>, jar: CookieJar) -> Response {
     match session(&state, &jar).await {
-        Some(s) if s.account.admin => admin_view(&state, &s, Flash::None).await,
+        Some(s) if s.account.is_admin() => admin_view(&state, &s, Flash::None).await,
         Some(s) => not_admin(&s),
         None => Redirect::to("/login").into_response(),
     }
@@ -1125,7 +1125,7 @@ async fn admin_action(
         Ok(s) => s,
         Err(response) => return response,
     };
-    if !s.account.admin {
+    if !s.account.is_admin() {
         return not_admin(&s);
     }
     let name = form.name.clone();
@@ -1196,7 +1196,7 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
             section class="card" {
                 h2 { "Sign-ups" }
                 p { "Now " (describe_signups(mode)) "." }
-                @if s.account.owner { form method="post" action="/admin" {
+                @if s.account.is_owner() { form method="post" action="/admin" {
                     (csrf_field(s))
                     input type="hidden" name="action" value="set_signups";
                     fieldset {
@@ -1300,7 +1300,7 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
                         li {
                             span class="what" {
                                 (a.name)
-                                @if a.owner { ", owner" } @else if a.admin { ", admin" }
+                                @if let Some(role) = a.role { ", " (role.name()) }
                                 @if a.bot { ", bot" }
                                 @if a.disabled { ", disabled" }
                                 ". "

@@ -89,10 +89,13 @@ impl AppState {
         actor_id: i64,
         request: AdminRequest,
     ) -> Result<Option<String>, String> {
-        admin::apply(self, actor_id, request).await
+        Ok(match admin::apply(self, actor_id, request).await? {
+            admin::Answer::Done(said) => Some(said),
+            admin::Answer::State | admin::Answer::Channels(_) => None,
+        })
     }
 
-    /// Sends the current admin state to every admin who is online.
+    /// Sends every member of staff who is online the state for their role.
     pub async fn broadcast_admin_state(&self) {
         admin::broadcast_state(self).await;
     }

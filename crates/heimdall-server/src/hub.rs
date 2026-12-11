@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use heimdall_proto::{AudioUp, ECHO_STREAM, FRAME_MS, ServerMessage, user_key};
+use heimdall_proto::{AudioUp, ECHO_STREAM, FRAME_MS, ServerMessage, ServerRole, user_key};
 
 /// The longest turn to Echo, whatever the server's longest turn: enough
 /// to test a microphone, without keeping minutes of audio in memory.
@@ -280,12 +280,11 @@ impl Echo {
 struct User {
     id: i64,
     name: String,
-    /// Gets told about new sign-ups.
-    admin: bool,
-    /// Owns the server; an admin too.
-    owner: bool,
-    /// Whether this login may use admin rights at all (an app's token may
-    /// not), for when the account is made an admin or stops being one.
+    /// Its place on the server's staff, as this login may use it: staff
+    /// hear what their role can act on (sign-ups, reports).
+    role: Option<ServerRole>,
+    /// Whether this login may use staff rights at all (an app's token may
+    /// not), for when the account is given a role or loses one.
     may_admin: bool,
     /// The device token this connection logged in with, if any.
     device: Option<i64>,
@@ -310,8 +309,8 @@ pub struct SessionInfo {
     pub user_id: i64,
     pub device: Option<i64>,
     pub auth_generation: i64,
-    pub admin: bool,
-    pub owner: bool,
+    /// Its role as this login may use it.
+    pub role: Option<ServerRole>,
     pub may_admin: bool,
     /// One of the person's own Heimdall apps, not an OAuth app.
     pub first_party: bool,
@@ -321,8 +320,8 @@ pub struct SessionInfo {
 pub struct LoginInfo {
     pub id: i64,
     pub name: String,
-    pub admin: bool,
-    pub owner: bool,
+    /// The account's role; used only if `may_admin`.
+    pub role: Option<ServerRole>,
     pub may_admin: bool,
     pub device: Option<i64>,
     pub auth_generation: i64,
@@ -439,44 +438,33 @@ impl Hub {
                 user_id: u.id,
                 device: u.device,
                 auth_generation: u.auth_generation,
-                admin: u.admin,
-                owner: u.owner,
+                role: u.role,
                 may_admin: u.may_admin,
                 first_party: u.first_party,
             })
             .collect()
     }
 
-    /// Gives a connection admin rights, or takes them away: it hears about
-    /// sign-ups, or stops hearing.
-    /// Gives or takes every connection of an account its admin and owner
-    /// rights, as each login allows.
-    pub fn set_admin_account(&mut self, account: i64, admin: bool, owner: bool) {
-        let conns: Vec<ConnId> = self
-            .ids
-            .get(&account)
-            .map(|c| c.iter().copied().collect())
-            .unwrap_or_default();
-        for conn in conns {
-            self.set_admin(conn, admin, owner);
+    /// Gives every connection of an account its role, as each login
+    /// allows.
+    pub fn set_role_account(&mut self, account: i64, role: Option<ServerRole>) {
+        for conn in self.conns_of_id(account) {
+            self.set_role(conn, role);
         }
     }
 
-    /// Gives or takes a connection's admin and owner rights, as its
-    /// app's login allows, and tells the app when they change. True if
-    /// they did.
-    pub fn set_admin(&mut self, conn: ConnId, admin: bool, owner: bool) -> bool {
+    /// Gives a connection its account's role, as its app's login allows,
+    /// and tells the app when it changes. True if it did.
+    pub fn set_role(&mut self, conn: ConnId, role: Option<ServerRole>) -> bool {
         let Some(user) = self.users.get_mut(&conn) else {
             return false;
         };
-        let owner = owner && user.may_admin;
-        let admin = (admin || owner) && user.may_admin;
-        if (user.admin, user.owner) == (admin, owner) {
+        let role = role.filter(|_| user.may_admin);
+        if user.role == role {
             return false;
         }
-        user.admin = admin;
-        user.owner = owner;
-        self.send(conn, &ServerMessage::AdminChanged { admin, owner });
+        user.role = role;
+        self.send(conn, &ServerMessage::AdminChanged { role });
         true
     }
 
@@ -550,8 +538,7 @@ impl Hub {
             User {
                 id: who.id,
                 name: who.name,
-                admin: who.admin && who.may_admin,
-                owner: who.owner && who.may_admin,
+                role: who.role.filter(|_| who.may_admin),
                 may_admin: who.may_admin,
                 device: who.device,
                 first_party: who.first_party,
@@ -628,12 +615,12 @@ impl Hub {
         }
     }
 
-    /// Connections of admins who are online.
-    pub fn admin_conns(&self) -> Vec<ConnId> {
+    /// Connections of staff who are online with at least role `least`,
+    /// and the role of each.
+    pub fn staff_conns(&self, least: ServerRole) -> Vec<(ConnId, ServerRole)> {
         self.users
             .iter()
-            .filter(|(_, u)| u.admin)
-            .map(|(c, _)| *c)
+            .filter_map(|(c, u)| u.role.filter(|r| *r >= least).map(|r| (*c, r)))
             .collect()
     }
 
@@ -832,8 +819,7 @@ mod tests {
             LoginInfo {
                 id: 1,
                 name: "Kim".into(),
-                admin: true,
-                owner: false,
+                role: Some(ServerRole::Admin),
                 may_admin: false,
                 device: None,
                 auth_generation: 0,
@@ -841,7 +827,7 @@ mod tests {
             },
         );
         assert!(
-            hub.admin_conns().is_empty(),
+            hub.staff_conns(ServerRole::Moderator).is_empty(),
             "no admin rights for this login"
         );
         hub.send_account(1, None, &ServerMessage::LinkWaiting);

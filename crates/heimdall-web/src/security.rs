@@ -665,7 +665,7 @@ async fn device_confirm(state: &AppState, s: &TokenUse, code: &str) -> Response 
         },
         None => "An app".into(),
     };
-    let scopes = crate::oauth::shown_scopes(&grant.scopes, s.account.admin);
+    let scopes = crate::oauth::shown_scopes(&grant.scopes, s.account.role.is_some());
     let code = heimdall_server::db::normalize_user_code(code).unwrap_or_default();
     page(
         "Approve an app",
@@ -729,7 +729,7 @@ pub(crate) async fn device_decide(
     };
     let approve = form.decision == "approve";
     // An account that is not an admin cannot give an app admin rights.
-    let scopes = crate::oauth::scopes_for(&grant.scopes, s.account.admin);
+    let scopes = crate::oauth::scopes_for(&grant.scopes, s.account.role.is_some());
     match state
         .db()
         .decide_grant(grant.id, s.account.id, approve, Some(&scopes))

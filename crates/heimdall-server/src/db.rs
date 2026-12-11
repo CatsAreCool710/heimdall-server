@@ -10,7 +10,7 @@ use std::str::FromStr;
 
 use anyhow::Context;
 use heimdall_proto::moderation::ChannelState;
-use heimdall_proto::{DeviceCert, IdentityInfo, InboxItem, SignedDeviceList};
+use heimdall_proto::{DeviceCert, IdentityInfo, InboxItem, ServerRole, SignedDeviceList};
 use sqlx::Row;
 use sqlx::sqlite::{
     SqliteAutoVacuum, SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions,
@@ -22,12 +22,14 @@ pub use heimdall_opaque::{MAX_PASSWORD_CHARS, MIN_PASSWORD_CHARS};
 mod accounts;
 mod messages;
 mod security;
+mod staff;
 pub use accounts::NewInvite;
 pub use messages::{Kind, NewTurn, StoredTurn, Window};
 pub use security::{
     BACKUP_CODES, Grant, GrantKind, GrantState, LoginRecord, StoredPasskey, TotpSecret,
     normalize_user_code,
 };
+pub use staff::{MAX_REPORTS, NewReport};
 
 /// The schema, as sqlx migrations in `migrations/`, built into the program.
 /// Each runs once, in order, and is checksummed: a released migration must
@@ -201,9 +203,10 @@ pub struct Account {
     /// Spelled as it was registered.
     pub username: String,
     pub disabled: bool,
-    pub admin: bool,
-    /// Owns the server: always an admin too.
-    pub owner: bool,
+    /// Its place on the server's staff, if any: owner if the `owner`
+    /// column says so, else admin if `admin` does, else moderator if
+    /// `moderator` does.
+    pub role: Option<ServerRole>,
     /// Moves on whenever all the account's logins must end (a new
     /// password, logging out everywhere, being disabled). A login that
     /// read an older one is no longer valid.
@@ -223,8 +226,36 @@ pub struct DirectoryEntry {
     pub bot: bool,
 }
 
+/// What someone making a channel with a blocked name is told.
+pub const BLOCKED_NAME: &str = "That name can't be used on this server.";
+
 /// The columns an `Account` is read from.
-const ACCOUNT_COLUMNS: &str = "id, username, disabled, admin, owner, auth_generation";
+const ACCOUNT_COLUMNS: &str = "id, username, disabled, admin, owner, moderator, auth_generation";
+
+impl Account {
+    /// Whether it is one of the server's admins or owners.
+    pub fn is_admin(&self) -> bool {
+        self.role >= Some(ServerRole::Admin)
+    }
+
+    /// Whether it owns the server.
+    pub fn is_owner(&self) -> bool {
+        self.role == Some(ServerRole::Owner)
+    }
+}
+
+/// An account's role from its `owner`, `admin` and `moderator` columns.
+fn role_from(r: &sqlx::sqlite::SqliteRow) -> Option<ServerRole> {
+    if r.get::<i64, _>("owner") != 0 {
+        Some(ServerRole::Owner)
+    } else if r.get::<i64, _>("admin") != 0 {
+        Some(ServerRole::Admin)
+    } else if r.get::<i64, _>("moderator") != 0 {
+        Some(ServerRole::Moderator)
+    } else {
+        None
+    }
+}
 
 /// A channel put in the directory by [`Db::create_channel`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -282,6 +313,8 @@ async fn forget_room(conn: &mut sqlx::SqliteConnection, room: &str) -> anyhow::R
         "DELETE FROM room_items WHERE room = ?",
         "DELETE FROM room_retention WHERE room = ?",
         "DELETE FROM room_welcome WHERE room = ?",
+        "DELETE FROM channel_members WHERE room = ?",
+        "DELETE FROM channel_removals WHERE room = ?",
     ] {
         sqlx::query(sql).bind(room).execute(&mut *conn).await?;
     }
@@ -311,17 +344,45 @@ async fn take_back_name_room(
     Ok(squatted)
 }
 
-/// Counts a channel made by account `user_id`, within `tx`: `Err` (with
-/// why, for the person) if it has made as many as it may. Counted, never
-/// recorded: the directory names nobody.
+/// Who makes a channel, for [`Db::create_channel`] and
+/// [`Db::create_private_channel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Maker {
+    pub user_id: i64,
+    /// Most channels it may have made and still have; 0 for no limit. Server
+    /// staff have none, and are not counted toward
+    /// [`MAX_CHANNELS_PER_ACCOUNT`] either.
+    pub per_account: u32,
+    /// Server staff: no limit on how many channels.
+    pub staff: bool,
+}
+
+/// Counts a channel made by `maker`, within `tx`, and notes it as theirs:
+/// `Err` (with why, for the person) if it has made as many as it may, in
+/// all ([`MAX_CHANNELS_PER_ACCOUNT`]) or that it still has
+/// ([`Maker::per_account`]). Call before the channel is added.
 async fn count_channel(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    user_id: i64,
+    maker: Maker,
 ) -> anyhow::Result<Result<(), String>> {
+    if maker.staff {
+        return Ok(Ok(()));
+    }
+    if maker.per_account > 0 {
+        let has: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM channels WHERE created_by = ?")
+            .bind(maker.user_id)
+            .fetch_one(&mut **tx)
+            .await?;
+        if has >= i64::from(maker.per_account) {
+            return Ok(Err(format!(
+                "You have {has} channels, as many as one account may have on this server. Close one to make another."
+            )));
+        }
+    }
     let counted = sqlx::query(
         "UPDATE users SET channels_made = channels_made + 1 WHERE id = ? AND channels_made < ?",
     )
-    .bind(user_id)
+    .bind(maker.user_id)
     .bind(MAX_CHANNELS_PER_ACCOUNT)
     .execute(&mut **tx)
     .await?;
@@ -338,8 +399,7 @@ fn account_from(r: &sqlx::sqlite::SqliteRow) -> Account {
         id: r.get("id"),
         username: r.get("username"),
         disabled: r.get::<i64, _>("disabled") != 0,
-        admin: r.get::<i64, _>("admin") != 0,
-        owner: r.get::<i64, _>("owner") != 0,
+        role: role_from(r),
         auth_generation: r.get("auth_generation"),
     }
 }
@@ -679,8 +739,7 @@ impl Db {
                 id: done.last_insert_rowid(),
                 username,
                 disabled: false,
-                admin,
-                owner: false,
+                role: admin.then_some(ServerRole::Admin),
                 auth_generation: 0,
             }),
             Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
@@ -837,6 +896,37 @@ impl Db {
         Ok(done.rows_affected() > 0)
     }
 
+    /// Makes an account one of the server's moderators, or takes that
+    /// away. An admin or owner stays one. False if there is no such
+    /// account.
+    pub async fn set_moderator(&self, username: &str, moderator: bool) -> anyhow::Result<bool> {
+        let done = sqlx::query("UPDATE users SET moderator = ? WHERE name_key = ? AND pending = 0")
+            .bind(moderator as i64)
+            .bind(heimdall_proto::user_key(username))
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Gives an account that does not own the server the role `role`
+    /// (moderator, admin or none). Owners are made with [`Db::set_owner`]
+    /// alone. False if there is no such account, or it is an owner.
+    pub async fn set_role(&self, username: &str, role: Option<ServerRole>) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            role != Some(ServerRole::Owner),
+            "owners are made with set_owner"
+        );
+        let done = sqlx::query(
+            "UPDATE users SET admin = ?, moderator = ? WHERE name_key = ? AND pending = 0 AND owner = 0",
+        )
+        .bind((role == Some(ServerRole::Admin)) as i64)
+        .bind((role == Some(ServerRole::Moderator)) as i64)
+        .bind(heimdall_proto::user_key(username))
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
     // --- sign-ups -------------------------------------------------------
 
     pub async fn signup_mode(&self) -> anyhow::Result<heimdall_proto::SignupMode> {
@@ -889,7 +979,7 @@ impl Db {
     /// Active accounts, as admins see them: names and standing only.
     pub async fn account_list(&self) -> anyhow::Result<Vec<heimdall_proto::AccountInfo>> {
         let rows = sqlx::query(
-            "SELECT username, admin, owner, disabled, bot FROM users WHERE pending = 0 ORDER BY username",
+            "SELECT username, admin, owner, moderator, disabled, bot FROM users WHERE pending = 0 ORDER BY username",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -897,8 +987,7 @@ impl Db {
             .into_iter()
             .map(|r| heimdall_proto::AccountInfo {
                 name: r.get("username"),
-                admin: r.get("admin"),
-                owner: r.get("owner"),
+                role: role_from(&r),
                 disabled: r.get("disabled"),
                 bot: r.get("bot"),
             })
@@ -1838,15 +1927,15 @@ impl Db {
     }
 
     /// Puts a channel in the directory. `Ok(Some(..))` if it is new,
-    /// `Ok(None)` if the name was taken, `Err` if it is no good or account
-    /// `by` has made as many as it may. `by` is None for the server's own
-    /// commands, which have no limit.
+    /// `Ok(None)` if the name was taken, `Err` if it is no good, blocked
+    /// ([`Db::block_name`]), or `by` has made as many as it may. `by` is
+    /// None for the server's own commands, which have no limit.
     pub async fn create_channel(
         &self,
         name: &str,
         domain: &str,
         state: Option<&ChannelState>,
-        by: Option<i64>,
+        by: Option<Maker>,
     ) -> anyhow::Result<Result<Option<NewChannel>, String>> {
         let name = match heimdall_proto::validate_channel_name(name) {
             Ok(name) => name,
@@ -1854,6 +1943,14 @@ impl Db {
         };
         let room = heimdall_proto::channel_room_id(&name, domain);
         let mut tx = self.begin_write().await?;
+        let blocked: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM blocked_names WHERE name_key = ?)")
+                .bind(heimdall_proto::channel_key(&name))
+                .fetch_one(&mut *tx)
+                .await?;
+        if blocked {
+            return Ok(Err(BLOCKED_NAME.into()));
+        }
         let mut took_over = false;
         // A channel that had the name moved away lately. Made invite-only,
         // its old room keeps the name, to tell members who were away where
@@ -1890,20 +1987,22 @@ impl Db {
         if taken {
             return Ok(Ok(None));
         }
-        let done =
-            sqlx::query("INSERT OR IGNORE INTO channels (name, state, room_id) VALUES (?, ?, ?)")
-                .bind(&name)
-                .bind(state.map(|s| serde_json::to_string(&s)).transpose()?)
-                .bind(&room)
-                .execute(&mut *tx)
-                .await?;
-        if done.rows_affected() == 0 {
-            return Ok(Ok(None));
-        }
-        if let Some(user_id) = by
-            && let Err(e) = count_channel(&mut tx, user_id).await?
+        if let Some(maker) = by
+            && let Err(e) = count_channel(&mut tx, maker).await?
         {
             return Ok(Err(e));
+        }
+        let done = sqlx::query(
+            "INSERT OR IGNORE INTO channels (name, state, room_id, created_by) VALUES (?, ?, ?, ?)",
+        )
+        .bind(&name)
+        .bind(state.map(|s| serde_json::to_string(&s)).transpose()?)
+        .bind(&room)
+        .bind(by.map(|m| m.user_id))
+        .execute(&mut *tx)
+        .await?;
+        if done.rows_affected() == 0 {
+            return Ok(Ok(None));
         }
         // Anyone can work out a channel's room before the channel exists;
         // one made closable then must not stay deletable by its maker.
@@ -1918,33 +2017,34 @@ impl Db {
     /// Makes `room` an invite-only channel with first state `state`: a channel with
     /// no name, never listed. `Ok(true)` if it is made, `Ok(false)` if the
     /// room is already in use (a conversation or a channel: nobody may
-    /// take over a room others are in), `Err` if account `by` has made as
-    /// many channels as it may.
+    /// take over a room others are in), `Err` if `by` has made as many
+    /// channels as it may.
     pub async fn create_private_channel(
         &self,
         room: &str,
         state: &ChannelState,
-        by: i64,
+        by: Maker,
     ) -> anyhow::Result<Result<bool, String>> {
         let state = serde_json::to_string(state)?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
+        if let Err(e) = count_channel(&mut tx, by).await? {
+            return Ok(Err(e));
+        }
         // One statement, so a room made meanwhile cannot slip in between
         // checking and adding.
         let done = sqlx::query(
-            "INSERT INTO channels (name, state, room_id) SELECT NULL, ?1, ?2
+            "INSERT INTO channels (name, state, room_id, created_by) SELECT NULL, ?1, ?2, ?3
               WHERE NOT EXISTS (SELECT 1 FROM rooms WHERE id = ?2)
                 AND NOT EXISTS (SELECT 1 FROM channels WHERE room_id = ?2)
                 AND NOT EXISTS (SELECT 1 FROM moved_rooms WHERE room = ?2)",
         )
         .bind(state)
         .bind(room)
+        .bind(by.user_id)
         .execute(&mut *tx)
         .await?;
         if done.rows_affected() == 0 {
             return Ok(Ok(false));
-        }
-        if let Err(e) = count_channel(&mut tx, by).await? {
-            return Ok(Err(e));
         }
         tx.commit().await?;
         Ok(Ok(true))
@@ -2026,6 +2126,12 @@ impl Db {
         let mut conn = self.pool.acquire().await?;
         for old in moved_from(&mut conn, &room).await? {
             forget_room(&mut conn, &old).await?;
+        }
+        for sql in [
+            "DELETE FROM channel_members WHERE room = ?",
+            "DELETE FROM channel_removals WHERE room = ?",
+        ] {
+            sqlx::query(sql).bind(&room).execute(&mut *conn).await?;
         }
         drop(conn);
         self.purge_room(&room).await?;
@@ -2439,6 +2545,17 @@ impl Db {
             .bind(m.room)
             .execute(&mut *tx)
             .await?;
+        // Its members, and those kept out of it, go along.
+        for sql in [
+            "UPDATE channel_members SET room = ?1 WHERE room = ?2",
+            "UPDATE channel_removals SET room = ?1 WHERE room = ?2",
+        ] {
+            sqlx::query(sql)
+                .bind(m.new_room)
+                .bind(m.room)
+                .execute(&mut *tx)
+                .await?;
+        }
         // The channel's history does not move with it, and the welcome
         // message is sealed with the old room's keys.
         for sql in [
@@ -2551,6 +2668,11 @@ impl Db {
                AND room_id NOT IN (SELECT room FROM moved_rooms)",
             "DELETE FROM devices WHERE token_id IS NULL AND last_seen < unixepoch() - 90 * 86400",
             "DELETE FROM inbox WHERE created_at < unixepoch() - 30 * 86400",
+            // Members are counted only while they come.
+            &format!(
+                "DELETE FROM channel_members WHERE last_open < unixepoch() - {} * 86400",
+                heimdall_proto::ACTIVE_MEMBER_DAYS
+            ),
             "DELETE FROM room_watches WHERE room_id NOT IN (SELECT id FROM rooms)",
             "DELETE FROM oauth_codes WHERE expires_at <= unixepoch()",
             // Apps registered a month ago that nobody logged in with.
@@ -2823,7 +2945,7 @@ mod tests {
         assert_eq!(generation(&db).await, 3);
         let found = db.accounts_by_ids(&[kim.id, 999]).await.unwrap();
         assert_eq!(found.len(), 1);
-        assert!(found[&kim.id].admin);
+        assert!(found[&kim.id].is_admin());
         let token = db
             .issue_token(kim.id, TokenKind::Device, "phone")
             .await
@@ -3232,13 +3354,84 @@ mod tests {
             .create_account("Root", "root password", NewAccount::Active { admin: true })
             .await
             .unwrap();
-        assert!(root.admin);
+        assert!(root.is_admin());
         db.create_user("Kim", "kim password").await.unwrap();
-        assert!(!db.verify("Kim", "kim password").await.unwrap().admin);
+        assert!(!db.verify("Kim", "kim password").await.unwrap().is_admin());
         assert!(db.set_admin("kim", true).await.unwrap());
-        assert!(db.verify("Kim", "kim password").await.unwrap().admin);
+        assert!(db.verify("Kim", "kim password").await.unwrap().is_admin());
         let list = db.account_list().await.unwrap();
-        assert!(list.iter().all(|a| a.admin));
+        assert!(list.iter().all(|a| a.role == Some(ServerRole::Admin)));
+        // Roles: owner over admin over moderator, and set_role leaves
+        // owners alone.
+        db.create_user("Sam", "sam password").await.unwrap();
+        assert!(
+            db.set_role("Sam", Some(ServerRole::Moderator))
+                .await
+                .unwrap()
+        );
+        let role = |name: &'static str| {
+            let db = db.clone();
+            async move { db.find_user(name).await.unwrap().unwrap().role }
+        };
+        assert_eq!(role("Sam").await, Some(ServerRole::Moderator));
+        assert!(db.set_role("Sam", Some(ServerRole::Admin)).await.unwrap());
+        assert_eq!(role("Sam").await, Some(ServerRole::Admin));
+        assert!(db.set_role("Sam", None).await.unwrap());
+        assert_eq!(role("Sam").await, None);
+        db.set_owner("Kim", true).await.unwrap();
+        assert!(!db.set_role("Kim", None).await.unwrap());
+        assert_eq!(role("Kim").await, Some(ServerRole::Owner));
+        assert!(db.set_role("Sam", Some(ServerRole::Owner)).await.is_err());
+    }
+
+    fn maker(user_id: i64) -> Maker {
+        Maker {
+            user_id,
+            per_account: 0,
+            staff: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn per_account_counts_the_channels_an_account_still_has() {
+        let db = Db::open_in_memory().await.unwrap();
+        let kim = db.create_user("Kim", "kim password").await.unwrap();
+        let limited = Maker {
+            per_account: 1,
+            ..maker(kim.id)
+        };
+        let room = heimdall_proto::channel_room_id("A", "example.org");
+        db.create_channel("A", "example.org", None, Some(limited))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            db.create_channel("B", "example.org", None, Some(limited))
+                .await
+                .unwrap()
+                .is_err()
+        );
+        let staff = Maker {
+            staff: true,
+            ..limited
+        };
+        assert!(
+            db.create_channel("B", "example.org", None, Some(staff))
+                .await
+                .unwrap()
+                .unwrap()
+                .is_some()
+        );
+        // Closed, they no longer count.
+        db.close_channel(&room).await.unwrap().unwrap();
+        let b = heimdall_proto::channel_room_id("B", "example.org");
+        db.close_channel(&b).await.unwrap().unwrap();
+        db.create_channel("C", "example.org", None, Some(limited))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
@@ -3357,18 +3550,18 @@ mod tests {
         let kim = db.create_user("Kim", "kim password").await.unwrap();
         for i in 0..MAX_CHANNELS_PER_ACCOUNT {
             let name = format!("Channel{i}");
-            let made = db.create_channel(&name, "example.org", None, Some(kim.id));
+            let made = db.create_channel(&name, "example.org", None, Some(maker(kim.id)));
             let made = made.await.unwrap().unwrap().unwrap();
             assert_eq!(made.name, name);
         }
-        let one_more = db.create_channel("OneMore", "example.org", None, Some(kim.id));
+        let one_more = db.create_channel("OneMore", "example.org", None, Some(maker(kim.id)));
         assert!(one_more.await.unwrap().is_err());
         assert_eq!(
             db.find_channel("OneMore", "example.org").await.unwrap(),
             None
         );
         // A name already taken costs nothing and says so.
-        let taken = db.create_channel("Channel0", "example.org", None, Some(kim.id));
+        let taken = db.create_channel("Channel0", "example.org", None, Some(maker(kim.id)));
         assert_eq!(taken.await.unwrap(), Ok(None));
         let room = heimdall_proto::channel_room_id("Channel7", "example.org");
         assert_eq!(
@@ -3543,7 +3736,7 @@ mod tests {
         let state = new_channel_state(1);
         let room = |name: &str| heimdall_proto::channel_room_id(name, "example.org");
         for private in ["p0", "p1"] {
-            db.create_private_channel(private, &new_channel_state(1), kim.id)
+            db.create_private_channel(private, &new_channel_state(1), maker(kim.id))
                 .await
                 .unwrap()
                 .unwrap();
@@ -3556,7 +3749,7 @@ mod tests {
         // group, history and a welcome message.
         let e = room("E");
         assert_eq!(
-            db.create_private_channel(&e, &new_channel_state(2), kim.id)
+            db.create_private_channel(&e, &new_channel_state(2), maker(kim.id))
                 .await
                 .unwrap(),
             Ok(true)

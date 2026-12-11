@@ -282,7 +282,7 @@ impl Authorizer for Store<'_> {
             .await
             .map_err(|e| tracing::error!("reading an OAuth owner: {e:#}"))?
             .ok_or(())?;
-        if !account.admin {
+        if account.role.is_none() {
             let kept: Vec<&str> = grant.scope.iter().filter(|s| *s != "admin").collect();
             // Nothing left that the person saw and allowed.
             if kept.is_empty() {
@@ -404,7 +404,9 @@ fn describe_scope(scope: &str, admin: bool) -> Option<&'static str> {
         "talk" => {
             "Log in as you to join conversations it has the keys for, and talk and listen in them. It cannot open your conversations, contacts or channels, and cannot change your account's keys or devices."
         }
-        "admin" if admin => "Manage this server: sign-ups and accounts.",
+        "admin" if admin => {
+            "Manage this server as one of its staff: reports and channels, and for admins sign-ups and accounts."
+        }
         "account" => {
             "Become one of your devices, as if you had logged in to it with your password: it gets your account's keys, so it can read and send your messages and change your account."
         }
@@ -442,7 +444,7 @@ fn approval_page(
                 h2 { "It asks to" }
                 ul {
                     @for scope in scopes {
-                        @if let Some(text) = describe_scope(scope, s.account.admin) {
+                        @if let Some(text) = describe_scope(scope, s.account.role.is_some()) {
                             li { (text) }
                         }
                     }
@@ -1192,7 +1194,7 @@ async fn verify_credentials(State(state): State<AppState>, headers: HeaderMap) -
                 "username": a.username,
                 "acct": a.username,
                 "address": format!("{}@{}", a.username, state.config().domain),
-                "admin": a.admin && found.allows("admin"),
+                "admin": a.is_admin() && found.allows("admin"),
             })))
         }
         Ok(_) => unauthorized(),
