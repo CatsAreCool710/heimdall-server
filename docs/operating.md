@@ -174,7 +174,9 @@ Users who are logged in hear it within a minute; the others when they next
 log in, for `[announcements] keep_days` (7 by default).
 
 The message of the day is sent at login: what the server is for, its
-rules, who runs it. It comes from `[server] motd` or `motd_file` in the
+rules, who runs it. The apps show it at login only when it has changed
+since that device last showed it, and at once when it changes; people can
+ask their app to read it again. It comes from `[server] motd` or `motd_file` in the
 config, and admins can change it while the server runs:
 
 ```sh
@@ -201,7 +203,7 @@ name on the server, only a room id.
 | Command | What it does |
 |---------|--------------|
 | `channel list` | Lists public channels' names, and how many invite-only channels there are. |
-| `channel delete NAME` | Takes a public channel out of the directory, deletes its stored history, and forgets the rooms it moved away from. |
+| `channel delete NAME` | Takes a public channel out of the directory, deletes its conversation and stored history, and forgets the rooms it moved away from. Those in it are put out of the conversation; a channel made later with the name starts a new one. |
 | `channel reset NAME` | Starts a broken or taken-over channel's conversation over with a fresh group. Members join the new one the next time they connect. |
 | `channel reset-room ROOM` | The same by room id, for an invite-only channel. |
 | `channel purge NAME` | Deletes a channel's stored history and welcome message. |

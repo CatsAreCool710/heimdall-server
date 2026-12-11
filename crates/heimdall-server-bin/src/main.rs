@@ -184,9 +184,9 @@ enum UserCommand {
 enum ChannelCommand {
     /// List channel names, and count invite-only channels, which have none.
     List,
-    /// Take a channel out of the directory and delete its stored history.
-    /// Its conversation goes on for those already in it; nobody new can
-    /// find it by name.
+    /// Take a channel out of the directory, and delete its conversation
+    /// and stored history. Those in it are put out of the conversation;
+    /// a channel made later with the name starts a new one.
     Delete { name: String },
     /// Start a channel's conversation over with a fresh group, for one
     /// that was broken or taken over. Members join the new one the next

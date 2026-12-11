@@ -1747,9 +1747,10 @@ impl Db {
         Ok(())
     }
 
-    /// Takes a channel out of the directory, and deletes its room's stored
-    /// history and history settings. `domain` finds the room of a channel
-    /// whose room id was not stored yet.
+    /// Takes a channel out of the directory, deletes its room's stored
+    /// history and history settings, and ends its conversation (the
+    /// room's group is reset). `domain` finds the room of a channel whose
+    /// room id was not stored yet.
     pub async fn delete_channel(&self, name: &str, domain: &str) -> anyhow::Result<bool> {
         let deleted: Option<(Option<String>, String)> =
             sqlx::query_as("DELETE FROM channels WHERE name IS NOT NULL AND (name = ? OR room_id = ?) RETURNING room_id, name")
