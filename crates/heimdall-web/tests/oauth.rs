@@ -179,14 +179,19 @@ impl Site {
         let res = self
             .http
             .post(format!("{}/oauth/token", self.base))
-            .form(&[
-                ("grant_type", "authorization_code"),
-                ("code", code),
-                ("redirect_uri", REDIRECT),
-                ("client_id", app["client_id"].as_str().unwrap()),
-                ("client_secret", app["client_secret"].as_str().unwrap()),
-                ("code_verifier", VERIFIER),
-            ])
+            .form(
+                &[
+                    ("grant_type", "authorization_code"),
+                    ("code", code),
+                    ("redirect_uri", REDIRECT),
+                    ("client_id", app["client_id"].as_str().unwrap()),
+                    ("code_verifier", VERIFIER),
+                ]
+                .into_iter()
+                // An app with no secret sends none.
+                .chain(app["client_secret"].as_str().map(|s| ("client_secret", s)))
+                .collect::<Vec<_>>(),
+            )
             .send()
             .await
             .unwrap();
@@ -375,7 +380,7 @@ async fn denying_an_app_is_said_plainly() {
 async fn app_token(site: &Site, name: &str, scope: &str) -> String {
     let (status, app) = site
         .register(&format!(
-            r#"{{"client_name":"Test app","redirect_uris":"{LOOPBACK}","scopes":"{scope}"}}"#
+            r#"{{"client_name":"Test app","redirect_uris":"{LOOPBACK}","scopes":"{scope}","token_endpoint_auth_method":"none"}}"#
         ))
         .await;
     assert_eq!(status, StatusCode::OK, "{app}");
@@ -519,7 +524,7 @@ async fn the_account_scope_trades_once_for_a_full_device_login() {
     let scope = "read talk account";
     let (status, app) = site
         .register(&format!(
-            r#"{{"client_name":"Test app","redirect_uris":"{LOOPBACK}","scopes":"{scope}"}}"#
+            r#"{{"client_name":"Test app","redirect_uris":"{LOOPBACK}","scopes":"{scope}","token_endpoint_auth_method":"none"}}"#
         ))
         .await;
     assert_eq!(status, StatusCode::OK, "{app}");
@@ -597,6 +602,65 @@ async fn the_account_scope_trades_once_for_a_full_device_login() {
         ws_recv(&mut device).await,
         ServerMessage::Welcome { .. }
     ));
+}
+
+/// Only an app on the person's own computer may ask to become one of
+/// their devices: not one with a secret, nor one sent back to a website.
+#[tokio::test]
+async fn only_an_app_on_this_computer_may_ask_for_account() {
+    let site = start().await;
+    for body in [
+        format!(
+            r#"{{"client_name":"Web","redirect_uris":"https://app.example.net/cb","scopes":"read account","token_endpoint_auth_method":"none"}}"#
+        ),
+        format!(
+            r#"{{"client_name":"Secret","redirect_uris":"{LOOPBACK}","scopes":"read account"}}"#
+        ),
+    ] {
+        let (status, answer) = site.register(&body).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {answer}");
+    }
+    let (status, answer) = site
+        .register(r#"{"client_name":"Terminal","scopes":"read account","token_endpoint_auth_method":"none"}"#)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+}
+
+/// The account scope gives an app admin rights only if it asked for
+/// them and the person approving is an admin.
+#[tokio::test]
+async fn the_account_scope_without_admin_gives_no_admin() {
+    let site = start().await;
+    let scope = "read talk account";
+    let (_, app) = site
+        .register(&format!(
+            r#"{{"client_name":"Test app","redirect_uris":"{LOOPBACK}","scopes":"{scope}","token_endpoint_auth_method":"none"}}"#
+        ))
+        .await;
+    let client_id = app["client_id"].as_str().unwrap().to_string();
+    let cookie = site.browser_as("Root").await;
+    let url = site.authorize_url(&client_id, scope, true);
+    let code = site.approve(&cookie, &url).await;
+    let (_, token) = site.token(&app, &code).await;
+    let access = token["access_token"].as_str().unwrap().to_string();
+    let ws_url = format!("{}/ws", site.base.replace("http://", "ws://"));
+    let (mut ws, _) = connect_async(&ws_url).await.unwrap();
+    ws_send(
+        &mut ws,
+        ClientMessage::TokenLogin {
+            token: access,
+            protocol: PROTOCOL_VERSION,
+            device: Some("Root's laptop".into()),
+            key_device: Some("root-laptop-02".into()),
+        },
+    )
+    .await;
+    let ServerMessage::Welcome { device_token, .. } = ws_recv(&mut ws).await else {
+        panic!("no welcome");
+    };
+    let (status, me) = site.me(&device_token.unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["admin"], false, "{me}");
 }
 
 #[tokio::test]

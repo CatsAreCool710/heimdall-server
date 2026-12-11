@@ -677,6 +677,7 @@ async fn device_confirm(state: &AppState, s: &TokenUse, code: &str) -> Response 
         Some(s),
         html! {
             p class="lead" { strong { (app) } " with the code " span class="mono" { (code) } " wants to log in as you." }
+            (crate::oauth::account_warning(grant.scopes.split_whitespace()))
             p { "It will be able to:" }
             ul { @for text in &scopes { li { (text) } } }
             p { "Only approve it if you started this login yourself, on a device of yours." }

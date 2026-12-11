@@ -1105,6 +1105,16 @@ impl Db {
         Ok(token)
     }
 
+    /// Narrows what a token may do to `scopes`.
+    pub async fn set_token_scopes(&self, token_id: i64, scopes: &str) -> anyhow::Result<()> {
+        sqlx::query("UPDATE tokens SET scopes = ? WHERE id = ?")
+            .bind(scopes)
+            .bind(token_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Checks a token. Expired tokens, and tokens of disabled accounts, do
     /// not count. A link token is used up by this; a device token's time
     /// is extended.

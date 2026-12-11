@@ -622,7 +622,7 @@ async fn apps_log_in_with_a_code_approved_on_the_web() {
         .json(
             "/api/v1/apps",
             None,
-            json!({ "client_name": "Terminal app", "scopes": "read talk admin", "token_endpoint_auth_method": "none" }),
+            json!({ "client_name": "Terminal app", "scopes": "read talk admin account", "token_endpoint_auth_method": "none" }),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{app}");
@@ -752,6 +752,21 @@ async fn apps_log_in_with_a_code_approved_on_the_web() {
         .unwrap();
     let (_, answer) = poll(&site, &client_id, secret).await;
     assert_eq!(answer["error"], "expired_token");
+
+    // An app asking to become one of your devices is warned about here
+    // as on the authorize page.
+    let grant = ask(&site, &client_id, "read talk account")
+        .await
+        .json_value()
+        .await;
+    let code = grant["user_code"].as_str().unwrap();
+    let page = site
+        .get(&format!("/device?code={code}"), Some(&kim))
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("everything your password does"), "{page}");
 
     // Logged out, the approval page sends you to log in and back.
     let res = site.get("/device?code=BCDF-GHJK", None).await;

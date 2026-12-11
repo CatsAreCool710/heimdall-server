@@ -101,6 +101,20 @@ fn db_error(e: anyhow::Error) -> RegistrarError {
     RegistrarError::PrimitiveError
 }
 
+/// Whether `u` is plain http to this computer.
+fn loopback_url(u: &url::Url) -> bool {
+    u.scheme() == "http"
+        && matches!(
+            u.host_str(),
+            Some("127.0.0.1") | Some("[::1]") | Some("localhost")
+        )
+}
+
+/// Whether redirect URI `uri` is plain http to this computer.
+fn loopback(uri: &str) -> bool {
+    url::Url::parse(uri).is_ok_and(|u| loopback_url(&u))
+}
+
 /// Whether `given` is the registered redirect URI `registered`. A loopback
 /// one may come back on any port (RFC 8252, 7.3).
 fn redirect_matches(registered: &str, given: &str) -> bool {
@@ -110,15 +124,8 @@ fn redirect_matches(registered: &str, given: &str) -> bool {
     let (Ok(r), Ok(g)) = (url::Url::parse(registered), url::Url::parse(given)) else {
         return false;
     };
-    let loopback = |u: &url::Url| {
-        u.scheme() == "http"
-            && matches!(
-                u.host_str(),
-                Some("127.0.0.1") | Some("[::1]") | Some("localhost")
-            )
-    };
-    loopback(&r)
-        && loopback(&g)
+    loopback_url(&r)
+        && loopback_url(&g)
         && r.host_str() == g.host_str()
         && r.path() == g.path()
         && r.query() == g.query()
@@ -405,6 +412,17 @@ fn describe_scope(scope: &str, admin: bool) -> Option<&'static str> {
     })
 }
 
+/// The warning both approval pages give an app asking for `account`.
+pub(crate) fn account_warning<'a>(mut scopes: impl Iterator<Item = &'a str>) -> maud::Markup {
+    html! {
+        @if scopes.any(|s| s == "account") {
+            p class="notice problem" {
+                "This gives the app everything your password does. Allow it only for a Heimdall app you started yourself just now, on a device you trust. If you did not, choose Deny."
+            }
+        }
+    }
+}
+
 fn approval_page(
     s: &TokenUse,
     client: &OAuthClient,
@@ -419,11 +437,7 @@ fn approval_page(
             @if !client.website.is_empty() {
                 p { "It says its website is " (client.website) "." }
             }
-            @if scopes.iter().any(|s| s == "account") {
-                p class="notice problem" {
-                    "This gives the app everything your password does. Allow it only for a Heimdall app you started yourself just now, on a device you trust. If you did not, choose Deny."
-                }
-            }
+            (account_warning(scopes.iter().map(String::as_str)))
             div class="card" {
                 h2 { "It asks to" }
                 ul {
@@ -697,6 +711,20 @@ async fn register(
             &format!("unknown scope {bad}; there are read, talk, admin and account"),
         );
     }
+    // `account` makes the app one of the person's devices. Only an app
+    // on the person's own computer may ask for it: one with no secret
+    // that is sent back to this computer or logs in with a code, as
+    // Heimdall's apps do. A website cannot.
+    let confidential = app.token_endpoint_auth_method != "none";
+    if scopes.split(' ').any(|s| s == "account")
+        && (confidential || !uris.iter().all(|u| loopback(u)))
+    {
+        return api_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_scope",
+            "only an app with no secret, sent back to http on 127.0.0.1 or logging in with a code, may ask for account",
+        );
+    }
     let website = app.website.trim();
     if website.len() > 300 || (!website.is_empty() && !website.starts_with("https://")) {
         return api_error(
@@ -705,7 +733,6 @@ async fn register(
             "website must be an https URL",
         );
     }
-    let confidential = app.token_endpoint_auth_method != "none";
     match state
         .db()
         .register_client(name, website, &uris, &scopes, confidential)

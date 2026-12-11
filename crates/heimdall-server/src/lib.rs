@@ -1658,8 +1658,16 @@ async fn login(
                             reject("server error".into());
                             return None;
                         }
+                        // Admin only if the approval gave it: an app that
+                        // did not ask for it, or an account that was not an
+                        // admin when it approved, does not get it now.
+                        let scopes = if found.allows("admin") {
+                            db::ALL_SCOPES.to_string()
+                        } else {
+                            "read talk".to_string()
+                        };
                         let found = db::TokenUse {
-                            scopes: db::ALL_SCOPES.to_string(),
+                            scopes,
                             app: false,
                             ..found
                         };
@@ -1733,6 +1741,13 @@ async fn login(
             Ok(token) => {
                 if let Ok(Some(found)) = state.db.use_token(&token, TokenKind::Device).await {
                     device_token = Some(found.token_id);
+                    // A device approved through the browser keeps what it
+                    // was approved for: not admin, unless that was.
+                    if scopes != db::ALL_SCOPES
+                        && let Err(e) = state.db.set_token_scopes(found.token_id, &scopes).await
+                    {
+                        tracing::error!("token login: {e:#}");
+                    }
                 }
                 new_token = Some(token);
             }
