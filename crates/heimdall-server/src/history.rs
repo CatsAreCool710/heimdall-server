@@ -49,7 +49,26 @@ const SWEEP_EVERY: Duration = Duration::from_secs(60);
 const MOTD_SETTING: &str = "motd";
 
 pub(crate) fn now() -> i64 {
-    chrono::Utc::now().timestamp()
+    chrono::Utc::now().timestamp() + test_clock_offset()
+}
+
+/// Tests set `HEIMDALL_TEST_CLOCK_OFFSET` (seconds) to run a server whose
+/// clock is wrong. Only a debug build reads it: a release build's clock
+/// is the system's.
+#[cfg(debug_assertions)]
+fn test_clock_offset() -> i64 {
+    static OFFSET: std::sync::LazyLock<i64> = std::sync::LazyLock::new(|| {
+        std::env::var("HEIMDALL_TEST_CLOCK_OFFSET")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    });
+    *OFFSET
+}
+
+#[cfg(not(debug_assertions))]
+fn test_clock_offset() -> i64 {
+    0
 }
 
 /// A turn being recorded as it is relayed: its sealed frames, which the
