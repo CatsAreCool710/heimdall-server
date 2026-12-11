@@ -101,8 +101,7 @@ pub const MAX_CONNECTIONS: usize = 20;
 #[derive(Debug, Clone)]
 pub struct Config {
     /// The domain this server is for, as in `kim@example.org`. Users and
-    /// channels on this server are addressed with it, and other servers will
-    /// find this one by it once federation lands.
+    /// channels on this server are addressed with it.
     pub domain: String,
     /// Longest a single talk turn may last.
     pub max_talk: Duration,

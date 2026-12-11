@@ -230,8 +230,8 @@ impl LimitsSection {
 #[serde(deny_unknown_fields)]
 pub struct ServerSection {
     /// The domain users are addressed under, as in `kim@example.org`. Pick
-    /// it once: it is part of every address, and other servers will use it
-    /// to find this one when federation lands.
+    /// it once: it is part of every address and every public channel's
+    /// room.
     pub domain: String,
     /// Where to listen. Keep it on 127.0.0.1 behind nginx.
     #[serde(default = "default_bind")]
@@ -552,8 +552,8 @@ pub fn sample(domain: &str) -> String {
 
 [server]
 # The domain users are addressed under, as in kim@{domain}.
-# Choose it once: it is part of every address, and other servers will use
-# it to find this one when federation arrives.
+# Choose it once: it is part of every address and every public channel's
+# room.
 domain = "{domain}"
 
 # Where to listen. Keep 127.0.0.1 and let nginx handle TLS in front.

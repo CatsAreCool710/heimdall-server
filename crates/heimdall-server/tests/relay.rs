@@ -2615,7 +2615,7 @@ async fn only_the_channel_admins_moderate() {
 
 #[tokio::test]
 async fn channels_keep_banned_accounts_out() {
-    use heimdall_proto::moderation::{Domains, Policy};
+    use heimdall_proto::moderation::Policy;
     let server = start().await;
     let mut kim = connect(&server.url, "Kim").await;
     let mut ana = connect(&server.url, "Ana").await;
@@ -2637,18 +2637,17 @@ async fn channels_keep_banned_accounts_out() {
     recv_room(&mut kim.ws).await; // Ana joined
 
     // Banned, Ana is put out at once and cannot come back.
-    let rules = |version, banned: &[&str], domains| Policy {
+    let rules = |version, banned: &[&str]| Policy {
         room: room.clone(),
         version,
         banned: banned.iter().map(|b| b.to_string()).collect(),
-        domains,
         ..Policy::default()
     };
     send_room(
         &mut kim.ws,
         RoomRequest::SetPolicy {
             room: room.clone(),
-            policy: admin.sign_policy(&rules(1, &["ANA@example.org"], Domains::Open)),
+            policy: admin.sign_policy(&rules(1, &["ANA@example.org"])),
         },
     )
     .await;
@@ -2699,7 +2698,7 @@ async fn channels_keep_banned_accounts_out() {
     let both = admin
         .0
         .sign_roster(&at.roster(vec![admin.admin(), next.admin()]));
-    let banned = rules(2, &["ANA@example.org"], Domains::Open);
+    let banned = rules(2, &["ANA@example.org"]);
     // Someone who is no admin cannot change the roster, nor can the rules
     // that come with it be signed by anyone but an admin of the new one.
     let eve = ChannelAdmin::generate();
@@ -2750,7 +2749,7 @@ async fn channels_keep_banned_accounts_out() {
         &mut kim.ws,
         RoomRequest::SetPolicy {
             room: room.clone(),
-            policy: admin.sign_policy_under(&rules(3, &[], Domains::Open), 1),
+            policy: admin.sign_policy_under(&rules(3, &[]), 1),
         },
     )
     .await;
@@ -2766,7 +2765,7 @@ async fn channels_keep_banned_accounts_out() {
         RoomRequest::SetAdmins {
             room: room.clone(),
             roster: next.0.sign_roster(&at.roster(vec![next.admin()])),
-            policy: next.sign_policy_under(&rules(3, &["ANA@example.org"], Domains::Open), 3),
+            policy: next.sign_policy_under(&rules(3, &["ANA@example.org"]), 3),
         },
     )
     .await;
@@ -2781,7 +2780,7 @@ async fn channels_keep_banned_accounts_out() {
         &mut kim.ws,
         RoomRequest::SetPolicy {
             room: room.clone(),
-            policy: admin.sign_policy_under(&rules(4, &[], Domains::Open), 3),
+            policy: admin.sign_policy_under(&rules(4, &[]), 3),
         },
     )
     .await;
@@ -2796,41 +2795,18 @@ async fn channels_keep_banned_accounts_out() {
         RoomEvent::Banned { room: room.clone() }
     );
 
-    // Unbanned, Ana is back in; servers left out are kept out too.
+    // Unbanned, Ana is back in.
     send_room(
         &mut kim.ws,
         RoomRequest::SetPolicy {
             room: room.clone(),
-            policy: next.sign_policy_under(&rules(4, &[], Domains::Open), 3),
+            policy: next.sign_policy_under(&rules(4, &[]), 3),
         },
     )
     .await;
     recv_room(&mut kim.ws).await;
     ana.open(&channel).await;
     recv_room(&mut kim.ws).await; // Ana joined
-    send_room(
-        &mut kim.ws,
-        RoomRequest::SetPolicy {
-            room: room.clone(),
-            policy: next.sign_policy_under(
-                &rules(5, &[], Domains::Block(vec!["example.org".into()])),
-                3,
-            ),
-        },
-    )
-    .await;
-    // That rules out Kim's own server too: both are put out.
-    for person in [&mut kim, &mut ana] {
-        loop {
-            match recv_room(&mut person.ws).await {
-                RoomEvent::ChannelChanged { .. } | RoomEvent::Left { .. } => {}
-                event => {
-                    assert_eq!(event, RoomEvent::Banned { room: room.clone() });
-                    break;
-                }
-            }
-        }
-    }
 }
 
 // --- push -----------------------------------------------------------------

@@ -42,7 +42,7 @@ folder, and the fingerprint of the server's OPAQUE key once it exists.
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `domain` | none: required | The domain users are addressed under, as in `kim@example.org`. Letters, digits, dots and hyphens, with an optional `:port`; stored in lower case. Choose it once: it is part of every address and every public channel's room, and other servers will find this one by it once federation arrives. |
+| `domain` | none: required | The domain users are addressed under, as in `kim@example.org`. Letters, digits, dots and hyphens, with an optional `:port`; stored in lower case. Choose it once: it is part of every address and every public channel's room. |
 | `bind` | `"127.0.0.1:7373"` | The TCP address for the WebSocket (`/ws`), the discovery document and, unless they have their own address, the web pages. Plain HTTP: keep it on `127.0.0.1` behind nginx. |
 | `websocket_url` | not set | Where clients connect, as published in the discovery document. Needed when the server runs on another host than the domain, such as `"wss://heimdall.example.org/ws"` for users addressed as `kim@example.org`. Must start with `wss://` (or `ws://` for testing). Not set, it is `wss://` plus whichever host the discovery request came to, then `/ws`. |
 | `motd` | not set | The message of the day, sent at login: what the server is for, its rules, who runs it. At most 2,000 characters. |
