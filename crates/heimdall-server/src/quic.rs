@@ -56,6 +56,35 @@ const KEEP_ALIVE: Duration = Duration::from_secs(25);
 /// A stream message waits this long after the last datagram, so the end of
 /// a turn cannot overtake the turn's last audio.
 const AFTER_AUDIO: Duration = Duration::from_millis(60);
+
+/// When a stream message waits for audio sent just before it
+/// ([`AFTER_AUDIO`]). Only the first message after audio waits, and the
+/// writer waits at most half the time, so text sent among audio cannot
+/// push the rest ever later.
+#[derive(Default)]
+struct AudioGap {
+    /// When the last datagram went.
+    audio: Option<tokio::time::Instant>,
+    /// When the last wait ended.
+    waited: Option<tokio::time::Instant>,
+}
+
+impl AudioGap {
+    fn audio_sent(&mut self, now: tokio::time::Instant) {
+        self.audio = Some(now);
+    }
+
+    /// Until when a stream message sent `now` waits, if it does.
+    fn wait_for_text(&mut self, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
+        let at = self.audio.take()?;
+        let until = at + AFTER_AUDIO;
+        if until <= now || self.waited.is_some_and(|w| now < w + AFTER_AUDIO) {
+            return None;
+        }
+        self.waited = Some(until);
+        Some(until)
+    }
+}
 /// The code a stopping server closes QUIC connections with, as a
 /// WebSocket's 1001 (going away).
 const GOING_AWAY: u32 = 1001;
@@ -408,7 +437,7 @@ async fn connection(state: AppState, incoming: quinn::Incoming, addr: String, sl
     let write_timeout = state.config.write_timeout;
     let writer = async move {
         let mut frames = FramedWrite::new(send, codec());
-        let mut last_audio: Option<tokio::time::Instant> = None;
+        let mut gap = AudioGap::default();
         // The server is stopping: the close says so.
         let mut going_away = false;
         while let Some(out) = rx.recv().await {
@@ -416,8 +445,8 @@ async fn connection(state: AppState, incoming: quinn::Incoming, addr: String, sl
             let write = async {
                 match out {
                     Outbound::Text(text) => {
-                        if let Some(at) = last_audio.take() {
-                            tokio::time::sleep_until(at + AFTER_AUDIO).await;
+                        if let Some(until) = gap.wait_for_text(tokio::time::Instant::now()) {
+                            tokio::time::sleep_until(until).await;
                         }
                         // A client that stops reading fills the stream's window;
                         // it is let go rather than waited on for ever.
@@ -433,7 +462,7 @@ async fn connection(state: AppState, incoming: quinn::Incoming, addr: String, sl
                         // on the stream.
                         match out_conn.send_datagram(audio.clone()) {
                             Ok(()) => {
-                                last_audio = Some(tokio::time::Instant::now());
+                                gap.audio_sent(tokio::time::Instant::now());
                                 true
                             }
                             Err(_) => tokio::time::timeout(
@@ -510,6 +539,25 @@ async fn connection(state: AppState, incoming: quinn::Incoming, addr: String, sl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_after_audio_waits_once_and_never_piles_up() {
+        let mut gap = AudioGap::default();
+        let start = tokio::time::Instant::now();
+        let ms = |n: u64| start + Duration::from_millis(n);
+        assert_eq!(gap.wait_for_text(ms(0)), None, "no audio yet");
+        gap.audio_sent(ms(0));
+        assert_eq!(gap.wait_for_text(ms(10)), Some(ms(60)));
+        assert_eq!(gap.wait_for_text(ms(60)), None, "only the first waits");
+        // Audio and text in turns: not every text waits.
+        gap.audio_sent(ms(80));
+        assert_eq!(gap.wait_for_text(ms(80)), None, "waited just now");
+        gap.audio_sent(ms(130));
+        assert_eq!(gap.wait_for_text(ms(130)), Some(ms(190)));
+        // Long after the audio: nothing to wait for.
+        gap.audio_sent(ms(300));
+        assert_eq!(gap.wait_for_text(ms(400)), None);
+    }
 
     #[test]
     fn frames_carry_their_kind() {
