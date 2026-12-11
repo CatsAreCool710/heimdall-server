@@ -194,6 +194,8 @@ pub struct Account {
     pub username: String,
     pub disabled: bool,
     pub admin: bool,
+    /// Owns the server: always an admin too.
+    pub owner: bool,
     /// Moves on whenever all the account's logins must end (a new
     /// password, logging out everywhere, being disabled). A login that
     /// read an older one is no longer valid.
@@ -214,7 +216,7 @@ pub struct DirectoryEntry {
 }
 
 /// The columns an `Account` is read from.
-const ACCOUNT_COLUMNS: &str = "id, username, disabled, admin, auth_generation";
+const ACCOUNT_COLUMNS: &str = "id, username, disabled, admin, owner, auth_generation";
 
 /// A channel put in the directory by [`Db::create_channel`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -329,6 +331,7 @@ fn account_from(r: &sqlx::sqlite::SqliteRow) -> Account {
         username: r.get("username"),
         disabled: r.get::<i64, _>("disabled") != 0,
         admin: r.get::<i64, _>("admin") != 0,
+        owner: r.get::<i64, _>("owner") != 0,
         auth_generation: r.get("auth_generation"),
     }
 }
@@ -676,6 +679,7 @@ impl Db {
                 username,
                 disabled: false,
                 admin,
+                owner: false,
                 auth_generation: 0,
             }),
             Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
@@ -803,13 +807,52 @@ impl Db {
         Ok(row.as_ref().map(account_from))
     }
 
+    /// Makes an account an admin, or takes its admin rights: never an
+    /// owner's, who stays an admin while an owner. False if there is no
+    /// such account, or it is an owner.
     pub async fn set_admin(&self, username: &str, admin: bool) -> anyhow::Result<bool> {
-        let done = sqlx::query("UPDATE users SET admin = ? WHERE name_key = ? AND pending = 0")
-            .bind(admin as i64)
-            .bind(heimdall_proto::user_key(username))
+        let done = sqlx::query(
+            "UPDATE users SET admin = ? WHERE name_key = ? AND pending = 0 AND (owner = 0 OR ? = 1)",
+        )
+        .bind(admin as i64)
+        .bind(heimdall_proto::user_key(username))
+        .bind(admin as i64)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Makes an account an owner, and so an admin, or takes its owner
+    /// rights; it stays an admin. False if there is no such account.
+    pub async fn set_owner(&self, username: &str, owner: bool) -> anyhow::Result<bool> {
+        let done = sqlx::query(
+            "UPDATE users SET owner = ?, admin = CASE WHEN ? = 1 THEN 1 ELSE admin END WHERE name_key = ? AND pending = 0",
+        )
+        .bind(owner as i64)
+        .bind(owner as i64)
+        .bind(heimdall_proto::user_key(username))
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    // --- the server's longest turn ----------------------------------------
+
+    /// The longest turn its owners set, in seconds, if they did.
+    pub async fn talk_seconds(&self) -> anyhow::Result<Option<u32>> {
+        let value: Option<String> =
+            sqlx::query_scalar("SELECT value FROM settings WHERE key = 'talk_seconds'")
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(value.and_then(|v| v.parse().ok()))
+    }
+
+    pub async fn set_talk_seconds(&self, seconds: u32) -> anyhow::Result<()> {
+        sqlx::query("INSERT INTO settings (key, value) VALUES ('talk_seconds', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+            .bind(seconds.to_string())
             .execute(&self.pool)
             .await?;
-        Ok(done.rows_affected() > 0)
+        Ok(())
     }
 
     // --- sign-ups -------------------------------------------------------
@@ -870,7 +913,7 @@ impl Db {
     /// Active accounts, as admins see them: names and standing only.
     pub async fn account_list(&self) -> anyhow::Result<Vec<heimdall_proto::AccountInfo>> {
         let rows = sqlx::query(
-            "SELECT username, admin, disabled, bot FROM users WHERE pending = 0 ORDER BY username",
+            "SELECT username, admin, owner, disabled, bot FROM users WHERE pending = 0 ORDER BY username",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -879,6 +922,7 @@ impl Db {
             .map(|r| heimdall_proto::AccountInfo {
                 name: r.get("username"),
                 admin: r.get("admin"),
+                owner: r.get("owner"),
                 disabled: r.get("disabled"),
                 bot: r.get("bot"),
             })

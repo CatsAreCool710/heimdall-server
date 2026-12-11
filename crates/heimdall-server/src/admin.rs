@@ -1,7 +1,9 @@
 //! Server administration, shared by the admin web page and the app.
 //!
-//! Admins manage accounts: who may sign up, which requests get in, and
-//! which accounts are disabled. That is all, by design. Nothing here, or
+//! Admins manage accounts: which sign-up requests get in, which accounts
+//! are bots, which are disabled, and what everyone is told. Owners, admins
+//! too, also run the server itself: who may sign up, its longest turn, its
+//! admins and restarts. That is all, by design. Nothing here, or
 //! anywhere else in the server, lets an admin read someone's lists or hear
 //! what anyone said: the server never has that to give (see
 //! `docs/privacy.md`). The only
@@ -31,6 +33,9 @@ pub(crate) async fn apply(
             return Err("server error".into());
         }
     };
+    if request.owner_only() && !actor.owner {
+        return Err("only the server's owners can do that".into());
+    }
     let result = run(state, &actor, request).await;
     match &result {
         // What was done names accounts, so it is said at debug only:
@@ -103,6 +108,11 @@ async fn run(
             if account.id == actor.id {
                 return Err("you cannot disable your own account".into());
             }
+            if account.owner {
+                return Err(format!(
+                    "{name} owns the server; an owner is disabled only on the server itself"
+                ));
+            }
             db.set_disabled(&account.username, true)
                 .await
                 .map_err(internal)?;
@@ -146,6 +156,44 @@ async fn run(
                 heimdall_proto::duration_words(seconds)
             )
         }
+        AdminRequest::SetTalkLimit { seconds } => {
+            if !(1..=heimdall_proto::MAX_TALK_SECONDS as u32).contains(&seconds) {
+                return Err(format!(
+                    "the longest turn can be from 1 to {} seconds",
+                    heimdall_proto::MAX_TALK_SECONDS
+                ));
+            }
+            db.set_talk_seconds(seconds).await.map_err(internal)?;
+            state
+                .talk_seconds
+                .store(seconds, std::sync::atomic::Ordering::Relaxed);
+            format!(
+                "Turns anywhere on the server can now be up to {}.",
+                heimdall_proto::duration_words(seconds)
+            )
+        }
+        AdminRequest::SetAdmin { name, admin } => {
+            let account = db
+                .find_user(&name)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| format!("there is no account called {name}"))?;
+            if account.owner {
+                return Err(format!(
+                    "{name} owns the server, and stays an admin while they do"
+                ));
+            }
+            db.set_admin(&account.username, admin)
+                .await
+                .map_err(internal)?;
+            // Their connections hear at once, not at the next check.
+            state.hub.lock().set_admin_account(account.id, admin, false);
+            if admin {
+                format!("{} is now an admin.", account.username)
+            } else {
+                format!("{} is no longer an admin.", account.username)
+            }
+        }
         AdminRequest::CancelRestart => {
             if crate::restart::cancel_now(state).await? {
                 "The planned restart is called off.".to_string()
@@ -177,6 +225,7 @@ pub(crate) async fn admin_state(state: &AppState) -> anyhow::Result<ServerMessag
         pending,
         accounts,
         bots,
+        talk_seconds: state.max_talk().as_secs() as u32,
     })
 }
 

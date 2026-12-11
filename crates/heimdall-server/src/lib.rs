@@ -263,6 +263,10 @@ pub struct AppState {
     quic: Arc<std::sync::OnceLock<quic::QuicInfo>>,
     /// What waits to go out to every connection together.
     send_budget: Arc<hub::SendBudget>,
+    /// The longest turn anywhere on the server, in seconds: as its owners
+    /// set it ([`heimdall_proto::AdminRequest::SetTalkLimit`]), or the
+    /// configuration's.
+    talk_seconds: Arc<std::sync::atomic::AtomicU32>,
     /// Stopping, and the connections to wait for then.
     stop: Arc<Stop>,
     /// The restart planned, as [`restart::watch`] last read it.
@@ -347,7 +351,12 @@ pub async fn serve_until(
     db.fill_channel_rooms(&config.domain).await?;
     // Made the first time the server starts, and kept in the database.
     let auth = Arc::new(auth::Auth::new(db.opaque_key().await?));
+    let talk_seconds = match db.talk_seconds().await? {
+        Some(seconds) => seconds,
+        None => config.max_talk.as_secs() as u32,
+    };
     let state = AppState {
+        talk_seconds: Arc::new(talk_seconds.into()),
         auth,
         push,
         hub: Arc::new(Mutex::new(Hub::default())),
@@ -381,11 +390,12 @@ pub async fn serve_until(
     }
 
     let (sweeper_hub, sweeper_rooms) = (state.hub.clone(), state.rooms.clone());
-    let max_talk = state.config.max_talk;
+    let sweeper_state = state.clone();
     background.spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         loop {
             tick.tick().await;
+            let max_talk = sweeper_state.max_talk();
             sweeper_rooms.lock().expire_talks(max_talk);
             let playbacks = sweeper_hub.lock().expire(max_talk);
             playbacks.into_iter().for_each(spawn_echo);
@@ -524,8 +534,9 @@ async fn check_sessions(state: &AppState) -> anyhow::Result<()> {
             Some(a) if !a.disabled && a.auth_generation == s.auth_generation => {
                 if s.device.is_some_and(|d| !live.contains(&d)) {
                     hub.kick_conn(s.conn, "This device was logged out.");
-                } else if (a.admin && s.may_admin) != s.admin {
-                    new_admins |= hub.set_admin(s.conn, a.admin) && a.admin;
+                } else if (a.admin && s.may_admin, a.owner && s.may_admin) != (s.admin, s.owner)
+                {
+                    new_admins |= hub.set_admin(s.conn, a.admin, a.owner) && a.admin;
                 }
             }
             _ => hub.kick_conn(
@@ -1755,6 +1766,7 @@ async fn login(
     let may_admin = scopes.split_whitespace().any(|s| s == "admin");
     // An app without admin rights sees the account as a plain one.
     account.admin &= may_admin;
+    account.owner &= may_admin;
     let conn = {
         let mut hub = state.hub.lock();
         // Counted under the same lock as the login, so logins at the same
@@ -1766,6 +1778,7 @@ async fn login(
                     id: account.id,
                     name: account.username.clone(),
                     admin: account.admin,
+                    owner: account.owner,
                     may_admin,
                     device: device_token,
                     auth_generation: account.auth_generation,
@@ -1819,6 +1832,7 @@ async fn login(
         domain,
         server: SERVER_NAME.into(),
         admin: account.admin,
+        owner: account.owner,
         device_token: new_token.clone(),
         push_key: state.push.as_ref().map(|p| p.public_key().to_string()),
         identity,

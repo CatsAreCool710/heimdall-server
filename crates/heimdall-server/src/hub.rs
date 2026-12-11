@@ -18,10 +18,14 @@ pub type ConnId = u64;
 /// Pause between letting go to Echo and hearing the playback.
 pub const ECHO_DELAY: Duration = Duration::from_millis(400);
 
-/// Most frames one echo recording keeps, a little over the default talk
-/// limit at the shortest frames. Anything longer is cut by the talk limit
-/// first.
+/// Most frames one echo recording keeps, a little over the longest turn
+/// allowed at the shortest frames. Anything longer is cut by the talk
+/// limit first.
 const ECHO_MAX_FRAMES: usize = (MAX_TALK_SECONDS as usize + 5) * 1000 / FRAME_MS as usize;
+
+/// Most bytes of audio one echo recording keeps: the same time at 32
+/// kbit/s, more than the apps send, whatever their frames' length.
+const ECHO_MAX_BYTES: usize = (MAX_TALK_SECONDS as usize + 5) * 4_000;
 
 /// How long a new device waits to be linked.
 pub const LINK_WAIT: Duration = Duration::from_secs(10 * 60);
@@ -252,6 +256,8 @@ struct Echo {
     talk: Option<(u32, Instant)>,
     /// Frames of the current turn, as received, and when.
     recording: Vec<(u32, Vec<u8>, Instant)>,
+    /// The bytes of audio in `recording`.
+    recorded: usize,
     /// Raised to stop a playback that is still running.
     playback_cancel: Option<Arc<AtomicBool>>,
 }
@@ -270,6 +276,8 @@ struct User {
     name: String,
     /// Gets told about new sign-ups.
     admin: bool,
+    /// Owns the server; an admin too.
+    owner: bool,
     /// Whether this login may use admin rights at all (an app's token may
     /// not), for when the account is made an admin or stops being one.
     may_admin: bool,
@@ -297,6 +305,7 @@ pub struct SessionInfo {
     pub device: Option<i64>,
     pub auth_generation: i64,
     pub admin: bool,
+    pub owner: bool,
     pub may_admin: bool,
     /// One of the person's own Heimdall apps, not an OAuth app.
     pub first_party: bool,
@@ -307,6 +316,7 @@ pub struct LoginInfo {
     pub id: i64,
     pub name: String,
     pub admin: bool,
+    pub owner: bool,
     pub may_admin: bool,
     pub device: Option<i64>,
     pub auth_generation: i64,
@@ -424,6 +434,7 @@ impl Hub {
                 device: u.device,
                 auth_generation: u.auth_generation,
                 admin: u.admin,
+                owner: u.owner,
                 may_admin: u.may_admin,
                 first_party: u.first_party,
             })
@@ -432,18 +443,34 @@ impl Hub {
 
     /// Gives a connection admin rights, or takes them away: it hears about
     /// sign-ups, or stops hearing.
-    /// Gives or takes a connection's admin rights, as its app's login
-    /// allows, and tells the app when they change. True if they did.
-    pub fn set_admin(&mut self, conn: ConnId, admin: bool) -> bool {
+    /// Gives or takes every connection of an account its admin and owner
+    /// rights, as each login allows.
+    pub fn set_admin_account(&mut self, account: i64, admin: bool, owner: bool) {
+        let conns: Vec<ConnId> = self
+            .ids
+            .get(&account)
+            .map(|c| c.iter().copied().collect())
+            .unwrap_or_default();
+        for conn in conns {
+            self.set_admin(conn, admin, owner);
+        }
+    }
+
+    /// Gives or takes a connection's admin and owner rights, as its
+    /// app's login allows, and tells the app when they change. True if
+    /// they did.
+    pub fn set_admin(&mut self, conn: ConnId, admin: bool, owner: bool) -> bool {
         let Some(user) = self.users.get_mut(&conn) else {
             return false;
         };
-        let admin = admin && user.may_admin;
-        if user.admin == admin {
+        let owner = owner && user.may_admin;
+        let admin = (admin || owner) && user.may_admin;
+        if (user.admin, user.owner) == (admin, owner) {
             return false;
         }
         user.admin = admin;
-        self.send(conn, &ServerMessage::AdminChanged { admin });
+        user.owner = owner;
+        self.send(conn, &ServerMessage::AdminChanged { admin, owner });
         true
     }
 
@@ -518,6 +545,7 @@ impl Hub {
                 id: who.id,
                 name: who.name,
                 admin: who.admin && who.may_admin,
+                owner: who.owner && who.may_admin,
                 may_admin: who.may_admin,
                 device: who.device,
                 first_party: who.first_party,
@@ -673,6 +701,7 @@ impl Hub {
                 // Talking again cuts off the playback of the last turn.
                 echo.cancel_playback();
                 echo.recording.clear();
+                echo.recorded = 0;
                 echo.talk = Some((self.next_stream, Instant::now()));
                 self.next_stream
             }
@@ -693,6 +722,7 @@ impl Hub {
             let _ = user.tx.send(Outbound::Text(msg.to_json()));
         }
         let frames = std::mem::take(&mut user.echo.recording);
+        user.echo.recorded = 0;
         if frames.is_empty() {
             return None;
         }
@@ -719,7 +749,9 @@ impl Hub {
         }
         if let Ok(up) = AudioUp::decode(bytes)
             && user.echo.recording.len() < ECHO_MAX_FRAMES
+            && user.echo.recorded + up.payload.len() <= ECHO_MAX_BYTES
         {
+            user.echo.recorded += up.payload.len();
             user.echo
                 .recording
                 .push((up.seq, up.payload, Instant::now()));
@@ -795,6 +827,7 @@ mod tests {
                 id: 1,
                 name: "Kim".into(),
                 admin: true,
+                owner: false,
                 may_admin: false,
                 device: None,
                 auth_generation: 0,

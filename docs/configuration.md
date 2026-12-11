@@ -65,7 +65,7 @@ that overrides the config until `heimdall-server motd --reset`.
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `max_seconds` | `60` | The longest one talk turn may last, in seconds, from 1 to 600. The server ends a turn past it. Channel admins can set a shorter limit for their channel. |
+| `max_seconds` | `60` | The longest one talk turn may last, in seconds, from 1 to 600. The server ends a turn past it. Channel admins can set a shorter limit for their channel. Once the server's owners set it from an app, what they set counts instead. |
 
 ## `[quic]`
 

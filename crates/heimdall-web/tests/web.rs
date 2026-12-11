@@ -16,9 +16,11 @@ struct Site {
 
 async fn start() -> Site {
     let db = Db::open_in_memory().await.unwrap();
+    // Root owns the server, and so is an admin too.
     db.create_account("Root", PASSWORD, NewAccount::Active { admin: true })
         .await
         .unwrap();
+    db.set_owner("Root", true).await.unwrap();
     db.create_user("Kim", PASSWORD).await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());

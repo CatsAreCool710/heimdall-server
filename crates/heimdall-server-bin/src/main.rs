@@ -198,6 +198,11 @@ enum UserCommand {
         /// Make it an admin: admins approve sign-ups and manage accounts.
         #[arg(long)]
         admin: bool,
+        /// Make it an owner, and so an admin: owners also restart the
+        /// server, set its longest turn and sign-up mode, and choose its
+        /// admins.
+        #[arg(long)]
+        owner: bool,
         /// Read the password from the first line of standard input instead
         /// of asking, for scripts.
         #[arg(long)]
@@ -217,8 +222,15 @@ enum UserCommand {
     SecondFactorOff { name: String },
     /// Let an account approve sign-ups and manage accounts.
     MakeAdmin { name: String },
-    /// Take admin rights away from an account.
+    /// Take admin rights away from an account. Not an owner's: remove
+    /// their ownership first.
     RemoveAdmin { name: String },
+    /// Make an account an owner of the server, and so an admin: owners
+    /// may also restart it, set its longest turn and sign-up mode, and
+    /// choose its admins from the app.
+    MakeOwner { name: String },
+    /// Take owner rights away from an account; it stays an admin.
+    RemoveOwner { name: String },
     /// Stop an account from logging in, without deleting it.
     Disable { name: String },
     /// Let a disabled account log in again.
@@ -759,6 +771,7 @@ async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
         UserCommand::Add {
             name,
             admin,
+            owner,
             password_stdin,
         } => {
             let password = read_new_password(password_stdin)?;
@@ -766,14 +779,25 @@ async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
                 .create_account(
                     &name,
                     password.expose_secret(),
-                    NewAccount::Active { admin },
+                    NewAccount::Active {
+                        admin: admin || owner,
+                    },
                 )
                 .await
                 .map_err(auth_error)?;
+            if owner {
+                db.set_owner(&account.username, true).await?;
+            }
             println!(
                 "Created {}{}.",
                 account.username,
-                if admin { ", an admin" } else { "" }
+                if owner {
+                    ", the server's owner"
+                } else if admin {
+                    ", an admin"
+                } else {
+                    ""
+                }
             );
         }
         UserCommand::Passwd {
@@ -807,7 +831,9 @@ async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
         }
         UserCommand::RemoveAdmin { name } => {
             if !db.set_admin(&name, false).await? {
-                bail!("no user called {name}");
+                bail!(
+                    "no user called {name}, or they own the server: remove their ownership first with user remove-owner"
+                );
             }
             println!(
                 "{name} is no longer an admin. Admin requests stop working at once; an open connection stops hearing about sign-ups within 30 seconds."
@@ -882,6 +908,20 @@ async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
                 }
             }
         }
+        UserCommand::MakeOwner { name } => {
+            if !db.set_owner(&name, true).await? {
+                bail!("no user called {name}");
+            }
+            println!(
+                "{name} owns the server, and is an admin. Their app offers the owner's commands within 30 seconds."
+            );
+        }
+        UserCommand::RemoveOwner { name } => {
+            if !db.set_owner(&name, false).await? {
+                bail!("no user called {name}");
+            }
+            println!("{name} no longer owns the server, and stays an admin.");
+        }
         UserCommand::List => {
             let users = db.list_users().await?;
             if users.is_empty() {
@@ -889,7 +929,9 @@ async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
             }
             for u in users {
                 let mut notes = Vec::new();
-                if u.admin {
+                if u.owner {
+                    notes.push("owner");
+                } else if u.admin {
                     notes.push("admin");
                 }
                 if u.disabled {

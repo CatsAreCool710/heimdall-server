@@ -119,19 +119,33 @@ Admins can make invitations from the apps too (`server invite create
 one person each, lasting at most `[invites] days`, and with at most
 `[invites] per_member` waiting at once (5 by default).
 
-## Admins
+## Owners and admins
 
 ```sh
-heimdall-server user add yourname --admin
+heimdall-server user add yourname --owner
+heimdall-server user make-owner NAME
+heimdall-server user remove-owner NAME
 heimdall-server user make-admin NAME
 heimdall-server user remove-admin NAME
 ```
 
+The server's owners run the server; its admins look after its accounts.
+An owner is always an admin too. Owners alone can:
+
+- choose the sign-up mode;
+- set the longest turn anywhere on the server (it starts as `[talk]
+  max_seconds`; what an owner sets is kept on the server and counts
+  instead);
+- make accounts admins, or take their admin rights (never an owner's:
+  remove their ownership first, here);
+- plan a restart, or call it off.
+
 Admins can:
 
-- choose the sign-up mode, and approve or turn away requests;
+- approve or turn away sign-up requests;
 - approve accounts as bots, after reading what each does;
-- disable and enable accounts (disabling logs them out everywhere at once);
+- disable and enable accounts (disabling logs them out everywhere at once),
+  but not an owner's: that is done here;
 - make server invitations for any number of people;
 - send announcements and set the message of the day (see
   [announcements](operating.md#announcements-and-the-message-of-the-day)).
@@ -151,11 +165,13 @@ with their own keys; see [channel moderation](../protocol/docs/encryption.md#cha
 
 | Command | What it does |
 |---------|--------------|
-| `user add NAME [--admin]` | Makes an account, asking for its password twice. `--admin` makes it an admin. |
+| `user add NAME [--admin] [--owner]` | Makes an account, asking for its password twice. `--admin` makes it an admin; `--owner` the server's owner, and an admin. |
 | `user passwd NAME` | Sets a new password, asking for it twice, and logs out the account's browsers and devices. |
-| `user list` | Lists accounts, marking admins and disabled ones. |
+| `user list` | Lists accounts, marking owners, admins and disabled ones. |
+| `user make-owner NAME` | Makes the account an owner of the server, and an admin. |
+| `user remove-owner NAME` | Takes owner rights away; it stays an admin. |
 | `user make-admin NAME` | Makes the account an admin. |
-| `user remove-admin NAME` | Takes admin rights away. |
+| `user remove-admin NAME` | Takes admin rights away, unless it is an owner. |
 | `user disable NAME` | Stops the account logging in, without deleting it, and logs out its devices. |
 | `user enable NAME` | Lets a disabled account log in again. |
 | `user delete NAME` | Deletes the account, its keys, vault and inbox. |

@@ -584,7 +584,7 @@ async fn admin_rights_given_or_taken_reach_open_connections() {
     // Made an admin from the command line: told so, with what admins see.
     server.db.set_admin("Kim", true).await.unwrap();
     wait_for(&mut kim, |m| {
-        matches!(m, ServerMessage::AdminChanged { admin: true }).then_some(())
+        matches!(m, ServerMessage::AdminChanged { admin: true, .. }).then_some(())
     })
     .await;
     wait_for(&mut kim, |m| {
@@ -594,7 +594,7 @@ async fn admin_rights_given_or_taken_reach_open_connections() {
     // And told when it is taken away.
     server.db.set_admin("Kim", false).await.unwrap();
     wait_for(&mut kim, |m| {
-        matches!(m, ServerMessage::AdminChanged { admin: false }).then_some(())
+        matches!(m, ServerMessage::AdminChanged { admin: false, .. }).then_some(())
     })
     .await;
 }
@@ -895,10 +895,195 @@ async fn only_admins_administer() {
     );
 }
 
+/// Waits for an error saying `says` on an account connection.
+async fn admin_refused(ws: &mut Ws, says: &str) {
+    loop {
+        if let ServerMessage::Error { message } = recv_event(ws).await {
+            assert!(message.contains(says), "{message}");
+            return;
+        }
+    }
+}
+
+#[tokio::test]
+async fn owners_run_the_server_and_choose_its_admins() {
+    use heimdall_proto::moderation::Policy;
+    let server = start().await;
+    server.db.set_admin("Sam", true).await.unwrap();
+    server.db.set_owner("Kim", true).await.unwrap();
+    let mut kim = connect(&server.url, "Kim").await;
+    let mut sam = login(&server.url, "Sam").await;
+
+    // An admin who is not an owner cannot change the server itself.
+    for request in [
+        AdminRequest::SetSignups {
+            mode: SignupMode::Open,
+        },
+        AdminRequest::SetTalkLimit { seconds: 20 },
+        AdminRequest::SetAdmin {
+            name: "Ana".into(),
+            admin: true,
+        },
+        AdminRequest::CancelRestart,
+    ] {
+        send(&mut sam, ClientMessage::Admin(request)).await;
+        admin_refused(&mut sam, "only the server's owners").await;
+    }
+    // Nor disable an owner.
+    send(
+        &mut sam,
+        ClientMessage::Admin(AdminRequest::Disable { name: "Kim".into() }),
+    )
+    .await;
+    admin_refused(&mut sam, "owns the server").await;
+
+    // The owner sets the longest turn: admins see it, and channels open
+    // with it.
+    send(
+        &mut kim.ws,
+        ClientMessage::Admin(AdminRequest::SetTalkLimit { seconds: 20 }),
+    )
+    .await;
+    wait_for(&mut kim.ws, |m| {
+        matches!(
+            m,
+            ServerMessage::AdminState {
+                talk_seconds: 20,
+                ..
+            }
+        )
+        .then_some(())
+    })
+    .await;
+    assert_eq!(server.db.talk_seconds().await.unwrap(), Some(20));
+    let admin = ChannelAdmin::generate();
+    let room = channel_room("Hiking");
+    send_room(
+        &mut kim.ws,
+        RoomRequest::ChannelCreate {
+            name: "Hiking".into(),
+            roster: Some(admin.first(&room)),
+            rules: Some(admin.sign_policy(&Policy {
+                room: room.clone(),
+                version: 1,
+                talk_limit: 60,
+                ..Policy::default()
+            })),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::Channel { created: true, .. }
+    ));
+    let channel = RoomKey::for_channel("Hiking", "example.org");
+    let open = kim.open_request(&channel, None);
+    send_room(&mut kim.ws, open).await;
+    match recv_room(&mut kim.ws).await {
+        // The channel's own limit is longer: the server's counts.
+        RoomEvent::Opened { talk_limit, .. } => assert_eq!(talk_limit, 20),
+        other => panic!("expected opened, got {other:?}"),
+    }
+
+    // The owner makes Ana an admin; she hears at once.
+    let mut ana = login(&server.url, "Ana").await;
+    send(
+        &mut kim.ws,
+        ClientMessage::Admin(AdminRequest::SetAdmin {
+            name: "Ana".into(),
+            admin: true,
+        }),
+    )
+    .await;
+    wait_for(&mut ana, |m| {
+        matches!(
+            m,
+            ServerMessage::AdminChanged {
+                admin: true,
+                owner: false
+            }
+        )
+        .then_some(())
+    })
+    .await;
+    // An owner's admin rights are not taken.
+    send(
+        &mut kim.ws,
+        ClientMessage::Admin(AdminRequest::SetAdmin {
+            name: "Kim".into(),
+            admin: false,
+        }),
+    )
+    .await;
+    admin_refused(&mut kim.ws, "owns the server").await;
+}
+
+#[tokio::test]
+async fn a_channel_starts_with_first_rules_only_its_admin_signed() {
+    use heimdall_proto::moderation::Policy;
+    let server = start().await;
+    let mut kim = connect(&server.url, "Kim").await;
+    let admin = ChannelAdmin::generate();
+    let room = channel_room("Hiking");
+    let rules = |private| Policy {
+        room: room.clone(),
+        version: 1,
+        talk_limit: 12,
+        private,
+        ..Policy::default()
+    };
+    // Rules for an invite-only channel, or signed by someone else.
+    for policy in [
+        admin.sign_policy(&rules(true)),
+        ChannelAdmin::generate().sign_policy(&rules(false)),
+    ] {
+        send_room(
+            &mut kim.ws,
+            RoomRequest::ChannelCreate {
+                name: "Hiking".into(),
+                roster: Some(admin.first(&room)),
+                rules: Some(policy),
+            },
+        )
+        .await;
+        assert!(
+            matches!(recv_room(&mut kim.ws).await, RoomEvent::Error { message, .. } if message.contains("first rules"))
+        );
+    }
+    send_room(
+        &mut kim.ws,
+        RoomRequest::ChannelCreate {
+            name: "Hiking".into(),
+            roster: Some(admin.first(&room)),
+            rules: Some(admin.sign_policy(&rules(false))),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::Channel { created: true, .. }
+    ));
+    let channel = RoomKey::for_channel("Hiking", "example.org");
+    let open = kim.open_request(&channel, None);
+    send_room(&mut kim.ws, open).await;
+    match recv_room(&mut kim.ws).await {
+        RoomEvent::Opened {
+            talk_limit,
+            channel: Some(state),
+            ..
+        } => {
+            assert_eq!(talk_limit, 12);
+            let taken = state.policy.and_then(|p| p.open(&[admin.admin()], 1));
+            assert_eq!(taken.map(|p| p.talk_limit), Some(12));
+        }
+        other => panic!("expected opened, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn admins_approve_sign_ups_and_disable_accounts() {
     let server = start().await;
-    server.db.set_admin("Kim", true).await.unwrap();
+    server.db.set_owner("Kim", true).await.unwrap();
     let mut kim = login(&server.url, "Kim").await;
     admin_state(&mut kim).await;
 
@@ -1424,6 +1609,7 @@ async fn names_are_the_same_however_they_are_written() {
         RoomRequest::ChannelCreate {
             name: "Caf\u{e9}  Lounge".into(),
             roster: None,
+            rules: None,
         },
     )
     .await;
@@ -1458,6 +1644,7 @@ async fn names_are_the_same_however_they_are_written() {
             RoomRequest::ChannelCreate {
                 name: spelling.into(),
                 roster: None,
+                rules: None,
             },
         )
         .await;
@@ -2491,7 +2678,7 @@ fn planned(m: ServerMessage) -> Option<(u32, Option<String>)> {
 #[tokio::test]
 async fn a_planned_restart_is_told_to_everyone_and_can_be_called_off() {
     let server = start().await;
-    server.db.set_admin("Kim", true).await.unwrap();
+    server.db.set_owner("Kim", true).await.unwrap();
     let mut kim = login(&server.url, "Kim").await;
     let mut sam = login(&server.url, "Sam").await;
 
@@ -2572,7 +2759,7 @@ async fn a_planned_restart_stops_the_server_when_it_comes() {
     for name in ["Kim", "Sam"] {
         db.create_user(name, PASSWORD).await.unwrap();
     }
-    db.set_admin("Kim", true).await.unwrap();
+    db.set_owner("Kim", true).await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/ws", listener.local_addr().unwrap());
     let config = Config {
@@ -2655,6 +2842,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
         RoomRequest::ChannelCreate {
             name: "Hiking".into(),
             roster: None,
+            rules: None,
         },
     )
     .await;
@@ -2671,6 +2859,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
         RoomRequest::ChannelCreate {
             name: "hiking".into(),
             roster: None,
+            rules: None,
         },
     )
     .await;
@@ -2757,6 +2946,7 @@ async fn only_the_channel_admins_moderate() {
         RoomRequest::ChannelCreate {
             name: "Hiking".into(),
             roster: Some(admin.first(&channel_room("Hiking"))),
+            rules: None,
         },
     )
     .await;
@@ -2883,6 +3073,7 @@ async fn channels_keep_banned_accounts_out() {
         RoomRequest::ChannelCreate {
             name: "Hiking".into(),
             roster: Some(admin.first(&channel_room("Hiking"))),
+            rules: None,
         },
     )
     .await;
@@ -3562,6 +3753,7 @@ async fn nudges_reach_contacts_and_channels_only_from_admins() {
         RoomRequest::ChannelCreate {
             name: "Hiking".into(),
             roster: Some(admin.first(&channel_room("Hiking"))),
+            rules: None,
         },
     )
     .await;
@@ -3902,6 +4094,7 @@ async fn private_channel(kim: &mut Person, key: &RoomKey, admin: &ChannelAdmin) 
         RoomRequest::PrivateChannelCreate {
             room: key.id(),
             roster: admin.first(&key.id()),
+            rules: None,
         },
     )
     .await;
@@ -3974,7 +4167,11 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
     ] {
         send_room(
             &mut kim.ws,
-            RoomRequest::PrivateChannelCreate { room, roster },
+            RoomRequest::PrivateChannelCreate {
+                room,
+                roster,
+                rules: None,
+            },
         )
         .await;
         error_saying(&mut kim.ws, says).await;
@@ -3986,6 +4183,7 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
         &mut sam.ws,
         RoomRequest::PrivateChannelCreate {
             roster: ChannelAdmin::generate().first(&room),
+            rules: None,
             room: room.clone(),
         },
     )
@@ -4087,6 +4285,7 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
         RoomRequest::ChannelCreate {
             name: "Hiking".into(),
             roster: Some(named.first(&channel_room("Hiking"))),
+            rules: None,
         },
     )
     .await;
@@ -4117,6 +4316,7 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
         RoomRequest::ChannelCreate {
             name: "Lobby".into(),
             roster: Some(named.first(&channel_room("Lobby"))),
+            rules: None,
         },
     )
     .await;
@@ -4164,6 +4364,7 @@ async fn a_name_taken_back_starts_its_room_over() {
         RoomRequest::ChannelCreate {
             name: "Lobby".into(),
             roster: Some(admin.first(&channel_room("Lobby"))),
+            rules: None,
         },
     )
     .await;
@@ -4713,6 +4914,7 @@ async fn channels_move_between_public_and_invite_only() {
     let create = |name: &str, admin: &ChannelAdmin| RoomRequest::ChannelCreate {
         name: name.into(),
         roster: Some(admin.first(&channel_room(name))),
+        rules: None,
     };
     let find = |name: &str| RoomRequest::ChannelFind { name: name.into() };
     send_room(&mut kim.ws, create("Hiking", &admin)).await;

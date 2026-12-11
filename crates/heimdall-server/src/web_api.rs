@@ -26,6 +26,15 @@ pub struct WebPages {
 }
 
 impl AppState {
+    /// The longest turn anywhere on the server now.
+    pub fn max_talk(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(
+            self.talk_seconds
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .into(),
+        )
+    }
+
     /// The database.
     pub fn db(&self) -> &Db {
         &self.db

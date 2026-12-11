@@ -1208,12 +1208,12 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
         Some(s),
         html! {
             (flash(&f))
-            p { "Admins decide who gets an account. Everything said, and everyone's contacts and channels, are encrypted on their devices: the server cannot hear or read them, so nobody running it can either. Like other chat servers, it does see who is connected and who talks with whom." }
+            p { "Admins decide who gets an account; the server's owners also choose who may sign up. Everything said, and everyone's contacts and channels, are encrypted on their devices: the server cannot hear or read them, so nobody running it can either. Like other chat servers, it does see who is connected and who talks with whom." }
 
             section class="card" {
                 h2 { "Sign-ups" }
                 p { "Now " (describe_signups(mode)) "." }
-                form method="post" action="/admin" {
+                @if s.account.owner { form method="post" action="/admin" {
                     (csrf_field(s))
                     input type="hidden" name="action" value="set_signups";
                     fieldset {
@@ -1226,7 +1226,7 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
                         }
                     }
                     button type="submit" class="primary" { "Save" }
-                }
+                } } @else { p { "The server's owners choose this." } }
             }
 
             section class="card" {
@@ -1317,7 +1317,7 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
                         li {
                             span class="what" {
                                 (a.name)
-                                @if a.admin { ", admin" }
+                                @if a.owner { ", owner" } @else if a.admin { ", admin" }
                                 @if a.bot { ", bot" }
                                 @if a.disabled { ", disabled" }
                                 ". "

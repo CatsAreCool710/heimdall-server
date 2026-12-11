@@ -933,7 +933,11 @@ async fn handle_inner(
                 created: false,
             });
         }
-        RoomRequest::ChannelCreate { name, roster } => {
+        RoomRequest::ChannelCreate {
+            name,
+            roster,
+            rules,
+        } => {
             let query = name.clone();
             let name = match state.config.local_name(&name) {
                 Ok(name) => name,
@@ -961,14 +965,21 @@ async fn handle_inner(
             // Its first roster of admins: for this room, signed by the
             // creator, who is on it.
             let first = match roster {
+                None if rules.is_some() => {
+                    return Ok(send(RoomEvent::Error {
+                        room: None,
+                        request: None,
+                        message: "rules need admins to sign them".into(),
+                    }));
+                }
                 None => None,
-                Some(roster) => match first_state(&room, roster) {
+                Some(roster) => match first_state(&room, roster, rules, false) {
                     Some(first) => Some(first),
                     None => {
                         return Ok(send(RoomEvent::Error {
                             room: None,
                             request: None,
-                            message: "that is not a first roster of admins for this channel".into(),
+                            message: "that is not a first roster of admins, or first rules, for this channel".into(),
                         }));
                     }
                 },
@@ -1005,12 +1016,18 @@ async fn handle_inner(
                 }),
             }
         }
-        RoomRequest::PrivateChannelCreate { room, roster } => {
-            let Some(first) = first_state(&room, roster) else {
+        RoomRequest::PrivateChannelCreate {
+            room,
+            roster,
+            rules,
+        } => {
+            let Some(first) = first_state(&room, roster, rules, true) else {
                 return Ok(send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "that is not a first roster of admins for this channel".into(),
+                    message:
+                        "that is not a first roster of admins, or first rules, for this channel"
+                            .into(),
                 }));
             };
             if !valid_room(&room) {
@@ -2198,11 +2215,15 @@ pub(crate) fn server_rules(
 fn first_state(
     room: &str,
     roster: heimdall_proto::moderation::SignedRoster,
+    rules: Option<heimdall_proto::moderation::SignedPolicy>,
+    private: bool,
 ) -> Option<ChannelState> {
-    if roster.roster.len() > MAX_ROSTER {
+    if roster.roster.len() > MAX_ROSTER
+        || rules.as_ref().is_some_and(|r| r.policy.len() > MAX_POLICY)
+    {
         return None;
     }
-    ChannelState::start(room, roster)
+    ChannelState::start_with(room, roster, rules, private)
 }
 
 /// The admins' keys and the admins' longest turn in a channel's state.
@@ -2222,7 +2243,7 @@ fn channel_rules(room: &str, channel: &Option<ChannelState>) -> (Vec<Vec<u8>>, O
 
 /// The longest turn in seconds, given the admins' limit.
 fn effective_limit(state: &AppState, limit: Option<Duration>) -> u32 {
-    let max = state.config.max_talk;
+    let max = state.max_talk();
     limit.map_or(max, |l| l.min(max)).as_secs() as u32
 }
 
