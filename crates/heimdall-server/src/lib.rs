@@ -1035,6 +1035,7 @@ fn app_may(msg: &ClientMessage) -> bool {
         | ClientMessage::LinkAnswer { .. }
         | ClientMessage::SetKeep { .. }
         | ClientMessage::SetProfile { .. }
+        | ClientMessage::BotRequest { .. }
         | ClientMessage::ForgetDevice { device: Some(_) }
         | ClientMessage::ListDevices
         | ClientMessage::ChangePasswordStart { .. }
@@ -1095,6 +1096,32 @@ async fn handle_inner(
             }
             db.set_profile(user_id, &data).await?;
             send(ServerMessage::ProfileSaved);
+        }
+        ClientMessage::BotRequest { bot, about } => {
+            if bot {
+                let about = about.trim();
+                if about.is_empty() {
+                    return Ok(send(error(
+                        "say what the bot does and who runs it, for the admins",
+                    )));
+                }
+                if about.chars().count() > heimdall_proto::MAX_BOT_ABOUT {
+                    return Ok(send(error("that description is too long")));
+                }
+                db.ask_bot(user_id, about).await?;
+            } else {
+                db.drop_bot(user_id).await?;
+            }
+            crate::admin::tell_bot_state(state, user_id).await;
+            if bot && let Ok((false, true)) = db.bot_state(user_id).await {
+                let name = db
+                    .account_by_id(user_id)
+                    .await?
+                    .map(|a| a.username)
+                    .unwrap_or_default();
+                crate::admin::announce_bot_request(state, &name);
+            }
+            crate::admin::broadcast_state(state).await;
         }
         ClientMessage::SetKeep { keep } => {
             db.set_keep(user_id, keep).await?;
@@ -1689,6 +1716,7 @@ async fn login(
             history::current_motd(state).await?,
             state.db.keep(account.id).await?,
             history::waiting_announcements(state, account.id).await?,
+            state.db.bot_state(account.id).await?,
         ))
     };
     // The token just issued, if this login is refused after all: it would
@@ -1701,15 +1729,16 @@ async fn login(
             tracing::error!("revoking an unused device token: {e:#}");
         }
     };
-    let (identity, devices, inbox, motd, keep, announcements) = match loaded.await {
-        Ok(found) => found,
-        Err(e) => {
-            tracing::error!("loading an account: {e:#}");
-            drop_new_token().await;
-            reject("server error".into());
-            return None;
-        }
-    };
+    let (identity, devices, inbox, motd, keep, announcements, (bot, bot_pending)) =
+        match loaded.await {
+            Ok(found) => found,
+            Err(e) => {
+                tracing::error!("loading an account: {e:#}");
+                drop_new_token().await;
+                reject("server error".into());
+                return None;
+            }
+        };
 
     let may_admin = scopes.split_whitespace().any(|s| s == "admin");
     // An app without admin rights sees the account as a plain one.
@@ -1795,6 +1824,12 @@ async fn login(
         })
         .max();
     welcome.extend(announcements);
+    if bot || bot_pending {
+        welcome.push(ServerMessage::BotState {
+            bot,
+            pending: bot_pending,
+        });
+    }
     welcome.extend(restart::at_login(state));
     if !inbox.is_empty() {
         welcome.push(ServerMessage::Inbox { items: inbox });

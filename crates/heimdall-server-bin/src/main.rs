@@ -63,6 +63,10 @@ enum Command {
     /// Sign-ups: whether they are allowed, and the requests waiting.
     #[command(subcommand)]
     Signups(SignupsCommand),
+    /// Bots: accounts that asked to be marked as programs, and those that
+    /// are.
+    #[command(subcommand)]
+    Bots(BotsCommand),
     /// Server invitations: codes that let someone sign up from the apps
     /// even when sign-ups are closed or need approval.
     #[command(subcommand)]
@@ -156,6 +160,16 @@ enum SignupsCommand {
     /// Let a waiting request in.
     Approve { name: String },
     /// Turn a waiting request away.
+    Reject { name: String },
+}
+
+#[derive(Subcommand)]
+enum BotsCommand {
+    /// Show the bots, and the requests waiting with what each bot does.
+    List,
+    /// Mark an account that asked as a bot.
+    Approve { name: String },
+    /// Turn a request down, or take an account's bot mark away.
     Reject { name: String },
 }
 
@@ -271,6 +285,10 @@ async fn main() -> anyhow::Result<()> {
         Command::Signups(cmd) => {
             logging::init_for_commands();
             signups_command(cmd, &open_db(&args.config).await?).await
+        }
+        Command::Bots(cmd) => {
+            logging::init_for_commands();
+            bots_command(cmd, &open_db(&args.config).await?).await
         }
         Command::Invite(cmd) => {
             logging::init_for_commands();
@@ -982,6 +1000,45 @@ async fn signups_command(cmd: SignupsCommand, db: &Db) -> anyhow::Result<()> {
                 bail!("no sign-up from {name} is waiting");
             }
             println!("Turned {name} away.");
+        }
+    }
+    Ok(())
+}
+
+async fn bots_command(cmd: BotsCommand, db: &Db) -> anyhow::Result<()> {
+    match cmd {
+        BotsCommand::List => {
+            let bots: Vec<_> = db
+                .account_list()
+                .await?
+                .into_iter()
+                .filter(|a| a.bot)
+                .map(|a| a.name)
+                .collect();
+            if bots.is_empty() {
+                println!("No accounts are marked as bots.");
+            } else {
+                println!("Bots: {}.", bots.join(", "));
+            }
+            let pending = db.pending_bots().await?;
+            if pending.is_empty() {
+                println!("No requests waiting.");
+            }
+            for p in pending {
+                println!("{} asks to be a bot: {}", p.name, p.about);
+            }
+        }
+        BotsCommand::Approve { name } => {
+            if db.approve_bot(&name).await?.is_none() {
+                bail!("{name} has not asked to be a bot");
+            }
+            println!("{name} is marked as a bot.");
+        }
+        BotsCommand::Reject { name } => {
+            if db.reject_bot(&name).await?.is_none() {
+                bail!("{name} is not a bot and has not asked to be");
+            }
+            println!("{name} is not marked as a bot.");
         }
     }
     Ok(())

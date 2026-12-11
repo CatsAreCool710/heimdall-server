@@ -895,6 +895,7 @@ async fn handle_inner(
                     devices: entry.devices,
                     device_list: entry.device_list,
                     profile: entry.profile,
+                    bot: entry.bot,
                 },
                 None => RoomEvent::DirectoryEntry {
                     name: name.trim().to_string(),
@@ -902,6 +903,7 @@ async fn handle_inner(
                     devices: Vec::new(),
                     device_list: None,
                     profile: None,
+                    bot: false,
                 },
             };
             send(event);

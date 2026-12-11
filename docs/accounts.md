@@ -67,6 +67,26 @@ person wrote. The same is on the `/admin` web page, in the terminal
 clients (`server`, `server approve NAME`, `server reject NAME`) and in the
 desktop app's Admin menu.
 
+## Bots
+
+A program built on Heimdall, such as a bridge to another service or a
+voice model, can ask to have its account marked as a bot, saying what it
+does and who runs it. The mark shows only once an admin approves it; then
+people see the account is a program, not a person. Admins who are online
+hear about each request at once.
+
+```sh
+heimdall-server bots list
+heimdall-server bots approve NAME
+heimdall-server bots reject NAME
+```
+
+`bots list` shows the accounts marked as bots, then each request with
+what it says the bot does. `bots reject` turns a request down, or takes
+an account's mark away. The same is on the `/admin` web page, in the
+terminal clients and in the desktop app's Admin menu. The account itself
+can drop its mark or its request at any time.
+
 ## Server invitations
 
 An invitation lets someone sign up even when sign-ups are closed or need
@@ -110,6 +130,7 @@ heimdall-server user remove-admin NAME
 Admins can:
 
 - choose the sign-up mode, and approve or turn away requests;
+- approve accounts as bots, after reading what each does;
 - disable and enable accounts (disabling logs them out everywhere at once);
 - make server invitations for any number of people;
 - send announcements and set the message of the day (see

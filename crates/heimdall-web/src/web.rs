@@ -1161,6 +1161,8 @@ async fn admin_action(
         },
         "approve" => AdminRequest::Approve { name },
         "reject" => AdminRequest::Reject { name },
+        "approve_bot" => AdminRequest::ApproveBot { name },
+        "reject_bot" => AdminRequest::RejectBot { name },
         "disable" => AdminRequest::Disable { name },
         "enable" => AdminRequest::Enable { name },
         "announce" => AdminRequest::Announce { text: form.text },
@@ -1181,10 +1183,11 @@ async fn admin_action(
 }
 
 async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
-    let (mode, pending, accounts, motd) = match tokio::try_join!(
+    let (mode, pending, accounts, bots, motd) = match tokio::try_join!(
         state.db().signup_mode(),
         state.db().pending_signups(),
         state.db().account_list(),
+        state.db().pending_bots(),
         state.current_motd()
     ) {
         Ok(all) => all,
@@ -1283,6 +1286,31 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
             }
 
             section class="card" {
+                h2 { "Bots waiting for approval (" (bots.len()) ")" }
+                p { "A program built on Heimdall, such as a bridge or a voice model, asks to be marked as a bot. Once approved, people see that the account is a program, not a person." }
+                @if bots.is_empty() {
+                    p { "No bot is waiting." }
+                } @else {
+                ul class="rows" {
+                    @for b in &bots {
+                        li {
+                            div class="what" {
+                                h3 { (b.name) }
+                                p class="muted small" { "Asked " (when(b.requested_at)) "." }
+                                p { "What it does and who runs it:" }
+                                blockquote { (b.about) }
+                            }
+                            div class="buttons" {
+                                (action_form("approve_bot", &b.name, format!("Approve {} as a bot", b.name), "primary compact"))
+                                (action_form("reject_bot", &b.name, format!("Turn {} down", b.name), "danger compact"))
+                            }
+                        }
+                    }
+                }
+                }
+            }
+
+            section class="card" {
                 h2 { "Accounts (" (accounts.len()) ")" }
                 ul class="rows" {
                     @for a in &accounts {
@@ -1290,8 +1318,12 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
                             span class="what" {
                                 (a.name)
                                 @if a.admin { ", admin" }
+                                @if a.bot { ", bot" }
                                 @if a.disabled { ", disabled" }
                                 ". "
+                            }
+                            @if a.bot {
+                                (action_form("reject_bot", &a.name, format!("Take the bot mark off {}", a.name), "compact"))
                             }
                             @if a.name != s.account.username {
                                 @if a.disabled {

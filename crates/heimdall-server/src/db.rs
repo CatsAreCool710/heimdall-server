@@ -209,6 +209,8 @@ pub struct DirectoryEntry {
     pub device_list: Option<SignedDeviceList>,
     /// The account's sealed profile, as it sent it.
     pub profile: Option<Vec<u8>>,
+    /// An admin approved it as a bot.
+    pub bot: bool,
 }
 
 /// The columns an `Account` is read from.
@@ -867,16 +869,96 @@ impl Db {
 
     /// Active accounts, as admins see them: names and standing only.
     pub async fn account_list(&self) -> anyhow::Result<Vec<heimdall_proto::AccountInfo>> {
-        Ok(self
-            .list_users()
-            .await?
+        let rows = sqlx::query(
+            "SELECT username, admin, disabled, bot FROM users WHERE pending = 0 ORDER BY username",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
             .into_iter()
-            .map(|a| heimdall_proto::AccountInfo {
-                name: a.username,
-                admin: a.admin,
-                disabled: a.disabled,
+            .map(|r| heimdall_proto::AccountInfo {
+                name: r.get("username"),
+                admin: r.get("admin"),
+                disabled: r.get("disabled"),
+                bot: r.get("bot"),
             })
             .collect())
+    }
+
+    // --- bots -------------------------------------------------------------
+
+    /// Whether an account is marked as a bot, and whether it asked to be.
+    pub async fn bot_state(&self, user_id: i64) -> anyhow::Result<(bool, bool)> {
+        let row = sqlx::query("SELECT bot, bot_asked IS NOT NULL AS asked FROM users WHERE id = ?")
+            .bind(user_id)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok((row.get("bot"), row.get("asked")))
+    }
+
+    /// An account asks to be marked as a bot, saying what it does; asking
+    /// again replaces what it said. Nothing changes for one already
+    /// marked.
+    pub async fn ask_bot(&self, user_id: i64, about: &str) -> anyhow::Result<()> {
+        sqlx::query(
+            "UPDATE users SET bot_about = ?, bot_asked = unixepoch() WHERE id = ? AND bot = 0",
+        )
+        .bind(about)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Takes an account's bot mark, or its request, away.
+    pub async fn drop_bot(&self, user_id: i64) -> anyhow::Result<()> {
+        sqlx::query("UPDATE users SET bot = 0, bot_about = NULL, bot_asked = NULL WHERE id = ?")
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Requests to be marked as a bot, oldest first.
+    pub async fn pending_bots(&self) -> anyhow::Result<Vec<heimdall_proto::PendingBot>> {
+        let rows = sqlx::query(
+            "SELECT username, bot_about, bot_asked FROM users \
+              WHERE bot_asked IS NOT NULL AND bot = 0 AND pending = 0 ORDER BY bot_asked, username",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| heimdall_proto::PendingBot {
+                name: r.get("username"),
+                about: r.get::<Option<String>, _>("bot_about").unwrap_or_default(),
+                requested_at: r.get("bot_asked"),
+            })
+            .collect())
+    }
+
+    /// Marks an account that asked as a bot. Returns its id, or `None`
+    /// if it did not ask.
+    pub async fn approve_bot(&self, username: &str) -> anyhow::Result<Option<i64>> {
+        Ok(sqlx::query_scalar(
+            "UPDATE users SET bot = 1, bot_asked = NULL \
+              WHERE name_key = ? AND bot_asked IS NOT NULL RETURNING id",
+        )
+        .bind(heimdall_proto::user_key(username))
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// Turns a bot request down, or takes an account's mark away. Returns
+    /// its id, or `None` if it was neither marked nor asking.
+    pub async fn reject_bot(&self, username: &str) -> anyhow::Result<Option<i64>> {
+        Ok(sqlx::query_scalar(
+            "UPDATE users SET bot = 0, bot_about = NULL, bot_asked = NULL \
+              WHERE name_key = ? AND (bot = 1 OR bot_asked IS NOT NULL) RETURNING id",
+        )
+        .bind(heimdall_proto::user_key(username))
+        .fetch_optional(&self.pool)
+        .await?)
     }
 
     // --- settings -------------------------------------------------------
@@ -1528,7 +1610,7 @@ impl Db {
     /// its devices' certificates and its own signed list of its devices.
     /// `None` for no such account, or one disabled or waiting.
     pub async fn directory(&self, name: &str) -> anyhow::Result<Option<DirectoryEntry>> {
-        let row = sqlx::query("SELECT id, username, identity, device_list, profile FROM users WHERE name_key = ? AND disabled = 0 AND pending = 0")
+        let row = sqlx::query("SELECT id, username, identity, device_list, profile, bot FROM users WHERE name_key = ? AND disabled = 0 AND pending = 0")
             .bind(heimdall_proto::user_key(name))
             .fetch_optional(&self.pool)
             .await?;
@@ -1548,6 +1630,7 @@ impl Db {
                 .get::<Option<String>, _>("device_list")
                 .and_then(|j| serde_json::from_str(&j).ok()),
             profile: row.get("profile"),
+            bot: row.get("bot"),
         }))
     }
 

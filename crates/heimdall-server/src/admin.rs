@@ -76,6 +76,24 @@ async fn run(
             }
             format!("Turned {name} away.")
         }
+        AdminRequest::ApproveBot { name } => {
+            let id = db
+                .approve_bot(&name)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| format!("{name} has not asked to be a bot"))?;
+            tell_bot_state(state, id).await;
+            format!("{name} is marked as a bot.")
+        }
+        AdminRequest::RejectBot { name } => {
+            let id = db
+                .reject_bot(&name)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| format!("{name} is not a bot and has not asked to be"))?;
+            tell_bot_state(state, id).await;
+            format!("{name} is not marked as a bot.")
+        }
         AdminRequest::Disable { name } => {
             let account = db
                 .find_user(&name)
@@ -148,15 +166,17 @@ pub fn describe(mode: SignupMode) -> &'static str {
 
 /// The state admins see.
 pub(crate) async fn admin_state(state: &AppState) -> anyhow::Result<ServerMessage> {
-    let (signups, pending, accounts) = tokio::try_join!(
+    let (signups, pending, accounts, bots) = tokio::try_join!(
         state.db.signup_mode(),
         state.db.pending_signups(),
-        state.db.account_list()
+        state.db.account_list(),
+        state.db.pending_bots()
     )?;
     Ok(ServerMessage::AdminState {
         signups,
         pending,
         accounts,
+        bots,
     })
 }
 
@@ -170,6 +190,30 @@ pub(crate) async fn broadcast_state(state: &AppState) {
             }
         }
         Err(e) => tracing::error!("admin state: {e:#}"),
+    }
+}
+
+/// Tells an account's devices whether it is marked as a bot.
+pub(crate) async fn tell_bot_state(state: &AppState, user_id: i64) {
+    match state.db.bot_state(user_id).await {
+        Ok((bot, pending)) => {
+            state
+                .hub
+                .lock()
+                .send_account(user_id, None, &ServerMessage::BotState { bot, pending })
+        }
+        Err(e) => tracing::error!("bot state: {e:#}"),
+    }
+}
+
+/// Tells online admins that an account asked to be marked as a bot.
+pub(crate) fn announce_bot_request(state: &AppState, name: &str) {
+    let mut hub = state.hub.lock();
+    let notice = ServerMessage::Notice {
+        message: format!("{name} asked to be marked as a bot."),
+    };
+    for conn in hub.admin_conns() {
+        hub.send(conn, &notice);
     }
 }
 

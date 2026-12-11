@@ -1112,6 +1112,7 @@ async fn identities_and_signed_devices_are_published() {
         devices,
         device_list: _,
         profile: None,
+        ..
     } = recv_room(&mut phone).await
     else {
         panic!()
@@ -5446,5 +5447,113 @@ async fn devices_are_listed_and_forgotten_from_another() {
             .await
             .unwrap()
             .is_some()
+    );
+}
+
+#[tokio::test]
+async fn admins_approve_bots_after_reading_what_they_do() {
+    let server = start().await;
+    server.db.set_admin("Kim", true).await.unwrap();
+    let mut kim = login(&server.url, "Kim").await;
+    admin_state(&mut kim).await;
+    let secret = AccountSecret::generate();
+    let mut sam = connect(&server.url, "Sam").await;
+    send(
+        &mut sam.ws,
+        ClientMessage::SetIdentity {
+            identity: secret.identity_info(),
+            replace: false,
+            device: None,
+            device_list: None,
+        },
+    )
+    .await;
+    wait_for(&mut sam.ws, |m| {
+        matches!(m, ServerMessage::Devices { .. }).then_some(())
+    })
+    .await;
+
+    // Asking without saying what it does is turned down.
+    send(
+        &mut sam.ws,
+        ClientMessage::BotRequest {
+            bot: true,
+            about: " ".into(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_event(&mut sam.ws).await,
+        ServerMessage::Error { message } if message.contains("what the bot does")
+    ));
+
+    // Asking properly waits for an admin, who reads what it does.
+    send(
+        &mut sam.ws,
+        ClientMessage::BotRequest {
+            bot: true,
+            about: "A bridge to the weather radio, run by Sam.".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_event(&mut sam.ws).await,
+        ServerMessage::BotState {
+            bot: false,
+            pending: true
+        }
+    );
+    let ServerMessage::AdminState { bots, .. } = admin_state(&mut kim).await else {
+        unreachable!()
+    };
+    assert_eq!(bots.len(), 1);
+    assert_eq!(bots[0].name, "Sam");
+    assert_eq!(bots[0].about, "A bridge to the weather radio, run by Sam.");
+    // Not a bot until then.
+    send_room(&mut kim, RoomRequest::Directory { name: "Sam".into() }).await;
+    assert!(matches!(
+        recv_room(&mut kim).await,
+        RoomEvent::DirectoryEntry { bot: false, .. }
+    ));
+
+    send(
+        &mut kim,
+        ClientMessage::Admin(AdminRequest::ApproveBot { name: "sam".into() }),
+    )
+    .await;
+    let ServerMessage::AdminState { bots, accounts, .. } = admin_state(&mut kim).await else {
+        unreachable!()
+    };
+    assert!(bots.is_empty());
+    assert!(accounts.iter().any(|a| a.name == "Sam" && a.bot));
+    assert_eq!(
+        recv_event(&mut sam.ws).await,
+        ServerMessage::BotState {
+            bot: true,
+            pending: false
+        }
+    );
+    send_room(&mut kim, RoomRequest::Directory { name: "Sam".into() }).await;
+    assert!(matches!(
+        recv_room(&mut kim).await,
+        RoomEvent::DirectoryEntry { bot: true, .. }
+    ));
+
+    // An admin can take the mark away again.
+    send(
+        &mut kim,
+        ClientMessage::Admin(AdminRequest::RejectBot { name: "Sam".into() }),
+    )
+    .await;
+    let ServerMessage::AdminState { accounts, .. } = admin_state(&mut kim).await else {
+        unreachable!()
+    };
+    assert!(accounts.iter().any(|a| a.name == "Sam" && !a.bot));
+    assert_eq!(
+        recv_event(&mut sam.ws).await,
+        ServerMessage::BotState {
+            bot: false,
+            pending: false
+        }
     );
 }
