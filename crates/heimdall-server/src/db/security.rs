@@ -9,6 +9,12 @@ use sqlx::Row;
 
 use super::{Account, Db, account_from, token_hash};
 
+/// Authenticator steps (30 s each) a taken step may be ahead of a new
+/// code's, with the step of skew codes are allowed, before it counts as
+/// taken while the clock was wrong. A code is only good within a step of
+/// its own, so one already used never passes again.
+const TOTP_STEPS_AHEAD: i64 = 2;
+
 /// The `settings` key the server's OPAQUE key is kept under.
 const OPAQUE_KEY_SETTING: &str = "opaque_server_key";
 
@@ -322,14 +328,21 @@ impl Db {
     }
 
     /// Takes a code for time step `step`, unless one for it or a later
-    /// step was taken already: false then, so no code works twice.
+    /// step was taken already: false then, so no code works twice. A step
+    /// taken far ahead of this one was taken while the clock was ahead,
+    /// and is set right since: it does not lock the account out until the
+    /// clock catches up. A code that was right then is no good now, as it
+    /// is for another time.
     pub async fn take_totp_step(&self, user_id: i64, step: i64) -> anyhow::Result<bool> {
         let done = sqlx::query(
-            "UPDATE users SET totp_last_step = ? WHERE id = ? AND totp_enabled = 1 AND totp_last_step < ?",
+            "UPDATE users SET totp_last_step = ? WHERE id = ? AND totp_enabled = 1
+               AND (totp_last_step < ? OR totp_last_step > ? + ?)",
         )
         .bind(step)
         .bind(user_id)
         .bind(step)
+        .bind(step)
+        .bind(TOTP_STEPS_AHEAD)
         .execute(&self.pool)
         .await?;
         Ok(done.rows_affected() == 1)
@@ -705,6 +718,26 @@ mod tests {
         let backup = new_backup_code();
         assert_eq!(backup.len(), 11);
         assert_eq!(normalize_backup_code(&backup.to_uppercase()).len(), 10);
+    }
+
+    #[tokio::test]
+    async fn an_authenticator_code_works_once_even_after_the_clock_was_ahead() {
+        let db = Db::open_in_memory().await.unwrap();
+        let kim = db.create_user("Kim", "a password for kim").await.unwrap();
+        db.set_totp_pending(kim.id, b"a secret").await.unwrap();
+        db.enable_totp(kim.id, 1000).await.unwrap();
+        // Once each, in order.
+        assert!(db.take_totp_step(kim.id, 1001).await.unwrap());
+        assert!(!db.take_totp_step(kim.id, 1001).await.unwrap());
+        assert!(!db.take_totp_step(kim.id, 1000).await.unwrap());
+        // Taken while the clock was a year ahead, then set right: now's
+        // codes still work, once.
+        let year = 365 * 2880;
+        assert!(db.take_totp_step(kim.id, 1002 + year).await.unwrap());
+        assert!(db.take_totp_step(kim.id, 1003).await.unwrap());
+        assert!(!db.take_totp_step(kim.id, 1003).await.unwrap());
+        // A step or two of skew is not a clock set right.
+        assert!(!db.take_totp_step(kim.id, 1001).await.unwrap());
     }
 
     #[tokio::test]

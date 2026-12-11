@@ -10,6 +10,7 @@
 pub mod accounts;
 mod admin;
 mod auth;
+pub mod clock;
 pub mod config;
 pub mod crash;
 pub mod db;
@@ -428,6 +429,9 @@ pub async fn serve_until(
             sweeper_logins.tidy_logins();
             if let Some(push) = &sweeper_push {
                 push.tidy();
+            }
+            if !clock::may_delete_by_time() {
+                continue;
             }
             if let Err(e) = sweeper_db.sweep_tokens().await {
                 tracing::warn!("dropping expired tokens: {e:#}");
@@ -877,7 +881,9 @@ pub(crate) async fn run_session(
         room_conn
     };
     let mut budget = (rooms::MESSAGES_PER_MINUTE, Instant::now());
-    let mut frames = (rooms::FRAMES_PER_SECOND, Instant::now());
+    let frames = governor::RateLimiter::direct(
+        governor::Quota::per_second(rooms::FRAMES_PER_SECOND).allow_burst(rooms::FRAME_BURST),
+    );
 
     let mut writer_done = false;
     loop {
@@ -937,15 +943,10 @@ pub(crate) async fn run_session(
                 ),
             },
             Inbound::Binary(bytes) => {
-                if frames.1.elapsed() >= Duration::from_secs(1) {
-                    frames = (rooms::FRAMES_PER_SECOND, Instant::now());
-                }
-                // Faster than anyone talks: dropped.
-                if frames.0 > 0 {
-                    frames.0 -= 1;
-                    if !state.hub.lock().audio(conn, &bytes) {
-                        state.rooms.lock().audio(room_conn, &bytes);
-                    }
+                // Faster than anyone talks: dropped. A burst after a
+                // stall, as the network hands over what it held, is not.
+                if frames.check().is_ok() && !state.hub.lock().audio(conn, &bytes) {
+                    state.rooms.lock().audio(room_conn, &bytes);
                 }
             }
             Inbound::Alive => {}
@@ -1851,6 +1852,7 @@ async fn login(
         motd,
         history: state.config.history,
         keep,
+        now: Some(history::now()),
     }];
     let last_announcement = announcements
         .iter()

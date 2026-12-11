@@ -262,6 +262,11 @@ pub(crate) async fn sweeper(state: AppState) {
 
 async fn sweep(state: &AppState) -> anyhow::Result<()> {
     let now = now();
+    if !crate::clock::may_delete_by_time() {
+        // Held under its caps meanwhile, which go by count, not time.
+        state.db.cap_voice(state.config.voice_total).await?;
+        return Ok(());
+    }
     for room in state.db.rooms_with_items().await? {
         let channel = state.db.channel_by_room(&room).await?.map(|(_, c)| c);
         let keep = retention(state, &room, channel.as_ref()).await?;
