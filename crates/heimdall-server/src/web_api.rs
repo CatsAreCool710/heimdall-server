@@ -28,11 +28,20 @@ pub struct WebPages {
 impl AppState {
     /// The longest turn anywhere on the server now.
     pub fn max_talk(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(
-            self.talk_seconds
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .into(),
-        )
+        std::time::Duration::from_secs(self.settings.read().talk_seconds.into())
+    }
+
+    /// What owners set from the apps, as last read.
+    pub fn settings(&self) -> heimdall_proto::ServerSettings {
+        self.settings.read().clone()
+    }
+
+    /// Reads the settings again: the command line may have changed some
+    /// (who may sign up) while the server runs.
+    pub async fn reload_settings(&self) -> anyhow::Result<heimdall_proto::ServerSettings> {
+        let now = crate::settings::load(&self.db, &self.config).await?;
+        *self.settings.write() = now.clone();
+        Ok(now)
     }
 
     /// The database.

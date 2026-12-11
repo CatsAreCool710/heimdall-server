@@ -22,6 +22,7 @@ mod push;
 mod quic;
 pub mod restart;
 pub mod rooms;
+pub mod settings;
 mod throttle;
 pub mod web_api;
 
@@ -187,7 +188,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             domain: "localhost".into(),
-            max_talk: Duration::from_secs(heimdall_proto::MAX_TALK_SECONDS),
+            max_talk: Duration::from_secs(heimdall_proto::DEFAULT_TALK_SECONDS),
             websocket_url: None,
             push_enabled: true,
             push_contact: None,
@@ -264,10 +265,8 @@ pub struct AppState {
     quic: Arc<std::sync::OnceLock<quic::QuicInfo>>,
     /// What waits to go out to every connection together.
     send_budget: Arc<hub::SendBudget>,
-    /// The longest turn anywhere on the server, in seconds: as its owners
-    /// set it ([`heimdall_proto::AdminRequest::SetTalkLimit`]), or the
-    /// configuration's.
-    talk_seconds: Arc<std::sync::atomic::AtomicU32>,
+    /// What owners change from the apps ([`settings`]), as last read.
+    settings: Arc<parking_lot::RwLock<heimdall_proto::ServerSettings>>,
     /// Stopping, and the connections to wait for then.
     stop: Arc<Stop>,
     /// The restart planned, as [`restart::watch`] last read it.
@@ -352,12 +351,9 @@ pub async fn serve_until(
     db.fill_channel_rooms(&config.domain).await?;
     // Made the first time the server starts, and kept in the database.
     let auth = Arc::new(auth::Auth::new(db.opaque_key().await?));
-    let talk_seconds = match db.talk_seconds().await? {
-        Some(seconds) => seconds,
-        None => config.max_talk.as_secs() as u32,
-    };
+    let settings = settings::load(&db, &config).await?;
     let state = AppState {
-        talk_seconds: Arc::new(talk_seconds.into()),
+        settings: Arc::new(parking_lot::RwLock::new(settings)),
         auth,
         push,
         hub: Arc::new(Mutex::new(Hub::default())),
@@ -398,7 +394,8 @@ pub async fn serve_until(
             tick.tick().await;
             let max_talk = sweeper_state.max_talk();
             sweeper_rooms.lock().expire_talks(max_talk);
-            let playbacks = sweeper_hub.lock().expire(max_talk);
+            let echo = max_talk.min(Duration::from_secs(hub::ECHO_SECONDS));
+            let playbacks = sweeper_hub.lock().expire(echo);
             playbacks.into_iter().for_each(spawn_echo);
         }
     });
@@ -570,6 +567,7 @@ async fn well_known(State(state): State<AppState>, headers: HeaderMap) -> impl I
         "websocket": websocket,
         "protocol": PROTOCOL_VERSION,
         "server": SERVER_NAME,
+        "name": state.settings().name,
         "signups": state.db.signup_mode().await.unwrap_or_default(),
         "push_key": state.push.as_ref().map(|p| p.public_key().to_string()),
         "web": web,
@@ -1850,9 +1848,10 @@ async fn login(
         devices,
         device_list,
         motd,
-        history: state.config.history,
+        history: state.settings().history,
         keep,
         now: Some(history::now()),
+        server_name: state.settings().name,
     }];
     let last_announcement = announcements
         .iter()

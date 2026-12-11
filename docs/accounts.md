@@ -132,10 +132,13 @@ heimdall-server user remove-admin NAME
 The server's owners run the server; its admins look after its accounts.
 An owner is always an admin too. Owners alone can:
 
-- choose the sign-up mode;
-- set the longest turn anywhere on the server (it starts as `[talk]
-  max_seconds`; what an owner sets is kept on the server and counts
-  instead);
+- change the server's settings from an app: its name, the sign-up
+  mode, the longest turn anywhere on the server (up to ten minutes), how
+  much history it keeps, the invitation rules and how long
+  announcements wait. Each starts as the configuration file has it;
+  what an owner sets is kept in the database and counts instead. The
+  rest (the domain, addresses, certificates, storage, limits, logging,
+  push) is set only in the configuration file;
 - make accounts admins, or take their admin rights (never an owner's:
   remove their ownership first, here);
 - plan a restart, or call it off.

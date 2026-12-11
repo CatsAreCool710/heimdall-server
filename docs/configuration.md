@@ -39,6 +39,15 @@ the web pages are on, the database and whether it is copied before an
 update, the restart estimate, the talk limit, the log level and log
 folder, and the fingerprint of the server's OPAQUE key once it exists.
 
+## What owners change from the apps
+
+The server's owners change some settings from an app (Admin, Server
+settings): its name, who may sign up, the longest turn (`[talk]`), the
+history kept (`[history]`), the invitation rules (`[invites]`) and how
+long announcements wait (`[announcements]`). What they set is kept in
+the database and counts instead of this file; until they set one, it is
+as here. Everything else is set only here, on the server.
+
 ## `[server]`
 
 | Key | Default | Meaning |

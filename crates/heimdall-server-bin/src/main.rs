@@ -322,8 +322,11 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Announce { text } => {
             logging::init_for_commands();
-            let keep_days = FileConfig::load(&args.config)?.announcements.keep_days;
+            let config = FileConfig::load(&args.config)?.runtime();
             let db = open_db(&args.config).await?;
+            let keep_days = heimdall_server::settings::load(&db, &config)
+                .await?
+                .announcement_days;
             history::store_announcement(&db, &text, keep_days).await?;
             println!(
                 "Announced. Users logged in hear it within a minute; the others when they log in in the next {keep_days} days."

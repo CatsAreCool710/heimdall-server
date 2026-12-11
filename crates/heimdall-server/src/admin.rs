@@ -2,7 +2,7 @@
 //!
 //! Admins manage accounts: which sign-up requests get in, which accounts
 //! are bots, which are disabled, and what everyone is told. Owners, admins
-//! too, also run the server itself: who may sign up, its longest turn, its
+//! too, also run the server itself: its settings (`crate::settings`), its
 //! admins and restarts. That is all, by design. Nothing here, or
 //! anywhere else in the server, lets an admin read someone's lists or hear
 //! what anyone said: the server never has that to give (see
@@ -65,10 +65,6 @@ async fn run(
     };
     Ok(Some(match request {
         AdminRequest::State => return Ok(None),
-        AdminRequest::SetSignups { mode } => {
-            db.set_signup_mode(mode).await.map_err(internal)?;
-            format!("Sign-ups are now {}.", describe(mode))
-        }
         AdminRequest::Approve { name } => {
             if !db.approve_signup(&name).await.map_err(internal)? {
                 return Err(format!("no sign-up from {name} is waiting"));
@@ -156,21 +152,22 @@ async fn run(
                 heimdall_proto::duration_words(seconds)
             )
         }
-        AdminRequest::SetTalkLimit { seconds } => {
-            if !(1..=heimdall_proto::MAX_TALK_SECONDS as u32).contains(&seconds) {
-                return Err(format!(
-                    "the longest turn can be from 1 to {} seconds",
-                    heimdall_proto::MAX_TALK_SECONDS
-                ));
+        AdminRequest::SetSettings { change } => {
+            let before = state.reload_settings().await.map_err(internal)?;
+            let after = before.changed(&change)?;
+            crate::settings::save(db, &change, &after)
+                .await
+                .map_err(internal)?;
+            *state.settings.write() = after.clone();
+            if before.name != after.name {
+                crate::history::send_all(
+                    state,
+                    &ServerMessage::ServerName {
+                        name: after.name.clone(),
+                    },
+                );
             }
-            db.set_talk_seconds(seconds).await.map_err(internal)?;
-            state
-                .talk_seconds
-                .store(seconds, std::sync::atomic::Ordering::Relaxed);
-            format!(
-                "Turns anywhere on the server can now be up to {}.",
-                heimdall_proto::duration_words(seconds)
-            )
+            crate::settings::describe(&before, &after)
         }
         AdminRequest::SetAdmin { name, admin } => {
             let account = db
@@ -214,18 +211,17 @@ pub fn describe(mode: SignupMode) -> &'static str {
 
 /// The state admins see.
 pub(crate) async fn admin_state(state: &AppState) -> anyhow::Result<ServerMessage> {
-    let (signups, pending, accounts, bots) = tokio::try_join!(
-        state.db.signup_mode(),
+    let (settings, pending, accounts, bots) = tokio::try_join!(
+        state.reload_settings(),
         state.db.pending_signups(),
         state.db.account_list(),
         state.db.pending_bots()
     )?;
     Ok(ServerMessage::AdminState {
-        signups,
         pending,
         accounts,
         bots,
-        talk_seconds: state.max_talk().as_secs() as u32,
+        settings,
     })
 }
 

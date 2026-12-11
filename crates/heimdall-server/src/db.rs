@@ -836,25 +836,6 @@ impl Db {
         Ok(done.rows_affected() > 0)
     }
 
-    // --- the server's longest turn ----------------------------------------
-
-    /// The longest turn its owners set, in seconds, if they did.
-    pub async fn talk_seconds(&self) -> anyhow::Result<Option<u32>> {
-        let value: Option<String> =
-            sqlx::query_scalar("SELECT value FROM settings WHERE key = 'talk_seconds'")
-                .fetch_optional(&self.pool)
-                .await?;
-        Ok(value.and_then(|v| v.parse().ok()))
-    }
-
-    pub async fn set_talk_seconds(&self, seconds: u32) -> anyhow::Result<()> {
-        sqlx::query("INSERT INTO settings (key, value) VALUES ('talk_seconds', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
-            .bind(seconds.to_string())
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
     // --- sign-ups -------------------------------------------------------
 
     pub async fn signup_mode(&self) -> anyhow::Result<heimdall_proto::SignupMode> {

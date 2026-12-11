@@ -8,7 +8,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use heimdall_proto::{AudioUp, ECHO_STREAM, FRAME_MS, MAX_TALK_SECONDS, ServerMessage, user_key};
+use heimdall_proto::{AudioUp, ECHO_STREAM, FRAME_MS, ServerMessage, user_key};
+
+/// The longest turn to Echo, whatever the server's longest turn: enough
+/// to test a microphone, without keeping minutes of audio in memory.
+pub const ECHO_SECONDS: u64 = 60;
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -21,13 +25,13 @@ pub const ECHO_DELAY: Duration = Duration::from_millis(400);
 /// Most frames one echo recording keeps, a little over the longest turn
 /// allowed at the shortest frames. Anything longer is cut by the talk
 /// limit first.
-const ECHO_MAX_FRAMES: usize = (MAX_TALK_SECONDS as usize + 5) * 1000 / FRAME_MS as usize;
+const ECHO_MAX_FRAMES: usize = (ECHO_SECONDS as usize + 5) * 1000 / FRAME_MS as usize;
 
 /// Most bytes of audio one echo recording keeps: the same time at 80
 /// kbit/s, more than the apps send at their highest quality: Opus at 48
 /// kbit/s in 20 ms frames, each sealed with up to 44 bytes more, is
 /// some 66 kbit/s.
-const ECHO_MAX_BYTES: usize = (MAX_TALK_SECONDS as usize + 5) * 10_000;
+const ECHO_MAX_BYTES: usize = (ECHO_SECONDS as usize + 5) * 10_000;
 
 /// How long a new device waits to be linked.
 pub const LINK_WAIT: Duration = Duration::from_secs(10 * 60);

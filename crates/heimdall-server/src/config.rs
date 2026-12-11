@@ -395,7 +395,7 @@ fn default_restart_seconds() -> u32 {
     crate::RESTART_SECONDS
 }
 fn default_max_seconds() -> u64 {
-    heimdall_proto::MAX_TALK_SECONDS
+    heimdall_proto::DEFAULT_TALK_SECONDS
 }
 fn default_level() -> String {
     "info".into()
@@ -490,8 +490,13 @@ impl FileConfig {
         {
             bail!("push.contact must be a mailto: or https:// URL");
         }
-        if config.talk.max_seconds == 0 || config.talk.max_seconds > 600 {
-            bail!("talk.max_seconds must be between 1 and 600");
+        if config.talk.max_seconds == 0
+            || config.talk.max_seconds > heimdall_proto::MOST_TALK_SECONDS
+        {
+            bail!(
+                "talk.max_seconds must be between 1 and {}",
+                heimdall_proto::MOST_TALK_SECONDS
+            );
         }
         tracing_subscriber::EnvFilter::try_new(&config.logging.level)
             .map_err(|e| anyhow::anyhow!("logging.level: {e}"))?;
@@ -519,6 +524,9 @@ impl FileConfig {
         if config.invites.per_member > 1000 {
             bail!("invites.per_member can be at most 1000");
         }
+        crate::settings::from_config(&config.runtime())
+            .check()
+            .map_err(|problem| anyhow::anyhow!("{problem}"))?;
         if config.web.bind == Some(config.server.bind) {
             bail!(
                 "web.bind is the same as server.bind: leave web.bind out to serve the web pages there"
@@ -598,8 +606,13 @@ path = "heimdall.db"
 # three copies. Turn it off if you make your own backups.
 backup_before_migrate = true
 
+# The server's owners change these from the apps (Admin, Server
+# settings): its name, who may sign up, the longest turn, history,
+# invitations and how long announcements wait. What they set is kept in
+# the database and wins; until they set one, it is as here.
+
 [talk]
-# Longest a single talk turn may last, in seconds.
+# Longest a single talk turn may last, in seconds, at most 600.
 max_seconds = {max}
 
 [push]
@@ -700,7 +713,7 @@ bind = "[::]:{port}"
         port = heimdall_proto::DEFAULT_PORT,
         restart = crate::RESTART_SECONDS,
         web_port = heimdall_proto::DEFAULT_PORT + 1,
-        max = heimdall_proto::MAX_TALK_SECONDS,
+        max = heimdall_proto::DEFAULT_TALK_SECONDS,
         connections = crate::MAX_CONNECTIONS,
         rooms = crate::rooms::MAX_OPEN_ROOMS,
         send = crate::SEND_BUDGET >> 20,

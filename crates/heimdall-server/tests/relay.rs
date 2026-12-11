@@ -8,7 +8,7 @@ use futures_util::{SinkExt, StreamExt};
 use heimdall_e2ee::{AccountSecret, Link, RoomKey};
 use heimdall_proto::{
     AdminRequest, AudioDown, AudioUp, ClientMessage, PROTOCOL_VERSION, PushEvent, RoomCommit,
-    RoomEvent, RoomRequest, ServerMessage, SignupMode,
+    RoomEvent, RoomRequest, ServerMessage, SettingsChange, SignupMode,
 };
 use heimdall_server::db::{Db, NewAccount, TokenKind};
 use heimdall_server::{Config, serve};
@@ -890,8 +890,11 @@ async fn only_admins_administer() {
     let mut sam = login(&server.url, "Sam").await;
     send(
         &mut sam,
-        ClientMessage::Admin(AdminRequest::SetSignups {
-            mode: SignupMode::Open,
+        ClientMessage::Admin(AdminRequest::SetSettings {
+            change: SettingsChange {
+                signups: Some(SignupMode::Open),
+                ..Default::default()
+            },
         }),
     )
     .await;
@@ -938,10 +941,18 @@ async fn owners_run_the_server_and_choose_its_admins() {
 
     // An admin who is not an owner cannot change the server itself.
     for request in [
-        AdminRequest::SetSignups {
-            mode: SignupMode::Open,
+        AdminRequest::SetSettings {
+            change: SettingsChange {
+                signups: Some(SignupMode::Open),
+                ..Default::default()
+            },
         },
-        AdminRequest::SetTalkLimit { seconds: 20 },
+        AdminRequest::SetSettings {
+            change: SettingsChange {
+                talk_seconds: Some(20),
+                ..Default::default()
+            },
+        },
         AdminRequest::SetAdmin {
             name: "Ana".into(),
             admin: true,
@@ -959,25 +970,70 @@ async fn owners_run_the_server_and_choose_its_admins() {
     .await;
     admin_refused(&mut sam, "owns the server").await;
 
-    // The owner sets the longest turn: admins see it, and channels open
-    // with it.
+    // Over ten minutes is refused.
     send(
         &mut kim.ws,
-        ClientMessage::Admin(AdminRequest::SetTalkLimit { seconds: 20 }),
+        ClientMessage::Admin(AdminRequest::SetSettings {
+            change: SettingsChange {
+                talk_seconds: Some(601),
+                ..Default::default()
+            },
+        }),
+    )
+    .await;
+    admin_refused(&mut kim.ws, "the longest turn can be").await;
+    // The owner names the server: everyone hears, and new logins are
+    // welcomed with it.
+    send(
+        &mut kim.ws,
+        ClientMessage::Admin(AdminRequest::SetSettings {
+            change: SettingsChange {
+                name: Some(" Hilltop ".into()),
+                ..Default::default()
+            },
+        }),
+    )
+    .await;
+    wait_for(&mut sam, |m| {
+        matches!(m, ServerMessage::ServerName { name: Some(n) } if n == "Hilltop").then_some(())
+    })
+    .await;
+    // The owner sets the longest turn, ten minutes at most: admins see it,
+    // and channels open with it.
+    send(
+        &mut kim.ws,
+        ClientMessage::Admin(AdminRequest::SetSettings {
+            change: SettingsChange {
+                talk_seconds: Some(600),
+                ..Default::default()
+            },
+        }),
     )
     .await;
     wait_for(&mut kim.ws, |m| {
-        matches!(
-            m,
-            ServerMessage::AdminState {
-                talk_seconds: 20,
-                ..
-            }
-        )
-        .then_some(())
+        matches!(m, ServerMessage::AdminState { settings, .. } if settings.talk_seconds == 600 && settings.name.as_deref() == Some("Hilltop"))
+            .then_some(())
     })
     .await;
-    assert_eq!(server.db.talk_seconds().await.unwrap(), Some(20));
+    send(
+        &mut kim.ws,
+        ClientMessage::Admin(AdminRequest::SetSettings {
+            change: SettingsChange {
+                talk_seconds: Some(20),
+                ..Default::default()
+            },
+        }),
+    )
+    .await;
+    wait_for(&mut kim.ws, |m| {
+        matches!(m, ServerMessage::AdminState { settings, .. } if settings.talk_seconds == 20)
+            .then_some(())
+    })
+    .await;
+    assert_eq!(
+        server.db.setting("talk_seconds").await.unwrap().as_deref(),
+        Some("20")
+    );
     let admin = ChannelAdmin::generate();
     let room = channel_room("Hiking");
     send_room(
@@ -1111,15 +1167,18 @@ async fn admins_approve_sign_ups_and_disable_accounts() {
 
     send(
         &mut kim,
-        ClientMessage::Admin(AdminRequest::SetSignups {
-            mode: SignupMode::Approval,
+        ClientMessage::Admin(AdminRequest::SetSettings {
+            change: SettingsChange {
+                signups: Some(SignupMode::Approval),
+                ..Default::default()
+            },
         }),
     )
     .await;
-    let ServerMessage::AdminState { signups, .. } = admin_state(&mut kim).await else {
+    let ServerMessage::AdminState { settings, .. } = admin_state(&mut kim).await else {
         unreachable!()
     };
-    assert_eq!(signups, SignupMode::Approval);
+    assert_eq!(settings.signups, SignupMode::Approval);
 
     server
         .db

@@ -479,7 +479,7 @@ pub async fn invite(
     who: Inviter,
     request: InviteRequest,
 ) -> anyhow::Result<Result<ServerMessage, String>> {
-    let rules = &state.config.invites;
+    let rules = state.settings().invites;
     if !who.admin && !rules.members {
         return Ok(Err(
             "only this server's admins may invite people to it".into()
@@ -563,7 +563,8 @@ pub async fn invite_command(
 ) -> anyhow::Result<String> {
     match request {
         InviteRequest::Create { uses, days } => {
-            let (uses, days) = (uses.unwrap_or(1), days.unwrap_or(config.invites.days));
+            let first = crate::settings::load(db, config).await?.invites.days;
+            let (uses, days) = (uses.unwrap_or(1), days.unwrap_or(first));
             check_invite(uses, days).map_err(anyhow::Error::msg)?;
             let made = db.create_invite(None, uses, days).await?;
             let people = if uses == 1 {

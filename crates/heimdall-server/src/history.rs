@@ -157,7 +157,7 @@ pub(crate) async fn retention(
     room: &str,
     channel: Option<&Option<ChannelState>>,
 ) -> anyhow::Result<Retention> {
-    let server = state.config.history;
+    let server = state.settings().history;
     Ok(match channel {
         Some(state) => server.min(channel_retention(room, state.as_ref())),
         None => server.min(
@@ -254,6 +254,10 @@ pub(crate) async fn sweeper(state: AppState) {
         loop {
             tokio::select! {
                 _ = tick.tick() => {
+                    // The command line may have changed some.
+                    if let Err(e) = state.reload_settings().await {
+                        tracing::error!("reading the server's settings: {e:#}");
+                    }
                     if let Err(e) = sweep(&state).await {
                         tracing::error!("sweeping history: {e:#}");
                     }
@@ -351,7 +355,7 @@ pub(crate) async fn announce(state: &AppState, text: &str) -> Result<i64, String
         return Err("an announcement needs some text".into());
     }
     let at = now();
-    let expires = at + i64::from(state.config.announcement_days) * 86_400;
+    let expires = at + i64::from(state.settings().announcement_days) * 86_400;
     let id = state
         .db
         .add_announcement(at, &text, expires)

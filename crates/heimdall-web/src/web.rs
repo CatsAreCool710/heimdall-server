@@ -1153,7 +1153,12 @@ async fn admin_action(
     let name = form.name.clone();
     let request = match form.action.as_str() {
         "set_signups" => match SignupMode::parse(&form.mode) {
-            Some(mode) => AdminRequest::SetSignups { mode },
+            Some(mode) => AdminRequest::SetSettings {
+                change: heimdall_proto::SettingsChange {
+                    signups: Some(mode),
+                    ..Default::default()
+                },
+            },
             None => {
                 return admin_view(&state, &s, Flash::Problem("Choose who may sign up.".into()))
                     .await;
@@ -1231,7 +1236,7 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
 
             section class="card" {
                 h2 { "Announce" }
-                p { "An announcement goes to every user: now to those logged in, and to the others when they next log in, for " (state.config().announcement_days) " days. It comes from the server, so it is not end-to-end encrypted." }
+                p { "An announcement goes to every user: now to those logged in, and to the others when they next log in, for " (state.settings().announcement_days) " days. It comes from the server, so it is not end-to-end encrypted." }
                 form method="post" action="/admin" {
                     (csrf_field(s))
                     input type="hidden" name="action" value="announce";
