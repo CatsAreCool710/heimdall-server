@@ -45,8 +45,8 @@ use axum::routing::get;
 use db::{Account, Db, TokenKind};
 use futures_util::{SinkExt, StreamExt};
 use heimdall_proto::{
-    AudioDown, ClientMessage, FRAME_MS, MAX_VAULT, PROTOCOL_VERSION, RoomEvent, ServerMessage,
-    address_key, split_address,
+    AudioDown, ClientMessage, MAX_VAULT, PROTOCOL_VERSION, RoomEvent, ServerMessage, address_key,
+    split_address,
 };
 use hub::{ConnId, ECHO_DELAY, EchoPlayback, Hub, OutTx, Outbound, out_queue};
 use rooms::Rooms;
@@ -627,9 +627,13 @@ async fn play_echo(
     {
         return;
     }
-    let mut tick = tokio::time::interval(Duration::from_millis(FRAME_MS as u64));
-    for (seq, payload) in frames {
-        tick.tick().await;
+    // As it came: the gaps between frames are how long each plays.
+    let start = tokio::time::Instant::now();
+    let first = frames.first().map(|(_, _, at)| *at);
+    for (seq, payload, at) in frames {
+        if let Some(first) = first {
+            tokio::time::sleep_until(start + at.saturating_duration_since(first)).await;
+        }
         if cancel.load(Ordering::SeqCst) {
             break;
         }

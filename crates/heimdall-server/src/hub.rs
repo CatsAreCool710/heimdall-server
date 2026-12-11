@@ -19,7 +19,8 @@ pub type ConnId = u64;
 pub const ECHO_DELAY: Duration = Duration::from_millis(400);
 
 /// Most frames one echo recording keeps, a little over the default talk
-/// limit. Anything longer is cut by the talk limit first.
+/// limit at the shortest frames. Anything longer is cut by the talk limit
+/// first.
 const ECHO_MAX_FRAMES: usize = (MAX_TALK_SECONDS as usize + 5) * 1000 / FRAME_MS as usize;
 
 /// How long a new device waits to be linked.
@@ -249,8 +250,8 @@ impl Drop for OutRx {
 struct Echo {
     /// The turn being recorded: its stream and when it started.
     talk: Option<(u32, Instant)>,
-    /// Frames of the current turn, as received.
-    recording: Vec<(u32, Vec<u8>)>,
+    /// Frames of the current turn, as received, and when.
+    recording: Vec<(u32, Vec<u8>, Instant)>,
     /// Raised to stop a playback that is still running.
     playback_cancel: Option<Arc<AtomicBool>>,
 }
@@ -337,7 +338,9 @@ pub struct Hub {
 pub struct EchoPlayback {
     pub tx: OutTx,
     pub stream: u32,
-    pub frames: Vec<(u32, Vec<u8>)>,
+    /// Each frame and when it came: played back at the same pace, as a
+    /// frame may be 20 ms or longer, which the server cannot see.
+    pub frames: Vec<(u32, Vec<u8>, Instant)>,
     pub cancel: Arc<AtomicBool>,
 }
 
@@ -717,7 +720,9 @@ impl Hub {
         if let Ok(up) = AudioUp::decode(bytes)
             && user.echo.recording.len() < ECHO_MAX_FRAMES
         {
-            user.echo.recording.push((up.seq, up.payload));
+            user.echo
+                .recording
+                .push((up.seq, up.payload, Instant::now()));
         }
         true
     }

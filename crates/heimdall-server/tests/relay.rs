@@ -3270,7 +3270,11 @@ async fn echo_plays_your_turn_back() {
     let mut kim = login(&server.url, "Kim").await;
 
     let talked = echo_start(&mut kim).await;
-    send_frames(&mut kim, 5, 7).await;
+    // Sent as a talker does, 60 ms apart (low data's packets).
+    for _ in 0..5 {
+        send_frames(&mut kim, 1, 7).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
     send(&mut kim, ClientMessage::EchoEnd).await;
     let started = std::time::Instant::now();
 
@@ -3278,12 +3282,12 @@ async fn echo_plays_your_turn_back() {
         panic!("no playback")
     };
     assert_ne!(stream, talked, "playback gets its own stream id");
-    for seq in 0..5 {
+    for _ in 0..5 {
         assert_eq!(
             recv_audio(&mut kim).await,
             AudioDown {
                 stream,
-                seq,
+                seq: 0,
                 payload: vec![7; 20]
             }
         );
@@ -3295,8 +3299,9 @@ async fn echo_plays_your_turn_back() {
             reason: None
         }
     );
-    // Played at real-time pace after a short pause, not dumped all at once.
-    assert!(started.elapsed() >= Duration::from_millis(400 + 4 * 20));
+    // Played at the pace it came after a short pause, not dumped all at
+    // once: the server cannot tell how long each frame is.
+    assert!(started.elapsed() >= Duration::from_millis(400 + 4 * 60 - 20));
 }
 
 #[tokio::test]
