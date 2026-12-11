@@ -551,6 +551,39 @@ async fn guessing_a_name_locks_one_address_and_slows_the_rest() {
     );
 }
 
+/// A login begun before the account was logged out everywhere (or its
+/// password changed) cannot finish afterwards, even with the old password.
+#[tokio::test]
+async fn a_login_begun_before_logging_out_everywhere_does_not_finish() {
+    let server = start().await;
+    let mut ws = Ws::connect(&server.url).await;
+    let (client, request) = heimdall_opaque::login_start(PASSWORD).unwrap();
+    send(
+        &mut ws,
+        ClientMessage::LoginStart {
+            username: "Kim".into(),
+            request,
+            protocol: PROTOCOL_VERSION,
+            device: None,
+            key_device: None,
+        },
+    )
+    .await;
+    let ServerMessage::LoginChallenge { response } = recv(&mut ws).await else {
+        panic!("no challenge");
+    };
+    let kim = server.db.login_record("Kim").await.unwrap().unwrap();
+    server.db.revoke_all_tokens(kim.account.id).await.unwrap();
+    let finalization = client.finish(PASSWORD, &response).unwrap();
+    send(&mut ws, ClientMessage::LoginFinish { finalization }).await;
+    match recv(&mut ws).await {
+        ServerMessage::Error { message } => {
+            assert!(message.contains("start again"), "{message}")
+        }
+        other => panic!("logged in after all: {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn x_real_ip_is_believed_only_from_a_trusted_proxy() {
     // Not configured: the header is ignored, so all of these come from

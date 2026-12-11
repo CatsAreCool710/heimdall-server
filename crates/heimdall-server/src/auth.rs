@@ -294,6 +294,11 @@ impl AppState {
         if found.account.disabled {
             return Err(AuthError::Disabled);
         }
+        // Begun with the password from before a change, or before the
+        // account was logged out everywhere: start again.
+        if self.ended_since(&found.account).await? {
+            return Err(AuthError::Expired);
+        }
         let status = self.db.security_status(found.account.id).await?;
         if !status.second_factor() {
             self.db.record_login(found.account.id).await?;
@@ -325,6 +330,11 @@ impl AppState {
         };
         if let Err(e) = self.throttle.login_try(&account.username, addr) {
             return Err(CodeError::Failed(e));
+        }
+        match self.ended_since(&account).await {
+            Ok(false) => {}
+            Ok(true) => return Err(CodeError::Failed(AuthError::Expired)),
+            Err(e) => return Err(CodeError::Failed(AuthError::Internal(e))),
         }
         match self.check_code(&account, code).await {
             Ok(true) => {
@@ -370,14 +380,16 @@ impl AppState {
         self.auth.code_account(id)
     }
 
-    /// The web pages checked a passkey for the login waiting under `id`:
-    /// it is done.
-    pub async fn second_factor_passed(&self, id: &str) -> anyhow::Result<Option<Account>> {
-        let Some(Step::Code { account, .. }) = self.auth.take(id) else {
-            return Ok(None);
-        };
-        self.db.record_login(account.id).await?;
-        Ok(Some(account))
+    /// Whether `account`'s logins were ended since it was read: its
+    /// password changed, it was logged out everywhere or disabled (its
+    /// auth generation moved on), or it is gone. A login begun before
+    /// must start again.
+    async fn ended_since(&self, account: &Account) -> anyhow::Result<bool> {
+        Ok(self
+            .db
+            .account_by_id(account.id)
+            .await?
+            .is_none_or(|now| now.auth_generation != account.auth_generation))
     }
 
     /// Whether `code` is a good second-factor code for the account: the
