@@ -121,7 +121,7 @@ fn admin_commands() {
 
     // Sign-ups.
     assert!(ok(&config, &["signups", "list"], None).contains("Sign-ups: closed"));
-    assert!(ok(&config, &["signups", "require-approval"], None).contains("an admin approves"));
+    assert!(ok(&config, &["signups", "require-approval"], None).contains("an admin lets them in"));
     assert!(ok(&config, &["signups", "list"], None).contains("No requests waiting"));
     assert!(fails(&config, &["signups", "approve", "Nobody"]).contains("no sign-up"));
 

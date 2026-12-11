@@ -11,7 +11,7 @@ description = "Heimdall's web pages: sign-up, log-in, account and admin pages, a
 heimdall-server = { path = "../heimdall-server" }
 heimdall-proto = { path = "../../protocol/crates/heimdall-proto" }
 axum = { version = "0.8.9", features = ["json"] }
-axum-extra = { version = "0.12.6", features = ["cookie"] }
+axum-extra = { version = "0.12.6", features = ["cookie", "typed-header"] }
 tokio = { version = "1.54.1", features = ["macros", "net", "rt"] }
 tracing = "0.1.44"
 anyhow = "1.0.105"
@@ -33,8 +33,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "a
 webauthn-rs = { version = "0.6.3", default-features = false, features = ["conditional-ui"] }
 # Subresource Integrity hashes of the pages' scripts.
 sha2 = "0.11.3"
-getrandom = "0.4.4"
-parking_lot = "0.12.5"
+hex = "0.4.3"
 
 [dev-dependencies]
 futures-util = "0.3.34"

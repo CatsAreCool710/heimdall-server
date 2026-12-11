@@ -11,7 +11,7 @@ use heimdall_proto::{
     RoomEvent, RoomRequest, ServerMessage, SettingsChange, SignupMode,
 };
 use heimdall_server::db::{Db, NewAccount, TokenKind};
-use heimdall_server::{Config, serve};
+use heimdall_server::{Config, serve_with};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
@@ -149,7 +149,7 @@ async fn start_with(config: Config) -> Server {
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/ws", listener.local_addr().unwrap());
-    tokio::spawn(serve(listener, config, db.clone()));
+    tokio::spawn(serve_with(listener, config, db.clone(), None));
     Server { url, db }
 }
 

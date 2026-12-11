@@ -11,7 +11,7 @@ use heimdall_proto::{
     ServerMessage,
 };
 use heimdall_server::db::Db;
-use heimdall_server::{Config, QuicConfig, serve};
+use heimdall_server::{Config, QuicConfig, serve_with};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -113,7 +113,7 @@ async fn start() -> serde_json::Value {
         }),
         ..Config::default()
     };
-    tokio::spawn(serve(listener, config, db));
+    tokio::spawn(serve_with(listener, config, db, None));
     // The listener is bound before serve starts QUIC: wait for it.
     for _ in 0..50 {
         if let Ok(res) = reqwest::get(format!("{base}/.well-known/heimdall")).await {

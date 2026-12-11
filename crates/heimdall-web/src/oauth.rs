@@ -1147,21 +1147,17 @@ async fn revoke(State(state): State<AppState>, headers: HeaderMap, body: Bytes) 
 }
 
 fn basic_auth(headers: &HeaderMap) -> Option<(String, String)> {
-    use base64::Engine;
-    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    let encoded = value.strip_prefix("Basic ")?;
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(encoded.trim())
-        .ok()?;
-    let text = String::from_utf8(decoded).ok()?;
-    let (id, secret) = text.split_once(':')?;
+    use axum_extra::headers::HeaderMapExt;
+    use axum_extra::headers::authorization::{Authorization, Basic};
+    let Authorization(basic) = headers.typed_get::<Authorization<Basic>>()?;
+    // RFC 6749, 2.3.1: the id and secret are form-encoded inside.
     let unescape = |s: &str| {
         url::form_urlencoded::parse(format!("x={s}").as_bytes())
             .next()
             .map(|(_, v)| v.into_owned())
             .unwrap_or_default()
     };
-    Some((unescape(id), unescape(secret)))
+    Some((unescape(basic.username()), unescape(basic.password())))
 }
 
 /// The account a token is for (scope `read`), with Mastodon's field names
@@ -1179,14 +1175,16 @@ async fn verify_credentials(State(state): State<AppState>, headers: HeaderMap) -
         );
         r
     };
-    let Some(token) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-    else {
+    use axum_extra::headers::HeaderMapExt;
+    use axum_extra::headers::authorization::{Authorization, Bearer};
+    let Some(Authorization(bearer)) = headers.typed_get::<Authorization<Bearer>>() else {
         return unauthorized();
     };
-    match state.db().use_token(token.trim(), TokenKind::Device).await {
+    match state
+        .db()
+        .use_token(bearer.token(), TokenKind::Device)
+        .await
+    {
         Ok(Some(found)) if found.allows("read") => {
             let a = &found.account;
             api(axum::Json(json!({

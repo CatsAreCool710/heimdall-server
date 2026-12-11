@@ -4,7 +4,7 @@
 use futures_util::{SinkExt, StreamExt};
 use heimdall_proto::PROTOCOL_VERSION;
 use heimdall_server::db::Db;
-use heimdall_server::{Config, serve};
+use heimdall_server::{Config, serve_with};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -32,7 +32,7 @@ async fn without_web_pages_only_the_apps_way_in_is_there() {
         domain: "example.org".into(),
         ..Config::default()
     };
-    tokio::spawn(serve(listener, config, db));
+    tokio::spawn(serve_with(listener, config, db, None));
 
     for path in WEB_PATHS {
         let res = reqwest::get(format!("http://{addr}{path}")).await.unwrap();

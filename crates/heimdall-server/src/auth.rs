@@ -8,17 +8,16 @@
 //! A login takes more than one message, so what the server must remember
 //! between them waits here, under a random id, for a few minutes at most.
 
-use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use heimdall_opaque::{ServerKey, ServerLogin};
 use heimdall_proto::{ClientMessage, ServerMessage};
-use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
 use crate::db::{Account, AuthError, LoginRecord, NewAccount};
 use crate::hub::{OutTx, Outbound};
+use crate::waiting::Waiting;
 use crate::{AppState, Inbound, LOGIN_FAILURE_DELAY, accounts};
 
 /// How long a login may take between its steps. Typing an authenticator
@@ -62,79 +61,55 @@ pub(crate) enum Step {
 /// The server's OPAQUE key and the logins between steps.
 pub(crate) struct Auth {
     pub(crate) key: Arc<ServerKey>,
-    waiting: Mutex<HashMap<String, (Instant, Step)>>,
+    waiting: Waiting<Step>,
 }
 
 impl Auth {
     pub(crate) fn new(key: ServerKey) -> Self {
         Auth {
             key: Arc::new(key),
-            waiting: Mutex::default(),
+            waiting: Waiting::new(Duration::from_secs(STEP_SECONDS), MAX_WAITING),
         }
     }
 
     /// Keeps `step` for its next message: the id to come back with.
     pub(crate) fn put(&self, step: Step) -> Result<String, AuthError> {
-        let mut waiting = self.waiting.lock();
-        let limit = Duration::from_secs(STEP_SECONDS);
-        if waiting.len() >= MAX_WAITING / 2 {
-            waiting.retain(|_, (at, _)| at.elapsed() < limit);
-        }
-        if waiting.len() >= MAX_WAITING {
-            return Err(AuthError::Busy);
-        }
-        let id = crate::db::new_secret();
-        waiting.insert(id.clone(), (Instant::now(), step));
-        Ok(id)
+        self.waiting.put(step).ok_or(AuthError::Busy)
     }
 
     /// Keeps `step` under a key of the caller's own (such as one per
     /// connection), replacing any step there.
     pub(crate) fn put_as(&self, key: &str, step: Step) -> Result<(), AuthError> {
-        let mut waiting = self.waiting.lock();
-        if waiting.len() >= MAX_WAITING {
-            let limit = Duration::from_secs(STEP_SECONDS);
-            waiting.retain(|_, (at, _)| at.elapsed() < limit);
-            if waiting.len() >= MAX_WAITING {
-                return Err(AuthError::Busy);
-            }
+        if self.waiting.put_as(key, step) {
+            Ok(())
+        } else {
+            Err(AuthError::Busy)
         }
-        waiting.insert(key.to_string(), (Instant::now(), step));
-        Ok(())
     }
 
     /// Takes the step waiting under `id`, if it has not expired.
     pub(crate) fn take(&self, id: &str) -> Option<Step> {
-        let (at, step) = self.waiting.lock().remove(id)?;
-        (at.elapsed() < Duration::from_secs(STEP_SECONDS)).then_some(step)
+        self.waiting.take(id)
     }
 
     /// Puts a step back under the same id, as it was.
     fn put_back(&self, id: &str, step: Step) {
-        self.waiting
-            .lock()
-            .insert(id.to_string(), (Instant::now(), step));
+        self.waiting.put_as(id, step);
     }
 
     /// The account a login waiting for its second factor is for.
     fn code_account(&self, id: &str) -> Option<Account> {
-        let waiting = self.waiting.lock();
-        match waiting.get(id) {
-            Some((at, Step::Code { account, .. }))
-                if at.elapsed() < Duration::from_secs(STEP_SECONDS) =>
-            {
-                Some(account.clone())
-            }
-            _ => None,
-        }
+        self.waiting
+            .peek(id, |step| match step {
+                Step::Code { account, .. } => Some(account.clone()),
+                _ => None,
+            })
+            .flatten()
     }
 
     /// Forgets steps that have expired.
     pub(crate) fn tidy(&self) {
-        let limit = Duration::from_secs(STEP_SECONDS);
-        self.waiting
-            .lock()
-            .retain(|_, (at, _)| at.elapsed() < limit);
+        self.waiting.tidy();
     }
 }
 
@@ -195,11 +170,9 @@ fn totp_setup(secret: &[u8], account: &Account, domain: &str) -> anyhow::Result<
     })
 }
 
+/// Now, for authenticator codes: by the server's one clock.
 fn now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    u64::try_from(crate::history::now()).unwrap_or(0)
 }
 
 /// What to show for setting up an authenticator app.
@@ -422,8 +395,7 @@ impl AppState {
             anyhow::bail!("an authenticator app is on already; turn it off first");
         }
         // 160 bits, as RFC 4226 recommends.
-        let mut secret = [0u8; 20];
-        getrandom::fill(&mut secret)?;
+        let secret: [u8; 20] = rand::random();
         self.db.set_totp_pending(account.id, &secret).await?;
         totp_setup(&secret, account, &self.config.domain)
     }

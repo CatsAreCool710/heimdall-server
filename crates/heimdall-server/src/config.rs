@@ -455,20 +455,16 @@ impl FileConfig {
         let mut config =
             Self::parse(&text).with_context(|| format!("in config file {}", path.display()))?;
         let base = path.parent().unwrap_or(Path::new("."));
+        // Relative to the config file's folder.
+        let placed = |path: &Path| base.join(path);
         for path in [&mut config.quic.cert, &mut config.quic.key]
             .into_iter()
             .flatten()
         {
-            if path.is_relative() {
-                *path = base.join(&*path);
-            }
+            *path = placed(path);
         }
         if let Some(file) = &config.server.motd_file {
-            let file = if file.is_relative() {
-                base.join(file)
-            } else {
-                file.clone()
-            };
+            let file = placed(file);
             let text = std::fs::read_to_string(&file)
                 .with_context(|| format!("reading server.motd_file {}", file.display()))?;
             config.server.motd = Some(text.trim().to_string());

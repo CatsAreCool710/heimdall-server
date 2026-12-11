@@ -446,7 +446,7 @@ async fn server_command(cmd: ServerCommand, config_path: &Path) -> anyhow::Resul
         } => {
             use heimdall_server::restart;
             let db = open_db(config_path).await?;
-            let now = jiff::Timestamp::now().as_second();
+            let now = heimdall_server::history::now();
             if cancel {
                 if restart::cancel(&db).await? {
                     println!(
@@ -1013,12 +1013,18 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
 async fn signups_command(cmd: SignupsCommand, db: &Db) -> anyhow::Result<()> {
     let set = |mode: SignupMode| async move {
         db.set_signup_mode(mode).await?;
-        println!("Sign-ups: {}.", describe(mode));
+        println!(
+            "Sign-ups: {}.",
+            heimdall_server::web_api::describe_signups(mode)
+        );
         anyhow::Ok(())
     };
     match cmd {
         SignupsCommand::List => {
-            println!("Sign-ups: {}.", describe(db.signup_mode().await?));
+            println!(
+                "Sign-ups: {}.",
+                heimdall_server::web_api::describe_signups(db.signup_mode().await?)
+            );
             let pending = db.pending_signups().await?;
             if pending.is_empty() {
                 println!("No requests waiting.");
@@ -1087,14 +1093,6 @@ async fn bots_command(cmd: BotsCommand, db: &Db) -> anyhow::Result<()> {
         }
     }
     Ok(())
-}
-
-fn describe(mode: SignupMode) -> &'static str {
-    match mode {
-        SignupMode::Closed => "closed, admins make accounts",
-        SignupMode::Approval => "anyone may ask, an admin approves",
-        SignupMode::Open => "open to anyone",
-    }
 }
 
 fn auth_error(e: AuthError) -> anyhow::Error {

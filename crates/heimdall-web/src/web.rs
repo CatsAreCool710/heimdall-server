@@ -340,12 +340,7 @@ pub(crate) fn forbidden() -> Response {
     )
 }
 
-/// Unix time as a plain UTC date and time.
-pub(crate) fn when(ts: i64) -> String {
-    chrono::DateTime::from_timestamp(ts, 0)
-        .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
-        .unwrap_or_default()
-}
+pub(crate) use heimdall_server::accounts::when;
 
 // --- request checks -------------------------------------------------------
 
@@ -400,13 +395,18 @@ pub(crate) async fn checked(
 }
 
 pub(crate) fn session_cookie(token: String) -> Cookie<'static> {
-    Cookie::build((COOKIE, token))
+    host_cookie(COOKIE, token)
+}
+
+/// A `__Host-` cookie for this site only, kept from scripts and other
+/// sites. No expiry: the browser drops it when closed, and the server
+/// ends what it holds in its own time.
+pub(crate) fn host_cookie(name: &'static str, value: String) -> Cookie<'static> {
+    Cookie::build((name, value))
         .path("/")
         .secure(true)
         .http_only(true)
         .same_site(SameSite::Strict)
-        // No expiry: the browser drops it when closed, and the server
-        // ends the session after 12 hours regardless.
         .build()
 }
 
@@ -845,11 +845,6 @@ pub(crate) async fn account_page(state: &AppState, s: &TokenUse, f: Flash) -> Re
     .into_response()
 }
 
-/// Where clients connect, as in the discovery document.
-fn websocket(state: &AppState, headers: &HeaderMap) -> String {
-    websocket_url(state.config(), headers)
-}
-
 async fn make_link(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -872,27 +867,10 @@ async fn make_link(
     let mut link = url::Url::parse("heimdall://login").expect("valid URL");
     link.query_pairs_mut()
         .append_pair("address", &address)
-        .append_pair("server", &websocket(&state, &headers))
+        .append_pair("server", &websocket_url(state.config(), &headers))
         .append_pair("token", &token);
     let link = link.to_string();
-    let qr = match qrcode::QrCode::new(link.as_bytes()) {
-        Ok(code) => {
-            let svg = code
-                .render::<qrcode::render::svg::Color>()
-                .min_dimensions(256, 256)
-                .build();
-            // Drop the XML declaration; the <svg> goes straight into the page.
-            let svg = svg
-                .find("<svg")
-                .map(|i| svg[i..].to_string())
-                .unwrap_or_default();
-            Some(svg)
-        }
-        Err(e) => {
-            tracing::warn!("QR code: {e}");
-            None
-        }
-    };
+    let qr = crate::security::qr_svg(&link);
     tracing::info!(
         user = heimdall_server::who!(&s.account.username),
         "made a login link"

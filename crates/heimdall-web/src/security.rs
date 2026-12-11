@@ -18,7 +18,7 @@ use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum_extra::extract::CookieJar;
-use axum_extra::extract::cookie::{Cookie, SameSite};
+use axum_extra::extract::cookie::Cookie;
 use maud::{Markup, PreEscaped, html};
 use serde::Deserialize;
 
@@ -42,7 +42,7 @@ pub(crate) fn qr_svg(text: &str) -> Option<String> {
         Ok(code) => {
             let svg = code
                 .render::<qrcode::render::svg::Color>()
-                .min_dimensions(240, 240)
+                .min_dimensions(256, 256)
                 .build();
             svg.find("<svg").map(|i| svg[i..].to_string())
         }
@@ -463,12 +463,7 @@ fn login_url_or_plain(next: &str) -> String {
 }
 
 fn waiting_cookie(secret: String) -> Cookie<'static> {
-    Cookie::build((WAITING_COOKIE, secret))
-        .path("/")
-        .secure(true)
-        .http_only(true)
-        .same_site(SameSite::Strict)
-        .build()
+    crate::web::host_cookie(WAITING_COOKIE, secret)
 }
 
 /// Makes a code for this browser and shows it.

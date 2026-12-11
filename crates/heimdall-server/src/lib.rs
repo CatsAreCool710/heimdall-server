@@ -24,6 +24,7 @@ pub mod restart;
 pub mod rooms;
 pub mod settings;
 mod throttle;
+pub mod waiting;
 pub mod web_api;
 
 pub use auth::{CodeError, LoginStep, TotpSetup};
@@ -302,16 +303,7 @@ pub enum Stopped {
 /// they can be read together. Made up per connection: it says nothing of
 /// the account.
 fn log_id() -> String {
-    let mut bytes = [0u8; 2];
-    // Zeros if the system has no randomness: it only labels log lines.
-    let _ = getrandom::fill(&mut bytes);
-    hex::encode(bytes)
-}
-
-/// Runs the server on an already bound listener until the process stops,
-/// without web pages.
-pub async fn serve(listener: TcpListener, config: Config, db: Db) -> anyhow::Result<()> {
-    serve_with(listener, config, db, None).await
+    hex::encode(rand::random::<[u8; 2]>())
 }
 
 /// Runs the server on an already bound listener until the process stops,
@@ -558,7 +550,7 @@ async fn check_sessions(state: &AppState) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Discovery document. Clients (and, later, other servers) fetch
+/// Discovery document. Clients fetch
 /// `https://DOMAIN/.well-known/heimdall` to learn where the server for a
 /// domain lives, so users only need to type their address. `web_login`
 /// says whether the web pages, and with them logging in through the

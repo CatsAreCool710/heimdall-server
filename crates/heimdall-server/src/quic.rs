@@ -193,10 +193,6 @@ async fn self_made(
     ))
 }
 
-fn hex(bytes: &[u8]) -> String {
-    hex::encode(bytes)
-}
-
 /// Starts listening (UDP). Returns what clients need to know.
 pub(crate) async fn start(state: AppState, quic: &QuicConfig) -> anyhow::Result<QuicInfo> {
     use sha2::Digest;
@@ -206,7 +202,7 @@ pub(crate) async fn start(state: AppState, quic: &QuicConfig) -> anyhow::Result<
         (Some(cert), Some(key)) => (load_files(cert, key, &provider)?, None),
         _ => {
             let (cert, key) = self_made(&state).await?;
-            let sha = hex(&sha2::Sha256::digest(&cert));
+            let sha = hex::encode(sha2::Sha256::digest(&cert));
             (
                 CertifiedKey::from_der(vec![cert], key, &provider)?,
                 Some(sha),

@@ -13,7 +13,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 heimdall-opaque = { path = "../../protocol/crates/heimdall-opaque" }
 # The same base64url as the protocol's messages.
-base64 = "0.22.1"
+base64 = "0.23.1"
 # Pinned: the wasm-bindgen command that makes the JavaScript glue must be
 # the same version (scripts/build-wasm.sh installs it).
 wasm-bindgen = "=0.2.130"

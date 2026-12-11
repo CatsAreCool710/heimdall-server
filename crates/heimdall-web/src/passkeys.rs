@@ -7,26 +7,25 @@
 //! second factor. The server keeps each passkey's public key (webauthn-rs's
 //! JSON for it); a ceremony under way is kept in memory for a few minutes.
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::LazyLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum_extra::extract::CookieJar;
-use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::json;
 use webauthn_rs::prelude::*;
 
 use heimdall_server::AppState;
 use heimdall_server::db::{Account, StoredPasskey, TokenKind};
+use heimdall_server::waiting::Waiting;
 use heimdall_server::web_api::web_base;
 
-use crate::password::problem;
+use crate::password::{problem, refused, server_problem};
 use crate::web::{after_login, csrf_ok, same_site, session, session_cookie};
 
 /// How long a ceremony may take: the person may have to find a phone.
@@ -44,27 +43,15 @@ enum Ceremony {
     },
 }
 
-static CEREMONIES: LazyLock<Mutex<HashMap<String, (Instant, Ceremony)>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static CEREMONIES: LazyLock<Waiting<Ceremony>> =
+    LazyLock::new(|| Waiting::new(CEREMONY, MAX_CEREMONIES));
 
 fn keep(ceremony: Ceremony) -> Option<String> {
-    let mut all = CEREMONIES.lock();
-    if all.len() >= MAX_CEREMONIES {
-        all.retain(|_, (at, _)| at.elapsed() < CEREMONY);
-        if all.len() >= MAX_CEREMONIES {
-            return None;
-        }
-    }
-    let mut id = [0u8; 18];
-    getrandom::fill(&mut id).ok()?;
-    let id = heimdall_proto::to_b64(&id);
-    all.insert(id.clone(), (Instant::now(), ceremony));
-    Some(id)
+    CEREMONIES.put(ceremony)
 }
 
 fn take(id: &str) -> Option<Ceremony> {
-    let (at, ceremony) = CEREMONIES.lock().remove(id)?;
-    (at.elapsed() < CEREMONY).then_some(ceremony)
+    CEREMONIES.take(id)
 }
 
 /// The relying party: this site, as the browser sees it.
@@ -92,19 +79,7 @@ fn webauthn(state: &AppState, headers: &HeaderMap) -> Result<Webauthn, Response>
 
 fn server_error(e: impl std::fmt::Display) -> Response {
     tracing::error!("passkeys: {e}");
-    problem(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "something went wrong on the server; try again later",
-        None,
-    )
-}
-
-fn refused() -> Response {
-    problem(
-        StatusCode::FORBIDDEN,
-        "this did not come from this site, or the page was too old; reload the page and try again",
-        None,
-    )
+    server_problem()
 }
 
 fn stored(p: &StoredPasskey) -> Option<Passkey> {

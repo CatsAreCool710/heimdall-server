@@ -185,9 +185,7 @@ pub struct Device {
 /// A new random secret: 256 bits, URL-safe text.
 pub fn new_secret() -> String {
     use base64::Engine;
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).expect("the system random number generator works");
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>())
 }
 
 /// Tokens are stored hashed, so a copy of the database cannot be used to
@@ -424,19 +422,15 @@ pub fn backups(path: &Path) -> Vec<PathBuf> {
 }
 
 impl Db {
-    /// Opens (creating if needed) the database file and brings the schema up
-    /// to date.
+    /// [`Db::open_with_backup`] as the server opens it, for tests.
+    #[cfg(test)]
     pub async fn open(path: &Path) -> anyhow::Result<Self> {
-        Self::open_with(path, DATABASE_CONNECTIONS).await
+        Self::open_with_backup(path, DATABASE_CONNECTIONS, true).await
     }
 
-    /// [`Db::open`], with up to `connections` connections to the file.
-    pub async fn open_with(path: &Path, connections: u32) -> anyhow::Result<Self> {
-        Self::open_with_backup(path, connections, true).await
-    }
-
-    /// [`Db::open_with`]. With `backup`, a database whose layout is about
-    /// to change is first copied to `PATH.before-NUMBER` beside it
+    /// Opens (creating if needed) the database file, with up to
+    /// `connections` connections to it, and brings the schema up to date.
+    /// With `backup`, a database whose layout is about to change is first copied to `PATH.before-NUMBER` beside it
     /// ([`backup_path`]), and only the last [`BACKUPS_KEPT`] copies are
     /// kept; without, it is changed as it is.
     pub async fn open_with_backup(
@@ -584,10 +578,7 @@ impl Db {
             .run(&self.pool)
             .await
             .context("updating the database schema (is the server older than the database?)")?;
-        // Accounts made before names were compared by their key get
-        // theirs here, so the command line finds them as well as the
-        // server does, even before the server has run.
-        self.fill_name_keys().await
+        Ok(())
     }
 
     /// Begins a transaction that reads before it writes. IMMEDIATE takes
@@ -849,22 +840,16 @@ impl Db {
     // --- sign-ups -------------------------------------------------------
 
     pub async fn signup_mode(&self) -> anyhow::Result<heimdall_proto::SignupMode> {
-        let value: Option<String> =
-            sqlx::query_scalar("SELECT value FROM settings WHERE key = 'signups'")
-                .fetch_optional(&self.pool)
-                .await?;
-        Ok(value
+        Ok(self
+            .setting("signups")
+            .await?
             .as_deref()
             .and_then(heimdall_proto::SignupMode::parse)
             .unwrap_or_default())
     }
 
     pub async fn set_signup_mode(&self, mode: heimdall_proto::SignupMode) -> anyhow::Result<()> {
-        sqlx::query("INSERT INTO settings (key, value) VALUES ('signups', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
-            .bind(mode.as_str())
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        self.set_setting("signups", mode.as_str()).await
     }
 
     pub async fn pending_signups(&self) -> anyhow::Result<Vec<heimdall_proto::PendingSignup>> {
@@ -1482,6 +1467,7 @@ impl Db {
 
     /// Publishes an account's keys. A new identity makes every device
     /// certificate signed with the old one worthless, so they all go.
+    #[cfg(test)]
     pub async fn set_identity(&self, user_id: i64, identity: &IdentityInfo) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("UPDATE users SET identity = ?, device_list = NULL, device_list_version = 0, profile = NULL WHERE id = ?")
@@ -1826,32 +1812,6 @@ impl Db {
                 .fetch_optional(&self.pool)
                 .await?,
         )
-    }
-
-    /// Stores each account's name key where it is missing: for accounts
-    /// made before names were compared by it. Done each time the database
-    /// is opened. Two old accounts whose names are now the same name keep
-    /// working by the key of the first; the other is logged, for the
-    /// operator to rename or remove.
-    pub async fn fill_name_keys(&self) -> anyhow::Result<()> {
-        let rows = sqlx::query("SELECT id, username FROM users WHERE name_key IS NULL ORDER BY id")
-            .fetch_all(&self.pool)
-            .await?;
-        for row in rows {
-            let name: String = row.get("username");
-            let done = sqlx::query("UPDATE OR IGNORE users SET name_key = ? WHERE id = ?")
-                .bind(heimdall_proto::user_key(&name))
-                .bind(row.get::<i64, _>("id"))
-                .execute(&self.pool)
-                .await?;
-            if done.rows_affected() == 0 {
-                tracing::warn!(
-                    account = %name,
-                    "this account's name is the same as another's under the new name rules; it cannot be used until one is removed"
-                );
-            }
-        }
-        Ok(())
     }
 
     /// Stores each channel's room id where it is missing or out of date:
@@ -2652,24 +2612,6 @@ mod tests {
             }],
             policy: None,
         }
-    }
-
-    #[tokio::test]
-    async fn accounts_from_before_name_keys_are_found_once_opened() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("heimdall.db");
-        let db = Db::open(&path).await.unwrap();
-        db.create_user("Kim", "a password for kim").await.unwrap();
-        // As an account made before name keys were kept.
-        sqlx::query("UPDATE users SET name_key = NULL")
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        assert!(db.find_user("kim").await.unwrap().is_none());
-        drop(db);
-        // Opening it, as the command line does, fills the key in.
-        let db = Db::open(&path).await.unwrap();
-        assert!(db.find_user("KIM").await.unwrap().is_some());
     }
 
     /// Makes the database at `path` look one migration behind, as before
@@ -3668,7 +3610,7 @@ mod tests {
         // Many connections making channels at once: each reads before it
         // writes, which in a deferred transaction can fail outright.
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::open_with(&dir.path().join("heimdall.db"), 8)
+        let db = Db::open_with_backup(&dir.path().join("heimdall.db"), 8, true)
             .await
             .unwrap();
         let made = futures_util::future::join_all((0..64).map(|i| {

@@ -544,8 +544,9 @@ fn check_invite(uses: u32, days: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// A time as the command line shows it.
-fn when(ts: i64) -> String {
+/// Unix time as a plain UTC date and time, as the command line and the
+/// web pages show it.
+pub fn when(ts: i64) -> String {
     chrono::DateTime::from_timestamp(ts, 0)
         .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
         .unwrap_or_else(|| ts.to_string())

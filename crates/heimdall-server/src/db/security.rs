@@ -119,62 +119,48 @@ const CODE_LETTERS: &[u8] = b"BCDFGHJKLMNPQRSTVWXZ";
 /// of four (`BCDF-GHJK`). About 34 bits: enough with the rate limits and a
 /// short life.
 pub fn new_user_code() -> String {
-    let mut code = String::with_capacity(9);
-    for i in 0..8 {
-        if i == 4 {
-            code.push('-');
-        }
-        code.push(CODE_LETTERS[random_below(CODE_LETTERS.len())] as char);
-    }
-    code
+    random_code(CODE_LETTERS, 4)
 }
 
-/// A short code as typed, made comparable: upper case, without spaces or
-/// dashes, and shown again with its dash. `None` if it cannot be one.
+/// A short code as typed, made comparable: upper case, and shown again
+/// with its dash. `None` if it cannot be one.
 pub fn normalize_user_code(typed: &str) -> Option<String> {
-    let letters: String = typed
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != '-')
-        .map(|c| c.to_ascii_uppercase())
-        .collect();
+    let letters = typed_code(typed).to_ascii_uppercase();
     (letters.len() == 8 && letters.bytes().all(|b| CODE_LETTERS.contains(&b)))
         .then(|| format!("{}-{}", &letters[..4], &letters[4..]))
 }
 
-/// A backup code: 10 letters and digits from an alphabet without look-alikes,
-/// shown as `xxxxx-xxxxx`. About 50 bits each.
+/// The letters backup codes are made of: no look-alikes.
+const BACKUP_LETTERS: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+
+/// A backup code: 10 of [`BACKUP_LETTERS`], shown as `xxxxx-xxxxx`. About
+/// 50 bits each.
 fn new_backup_code() -> String {
-    const LETTERS: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
-    let mut code = String::with_capacity(11);
-    for i in 0..10 {
-        if i == 5 {
-            code.push('-');
-        }
-        code.push(LETTERS[random_below(LETTERS.len())] as char);
-    }
-    code
+    random_code(BACKUP_LETTERS, 5)
 }
 
-/// A backup code as typed, as it is hashed: lower case, without spaces or
-/// dashes.
+/// A backup code as typed, as it is hashed: lower case.
 fn normalize_backup_code(typed: &str) -> String {
+    typed_code(typed).to_ascii_lowercase()
+}
+
+/// Two groups of `half` letters picked at random from `letters`, with a
+/// dash between.
+fn random_code(letters: &[u8], half: usize) -> String {
+    use rand::seq::IndexedRandom;
+    let mut rng = rand::rng();
+    let mut pick = || char::from(*letters.choose(&mut rng).expect("letters"));
+    let first: String = (0..half).map(|_| pick()).collect();
+    let second: String = (0..half).map(|_| pick()).collect();
+    format!("{first}-{second}")
+}
+
+/// A code as typed, without spaces or dashes.
+fn typed_code(typed: &str) -> String {
     typed
         .chars()
         .filter(|c| !c.is_whitespace() && *c != '-')
-        .map(|c| c.to_ascii_lowercase())
         .collect()
-}
-
-/// A uniform random number below `n` (small `n`), by rejection.
-fn random_below(n: usize) -> usize {
-    let limit = 256 - 256 % n;
-    loop {
-        let mut b = [0u8; 1];
-        getrandom::fill(&mut b).expect("the system random number generator works");
-        if (b[0] as usize) < limit {
-            return b[0] as usize % n;
-        }
-    }
 }
 
 fn passkey_from(r: &sqlx::sqlite::SqliteRow) -> StoredPasskey {

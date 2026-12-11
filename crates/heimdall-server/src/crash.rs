@@ -36,12 +36,7 @@ pub fn install(dir: Option<PathBuf>) {
 /// The panic as text: the message, where, on which thread, the version,
 /// and a backtrace.
 fn report(info: &std::panic::PanicHookInfo<'_>) -> String {
-    let message = info
-        .payload()
-        .downcast_ref::<&str>()
-        .map(|s| s.to_string())
-        .or_else(|| info.payload().downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "a panic without a message".into());
+    let message = info.payload_as_str().unwrap_or("a panic without a message");
     let place = info
         .location()
         .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))

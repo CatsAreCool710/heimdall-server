@@ -25,9 +25,7 @@ impl std::fmt::Debug for NewInvite {
 /// A new invitation code: 128 random bits as base64url, 22 characters,
 /// short enough to read out or type.
 fn new_code() -> String {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).expect("the system random number generator works");
-    heimdall_proto::to_b64(&bytes)
+    heimdall_proto::to_b64(&rand::random::<[u8; 16]>())
 }
 
 fn invite_from(r: &sqlx::sqlite::SqliteRow) -> InviteInfo {

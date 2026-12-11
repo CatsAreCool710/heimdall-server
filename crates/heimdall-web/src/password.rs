@@ -55,7 +55,7 @@ impl Asset {
             "sha384-{}",
             base64::engine::general_purpose::STANDARD.encode(hash)
         );
-        let version = hex_prefix(&hash);
+        let version = hex::encode(&hash[..6]);
         Asset {
             bytes,
             content_type,
@@ -74,10 +74,6 @@ impl Asset {
         )
             .into_response()
     }
-}
-
-fn hex_prefix(bytes: &[u8]) -> String {
-    bytes[..6].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 static GLUE: LazyLock<Asset> = LazyLock::new(|| {
@@ -157,6 +153,15 @@ pub(crate) fn with_scripts(page: Markup) -> Response {
 
 // --- JSON steps -------------------------------------------------------------
 
+/// What the page's script shows when the server failed.
+pub(crate) fn server_problem() -> Response {
+    problem(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "something went wrong on the server; try again later",
+        None,
+    )
+}
+
 /// A problem for the page's script to show: by `field` if it is about one.
 pub(crate) fn problem(status: StatusCode, text: &str, field: Option<&str>) -> Response {
     (
@@ -166,7 +171,8 @@ pub(crate) fn problem(status: StatusCode, text: &str, field: Option<&str>) -> Re
         .into_response()
 }
 
-fn refused() -> Response {
+/// A form from elsewhere, or from a page too old.
+pub(crate) fn refused() -> Response {
     problem(
         StatusCode::FORBIDDEN,
         "this did not come from this site, or the page was too old; reload the page and try again",
@@ -178,20 +184,12 @@ fn auth_problem(e: AuthError) -> Response {
     match e {
         AuthError::Internal(e) => {
             tracing::error!("web login: {e:#}");
-            problem(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "something went wrong on the server; try again later",
-                None,
-            )
+            server_problem()
         }
         AuthError::TooMany => problem(StatusCode::TOO_MANY_REQUESTS, &e.to_string(), None),
         AuthError::Invalid(text) => problem(StatusCode::BAD_REQUEST, &text, Some("username")),
         e => problem(StatusCode::BAD_REQUEST, &e.to_string(), None),
     }
-}
-
-fn decode(text: &str) -> Option<Vec<u8>> {
-    heimdall_proto::from_b64(text)
 }
 
 fn bad_message() -> Response {
@@ -218,7 +216,7 @@ pub(crate) async fn login_start(
     if !same_site(&headers) {
         return refused();
     }
-    let Some(request) = decode(&asked.request) else {
+    let Some(request) = heimdall_proto::from_b64(&asked.request) else {
         return bad_message();
     };
     let addr = state.client_addr(peer, &headers);
@@ -256,7 +254,7 @@ pub(crate) async fn signup_start(
     if !same_site(&headers) {
         return refused();
     }
-    let Some(request) = decode(&asked.request) else {
+    let Some(request) = heimdall_proto::from_b64(&asked.request) else {
         return bad_message();
     };
     let addr = state.client_addr(peer, &headers);
@@ -320,8 +318,10 @@ pub(crate) async fn change_start(
     if !csrf_ok(&s, &asked.csrf) {
         return refused();
     }
-    let (Some(login), Some(registration)) = (decode(&asked.login), decode(&asked.registration))
-    else {
+    let (Some(login), Some(registration)) = (
+        heimdall_proto::from_b64(&asked.login),
+        heimdall_proto::from_b64(&asked.registration),
+    ) else {
         return bad_message();
     };
     let addr = state.client_addr(peer, &headers);

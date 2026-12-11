@@ -48,8 +48,7 @@ const KEEP_DAYS: usize = 14;
 /// Keeps the log file writer flushing, and changes the level; hold it
 /// until the program exits. Dropping it writes out what is still waiting.
 pub struct LogGuard {
-    #[allow(dead_code)]
-    writer: Option<WorkerGuard>,
+    _writer: Option<WorkerGuard>,
     level: reload::Handle<EnvFilter, Registry>,
     /// `RUST_LOG` is set: it wins over the config's level, now and later.
     from_env: bool,
@@ -128,7 +127,7 @@ pub fn init(settings: &LoggingSection) -> anyhow::Result<LogGuard> {
         .with(output)
         .init();
     Ok(LogGuard {
-        writer: guard,
+        _writer: guard,
         level,
         from_env,
     })

@@ -9,7 +9,7 @@ use heimdall_proto::{
     ClientMessage, PROTOCOL_VERSION, SecurityEvent, SecurityRequest, ServerMessage,
 };
 use heimdall_server::db::Db;
-use heimdall_server::{Config, serve};
+use heimdall_server::{Config, serve_with};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
@@ -28,7 +28,7 @@ async fn start() -> (String, Db) {
         domain: "example.org".into(),
         ..Config::default()
     };
-    tokio::spawn(serve(listener, config, db.clone()));
+    tokio::spawn(serve_with(listener, config, db.clone(), None));
     (url, db)
 }
 

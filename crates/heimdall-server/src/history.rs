@@ -48,7 +48,9 @@ const SWEEP_EVERY: Duration = Duration::from_secs(60);
 /// The settings key of the message of the day set by an admin.
 const MOTD_SETTING: &str = "motd";
 
-pub(crate) fn now() -> i64 {
+/// Now, in seconds since 1970, by the server's one clock (a debug build may
+/// be set off for tests).
+pub fn now() -> i64 {
     chrono::Utc::now().timestamp() + test_clock_offset()
 }
 
