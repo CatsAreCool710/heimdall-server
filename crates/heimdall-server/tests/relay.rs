@@ -2475,9 +2475,144 @@ async fn stopping_tells_everyone_ends_turns_and_closes_as_going_away() {
         .await
         .expect("the server stopped in time")
         .unwrap();
-    assert!(ended.is_ok(), "{ended:?}");
+    assert_eq!(ended.unwrap(), heimdall_server::Stopped::Asked);
     assert!(db.find_user("Kim").await.is_err());
     assert!(connect_async(&url).await.is_err());
+}
+
+fn planned(m: ServerMessage) -> Option<(u32, Option<String>)> {
+    match m {
+        ServerMessage::RestartPlanned { seconds, reason } => Some((seconds, reason)),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn a_planned_restart_is_told_to_everyone_and_can_be_called_off() {
+    let server = start().await;
+    server.db.set_admin("Kim", true).await.unwrap();
+    let mut kim = login(&server.url, "Kim").await;
+    let mut sam = login(&server.url, "Sam").await;
+
+    // Only admins plan restarts.
+    send(
+        &mut sam,
+        ClientMessage::Admin(AdminRequest::PlanRestart {
+            seconds: 300,
+            reason: None,
+        }),
+    )
+    .await;
+    loop {
+        if let ServerMessage::Error { message } = recv_event(&mut sam).await {
+            assert!(message.contains("only admins"), "{message}");
+            break;
+        }
+    }
+    // Too soon is refused.
+    send(
+        &mut kim,
+        ClientMessage::Admin(AdminRequest::PlanRestart {
+            seconds: 2,
+            reason: None,
+        }),
+    )
+    .await;
+    loop {
+        if let ServerMessage::Error { message } = recv_event(&mut kim).await {
+            assert!(message.contains("10 seconds"), "{message}");
+            break;
+        }
+    }
+
+    send(
+        &mut kim,
+        ClientMessage::Admin(AdminRequest::PlanRestart {
+            seconds: 300,
+            reason: Some(" Updating. ".into()),
+        }),
+    )
+    .await;
+    let (seconds, reason) = wait_for(&mut sam, planned).await;
+    assert!((298..=300).contains(&seconds), "{seconds}");
+    assert_eq!(reason.as_deref(), Some("Updating."));
+
+    // Someone logging in meanwhile hears it with the welcome.
+    let (mut ana, _) = login_as(&server.url, "Ana", "ana-device").await;
+    let (seconds, _) = wait_for(&mut ana, planned).await;
+    assert!((295..=300).contains(&seconds), "{seconds}");
+
+    send(&mut kim, ClientMessage::Admin(AdminRequest::CancelRestart)).await;
+    wait_for(&mut sam, |m| {
+        matches!(m, ServerMessage::RestartCancelled).then_some(())
+    })
+    .await;
+    wait_for(&mut ana, |m| {
+        matches!(m, ServerMessage::RestartCancelled).then_some(())
+    })
+    .await;
+    assert_eq!(
+        heimdall_server::restart::planned(&server.db).await.unwrap(),
+        None
+    );
+    // Calling off what is not planned says so.
+    send(&mut kim, ClientMessage::Admin(AdminRequest::CancelRestart)).await;
+    loop {
+        if let ServerMessage::Error { message } = recv_event(&mut kim).await {
+            assert!(message.contains("no restart"), "{message}");
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_planned_restart_stops_the_server_when_it_comes() {
+    let db = Db::open_in_memory().await.unwrap();
+    for name in ["Kim", "Sam"] {
+        db.create_user(name, PASSWORD).await.unwrap();
+    }
+    db.set_admin("Kim", true).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+    let config = Config {
+        domain: "example.org".into(),
+        restart_seconds: 7,
+        ..Config::default()
+    };
+    let served = tokio::spawn(heimdall_server::serve_until(
+        listener,
+        config,
+        db.clone(),
+        None,
+        std::future::pending(),
+    ));
+    let mut kim = login(&url, "Kim").await;
+    let mut sam = login(&url, "Sam").await;
+    send(
+        &mut kim,
+        ClientMessage::Admin(AdminRequest::PlanRestart {
+            seconds: 10,
+            reason: None,
+        }),
+    )
+    .await;
+    wait_for(&mut sam, planned).await;
+    // Nothing more until it comes (the helpers wait two seconds at most).
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    // When it comes, the server stops as for any stop, and says why.
+    assert_eq!(
+        wait_for(&mut sam, |m| match m {
+            ServerMessage::Restarting { seconds } => Some(seconds),
+            _ => None,
+        })
+        .await,
+        7
+    );
+    let ended = tokio::time::timeout(Duration::from_secs(20), served)
+        .await
+        .expect("the server stopped in time")
+        .unwrap();
+    assert_eq!(ended.unwrap(), heimdall_server::Stopped::PlannedRestart);
 }
 
 // --- closing rooms and channels ----------------------------------------------------

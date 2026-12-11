@@ -43,6 +43,10 @@ ExecStart=/usr/bin/heimdall-server serve
 # without a restart. Nothing else is read again.
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
+# A restart planned ahead (heimdall-server server restart) ends the
+# program with 75: started again, and not counted as a failure.
+RestartForceExitStatus=75
+SuccessExitStatus=75
 RestartSec=2
 RestartSteps=6
 RestartMaxDelaySec=60

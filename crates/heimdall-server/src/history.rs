@@ -276,7 +276,7 @@ async fn sweep(state: &AppState) -> anyhow::Result<()> {
 /// Sends a message to every logged-in connection. Returns the accounts
 /// it reached on one of the person's own Heimdall apps: another app with
 /// an OAuth token may not show it.
-fn send_all(state: &AppState, msg: &ServerMessage) -> Vec<i64> {
+pub(crate) fn send_all(state: &AppState, msg: &ServerMessage) -> Vec<i64> {
     let mut hub = state.hub.lock();
     let sessions = hub.sessions();
     for s in &sessions {

@@ -121,6 +121,20 @@ async fn run(
                 "The message of the day is set.".to_string()
             }
         }
+        AdminRequest::PlanRestart { seconds, reason } => {
+            crate::restart::plan_now(state, seconds, reason.as_deref()).await?;
+            format!(
+                "The server restarts in {}. Everyone is told now and as it comes closer.",
+                heimdall_proto::duration_words(seconds)
+            )
+        }
+        AdminRequest::CancelRestart => {
+            if crate::restart::cancel_now(state).await? {
+                "The planned restart is called off.".to_string()
+            } else {
+                return Err("no restart is planned".into());
+            }
+        }
     }))
 }
 

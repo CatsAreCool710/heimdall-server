@@ -98,6 +98,43 @@ wait the time the server gave, then log in again by themselves with the
 device's kept login and say "Reconnected." People need not do anything.
 If the server stays down, the apps keep trying, at most every 30 seconds.
 
+### Restarting with a warning
+
+To give people time to finish what they are saying, plan the restart
+ahead instead:
+
+```sh
+sudo -u heimdall heimdall-server server restart --in 5m --reason "Updating."
+```
+
+`--in` takes `5m`, `1h30m`, `90s` or `2 hours`; a bare number is
+minutes. It can be from 10 seconds to a week ahead. The reason is
+optional, and like announcements it comes from the server, not end-to-end
+encrypted.
+
+- Everyone logged in hears it within 15 seconds ("The server restarts
+  in 5 minutes: Updating."), again ten minutes, one minute and ten seconds
+  before, and anyone logging in meanwhile hears it at login.
+- When the time comes, the server stops as above, then ends with status
+  75. The systemd unit starts it again on that status
+  (`RestartForceExitStatus=75`), and does not count it as a failure. A
+  new version installed meanwhile is the one that starts.
+- Without systemd, whatever runs the server must start it again when it
+  ends with 75.
+- `heimdall-server server restart` alone says what is planned;
+  `--cancel` calls it off, and everyone hears that too.
+- Server admins can do the same from the apps (`server restart 5m
+  Updating.` and `server restart off` in the terminal apps, or the
+  desktop app's Administration menu).
+- The plan is kept in the database: a server that was down when its time
+  came forgets it on starting, as the restart it asked for has happened.
+
+An older systemd unit lacks the two lines for status 75: it still
+restarts the server, but counts the planned restart as a failure. The
+packages install the new unit; a unit copied by hand needs
+`RestartForceExitStatus=75` and `SuccessExitStatus=75` under
+`[Service]`, then `sudo systemctl daemon-reload`.
+
 A server that is killed outright (SIGKILL, a power cut) tells nobody; the
 apps notice the connection is gone and reconnect the same way. The
 database is not harmed: at most the last moment's changes are lost.
@@ -176,11 +213,12 @@ delete them on a schedule that matches your stored-history settings.
    again, or the new program by hand).
 4. See what the update will do to the database:
    `sudo -u heimdall heimdall-server server status`.
-5. Warn people: `sudo -u heimdall heimdall-server announce "The server
-   restarts in five minutes for an update."` Those logged in hear it
-   within a minute.
-6. Restart: `sudo systemctl restart heimdall`. The apps reconnect by
-   themselves (see [stopping and restarting](#stopping-and-restarting)).
+5. Plan the restart: `sudo -u heimdall heimdall-server server restart
+   --in 5m --reason "Updating."` Everyone hears it now and as it comes
+   closer, and the server restarts on the new version by itself (see
+   [restarting with a warning](#restarting-with-a-warning)). Or, to
+   restart at once, `sudo systemctl restart heimdall`. Either way the
+   apps reconnect by themselves.
 
 The database schema is updated by the program itself: its migrations are
 built in, and each runs once, in order, the first time the new program

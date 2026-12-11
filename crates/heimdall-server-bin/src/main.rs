@@ -97,6 +97,24 @@ enum ServerCommand {
     /// step of an update done in two. A copy of the database is kept
     /// first, unless the config turns that off.
     Migrate,
+    /// Plan a restart ahead, so everyone hears in time: when planned, ten
+    /// minutes, one minute and ten seconds before, and at login. The
+    /// server then stops and is started again (by systemd), on a new
+    /// version if one was installed meanwhile. With no options, says what
+    /// is planned.
+    Restart {
+        /// How long until the restart: 5m, 1h30m, 90s, 2 hours. A bare
+        /// number is minutes.
+        #[arg(long = "in", value_name = "WAIT", conflicts_with = "cancel")]
+        after: Option<String>,
+        /// Why, told to everyone. It comes from the server, not end-to-end
+        /// encrypted.
+        #[arg(long, requires = "after")]
+        reason: Option<String>,
+        /// Call off the planned restart.
+        #[arg(long)]
+        cancel: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -388,6 +406,51 @@ async fn server_command(cmd: ServerCommand, config_path: &Path) -> anyhow::Resul
                 }
             }
         }
+        ServerCommand::Restart {
+            after,
+            reason,
+            cancel,
+        } => {
+            use heimdall_server::restart;
+            let db = open_db(config_path).await?;
+            let now = jiff::Timestamp::now().as_second();
+            if cancel {
+                if restart::cancel(&db).await? {
+                    println!(
+                        "The planned restart is called off. A running server tells everyone within 15 seconds."
+                    );
+                } else {
+                    println!("No restart is planned.");
+                }
+            } else if let Some(after) = after {
+                let seconds = wait_seconds(&after)?;
+                let planned = restart::plan(&db, seconds, reason.as_deref())
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                println!(
+                    "The server restarts in {}. A running server tells everyone within 15 seconds, and again ten minutes, one minute and ten seconds before.",
+                    heimdall_proto::duration_words(seconds)
+                );
+                if let Some(reason) = planned.reason {
+                    println!("Reason given: {reason}");
+                }
+            } else {
+                match restart::planned(&db).await? {
+                    Some(p) if p.at > now => {
+                        let left = u32::try_from(p.at - now).unwrap_or(u32::MAX);
+                        println!(
+                            "A restart is planned in {}.",
+                            heimdall_proto::duration_words(left)
+                        );
+                        if let Some(reason) = p.reason {
+                            println!("Reason given: {reason}");
+                        }
+                    }
+                    _ => println!("No restart is planned."),
+                }
+            }
+            db.close().await;
+        }
         ServerCommand::Migrate => {
             let before = heimdall_server::db::backups(path);
             let db = open_db(config_path).await?;
@@ -410,6 +473,20 @@ async fn server_command(cmd: ServerCommand, config_path: &Path) -> anyhow::Resul
         }
     }
     Ok(())
+}
+
+/// Reads how long to wait: 5m, 1h30m, 90s, "2 hours" (jiff's friendly
+/// format), or a bare number of minutes.
+fn wait_seconds(text: &str) -> anyhow::Result<u32> {
+    let text = text.trim();
+    let duration = match text.parse::<u32>() {
+        Ok(minutes) => jiff::SignedDuration::from_mins(i64::from(minutes)),
+        Err(_) => text
+            .parse::<jiff::SignedDuration>()
+            .map_err(|_| anyhow::anyhow!("{text:?} is not a wait: try 5m, 1h30m or 90s"))?,
+    };
+    u32::try_from(duration.as_secs())
+        .map_err(|_| anyhow::anyhow!("{text:?} is not a wait: try 5m, 1h30m or 90s"))
 }
 
 /// The server and the commands that touch the database run as the server's
@@ -465,14 +542,22 @@ async fn run_server(config_path: &Path) -> anyhow::Result<()> {
         systemd_stopping();
     };
     // Returns once the connections are told and closed and the database
-    // is closed: the program then ends with status 0.
+    // is closed: the program then ends with status 0, or after a planned
+    // restart with PLANNED_RESTART_EXIT, which systemd starts again.
     let served = serve_until(listener, file.runtime(), db, web, stop).await;
     // The log's writer goes with the task that holds it: what is still
     // waiting is written out before the program ends.
     watchdog.abort();
     reload.abort();
     let _ = reload.await;
-    served
+    if served? == heimdall_server::Stopped::PlannedRestart {
+        systemd_stopping();
+        eprintln!(
+            "Stopped for the planned restart. Start the server again (systemd does that by itself)."
+        );
+        std::process::exit(heimdall_server::restart::PLANNED_RESTART_EXIT);
+    }
+    Ok(())
 }
 
 /// Tells systemd the server is ready (the unit is `Type=notify`), then
@@ -963,5 +1048,25 @@ fn web_logins(n: u64) -> String {
         "1 web login".into()
     } else {
         format!("{n} web logins")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_how_long_until_a_restart() {
+        assert_eq!(wait_seconds("5m").unwrap(), 300);
+        assert_eq!(wait_seconds("1h30m").unwrap(), 5_400);
+        assert_eq!(wait_seconds("90s").unwrap(), 90);
+        assert_eq!(wait_seconds("2 hours").unwrap(), 7_200);
+        assert_eq!(
+            wait_seconds(" 5 ").unwrap(),
+            300,
+            "a bare number is minutes"
+        );
+        assert!(wait_seconds("soon").is_err());
+        assert!(wait_seconds("-5m").is_err());
     }
 }

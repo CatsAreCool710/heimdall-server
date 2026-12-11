@@ -2192,6 +2192,7 @@ dependencies = [
  "heimdall-proto",
  "heimdall-server",
  "heimdall-web",
+ "jiff 1.1.1",
  "rpassword",
  "rustix",
  "sd-notify",

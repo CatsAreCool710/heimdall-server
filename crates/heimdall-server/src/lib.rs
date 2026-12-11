@@ -19,6 +19,7 @@ pub mod logging;
 mod login_limits;
 mod push;
 mod quic;
+pub mod restart;
 pub mod rooms;
 mod throttle;
 pub mod web_api;
@@ -264,6 +265,10 @@ pub struct AppState {
     send_budget: Arc<hub::SendBudget>,
     /// Stopping, and the connections to wait for then.
     stop: Arc<Stop>,
+    /// The restart planned, as [`restart::watch`] last read it.
+    restart: Arc<Mutex<Option<restart::Planned>>>,
+    /// Wakes [`restart::watch`] to tell everyone of a plan made here.
+    restart_now: Arc<tokio::sync::Notify>,
 }
 
 /// The server stopping: nothing new is let in once `stopping` is
@@ -272,6 +277,18 @@ pub struct AppState {
 struct Stop {
     stopping: tokio_util::sync::CancellationToken,
     connections: tokio_util::task::TaskTracker,
+    /// Cancelled when a planned restart is due ([`restart::watch`]).
+    planned: tokio_util::sync::CancellationToken,
+}
+
+/// Why [`serve_until`] stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stopped {
+    /// Its `stop` resolved: asked to, from outside.
+    Asked,
+    /// A restart planned ahead came due: whatever runs the server should
+    /// start it again ([`restart::PLANNED_RESTART_EXIT`]).
+    PlannedRestart,
 }
 
 /// A short random id for a connection's log lines (`conn{id=7f3a}`), so
@@ -299,7 +316,9 @@ pub async fn serve_with(
     db: Db,
     web: Option<WebPages>,
 ) -> anyhow::Result<()> {
-    serve_until(listener, config, db, web, std::future::pending()).await
+    serve_until(listener, config, db, web, std::future::pending())
+        .await
+        .map(|_| ())
 }
 
 /// As [`serve_with`], until `stop` resolves; then the server stops
@@ -308,14 +327,15 @@ pub async fn serve_with(
 /// as if their talkers had let go, closes each connection (a WebSocket
 /// with code 1001, going away) once it has taken what was queued for it,
 /// waiting at most [`STOP_WAIT`], stores the turns just ended, and closes
-/// the database.
+/// the database. It stops the same way when a restart planned ahead comes
+/// due ([`restart`]), and says which it was.
 pub async fn serve_until(
     listener: TcpListener,
     config: Config,
     db: Db,
     web: Option<WebPages>,
     stop: impl Future<Output = ()> + Send,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Stopped> {
     let config = Arc::new(config);
     let push = if config.push_enabled {
         Some(Arc::new(push::Push::load(&db, &config).await?))
@@ -342,11 +362,14 @@ pub async fn serve_until(
         quic: Arc::default(),
         send_budget: hub::SendBudget::new(config.total_send_budget),
         stop: Arc::default(),
+        restart: Arc::default(),
+        restart_now: Arc::default(),
     };
     // What runs beside the connections, ended when the server stops.
     let mut background = tokio::task::JoinSet::new();
     let recorder = history::start_recorder(&state);
     background.spawn(history::sweeper(state.clone()));
+    background.spawn(restart::watch(state.clone()));
     if let Some(q) = state.config.quic.clone() {
         // Without QUIC, clients still get in over the WebSocket.
         match quic::start(state.clone(), &q).await {
@@ -441,11 +464,12 @@ pub async fn serve_until(
         anyhow::Ok(())
     };
     tokio::pin!(listening);
-    tokio::select! {
+    let why = tokio::select! {
         // The listeners only end by failing.
-        ended = &mut listening => return ended,
-        _ = stop => {}
-    }
+        ended = &mut listening => return ended.map(|()| Stopped::Asked),
+        _ = stop => Stopped::Asked,
+        _ = state.stop.planned.cancelled() => Stopped::PlannedRestart,
+    };
 
     let seconds = state.config.restart_seconds;
     state.stop.stopping.cancel();
@@ -473,7 +497,7 @@ pub async fn serve_until(
     background.shutdown().await;
     state.db.close().await;
     tracing::info!("stopped");
-    Ok(())
+    Ok(why)
 }
 
 /// Checks every logged-in connection against the database, for changes
@@ -1771,6 +1795,7 @@ async fn login(
         })
         .max();
     welcome.extend(announcements);
+    welcome.extend(restart::at_login(state));
     if !inbox.is_empty() {
         welcome.push(ServerMessage::Inbox { items: inbox });
     }
