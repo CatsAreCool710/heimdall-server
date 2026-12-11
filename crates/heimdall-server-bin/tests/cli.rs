@@ -125,6 +125,27 @@ fn admin_commands() {
     assert!(ok(&config, &["signups", "list"], None).contains("No requests waiting"));
     assert!(fails(&config, &["signups", "approve", "Nobody"]).contains("no sign-up"));
 
+    // Logging out: one account or everyone, browsers or everywhere.
+    assert!(
+        ok(&config, &["user", "logout", "sam"], None).contains("Logged Sam out of 0 web logins")
+    );
+    assert!(
+        ok(&config, &["user", "logout", "Sam", "--everywhere"], None).contains("out everywhere")
+    );
+    assert!(ok(&config, &["user", "logout", "--everyone"], None).contains("Apps stay logged in"));
+    assert!(
+        ok(
+            &config,
+            &["user", "logout", "--everyone", "--everywhere"],
+            None
+        )
+        .contains("Logged everyone out everywhere")
+    );
+    assert!(fails(&config, &["user", "logout"]).contains("required"));
+    assert!(fails(&config, &["user", "logout", "Sam", "--everyone"]).contains("cannot be used"));
+    assert!(fails(&config, &["user", "logout", "Nobody"]).contains("no user"));
+    assert!(!ok(&config, &["user", "list"], None).contains("Sam (disabled)"));
+
     ok(&config, &["user", "disable", "Sam"], None);
     assert!(ok(&config, &["user", "list"], None).contains("Sam (disabled)"));
     ok(

@@ -176,6 +176,20 @@ enum UserCommand {
     Enable { name: String },
     /// Delete an account, its keys, vault and inbox.
     Delete { name: String },
+    /// Log an account out of the web pages, or everyone with --everyone.
+    /// Add --everywhere to log out its apps and devices too.
+    Logout {
+        /// The account. Leave it out with --everyone.
+        #[arg(required_unless_present = "everyone", conflicts_with = "everyone")]
+        name: Option<String>,
+        /// Every account on this server.
+        #[arg(long)]
+        everyone: bool,
+        /// Apps, devices that stay logged in, and open connections too, not
+        /// only browsers. Everyone affected logs in again.
+        #[arg(long)]
+        everywhere: bool,
+    },
     /// List accounts.
     List,
 }
@@ -515,6 +529,50 @@ async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
                 "Deleted {name}. If the server is running, connections already open end within 30 seconds."
             );
         }
+        UserCommand::Logout {
+            name,
+            everyone: _,
+            everywhere,
+        } => {
+            let account = match &name {
+                Some(name) => Some(
+                    db.find_user(name)
+                        .await?
+                        .with_context(|| format!("no user called {name}"))?,
+                ),
+                None => None,
+            };
+            match (account, everywhere) {
+                (Some(account), false) => {
+                    let ended = db.end_web_logins(Some(account.id)).await?;
+                    println!(
+                        "Logged {} out of {}. Their apps stay logged in; add --everywhere to log those out too.",
+                        account.username,
+                        web_logins(ended)
+                    );
+                }
+                (Some(account), true) => {
+                    db.revoke_all_tokens(account.id).await?;
+                    println!(
+                        "Logged {} out everywhere: browsers, devices and apps. If the server is running, connections already open end within 30 seconds.",
+                        account.username
+                    );
+                }
+                (None, false) => {
+                    let ended = db.end_web_logins(None).await?;
+                    println!(
+                        "Ended {} on this server. Apps stay logged in; add --everywhere to log those out too.",
+                        web_logins(ended)
+                    );
+                }
+                (None, true) => {
+                    db.end_every_login().await?;
+                    println!(
+                        "Logged everyone out everywhere: browsers, devices and apps. Everyone logs in again. If the server is running, connections already open end within 30 seconds."
+                    );
+                }
+            }
+        }
         UserCommand::List => {
             let users = db.list_users().await?;
             if users.is_empty() {
@@ -687,5 +745,14 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {}
         _ = term => {}
+    }
+}
+
+/// "1 web login" or "3 web logins".
+fn web_logins(n: u64) -> String {
+    if n == 1 {
+        "1 web login".into()
+    } else {
+        format!("{n} web logins")
     }
 }

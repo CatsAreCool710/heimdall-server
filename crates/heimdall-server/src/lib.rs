@@ -405,7 +405,7 @@ async fn check_sessions(state: &AppState) -> anyhow::Result<()> {
             }
             _ => hub.kick_conn(
                 s.conn,
-                "This login has ended: the account was disabled or deleted, or its password changed. Log in again.",
+                "This login has ended: the account was disabled or deleted, its password changed, or an admin logged it out. Log in again.",
             ),
         }
         }

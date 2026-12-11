@@ -139,6 +139,16 @@ with their own keys; see [channel moderation](../protocol/docs/encryption.md#cha
 | `user enable NAME` | Lets a disabled account log in again. |
 | `user delete NAME` | Deletes the account, its keys, vault and inbox. |
 | `user second-factor-off NAME` | Turns off the account's authenticator app, passkeys and backup codes. |
+| `user logout NAME` | Logs the account out of the web pages in every browser. Its apps stay logged in. |
+| `user logout NAME --everywhere` | Logs the account out of the web pages, its devices and apps, and ends its open connections, without disabling it. |
+| `user logout --everyone` | Logs everyone out of the web pages. Apps stay logged in. |
+| `user logout --everyone --everywhere` | Logs everyone out everywhere: browsers, devices, apps let in through OAuth, unused login links and open connections. Everyone logs in again. |
+
+Web logins are random tokens the server keeps (hashed) in its database,
+not cookies signed with a secret, so there is no cookie secret to change
+after a break-in: `user logout --everyone` ends every web login at once,
+and `--everywhere` ends every other login too. Browsers notice at their
+next page; connections already open end within 30 seconds.
 
 `user add` and `user passwd` take `--password-stdin` to read the password
 from the first line of standard input instead of asking, for scripts. The

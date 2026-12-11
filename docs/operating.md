@@ -84,6 +84,11 @@ Treat the database, its backups and the Let's Encrypt private key as
 secrets: readable by root and the `heimdall` user only, and encrypted if
 they leave the machine. The config file holds no secrets of its own.
 
+Tokens are kept hashed, so a copy of the database does not let anyone log
+in as someone. If you think someone had the running server itself, end
+every login with `heimdall-server user logout --everyone --everywhere`
+(see [account commands](accounts.md#account-commands)).
+
 The database uses SQLite's secure delete, so what is deleted is
 overwritten, and the server hands freed space back to the file system
 every minute. Old backups still hold what was in the database then:

@@ -943,6 +943,31 @@ impl Db {
         Ok(())
     }
 
+    /// Ends web-page logins: one account's, or everyone's with `None`.
+    /// Each browser is asked to log in again at its next page. Apps stay
+    /// logged in. Returns how many were ended.
+    pub async fn end_web_logins(&self, user_id: Option<i64>) -> anyhow::Result<u64> {
+        let done =
+            sqlx::query("DELETE FROM tokens WHERE kind = 'web' AND (?1 IS NULL OR user_id = ?1)")
+                .bind(user_id)
+                .execute(&self.pool)
+                .await?;
+        Ok(done.rows_affected())
+    }
+
+    /// Ends every login of every account: browsers, devices that stay
+    /// logged in, apps let in through OAuth, unused login links, and open
+    /// connections (every auth generation moves on).
+    pub async fn end_every_login(&self) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM tokens").execute(&mut *tx).await?;
+        sqlx::query("UPDATE users SET auth_generation = auth_generation + 1")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// The accounts in use (not waiting for approval) among `ids`, by id.
     pub async fn accounts_by_ids(
         &self,
@@ -2406,6 +2431,58 @@ mod tests {
             db.create_user("KIM", "another one").await,
             Err(AuthError::Taken(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn logging_out_browsers_or_everyone() {
+        let db = Db::open_in_memory().await.unwrap();
+        let kim = db.create_user("Kim", "kim password").await.unwrap();
+        let sam = db.create_user("Sam", "sam password").await.unwrap();
+        let issue = |user, kind| {
+            let db = db.clone();
+            async move { db.issue_token(user, kind, "x").await.unwrap() }
+        };
+        let alive = |token: String, kind| {
+            let db = db.clone();
+            async move { db.use_token(&token, kind).await.unwrap().is_some() }
+        };
+        let generation = |user| {
+            let db = db.clone();
+            async move {
+                db.account_by_id(user)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .auth_generation
+            }
+        };
+
+        // One account's browsers: its apps and others' browsers stay.
+        let kim_web = issue(kim.id, TokenKind::Web).await;
+        let kim_phone = issue(kim.id, TokenKind::Device).await;
+        let sam_web = issue(sam.id, TokenKind::Web).await;
+        assert_eq!(db.end_web_logins(Some(kim.id)).await.unwrap(), 1);
+        assert!(!alive(kim_web, TokenKind::Web).await);
+        assert!(alive(kim_phone.clone(), TokenKind::Device).await);
+        assert!(alive(sam_web.clone(), TokenKind::Web).await);
+        assert_eq!(generation(kim.id).await, 0);
+
+        // Everyone's browsers: apps stay, open connections are not touched.
+        let kim_web = issue(kim.id, TokenKind::Web).await;
+        assert_eq!(db.end_web_logins(None).await.unwrap(), 2);
+        assert!(!alive(kim_web, TokenKind::Web).await);
+        assert!(!alive(sam_web, TokenKind::Web).await);
+        assert!(alive(kim_phone.clone(), TokenKind::Device).await);
+        assert_eq!(generation(sam.id).await, 0);
+
+        // Everyone, everywhere: every token goes, and every connection
+        // still open ends at the next check.
+        let sam_web = issue(sam.id, TokenKind::Web).await;
+        db.end_every_login().await.unwrap();
+        assert!(!alive(kim_phone, TokenKind::Device).await);
+        assert!(!alive(sam_web, TokenKind::Web).await);
+        assert_eq!(generation(kim.id).await, 1);
+        assert_eq!(generation(sam.id).await, 1);
     }
 
     #[tokio::test]
