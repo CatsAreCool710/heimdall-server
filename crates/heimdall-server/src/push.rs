@@ -15,14 +15,13 @@
 //! TLS is rustls, checking certificates against the system's roots, so the
 //! server links no OpenSSL.
 
-use parking_lot::Mutex;
-use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU32;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use futures_util::StreamExt;
 use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use heimdall_proto::PushEvent;
 use web_push_native::jwt_simple::algorithms::{ECDSAP256PublicKeyLike, ES256KeyPair};
@@ -52,8 +51,11 @@ pub(crate) struct Push {
     contact: String,
     allow_local: bool,
     http: reqwest::Client,
-    recent: Mutex<HashMap<PushTo, Instant>>,
+    /// One push per device and conversation per [`COOLDOWN`].
+    recent: DefaultKeyedRateLimiter<PushTo>,
     sending: tokio::sync::Semaphore,
+    /// Pushes one event sends at once.
+    at_once: usize,
     per_host: DefaultKeyedRateLimiter<String>,
 }
 
@@ -91,8 +93,9 @@ impl Push {
                 .unwrap_or_else(|| format!("https://{}", config.domain)),
             allow_local: config.push_allow_local,
             http,
-            recent: Mutex::new(HashMap::new()),
+            recent: cooldowns(),
             sending: tokio::sync::Semaphore::new(config.limits.pushes_at_once),
+            at_once: config.limits.pushes_at_once,
             // Checked non-zero when the config was read.
             per_host: RateLimiter::keyed(
                 Quota::per_second(
@@ -127,22 +130,32 @@ impl Push {
         Ok((p256dh, auth))
     }
 
-    /// Forgets hosts not pushed to lately.
+    /// Forgets hosts and devices not pushed to lately.
     pub(crate) fn tidy(&self) {
         self.per_host.retain_recent();
+        self.recent.retain_recent();
     }
 
     /// Whether `to` was woken too recently to be woken again.
     fn cooling_down(&self, to: &PushTo) -> bool {
-        let mut recent = self.recent.lock();
-        let now = Instant::now();
-        recent.retain(|_, at| now.duration_since(*at) < COOLDOWN);
-        let key = to.clone();
-        if recent.contains_key(&key) {
-            return true;
-        }
-        recent.insert(key, now);
-        false
+        self.recent.check_key(to).is_err()
+    }
+
+    /// Sends one event to each target not cooling down, a few at a time.
+    async fn send_all(
+        &self,
+        db: &Db,
+        targets: Vec<PushTarget>,
+        event: &PushEvent,
+        ttl: Duration,
+        urgency: &'static str,
+    ) {
+        futures_util::stream::iter(targets)
+            .filter(|target| std::future::ready(!self.cooling_down(&target.to)))
+            .for_each_concurrent(self.at_once, |target| async move {
+                self.send(db, &target, event, ttl, urgency).await;
+            })
+            .await;
     }
 
     /// Sends one event to one device. Subscriptions the push service says
@@ -186,7 +199,8 @@ impl Push {
                 }
             }
             Ok(res) => tracing::warn!(status = %res.status(), urgency, "push refused"),
-            Err(e) => tracing::warn!("push failed: {e}"),
+            // The error's text would name the endpoint, which is a secret.
+            Err(e) => tracing::warn!("push failed: {}", e.without_url()),
         }
     }
 
@@ -206,6 +220,11 @@ impl Push {
             .build(body)?;
         Ok(reqwest::Request::try_from(request)?)
     }
+}
+
+/// One push per device and conversation per [`COOLDOWN`].
+fn cooldowns() -> DefaultKeyedRateLimiter<PushTo> {
+    RateLimiter::keyed(Quota::with_period(COOLDOWN).expect("the cooldown is not zero"))
 }
 
 /// Endpoints must be `https` on a public host. `allow_local` also lets
@@ -274,8 +293,8 @@ fn is_public(ip: IpAddr) -> bool {
             !(v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                || (first & 0xfe00) == 0xfc00 // unique local
-                || (first & 0xffc0) == 0xfe80 // link local
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
                 || (first & 0xffc0) == 0xfec0 // old site local
                 || first == 0x2001 && v6.segments()[1] == 0x0db8) // documentation
         }
@@ -319,13 +338,14 @@ pub(crate) async fn talk(
         Ok(t) => t,
         Err(e) => return tracing::error!("push targets: {e:#}"),
     };
+    let targets = targets
+        .into_iter()
+        .filter(|(watch, _)| !listening.contains(watch))
+        .map(|(_, target)| target)
+        .collect();
     let event = PushEvent::Talk { room };
-    for (watch, target) in targets {
-        if !listening.contains(&watch) && !push.cooling_down(&target.to) {
-            push.send(&state.db, &target, &event, Duration::from_secs(300), "high")
-                .await;
-        }
-    }
+    push.send_all(&state.db, targets, &event, Duration::from_secs(300), "high")
+        .await;
 }
 
 /// Tells an account offline on every device that its inbox has something.
@@ -337,18 +357,14 @@ pub(crate) async fn inbox(state: AppState, user_id: i64) {
         Ok(t) => t,
         Err(e) => return tracing::error!("push targets: {e:#}"),
     };
-    for target in targets {
-        if !push.cooling_down(&target.to) {
-            push.send(
-                &state.db,
-                &target,
-                &PushEvent::Inbox,
-                Duration::from_secs(12 * 3600),
-                "normal",
-            )
-            .await;
-        }
-    }
+    push.send_all(
+        &state.db,
+        targets,
+        &PushEvent::Inbox,
+        Duration::from_secs(12 * 3600),
+        "normal",
+    )
+    .await;
 }
 
 #[cfg(test)]
@@ -357,10 +373,10 @@ mod tests {
 
     #[test]
     fn only_public_https_endpoints() {
-        assert!(check_endpoint("https://ntfy.sh/upAbC123", false).is_ok());
+        assert!(check_endpoint("https://push.example.org/upAbC123", false).is_ok());
         assert!(check_endpoint("https://push.example.org:8443/x", false).is_ok());
         for bad in [
-            "http://ntfy.sh/up",
+            "http://push.example.org/up",
             "https://localhost/up",
             "https://127.0.0.1/up",
             "https://10.0.0.5/up",
@@ -368,6 +384,7 @@ mod tests {
             "https://169.254.169.254/latest",
             "https://[::1]/up",
             "https://[fd00::1]/up",
+            "https://[fe80::1]/up",
             "https://[::ffff:10.0.0.1]/up",
             "https://intranet/up",
             "file:///etc/passwd",
@@ -379,5 +396,28 @@ mod tests {
             );
         }
         assert!(check_endpoint("http://127.0.0.1:9000/up", true).is_ok());
+    }
+
+    #[test]
+    fn a_push_target_shows_no_endpoint_or_keys() {
+        let target = PushTarget {
+            to: PushTo::Device(7),
+            endpoint: "https://push.example.org/secret-endpoint".into(),
+            p256dh: vec![0xab; 65],
+            auth: vec![0xcd; 16],
+        };
+        let shown = format!("{target:?}");
+        assert!(!shown.contains("secret-endpoint"), "{shown}");
+        assert!(!shown.contains("171"), "{shown}");
+        assert!(shown.contains("Device(7)"), "{shown}");
+    }
+
+    #[test]
+    fn a_device_is_pushed_to_once_per_cooldown() {
+        let recent = cooldowns();
+        let to = PushTo::Device(1);
+        assert!(recent.check_key(&to).is_ok());
+        assert!(recent.check_key(&to).is_err());
+        assert!(recent.check_key(&PushTo::Device(2)).is_ok());
     }
 }

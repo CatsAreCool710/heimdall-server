@@ -34,8 +34,10 @@ pub use security::{
 /// never change, so schema changes are always a new file.
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
-/// Where to push to one device, with its keys (RFC 8291).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Where to push to one device, with its keys (RFC 8291). The endpoint
+/// and keys are secrets: anyone with the endpoint can wake the device, so
+/// they are left out of its `Debug` form, and so out of logs.
+#[derive(Clone, PartialEq, Eq)]
 pub struct PushTarget {
     pub to: PushTo,
     pub endpoint: String,
@@ -89,6 +91,14 @@ pub const NAME_MOVE_DAYS: i64 = 30;
 /// from different members rather than only the first, which anyone in
 /// the room could send to shut out the real one.
 pub const MAX_WELCOME_COPIES: i64 = 3;
+
+impl std::fmt::Debug for PushTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PushTarget")
+            .field("to", &self.to)
+            .finish_non_exhaustive()
+    }
+}
 
 fn push_target_from(r: &sqlx::sqlite::SqliteRow) -> PushTarget {
     PushTarget {
