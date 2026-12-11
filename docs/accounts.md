@@ -1,0 +1,191 @@
+# Accounts, sign-ups and admins
+
+Admins decide who gets an account on the server. They manage accounts and
+nothing else: no command, page or menu lets an admin, or anyone, see
+someone else's contacts or channels, join their conversations or listen
+in, because the server does not have that to show. See
+[Privacy for operators](privacy-for-operators.md).
+
+Every command on this page works whether the server is running or not.
+Run them as the server's own user (see [the heimdall user](install.md#the-heimdall-user-and-file-locations)):
+
+```sh
+sudo -u heimdall heimdall-server user list
+```
+
+A running server checks its open connections against the database every
+30 seconds. So a password changed, or an account disabled or deleted, from
+the command line ends that account's open connections within 30 seconds,
+and admin rights given or taken show up in them within that time.
+
+## Names and passwords
+
+- Account names are 1 to 32 characters: letters and digits of any script
+  and the usual ASCII punctuation, with no spaces and no `@`. A name is
+  kept as typed and compared without regard to case, so `Kim` and `kim`
+  are one account. A person's address is their name, `@`, and the
+  server's domain: `kim@example.org`.
+- Passwords are 8 to 256 characters.
+- Passwords are checked with OPAQUE (RFC 9807), so the server never sees
+  them: it keeps only a record that it cannot guess passwords from. The
+  apps, the web pages and `heimdall-server user add` and `user passwd`
+  turn the password into that record themselves. How it works is in
+  [logging in](../protocol/docs/login.md).
+- The server has one OPAQUE key, made the first time it starts or an
+  account is added, and kept in the database. No password works without
+  it: back the database up (see [backups](operating.md#backups)).
+
+## Sign-up modes
+
+| Mode | Command | Who gets an account |
+|------|---------|---------------------|
+| Closed (the default) | `heimdall-server signups close` | Only those an admin makes with `user add`, and those with a server invitation. |
+| By approval | `heimdall-server signups require-approval` | Anyone may ask, on the sign-up page or from the apps, with a note to the admins. The account works once an admin approves it. |
+| Open | `heimdall-server signups open` | Anyone may sign up and use the account at once. |
+
+Admins can also change the mode on the `/admin` web page, from the
+terminal clients (`server signups closed`, `approval` or `open`), and from
+the desktop app's Admin menu.
+
+Signing up works from the apps too, over the same connection they log in
+on, with the same rules as the web page: the name checks and the limit on
+sign-ups per address. So a server can run with its web pages off. The
+apps check the password's length, as the server never sees it.
+
+### Requests waiting for approval
+
+Admins who are online hear about each request at once.
+
+```sh
+heimdall-server signups list
+heimdall-server signups approve NAME
+heimdall-server signups reject NAME
+```
+
+`signups list` shows the mode, then each waiting name with the note its
+person wrote. The same is on the `/admin` web page, in the terminal
+clients (`server`, `server approve NAME`, `server reject NAME`) and in the
+desktop app's Admin menu.
+
+## Server invitations
+
+An invitation lets someone sign up even when sign-ups are closed or need
+approval: the account works at once.
+
+```sh
+heimdall-server invite create
+heimdall-server invite create --uses 5 --days 30
+heimdall-server invite list
+heimdall-server invite revoke ID
+```
+
+- `invite create` makes one and shows its code and a link, this once. The
+  server keeps only a hash of the code, with how many people it still lets
+  in and when it ends. `--uses` is how many people it lets in (1 by
+  default, at most 1,000); `--days` how long it lasts (`[invites] days`
+  from the config by default, 7 unless changed; at most 365).
+- `invite list` shows the invitations still usable, by number.
+- `invite revoke ID` withdraws one, by the number `invite list` shows.
+
+The link looks like
+`heimdall://invite?domain=example.org&code=CODE`, with
+`&server=wss://...` added when `[server] websocket_url` is set. Pass it
+on, or pass the code with the server's address. An invitation works like
+a password until it is used up, so send it privately.
+
+Admins can make invitations from the apps too (`server invite create
+[PEOPLE] [DAYS]` in the terminal clients, and in the desktop app). With
+`[invites] members = true` in the config every account may make them, for
+one person each, lasting at most `[invites] days`, and with at most
+`[invites] per_member` waiting at once (5 by default).
+
+## Admins
+
+```sh
+heimdall-server user add yourname --admin
+heimdall-server user make-admin NAME
+heimdall-server user remove-admin NAME
+```
+
+Admins can:
+
+- choose the sign-up mode, and approve or turn away requests;
+- disable and enable accounts (disabling logs them out everywhere at once);
+- make server invitations for any number of people;
+- send announcements and set the message of the day (see
+  [announcements](operating.md#announcements-and-the-message-of-the-day)).
+
+They do this on the `/admin` web page, from the apps' admin commands, or
+with `heimdall-server`. Deleting accounts, resetting second factors and
+setting passwords are command-line only. A new admin sees the apps' admin
+menu after logging in again. Taking admin rights away stops admin requests
+at once; an open connection stops hearing about sign-ups within 30
+seconds.
+
+Being a server admin gives no power inside channels. A channel's admins
+are its creator and those they make admins, and they sign what they do
+with their own keys; see [channel moderation](../protocol/docs/encryption.md#channel-moderation).
+
+## Account commands
+
+| Command | What it does |
+|---------|--------------|
+| `user add NAME [--admin]` | Makes an account, asking for its password twice. `--admin` makes it an admin. |
+| `user passwd NAME` | Sets a new password, asking for it twice, and logs out the account's browsers and devices. |
+| `user list` | Lists accounts, marking admins and disabled ones. |
+| `user make-admin NAME` | Makes the account an admin. |
+| `user remove-admin NAME` | Takes admin rights away. |
+| `user disable NAME` | Stops the account logging in, without deleting it, and logs out its devices. |
+| `user enable NAME` | Lets a disabled account log in again. |
+| `user delete NAME` | Deletes the account, its keys, vault and inbox. |
+| `user second-factor-off NAME` | Turns off the account's authenticator app, passkeys and backup codes. |
+
+`user add` and `user passwd` take `--password-stdin` to read the password
+from the first line of standard input instead of asking, for scripts. The
+password still stays in this program, which makes the OPAQUE record
+itself. Avoid putting a password in a command line or a shell history; for
+example, read it from a file only you can read:
+
+```sh
+sudo -u heimdall heimdall-server user add kim --password-stdin < kim-password.txt
+```
+
+### Accounts from before OPAQUE
+
+Accounts made before the server checked passwords with OPAQUE have no
+OPAQUE record, and cannot log in with a password until an admin sets one
+again with `user passwd NAME`. Logins saved on their devices keep working.
+
+## Second factors and resetting them
+
+People turn on an authenticator app (TOTP), add passkeys and make backup
+codes themselves, on the account web page or in the apps. Ten backup codes
+are made when the first second factor is turned on, and each works once.
+Details are in [logging in](../protocol/docs/login.md#second-factors).
+
+Someone who has lost their authenticator app, their passkeys and their
+backup codes can be let back in:
+
+```sh
+heimdall-server user second-factor-off NAME
+```
+
+They then log in with their password alone, and can turn second factors
+on again. Make sure it really is them asking before you do this.
+
+## What people do for themselves
+
+From the apps, and on the account web page, people:
+
+- change their password (their other devices and browsers are logged
+  out; the one they are on stays);
+- list the devices and browsers that stay logged in as them, and log out
+  any of them;
+- turn an authenticator app on or off, make new backup codes, and remove
+  passkeys (passkeys are added on the web page);
+- let a browser in by the code its "log in with the app" page shows.
+
+Linking devices, recovery keys and changing an account's encryption keys
+happen between a person's own devices; the server only passes sealed data
+along. See the client documentation, and
+[devices and recovery](../protocol/docs/encryption.md#devices-and-recovery).
