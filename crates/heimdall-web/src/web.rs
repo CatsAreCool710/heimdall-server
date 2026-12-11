@@ -196,7 +196,7 @@ impl Flash {
     }
 }
 
-/// A round icon beside a message, so it is not told by colour alone.
+/// A round icon beside a message, so it is not told by color alone.
 /// Hidden from screen readers: the message's own words say the same.
 pub(crate) fn icon(symbol: &str) -> Markup {
     html! { span class="icon" aria-hidden="true" { span { (symbol) } } }
@@ -214,7 +214,7 @@ pub(crate) fn flash(f: &Flash) -> Markup {
     }
 }
 
-/// A labelled form field: label, then any hint and error, then the control
+/// A labeled form field: label, then any hint and error, then the control
 /// itself. `control` gets the `aria-describedby` value (hint and error ids)
 /// and the `aria-invalid` value, to put on the input.
 pub(crate) fn field(
@@ -436,7 +436,7 @@ async fn home(State(state): State<AppState>, jar: CookieJar) -> Response {
                 } @else {
                     p { a href="/login" { "Log in" } " to open the app from here or manage your devices." }
                     @match mode {
-                        SignupMode::Closed => p { "Sign-ups are closed. Ask an admin of this server for an account." },
+                        SignupMode::Closed => p { "Sign-ups are closed. Ask an admin of this server for an account or an invite." },
                         SignupMode::Approval => p { a href="/signup" { "Ask for an account" } ". An admin approves each request." },
                         SignupMode::Open => p { a href="/signup" { "Sign up" } " for an account." },
                     }
@@ -477,9 +477,9 @@ fn signup_form(state: &AppState, mode: SignupMode, name: &str, note: &str, f: Fl
         html! {
             (flash(&f))
             @if mode == SignupMode::Closed {
-                p { "Sign-ups are closed. Ask an admin of this server for an account." }
+                p { "Sign-ups are closed. Ask an admin of this server for an account or an invite." }
             } @else {
-                (password::needs_script("Signing up here", html! { "Ask someone with the Heimdall app to send you an invitation, or sign up in the app itself." }))
+                (password::needs_script("Signing up here", html! { "Ask someone with the Heimdall app for an invite, or sign up in the app." }))
                 (password::script_problem())
                 @if mode == SignupMode::Approval {
                     p { "An admin reads each request. You can log in once they approve yours." }
@@ -487,20 +487,20 @@ fn signup_form(state: &AppState, mode: SignupMode, name: &str, note: &str, f: Fl
                 form class="card" method="post" action="/signup" data-opaque="signup" {
                     input type="hidden" name="signup_id" value="";
                     input type="hidden" name="record" value="";
-                    (field(&f, "username", "Name",
-                        Some(html! { "Your address will be NAME@" (domain) ". Letters, digits, dots, dashes and underscores." }),
+                    (field(&f, "username", "Username",
+                        Some(html! { "Your address will be USERNAME@" (domain) ". Letters and digits of any language and the usual punctuation, with no spaces and no @." }),
                         |described, invalid| html! {
                             input type="text" id="username" name="username" value=(name) required
                                 autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32"
                                 aria-describedby=[described] aria-invalid=[invalid];
                         }))
                     (field(&f, "password", "Password",
-                        Some(html! { "At least 8 characters. A long phrase is best; a password manager is better. It never leaves this browser." }),
+                        Some(html! { "At least 8 characters. Use a long phrase or a password manager. Your password never leaves this browser." }),
                         |described, invalid| html! {
                             input type="password" id="password" name="password" required minlength="8" maxlength="256"
                                 autocomplete="new-password" aria-describedby=[described] aria-invalid=[invalid];
                         }))
-                    (field(&f, "confirm", "Password again", None, |described, invalid| html! {
+                    (field(&f, "confirm", "Confirm password", None, |described, invalid| html! {
                         input type="password" id="confirm" name="confirm" required autocomplete="new-password"
                             aria-describedby=[described] aria-invalid=[invalid];
                     }))
@@ -548,7 +548,7 @@ async fn signup(
     }
     let record = heimdall_proto::from_b64(&form.record).filter(|r| !r.is_empty());
     let (Some(record), false) = (record, form.signup_id.is_empty()) else {
-        return again(Flash::Problem(NEEDS_SCRIPT.into()));
+        return again(Flash::Problem(NEEDS_SCRIPT_SIGNUP.into()));
     };
     let account = match accounts::signup_finish(&state, &addr, &form.signup_id, &record).await {
         Ok(accounts::Signed::Active(account)) | Ok(accounts::Signed::Pending(account)) => account,
@@ -585,6 +585,8 @@ async fn signup(
 
 /// Said when a password form comes without what its script adds.
 const NEEDS_SCRIPT: &str = "This page needs JavaScript to check your password in the browser, and it did not run. Turn JavaScript on and reload the page, or log in with the app instead.";
+/// The same, on the sign-up page, where there is no account to log in with yet.
+const NEEDS_SCRIPT_SIGNUP: &str = "This page needs JavaScript to check your password in the browser, and it did not run. Turn JavaScript on and reload the page, or sign up in the app instead.";
 
 // --- log in and out -------------------------------------------------------
 
@@ -643,7 +645,7 @@ pub(crate) fn login_form(name: &str, next: &str, f: Flash) -> Response {
         None,
         html! {
             (flash(&f))
-            (password::needs_script("Logging in with a password", html! { "You can " a href=(app_login) { "log in with the Heimdall app" } " instead: an app logged in as you lets this browser in." }))
+            (password::needs_script("Logging in with a password", html! { "You can " a href=(app_login) { "log in with the Heimdall app" } " instead: the app approves this browser." }))
             (password::script_problem())
             @if !next.is_empty() {
                 p { "Log in to approve the app." }
@@ -667,7 +669,7 @@ pub(crate) fn login_form(name: &str, next: &str, f: Flash) -> Response {
             }
             section class="card" data-passkeys hidden aria-labelledby="passkey-heading" {
                 h2 id="passkey-heading" { "Or use a passkey" }
-                p { "If you added a passkey to your account, log in with it: no name or password needed." }
+                p { "If you added a passkey to your account, log in with it. No address or password needed." }
                 button type="button" id="passkey-login" data-next=(next) { "Log in with a passkey" }
             }
             p { "Is the app logged in as you on another device? " a href=(app_login) { "Log in with the app" } "." }
@@ -790,20 +792,20 @@ pub(crate) async fn account_page(state: &AppState, s: &TokenUse, f: Flash) -> Re
             }
 
             section class="card" {
-                h2 { "Open the app" }
-                p { "Get a link that logs the Heimdall app in as you, without typing your password. It also comes as a QR code for a phone." }
+                h2 { "Log in to the app" }
+                p { "Get a link or QR code that logs the Heimdall app in without your password." }
                 form method="post" action="/account/link" {
                     (csrf_field(s))
-                    button type="submit" class="primary" { "Make a login link" }
+                    button type="submit" class="primary" { "Get a login link" }
                 }
             }
 
             section class="card" {
                 h2 { "Apps and devices" }
                 @if devices.is_empty() {
-                    p { "No app is staying logged in as you." }
+                    p { "No devices or apps are logged in." }
                 } @else {
-                    p { "These apps stay logged in as you, including other apps you approved. Log out any you do not recognise, then change your password." }
+                    p { "These devices and apps are logged in to your account, including other apps you allowed. If you do not recognize one, log it out and change your password." }
                     ul class="rows" {
                         @for d in &devices {
                             li {
@@ -889,7 +891,7 @@ async fn make_link(
                     }
                 }
                 div class="field" {
-                    label for="link" { "The link, to copy" }
+                    label for="link" { "Login link" }
                     input type="text" id="link" class="mono" value=(link) readonly;
                 }
                 p class="hint" { "The link opens the app if it is installed and has registered heimdall links; the app does that when it first runs." }
@@ -937,7 +939,7 @@ fn password_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
                             input type="password" id="new" name="new" required minlength="8" maxlength="256"
                                 autocomplete="new-password" aria-describedby=[described] aria-invalid=[invalid];
                         }))
-                    (field(&f, "confirm", "New password again", None, |described, invalid| html! {
+                    (field(&f, "confirm", "Confirm new password", None, |described, invalid| html! {
                         input type="password" id="confirm" name="confirm" required autocomplete="new-password"
                             aria-describedby=[described] aria-invalid=[invalid];
                     }))
@@ -949,10 +951,10 @@ fn password_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
             section class="card" id="passkeys" aria-labelledby="passkeys-heading" {
                 h2 id="passkeys-heading" { "Add a passkey" }
                 p { "A passkey logs you in without a password, with your fingerprint, face, screen lock or security key. It is kept by your device or password manager." }
-                p data-passkeys hidden { "Your browser will ask where to keep it." }
+                p data-passkeys hidden { "Your browser will ask where to save it." }
                 form method="post" action="/account/passkeys/start" data-passkeys hidden {
                     (csrf_field(s))
-                    (field(&f, "name", "A name for it", Some(html! { "So you can tell your passkeys apart, like Phone or Security key." }), |described, invalid| html! {
+                    (field(&f, "name", "Passkey name", Some(html! { "So you can tell your passkeys apart, like Phone or Security key." }), |described, invalid| html! {
                         input type="text" id="name" name="name" maxlength="60" autocomplete="off"
                             aria-describedby=[described] aria-invalid=[invalid];
                     }))
@@ -1019,7 +1021,7 @@ async fn change_password(
         Ok(_) => {}
         Err(accounts::PasswordError::Internal(e)) => return internal(e),
         Err(accounts::PasswordError::WrongCurrent) => {
-            let f = Flash::Field("current", "Your current password is not right.".into());
+            let f = Flash::Field("current", "Current password is wrong.".into());
             return password_view(&state, &s, f);
         }
         Err(e) => return password_view(&state, &s, Flash::Problem(capitalize(&e.to_string()))),
@@ -1138,7 +1140,7 @@ async fn admin_action(
                 },
             },
             None => {
-                return admin_view(&state, &s, Flash::Problem("Choose who may sign up.".into()))
+                return admin_view(&state, &s, Flash::Problem("Choose who can sign up.".into()))
                     .await;
             }
         },
@@ -1152,7 +1154,14 @@ async fn admin_action(
         "motd" => AdminRequest::SetMotd {
             motd: Some(form.text).filter(|t| !t.trim().is_empty()),
         },
-        _ => return admin_view(&state, &s, Flash::Problem("Unknown action.".into())).await,
+        _ => {
+            return admin_view(
+                &state,
+                &s,
+                Flash::Problem("Something went wrong. Reload the page and try again.".into()),
+            )
+            .await;
+        }
     };
     let f = match state.admin_apply(s.account.id, request).await {
         Ok(Some(done)) => {
@@ -1187,21 +1196,21 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
         }
     };
     page(
-        "Admin",
+        "Server admin",
         Some(s),
         html! {
             (flash(&f))
-            p { "Admins decide who gets an account; the server's owners also choose who may sign up. Everything said, and everyone's contacts and channels, are encrypted on their devices: the server cannot hear or read them, so nobody running it can either. Like other chat servers, it does see who is connected and who talks with whom." }
+            p { "Admins decide who gets an account; owners also choose who can sign up. Messages, voice, and everyone's contact and channel lists are end-to-end encrypted: the server, and so anyone running it, cannot hear or read them. Like other chat servers, it does see who is connected and who talks with whom. It also knows each public channel's name, every channel's rules and staff, and who is in a channel while they are connected." }
 
             section class="card" {
                 h2 { "Sign-ups" }
-                p { "Now " (describe_signups(mode)) "." }
+                p { "Currently " (describe_signups(mode)) "." }
                 @if s.account.is_owner() { form method="post" action="/admin" {
                     (csrf_field(s))
                     input type="hidden" name="action" value="set_signups";
                     fieldset {
-                        legend { "Who may create an account" }
-                        @for (value, label) in [("closed", "Only admins"), ("approval", "Anyone, with approval"), ("open", "Anyone")] {
+                        legend { "Who can sign up" }
+                        @for (value, label) in [("closed", "Admins only (invites still work)"), ("approval", "Anyone, with admin approval"), ("open", "Anyone")] {
                             div class="choice" {
                                 input type="radio" id={ "mode-" (value) } name="mode" value=(value) checked[mode.as_str() == value];
                                 label for={ "mode-" (value) } { (label) }
@@ -1209,12 +1218,12 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
                         }
                     }
                     button type="submit" class="primary" { "Save" }
-                } } @else { p { "The server's owners choose this." } }
+                } } @else { p { "Only server owners can change this." } }
             }
 
             section class="card" {
-                h2 { "Announce" }
-                p { "An announcement goes to every user: now to those logged in, and to the others when they next log in, for " (state.settings().announcement_days) " days. It comes from the server, so it is not end-to-end encrypted." }
+                h2 { "Announcement" }
+                p { "Goes to everyone: now to people who are online, and to others when they next log in within " (state.settings().announcement_days) " days. It comes from the server, so it is not end-to-end encrypted." }
                 form method="post" action="/admin" {
                     (csrf_field(s))
                     input type="hidden" name="action" value="announce";
@@ -1228,7 +1237,7 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
 
             section class="card" {
                 h2 { "Message of the day" }
-                p { "Sent at login: what this server is for, its rules, who runs it. The apps read it when it changes. Leave it empty for none." }
+                p { "Shown at login: what this server is for, its rules, who runs it. Apps show it again when it changes. Leave it empty for none." }
                 form method="post" action="/admin" {
                     (csrf_field(s))
                     input type="hidden" name="action" value="motd";
@@ -1252,7 +1261,7 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
                         li {
                             div class="what" {
                                 h3 { (p.name) }
-                                p class="muted small" { "Asked " (when(p.requested_at)) "." }
+                                p class="muted small" { "Requested " (when(p.requested_at)) "." }
                                 @if !p.note.is_empty() {
                                     p { "They wrote: " }
                                     blockquote { (p.note) }
@@ -1260,7 +1269,7 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
                             }
                             div class="buttons" {
                                 (action_form("approve", &p.name, format!("Approve {}", p.name), "primary compact"))
-                                (action_form("reject", &p.name, format!("Turn {} away", p.name), "danger compact"))
+                                (action_form("reject", &p.name, format!("Reject {}", p.name), "danger compact"))
                             }
                         }
                     }
@@ -1269,8 +1278,8 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
             }
 
             section class="card" {
-                h2 { "Bots waiting for approval (" (bots.len()) ")" }
-                p { "A program built on Heimdall, such as a bridge or a voice model, asks to be marked as a bot. Once approved, people see that the account is a program, not a person." }
+                h2 { "Bot requests (" (bots.len()) ")" }
+                p { "Programs such as bridges or voice assistants can ask for the bot label. Once approved, people see that the account is a bot, not a person." }
                 @if bots.is_empty() {
                     p { "No bot is waiting." }
                 } @else {
@@ -1279,13 +1288,13 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
                         li {
                             div class="what" {
                                 h3 { (b.name) }
-                                p class="muted small" { "Asked " (when(b.requested_at)) "." }
+                                p class="muted small" { "Requested " (when(b.requested_at)) "." }
                                 p { "What it does and who runs it:" }
                                 blockquote { (b.about) }
                             }
                             div class="buttons" {
                                 (action_form("approve_bot", &b.name, format!("Approve {} as a bot", b.name), "primary compact"))
-                                (action_form("reject_bot", &b.name, format!("Turn {} down", b.name), "danger compact"))
+                                (action_form("reject_bot", &b.name, format!("Reject {} as a bot", b.name), "danger compact"))
                             }
                         }
                     }
@@ -1306,7 +1315,7 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
                                 ". "
                             }
                             @if a.bot {
-                                (action_form("reject_bot", &a.name, format!("Take the bot mark off {}", a.name), "compact"))
+                                (action_form("reject_bot", &a.name, format!("Remove bot label from {}", a.name), "compact"))
                             }
                             @if a.name != s.account.username {
                                 @if a.disabled {
@@ -1320,7 +1329,7 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
                 }
             }
 
-            p class="hint" { "Admins are made on the server: " code { "heimdall-server user make-admin NAME" } "." }
+            p class="hint" { "Owners can give accounts a role in the app, or on the server with " code { "heimdall-server user make-admin NAME" } "." }
         },
     )
     .into_response()

@@ -101,7 +101,7 @@
     try {
       finalization = login.finish(password, answer.response);
     } catch (e) {
-      const error = new Error("Wrong username or password.");
+      const error = new Error("Wrong address or password.");
       error.field = "password";
       throw error;
     }
@@ -115,7 +115,7 @@
   async function signUp(form) {
     const password = form.elements.password.value;
     if (password !== form.elements.confirm.value) {
-      const error = new Error("The two passwords are different.");
+      const error = new Error("The passwords do not match.");
       error.field = "confirm";
       throw error;
     }
@@ -144,7 +144,7 @@
     const current = form.elements.current.value;
     const fresh = form.elements.new.value;
     if (fresh !== form.elements.confirm.value) {
-      const error = new Error("The two new passwords are different.");
+      const error = new Error("The new passwords do not match.");
       error.field = "confirm";
       throw error;
     }
@@ -166,7 +166,7 @@
     try {
       finalization = login.finish(current, answer.login);
     } catch (e) {
-      const error = new Error("Your current password is not right.");
+      const error = new Error("Current password is wrong.");
       error.field = "current";
       throw error;
     }
@@ -308,7 +308,7 @@
         working(form, "");
         problem(
           e.name === "NotAllowedError"
-            ? "No passkey was made. Try again when you are ready."
+            ? "No passkey was created. Try again when you are ready."
             : e.message || String(e),
           form.elements.name
         );

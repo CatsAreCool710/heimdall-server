@@ -59,7 +59,7 @@ pub(crate) fn relying_party(base: &str, domain: &str) -> Result<Webauthn, String
     let origin = Url::parse(base).map_err(|e| e.to_string())?;
     let host = origin
         .host_str()
-        .ok_or("the site has no host name")?
+        .ok_or("Passkeys need the server's web address, not an IP address.")?
         .to_string();
     WebauthnBuilder::new(&host, &origin)
         .and_then(|b| b.rp_name(&format!("Heimdall {domain}")).build())
@@ -220,7 +220,7 @@ pub(crate) async fn add_finish(
     };
     match add(&state, &s.account, &asked.name, &passkey).await {
         Ok(Some(codes)) => Json(json!({
-            "message": "Passkey added. You can log in with it now. These backup codes get you in if you lose your passkeys: keep them somewhere safe. Each works once; they are not shown again.",
+            "message": "Passkey added. You can log in with it now. Save these backup codes somewhere safe. Each works once and gets you in if you lose your passkeys. They are not shown again.",
             "backup_codes": codes,
         }))
         .into_response(),
@@ -246,7 +246,7 @@ pub(crate) async fn add(
         .add_passkey(account.id, name, passkey.cred_id(), &data)
         .await?
     {
-        anyhow::bail!("that passkey is added already");
+        anyhow::bail!("That passkey is already added.");
     }
     tracing::info!(
         user = heimdall_server::who!(&account.username),
@@ -378,7 +378,7 @@ pub(crate) async fn check_login(
 ) -> Result<Account, Option<String>> {
     let unknown = || {
         Some(
-            "that passkey is not one of this server's; add it on your account page first"
+            "This passkey is not set up for this server. Add it on your account page first."
                 .to_string(),
         )
     };

@@ -432,16 +432,16 @@ fn approval_page(
     action: &str,
 ) -> maud::Markup {
     page(
-        &format!("Approve {}", client.name),
+        &format!("Allow {}", client.name),
         Some(s),
         html! {
             p class="lead" { "The app " strong { (client.name) } " wants to use your account." }
             @if !client.website.is_empty() {
-                p { "It says its website is " (client.website) "." }
+                p { "Website (given by the app): " (client.website) }
             }
             (account_warning(scopes.iter().map(String::as_str)))
             div class="card" {
-                h2 { "It asks to" }
+                h2 { "Permissions" }
                 ul {
                     @for scope in scopes {
                         @if let Some(text) = describe_scope(scope, s.account.role.is_some()) {
@@ -800,7 +800,7 @@ async fn authorize(
         Err(e) => return web::internal(e),
     };
     let Some(client) = client else {
-        return bad_request("No app with that client id is registered here.");
+        return bad_request("This app is not registered on this server.");
     };
     let consent = Consent {
         session,
@@ -818,7 +818,7 @@ async fn authorize(
         Err(e) => {
             tracing::info!("OAuth authorize refused: {e}");
             return bad_request(
-                "The app's request is not valid: it may ask for something it did not register, or skip PKCE.",
+                "This app's login request is not valid. Contact the app's developer.",
             );
         }
     };

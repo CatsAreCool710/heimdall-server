@@ -305,7 +305,7 @@ async fn authenticator_app_on_the_web() {
     let at = page.find("id=\"totp-secret\">").unwrap() + 17;
     let secret = page[at..at + page[at..].find('<').unwrap()].replace(' ', "");
     assert!(
-        page.contains("aria-label=\"QR code of the same secret\""),
+        page.contains("aria-label=\"QR code of the setup key\""),
         "{page}"
     );
     assert!(page.contains("otpauth://totp/"), "{page}");
@@ -708,7 +708,7 @@ async fn apps_log_in_with_a_code_approved_on_the_web() {
         .text()
         .await
         .unwrap();
-    assert!(page.contains("Approved"), "{page}");
+    assert!(page.contains("Allowed"), "{page}");
     let (status, answer) = poll(&site, &client_id, device_code.clone()).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["token_type"], "bearer");

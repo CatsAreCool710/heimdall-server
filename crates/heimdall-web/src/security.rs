@@ -63,7 +63,7 @@ pub(crate) async fn account_section(
     Ok(html! {
         section class="card" aria-labelledby="security-heading" {
             h2 id="security-heading" { "Login security" }
-            p { "A second factor keeps your account safe even if someone learns your password. Both are optional." }
+            p { "Two-step verification (an authenticator app or a passkey) keeps your account safe even if someone learns your password. Both are optional." }
 
             h3 { "Authenticator app" }
             @if status.totp {
@@ -71,14 +71,14 @@ pub(crate) async fn account_section(
                 form method="post" action="/account/totp" {
                     (csrf_field(s))
                     input type="hidden" name="action" value="off";
-                    (field(f, "totp-off-code", "Code from the app, or a backup code, to turn it off", None, |described, invalid| html! {
+                    (field(f, "totp-off-code", "Code", Some(html! { "From your authenticator app, or a backup code." }), |described, invalid| html! {
                         input type="text" id="totp-off-code" name="code" required autocomplete="one-time-code"
                             inputmode="text" spellcheck="false" aria-describedby=[described] aria-invalid=[invalid];
                     }))
                     button type="submit" class="danger" { "Turn off the authenticator app" }
                 }
             } @else {
-                p { "Off. Use an app such as a password manager that makes 6-digit codes (TOTP)." }
+                p { "Off. You need an authenticator app, or a password manager that makes 6-digit codes." }
                 form method="post" action="/account/totp" {
                     (csrf_field(s))
                     input type="hidden" name="action" value="start";
@@ -119,16 +119,16 @@ pub(crate) async fn account_section(
                 form method="post" action="/account/totp" {
                     (csrf_field(s))
                     input type="hidden" name="action" value="codes";
-                    (field(f, "codes-code", "Code from your authenticator app, or a backup code", Some(html! { "New codes replace all the old ones." }), |described, invalid| html! {
+                    (field(f, "codes-code", "Code", Some(html! { "From your authenticator app, or a backup code. New codes replace all the old ones." }), |described, invalid| html! {
                         input type="text" id="codes-code" name="code" required autocomplete="one-time-code"
                             spellcheck="false" aria-describedby=[described] aria-invalid=[invalid];
                     }))
-                    button type="submit" { "Make new backup codes" }
+                    button type="submit" { "Create new backup codes" }
                 }
             } @else {
-                p { "You get backup codes when you turn on a second factor." }
+                p { "You get backup codes when you turn on an authenticator app or add a passkey." }
             }
-            p { "Approving an app that shows a code? Go to " a href="/device" { "approve an app" } "." }
+            p { "Allowing an app that shows a code? Go to " a href="/device" { "allow an app" } "." }
         }
     })
 }
@@ -207,7 +207,7 @@ pub(crate) async fn totp(
         "codes" => match state.new_backup_codes(&s.account, &form.code).await {
             Ok(Ok(codes)) => backup_codes_page(
                 &s,
-                "New backup codes made. The old ones no longer work.",
+                "New backup codes created. The old ones no longer work.",
                 &codes,
             ),
             Ok(Err(problem)) => {
@@ -215,7 +215,14 @@ pub(crate) async fn totp(
             }
             Err(e) => internal(e),
         },
-        _ => account_page(&state, &s, Flash::Problem("Unknown action.".into())).await,
+        _ => {
+            account_page(
+                &state,
+                &s,
+                Flash::Problem("Something went wrong. Reload the page and try again.".into()),
+            )
+            .await
+        }
     }
 }
 
@@ -228,16 +235,16 @@ fn totp_setup_page(s: &TokenUse, secret: &str, uri: &str, f: &Flash) -> Response
             (flash(f))
             ol class="steps" {
                 li {
-                    p { "In your authenticator app, add an account and type in this secret (spaces do not matter), choosing a time-based code if asked:" }
+                    p { "In your authenticator app, add an account and enter this setup key (spaces do not matter), choosing a time-based code if asked:" }
                     p class="lead mono" id="totp-secret" { (secret) }
                     @if let Some(svg) = qr {
                         figure class="qr" {
-                            div role="img" aria-label="QR code of the same secret" { (PreEscaped(svg)) }
+                            div role="img" aria-label="QR code of the setup key" { (PreEscaped(svg)) }
                             figcaption { "Or scan this QR code with the app." }
                         }
                     }
                     div class="field" {
-                        label for="totp-uri" { "The secret as a link, for apps that take one" }
+                        label for="totp-uri" { "Setup link" }
                         input type="text" id="totp-uri" class="mono" value=(uri) readonly;
                     }
                 }
@@ -245,7 +252,7 @@ fn totp_setup_page(s: &TokenUse, secret: &str, uri: &str, f: &Flash) -> Response
                     form method="post" action="/account/totp" {
                         (csrf_field(s))
                         input type="hidden" name="action" value="confirm";
-                        (field(f, "totp-code", "Then type the 6-digit code the app shows", None, |described, invalid| html! {
+                        (field(f, "totp-code", "6-digit code from the app", None, |described, invalid| html! {
                             input type="text" id="totp-code" name="code" required autocomplete="one-time-code"
                                 inputmode="numeric" pattern="[0-9 ]*" spellcheck="false"
                                 aria-describedby=[described] aria-invalid=[invalid];
@@ -254,7 +261,7 @@ fn totp_setup_page(s: &TokenUse, secret: &str, uri: &str, f: &Flash) -> Response
                     }
                 }
             }
-            p { a href="/account" { "Cancel and go back to your account" } }
+            p { a href="/account" { "Cancel" } }
         },
     )
     .into_response()
@@ -270,7 +277,7 @@ fn backup_codes_page(s: &TokenUse, done: &str, codes: &[String]) -> Response {
             ol class="codes mono" {
                 @for code in codes { li { (code) } }
             }
-            p { a href="/account" { "I have kept them; back to your account" } }
+            p { a href="/account" { "I have saved them. Back to your account" } }
         },
     )
     .into_response()
@@ -300,7 +307,7 @@ pub(crate) async fn remove_passkey(
             );
             Flash::Ok("Passkey removed. It no longer logs you in.".into())
         }
-        Ok(false) => Flash::Problem("That passkey was removed already.".into()),
+        Ok(false) => Flash::Problem("That passkey was already removed.".into()),
         Err(e) => return internal(e),
     };
     account_page(&state, &s, f).await
@@ -314,16 +321,16 @@ pub(crate) fn code_page(id: &str, next: &str, totp: bool, passkeys: bool, f: &Fl
     let (label, hint) = if totp {
         (
             "Code from your authenticator app",
-            "The 6 digits it shows now. Lost it? Type one of your backup codes instead.",
+            "The 6 digits it shows now. Lost it? Enter one of your backup codes instead.",
         )
     } else {
         (
             "Backup code",
-            "Your account has a passkey: a password login also needs one of your backup codes.",
+            "Your account has a passkey, so logging in with a password also needs a backup code.",
         )
     };
     page(
-        "Second step",
+        "Two-step verification",
         None,
         html! {
             (flash(f))
@@ -339,7 +346,7 @@ pub(crate) fn code_page(id: &str, next: &str, totp: bool, passkeys: bool, f: &Fl
                 }
             }
             @if passkeys {
-                p { "With your passkey at hand, " a href="/login" { "log in with the passkey" } " instead: it needs no code." }
+                p { "Have your passkey? " a href="/login" { "Log in with it" } " instead. No code needed." }
             }
         },
     )
@@ -437,17 +444,17 @@ pub(crate) async fn app_login_page(Query(NextForm { next }): Query<NextForm>) ->
         "Log in with the app",
         None,
         html! {
-            p { "If the Heimdall app is logged in as you on another device, it can let this browser in, with no password typed here." }
+            p { "If the Heimdall app is logged in to your account on another device, it can approve this browser, with no password typed here." }
             ol class="steps" {
                 li { "Get a code here." }
-                li { "In the app, approve it: in the account menu, choose Approve a browser, or type " code { "account approve" } " and the code." }
+                li { "In the app, open Login security and choose Approve a browser's login, or type " code { "account approve" } " and the code." }
                 li { "Come back here and continue." }
             }
             form class="card" method="post" action="/login/app" {
                 input type="hidden" name="next" value=(next);
                 button type="submit" class="primary" { "Get a code" }
             }
-            p { a href=(login_url_or_plain(&next)) { "Back to logging in" } }
+            p { a href=(login_url_or_plain(&next)) { "Back to log in" } }
         },
     )
     .into_response()
@@ -503,11 +510,13 @@ fn waiting_page(code: &str, next: &str, f: &Flash) -> Response {
             (flash(f))
             p { "Your code:" }
             p class="lead mono user-code" { (code) }
-            p { "In the Heimdall app, choose Approve a browser in the account menu and type this code, or in a terminal app type " code { "account approve " (code) } ". The code works for " (APP_LOGIN_SECONDS / 60) " minutes. Only approve it if you are the one logging in here." }
+            p { "In the Heimdall app, open Login security, choose Approve a browser's login and enter this code, or in a terminal app type " code { "account approve " (code) } "." }
+            p { "The code works for " (APP_LOGIN_SECONDS / 60) " minutes." }
+            p { "Only approve it if you are the one logging in here." }
             form class="card" method="post" action="/login/app/continue" {
                 input type="hidden" name="next" value=(next);
                 input type="hidden" name="code" value=(code);
-                button type="submit" class="primary" { "I approved it; continue" }
+                button type="submit" class="primary" { "Continue" }
             }
         },
     )
@@ -624,13 +633,13 @@ pub(crate) async fn device_page(
 
 fn device_code_form(s: &TokenUse, code: &str, f: &Flash) -> Response {
     page(
-        "Approve an app",
+        "Allow an app",
         Some(s),
         html! {
             (flash(f))
-            p { "An app that is logging in shows a code of 8 letters. Type it here to let the app in as you." }
+            p { "Enter the 8-letter code your app shows to let it log in to your account." }
             form class="card" method="get" action="/device" {
-                (field(f, "code", "The app's code", Some(html! { "Like BCDF-GHJK. Case and the dash do not matter." }), |described, invalid| html! {
+                (field(f, "code", "Code", Some(html! { "Like BCDF-GHJK. Case and the dash do not matter." }), |described, invalid| html! {
                     input type="text" id="code" name="code" value=(code) required autocomplete="off"
                         autocapitalize="characters" spellcheck="false" maxlength="20"
                         aria-describedby=[described] aria-invalid=[invalid];
@@ -668,20 +677,20 @@ async fn device_confirm(state: &AppState, s: &TokenUse, code: &str) -> Response 
     let scopes = crate::oauth::shown_scopes(&grant.scopes, s.account.role.is_some());
     let code = heimdall_server::db::normalize_user_code(code).unwrap_or_default();
     page(
-        "Approve an app",
+        "Allow an app",
         Some(s),
         html! {
             p class="lead" { strong { (app) } " with the code " span class="mono" { (code) } " wants to log in as you." }
             (crate::oauth::account_warning(grant.scopes.split_whitespace()))
             p { "It will be able to:" }
             ul { @for text in &scopes { li { (text) } } }
-            p { "Only approve it if you started this login yourself, on a device of yours." }
+            p { "Only allow it if you started this login yourself, on your own device." }
             div class="buttons" {
                 form class="inline" method="post" action="/device" {
                     (csrf_field(s))
                     input type="hidden" name="code" value=(code);
                     input type="hidden" name="decision" value="approve";
-                    button type="submit" class="primary" { "Approve " (app) }
+                    button type="submit" class="primary" { "Allow " (app) }
                 }
                 form class="inline" method="post" action="/device" {
                     (csrf_field(s))
@@ -751,16 +760,12 @@ pub(crate) async fn device_decide(
         "answered an app's code"
     );
     let text = if approve {
-        "Approved. The app logs in within a few seconds; you can close this page."
+        "Allowed. The app logs in within a few seconds; you can close this page."
     } else {
         "Denied. The app is not logged in."
     };
     page(
-        if approve {
-            "App approved"
-        } else {
-            "App denied"
-        },
+        if approve { "App allowed" } else { "App denied" },
         Some(&s),
         html! {
             p role="status" class="notice done" { (icon("✓")) span { (text) } }

@@ -445,7 +445,7 @@ async fn changing_password_logs_out_everything_else() {
         .await
     }
     let wrong = change(&site, &first, "not my password", "a new password").await;
-    assert!(wrong.text().await.unwrap().contains("not right"));
+    assert!(wrong.text().await.unwrap().contains("password is wrong"));
     let res = change(&site, &first, PASSWORD, "a new password").await;
     assert!(
         res.headers().contains_key("set-cookie"),
@@ -551,5 +551,5 @@ async fn pages_share_a_layout_and_point_to_field_errors() {
         .await
         .unwrap();
     assert!(page.contains("role=\"alert\""), "{page}");
-    assert!(page.contains("Wrong username or password"), "{page}");
+    assert!(page.contains("Wrong address or password"), "{page}");
 }

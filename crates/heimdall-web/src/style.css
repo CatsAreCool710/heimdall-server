@@ -1,6 +1,6 @@
 /* Heimdall's web pages. One small sheet, served by the server itself:
    no fonts, images or scripts from anywhere else. Light and dark follow
-   the system; every colour pair meets WCAG 2.2 AA. */
+   the system; every color pair meets WCAG 2.2 AA. */
 
 :root {
   color-scheme: light dark;
@@ -223,7 +223,7 @@ code, .mono {
   font-size: .9em;
   line-height: 1;
 }
-/* The symbol inside the round icon: painted in the page colour. */
+/* The symbol inside the round icon: painted in the page color. */
 .icon > span { color: var(--surface); }
 .notice.problem .icon > span { color: var(--danger-bg); }
 .notice.done .icon > span { color: var(--ok-bg); }
@@ -380,7 +380,7 @@ button.compact { min-height: 2.25rem; padding: .25rem .8rem; font-size: .95rem; 
   .actions button, .rows .buttons, .rows .buttons form, .rows .buttons button { width: 100%; }
 }
 
-/* Windows high contrast and other forced colours: keep edges visible. */
+/* Windows high contrast and other forced colors: keep edges visible. */
 @media (forced-colors: active) {
   .icon { forced-color-adjust: none; background: CanvasText; }
   .icon > span { color: Canvas; }

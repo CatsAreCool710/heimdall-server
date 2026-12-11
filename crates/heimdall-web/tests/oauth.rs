@@ -160,7 +160,7 @@ impl Site {
             .unwrap();
         assert_eq!(page.status(), StatusCode::OK);
         let page = page.text().await.unwrap();
-        assert!(page.contains("Approve Test app"), "{page}");
+        assert!(page.contains("Allow Test app"), "{page}");
         let csrf = field(&page, "csrf");
         let done = self
             .http
@@ -302,7 +302,7 @@ async fn an_app_logs_in_with_oauth() {
         };
         match serde_json::from_str(&text) {
             Ok(ServerMessage::Error { message }) => {
-                assert!(message.contains("admin rights"), "{message}");
+                assert!(message.contains("admin tasks"), "{message}");
                 break;
             }
             Ok(ServerMessage::AdminState { .. }) => panic!("an app without admin got admin state"),
@@ -485,7 +485,7 @@ async fn apps_may_talk_but_not_change_the_account() {
         match ws_recv(&mut ws).await {
             ServerMessage::Error { message } => {
                 assert!(
-                    message.contains("approved through OAuth"),
+                    message.contains("Apps you allowed from the web"),
                     "{name}: {message}"
                 )
             }
@@ -566,7 +566,10 @@ async fn the_account_scope_trades_once_for_a_full_device_login() {
     // A device of the account's own: it may set the account up.
     ws_send(&mut ws, ClientMessage::VaultGet).await;
     if let ServerMessage::Error { message } = ws_recv(&mut ws).await {
-        assert!(!message.contains("approved through OAuth"), "{message}");
+        assert!(
+            !message.contains("Apps you allowed from the web"),
+            "{message}"
+        );
     }
     ws_send(
         &mut ws,
@@ -583,7 +586,10 @@ async fn the_account_scope_trades_once_for_a_full_device_login() {
     )
     .await;
     if let ServerMessage::Error { message } = ws_recv(&mut ws).await {
-        assert!(!message.contains("approved through OAuth"), "{message}");
+        assert!(
+            !message.contains("Apps you allowed from the web"),
+            "{message}"
+        );
     }
     drop(ws);
 
