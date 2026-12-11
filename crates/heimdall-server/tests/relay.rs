@@ -3141,21 +3141,16 @@ async fn sleeping_devices_get_encrypted_push() {
         p256dh: p256dh.clone(),
         auth: auth_b64.clone(),
     };
+    // Taken without a word; a problem would be an error.
     send(&mut phone, subscribe).await;
-    loop {
-        match recv(&mut phone).await {
-            ServerMessage::Notice { message } if message.contains("on for this device") => break,
-            ServerMessage::Error { message } => panic!("{message}"),
-            _ => continue,
-        }
-    }
     let challenge = challenge(&mut phone).await;
     let room = RoomKey::random();
     let open = RoomRequest::Open {
         room: room.id(),
         auth_key: room.auth_key(),
         proof: room.prove(&challenge),
-        watch: Some("watch-1".into()),
+        // Watched only once open, below: that counts as listening too.
+        watch: None,
     };
     send_room(&mut phone, open).await;
     recv_room(&mut phone).await;

@@ -233,6 +233,19 @@ impl Rooms {
     }
 
     /// Takes a connection out of a room; the others are told, unless it
+    /// Counts `watch` as listening on `room` while `conn` has it open:
+    /// for a watch set after the room was opened.
+    pub fn listen(&mut self, conn: RoomConnId, room: &str, watch: Option<String>) {
+        if let Some(live) = self.rooms.get_mut(room)
+            && live.subs.values().any(|c| *c == conn)
+        {
+            match watch {
+                Some(watch) => live.watching.insert(conn, watch),
+                None => live.watching.remove(&conn),
+            };
+        }
+    }
+
     /// was `hidden`.
     fn drop_sub(&mut self, conn: RoomConnId, room: &str, hidden: bool) {
         let Some(live) = self.rooms.get_mut(room) else {
@@ -1675,7 +1688,10 @@ async fn handle_inner(
             }
             match push.check(&endpoint, &p256dh, &auth) {
                 Ok((p256dh, auth)) => {
-                    if !db.watch(&room, &watch, &endpoint, &p256dh, &auth).await? {
+                    if db.watch(&room, &watch, &endpoint, &p256dh, &auth).await? {
+                        // Set while listening: no pushes until it leaves.
+                        state.rooms.lock().listen(conn, &room, Some(watch));
+                    } else {
                         send(RoomEvent::Error {
                             room: None,
                             request: None,
@@ -1693,6 +1709,7 @@ async fn handle_inner(
         RoomRequest::Unwatch { room, watch } => {
             if open(&room) {
                 db.unwatch(&room, &watch).await?;
+                state.rooms.lock().listen(conn, &room, None);
             }
         }
         RoomRequest::Nudge { room, data, admin } => {

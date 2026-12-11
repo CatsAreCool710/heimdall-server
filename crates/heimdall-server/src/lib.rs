@@ -1140,7 +1140,13 @@ async fn handle_inner(
             endpoint,
             p256dh,
             auth,
-        } => send(push_subscribe(state, device_token, &endpoint, &p256dh, &auth).await),
+        } => {
+            if let Some(problem) =
+                push_subscribe(state, device_token, &endpoint, &p256dh, &auth).await
+            {
+                send(problem);
+            }
+        }
         ClientMessage::PushUnsubscribe => {
             if let Some(id) = device_token {
                 db.remove_push(id).await?;
@@ -1489,9 +1495,11 @@ async fn push_subscribe(
     endpoint: &str,
     p256dh: &str,
     auth: &str,
-) -> ServerMessage {
-    let error = |message: &str| ServerMessage::Error {
-        message: message.to_string(),
+) -> Option<ServerMessage> {
+    let error = |message: &str| {
+        Some(ServerMessage::Error {
+            message: message.to_string(),
+        })
     };
     let Some(push) = &state.push else {
         return error("this server does not send push notifications");
@@ -1503,10 +1511,10 @@ async fn push_subscribe(
         Ok(keys) => keys,
         Err(problem) => return error(&problem),
     };
+    // Nothing to say when it worked: a phone sends this each time it
+    // starts, often woken in the background.
     match state.db.set_push(token_id, endpoint, &p256dh, &auth).await {
-        Ok(()) => ServerMessage::Notice {
-            message: "Push notifications are on for this device.".into(),
-        },
+        Ok(()) => None,
         Err(e) => {
             tracing::error!("storing a push subscription: {e:#}");
             error("server error")
