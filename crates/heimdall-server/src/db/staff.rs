@@ -187,7 +187,7 @@ impl Db {
     pub async fn block_name(&self, name: &str) -> anyhow::Result<Result<bool, String>> {
         let name = match heimdall_proto::validate_channel_name(name) {
             Ok(name) => name,
-            Err(e) => return Ok(Err(format!("bad channel name: {e}"))),
+            Err(e) => return Ok(Err(format!("Invalid channel name: {e}."))),
         };
         let done =
             sqlx::query("INSERT OR IGNORE INTO blocked_names (name_key, name) VALUES (?, ?)")

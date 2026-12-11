@@ -468,7 +468,7 @@ impl Rooms {
             .and_then(|l| l.talker.as_ref())
             .map(|t| t.0);
         if let Some(talker) = talker {
-            self.talk_end(talker, Some("the channel moved"));
+            self.talk_end(talker, Some("the channel changed its key"));
         }
         let Some(live) = self.rooms.get_mut(room) else {
             return;
@@ -659,7 +659,7 @@ impl Rooms {
                 &RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "open the room first".into(),
+                    message: "Open the conversation first.".into(),
                 },
             );
             return None;
@@ -677,7 +677,7 @@ impl Rooms {
                     &RoomEvent::Error {
                         room: None,
                         request: None,
-                        message: "you are already talking somewhere else".into(),
+                        message: "You are already talking in another conversation.".into(),
                     },
                 );
             }
@@ -689,7 +689,8 @@ impl Rooms {
                 &RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "your last turn ran out of time; wait a moment".into(),
+                    message: "You reached the talk time limit. Wait a moment before talking again."
+                        .into(),
                 },
             );
             return None;
@@ -707,12 +708,12 @@ impl Rooms {
                     &RoomEvent::Error {
                         room: Some(room.to_string()),
                         request: Some("talk_start".into()),
-                        message: "someone above you on this channel's staff is talking".into(),
+                        message: "Someone with a higher role in this channel is talking.".into(),
                     },
                 );
                 return None;
             }
-            self.talk_end(holder, Some("one of the channel's staff took over"));
+            self.talk_end(holder, Some("channel staff interrupted you"));
         }
         let live = self.rooms.get_mut(room)?;
         if let Some((_, _, holder_note)) = &live.talker {
@@ -843,7 +844,7 @@ impl Rooms {
             .map(|(id, _)| *id)
             .collect();
         for conn in expired {
-            self.talk_end(conn, Some("time limit reached"));
+            self.talk_end(conn, Some("talk time limit reached"));
             if let Some(c) = self.conns.get_mut(&conn) {
                 c.cut_at = Some(Instant::now());
             }
@@ -979,7 +980,7 @@ async fn handle_inner(
     if let Some((room, group)) = refused_if_moved(&request)
         && state.rooms.lock().is_moved(room)
     {
-        let reason = "the channel moved away from this room";
+        let reason = "The channel moved. Open it again.";
         if group {
             reject(state, conn, room.to_string(), reason);
         } else {
@@ -1057,7 +1058,7 @@ async fn handle_inner(
                     return Ok(send(RoomEvent::Error {
                         room: None,
                         request: None,
-                        message: format!("bad channel name: {e}"),
+                        message: format!("Invalid channel name: {e}."),
                     }));
                 }
             };
@@ -1071,7 +1072,7 @@ async fn handle_inner(
                     return Ok(send(RoomEvent::Error {
                         room: None,
                         request: None,
-                        message: "rules need admins to sign them".into(),
+                        message: "Channel rules must be signed by an owner or admin.".into(),
                     }));
                 }
                 None => None,
@@ -1081,7 +1082,8 @@ async fn handle_inner(
                         return Ok(send(RoomEvent::Error {
                             room: None,
                             request: None,
-                            message: "that is not a first roster of admins, or first rules, for this channel".into(),
+                            message: "Those are not this channel's first staff list or rules."
+                                .into(),
                         }));
                     }
                 },
@@ -1140,16 +1142,14 @@ async fn handle_inner(
                 return Ok(send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message:
-                        "that is not a first roster of admins, or first rules, for this channel"
-                            .into(),
+                    message: "Those are not this channel's first staff list or rules.".into(),
                 }));
             };
             if !valid_room(&room) {
                 return Ok(send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "not a room id".into(),
+                    message: "Invalid conversation ID.".into(),
                 }));
             }
             let role = who.role(state).await?;
@@ -1171,7 +1171,7 @@ async fn handle_inner(
                 Ok(false) => send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "that room is already in use".into(),
+                    message: "That conversation already exists.".into(),
                 }),
                 Err(message) => send(RoomEvent::Error {
                     room: None,
@@ -1190,21 +1190,21 @@ async fn handle_inner(
                 return Ok(send(RoomEvent::Error {
                     room: Some(room.clone()),
                     request: Some("set_welcome".into()),
-                    message: "open the room first".into(),
+                    message: "Open the conversation first.".into(),
                 }));
             }
             if data.len() > MAX_SEALED_WELCOME {
                 return Ok(send(RoomEvent::Error {
                     room: Some(room.clone()),
                     request: Some("set_welcome".into()),
-                    message: "that welcome message is too long".into(),
+                    message: "That welcome message is too long.".into(),
                 }));
             }
             if !state.throttle.edit(user_id) {
                 return Ok(send(RoomEvent::Error {
                     room: Some(room.clone()),
                     request: Some("set_welcome".into()),
-                    message: "too many welcome messages; wait a minute".into(),
+                    message: "Too many welcome message changes. Wait a minute.".into(),
                 }));
             }
             let _writing = state.room_locks.lock(&room).await;
@@ -1212,7 +1212,7 @@ async fn handle_inner(
                 return Ok(send(RoomEvent::Error {
                     room: Some(room.clone()),
                     request: Some("set_welcome".into()),
-                    message: "only a channel has a welcome message".into(),
+                    message: "Only channels have a welcome message.".into(),
                 }));
             };
             // The admins' signed rules pin the message by its hash; with
@@ -1225,14 +1225,14 @@ async fn handle_inner(
                 return Ok(send(RoomEvent::Error {
                     room: Some(room.clone()),
                     request: Some("set_welcome".into()),
-                    message: "this channel's rules have no welcome message".into(),
+                    message: "This channel's rules have no welcome message.".into(),
                 }));
             }
             if db.room(&room).await?.map(|(_, e, _)| e) != Some(epoch) {
                 return Ok(send(RoomEvent::Error {
                     room: Some(room.clone()),
                     request: Some("set_welcome".into()),
-                    message: "the group has moved on".into(),
+                    message: "This conversation changed while you were sending. Try again.".into(),
                 }));
             }
             // Members seal the message again for each new epoch, as the
@@ -1272,7 +1272,7 @@ async fn handle_inner(
                 send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "that note is too large".into(),
+                    message: "That request is too large.".into(),
                 });
                 return Ok(());
             }
@@ -1292,7 +1292,7 @@ async fn handle_inner(
                 return Ok(send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: format!("too many notes for {}; wait a minute", to.trim()),
+                    message: format!("Too many requests to {}. Wait a minute.", to.trim()),
                 }));
             }
             match db.deliver(&name, &data).await? {
@@ -1308,7 +1308,7 @@ async fn handle_inner(
                 None => send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: format!("could not leave a note for {}", to.trim()),
+                    message: format!("Could not send that to {}.", to.trim()),
                 }),
             }
         }
@@ -1322,7 +1322,7 @@ async fn handle_inner(
                 send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "not a room id".into(),
+                    message: "Invalid conversation ID.".into(),
                 });
                 return Ok(());
             }
@@ -1330,7 +1330,7 @@ async fn handle_inner(
                 send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "that push watch is too long".into(),
+                    message: "That notification subscription is too long.".into(),
                 });
                 return Ok(());
             }
@@ -1342,7 +1342,7 @@ async fn handle_inner(
                 send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "that proof does not open the room".into(),
+                    message: "You do not have access to that conversation.".into(),
                 });
                 return Ok(());
             }
@@ -1371,7 +1371,7 @@ async fn handle_inner(
                 };
                 if db.removed_from(&room, user_id).await? {
                     return Ok(send(refuse(
-                        "The server's moderators keep you out of this channel.",
+                        "Server staff have blocked you from this channel.",
                     )));
                 }
                 // Server staff count as members like anyone.
@@ -1405,7 +1405,7 @@ async fn handle_inner(
                 return Ok(send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "too many rooms open".into(),
+                    message: "Too many conversations open.".into(),
                 }));
             };
             if is_channel {
@@ -1448,7 +1448,7 @@ async fn handle_inner(
                 send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "open the room first".into(),
+                    message: "Open the conversation first.".into(),
                 });
                 return Ok(());
             }
@@ -1457,7 +1457,7 @@ async fn handle_inner(
                 send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "that room cannot be closed".into(),
+                    message: "That conversation cannot be closed.".into(),
                 });
                 return Ok(());
             }
@@ -1465,7 +1465,7 @@ async fn handle_inner(
         }
         RoomRequest::Fetch { room, from_epoch } => {
             if !open(&room) {
-                reject(state, conn, room, "open the room first");
+                reject(state, conn, room, "Open the conversation first.");
                 return Ok(());
             }
             let Some((_, epoch, info)) = db.room(&room).await? else {
@@ -1508,22 +1508,32 @@ async fn handle_inner(
             closable,
         } => {
             if !open(&room) {
-                reject(state, conn, room, "open the room first");
+                reject(state, conn, room, "Open the conversation first.");
                 return Ok(());
             }
             if group_info.len() > MAX_GROUP_MESSAGE {
-                reject(state, conn, room, "the GroupInfo is too large");
+                reject(
+                    state,
+                    conn,
+                    room,
+                    "Something went wrong (the GroupInfo is too large). Try again.",
+                );
                 return Ok(());
             }
             // A channel's room must not be deletable: whoever made it
             // could otherwise wipe it for everyone.
             if closable && is_channel_room(db, &room).await? {
-                reject(state, conn, room, "a channel's room cannot be closable");
+                reject(
+                    state,
+                    conn,
+                    room,
+                    "Something went wrong (a channel's room cannot be closable). Try again.",
+                );
                 return Ok(());
             }
             // The auth key it was opened with was checked against the proof.
             let Some(auth_key) = state.rooms.lock().pending_key(conn, &room) else {
-                reject(state, conn, room, "open the room again");
+                reject(state, conn, room, "Open the conversation again.");
                 return Ok(());
             };
             match db
@@ -1531,7 +1541,7 @@ async fn handle_inner(
                 .await?
             {
                 Ok(true) => send(RoomEvent::Accepted { room, epoch: 0 }),
-                Ok(false) => reject(state, conn, room, "someone else started it first"),
+                Ok(false) => reject(state, conn, room, "Someone else started it first."),
                 Err(message) => reject(state, conn, room, &message),
             }
         }
@@ -1542,23 +1552,23 @@ async fn handle_inner(
             group_info,
         } => {
             if !open(&room) {
-                reject(state, conn, room, "open the room first");
+                reject(state, conn, room, "Open the conversation first.");
                 return Ok(());
             }
             if commit.len() > MAX_GROUP_MESSAGE || group_info.len() > MAX_GROUP_MESSAGE {
-                reject(state, conn, room, "the commit is too large");
+                reject(
+                    state,
+                    conn,
+                    room,
+                    "Something went wrong (the commit is too large). Try again.",
+                );
                 return Ok(());
             }
             // Each commit goes to everyone in the room and is kept for a
             // while: one account may not make them faster than devices
             // joining and tidying ever need to.
             if !state.throttle.commit(user_id) {
-                reject(
-                    state,
-                    conn,
-                    room,
-                    "too many changes to the group; wait a minute",
-                );
+                reject(state, conn, room, "Too many member changes. Wait a minute.");
                 return Ok(());
             }
             match db.commit_room(&room, epoch, &commit, &group_info).await? {
@@ -1574,7 +1584,12 @@ async fn handle_inner(
                     );
                     rooms.committed(conn, &room, epoch, commit);
                 }
-                None => reject(state, conn, room, "the group has moved on"),
+                None => reject(
+                    state,
+                    conn,
+                    room,
+                    "This conversation changed while you were sending. Try again.",
+                ),
             }
         }
         RoomRequest::Post { room, to, data } => {
@@ -1582,7 +1597,7 @@ async fn handle_inner(
                 send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "that note is too large".into(),
+                    message: "That request is too large.".into(),
                 });
                 return Ok(());
             }
@@ -1601,7 +1616,7 @@ async fn handle_inner(
                 send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "that note is too large".into(),
+                    message: "That request is too large.".into(),
                 });
                 return Ok(());
             }
@@ -1635,7 +1650,7 @@ async fn handle_inner(
                 send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "open the room first".into(),
+                    message: "Open the conversation first.".into(),
                 });
                 return Ok(());
             }
@@ -1645,7 +1660,7 @@ async fn handle_inner(
                 send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "only the channel's staff can do that".into(),
+                    message: "Only channel staff can do that.".into(),
                 });
                 return Ok(());
             };
@@ -1656,7 +1671,7 @@ async fn handle_inner(
                 return Ok(send(RoomEvent::Error {
                     room: Some(room),
                     request: Some("kick".into()),
-                    message: "you cannot put out someone above you on this channel's staff".into(),
+                    message: "You cannot kick someone with a higher role in this channel.".into(),
                 }));
             }
             rooms.kick(&room, sub);
@@ -1666,7 +1681,7 @@ async fn handle_inner(
                 send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "open the room first".into(),
+                    message: "Open the conversation first.".into(),
                 });
                 return Ok(());
             }
@@ -1674,7 +1689,7 @@ async fn handle_inner(
                 send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "those rules are too long".into(),
+                    message: "Those channel settings are too long.".into(),
                 });
                 return Ok(());
             }
@@ -1683,7 +1698,7 @@ async fn handle_inner(
                 send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "this channel has no admins".into(),
+                    message: "This channel has no staff.".into(),
                 });
                 return Ok(());
             };
@@ -1691,7 +1706,7 @@ async fn handle_inner(
                 send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "this channel has no admins".into(),
+                    message: "This channel has no staff.".into(),
                 });
                 return Ok(());
             };
@@ -1725,7 +1740,7 @@ async fn handle_inner(
                 send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "those rules are for another channel".into(),
+                    message: "Those rules are for another channel.".into(),
                 });
                 return Ok(());
             }
@@ -1737,9 +1752,9 @@ async fn handle_inner(
                     room: None,
                     request: None,
                     message: if rules.private {
-                        "this channel is not invite-only".into()
+                        "This channel is not invite-only.".into()
                     } else {
-                        "this channel is invite-only".into()
+                        "This channel is invite-only.".into()
                     },
                 });
                 return Ok(());
@@ -1779,18 +1794,18 @@ async fn handle_inner(
                 message: message.into(),
             };
             if !open(&room) {
-                return Ok(send(err("open the room first")));
+                return Ok(send(err("Open the conversation first.")));
             }
             if policy.policy.len() > MAX_POLICY || roster.roster.len() > MAX_ROSTER {
-                return Ok(send(err("those rules are too long")));
+                return Ok(send(err("Those channel settings are too long.")));
             }
             if !state.throttle.edit(user_id) {
-                return Ok(send(err("too many channel changes; wait a minute")));
+                return Ok(send(err("Too many channel changes. Wait a minute.")));
             }
             let _writing = state.room_locks.lock(&room).await;
             let found = db.channel_by_room(&room).await?;
             let Some((name, Some(mut current))) = found else {
-                return Ok(send(err("this channel has no admins")));
+                return Ok(send(err("This channel has no staff.")));
             };
             let version = policy_version(&current);
             // The next roster in the channel's chain: signed by one of its
@@ -1817,14 +1832,14 @@ async fn handle_inner(
                 .and_then(|a| policy.open(&a.roster.admins, a.roster.index));
             let Some(rules) = rules else {
                 return Ok(send(err(
-                    "those rules are not signed by an admin or owner of the new roster, or they ban someone above their signer",
+                    "Those rules are not signed by an admin or owner in the new staff list, or they ban someone with a higher role than the signer.",
                 )));
             };
             if rules.room != room || rules.private != name.is_none() {
-                return Ok(send(err("those rules are for another channel")));
+                return Ok(send(err("Those rules are for another channel.")));
             }
             if rules.version <= version {
-                return Ok(send(err("those rules are older than the channel's")));
+                return Ok(send(err("Those rules are older than the channel's.")));
             }
             current.policy = Some(policy);
             current.trim();
@@ -1850,7 +1865,7 @@ async fn handle_inner(
                 send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "open the room first".into(),
+                    message: "Open the conversation first.".into(),
                 });
                 return Ok(());
             }
@@ -1858,7 +1873,7 @@ async fn handle_inner(
                 send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "this server does not send push notifications".into(),
+                    message: "This server does not send push notifications.".into(),
                 });
                 return Ok(());
             };
@@ -1866,7 +1881,7 @@ async fn handle_inner(
                 send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "that push watch is too long".into(),
+                    message: "That notification subscription is too long.".into(),
                 });
                 return Ok(());
             }
@@ -1876,7 +1891,7 @@ async fn handle_inner(
                 send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "too many push watches set; try again later".into(),
+                    message: "Too many notification subscriptions. Try again later.".into(),
                 });
                 return Ok(());
             }
@@ -1889,7 +1904,9 @@ async fn handle_inner(
                         send(RoomEvent::Error {
                             room: None,
                             request: None,
-                            message: "that room cannot take more push watches".into(),
+                            message:
+                                "That conversation cannot take more notification subscriptions."
+                                    .into(),
                         });
                     }
                 }
@@ -1911,14 +1928,14 @@ async fn handle_inner(
                 return Ok(send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "open the room first".into(),
+                    message: "Open the conversation first.".into(),
                 }));
             }
             if data.len() > MAX_NOTE {
                 return Ok(send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "that note is too large".into(),
+                    message: "That request is too large.".into(),
                 }));
             }
             // A whole channel only by its admins.
@@ -1932,7 +1949,7 @@ async fn handle_inner(
                     room: None,
                     request: None,
                     message:
-                        "only a channel's staff (its moderators, admins and owners) can nudge it"
+                        "Only channel staff (moderators, admins and owners) can nudge the whole channel."
                             .into(),
                 }));
             }
@@ -1943,7 +1960,7 @@ async fn handle_inner(
                 return Ok(send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "you nudged a moment ago; wait a little".into(),
+                    message: "You just sent a nudge. Wait a few seconds.".into(),
                 }));
             }
             let rooms = state.rooms.lock();
@@ -1966,21 +1983,21 @@ async fn handle_inner(
                 return Ok(send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "open the room first".into(),
+                    message: "Open the conversation first.".into(),
                 }));
             }
             if data.len() > MAX_MESSAGE {
                 return Ok(send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "that message is too long".into(),
+                    message: "That message is too long.".into(),
                 }));
             }
             if !state.throttle.message(user_id) {
                 return Ok(send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "you are sending messages too fast; wait a minute".into(),
+                    message: "You are sending messages too fast. Wait a minute.".into(),
                 }));
             }
             let at = history::now();
@@ -2002,7 +2019,7 @@ async fn handle_inner(
                     return Ok(send(RoomEvent::Error {
                         room: None,
                         request: None,
-                        message: "the channel moved away from this room".into(),
+                        message: "The channel moved. Open it again.".into(),
                     }));
                 };
                 db.prune_room(&room, retention, at).await?;
@@ -2067,14 +2084,14 @@ async fn handle_inner(
                 return Ok(send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "open the room first".into(),
+                    message: "Open the conversation first.".into(),
                 }));
             }
             if !state.throttle.edit(user_id) {
                 return Ok(send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "too many removals; wait a minute".into(),
+                    message: "Too many deletions. Wait a minute.".into(),
                 }));
             }
             let by_admin = admin.is_some_and(|sig| {
@@ -2096,7 +2113,7 @@ async fn handle_inner(
                     return Ok(send(RoomEvent::Error {
                         room: None,
                         request: None,
-                        message: "only its sender or the channel's staff can remove that".into(),
+                        message: "Only the sender or channel staff can delete that message.".into(),
                     }));
                 }
             }
@@ -2128,25 +2145,29 @@ async fn handle_inner(
                 message,
             };
             if !open(&room) {
-                return Ok(send(err("open the room first".into())));
+                return Ok(send(err("Open the conversation first.".into())));
             }
             if data.len() > MAX_MOVE_NOTE {
-                return Ok(send(err("that move note is too large".into())));
+                return Ok(send(err(
+                    "Something went wrong (that move note is too large). Try again.".into(),
+                )));
             }
             if policy.policy.len() > MAX_POLICY {
-                return Ok(send(err("those rules are too long".into())));
+                return Ok(send(err("Those channel settings are too long.".into())));
             }
             // The new room's id is a hash of its auth key, as for Open.
             if auth_key.len() != 32 || room_id(&auth_key) != new_room {
-                return Ok(send(err("that key is not the new room's".into())));
+                return Ok(send(err(
+                    "Something went wrong (that key is not the new room's). Try again.".into(),
+                )));
             }
             // Checked before both rooms are locked: one room twice would
             // wait on itself.
             if new_room == room {
-                return Ok(send(err("that room is already in use".into())));
+                return Ok(send(err("That conversation already exists.".into())));
             }
             if !state.throttle.edit(user_id) {
-                return Ok(send(err("too many channel changes; wait a minute".into())));
+                return Ok(send(err("Too many channel changes. Wait a minute.".into())));
             }
             // Made public, its room must be the one its name gives.
             let name = match name {
@@ -2159,13 +2180,11 @@ async fn handle_inner(
                     {
                         Ok(name) => name,
                         Err(e) => {
-                            return Ok(send(err(format!("bad channel name: {e}"))));
+                            return Ok(send(err(format!("Invalid channel name: {e}."))));
                         }
                     };
                     if heimdall_proto::channel_room_id(&name, &state.config.domain) != new_room {
-                        return Ok(send(err(
-                            "a public channel's room must be the one its name gives".into(),
-                        )));
+                        return Ok(send(err("Something went wrong (a public channel's room must be the one its name gives). Try again.".into())));
                     }
                     Some(name)
                 }
@@ -2180,10 +2199,10 @@ async fn handle_inner(
             let _first = state.room_locks.lock(first).await;
             let _second = state.room_locks.lock(second).await;
             let Some((_, Some(current))) = db.channel_by_room(&room).await? else {
-                return Ok(send(err("this channel has no admins".into())));
+                return Ok(send(err("This channel has no staff.".into())));
             };
             let Some(admins) = current.admins(None) else {
-                return Ok(send(err("this channel has no admins".into())));
+                return Ok(send(err("This channel has no staff.".into())));
             };
             // The rules for the new room, signed by one of the admins:
             // the same admin signs the request and the move itself.
@@ -2192,9 +2211,7 @@ async fn handle_inner(
             };
             let key = policy.by.clone();
             if admins.roster.admin(&key).map(|a| a.level) != Some(Level::Owner) {
-                return Ok(send(err(
-                    "only one of the channel's owners can move it".into()
-                )));
+                return Ok(send(err("Only a channel owner can do that.".into())));
             }
             if !signed_by(
                 &key,
@@ -2203,9 +2220,7 @@ async fn handle_inner(
                 &format!("move {new_room}"),
                 &signature,
             ) {
-                return Ok(send(err(
-                    "only one of the channel's owners can do that".into()
-                )));
+                return Ok(send(err("Only a channel owner can do that.".into())));
             }
             if rules.version != version
                 || !heimdall_proto::keys::verify(
@@ -2214,21 +2229,21 @@ async fn handle_inner(
                     &move_signature,
                 )
             {
-                return Ok(send(err(
-                    "that move is not signed by the admin who signed its rules".into(),
-                )));
+                return Ok(send(err("Something went wrong (that move is not signed by the admin who signed its rules). Try again.".into())));
             }
             if rules.room != new_room {
-                return Ok(send(err("those rules are for another room".into())));
+                return Ok(send(err("Those rules are for another channel.".into())));
             }
             if rules.version <= policy_version(&current) {
-                return Ok(send(err("those rules are older than the channel's".into())));
+                return Ok(send(
+                    err("Those rules are older than the channel's.".into()),
+                ));
             }
             if rules.private != name.is_none() {
                 return Ok(send(err(if rules.private {
-                    "a channel with a name is not invite-only".into()
+                    "A public channel cannot be invite-only.".into()
                 } else {
-                    "a channel with no name is invite-only".into()
+                    "A channel without a public name must be invite-only.".into()
                 })));
             }
             // The chain of rosters goes along: it names the room the
@@ -2282,13 +2297,13 @@ async fn handle_inner(
                 message: message.into(),
             };
             if !open(&room) {
-                return Ok(send(err("open the room first")));
+                return Ok(send(err("Open the conversation first.")));
             }
             if signer_level(state, challenge, &room, "close", &signature) != Some(Level::Owner) {
-                return Ok(send(err("only one of the channel's owners can close it")));
+                return Ok(send(err("Only a channel owner can delete it.")));
             }
             if !close_channel(state, &room).await? {
-                return Ok(send(err("this is not a channel")));
+                return Ok(send(err("This is not a channel.")));
             }
             tracing::info!("a channel was closed by its owner");
         }
@@ -2297,14 +2312,14 @@ async fn handle_inner(
                 return Ok(send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "open the room first".into(),
+                    message: "Open the conversation first.".into(),
                 }));
             }
             if !state.throttle.edit(user_id) {
                 return Ok(send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "too many history changes; wait a minute".into(),
+                    message: "Too many history setting changes. Wait a minute.".into(),
                 }));
             }
             // The same lock as Open, so an Open that read the setting
@@ -2314,7 +2329,7 @@ async fn handle_inner(
                 return Ok(send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "a channel's history is set in its rules, by its admins".into(),
+                    message: "A channel's history setting is part of its rules, set by its owners and admins.".into(),
                 }));
             }
             db.set_room_retention(&room, user_id, retention).await?;
@@ -2345,7 +2360,7 @@ async fn person_window(
         send(RoomEvent::Error {
             room: None,
             request: None,
-            message: "open the room first".into(),
+            message: "Open the conversation first.".into(),
         });
         return Ok(None);
     };
@@ -2353,7 +2368,7 @@ async fn person_window(
         send(RoomEvent::Error {
             room: None,
             request: None,
-            message: "too many history requests; wait a minute".into(),
+            message: "Too many history requests. Wait a minute.".into(),
         });
         return Ok(None);
     }
@@ -2469,15 +2484,15 @@ fn signer_level(
 }
 
 /// What someone is told when the rules they sent do not hold.
-const RULES_REFUSED: &str = "those rules are not signed by one of the channel's admins or owners, or they ban someone above their signer";
+const RULES_REFUSED: &str = "Those rules are not signed by one of the channel's admins or owners, or they ban someone with a higher role than the signer.";
 
 /// Who may make a kind of channel, as said to someone who may not.
 fn makers_refusal(makers: heimdall_proto::ChannelMakers, kind: &str) -> String {
     match makers {
         heimdall_proto::ChannelMakers::Nobody => {
-            format!("Nobody can make {kind} channels on this server.")
+            format!("Nobody can create {kind} channels on this server.")
         }
-        _ => format!("Only the server's staff can make {kind} channels here."),
+        _ => format!("Only server staff can create {kind} channels here."),
     }
 }
 
@@ -2495,12 +2510,12 @@ fn roster_refused(
     }
     let signer = now.admin(&next.by)?;
     match signer.level {
-        Level::Moderator => Some("a channel's moderators cannot change its staff"),
+        Level::Moderator => Some("A channel's moderators cannot change its staff."),
         Level::Admin if !now.may_become(&roster, Level::Admin) => Some(
-            "a channel's admins add, take off or change only its moderators; its owners change the rest",
+            "A channel's admins can only add, remove or change its moderators. Its owners change the rest.",
         ),
         _ if !roster.admins.iter().any(|a| a.level == Level::Owner) => {
-            Some("a channel always keeps at least one owner")
+            Some("A channel must keep at least one owner.")
         }
         _ => None,
     }

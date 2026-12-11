@@ -39,7 +39,7 @@ pub struct FileConfig {
 }
 
 /// How much of conversations' history the server keeps, at most: sealed
-/// text messages and voice turns it cannot open. Conversations and people
+/// text and voice messages it cannot open. Conversations and people
 /// can only lower it. Zero keeps none: the server is live only.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -48,7 +48,7 @@ pub struct HistorySection {
     pub text_per_conversation: u32,
     pub voice_hours: u32,
     pub voice_per_conversation: u32,
-    /// Megabytes all stored voice may take; the oldest turns go first.
+    /// Megabytes all stored voice may take; the oldest voice messages go first.
     pub voice_total_mb: u64,
     /// Megabytes all stored text messages may take; the oldest go first.
     pub text_total_mb: u64,
@@ -347,7 +347,7 @@ pub struct DatabaseSection {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TalkSection {
-    /// Longest a single talk turn may last, in seconds.
+    /// The talk time limit, in seconds.
     #[serde(default = "default_max_seconds")]
     pub max_seconds: u64,
 }
@@ -701,12 +701,12 @@ path = "heimdall.db"
 backup_before_migrate = true
 
 # The server's owners change these from the apps (Admin, Server
-# settings): its name, who may sign up, the longest turn, history,
-# invitations, how long announcements wait and the channel rules. What they set is kept in
+# settings): its name, who can sign up, the talk time limit, history,
+# invites, how long announcements are kept and the channel rules. What they set is kept in
 # the database and wins; until they set one, it is as here.
 
 [talk]
-# Longest a single talk turn may last, in seconds, at most 600.
+# Talk time limit: how long one person can talk at a time, in seconds, at most 600.
 max_seconds = {max}
 
 [push]
@@ -718,7 +718,7 @@ enabled = true
 # contact = "mailto:admin@{domain}"
 
 [history]
-# Text messages and voice turns the server keeps for those who were away.
+# Text and voice messages the server keeps for people who were offline.
 # They are sealed on the devices: the server keeps the bytes for a while
 # but cannot read or play them. These are the most it keeps; channels and
 # people can choose less. Zero keeps none: the server is live only.
@@ -726,23 +726,23 @@ text_days = 30
 text_per_conversation = 10000
 voice_hours = 24
 voice_per_conversation = 50
-# Megabytes all stored voice may take; the oldest turns go first.
+# Megabytes all stored voice may take; the oldest voice messages go first.
 voice_total_mb = 1024
 # Megabytes all stored text messages may take; the oldest go first.
 text_total_mb = 1024
 
 [invites]
-# Server invitations let someone sign up from the apps even when sign-ups
-# are closed or need approval. Admins may always make them; with
-# members = true every account may, one person per invitation.
+# Server invites let someone sign up from the apps even when sign-ups
+# are closed or need approval. Admins can always create them; with
+# members = true every account can, one person per invite.
 members = false
-# Days an invitation lasts unless its maker says otherwise.
+# Days an invite lasts unless its creator says otherwise.
 days = 7
-# Invitations one member may have waiting at once.
+# Unused invites one member can have at once.
 per_member = 5
 
 [announcements]
-# Days an announcement from the admins waits for those not logged in.
+# Days an announcement from the admins is kept for people who are offline.
 keep_days = 7
 
 [channels]

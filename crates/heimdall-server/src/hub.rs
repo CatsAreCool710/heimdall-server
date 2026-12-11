@@ -768,7 +768,7 @@ impl Hub {
             .collect();
         expired
             .into_iter()
-            .filter_map(|conn| self.echo_end(conn, Some("time limit reached")))
+            .filter_map(|conn| self.echo_end(conn, Some("talk time limit reached")))
             .collect()
     }
 }

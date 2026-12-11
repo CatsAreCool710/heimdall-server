@@ -545,7 +545,7 @@ async fn check_sessions(state: &AppState) -> anyhow::Result<()> {
             }
             _ => hub.kick_conn(
                 s.conn,
-                "This login has ended: the account was disabled or deleted, its password changed, or an admin logged it out. Log in again.",
+                "You were logged out: the account was disabled or deleted, its password was changed, or an admin logged you out. Log in again.",
             ),
         }
         }
@@ -871,7 +871,7 @@ pub(crate) async fn run_session(
         Err(_) => {
             let _ = tx.send(Outbound::Text(
                 ServerMessage::Error {
-                    message: "timed out waiting for login".into(),
+                    message: "Login timed out. Try again.".into(),
                 }
                 .to_json(),
             ));
@@ -973,7 +973,7 @@ pub(crate) async fn run_session(
             state.hub.lock().send(
                 conn,
                 &ServerMessage::Error {
-                    message: "slow down".into(),
+                    message: "You are sending too fast. Slow down.".into(),
                 },
             );
             continue;
@@ -1159,7 +1159,7 @@ async fn handle_inner(
     };
     if !first_party && !app_may(&msg) {
         return Ok(send(error(
-            "apps approved through OAuth cannot change this account's keys, devices or saved data; use a Heimdall app you logged in to yourself",
+            "Apps you allowed from the web cannot change your account's keys, devices or saved data. Use a Heimdall app you logged in to yourself.",
         )));
     }
     match msg {
@@ -1170,7 +1170,7 @@ async fn handle_inner(
             // Sealed and signed on the account's devices: the server only
             // keeps it, as it is, within the size limit.
             if data.len() > heimdall_proto::MAX_PROFILE {
-                return Ok(send(error("that profile is too large")));
+                return Ok(send(error("That profile is too large.")));
             }
             db.set_profile(user_id, &data).await?;
             send(ServerMessage::ProfileSaved);
@@ -1180,11 +1180,11 @@ async fn handle_inner(
                 let about = about.trim();
                 if about.is_empty() {
                     return Ok(send(error(
-                        "say what the bot does and who runs it, for the admins",
+                        "Describe what the bot does and who runs it, for the admins.",
                     )));
                 }
                 if about.chars().count() > heimdall_proto::MAX_BOT_ABOUT {
-                    return Ok(send(error("that description is too long")));
+                    return Ok(send(error("That description is too long.")));
                 }
                 db.ask_bot(user_id, about).await?;
             } else {
@@ -1240,7 +1240,7 @@ async fn handle_inner(
             device_list,
         } => {
             if !identity.verify() {
-                return Ok(send(error("those keys do not check out")));
+                return Ok(send(error("Those keys are not valid.")));
             }
             // A certificate and device list that come with the keys are
             // checked against them now and kept with them, in one go.
@@ -1251,19 +1251,21 @@ async fn handle_inner(
                     || !cert.verify(&identity.identity_key))
             {
                 return Ok(send(error(
-                    "that certificate is not for this device, or not signed by these keys",
+                    "Something went wrong (that certificate is not for this device, or not signed by these keys). Try again.",
                 )));
             }
             let list = match &device_list {
                 Some(list) => {
                     if list.list.len() > heimdall_proto::keys::MAX_DEVICE_LIST {
-                        return Ok(send(error("that device list is too large")));
+                        return Ok(send(error("That device list is too large.")));
                     }
                     let Some(opened) = list
                         .open(&identity.identity_key)
                         .filter(|l| l.address == account)
                     else {
-                        return Ok(send(error("that device list is not signed by these keys")));
+                        return Ok(send(error(
+                            "Something went wrong (that device list is not signed by these keys). Try again.",
+                        )));
                     };
                     Some((opened.version, list))
                 }
@@ -1314,17 +1316,19 @@ async fn handle_inner(
         }
         ClientMessage::SetDevice { cert } => {
             let Some(device) = key_device else {
-                return Ok(send(error("log in with a device id first")));
+                return Ok(send(error("Log in on this device first.")));
             };
             let Some(identity) = db.identity(user_id).await? else {
-                return Ok(send(error("publish the account's keys first")));
+                return Ok(send(error(
+                    "Something went wrong (publish the account's keys first). Try again.",
+                )));
             };
             if cert.device != device
                 || cert.address != address_key(name, &state.config.domain)
                 || !cert.verify(&identity.identity_key)
             {
                 return Ok(send(error(
-                    "that certificate is not for this device, or not signed by this account",
+                    "Something went wrong (that certificate is not for this device, or not signed by this account). Try again.",
                 )));
             }
             db.set_device_cert(device, user_id, &cert).await?;
@@ -1335,17 +1339,19 @@ async fn handle_inner(
             // identity key signed it, for this account, and that it is
             // newer than the one it has, so an old list is never put back.
             let Some(identity) = db.identity(user_id).await? else {
-                return Ok(send(error("publish the account's keys first")));
+                return Ok(send(error(
+                    "Something went wrong (publish the account's keys first). Try again.",
+                )));
             };
             if list.list.len() > heimdall_proto::keys::MAX_DEVICE_LIST {
-                return Ok(send(error("that device list is too large")));
+                return Ok(send(error("That device list is too large.")));
             }
             let Some(opened) = list
                 .open(&identity.identity_key)
                 .filter(|l| l.address == address_key(name, &state.config.domain))
             else {
                 return Ok(send(error(
-                    "that device list is not signed by this account",
+                    "Something went wrong (that device list is not signed by this account). Try again.",
                 )));
             };
             // Not newer: another device got there first. Everyone gets
@@ -1360,7 +1366,7 @@ async fn handle_inner(
         ClientMessage::RecoveryPut { data } => {
             // 24 nonce bytes, 32 secret bytes and a 16-byte tag.
             if data.len() > 128 {
-                return Ok(send(error("that recovery copy is too large")));
+                return Ok(send(error("That key backup is too large.")));
             }
             db.set_recovery(user_id, &data).await?;
         }
@@ -1370,7 +1376,7 @@ async fn handle_inner(
         }
         ClientMessage::VaultPut { version, data } => {
             if data.len() > MAX_VAULT {
-                return Ok(send(error("the vault is too large")));
+                return Ok(send(error("Your saved data is too large.")));
             }
             match db.put_vault(user_id, version, &data).await? {
                 Ok(version) => {
@@ -1387,7 +1393,7 @@ async fn handle_inner(
         ClientMessage::InboxAck { id } => db.ack_inbox(user_id, id).await?,
         ClientMessage::LinkStart { message } => {
             if message.len() > 256 {
-                return Ok(send(error("that linking message is too large")));
+                return Ok(send(error("That device link request is too large.")));
             }
             state.hub.lock().link_start(conn, message);
         }
@@ -1397,22 +1403,22 @@ async fn handle_inner(
             match waiting {
                 Some(message) => send(ServerMessage::LinkPending { message }),
                 None => send(error(
-                    "no new device is waiting to be linked; log in on it first",
+                    "No new device is waiting to be linked. Log in on it first.",
                 )),
             }
         }
         ClientMessage::LinkAnswer { message, sealed } => {
             if message.len() > 256 || sealed.len() > 256 {
-                return Ok(send(error("that linking answer is too large")));
+                return Ok(send(error("That device link request is too large.")));
             }
             if !state.hub.lock().link_answer(conn, message, sealed) {
                 send(error(
-                    "the new device is no longer waiting; start again on it",
+                    "The new device is no longer waiting. Start again on it.",
                 ));
             }
         }
         ClientMessage::Admin(_) if !may_admin => send(error(
-            "this app was not given admin rights when you approved it",
+            "This app is not allowed to do admin tasks. Approve it again and allow admin access.",
         )),
         ClientMessage::Admin(request) => match admin::apply(state, user_id, request).await {
             Ok(admin::Answer::Done(message)) => {
@@ -1451,7 +1457,7 @@ async fn handle_inner(
             )
             .await?
             {
-                send(error("that device was already logged out"));
+                send(error("That device was already logged out."));
             }
             // Its certificate went with it.
             send_devices(state, user_id).await?;
@@ -1476,7 +1482,7 @@ async fn handle_inner(
             registration,
         } => {
             let Some(account) = db.account_by_id(user_id).await? else {
-                return Ok(send(error("this account is gone")));
+                return Ok(send(error("This account no longer exists.")));
             };
             // Kept for this connection's next message.
             let key = format!("password change {conn}");
@@ -1500,7 +1506,7 @@ async fn handle_inner(
         }
         ClientMessage::ChangePasswordFinish { login, record } => {
             let Some(account) = db.account_by_id(user_id).await? else {
-                return Ok(send(error("this account is gone")));
+                return Ok(send(error("This account no longer exists.")));
             };
             let this = accounts::ThisConnection { conn, device_token };
             let key = format!("password change {conn}");
@@ -1522,7 +1528,7 @@ async fn handle_inner(
         }
         ClientMessage::Security { request } => {
             let Some(account) = db.account_by_id(user_id).await? else {
-                return Ok(send(error("this account is gone")));
+                return Ok(send(error("This account no longer exists.")));
             };
             match accounts::security(state, addr, &account, request).await? {
                 Ok(events) => events
@@ -1569,7 +1575,7 @@ async fn handle_inner(
                 state
                     .hub
                     .lock()
-                    .kick_device(user_id, id, "This login has ended.");
+                    .kick_device(user_id, id, "You were logged out.");
             }
         }
         ClientMessage::LoginStart { .. }
@@ -1577,7 +1583,7 @@ async fn handle_inner(
         | ClientMessage::LoginCode { .. }
         | ClientMessage::TokenLogin { .. }
         | ClientMessage::SignupStart { .. }
-        | ClientMessage::SignupFinish { .. } => send(error("already logged in")),
+        | ClientMessage::SignupFinish { .. } => send(error("Already logged in.")),
     }
     Ok(())
 }
@@ -1598,30 +1604,30 @@ async fn report(
     let (who, domain) = heimdall_proto::split_address(about);
     if who.is_empty() || domain.is_none_or(|d| heimdall_proto::validate_domain(d).is_err()) {
         return Ok(Err(
-            "say whom the report is about by their full address, as name@domain".into(),
+            "Give the full address of the person you are reporting, as name@domain.".into(),
         ));
     }
     let reason = reason.trim();
     if reason.is_empty() {
-        return Ok(Err("say what happened, for the moderators".into()));
+        return Ok(Err("Describe what happened, for the moderators.".into()));
     }
     let quoted = quoted.as_deref().map(str::trim).filter(|q| !q.is_empty());
     if reason.chars().count() > MAX_REPORT_TEXT
         || quoted.is_some_and(|q| q.chars().count() > MAX_REPORT_TEXT)
     {
         return Ok(Err(format!(
-            "a report and what it quotes can each be at most {MAX_REPORT_TEXT} characters"
+            "A report and what it quotes can each be at most {MAX_REPORT_TEXT} characters."
         )));
     }
     if room
         .as_deref()
         .is_some_and(|r| !heimdall_proto::valid_room(r))
     {
-        return Ok(Err("not a room id".into()));
+        return Ok(Err("Invalid conversation ID.".into()));
     }
     if !state.throttle.report(user_id) {
         return Ok(Err(
-            "you have sent many reports lately; try again later".into()
+            "You have sent many reports recently. Try again later.".into()
         ));
     }
     let channel = match &room {
@@ -1681,10 +1687,10 @@ async fn push_subscribe(
         })
     };
     let Some(push) = &state.push else {
-        return error("this server does not send push notifications");
+        return error("This server does not send push notifications.");
     };
     let Some(token_id) = device_token else {
-        return error("stay logged in on this device to get push notifications");
+        return error("Stay logged in on this device to get push notifications.");
     };
     let (p256dh, auth) = match push.check(endpoint, p256dh, auth) {
         Ok(keys) => keys,
@@ -1744,7 +1750,7 @@ async fn login(
             ..
         } => (*protocol, key_device.clone()),
         _ => {
-            reject("log in first".into());
+            reject("Log in first.".into());
             return None;
         }
     };
@@ -1756,7 +1762,7 @@ async fn login(
     }
     if protocol != PROTOCOL_VERSION {
         reject(format!(
-            "this server speaks protocol version {PROTOCOL_VERSION}, the client speaks {protocol}; update the client"
+            "This server uses protocol version {PROTOCOL_VERSION} and your app uses {protocol}. Update the app or the server."
         ));
         return None;
     }
@@ -1847,7 +1853,10 @@ async fn login(
                 };
                 match found {
                     Some((found, _, _)) if !found.allows("talk") => {
-                        reject("this app was not given the right to talk; approve it again with talk ticked".into());
+                        reject(
+                            "This app is not allowed to talk. Approve it again and allow talking."
+                                .into(),
+                        );
                         return None;
                     }
                     Some((found, device, is_device)) => {
@@ -1875,7 +1884,8 @@ async fn login(
     // Before a token is issued for it: a login that will be refused must
     // not leave one behind. Checked again under the hub's lock below.
     let most = state.config.limits.connections_per_account;
-    let too_many = || format!("this account already has {most} connections; close some first");
+    let too_many =
+        || format!("This account is already connected in {most} places. Log out somewhere first.");
     if state.hub.lock().conns_of_id(account.id).len() >= most {
         reject(too_many());
         return None;
@@ -1989,7 +1999,9 @@ async fn login(
     };
     let refused = match still_valid.await {
         Ok(true) => None,
-        Ok(false) => Some("this login was revoked or the account disabled while logging in"),
+        Ok(false) => Some(
+            "You were logged out while logging in: the login was revoked or the account disabled.",
+        ),
         Err(e) => {
             tracing::error!("checking a login again: {e:#}");
             Some("server error")
@@ -2051,7 +2063,7 @@ async fn login(
         drop_new_token().await;
         reject(
             refused
-                .unwrap_or("this login was ended while logging in")
+                .unwrap_or("The login ended while logging in. Try again.")
                 .into(),
         );
         return None;
@@ -2098,7 +2110,7 @@ async fn login(
                     hub.send(
                         conn,
                         &ServerMessage::Notice {
-                            message: "Sign-ups are waiting for approval.".into(),
+                            message: "Sign-up requests are waiting for approval.".into(),
                         },
                     );
                 }

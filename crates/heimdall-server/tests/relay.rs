@@ -528,13 +528,13 @@ async fn guessing_a_name_locks_one_address_and_slows_the_rest() {
         assert_eq!(answer, "LoginChallenge");
     }
     let answer = login_from(&server, "192.0.2.1", "Kim", PASSWORD).await;
-    assert!(answer.contains("too many"), "{answer}");
+    assert!(answer.contains("Too many"), "{answer}");
     // Guesses from many addresses only slow the name down...
     let mut n = 2;
     loop {
         let answer = login_from(&server, &format!("192.0.2.{n}"), "Kim", "wrong password").await;
         if answer != "LoginChallenge" {
-            assert!(answer.contains("too many attempts"), "{answer}");
+            assert!(answer.contains("Too many attempts"), "{answer}");
             break;
         }
         n += 1;
@@ -579,7 +579,7 @@ async fn a_login_begun_before_logging_out_everywhere_does_not_finish() {
     send(&mut ws, ClientMessage::LoginFinish { finalization }).await;
     match recv(&mut ws).await {
         ServerMessage::Error { message } => {
-            assert!(message.contains("start again"), "{message}")
+            assert!(message.contains("Start again"), "{message}")
         }
         other => panic!("logged in after all: {other:?}"),
     }
@@ -593,7 +593,7 @@ async fn x_real_ip_is_believed_only_from_a_trusted_proxy() {
     let mut refused = false;
     for n in 0..20 {
         let answer = login_from(&server, &format!("192.0.2.{n}"), "Kim", "wrong password").await;
-        if answer.contains("too many") {
+        if answer.contains("Too many") {
             refused = true;
             break;
         }
@@ -712,11 +712,11 @@ async fn login_rules() {
 
     assert!(is_error(
         attempt("Kim", "wrong password", PROTOCOL_VERSION).await,
-        "wrong username or password"
+        "Wrong address or password."
     ));
     assert!(is_error(
         attempt("Nobody", PASSWORD, PROTOCOL_VERSION).await,
-        "wrong username or password"
+        "Wrong address or password."
     ));
     assert!(is_error(
         attempt("Kim", PASSWORD, PROTOCOL_VERSION + 1).await,
@@ -783,7 +783,7 @@ async fn the_connection_limit_holds_under_simultaneous_logins() {
         match reply {
             ServerMessage::Welcome { .. } => welcomed += 1,
             ServerMessage::Error { message } => {
-                assert!(message.contains("connections"), "{message}")
+                assert!(message.contains("connected in"), "{message}")
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -992,7 +992,7 @@ async fn only_admins_administer() {
     )
     .await;
     assert!(
-        matches!(recv_event(&mut sam).await, ServerMessage::Error { message } if message.contains("only the server's staff"))
+        matches!(recv_event(&mut sam).await, ServerMessage::Error { message } if message.contains("Only server staff"))
     );
     assert_eq!(server.db.signup_mode().await.unwrap(), SignupMode::Closed);
 
@@ -1009,7 +1009,7 @@ async fn only_admins_administer() {
     server.db.set_admin("Kim", false).await.unwrap();
     send(&mut kim, ClientMessage::Admin(AdminRequest::State)).await;
     assert!(
-        matches!(recv_event(&mut kim).await, ServerMessage::Error { message } if message.contains("only the server's staff"))
+        matches!(recv_event(&mut kim).await, ServerMessage::Error { message } if message.contains("Only server staff"))
     );
 }
 
@@ -1053,7 +1053,7 @@ async fn owners_run_the_server_and_choose_its_admins() {
         AdminRequest::CancelRestart,
     ] {
         send(&mut sam, ClientMessage::Admin(request)).await;
-        admin_refused(&mut sam, "only the server's owners").await;
+        admin_refused(&mut sam, "Only server owners").await;
     }
     // Nor disable an owner.
     send(
@@ -1061,7 +1061,7 @@ async fn owners_run_the_server_and_choose_its_admins() {
         ClientMessage::Admin(AdminRequest::Disable { name: "Kim".into() }),
     )
     .await;
-    admin_refused(&mut sam, "owns the server").await;
+    admin_refused(&mut sam, "is a server owner").await;
 
     // Over ten minutes is refused.
     send(
@@ -1185,7 +1185,7 @@ async fn owners_run_the_server_and_choose_its_admins() {
         }),
     )
     .await;
-    admin_refused(&mut kim.ws, "owns the server").await;
+    admin_refused(&mut kim.ws, "is a server owner").await;
 }
 
 #[tokio::test]
@@ -1217,7 +1217,7 @@ async fn a_channel_starts_with_first_rules_only_its_admin_signed() {
         )
         .await;
         assert!(
-            matches!(recv_room(&mut kim.ws).await, RoomEvent::Error { message, .. } if message.contains("first rules"))
+            matches!(recv_room(&mut kim.ws).await, RoomEvent::Error { message, .. } if message.contains("first staff list or rules"))
         );
     }
     send_room(
@@ -1401,7 +1401,7 @@ async fn identities_and_signed_devices_are_published() {
     )
     .await;
     assert!(
-        matches!(recv(&mut pc).await, ServerMessage::Error { message } if message.contains("check out"))
+        matches!(recv(&mut pc).await, ServerMessage::Error { message } if message.contains("are not valid"))
     );
 
     send(
@@ -1838,7 +1838,7 @@ async fn new_devices_are_linked_by_one_the_account_has() {
     // Nothing waits yet.
     send(&mut pc, ClientMessage::LinkFetch).await;
     assert!(
-        matches!(recv(&mut pc).await, ServerMessage::Error { message } if message.contains("no new device"))
+        matches!(recv(&mut pc).await, ServerMessage::Error { message } if message.contains("No new device"))
     );
 
     // The phone shows a code and waits; the PC hears so.
@@ -1989,7 +1989,7 @@ async fn notes_for_one_account_are_rate_limited() {
                 request: None,
                 message,
             } => {
-                assert!(message.contains("too many notes"), "{message}");
+                assert!(message.contains("Too many requests"), "{message}");
                 break;
             }
             other => panic!("unexpected {other:?}"),
@@ -2103,7 +2103,7 @@ async fn rooms_open_only_with_their_key() {
     }
     send_room(&mut kim.ws, stolen).await;
     assert!(
-        matches!(recv_room(&mut kim.ws).await, RoomEvent::Error { room: None, request: None, message } if message.contains("proof"))
+        matches!(recv_room(&mut kim.ws).await, RoomEvent::Error { room: None, request: None, message } if message.contains("do not have access"))
     );
     let other = RoomKey::random();
     let squat = RoomRequest::Open {
@@ -2316,7 +2316,7 @@ async fn commits_are_rate_limited_per_account() {
         }
         assert!(epoch <= 64, "no limit");
     };
-    assert!(limited.contains("too many"), "{limited}");
+    assert!(limited.contains("Too many"), "{limited}");
     assert_eq!(epoch, 30, "a minute's worth got in");
 }
 
@@ -2718,7 +2718,7 @@ async fn long_turns_are_cut_off() {
     let ended = RoomEvent::TalkEnded {
         room: key.id(),
         stream,
-        reason: Some("time limit reached".into()),
+        reason: Some("talk time limit reached".into()),
     };
     // Both the talker and the listener are told.
     assert_eq!(recv_room(&mut kim.ws).await, ended);
@@ -2866,7 +2866,7 @@ async fn a_planned_restart_is_told_to_everyone_and_can_be_called_off() {
     .await;
     loop {
         if let ServerMessage::Error { message } = recv_event(&mut sam).await {
-            assert!(message.contains("only the server's staff"), "{message}");
+            assert!(message.contains("Only server staff"), "{message}");
             break;
         }
     }
@@ -2920,7 +2920,7 @@ async fn a_planned_restart_is_told_to_everyone_and_can_be_called_off() {
     send(&mut kim, ClientMessage::Admin(AdminRequest::CancelRestart)).await;
     loop {
         if let ServerMessage::Error { message } = recv_event(&mut kim).await {
-            assert!(message.contains("no restart"), "{message}");
+            assert!(message.contains("No restart"), "{message}");
             break;
         }
     }
@@ -3142,7 +3142,7 @@ async fn only_the_channel_admins_moderate() {
     )
     .await;
     assert!(
-        matches!(recv_room(&mut sam.ws).await, RoomEvent::Error { room: None, request: None, message } if message.contains("only the channel's staff"))
+        matches!(recv_room(&mut sam.ws).await, RoomEvent::Error { room: None, request: None, message } if message.contains("Only channel staff"))
     );
     let rules = |version| Policy {
         room: room.clone(),
@@ -3584,7 +3584,7 @@ async fn sleeping_devices_get_encrypted_push() {
     )
     .await;
     assert!(
-        matches!(recv_event(&mut sam.ws).await, ServerMessage::Error { message } if message.contains("stay logged in"))
+        matches!(recv_event(&mut sam.ws).await, ServerMessage::Error { message } if message.contains("Stay logged in"))
     );
 
     // While the phone listens, talk in its room wakes nobody.
@@ -3949,7 +3949,7 @@ async fn nudges_reach_contacts_and_channels_only_from_admins() {
     )
     .await;
     assert!(
-        matches!(recv_room(&mut kim.ws).await, RoomEvent::Error { room: None, request: None, message } if message.contains("wait"))
+        matches!(recv_room(&mut kim.ws).await, RoomEvent::Error { room: None, request: None, message } if message.contains("Wait"))
     );
     quiet(&mut sam.ws).await;
 
@@ -4360,16 +4360,16 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
     // made one; nor can a room id that is not one, or with a first roster
     // made for another room.
     for (room, roster, says) in [
-        (contact.id(), admin.first(&contact.id()), "in use"),
+        (contact.id(), admin.first(&contact.id()), "already exists"),
         (
             "not a room".to_string(),
             admin.first("not a room"),
-            "not a room id",
+            "Invalid conversation ID",
         ),
         (
             RoomKey::random().id(),
             admin.first(&contact.id()),
-            "not a first roster",
+            "first staff list or rules",
         ),
     ] {
         send_room(
@@ -4395,7 +4395,7 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
         },
     )
     .await;
-    error_saying(&mut sam.ws, "in use").await;
+    error_saying(&mut sam.ws, "already exists").await;
 
     // Kept as a channel with no name, listed nowhere.
     let (name, state) = server.db.channel_by_room(&room).await.unwrap().unwrap();
@@ -4626,9 +4626,9 @@ async fn channel_welcome_messages_are_kept_sealed() {
         },
     )
     .await;
-    error_saying(&mut kim.ws, "only a channel").await;
+    error_saying(&mut kim.ws, "Only channels").await;
     send_room(&mut kim.ws, welcome(0, b"hi", None)).await;
-    error_saying(&mut kim.ws, "open the room").await;
+    error_saying(&mut kim.ws, "Open the conversation").await;
 
     private_channel(&mut kim, &channel, &admin).await;
     kim.open(&channel).await;
@@ -4678,7 +4678,7 @@ async fn channel_welcome_messages_are_kept_sealed() {
     }
     // Not the room's epoch: refused.
     send_room(&mut kim.ws, welcome(3, b"ahead", None)).await;
-    error_saying(&mut kim.ws, "moved on").await;
+    error_saying(&mut kim.ws, "changed while you were sending").await;
     send_room(
         &mut kim.ws,
         welcome(0, &vec![0; heimdall_proto::MAX_SEALED_WELCOME + 1], None),
@@ -4718,7 +4718,7 @@ async fn channel_welcome_messages_are_kept_sealed() {
     ));
     recv_room(&mut sam.ws).await; // the commit
     send_room(&mut sam.ws, welcome(0, b"stale", None)).await;
-    error_saying(&mut sam.ws, "moved on").await;
+    error_saying(&mut sam.ws, "changed while you were sending").await;
     send_room(&mut sam.ws, welcome(1, b"sealed 1", None)).await;
     assert!(matches!(
         recv_room(&mut kim.ws).await,
@@ -4899,11 +4899,11 @@ async fn channels_move_to_a_new_key() {
                     *signature = admin.sign_action(&kim.challenge, &room, "move elsewhere");
                 }
             }),
-            "only one of the channel's owners",
+            "Only a channel owner",
         ),
         (
             move_request(&kim.challenge, &admin, &room, &new, None, 1, 0, b"x"),
-            "moved on",
+            "changed while you were sending",
         ),
         (
             tweak(&|r| {
@@ -4940,7 +4940,7 @@ async fn channels_move_to_a_new_key() {
                     });
                 }
             }),
-            "another room",
+            "another channel",
         ),
         (
             tweak(&|r| {
@@ -4974,7 +4974,7 @@ async fn channels_move_to_a_new_key() {
         ),
         (
             move_request(&kim.challenge, &admin, &room, &contact, None, 1, 1, b"x"),
-            "in use",
+            "already exists",
         ),
         (
             move_request(
@@ -4992,7 +4992,7 @@ async fn channels_move_to_a_new_key() {
     ];
     // Not to the room it is in, whose key Kim has.
     let same = move_request(&kim.challenge, &admin, &room, &channel, None, 1, 1, b"x");
-    for (request, says) in refusals.into_iter().chain([(same, "in use")]) {
+    for (request, says) in refusals.into_iter().chain([(same, "already exists")]) {
         send_room(&mut kim.ws, request).await;
         refused(&mut kim.ws, &room, "move_channel", says).await;
     }
@@ -5170,7 +5170,7 @@ async fn channels_move_between_public_and_invite_only() {
     assert_eq!(server.db.count_private_channels().await.unwrap(), 1);
     // Nobody can take the name while its old room says where it went.
     send_room(&mut sam.ws, create("Hiking", &ChannelAdmin::generate())).await;
-    error_saying(&mut sam.ws, "moved away").await;
+    error_saying(&mut sam.ws, "made invite-only recently").await;
 
     open_channel(&mut kim, &private).await;
     start_group(&mut kim, &private).await;
@@ -5192,7 +5192,7 @@ async fn channels_move_between_public_and_invite_only() {
                 0,
                 b"x",
             ),
-            "in use",
+            "already exists",
         ),
         (
             move_request(
@@ -5257,7 +5257,7 @@ async fn channels_move_between_public_and_invite_only() {
         b"x",
     );
     send_room(&mut kim.ws, request).await;
-    error_saying(&mut kim.ws, "moved away").await;
+    error_saying(&mut kim.ws, "made invite-only recently").await;
 
     // Back to its own name: its old room there is forgotten, and those
     // still in it open it again as the channel's.
@@ -5440,7 +5440,7 @@ async fn invitations_let_people_in_once_until_they_expire() {
     );
     let (_, reply) = first_reply(&server.url, signup("Max", PASSWORD, Some(&code))).await;
     assert!(
-        matches!(&reply, ServerMessage::Error { message } if message.contains("invitation is not valid")),
+        matches!(&reply, ServerMessage::Error { message } if message.contains("invite is not valid")),
         "{reply:?}"
     );
     assert!(server.db.find_user("Max").await.unwrap().is_none());
@@ -5576,7 +5576,7 @@ async fn members_invite_only_if_the_server_lets_them() {
     ));
     let reply = invite(&mut sam, one()).await;
     assert!(
-        matches!(&reply, ServerMessage::Error { message } if message.contains("withdraw")),
+        matches!(&reply, ServerMessage::Error { message } if message.contains("Revoke")),
         "{reply:?}"
     );
 
@@ -5629,7 +5629,7 @@ async fn members_invite_only_if_the_server_lets_them() {
         .await
         .unwrap();
     assert!(
-        text.contains("made by the command line") && text.contains("made by Kim"),
+        text.contains("created by the command line") && text.contains("created by Kim"),
         "{text}"
     );
     assert!(
@@ -5713,7 +5713,7 @@ async fn changing_the_password_keeps_this_device_and_logs_out_the_others() {
     }
     change(&mut here, "wrong password", "a new password").await;
     assert!(
-        matches!(recv_event(&mut here).await, ServerMessage::Error { message } if message.contains("not right"))
+        matches!(recv_event(&mut here).await, ServerMessage::Error { message } if message.contains("password is wrong"))
     );
     // The last step alone, with nothing started, is refused.
     send(
@@ -5725,7 +5725,7 @@ async fn changing_the_password_keeps_this_device_and_logs_out_the_others() {
     )
     .await;
     assert!(
-        matches!(recv_event(&mut here).await, ServerMessage::Error { message } if message.contains("start again"))
+        matches!(recv_event(&mut here).await, ServerMessage::Error { message } if message.contains("Start again"))
     );
 
     change(&mut here, PASSWORD, "a new password").await;
@@ -6099,7 +6099,7 @@ async fn each_server_role_may_do_what_it_needs_and_no_more() {
     admin_says_no(
         &mut sam,
         AdminRequest::DismissReport { id: 99 },
-        "gone already",
+        "already dismissed",
     )
     .await;
     // ...but does not manage accounts, block names or announce.
@@ -6110,7 +6110,7 @@ async fn each_server_role_may_do_what_it_needs_and_no_more() {
         },
         AdminRequest::Announce { text: "hi".into() },
     ] {
-        admin_says_no(&mut sam, request, "only the server's admins and owners").await;
+        admin_says_no(&mut sam, request, "Only server admins and owners").await;
     }
     admin_done(&mut sam, AdminRequest::CloseChannel { room: club.id() }).await;
     assert_eq!(
@@ -6144,7 +6144,7 @@ async fn each_server_role_may_do_what_it_needs_and_no_more() {
             role: None,
         },
     ] {
-        admin_says_no(&mut ana, request, "only the server's owners").await;
+        admin_says_no(&mut ana, request, "Only server owners").await;
     }
 
     // The owner makes the moderator an admin, and back: their apps hear
@@ -6186,7 +6186,7 @@ async fn each_server_role_may_do_what_it_needs_and_no_more() {
             name: "Ana".into(),
             role: Some(ServerRole::Owner),
         },
-        "owners are made on the server itself",
+        "Owners can only be made from the server's command line",
     )
     .await;
     admin_says_no(
@@ -6195,10 +6195,10 @@ async fn each_server_role_may_do_what_it_needs_and_no_more() {
             name: "Kim".into(),
             role: Some(ServerRole::Moderator),
         },
-        "owns the server",
+        "is a server owner",
     )
     .await;
-    admin_says_no(&mut sam, AdminRequest::Channels, "only the server's staff").await;
+    admin_says_no(&mut sam, AdminRequest::Channels, "Only server staff").await;
 }
 
 #[tokio::test]
@@ -6249,7 +6249,7 @@ async fn nobody_on_a_channels_staff_acts_on_someone_above_them() {
         signature: by.sign_action(challenge, &room, &format!("kick {sub}")),
     };
     send_room(&mut sam.ws, kick(&sam_key, &sam.challenge, kim_sub)).await;
-    room_error(&mut sam.ws, "above you").await;
+    room_error(&mut sam.ws, "higher role").await;
     send_room(&mut sam.ws, kick(&sam_key, &sam.challenge, bo_sub)).await;
     assert_eq!(
         next_room_news(&mut bo.ws).await,
@@ -6267,7 +6267,7 @@ async fn nobody_on_a_channels_staff_acts_on_someone_above_them() {
         owner: None,
     };
     send_room(&mut sam.ws, take_over(&sam_key, &sam.challenge)).await;
-    room_error(&mut sam.ws, "above you").await;
+    room_error(&mut sam.ws, "higher role").await;
     send_room(&mut kim.ws, RoomRequest::TalkEnd).await;
     wait_room(&mut sam.ws, |e| matches!(e, RoomEvent::TalkEnded { .. })).await;
     drain(&mut sam.ws).await;
@@ -6307,7 +6307,7 @@ async fn nobody_on_a_channels_staff_acts_on_someone_above_them() {
         },
     )
     .await;
-    room_error(&mut ana.ws, "only its moderators").await;
+    room_error(&mut ana.ws, "change its moderators").await;
 
     // Only an owner closes the channel; everyone in it is told.
     let close = |by: &ChannelAdmin, challenge: &[u8]| RoomRequest::CloseChannel {
@@ -6315,7 +6315,7 @@ async fn nobody_on_a_channels_staff_acts_on_someone_above_them() {
         signature: by.sign_action(challenge, &room, "close"),
     };
     send_room(&mut ana.ws, close(&ana_key, &ana.challenge)).await;
-    room_error(&mut ana.ws, "owners can close").await;
+    room_error(&mut ana.ws, "owner can delete").await;
     send_room(&mut kim.ws, close(&kim_key, &kim.challenge)).await;
     for ws in [&mut kim.ws, &mut sam.ws, &mut ana.ws] {
         wait_room(ws, |e| matches!(e, RoomEvent::Closed { .. })).await;
@@ -6348,7 +6348,7 @@ async fn moderators_keep_someone_out_of_a_channel_until_allowed_back() {
     );
     let open = ana.open_request(&club, None);
     send_room(&mut ana.ws, open.clone()).await;
-    refused(&mut ana.ws, &club.id(), "open", "keep you out").await;
+    refused(&mut ana.ws, &club.id(), "open", "blocked you from").await;
     let listed = server_channels(&mut sam).await;
     assert_eq!(listed[0].removed, ["Ana"]);
     assert_eq!(listed[0].members, 2, "she opened it before");
@@ -6408,7 +6408,7 @@ async fn blocked_names_cannot_be_made_until_unblocked() {
         },
     )
     .await;
-    error_saying(&mut sam.ws, "That name can't be used on this server.").await;
+    error_saying(&mut sam.ws, "That name cannot be used on this server.").await;
     admin_done(
         &mut ana,
         AdminRequest::UnblockName {
@@ -6472,7 +6472,7 @@ async fn owners_say_who_makes_channels_and_how_many() {
     let mut sam = connect(&server.url, "Sam").await;
     plain_channel(&mut sam, "One").await;
     send_room(&mut sam.ws, create("Two")).await;
-    error_saying(&mut sam.ws, "as many as one account may have").await;
+    error_saying(&mut sam.ws, "limit of 1 channels per account").await;
     // Staff are not limited.
     plain_channel(&mut kim, "Three").await;
     plain_channel(&mut kim, "Four").await;
@@ -6490,7 +6490,7 @@ async fn owners_say_who_makes_channels_and_how_many() {
     .await;
     error_saying(
         &mut sam.ws,
-        "Only the server's staff can make invite-only channels here.",
+        "Only server staff can create invite-only channels here.",
     )
     .await;
     private_channel(&mut kim, &key, &admin).await;
@@ -6506,7 +6506,7 @@ async fn owners_say_who_makes_channels_and_how_many() {
     send_room(&mut kim.ws, create("Five")).await;
     error_saying(
         &mut kim.ws,
-        "Nobody can make public channels on this server.",
+        "Nobody can create public channels on this server.",
     )
     .await;
 }
@@ -6552,7 +6552,7 @@ async fn reports_reach_moderators_and_stay_out_of_logs() {
 
     for (bad, says) in [
         (report("Ana", "rude"), "full address"),
-        (report("ana@example.org", "  "), "say what happened"),
+        (report("ana@example.org", "  "), "Describe what happened"),
         (
             report(
                 "ana@example.org",

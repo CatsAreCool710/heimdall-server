@@ -34,9 +34,9 @@ pub enum SignupField {
 /// Why a sign-up did not go through.
 #[derive(Debug, thiserror::Error)]
 pub enum SignupError {
-    #[error("sign-ups are closed on this server; ask an admin for an account or an invitation")]
+    #[error("sign-ups are closed on this server; ask an admin for an account or an invite")]
     Closed,
-    #[error("too many attempts; wait a minute and try again")]
+    #[error("Too many attempts. Wait a minute and try again.")]
     TooMany,
     /// What the person typed will not do; `field` says where, if anywhere.
     #[error("{message}")]
@@ -129,7 +129,7 @@ pub async fn signup_start(
         request,
         &crate::db::opaque_credential(&name),
     )
-    .map_err(|_| problem(None, "that sign-up message is not valid".into()))?;
+    .map_err(|_| problem(None, "Sign-up failed. Try again.".into()))?;
     let id = state
         .auth
         .put(Step::Signup {
@@ -157,7 +157,7 @@ pub async fn signup_finish(
         return Err(problem(None, AuthError::Expired.to_string()));
     };
     let record = heimdall_opaque::registration_record(upload)
-        .map_err(|_| problem(None, "that sign-up message is not valid".into()))?;
+        .map_err(|_| problem(None, "Sign-up failed. Try again.".into()))?;
     let pending = matches!(kind, NewAccount::Pending { .. });
     let account = match state
         .db
@@ -208,9 +208,9 @@ pub fn capitalize(text: &str) -> String {
 /// Why a password was not changed.
 #[derive(Debug, thiserror::Error)]
 pub enum PasswordError {
-    #[error("too many attempts; wait a minute and try again")]
+    #[error("Too many attempts. Wait a minute and try again.")]
     TooMany,
-    #[error("Your current password is not right.")]
+    #[error("Current password is wrong.")]
     WrongCurrent,
     /// The new password will not do, or the account cannot log in.
     #[error("{0}")]
@@ -256,7 +256,7 @@ pub async fn change_password_start(
     let credential = crate::db::opaque_credential(name);
     // Counted now, as a login is, and taken back if the password is right.
     state.throttle.login_failed(name, addr);
-    let invalid = |_| PasswordError::Problem("That password change message is not valid.".into());
+    let invalid = |_| PasswordError::Problem("Password change failed. Try again.".into());
     let (server_login, login_response) =
         heimdall_opaque::login_response(&state.auth.key, record.as_deref(), login, &credential)
             .map_err(invalid)?;
@@ -319,7 +319,7 @@ pub async fn change_password_finish(
     }
     state.throttle.login_succeeded(name, addr);
     let record = heimdall_opaque::registration_record(upload)
-        .map_err(|_| PasswordError::Problem("That password change message is not valid.".into()))?;
+        .map_err(|_| PasswordError::Problem("Password change failed. Try again.".into()))?;
     let keep = this.and_then(|t| t.device_token);
     let (generation, token) = match state.db.change_password(account.id, &record, keep).await {
         Ok(done) => done,
@@ -389,9 +389,7 @@ pub async fn security(
         }
         SecurityRequest::RemovePasskey { id } => {
             if !state.db.remove_passkey(account.id, id).await? {
-                return Ok(Err(
-                    "there is no such passkey; it may be gone already".into()
-                ));
+                return Ok(Err("That passkey was already removed.".into()));
             }
             tracing::info!(user = crate::who!(&account.username), "removed a passkey");
             vec![status(state).await?]
@@ -407,7 +405,7 @@ pub async fn security(
                 }
                 Ok(false) => {
                     return Ok(Err(
-                        "no browser is waiting with that code; check it, or start again on the login page".into(),
+                        "No browser is waiting with that code. Check it, or start again on the login page.".into(),
                     ));
                 }
                 Err(AuthError::Internal(e)) => return Err(e),
@@ -479,9 +477,7 @@ pub async fn invite(
 ) -> anyhow::Result<Result<ServerMessage, String>> {
     let rules = state.settings().invites;
     if !who.admin && !rules.members {
-        return Ok(Err(
-            "only this server's admins may invite people to it".into()
-        ));
+        return Ok(Err("Only admins can create invites on this server.".into()));
     }
     let mine = (!who.admin).then_some(who.user_id);
     match request {
@@ -490,18 +486,18 @@ pub async fn invite(
             let days = days.unwrap_or(rules.days);
             if !who.admin {
                 if uses != 1 {
-                    return Ok(Err("each invitation you make is for one person".into()));
+                    return Ok(Err("Each invite you create is for one person.".into()));
                 }
                 if days > rules.days {
                     return Ok(Err(format!(
-                        "your invitations can last at most {} days",
+                        "Your invites can last at most {} days.",
                         rules.days
                     )));
                 }
                 let waiting = state.db.invites(mine).await?.len();
                 if waiting >= rules.per_member as usize {
                     return Ok(Err(format!(
-                        "you already have {waiting} invitations waiting; withdraw one first"
+                        "You already have {waiting} unused invites. Revoke one first."
                     )));
                 }
             }
@@ -523,7 +519,7 @@ pub async fn invite(
         })),
         InviteRequest::Revoke { id } => {
             if !state.db.revoke_invite(id, mine).await? {
-                return Ok(Err(format!("there is no invitation {id} to withdraw")));
+                return Ok(Err(format!("There is no invite {id}.")));
             }
             Ok(Ok(ServerMessage::Invites {
                 invites: state.db.invites(mine).await?,
@@ -534,12 +530,10 @@ pub async fn invite(
 
 fn check_invite(uses: u32, days: u32) -> Result<(), String> {
     if !(1..=MAX_INVITE_USES).contains(&uses) {
-        return Err(format!(
-            "an invitation is for 1 to {MAX_INVITE_USES} people"
-        ));
+        return Err(format!("An invite is for 1 to {MAX_INVITE_USES} people."));
     }
     if !(1..=MAX_INVITE_DAYS).contains(&days) {
-        return Err(format!("an invitation lasts 1 to {MAX_INVITE_DAYS} days"));
+        return Err(format!("An invite lasts 1 to {MAX_INVITE_DAYS} days."));
     }
     Ok(())
 }
@@ -572,7 +566,7 @@ pub async fn invite_command(
                 format!("{uses} people")
             };
             Ok(format!(
-                "Invitation {id} lets {people} sign up until {until}, whatever the sign-up setting. It is shown only now.\nCode: {code}\nLink: {link}",
+                "Invite {id}: {people} can sign up until {until}, even if sign-ups are closed. Save it now; it is not shown again.\nCode: {code}\nLink: {link}",
                 id = made.info.id,
                 until = when(made.info.expires_at),
                 code = made.code,
@@ -582,13 +576,13 @@ pub async fn invite_command(
         InviteRequest::List => {
             let invites = db.invites(None).await?;
             if invites.is_empty() {
-                return Ok("No invitations are waiting.".into());
+                return Ok("No unused invites.".into());
             }
             Ok(invites
                 .iter()
                 .map(|i| {
                     format!(
-                        "Invitation {}: {} left, used {}, until {}, made by {}.",
+                        "Invite {}: {} uses left, {} used, expires {}, created by {}.",
                         i.id,
                         i.uses_left,
                         i.used,
@@ -601,9 +595,9 @@ pub async fn invite_command(
         }
         InviteRequest::Revoke { id } => {
             if db.revoke_invite(id, None).await? {
-                Ok(format!("Invitation {id} is withdrawn."))
+                Ok(format!("Invite {id} revoked."))
             } else {
-                anyhow::bail!("there is no invitation {id}")
+                anyhow::bail!("There is no invite {id}.")
             }
         }
     }

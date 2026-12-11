@@ -202,7 +202,7 @@ impl AppState {
             .map_err(AuthError::Invalid)?;
         // No account has a longer name; one is not kept as a key below.
         if name.chars().count() > heimdall_proto::MAX_NAME_CHARS {
-            return Err(AuthError::Invalid("that name is too long".into()));
+            return Err(AuthError::Invalid("That username is too long.".into()));
         }
         // The same limit as the web login form, per address.
         if !self.limits.allow(addr) {
@@ -230,7 +230,7 @@ impl AppState {
             request,
             &crate::db::opaque_credential(&name),
         )
-        .map_err(|_| AuthError::Invalid("that login message is not valid".into()))?;
+        .map_err(|_| AuthError::Invalid("Login failed. Try again.".into()))?;
         let id = self.auth.put(Step::Password { name, found, login })?;
         Ok((id, response))
     }
@@ -326,7 +326,7 @@ impl AppState {
                 );
                 if tries + 1 >= CODE_TRIES {
                     return Err(CodeError::Failed(AuthError::Invalid(
-                        "that code was not right either; log in again".into(),
+                        "Wrong code again. Log in again.".into(),
                     )));
                 }
                 self.auth.put_back(
@@ -338,9 +338,9 @@ impl AppState {
                     },
                 );
                 Err(CodeError::Wrong(if totp {
-                    "That code is not right. Type the 6-digit code your authenticator app shows now, or a backup code.".into()
+                    "Wrong code. Enter the current 6-digit code from your authenticator app, or a backup code.".into()
                 } else {
-                    "That code is not right. Type one of your backup codes.".into()
+                    "Wrong code. Enter one of your backup codes.".into()
                 }))
             }
             Err(e) => Err(CodeError::Failed(AuthError::Internal(e))),
@@ -392,7 +392,7 @@ impl AppState {
     /// [`AppState::totp_confirm`].
     pub async fn totp_start(&self, account: &Account) -> anyhow::Result<TotpSetup> {
         if self.db.totp(account.id).await?.is_some_and(|t| t.enabled) {
-            anyhow::bail!("an authenticator app is on already; turn it off first");
+            anyhow::bail!("The authenticator app is already on. Turn it off first.");
         }
         // 160 bits, as RFC 4226 recommends.
         let secret: [u8; 20] = rand::random();
@@ -423,17 +423,17 @@ impl AppState {
     ) -> anyhow::Result<Result<Option<Vec<String>>, String>> {
         let Some(secret) = self.db.totp(account.id).await? else {
             return Ok(Err(
-                "set up the authenticator app first, then type a code it shows".into(),
+                "Set up the authenticator app first, then enter a code it shows.".into(),
             ));
         };
         if secret.enabled {
-            return Ok(Err("the authenticator app is on already".into()));
+            return Ok(Err("The authenticator app is already on.".into()));
         }
         let app = totp(&secret.secret, &account.username, &self.config.domain)?;
         let digits: String = code.chars().filter(|c| !c.is_whitespace()).collect();
         let Some(step) = app.check(&digits, now()) else {
             return Ok(Err(
-                "that code is not right; check the app was set up with this secret, and type the code it shows now".into(),
+                "Wrong code. Check that the app was set up with this setup key, and enter the code it shows now.".into(),
             ));
         };
         self.db.enable_totp(account.id, step as i64).await?;
@@ -458,7 +458,7 @@ impl AppState {
     ) -> anyhow::Result<Result<(), String>> {
         if !self.check_code(account, code).await? {
             self.throttle.code_failed(&account.username);
-            return Ok(Err("that code is not right".into()));
+            return Ok(Err("Wrong code.".into()));
         }
         self.db.disable_totp(account.id).await?;
         tracing::info!(
@@ -477,12 +477,13 @@ impl AppState {
     ) -> anyhow::Result<Result<Vec<String>, String>> {
         if !self.db.security_status(account.id).await?.second_factor() {
             return Ok(Err(
-                "backup codes are for when a second factor is on; turn one on first".into(),
+                "Turn on an authenticator app or add a passkey first. Backup codes come with them."
+                    .into(),
             ));
         }
         if !self.check_code(account, code).await? {
             self.throttle.code_failed(&account.username);
-            return Ok(Err("that code is not right".into()));
+            return Ok(Err("Wrong code.".into()));
         }
         Ok(Ok(self.db.new_backup_codes(account.id).await?))
     }
@@ -571,7 +572,7 @@ async fn next_message(
                 send(
                     tx,
                     ServerMessage::Error {
-                        message: "timed out waiting for login".into(),
+                        message: "Login timed out. Try again.".into(),
                     },
                 );
                 return None;
@@ -602,11 +603,7 @@ pub(crate) async fn connection_login(
     let finalization = match next_message(tx, inbound, FINISH_WAIT).await? {
         ClientMessage::LoginFinish { finalization } => finalization,
         _ => {
-            refuse(
-                tx,
-                AuthError::Invalid("expected the login's last step".into()),
-            )
-            .await;
+            refuse(tx, AuthError::Invalid("Login failed. Try again.".into())).await;
             return None;
         }
     };
@@ -629,7 +626,7 @@ pub(crate) async fn connection_login(
         let code = match next_message(tx, inbound, Duration::from_secs(STEP_SECONDS)).await? {
             ClientMessage::LoginCode { code } => code,
             _ => {
-                refuse(tx, AuthError::Invalid("expected a code".into())).await;
+                refuse(tx, AuthError::Invalid("Login failed. Try again.".into())).await;
                 return None;
             }
         };
@@ -695,11 +692,7 @@ pub(crate) async fn connection_signup(
     let record = match next_message(tx, inbound, FINISH_WAIT).await? {
         ClientMessage::SignupFinish { record } => record,
         _ => {
-            refuse(
-                tx,
-                AuthError::Invalid("expected the sign-up's last step".into()),
-            )
-            .await;
+            refuse(tx, AuthError::Invalid("Sign-up failed. Try again.".into())).await;
             return None;
         }
     };

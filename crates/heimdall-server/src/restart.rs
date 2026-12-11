@@ -62,14 +62,14 @@ impl Planned {
 pub fn check(seconds: u32, reason: Option<&str>) -> Result<Option<String>, String> {
     if !(MIN_SECONDS..=MAX_RESTART_PLAN_SECONDS).contains(&seconds) {
         return Err(format!(
-            "a restart can be planned from {MIN_SECONDS} seconds to {} days ahead",
+            "A restart can be scheduled from {MIN_SECONDS} seconds to {} days ahead.",
             MAX_RESTART_PLAN_SECONDS / 86_400
         ));
     }
     let reason = reason.map(str::trim).filter(|r| !r.is_empty());
     if reason.is_some_and(|r| r.chars().count() > MAX_RESTART_REASON_CHARS) {
         return Err(format!(
-            "the reason is longer than {MAX_RESTART_REASON_CHARS} characters"
+            "The reason is longer than {MAX_RESTART_REASON_CHARS} characters."
         ));
     }
     Ok(reason.map(str::to_string))

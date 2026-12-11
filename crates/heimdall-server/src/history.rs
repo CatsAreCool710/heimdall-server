@@ -345,7 +345,7 @@ pub(crate) fn check_text(text: &str) -> Result<String, String> {
     let text = text.trim();
     if text.chars().count() > heimdall_proto::MAX_ANNOUNCEMENT_CHARS {
         return Err(format!(
-            "that is longer than {} characters",
+            "That is too long: at most {} characters.",
             heimdall_proto::MAX_ANNOUNCEMENT_CHARS
         ));
     }
@@ -357,7 +357,7 @@ pub(crate) fn check_text(text: &str) -> Result<String, String> {
 pub(crate) async fn announce(state: &AppState, text: &str) -> Result<i64, String> {
     let text = check_text(text)?;
     if text.is_empty() {
-        return Err("an announcement needs some text".into());
+        return Err("An announcement needs some text.".into());
     }
     let at = now();
     let expires = at + i64::from(state.settings().announcement_days) * 86_400;

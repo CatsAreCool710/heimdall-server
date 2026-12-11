@@ -121,11 +121,12 @@ impl Push {
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
         check_endpoint(endpoint, self.allow_local)?;
         let p256dh =
-            heimdall_proto::from_b64(p256dh).ok_or_else(|| "bad p256dh key".to_string())?;
-        p256::PublicKey::from_sec1_bytes(&p256dh).map_err(|_| "bad p256dh key".to_string())?;
-        let auth = heimdall_proto::from_b64(auth).ok_or_else(|| "bad auth secret".to_string())?;
+            heimdall_proto::from_b64(p256dh).ok_or_else(|| "Invalid push key.".to_string())?;
+        p256::PublicKey::from_sec1_bytes(&p256dh).map_err(|_| "Invalid push key.".to_string())?;
+        let auth =
+            heimdall_proto::from_b64(auth).ok_or_else(|| "Invalid push secret.".to_string())?;
         if auth.len() != 16 {
-            return Err("the auth secret must be 16 bytes".into());
+            return Err("Invalid push secret.".into());
         }
         Ok((p256dh, auth))
     }
@@ -230,17 +231,17 @@ fn cooldowns() -> DefaultKeyedRateLimiter<PushTo> {
 /// Endpoints must be `https` on a public host. `allow_local` also lets
 /// plain `http` and local addresses through, for tests.
 fn check_endpoint(endpoint: &str, allow_local: bool) -> Result<(), String> {
-    let url =
-        url::Url::parse(endpoint).map_err(|_| "the push endpoint is not a URL".to_string())?;
+    let url = url::Url::parse(endpoint)
+        .map_err(|_| "The push endpoint is not a valid URL.".to_string())?;
     if allow_local {
         return if matches!(url.scheme(), "https" | "http") {
             Ok(())
         } else {
-            Err("push endpoints are https URLs".into())
+            Err("Push endpoints must use https.".into())
         };
     }
     if url.scheme() != "https" {
-        return Err("push endpoints must use https".into());
+        return Err("Push endpoints must use https.".into());
     }
     match url.host() {
         Some(url::Host::Domain(name))
@@ -250,7 +251,7 @@ fn check_endpoint(endpoint: &str, allow_local: bool) -> Result<(), String> {
         }
         Some(url::Host::Ipv4(ip)) if is_public(IpAddr::V4(ip)) => Ok(()),
         Some(url::Host::Ipv6(ip)) if is_public(IpAddr::V6(ip)) => Ok(()),
-        _ => Err("push endpoints must be on a public host".into()),
+        _ => Err("Push endpoints must be on a public host.".into()),
     }
 }
 

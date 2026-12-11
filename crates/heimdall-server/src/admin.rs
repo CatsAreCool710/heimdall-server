@@ -31,9 +31,9 @@ pub(crate) enum Answer {
 /// What someone without the role a request needs is told.
 fn needs_words(role: ServerRole) -> &'static str {
     match role {
-        ServerRole::Owner => "only the server's owners can do that",
-        ServerRole::Admin => "only the server's admins and owners can do that",
-        ServerRole::Moderator => "only the server's staff can do that",
+        ServerRole::Owner => "Only server owners can do that.",
+        ServerRole::Admin => "Only server admins and owners can do that.",
+        ServerRole::Moderator => "Only server staff can do that.",
     }
 }
 
@@ -86,12 +86,12 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
         db.find_user(&name)
             .await
             .map_err(internal)?
-            .ok_or_else(|| format!("there is no account called {name}"))
+            .ok_or_else(|| format!("No account named {name}."))
     };
     let channel = |room: String| async move {
         match db.channel_by_room(&room).await.map_err(internal)? {
             Some(_) => Ok(room),
-            None => Err("there is no channel in that room".to_string()),
+            None => Err("That channel no longer exists.".to_string()),
         }
     };
     Ok(Answer::Done(match request {
@@ -108,15 +108,15 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
                 .await
                 .map_err(internal)?
             {
-                return Err("there is no channel in that room".into());
+                return Err("That channel no longer exists.".into());
             }
-            "The channel is closed: its room, history and rules are deleted.".to_string()
+            "Channel deleted, with its history and rules.".to_string()
         }
         AdminRequest::RemoveFromChannel { room, name } => {
             let room = channel(room).await?;
             let account = find(name).await?;
             if account.id == actor.id {
-                return Err("you cannot keep yourself out of a channel".into());
+                return Err("You cannot block yourself from a channel.".into());
             }
             if !db
                 .remove_from_channel(&room, account.id)
@@ -124,7 +124,7 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
                 .map_err(internal)?
             {
                 return Err(format!(
-                    "{} is kept out of that channel already",
+                    "{} is already blocked from that channel.",
                     account.username
                 ));
             }
@@ -133,7 +133,7 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
                 db.unwatch(&room, &watch).await.map_err(internal)?;
             }
             format!(
-                "{} is kept out of that channel until allowed in again.",
+                "{} is blocked from that channel until you let them back in.",
                 account.username
             )
         }
@@ -145,71 +145,73 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
                 .map_err(internal)?
             {
                 return Err(format!(
-                    "{} is not kept out of that channel",
+                    "{} is not blocked from that channel.",
                     account.username
                 ));
             }
-            format!("{} may open that channel again.", account.username)
+            format!("{} can open that channel again.", account.username)
         }
         AdminRequest::BlockName { name } => match db.block_name(&name).await.map_err(internal)? {
-            Ok(true) => format!("Nobody can make a channel called {} now.", name.trim()),
-            Ok(false) => return Err(format!("{} is blocked already", name.trim())),
+            Ok(true) => format!("Nobody can create a channel named {} now.", name.trim()),
+            Ok(false) => return Err(format!("{} is already blocked.", name.trim())),
             Err(problem) => return Err(problem),
         },
         AdminRequest::UnblockName { name } => {
             if !db.unblock_name(&name).await.map_err(internal)? {
-                return Err(format!("{} is not blocked", name.trim()));
+                return Err(format!("{} is not blocked.", name.trim()));
             }
-            format!("A channel called {} can be made again.", name.trim())
+            format!("A channel named {} can be created again.", name.trim())
         }
         AdminRequest::DismissReport { id } => {
             if !db.dismiss_report(id).await.map_err(internal)? {
-                return Err("that report is gone already".into());
+                return Err("That report was already dismissed.".into());
             }
-            "The report is dismissed.".to_string()
+            "Report dismissed.".to_string()
         }
         AdminRequest::Approve { name } => {
             if !db.approve_signup(&name).await.map_err(internal)? {
-                return Err(format!("no sign-up from {name} is waiting"));
+                return Err(format!("No sign-up request from {name}."));
             }
             format!("Approved {name}.")
         }
         AdminRequest::Reject { name } => {
             if !db.reject_signup(&name).await.map_err(internal)? {
-                return Err(format!("no sign-up from {name} is waiting"));
+                return Err(format!("No sign-up request from {name}."));
             }
-            format!("Turned {name} away.")
+            format!("Rejected {name}.")
         }
         AdminRequest::ApproveBot { name } => {
             let id = db
                 .approve_bot(&name)
                 .await
                 .map_err(internal)?
-                .ok_or_else(|| format!("{name} has not asked to be a bot"))?;
+                .ok_or_else(|| format!("{name} has not asked for the bot label."))?;
             tell_bot_state(state, id).await;
-            format!("{name} is marked as a bot.")
+            format!("{name} now has the bot label.")
         }
         AdminRequest::RejectBot { name } => {
             let id = db
                 .reject_bot(&name)
                 .await
                 .map_err(internal)?
-                .ok_or_else(|| format!("{name} is not a bot and has not asked to be"))?;
+                .ok_or_else(|| {
+                    format!("{name} does not have the bot label and has not asked for it.")
+                })?;
             tell_bot_state(state, id).await;
-            format!("{name} is not marked as a bot.")
+            format!("{name} does not have the bot label.")
         }
         AdminRequest::Disable { name } => {
             let account = db
                 .find_user(&name)
                 .await
                 .map_err(internal)?
-                .ok_or_else(|| format!("there is no account called {name}"))?;
+                .ok_or_else(|| format!("No account named {name}."))?;
             if account.id == actor.id {
-                return Err("you cannot disable your own account".into());
+                return Err("You cannot disable your own account.".into());
             }
             if account.is_owner() {
                 return Err(format!(
-                    "{name} owns the server; an owner is disabled only on the server itself"
+                    "{name} is a server owner. Owners can only be disabled from the server's command line."
                 ));
             }
             db.set_disabled(&account.username, true)
@@ -229,7 +231,7 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
                 .find_user(&name)
                 .await
                 .map_err(internal)?
-                .ok_or_else(|| format!("there is no account called {name}"))?;
+                .ok_or_else(|| format!("No account named {name}."))?;
             db.set_disabled(&account.username, false)
                 .await
                 .map_err(internal)?;
@@ -243,15 +245,15 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
             let cleared = motd.as_deref().is_none_or(|m| m.trim().is_empty());
             crate::history::set_motd(state, motd.as_deref()).await?;
             if cleared {
-                "The message of the day is cleared.".to_string()
+                "Message of the day cleared.".to_string()
             } else {
-                "The message of the day is set.".to_string()
+                "Message of the day set.".to_string()
             }
         }
         AdminRequest::PlanRestart { seconds, reason } => {
             crate::restart::plan_now(state, seconds, reason.as_deref()).await?;
             format!(
-                "The server restarts in {}. Everyone is told now and as it comes closer.",
+                "Restart scheduled in {}. Everyone is warned now and again as it gets closer.",
                 heimdall_proto::duration_words(seconds)
             )
         }
@@ -274,12 +276,12 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
         }
         AdminRequest::SetRole { name, role } => {
             if role == Some(ServerRole::Owner) {
-                return Err("owners are made on the server itself".into());
+                return Err("Owners can only be made from the server's command line.".into());
             }
             let account = find(name).await?;
             if account.is_owner() {
                 return Err(format!(
-                    "{} owns the server; an owner's role is changed only on the server itself",
+                    "{} is a server owner. An owner's role can only be changed from the server's command line.",
                     account.username
                 ));
             }
@@ -288,7 +290,7 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
                 .await
                 .map_err(internal)?
             {
-                return Err(format!("there is no account called {}", account.username));
+                return Err(format!("No account named {}.", account.username));
             }
             // Their connections hear at once, not at the next check.
             state.hub.lock().set_role_account(account.id, role);
@@ -298,14 +300,14 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
                     account.username,
                     role.name()
                 ),
-                None => format!("{} is no longer on the server's staff.", account.username),
+                None => format!("{} no longer has a server role.", account.username),
             }
         }
         AdminRequest::CancelRestart => {
             if crate::restart::cancel_now(state).await? {
-                "The planned restart is called off.".to_string()
+                "Planned restart canceled.".to_string()
             } else {
-                return Err("no restart is planned".into());
+                return Err("No restart is scheduled.".into());
             }
         }
     }))
@@ -313,9 +315,9 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
 
 pub fn describe(mode: SignupMode) -> &'static str {
     match mode {
-        SignupMode::Closed => "closed: only admins make accounts",
-        SignupMode::Approval => "by approval: anyone may ask, an admin lets them in",
-        SignupMode::Open => "open: anyone may sign up",
+        SignupMode::Closed => "closed: only admins create accounts, or people with an invite",
+        SignupMode::Approval => "by approval: anyone can ask, and an admin approves",
+        SignupMode::Open => "open: anyone can sign up",
     }
 }
 

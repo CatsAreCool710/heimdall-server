@@ -131,7 +131,7 @@ async fn authenticator_app_and_backup_codes_from_the_apps() {
         )
         .await
         .unwrap_err()
-        .contains("turn one on first")
+        .contains("add a passkey first")
     );
 
     // Set up: the secret comes as text, to type into the app.
@@ -149,7 +149,7 @@ async fn authenticator_app_and_backup_codes_from_the_apps() {
         security(&mut ws, SecurityRequest::TotpConfirm { code: far })
             .await
             .unwrap_err()
-            .contains("not right")
+            .contains("Wrong code")
     );
     send(
         &mut ws,
@@ -340,7 +340,7 @@ async fn wrong_passwords_and_unknown_names_look_the_same() {
             panic!()
         };
         assert!(
-            message.contains("wrong username or password"),
+            message.contains("Wrong address or password"),
             "{name}: {message}"
         );
     }

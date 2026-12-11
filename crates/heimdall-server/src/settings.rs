@@ -129,29 +129,29 @@ pub fn describe(before: &ServerSettings, after: &ServerSettings) -> String {
     }
     if before.talk_seconds != after.talk_seconds {
         said.push(format!(
-            "Turns anywhere on the server can now be up to {}.",
+            "Talk time limit is now {}.",
             heimdall_proto::duration_words(after.talk_seconds)
         ));
     }
     if before.history != after.history {
         let h = after.history;
         said.push(format!(
-            "History kept: text {} days, at most {} messages a conversation; voice {} hours, at most {} turns a conversation.",
+            "History: text kept {} days, up to {} messages per conversation; voice kept {} hours, up to {} voice messages per conversation.",
             h.text_days, h.text_count, h.voice_hours, h.voice_count
         ));
     }
     if before.invites != after.invites {
         let i = after.invites;
         said.push(format!(
-            "Invitations: {}, lasting {} days{}.",
+            "Invites: {}; they last {} days{}.",
             if i.members {
-                "every member may invite"
+                "any member can create them"
             } else {
-                "only admins invite"
+                "only admins can create them"
             },
             i.days,
             if i.members {
-                format!(", at most {} waiting per member", i.per_member)
+                format!(", up to {} unused per member", i.per_member)
             } else {
                 String::new()
             }
@@ -159,7 +159,7 @@ pub fn describe(before: &ServerSettings, after: &ServerSettings) -> String {
     }
     if before.announcement_days != after.announcement_days {
         said.push(format!(
-            "Announcements now wait {} days for those away.",
+            "Announcements are now kept {} days for people who are offline.",
             after.announcement_days
         ));
     }
@@ -194,25 +194,25 @@ fn describe_channels(before: &ChannelRules, after: &ChannelRules) -> Vec<String>
     let mut said = Vec::new();
     if before.public != after.public {
         said.push(format!(
-            "Public channels can now be made by {}.",
+            "Public channels can now be created by {}.",
             makers_words(after.public)
         ));
     }
     if before.private != after.private {
         said.push(format!(
-            "Invite-only channels can now be made by {}.",
+            "Invite-only channels can now be created by {}.",
             makers_words(after.private)
         ));
     }
     if before.per_account != after.per_account {
         said.push(format!(
-            "Channels one account may have: {}.",
+            "Channels per account: {}.",
             limit_words(after.per_account)
         ));
     }
     if before.members != after.members {
         said.push(format!(
-            "Members one channel may have: {}.",
+            "Members per channel: {}.",
             limit_words(after.members)
         ));
     }
@@ -277,10 +277,10 @@ mod tests {
         assert_eq!(load(&db, &config).await.unwrap().channels, next.channels);
         let said = describe(&first, &next);
         assert!(
-            said.contains("Public channels can now be made by only the server's staff."),
+            said.contains("Public channels can now be created by only the server's staff."),
             "{said}"
         );
-        assert!(said.contains("Members one channel may have: 50."), "{said}");
+        assert!(said.contains("Members per channel: 50."), "{said}");
         assert!(
             said.contains("Everyone joins these channels once: Lobby."),
             "{said}"

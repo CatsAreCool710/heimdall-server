@@ -227,7 +227,7 @@ pub struct DirectoryEntry {
 }
 
 /// What someone making a channel with a blocked name is told.
-pub const BLOCKED_NAME: &str = "That name can't be used on this server.";
+pub const BLOCKED_NAME: &str = "That name cannot be used on this server.";
 
 /// The columns an `Account` is read from.
 const ACCOUNT_COLUMNS: &str = "id, username, disabled, admin, owner, moderator, auth_generation";
@@ -375,7 +375,7 @@ async fn count_channel(
             .await?;
         if has >= i64::from(maker.per_account) {
             return Ok(Err(format!(
-                "You have {has} channels, as many as one account may have on this server. Close one to make another."
+                "You have reached this server's limit of {has} channels per account. Delete one to create another."
             )));
         }
     }
@@ -388,7 +388,7 @@ async fn count_channel(
     .await?;
     if counted.rows_affected() == 0 {
         return Ok(Err(format!(
-            "you have made {MAX_CHANNELS_PER_ACCOUNT} channels, as many as one account may; ask an admin if you need more"
+            "You have created {MAX_CHANNELS_PER_ACCOUNT} channels, the most one account can. Ask an admin if you need more."
         )));
     }
     Ok(Ok(()))
@@ -415,26 +415,26 @@ pub enum NewAccount {
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
-    #[error("wrong username or password")]
+    #[error("Wrong address or password.")]
     BadCredentials,
     #[error("this account is disabled")]
     Disabled,
     #[error("this account is waiting for an admin to approve it")]
     Pending,
-    #[error("the username {0} is taken")]
+    #[error("The username {0} is taken.")]
     Taken(String),
     #[error("{0}")]
     Invalid(String),
-    #[error("the server is busy; try again in a moment")]
+    #[error("The server is busy. Try again in a moment.")]
     Busy,
-    #[error("that invitation is not valid: it was used up, withdrawn or has expired")]
+    #[error("That invite is not valid: it was used up, revoked or has expired.")]
     BadInvite,
-    #[error("too many failed logins for this name; wait a quarter of an hour and try again")]
+    #[error("Too many failed logins for this account. Wait 15 minutes and try again.")]
     Locked,
-    #[error("too many attempts; wait a minute and try again")]
+    #[error("Too many attempts. Wait a minute and try again.")]
     TooMany,
     /// A login's steps came too far apart, or out of order.
-    #[error("this login took too long or was already used; start again")]
+    #[error("This login took too long or was already used. Start again.")]
     Expired,
     #[error("server error")]
     Internal(#[from] anyhow::Error),
@@ -805,7 +805,7 @@ impl Db {
     pub async fn set_password(&self, username: &str, password: &str) -> Result<(), AuthError> {
         heimdall_opaque::check_new_password(password).map_err(AuthError::Invalid)?;
         let Some(found) = self.login_record(username).await? else {
-            return Err(AuthError::Invalid(format!("no user called {username}")));
+            return Err(AuthError::Invalid(format!("No account named {username}.")));
         };
         let record = self.local_record(&found.account.username, password).await?;
         let mut tx = self.pool.begin().await.map_err(anyhow::Error::from)?;
@@ -1939,7 +1939,7 @@ impl Db {
     ) -> anyhow::Result<Result<Option<NewChannel>, String>> {
         let name = match heimdall_proto::validate_channel_name(name) {
             Ok(name) => name,
-            Err(e) => return Ok(Err(format!("bad channel name: {e}"))),
+            Err(e) => return Ok(Err(format!("Invalid channel name: {e}."))),
         };
         let room = heimdall_proto::channel_room_id(&name, domain);
         let mut tx = self.begin_write().await?;
@@ -1965,7 +1965,7 @@ impl Db {
         match holds {
             Some(true) => {
                 return Ok(Err(format!(
-                    "a channel called that moved away lately; the name is free again {} days after",
+                    "A channel with that name was made invite-only recently. The name is free again {} days after that.",
                     heimdall_proto::MOVED_ROOM_DAYS
                 )));
             }
@@ -2209,7 +2209,7 @@ impl Db {
             .await?;
             if counted.rows_affected() == 0 {
                 return Ok(Err(format!(
-                    "you have started {MAX_ROOMS_PER_DAY} conversations today, as many as one account may; try again tomorrow"
+                    "You have reached today's limit of {MAX_ROOMS_PER_DAY} new conversations. Try again tomorrow."
                 )));
             }
         }
@@ -2427,7 +2427,7 @@ impl Db {
                 .fetch_optional(&mut *tx)
                 .await?;
         let Some(old_name) = old_name else {
-            return Ok(Err("that is not a channel".into()));
+            return Ok(Err("That is not a channel.".into()));
         };
         let mut took_over = false;
         let holds: Option<bool> =
@@ -2447,11 +2447,11 @@ impl Db {
             if m.name.is_none() || (holds && !own) {
                 return Ok(Err(if m.name.is_some() {
                     format!(
-                        "a channel called that moved away lately; the name is free again {} days after",
+                        "A channel with that name was made invite-only recently. The name is free again {} days after that.",
                         heimdall_proto::MOVED_ROOM_DAYS
                     )
                 } else {
-                    "that room is already in use".into()
+                    "That conversation already exists.".into()
                 }));
             }
             forget_room(&mut tx, m.new_room).await?;
@@ -2485,7 +2485,7 @@ impl Db {
         .fetch_one(&mut *tx)
         .await?;
         if used {
-            return Ok(Err("that room is already in use".into()));
+            return Ok(Err("That conversation already exists.".into()));
         }
         if let Some(name) = m.name {
             let taken: bool = sqlx::query_scalar(
@@ -2496,7 +2496,7 @@ impl Db {
             .fetch_one(&mut *tx)
             .await?;
             if taken {
-                return Ok(Err("another channel has that name".into()));
+                return Ok(Err("A channel with that name already exists.".into()));
             }
         }
         if old_name.is_some() || m.name.is_some() {
@@ -2515,7 +2515,7 @@ impl Db {
             .await?;
             if counted.rows_affected() == 0 {
                 return Ok(Err(format!(
-                    "this channel has moved to or from a public name {MAX_NAME_MOVES} times in {NAME_MOVE_DAYS} days, as many as it may; try again later"
+                    "This channel has been made public or invite-only, or given a new key while public, {MAX_NAME_MOVES} times in {NAME_MOVE_DAYS} days, the most allowed. Try again later."
                 )));
             }
         }
@@ -2536,7 +2536,9 @@ impl Db {
         .execute(&mut *tx)
         .await?;
         if kept.rows_affected() == 0 {
-            return Ok(Err("the group has moved on".into()));
+            return Ok(Err(
+                "This conversation changed while you were sending. Try again.".into(),
+            ));
         }
         sqlx::query("UPDATE channels SET room_id = ?, name = ?, state = ? WHERE room_id = ?")
             .bind(m.new_room)
@@ -2711,7 +2713,7 @@ pub fn check_username(raw: &str) -> Result<String, AuthError> {
     let username = heimdall_proto::validate_username(raw).map_err(AuthError::Invalid)?;
     if heimdall_proto::is_echo(&username) {
         return Err(AuthError::Invalid(format!(
-            "the name {username} is reserved"
+            "The username {username} is reserved."
         )));
     }
     Ok(username)
@@ -3691,7 +3693,12 @@ mod tests {
         group(b.clone()).await;
         assert_eq!(try_move(&db, &b, "p0", None, &state).await, Ok(false));
         let refused = db.create_channel("B", "example.org", None, None).await;
-        assert!(refused.unwrap().unwrap_err().contains("moved away"));
+        assert!(
+            refused
+                .unwrap()
+                .unwrap_err()
+                .contains("made invite-only recently")
+        );
 
         // Moves between invite-only rooms (as when banning) are never
         // counted.
@@ -3715,7 +3722,10 @@ mod tests {
                 assert_eq!(moved, Ok(false), "move to {to}");
                 at = to_room;
             } else {
-                assert!(moved.unwrap_err().contains("public name"), "move to {to}");
+                assert!(
+                    moved.unwrap_err().contains("made public or invite-only"),
+                    "move to {to}"
+                );
             }
         }
         // Once the days are over, it may move again.
