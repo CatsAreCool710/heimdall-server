@@ -1387,7 +1387,7 @@ async fn handle_inner(
             // Only the login goes: the device's certificate stays, so
             // what is sent meanwhile is still sealed to it.
             if let Some(id) = device_token {
-                db.revoke_token(id).await?;
+                db.end_login(id).await?;
                 state
                     .hub
                     .lock()

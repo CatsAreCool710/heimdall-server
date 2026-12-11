@@ -1055,6 +1055,24 @@ impl Db {
         Ok(())
     }
 
+    /// Ends a device token and nothing else: the device it kept logged
+    /// in stays known, with its certificate, as one that logged in with
+    /// the password. (Deleting the token alone would take the device
+    /// with it.)
+    pub async fn end_login(&self, token_id: i64) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("UPDATE devices SET token_id = NULL WHERE token_id = ?")
+            .bind(token_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM tokens WHERE id = ?")
+            .bind(token_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Ends every session and device of an account, open connections too
     /// (its auth generation moves on).
     pub async fn revoke_all_tokens(&self, user_id: i64) -> anyhow::Result<()> {

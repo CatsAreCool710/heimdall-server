@@ -764,7 +764,7 @@ async fn devices_stay_logged_in_until_forgotten() {
 }
 
 #[tokio::test]
-async fn ending_a_login_ends_its_token() {
+async fn ending_a_login_ends_its_token_and_keeps_the_device() {
     let server = start().await;
     let device = "aabbccddeeff00112233445566778899";
     let (mut ws, reply) = first_reply(
@@ -785,6 +785,15 @@ async fn ending_a_login_ends_its_token() {
     send(&mut ws, ClientMessage::EndLogin).await;
     closed_with(&mut ws).await;
     assert!(server.db.devices(kim.id).await.unwrap().is_empty());
+    // The device is still Kim's: nobody else can take its id.
+    let sam = server.db.find_user("Sam").await.unwrap().unwrap();
+    assert!(
+        !server
+            .db
+            .register_device(device, sam.id, None, true)
+            .await
+            .unwrap()
+    );
     let (_, reply) = first_reply(&server.url, token_login(&token, None)).await;
     assert!(
         matches!(reply, ServerMessage::Error { message } if message.contains("no longer valid"))
