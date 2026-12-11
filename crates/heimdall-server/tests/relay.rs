@@ -764,6 +764,34 @@ async fn devices_stay_logged_in_until_forgotten() {
 }
 
 #[tokio::test]
+async fn ending_a_login_ends_its_token() {
+    let server = start().await;
+    let device = "aabbccddeeff00112233445566778899";
+    let (mut ws, reply) = first_reply(
+        &server.url,
+        password_login("Kim", Some("Laptop (until it closes)"), Some(device)),
+    )
+    .await;
+    let ServerMessage::Welcome {
+        device_token: Some(token),
+        ..
+    } = reply
+    else {
+        panic!("expected a welcome with a device token, got {reply:?}")
+    };
+    let kim = server.db.find_user("Kim").await.unwrap().unwrap();
+    assert_eq!(server.db.devices(kim.id).await.unwrap().len(), 1);
+
+    send(&mut ws, ClientMessage::EndLogin).await;
+    closed_with(&mut ws).await;
+    assert!(server.db.devices(kim.id).await.unwrap().is_empty());
+    let (_, reply) = first_reply(&server.url, token_login(&token, None)).await;
+    assert!(
+        matches!(reply, ServerMessage::Error { message } if message.contains("no longer valid"))
+    );
+}
+
+#[tokio::test]
 async fn login_links_work_once() {
     let server = start().await;
     let kim = server.db.find_user("Kim").await.unwrap().unwrap();

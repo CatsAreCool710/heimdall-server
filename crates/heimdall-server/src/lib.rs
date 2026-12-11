@@ -978,6 +978,7 @@ fn app_may(msg: &ClientMessage) -> bool {
         | ClientMessage::SignupStart { .. }
         | ClientMessage::SignupFinish { .. }
         | ClientMessage::ForgetDevice { device: None }
+        | ClientMessage::EndLogin
         | ClientMessage::PushSubscribe { .. }
         | ClientMessage::PushUnsubscribe
         | ClientMessage::EchoStart
@@ -1380,6 +1381,17 @@ async fn handle_inner(
                 None => send(ServerMessage::Notice {
                     message: "This device is logged out.".into(),
                 }),
+            }
+        }
+        ClientMessage::EndLogin => {
+            // Only the login goes: the device's certificate stays, so
+            // what is sent meanwhile is still sealed to it.
+            if let Some(id) = device_token {
+                db.revoke_token(id).await?;
+                state
+                    .hub
+                    .lock()
+                    .kick_device(user_id, id, "This login has ended.");
             }
         }
         ClientMessage::LoginStart { .. }
