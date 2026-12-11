@@ -510,6 +510,95 @@ async fn apps_may_talk_but_not_change_the_account() {
     ));
 }
 
+/// A Heimdall app logging in through the browser asks for `account`: the
+/// page says plainly what that gives, and the token is traded once for a
+/// device login that may set up the account, as a password login may.
+#[tokio::test]
+async fn the_account_scope_trades_once_for_a_full_device_login() {
+    let site = start().await;
+    let scope = "read talk account";
+    let (status, app) = site
+        .register(&format!(
+            r#"{{"client_name":"Test app","redirect_uris":"{LOOPBACK}","scopes":"{scope}"}}"#
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{app}");
+    let client_id = app["client_id"].as_str().unwrap().to_string();
+    let cookie = site.browser_as("Root").await;
+    let url = site.authorize_url(&client_id, scope, true);
+    let page = site
+        .http
+        .get(&url)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("everything your password does"), "{page}");
+    assert!(page.contains("Become one of your devices"), "{page}");
+    let code = site.approve(&cookie, &url).await;
+    let (status, token) = site.token(&app, &code).await;
+    assert_eq!(status, StatusCode::OK, "{token}");
+    let access = token["access_token"].as_str().unwrap().to_string();
+
+    let ws_url = format!("{}/ws", site.base.replace("http://", "ws://"));
+    let login = |token: String| ClientMessage::TokenLogin {
+        token,
+        protocol: PROTOCOL_VERSION,
+        device: Some("Root's laptop".into()),
+        key_device: Some("root-laptop-01".into()),
+    };
+    let (mut ws, _) = connect_async(&ws_url).await.unwrap();
+    ws_send(&mut ws, login(access.clone())).await;
+    let ServerMessage::Welcome { device_token, .. } = ws_recv(&mut ws).await else {
+        panic!("no welcome");
+    };
+    let device_token = device_token.expect("a device token, as a password login gets");
+    assert_ne!(device_token, access);
+
+    // A device of the account's own: it may set the account up.
+    ws_send(&mut ws, ClientMessage::VaultGet).await;
+    if let ServerMessage::Error { message } = ws_recv(&mut ws).await {
+        assert!(!message.contains("approved through OAuth"), "{message}");
+    }
+    ws_send(
+        &mut ws,
+        ClientMessage::SetIdentity {
+            identity: IdentityInfo {
+                identity_key: vec![1; 32],
+                inbox_key: vec![2; 32],
+                signature: vec![3; 64],
+            },
+            replace: true,
+            device: None,
+            device_list: None,
+        },
+    )
+    .await;
+    if let ServerMessage::Error { message } = ws_recv(&mut ws).await {
+        assert!(!message.contains("approved through OAuth"), "{message}");
+    }
+    drop(ws);
+
+    // The approval is used up; the device token stays.
+    let (mut again, _) = connect_async(&ws_url).await.unwrap();
+    ws_send(&mut again, login(access)).await;
+    match ws_recv(&mut again).await {
+        ServerMessage::Error { message } => {
+            assert!(message.contains("no longer valid"), "{message}")
+        }
+        other => panic!("the approval worked twice: {other:?}"),
+    }
+    let (mut device, _) = connect_async(&ws_url).await.unwrap();
+    ws_send(&mut device, login(device_token)).await;
+    assert!(matches!(
+        ws_recv(&mut device).await,
+        ServerMessage::Welcome { .. }
+    ));
+}
+
 #[tokio::test]
 async fn admin_is_not_granted_to_someone_who_is_not_one() {
     let site = start().await;

@@ -1565,6 +1565,23 @@ async fn login(
             }
             ClientMessage::TokenLogin { token, device, .. } => {
                 let found = match state.db.use_token(&token, TokenKind::Device).await {
+                    // The person's own Heimdall app, approved in the browser
+                    // with the account scope: like a one-time link, the
+                    // token is used up and the login gets a device token,
+                    // as a password login would.
+                    Ok(Some(found)) if found.app && found.allows("account") => {
+                        if let Err(e) = state.db.revoke_token(found.token_id).await {
+                            tracing::error!("token login: {e:#}");
+                            reject("server error".into());
+                            return None;
+                        }
+                        let found = db::TokenUse {
+                            scopes: db::ALL_SCOPES.to_string(),
+                            app: false,
+                            ..found
+                        };
+                        Some((found, device, false))
+                    }
                     Ok(Some(found)) => Some((found, None, true)),
                     Ok(None) => match state.db.use_token(&token, TokenKind::Link).await {
                         Ok(found) => found.map(|f| (f, device, false)),

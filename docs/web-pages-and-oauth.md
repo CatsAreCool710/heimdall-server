@@ -134,9 +134,11 @@ An app that only does this registers with no redirect URIs.
 | `read` | `GET /api/v1/accounts/verify_credentials`: the account's name, address, and whether it is an admin. |
 | `talk` | Logging in to the WebSocket with the token (`token_login`) and using conversations, Echo and push. Unlike the Heimdall apps' own logins, such an app cannot change the account: its keys, devices, vault, recovery copy and inbox, and linking devices, stay with apps the person logged in to themselves. |
 | `admin` | Server administration over the WebSocket, for admins. Without it, an admin's app sees a plain account. |
+| `account` | For the person's own Heimdall apps logging in through the browser. The approval page says plainly that it gives the app everything the password does. The first WebSocket login with the token uses it up, as a one-time login link is, and gets a device token instead: the app becomes one of the account's devices, with its keys, as if it had logged in with the password. |
 
 Tokens last a year from their last use, like device tokens, and show on
 the account page under the app's name, where they can be logged out. None
-of this reaches what is said: an app with a token is not one of the
-person's devices, cannot be linked as one, and so cannot decrypt
-anything.
+of `read`, `talk` or `admin` reaches what is said: an app with such a
+token is not one of the person's devices, cannot be linked as one, and so
+cannot decrypt anything. Only `account` makes an app a device, and the
+approval page says so.

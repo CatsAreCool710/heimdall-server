@@ -60,8 +60,10 @@ use heimdall_server::web_api::{client_addr, web_base};
 
 use crate::web::{self, csrf_field, page};
 
-/// What apps may ask for.
-pub(crate) const SCOPES: [&str; 3] = ["read", "talk", "admin"];
+/// What apps may ask for. `account` is for the person's own Heimdall apps
+/// logging in through the browser: its token is traded, once, for a full
+/// device login, as a password login gets (see the server's token login).
+pub(crate) const SCOPES: [&str; 4] = ["read", "talk", "admin", "account"];
 /// The device code grant's type (RFC 8628, 3.4).
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 /// How long an app's code lives: long enough to find another device and
@@ -396,6 +398,9 @@ fn describe_scope(scope: &str, admin: bool) -> Option<&'static str> {
             "Log in as you to join conversations it has the keys for, and talk and listen in them. It cannot open your conversations, contacts or channels, and cannot change your account's keys or devices."
         }
         "admin" if admin => "Manage this server: sign-ups and accounts.",
+        "account" => {
+            "Become one of your devices, as if you had logged in to it with your password: it gets your account's keys, so it can read and send your messages and change your account."
+        }
         _ => return None,
     })
 }
@@ -413,6 +418,11 @@ fn approval_page(
             p class="lead" { "The app " strong { (client.name) } " wants to use your account." }
             @if !client.website.is_empty() {
                 p { "It says its website is " (client.website) "." }
+            }
+            @if scopes.iter().any(|s| s == "account") {
+                p class="notice problem" {
+                    "This gives the app everything your password does. Allow it only for a Heimdall app you started yourself just now, on a device you trust. If you did not, choose Deny."
+                }
             }
             div class="card" {
                 h2 { "It asks to" }
@@ -684,7 +694,7 @@ async fn register(
         return api_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_scope",
-            &format!("unknown scope {bad}; there are read, talk and admin"),
+            &format!("unknown scope {bad}; there are read, talk, admin and account"),
         );
     }
     let website = app.website.trim();
