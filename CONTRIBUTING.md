@@ -85,6 +85,17 @@ inherits; release tags are `vX.Y.Z`. Before 1.0, a breaking change or a new
 feature raises the minor version and a fix the patch version.
 `rust-version` there is the oldest Rust it builds with; CI checks it.
 
+A build names itself from git, with `heimdall-build` from the protocol
+repository. A dev build is `X.Y.Z-dev.N`: N, the build number, is the
+number of commits, and X.Y.Z is the version in `Cargo.toml`, or the next
+patch version once that one is released. Only `HEIMDALL_RELEASE=1` makes a
+release build, named `X.Y.Z`. Every build also records its commit, that
+commit's date, whether files had changes on top, and the protocol commit:
+`heimdall-server --version` and `heimdall-server server status` show
+them, and crash reports and the log line at start include them. What
+clients are told and the web pages show is only the version in
+`Cargo.toml`, never the build or commit.
+
 `protocol/` is the heimdall-protocol repository, pinned to one commit.
 Change the protocol there first, then move the pin here
 (`git -C protocol pull`, commit `protocol` as `build(protocol): ...`).
@@ -109,9 +120,14 @@ changelog, commits and tags.
 CI builds the source release on every push: `scripts/source-archive.sh`
 makes `dist/heimdall-server-VERSION-src.tar.gz`, with the protocol
 submodule inside, and its SHA-256, the same bytes for the same commit.
-Attach those to the release. CI builds no server programs: operators
-build from source, or use `scripts/package-linux.sh` or the Arch package
-themselves.
+Attach those to the release. Operators build from source, or use
+`scripts/package-linux.sh` or the Arch package themselves.
+
+Every push to `dev` that passes CI becomes a dev build: a pre-release on
+GitHub tagged `vX.Y.Z-dev.N`, with the Linux download
+(`scripts/package-linux.sh`). The newest three are kept. For a release,
+build the downloads on `main` once it is tagged, with `HEIMDALL_RELEASE=1`
+set, and attach them to the release.
 
 Anything worth saying that commit messages do not, write by hand under
 `## [Unreleased]` at the top of `CHANGELOG.md`; at release it joins that
