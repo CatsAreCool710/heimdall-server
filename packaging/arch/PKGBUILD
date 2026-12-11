@@ -44,11 +44,8 @@ build() {
     cargo build --frozen --release -p heimdall-server-bin
 }
 
-check() {
-    cd "$_root"
-    export CARGO_TARGET_DIR="$srcdir/target"
-    cargo test --frozen --release --workspace
-}
+# No check(): CI runs every test on each push, and building the tests too
+# doubles the build on a small server.
 
 package() {
     local bin="$srcdir/target/release/heimdall-server"
