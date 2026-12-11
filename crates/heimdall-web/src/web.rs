@@ -289,6 +289,13 @@ pub(crate) fn page(title: &str, session: Option<&TokenUse>, body: Markup) -> Mar
                         }
                     }
                 }
+                // On every page, so nobody takes it for a finished service.
+                div class="experimental" role="note" {
+                    p {
+                        strong { "Experimental." }
+                        " Heimdall is new and very experimental. Expect bugs and breaking changes, and do not rely on it for anything that matters yet."
+                    }
+                }
                 main id="main" tabindex="-1" {
                     h1 { (title) }
                     (body)

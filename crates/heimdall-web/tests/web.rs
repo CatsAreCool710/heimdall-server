@@ -168,6 +168,20 @@ fn field(page: &str, name: &str) -> String {
     rest[..rest.find('"').unwrap()].to_string()
 }
 
+/// Every page says Heimdall is experimental, error pages included.
+#[tokio::test]
+async fn every_page_says_it_is_experimental() {
+    let site = start().await;
+    for path in ["/", "/login", "/signup", "/no-such-page"] {
+        let (_, body) = site.get(path, None).await;
+        assert!(
+            body.contains("class=\"experimental\" role=\"note\"")
+                && body.contains("very experimental"),
+            "{path} has no experimental notice"
+        );
+    }
+}
+
 #[tokio::test]
 async fn pages_are_locked_down() {
     let site = start().await;

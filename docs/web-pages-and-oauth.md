@@ -6,6 +6,10 @@ apps can log people in without seeing their password. Both are optional:
 the Heimdall apps do everything over their own connection, and a server
 runs fine with the pages off.
 
+Every page shows a notice under its header that Heimdall is very
+experimental and not to be relied on yet. It stays while Heimdall is
+experimental; there is no setting to hide it.
+
 ## Turning them on or off
 
 They are on by default. The `[web]` section of the config changes that

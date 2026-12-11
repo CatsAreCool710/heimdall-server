@@ -18,6 +18,9 @@
   --danger-bg: #fef3f2;
   --ok: #05603a;
   --ok-bg: #ecfdf3;
+  --warn: #7a2e0e;
+  --warn-bg: #fffaeb;
+  --warn-line: #dc6803;
   --header-bg: #1a1f26;
   --header-text: #ffffff;
   --header-muted: #c3cad4;
@@ -41,6 +44,9 @@
     --danger-bg: #2c1513;
     --ok: #7be0a8;
     --ok-bg: #10261b;
+    --warn: #fedf89;
+    --warn-bg: #2a1d08;
+    --warn-line: #f79009;
     --header-bg: #050608;
     --header-text: #ffffff;
     --header-muted: #b6bec9;
@@ -138,6 +144,19 @@ a:hover { color: var(--accent-hover); text-decoration-thickness: 2px; }
 .site-header nav a:hover { border-bottom-color: currentColor; }
 .site-header nav a[aria-current=page] { border-bottom-color: var(--header-muted); }
 .site-header :focus-visible { outline-color: var(--header-focus); }
+
+/* --- experimental notice, on every page --- */
+
+.experimental {
+  background: var(--warn-bg);
+  color: var(--warn);
+  border-bottom: 3px solid var(--warn-line);
+}
+.experimental p {
+  max-width: 46rem;
+  margin: 0 auto;
+  padding: .6rem 1.25rem;
+}
 
 /* --- content --- */
 
