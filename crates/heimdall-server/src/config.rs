@@ -756,8 +756,8 @@ websocket_url = \"wss://heimdall.example.net/ws\"
         assert!(
             FileConfig::parse(
                 "[server]
-domain = \"a.org\"
-websocket_url = \"https://a.org/ws\"
+domain = \"a.example\"
+websocket_url = \"https://a.example/ws\"
 "
             )
             .is_err()
@@ -778,15 +778,17 @@ websocket_url = \"https://a.org/ws\"
         assert!(FileConfig::parse("[server]\n").is_err());
         // Typo in a key.
         assert!(
-            FileConfig::parse("[server]\ndomain = \"a.org\"\n[talk]\nmax_secnds = 5\n").is_err()
+            FileConfig::parse("[server]\ndomain = \"a.example\"\n[talk]\nmax_secnds = 5\n")
+                .is_err()
         );
         // Bad values.
         assert!(FileConfig::parse("[server]\ndomain = \"not a domain\"\n").is_err());
         assert!(
-            FileConfig::parse("[server]\ndomain = \"a.org\"\n[talk]\nmax_seconds = 0\n").is_err()
+            FileConfig::parse("[server]\ndomain = \"a.example\"\n[talk]\nmax_seconds = 0\n")
+                .is_err()
         );
         assert!(
-            FileConfig::parse("[server]\ndomain = \"a.org\"\n[logging]\nformat = \"xml\"\n")
+            FileConfig::parse("[server]\ndomain = \"a.example\"\n[logging]\nformat = \"xml\"\n")
                 .is_err()
         );
     }
@@ -808,11 +810,11 @@ websocket_url = \"https://a.org/ws\"
         // Their own address cannot be the main one.
         assert!(
             FileConfig::parse(
-                "[server]\ndomain = \"a.org\"\nbind = \"127.0.0.1:7373\"\n[web]\nbind = \"127.0.0.1:7373\"\n"
+                "[server]\ndomain = \"a.example\"\nbind = \"127.0.0.1:7373\"\n[web]\nbind = \"127.0.0.1:7373\"\n"
             )
             .is_err()
         );
-        assert!(FileConfig::parse("[server]\ndomain = \"a.org\"\n[web]\nport = 1\n").is_err());
+        assert!(FileConfig::parse("[server]\ndomain = \"a.example\"\n[web]\nport = 1\n").is_err());
     }
 
     #[test]
@@ -821,7 +823,7 @@ websocket_url = \"https://a.org/ws\"
         let path = dir.path().join("heimdall.toml");
         std::fs::write(
             &path,
-            "[server]\ndomain = \"a.org\"\n[logging]\ndirectory = \"logs\"\n",
+            "[server]\ndomain = \"a.example\"\n[logging]\ndirectory = \"logs\"\n",
         )
         .unwrap();
         let c = FileConfig::load(&path).unwrap();

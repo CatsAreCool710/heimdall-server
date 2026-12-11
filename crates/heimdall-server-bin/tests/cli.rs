@@ -63,7 +63,7 @@ fn admin_commands() {
         &["config", "init", "--domain", "PTT.Example.org"],
         None,
     );
-    assert!(fails(&config, &["config", "init", "--domain", "x.org"]).contains("--force"));
+    assert!(fails(&config, &["config", "init", "--domain", "x.example"]).contains("--force"));
     let check = ok(&config, &["config", "check"], None);
     assert!(check.contains("Domain: ptt.example.org"));
     assert!(check.contains("OPAQUE server key: not made yet"), "{check}");

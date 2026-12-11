@@ -2786,7 +2786,7 @@ mod tests {
                 .unwrap()
         );
         let cert = DeviceCert {
-            address: "kim@a.org".into(),
+            address: "kim@a.example".into(),
             device: "device01".into(),
             key: vec![4; 32],
             signature: vec![5; 64],

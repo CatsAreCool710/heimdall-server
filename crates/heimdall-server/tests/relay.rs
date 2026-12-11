@@ -630,7 +630,7 @@ async fn login_rules() {
         "protocol"
     ));
     assert!(is_error(
-        attempt("Kim@other.net", PASSWORD, PROTOCOL_VERSION).await,
+        attempt("Kim@other.example", PASSWORD, PROTOCOL_VERSION).await,
         "another server"
     ));
 
@@ -4705,7 +4705,7 @@ async fn sign_up_from_the_app_follows_the_sign_up_setting() {
     for (name, password, word) in [
         ("lee", PASSWORD, "taken"),
         ("Echo", PASSWORD, "reserved"),
-        ("x@other.net", PASSWORD, "another server"),
+        ("x@other.example", PASSWORD, "another server"),
     ] {
         let (_, reply) = first_reply(&server.url, signup(name, password, None)).await;
         assert!(
