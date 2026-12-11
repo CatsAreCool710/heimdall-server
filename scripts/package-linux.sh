@@ -24,7 +24,7 @@ mkdir -p "$root/scripts" "$root/packaging"
 install -m 755 "$target/release/heimdall-server" "$root/"
 install -m 755 scripts/install.sh "$root/scripts/"
 cp -r packaging/systemd packaging/nginx.conf packaging/certbot-deploy-hook.sh "$root/packaging/"
-cp README.md CHANGELOG.md "$root/"
+cp README.md CHANGELOG.md LICENSE "$root/"
 
 mkdir -p dist
 tar -C "$stage" --owner=0 --group=0 -czf "dist/$name.tar.gz" "$name"

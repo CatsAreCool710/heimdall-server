@@ -15,6 +15,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.91"
 publish = false
+license = "AGPL-3.0-only"
 
 # Password stretching (Argon2, which OPAQUE runs on the client: the
 # server's command line and the tests play the client) is far too slow

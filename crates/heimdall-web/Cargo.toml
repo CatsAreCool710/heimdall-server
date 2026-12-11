@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
 description = "Heimdall's web pages: sign-up, log-in, account and admin pages, and OAuth for apps"
 
 [dependencies]

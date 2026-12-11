@@ -36,6 +36,11 @@ runs any operator command against it, for example `user list`. On
 Windows, stop the test server before building: a running program's file
 is locked.
 
+## Licence
+
+Contributions are under the GNU Affero General Public License, version 3
+only, as the server is. See the README.
+
 ## Branches
 
 - `dev` is where work happens. Branch from it, and open pull requests into

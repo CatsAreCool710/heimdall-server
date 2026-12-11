@@ -52,8 +52,8 @@ allow = [
     "Zlib",
 ]
 
-# Our own crates are not published (publish = false), so their license is
-# not checked until one is chosen.
+# Heimdall's own crates are AGPL-3.0-only (LICENSE); they are not
+# published (publish = false), so cargo-deny does not check them.
 # speech-dispatcher writes the deprecated SPDX name "LGPL-2.1"; it is
 # offered under MIT or Apache-2.0 too.
 [[licenses.clarify]]

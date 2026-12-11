@@ -107,6 +107,15 @@ reader, please report it.
 If software made with AI isn't for you, that's completely fine, and no hard
 feelings.
 
+## Licence
+
+The server is free software under the GNU Affero General Public
+License, version 3 only ([LICENSE](LICENSE)). You may use, change and
+share it. If you share a changed version, or let people use a changed
+server over a network, you must offer them its source code under the
+same licence. The protocol crates (`protocol/`) are under the Apache
+License, version 2.0.
+
 ## Contributing
 
 See `CONTRIBUTING.md`: setting up (`scripts/setup-dev.sh`), the `dev` and
