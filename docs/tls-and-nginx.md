@@ -70,9 +70,10 @@ What the sample does:
 - Passes the web pages, and gives the forms that check a password, make
   an account or hand out a token (`/login`, `/signup`,
   `/account/password`, `/oauth/token`) a stricter rate limit.
-- Sets `Strict-Transport-Security`. Heimdall sets the pages' other
-  security headers itself; do not add them again in nginx, or browsers see
-  two policies.
+- Sets `Strict-Transport-Security` on every answer, and drops the copy
+  Heimdall sends on its pages (`proxy_hide_header`), so browsers see one.
+  Heimdall sets the pages' other security headers itself; do not add them
+  again in nginx, or browsers see two policies.
 - Sends `X-Real-IP` with the client's address. Heimdall trusts that
   header only from a loopback peer, that is nginx on the same machine, and
   uses it for rate limits and logs.
