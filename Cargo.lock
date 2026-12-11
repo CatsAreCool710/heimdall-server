@@ -481,6 +481,7 @@ dependencies = [
  "bitcoin_hashes",
  "serde",
  "unicode-normalization",
+ "zeroize",
 ]
 
 [[package]]
@@ -2079,7 +2080,6 @@ dependencies = [
  "crypto_box",
  "ed25519-dalek",
  "heimdall-proto",
- "hkdf 0.12.4",
  "openmls",
  "openmls_basic_credential",
  "openmls_rust_crypto",
@@ -2102,6 +2102,7 @@ name = "heimdall-opaque"
 version = "0.1.0"
 dependencies = [
  "argon2 0.5.3",
+ "base16ct 0.2.0",
  "opaque-ke",
  "rand_core 0.6.4",
  "sha2 0.10.9",
