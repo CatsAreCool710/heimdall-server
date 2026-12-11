@@ -272,9 +272,12 @@ impl Rooms {
     }
 
     /// Puts the accounts the channel's rules do not allow out of its room.
-    pub fn rule_out(&mut self, room: &str, channel: &ChannelState) {
+    /// Returns the push watches their connections listened with, to be
+    /// deleted: a banned account is not woken about the room.
+    #[must_use]
+    pub fn rule_out(&mut self, room: &str, channel: &ChannelState) -> Vec<String> {
         let Some(live) = self.rooms.get(room) else {
-            return;
+            return Vec::new();
         };
         let rules = server_rules(channel, room);
         let out: Vec<RoomConnId> = live
@@ -287,6 +290,10 @@ impl Rooms {
                     .is_some_and(|c| rules.as_ref().is_some_and(|r| !r.allows(&c.account)))
             })
             .collect();
+        let watches = out
+            .iter()
+            .filter_map(|c| live.watching.get(c).cloned())
+            .collect();
         for conn in out {
             self.leave(conn, room);
             self.send(
@@ -296,6 +303,7 @@ impl Rooms {
                 },
             );
         }
+        watches
     }
 
     /// Whether the connection has the room open.
@@ -1219,6 +1227,10 @@ async fn handle_inner(
                 let account = state.rooms.lock().account(conn);
                 let rules = channel.as_ref().and_then(|c| server_rules(c, &room));
                 if rules.is_some_and(|r| !r.allows(&account)) {
+                    // Nor woken about it.
+                    if let Some(watch) = &watch {
+                        db.unwatch(&room, watch).await?;
+                    }
                     send(RoomEvent::Banned { room });
                     return Ok(());
                 }
@@ -1588,7 +1600,10 @@ async fn handle_inner(
             }
             let ruled = current.clone();
             channel_changed(state, &room, current);
-            state.rooms.lock().rule_out(&room, &ruled);
+            let watches = state.rooms.lock().rule_out(&room, &ruled);
+            for watch in watches {
+                db.unwatch(&room, &watch).await?;
+            }
         }
         RoomRequest::SetAdmins {
             room,
@@ -1653,7 +1668,10 @@ async fn handle_inner(
             }
             let ruled = current.clone();
             channel_changed(state, &room, current);
-            state.rooms.lock().rule_out(&room, &ruled);
+            let watches = state.rooms.lock().rule_out(&room, &ruled);
+            for watch in watches {
+                db.unwatch(&room, &watch).await?;
+            }
         }
         RoomRequest::Watch {
             room,

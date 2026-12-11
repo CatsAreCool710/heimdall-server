@@ -3252,6 +3252,38 @@ async fn channels_keep_banned_accounts_out() {
     ana.open(&channel).await;
     recv_room(&mut kim.ws).await; // Ana joined
 
+    // Ana's phone watches the room for talk (watches are kept for rooms
+    // with a group).
+    server
+        .db
+        .create_room(&room, &channel.auth_key(), &[1], false, None)
+        .await
+        .unwrap()
+        .unwrap();
+    {
+        use base64::Engine;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use web_push_native::p256;
+        use web_push_native::p256::elliptic_curve::sec1::ToSec1Point;
+        let secret = p256::SecretKey::from_slice(&[7u8; 32]).unwrap();
+        let watch = RoomRequest::Watch {
+            room: room.clone(),
+            watch: "ana-watch".into(),
+            endpoint: "https://push.example.org/up/ana".into(),
+            p256dh: URL_SAFE_NO_PAD.encode(secret.public_key().to_sec1_point(false).as_bytes()),
+            auth: URL_SAFE_NO_PAD.encode([9u8; 16]),
+        };
+        send_room(&mut ana.ws, watch).await;
+    }
+    let watched = async {
+        while server.db.watches(&room).await.unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), watched)
+        .await
+        .expect("the watch was not kept");
+
     // Banned, Ana is put out at once and cannot come back.
     let rules = |version, banned: &[&str]| Policy {
         room: room.clone(),
@@ -3283,6 +3315,8 @@ async fn channels_keep_banned_accounts_out() {
         recv_room(&mut kim.ws).await,
         RoomEvent::Left { .. }
     ));
+    // Her phone is not woken about the room any more.
+    assert!(server.db.watches(&room).await.unwrap().is_empty());
     let open = ana.open_request(&channel, None);
     send_room(&mut ana.ws, open).await;
     assert_eq!(
