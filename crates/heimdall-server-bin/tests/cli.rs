@@ -234,7 +234,13 @@ fn server_status_and_migrate() {
 
     // Before the database exists, status changes nothing and says so.
     let status = ok(&config, &["server", "status"], None);
-    assert!(status.starts_with("Heimdall "), "{status}");
+    assert!(status.starts_with("Heimdall server "), "{status}");
+    // Which build, for a bug report.
+    assert!(status.contains(", commit "), "{status}");
+    let short = ok(&config, &["-V"], None);
+    assert!(short.starts_with("heimdall-server 0."), "{short}");
+    assert!(!short.contains("commit"), "{short}");
+    assert!(ok(&config, &["--version"], None).contains(", commit "));
     assert!(status.contains("not made yet"), "{status}");
     assert!(!dir.path().join("heimdall.db").exists());
 

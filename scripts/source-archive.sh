@@ -3,7 +3,8 @@
 # its submodules (git archive, so only tracked files), as
 # dist/NAME-VERSION-src.tar.gz with a .sha256 beside it. The same commit
 # always gives the same archive: files in name order, owned by root, dated
-# at the commit.
+# at the commit. A BUILD-INFO file in it names the commit, for builds from
+# it, which have no git history.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -21,6 +22,13 @@ if [ -f .gitmodules ]; then
         git -C "$path" archive --format=tar --prefix="$prefix/$path/" HEAD | tar -x -C "$stage"
     done
 fi
+# What a build from it is named, as git would have said (heimdall-build).
+{
+    echo "commit=$(git rev-parse HEAD)"
+    echo "date=$(git log -1 --format=%cs HEAD)"
+    echo "count=$(git rev-list --count HEAD)"
+    echo "protocol=$(git rev-parse -q --verify HEAD:protocol 2>/dev/null || true)"
+} >"$stage/$prefix/BUILD-INFO"
 
 mkdir -p dist
 archive=dist/$prefix-src.tar.gz

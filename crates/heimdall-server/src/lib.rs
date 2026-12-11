@@ -53,8 +53,17 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tracing::Instrument;
 
-/// Name and version reported in `Welcome`.
+/// Name and version reported in `Welcome` and on the web pages: anyone
+/// sees it, so it gives the version only, never which build or commit.
 pub const SERVER_NAME: &str = concat!("Heimdall ", env!("CARGO_PKG_VERSION"));
+
+/// This build's version, such as `0.1.1-dev.57` (see heimdall-build).
+pub const VERSION: &str = env!("HEIMDALL_VERSION");
+
+/// This build in full, for the server's own logs, crash reports and
+/// `server status`: version, commit and protocol commit. Never sent to
+/// clients or shown on the web pages.
+pub const BUILD_INFO: &str = env!("HEIMDALL_BUILD_INFO");
 
 /// How many bytes may wait to go out to one client before it is taken to
 /// have stopped reading and is disconnected: room for a vault and a large

@@ -6,6 +6,9 @@ rust-version.workspace = true
 publish.workspace = true
 description = "The Heimdall push-to-talk relay: everything but the web pages and the command line"
 
+[build-dependencies]
+heimdall-build = { path = "../../protocol/crates/heimdall-build" }
+
 [dependencies]
 heimdall-proto = { path = "../../protocol/crates/heimdall-proto" }
 axum = { version = "0.8.9", features = ["json", "ws"] }

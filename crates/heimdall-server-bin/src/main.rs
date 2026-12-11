@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 use heimdall_proto::SignupMode;
 use heimdall_server::config::{self, FileConfig};
 use heimdall_server::db::{AuthError, Db, NewAccount};
-use heimdall_server::{SERVER_NAME, WebPages, crash, history, logging, serve_until};
+use heimdall_server::{BUILD_INFO, VERSION, WebPages, crash, history, logging, serve_until};
 use secrecy::{ExposeSecret, SecretString};
 
 /// The config file when neither `--config` nor `HEIMDALL_CONFIG` names one.
@@ -26,7 +26,7 @@ const DEFAULT_CONFIG: &str = match option_env!("HEIMDALL_DEFAULT_CONFIG") {
 /// First time: `heimdall-server config init --domain ptt.example.org`, then
 /// `heimdall-server user add yourname`, then start it.
 #[derive(Parser)]
-#[command(version, about)]
+#[command(name = "heimdall-server", version = VERSION, long_version = BUILD_INFO, about)]
 struct Args {
     /// Config file.
     #[arg(
@@ -348,7 +348,7 @@ async fn server_command(cmd: ServerCommand, config_path: &Path) -> anyhow::Resul
     };
     match cmd {
         ServerCommand::Status => {
-            println!("{SERVER_NAME}");
+            println!("Heimdall server {BUILD_INFO}");
             println!("Config: {}", config_path.display());
             match &pending {
                 None => println!(
@@ -450,7 +450,7 @@ async fn run_server(config_path: &Path) -> anyhow::Result<()> {
         domain = %file.server.domain,
         database = %file.database.path.display(),
         max_talk_seconds = file.talk.max_seconds,
-        "{SERVER_NAME} listening on ws://{}/ws",
+        "Heimdall server {BUILD_INFO}, listening on ws://{}/ws",
         listener.local_addr()?
     );
     let web = web_pages(&file.web).await?;
