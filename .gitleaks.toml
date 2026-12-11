@@ -1,0 +1,10 @@
+# gitleaks (https://github.com/gitleaks/gitleaks): run by CI, the
+# pre-commit hook when gitleaks is installed, and scripts/lint-repo.sh.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Checksums and test fixtures, not secrets"
+paths = [
+  '''(^|/)Cargo\.lock$''',
+]

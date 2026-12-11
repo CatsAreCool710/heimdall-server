@@ -14,11 +14,32 @@
 /packaging/arch/pkg/
 /packaging/arch/*.pkg.tar*
 
-# The local development server
+# The local test server from scripts/dev.sh: config, database, passwords
 /dev
-*.db
-*.db-shm
-*.db-wal
 
 # Linux release archives (scripts/package-linux.sh)
 /dist
+
+# Secrets and local settings: never committed
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.age
+secrets/
+*.local.toml
+
+# Databases, from tests or local runs
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Editors and operating systems
+.vs/
+*.code-workspace
+Thumbs.db
+desktop.ini

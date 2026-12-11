@@ -1,8 +1,28 @@
 #!/bin/sh
-# Refuses commits whose Rust code is not formatted.
+# Before each commit: nothing private staged, no secrets in what is
+# staged (when gitleaks is installed), and the Rust code formatted.
+
+# Files that must never be committed, even with git add --force: local
+# test data, databases, keys and environment files.
+bad=$(git diff --cached --name-only --diff-filter=AM | grep -E \
+    '(^|/)dev/|\.(db|db-wal|db-shm|sqlite3?|pem|key|p12|pfx|age)$|(^|/)\.env(\.|$)|(^|/)test-accounts\.txt$' || true)
+if [ -n "$bad" ]; then
+    echo "pre-commit: these look like local data or secrets and are not committed:" >&2
+    echo "$bad" | sed 's/^/  /' >&2
+    echo "Unstage them with: git restore --staged FILE" >&2
+    exit 1
+fi
+
+if command -v gitleaks >/dev/null 2>&1; then
+    if ! gitleaks git . --staged --no-banner --redact --log-level warn; then
+        echo "pre-commit: gitleaks found what looks like a secret in the staged changes." >&2
+        exit 1
+    fi
+fi
+
 if ! command -v cargo >/dev/null 2>&1; then
     echo "pre-commit: cargo is not on the PATH, so formatting cannot be checked." >&2
-    echo "Add ~/.cargo/bin to the PATH, or commit with --no-verify." >&2
+    echo "Add ~/.cargo/bin to the PATH." >&2
     exit 1
 fi
 if ! cargo fmt --all --check >/dev/null 2>&1; then

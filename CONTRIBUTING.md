@@ -11,6 +11,31 @@ scripts/setup-dev.sh
 
 It turns on the git hooks in `.githooks`, fetches the protocol submodule and switches to `dev`.
 
+For the lint checks, install [gitleaks](https://github.com/gitleaks/gitleaks),
+[shellcheck](https://www.shellcheck.net) and
+[actionlint](https://github.com/rhysd/actionlint) if you can; the hooks and
+`scripts/check.sh` use them when they are there.
+
+## A local test server
+
+`scripts/dev.sh` keeps a test server in `dev/`, which git ignores: its
+config, database and passwords never go into the repository.
+
+```
+scripts/dev.sh setup      # build, write dev/heimdall.toml for heimdall.test, make kim (admin), sam and ana
+scripts/dev.sh run        # serve on ws://127.0.0.1:7373 (Ctrl+C stops it)
+scripts/dev.sh accounts   # the test accounts and their random passwords
+scripts/dev.sh add bo     # one more account; --admin for an admin
+scripts/dev.sh reset --yes
+```
+
+The apps take `.test` names and `127.0.0.1` as a test server and connect
+without TLS, so `kim@heimdall.test` logs in straight away. The web pages
+are at `http://127.0.0.1:7373/`. `heimdall-server -c dev/heimdall.toml`
+runs any operator command against it, for example `user list`. On
+Windows, stop the test server before building: a running program's file
+is locked.
+
 ## Branches
 
 - `dev` is where work happens. Branch from it, and open pull requests into
@@ -32,15 +57,23 @@ check them.
 
 ## Checks
 
-Nothing broken should get pushed, so the same checks run in three places:
+Nothing broken or private should get pushed, so the same checks run in
+three places:
 
-- **Before each commit:** formatting (`cargo fmt --all` fixes it).
-- **Before each push:** `scripts/check.sh`: formatting, clippy with warnings as
-  errors, and every test.
+- **Before each commit** (`.githooks/pre-commit`): nothing that looks like
+  local data or a secret is staged (`dev/`, databases, keys, `.env`
+  files), gitleaks finds no secret in the staged changes (when gitleaks is
+  installed), and the code is formatted (`cargo fmt --all` fixes it).
+- **Before each push:** `scripts/check.sh`: formatting, clippy with
+  warnings as errors, every test, and `scripts/lint-repo.sh`: gitleaks
+  over the whole history, shellcheck on the scripts and hooks, and
+  actionlint on the workflows. A lint tool that is not installed is
+  skipped with a note; CI always runs it.
 - **CI** (GitHub Actions, `.github/workflows/ci.yml`): the same check on
   Linux and Windows, a build with the oldest supported Rust, `cargo deny`
-  (security advisories, licenses, where crates come from), and the commit
-  messages of each pull request.
+  (security advisories, licenses, where crates come from), the secrets,
+  scripts and workflows check, and the commit messages of each pull
+  request.
 
 `git push --no-verify` skips the hook, for emergencies only: CI still runs.
 
@@ -72,6 +105,13 @@ git switch dev && git merge main && git push
 
 The script runs the checks, sets the version, adds the release to the
 changelog, commits and tags.
+
+CI builds the source release on every push: `scripts/source-archive.sh`
+makes `dist/heimdall-server-VERSION-src.tar.gz`, with the protocol
+submodule inside, and its SHA-256, the same bytes for the same commit.
+Attach those to the release. CI builds no server programs: operators
+build from source, or use `scripts/package-linux.sh` or the Arch package
+themselves.
 
 Anything worth saying that commit messages do not, write by hand under
 `## [Unreleased]` at the top of `CHANGELOG.md`; at release it joins that
@@ -109,6 +149,8 @@ welcome too, on the same terms as any other:
   be ready to explain it.
 - Changes to encryption, login or what the server can see need a clear
   explanation of why they're safe, whoever or whatever wrote them.
+- Coding agents: see [AGENTS.md](AGENTS.md) for the layout, commands and
+  rules they most often need.
 
 ## Privacy and accessibility
 
@@ -119,3 +161,5 @@ Two rules hold for every change:
   conversations. Admins cannot snoop, by design.
 - The apps must work fully with a screen reader: native controls with
   labels, and announcements spoken through it.
+- The apps must also be clear to sighted people: a tidy layout, visible
+  focus, and visible text for anything spoken or played as a sound.

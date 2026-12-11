@@ -33,29 +33,22 @@ jobs:
       - run: scripts/check.sh
         shell: bash
 
-  linux-package:
-    name: Linux server archive
-    # The oldest supported Ubuntu, so the server runs on older glibc too.
-    runs-on: ubuntu-22.04
+  source:
+    name: Source release
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - uses: Swatinem/rust-cache@v2
-      # GitHub's runners have rustup; a local run (act) may not.
-      - name: Rust
-        run: |
-          if ! command -v rustup >/dev/null; then
-            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
-            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          fi
-      - run: scripts/package-linux.sh
+          # The commit date stamps the archive's files.
+          fetch-depth: 1
+      - run: scripts/source-archive.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: heimdall-server-linux
+          name: heimdall-server-source
           path: |
-            dist/*.tar.gz
-            dist/*.tar.gz.sha256
+            dist/*-src.tar.gz
+            dist/*-src.tar.gz.sha256
           if-no-files-found: error
 
   msrv:
@@ -87,3 +80,20 @@ jobs:
         with:
           submodules: recursive
       - uses: EmbarkStudios/cargo-deny-action@v2
+
+  hygiene:
+    name: Secrets, scripts and workflows
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The whole history, so gitleaks checks every commit.
+          fetch-depth: 0
+      - name: Secrets (gitleaks, every commit)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Shell scripts and hooks (shellcheck)
+        run: shellcheck scripts/*.sh .githooks/*
+      - name: Workflows (actionlint)
+        run: docker run --rm -v "$PWD:/repo" --workdir /repo rhysd/actionlint:1.7.7 -color

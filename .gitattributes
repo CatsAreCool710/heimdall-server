@@ -1,5 +1,22 @@
 # Keep LF everywhere: the shell scripts and PKGBUILDs must run on Linux
 # whatever the checkout machine prefers.
 * text=auto eol=lf
+*.sh text eol=lf
+.githooks/* text eol=lf
 *.ps1 text eol=crlf
+
+# Not text: never converted or diffed as text.
 *.dll binary
+*.exe binary
+*.png binary
+*.ico binary
+*.jpg binary
+*.wav binary
+*.ogg binary
+*.opus binary
+*.flac binary
+*.zip binary
+*.gz binary
+
+# Written by cargo: collapsed in reviews, merged by regenerating.
+Cargo.lock linguist-generated=true
