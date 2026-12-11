@@ -18,7 +18,7 @@ intent, not a guarantee.
   which IP address while connected, how many devices they have, and
   whether they use an authenticator app or passkeys. Not their passwords:
   logins use OPAQUE, so the server never sees one.
-- **Who talks to whom:** like a Matrix or Mastodon server, it knows who is
+- **Who talks to whom:** like other chat servers, it knows who is
   connected and which conversations they are in, and so who talks with
   whom and when, and for how long someone talks. It keeps that in memory
   only and does not log it, using it to pass conversations on and keep
@@ -31,7 +31,7 @@ intent, not a guarantee.
   accounts opened each channel in the last 30 days**, with the last time
   only, for the limit on members per channel and for staff's list of
   channels. Older ones are forgotten.
-- **Accounts kept out of a channel** by the server's moderators, and
+- **Accounts blocked from a channel** by the server's moderators, and
   **blocked channel names**.
 - **Reports** people send the moderators: who sent each, whom it is
   about, the conversation, what the reporter says, and any copy of what
@@ -39,7 +39,7 @@ intent, not a guarantee.
   signed message: it proves nothing about who said what. Reports are kept
   until a moderator dismisses them (at most the newest 1,000), never
   logged, and seen only by the server's staff.
-- **Stored history:** when each stored message or voice turn was sent and
+- **Stored history:** when each stored text or voice message was sent and
   how big it is, for as long as it is kept, but not who sent it or what it
   says.
 - **Announcements** you send, which are not end-to-end encrypted: the
@@ -48,25 +48,25 @@ intent, not a guarantee.
 ## What it cannot see
 
 - **What is said.** Audio, text messages and channels' welcome messages
-  are end-to-end encrypted on the devices. Live, the server does see who
-  sends a message or a nudge to which conversation. The server
-  holds no key that opens them, and neither do you as its operator.
-- **People's lists.** Contacts, channels and settings are kept in a vault
-  sealed with the account's key; the server stores only its size.
-  Contact invitations go to an inbox, sealed to the person invited.
-- **Display names and status messages.** Each account's profile is sealed
+  are end-to-end encrypted on the devices. The server holds no key that
+  opens them, and neither do you as whoever runs it. It does see, live,
+  who sends a message or a nudge to which conversation.
+- **People's lists.** Contacts, channels and settings are kept in saved
+  data encrypted with the account's key; the server stores only its size.
+  Contact requests go to an inbox, encrypted for the person they are sent to.
+- **Display names and status messages.** Each account's profile is encrypted
   with a key only its contacts and fellow members get; the server stores
-  and hands out the sealed copy, and knows people only by their address.
-  Availability (available, away, busy) travels sealed inside
+  and hands out the encrypted copy, and knows people only by their address.
+  Availability (available, away, busy) travels encrypted inside
   conversations. Someone invisible still has a connection you can see,
   and their rooms open on it; the server only stops telling the others in
   those rooms that they came or went.
-- **Recovery copies** of account keys, which are sealed with the person's
-  recovery words.
+- **Key backups** of account keys, which are encrypted with the person's
+  recovery key.
 
 ## What is on your disk
 
-The database holds the sealed data above, plus the server's own secrets;
+The database holds the encrypted data above, plus the server's own secrets;
 see [backups](operating.md#backups). Logs hold logins, staff actions and
 failures (never what a report says, nor whom it names), with IP addresses only as `[logging] addresses` says (failed
 logins only, by default); never rooms or who is in them. Set the

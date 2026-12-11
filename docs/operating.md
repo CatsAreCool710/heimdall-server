@@ -25,8 +25,8 @@ What each level holds:
 |-------|----------------|
 | `error` | Failures of the server itself: the database, a panic. |
 | `warn` | Also failed logins and what the server turned away or could not do. |
-| `info` (the default) | Also startup and its settings, logins, sign-ups, new accounts, that an admin request was carried out or refused, password and second-factor changes, and stopping. No line at this level or above names an account. |
-| `debug` | Also which account each of those lines was about, what an admin request did, every talk turn's start and end, and dropped frames. Use it to find a bug, then go back to `info`: logs outlive what the server otherwise remembers of who did what. |
+| `info` (the default) | Also startup and its settings, logins, sign-ups, new accounts, that an admin request was carried out or refused, password and two-step verification changes, and stopping. No line at this level or above names an account. |
+| `debug` | Also which account each of those lines was about, what an admin request did, when each person starts and stops talking, and dropped frames. Use it to find a bug, then go back to `info`: logs outlive what the server otherwise remembers of who did what. |
 | `trace` | Also the detail of the libraries underneath (the database, QUIC, HTTP). Very large. |
 
 One line is the exception to "no account at `info`": if two accounts'
@@ -86,8 +86,8 @@ Ctrl+C in a terminal, stop the server gracefully:
 1. It takes no new connections.
 2. It tells every connected app that it is restarting and about how long
    that takes: `[server] restart_seconds`, 10 by default.
-3. Talk turns in progress end as if their talkers had let go, and what was
-   said so far is kept like any other turn.
+3. Anyone talking is stopped as if they had let go, and what they said
+   so far is kept like any other voice message.
 4. Each connection is closed once it has taken what was queued for it
    (a WebSocket with close code 1001, going away). The server waits at
    most 5 seconds for this.
@@ -95,7 +95,7 @@ Ctrl+C in a terminal, stop the server gracefully:
 
 The apps keep their sessions: they say "Connection lost. Reconnecting.",
 wait the time the server gave, then log in again by themselves with the
-device's kept login and say "Reconnected." People need not do anything.
+device's saved login and say "Reconnected." People need not do anything.
 If the server stays down, the apps keep trying, at most every 30 seconds.
 
 ### Restarting with a warning
@@ -179,15 +179,15 @@ of its own:
 - **The server's own QUIC certificate and key**, if you did not give it a
   Let's Encrypt certificate.
 - Accounts, their OPAQUE records, hashes of device tokens, web sessions
-  and invitation codes, second-factor secrets and hashed backup codes,
+  and invite codes, authenticator app secrets and hashed backup codes,
   passkeys.
-- The sealed data of people's accounts: their vaults, inboxes, sealed
-  recovery copies, sealed profiles (display name and status message),
+- The encrypted data of people's accounts: their saved lists, inboxes,
+  key backups, profiles (display name and status message),
   published keys and device certificates, which the server cannot open.
 - Channels: names of public ones, signed rules and staff lists, bans, and
-  the groups' sealed state; stored messages and voice turns, sealed; who
-  made each, which accounts opened each in the last 30 days, and who the
-  server's moderators keep out of each.
+  the groups' encrypted state; stored text and voice messages, encrypted;
+  who created each, which accounts opened each in the last 30 days, and
+  who the server's moderators blocked from each.
 - Blocked channel names, and the reports people sent the moderators until
   one dismisses them.
 
@@ -275,10 +275,10 @@ a server whose version is not theirs, saying which needs updating.
 
 ## Stored history
 
-The server keeps conversations' text messages and recorded voice turns
-for members who were away, sealed: it stores the bytes but cannot read or
+The server keeps conversations' text and voice messages for members who
+were offline, encrypted: it stores the bytes but cannot read or
 play them, and does not store who sent each one. It also keeps admins'
-announcements for those who were not logged in.
+announcements for people who were not logged in.
 
 ### How much is kept
 
@@ -286,7 +286,7 @@ Each conversation's history is limited at four levels. Each level can only
 keep less than the one above, down to nothing:
 
 1. **The server**, in `[history]`: by default 30 days and 10,000 messages,
-   and 24 hours and 50 voice turns, per conversation, with at most
+   and 24 hours and 50 voice messages, per conversation, with at most
    1,024 MB of voice and 1,024 MB of text in all; past those the oldest go
    first. See [configuration](configuration.md#history).
 2. **The conversation.** A channel's admins set it in the channel's signed
@@ -302,8 +302,8 @@ only: nothing is stored.
 
 ### What is not kept
 
-- Voice turns shorter than half a second.
-- Of a longer turn, anything past the first 640 KiB of sound (several
+- Voice messages shorter than half a second.
+- Of a longer voice message, anything past the first 640 KiB of sound (several
   minutes of speech): the rest goes only to those listening live.
 - Anything for a conversation that has no encrypted group on the server
   yet.
@@ -314,13 +314,14 @@ only: nothing is stored.
 
 - When it is older or more than the limits allow; the server checks every
   minute.
-- When a member deletes their own message for everyone, or a channel
-  admin removes one.
+- When a member deletes their own message for everyone, or a channel's
+  staff delete one.
 - When a contact conversation is closed.
-- When an operator deletes a channel or purges a room (below).
-- When a channel moves to a new room: the old room's history and welcome
-  message are deleted, and members seal the welcome message again in the
-  new room.
+- When whoever runs the server deletes a channel or purges a room from
+  the command line, or the server's staff delete a channel (below).
+- When a channel moves to a new room (it gets a new key): the old room's
+  history and welcome message are deleted, and members encrypt the welcome
+  message again in the new room.
 
 ## Announcements and the message of the day
 
@@ -365,7 +366,7 @@ name on the server, only a room id.
 | Command | What it does |
 |---------|--------------|
 | `channel list` | Lists public channels' names, and how many invite-only channels there are. |
-| `channel delete NAME` | Takes a public channel out of the directory, deletes its conversation and stored history, and forgets the rooms it moved away from. Those in it are put out of the conversation; a channel made later with the name starts a new one. |
+| `channel delete NAME` | Takes a public channel out of the directory, deletes its conversation and stored history, and forgets the rooms it moved away from. Those in it are removed from the conversation; a channel created later with the name starts a new one. |
 | `channel reset NAME` | Starts a broken or taken-over channel's conversation over with a fresh group. Members join the new one the next time they connect. |
 | `channel reset-room ROOM` | The same by room id, for an invite-only channel. |
 | `channel purge NAME` | Deletes a channel's stored history and welcome message. |
@@ -390,7 +391,7 @@ ones that depend on the server's size are in
 | Connections | 20 per account; 500 open conversations per connection. |
 | Anything sent | 600 messages a minute per account, from all its connections together; audio, 75 frames a second after a burst of 100, also per account. |
 | Logging in and signing up | 10 tries a minute per address (an IPv6 /64), and 30 per IPv6 /48. After 10 wrong passwords for one name from one address (an IPv6 /64) within 15 minutes, that name cannot log in with a password from there until the 15 minutes are over. From everywhere together, a name may be tried 20 times, then once every 30 seconds: guesses spread over many addresses come slowly, but nobody can lock someone else out. Addresses the name logged in from in the last 30 days are not slowed; saved logins on devices keep working. A login counts when it starts and is taken back when it turns out right. Second-factor codes count toward the same limits, and three wrong ones end a login. Names longer than any account's are refused before anything is counted. |
-| Notes for someone's inbox (contact requests, invitations) | From one account to one other: 20, then 6 a minute. In all: 100, then 60 a minute. |
+| Contact requests and channel invites | From one account to one other: 20, then 6 a minute. In all: 100, then 60 a minute. |
 | Messages | 30 a minute per account. |
 | Nudges | One every 5 seconds per account, and one a minute to a channel. |
 | History requests | 120 a minute, in bursts of up to 600. One answer holds at most 200 items and 512 KiB, and says if more follow. |

@@ -101,7 +101,7 @@ rest of the 15 minutes. Wait, and check the name. See
 ### Someone lost their authenticator app and backup codes
 
 `heimdall-server user second-factor-off NAME`; see
-[second factors](accounts.md#second-factors-and-resetting-them).
+[two-step verification](accounts.md#two-step-verification-and-resetting-it).
 
 ### Every login seems to come from 127.0.0.1
 
@@ -139,9 +139,9 @@ apps.
 
 A running server checks its connections every 30 seconds and picks up a
 new announcement or message of the day within a minute. A staff role
-given or taken reaches the person's open apps within 30 seconds.
+given or removed reaches the person's open apps within 30 seconds.
 
-## Old history, logins or invitations are not deleted
+## Old history, logins or invites are not deleted
 
 Nothing is deleted by age while the clock reads before 2026, and for a
 day after it jumps by more than an hour, while the server runs or

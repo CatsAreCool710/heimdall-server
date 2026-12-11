@@ -42,9 +42,9 @@ folder, and the fingerprint of the server's OPAQUE key once it exists.
 ## What owners change from the apps
 
 The server's owners change some settings from an app (Admin, Server
-settings): its name, who may sign up, the longest turn (`[talk]`), the
-history kept (`[history]`), the invitation rules (`[invites]`), how
-long announcements wait (`[announcements]`) and the channel rules
+settings): its name, who can sign up, the talk time limit (`[talk]`), the
+history kept (`[history]`), the invite rules (`[invites]`), how
+long announcements are kept (`[announcements]`) and the channel rules
 (`[channels]`). What they set is kept in
 the database and counts instead of this file; until they set one, it is
 as here. Everything else is set only here, on the server.
@@ -77,7 +77,7 @@ that overrides the config until `heimdall-server motd --reset`.
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `max_seconds` | `60` | The longest one talk turn may last, in seconds, from 1 to 600. The server ends a turn past it. Channel admins can set a shorter limit for their channel. Once the server's owners set it from an app, what they set counts instead. |
+| `max_seconds` | `60` | The talk time limit: how long one person can talk at a time, in seconds, from 1 to 600. The server stops anyone who talks longer. Channel admins can set a shorter limit for their channel. Once the server's owners set it from an app, what they set counts instead. |
 
 ## `[quic]`
 
@@ -112,8 +112,8 @@ connected. The phone app that uses them is still to come.
 
 ## `[history]`
 
-The most the server keeps of each conversation's history: text messages
-and recorded voice turns, sealed on the devices, which the server stores
+The most the server keeps of each conversation's history: text and voice
+messages, encrypted on the devices, which the server stores
 but cannot open. Each limit is reached by count or by age, whichever comes
 first.
 
@@ -121,9 +121,9 @@ first.
 |-----|---------|---------|
 | `text_days` | `30` | Days a text message is kept. |
 | `text_per_conversation` | `10000` | Text messages kept per conversation. |
-| `voice_hours` | `24` | Hours a voice turn is kept. |
-| `voice_per_conversation` | `50` | Voice turns kept per conversation. |
-| `voice_total_mb` | `1024` | Megabytes all stored voice together may take; past it, the oldest turns go first. |
+| `voice_hours` | `24` | Hours a voice message is kept. |
+| `voice_per_conversation` | `50` | Voice messages kept per conversation. |
+| `voice_total_mb` | `1024` | Megabytes all stored voice together may take; past it, the oldest voice messages go first. |
 | `text_total_mb` | `1024` | Megabytes all stored text together may take; past it, the oldest messages go first. |
 
 Zero keeps none: a server with `text_days` and `voice_hours` at zero
@@ -132,14 +132,14 @@ can keep less, are in [stored history](operating.md#stored-history).
 
 ## `[invites]`
 
-Server invitations let someone sign up from the apps even when sign-ups
-are closed or need approval. See [server invitations](accounts.md#server-invitations).
+Server invites let someone sign up from the apps even when sign-ups
+are closed or need approval. See [server invites](accounts.md#server-invites).
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `members` | `false` | Let every account, not only admins, make invitations, each for one person. Admins may always make them. |
-| `days` | `7` | Days an invitation lasts unless its maker says otherwise, from 1 to 365; also the most a member's may last. |
-| `per_member` | `5` | Invitations one member (not an admin) may have waiting at once, at most 1,000. |
+| `members` | `false` | Let every account, not only admins, create invites, each for one person. Admins can always create them. |
+| `days` | `7` | Days an invite lasts unless its creator says otherwise, from 1 to 365; also the most a member's can last. |
+| `per_member` | `5` | Unused invites one member (not an admin) can have at once, at most 1,000. |
 
 ## `[announcements]`
 

@@ -18,7 +18,7 @@ private or to reach anyone when it matters. It's written with AI help; see
 
 It relays live push-to-talk audio between the devices in a conversation,
 keeps accounts and logins (passwords checked with OPAQUE, so the server
-never sees them), keeps sealed text messages and voice turns for a while
+never sees them), keeps encrypted text and voice messages for a while
 for people who were away, and serves the discovery document the apps find
 it by. Everything said is end-to-end encrypted on the devices; the server
 holds no key that opens it. Optional web pages handle signing up, logging
@@ -107,13 +107,13 @@ reader, please report it.
 If software made with AI isn't for you, that's completely fine, and no hard
 feelings.
 
-## Licence
+## License
 
 The server is free software under the GNU Affero General Public
 License, version 3 only ([LICENSE](LICENSE)). You may use, change and
 share it. If you share a changed version, or let people use a changed
 server over a network, you must offer them its source code under the
-same licence. The protocol crates (`protocol/`) are under the Apache
+same license. The protocol crates (`protocol/`) are under the Apache
 License, version 2.0.
 
 ## Contributing

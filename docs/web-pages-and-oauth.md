@@ -47,12 +47,12 @@ reader.
 |---------|----------------|---------------|
 | `/` | Says which server this is, and links to log in and, when sign-ups allow, to sign up. | No |
 | `/signup` | Making an account, or asking for one when sign-ups need approval. | Yes |
-| `/login` | Logging in with a password, and a second factor if one is on; or with a passkey alone. | Yes |
+| `/login` | Logging in with a password, and two-step verification if it is on; or with a passkey alone. | Yes |
 | `/login/app` | Logging in without JavaScript or without the password at hand: the page shows a code, and an app already logged in as you approves it. | No |
-| `/account` | Making a one-time login link for the app (also as a QR code), the devices and browsers that stay logged in, turning an authenticator app on or off (its secret as text and a QR code), new backup codes, removing passkeys, the apps given a token, and logging out. | No |
+| `/account` | Getting a one-time login link for the app (also as a QR code), the logged-in devices and browsers, turning an authenticator app on or off (its setup key as text and a QR code), new backup codes, removing passkeys, the apps you allowed, and logging out. | No |
 | `/account/password` | Changing your password, which logs out everything else, and adding a passkey. | Yes |
-| `/device` | Approving an app that shows a code (the device grant, below). | No |
-| `/admin` | For the server's admins and owners (moderators use the apps): the sign-up mode, waiting requests, accounts (disable and enable), announcements and the message of the day. | No |
+| `/device` | Allowing an app that shows a code (the device grant, below). | No |
+| `/admin` | For the server's admins and owners (moderators use the apps): the sign-up mode, sign-up requests, bot requests and bot labels, accounts (disable and enable), announcements and the message of the day. | No |
 
 A login link from the account page works once, within ten minutes, and
 logs the app in like a password would; the apps ask before using one.
@@ -65,8 +65,8 @@ need a name, not an IP address.
 Only the three pages that take a password (log in, sign up, the password
 page) run a script: the site's own OPAQUE code, compiled from the
 protocol's Rust to WebAssembly, so the password is checked in the browser
-and never sent. Without JavaScript those pages say so and offer logging in
-with the app instead.
+and never sent. Without JavaScript those pages say so and offer the app
+instead: logging in with it, or on the sign-up page, signing up in it.
 
 Every page is sent with:
 
@@ -92,13 +92,13 @@ HTTPS, through nginx.
 
 ## OAuth for other apps
 
-Other apps log people in the way Mastodon apps do, with OAuth 2, so they
+Other apps log people in with OAuth 2, so they
 never see a password. `/.well-known/oauth-authorization-server` lists the
 endpoints, and the discovery document points to it.
 
 1. The app registers: `POST /api/v1/apps` with `client_name`,
-   `redirect_uris` and `scopes`, as JSON or a form, with Mastodon's field
-   names. It gets a `client_id` and `client_secret`. With
+   `redirect_uris` and `scopes`, as JSON or a form (the field names
+   many social servers' app APIs use). It gets a `client_id` and `client_secret`. With
    `"token_endpoint_auth_method": "none"` it is a public app with no
    secret.
 2. It sends the person to `/oauth/authorize`: the authorization code
@@ -119,7 +119,7 @@ device authorization grant (RFC 8628):
 
 1. The app asks `/oauth/device` for a code.
 2. It shows the code and the address `/device`. The person opens that on
-   any device, logs in, types the code, and approves or denies the app.
+   any device, logs in, enters the code, and allows or denies the app.
    Codes are eight letters, such as `BCDF-GHJK`, and last 15 minutes.
 3. Meanwhile the app asks `/oauth/token` with
    `grant_type=urn:ietf:params:oauth:grant-type:device_code` every 5
@@ -132,7 +132,7 @@ An app that only does this registers with no redirect URIs.
 | Scope | Allows |
 |-------|--------|
 | `read` | `GET /api/v1/accounts/verify_credentials`: the account's name, address, and whether it is an admin. |
-| `talk` | Logging in to the WebSocket with the token (`token_login`) and using conversations, Echo and push. Unlike the Heimdall apps' own logins, such an app cannot change the account: its keys, devices, vault, recovery copy and inbox, and linking devices, stay with apps the person logged in to themselves. |
+| `talk` | Logging in to the WebSocket with the token (`token_login`) and using conversations, Echo and push. Unlike the Heimdall apps' own logins, such an app cannot change the account: its keys, devices, saved data, key backup and inbox, and linking devices, stay with apps the person logged in to themselves. |
 | `admin` | Server administration over the WebSocket, for the server's staff (moderators, admins and owners), each as their role allows. Without it, a staff member's app sees a plain account. |
 | `account` | For the person's own Heimdall apps logging in through the browser. The approval page says plainly that it gives the app everything the password does. The first WebSocket login with the token uses it up, as a one-time login link is, and gets a device token instead: the app becomes one of the account's devices, with its keys, as if it had logged in with the password. It is an admin's device only if `admin` was approved with it. Only an app with no secret (`token_endpoint_auth_method` `none`) whose redirect URIs are all plain `http` to this computer, or that has none and logs in with a code, may register for it; the code approval page at `/device` gives the same warning. |
 

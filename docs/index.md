@@ -21,8 +21,8 @@ for anything.
   WebSocket and web pages, QUIC on its own UDP port, Let's Encrypt and the
   deploy hook, and the server's own certificate.
 - [Accounts, sign-ups and staff](accounts.md): sign-up modes, server
-  invitations, staff roles and reports, the `heimdall-server` account commands, passwords
-  and resetting second factors.
+  invites, staff roles and reports, the `heimdall-server` account commands, passwords
+  and resetting two-step verification.
 - [Web pages and OAuth](web-pages-and-oauth.md): the optional web pages,
   their script policy, OAuth for other apps and the device grant.
 - [Operating a server](operating.md): logs, backups and what must stay
