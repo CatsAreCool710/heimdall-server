@@ -43,8 +43,9 @@ folder, and the fingerprint of the server's OPAQUE key once it exists.
 
 The server's owners change some settings from an app (Admin, Server
 settings): its name, who may sign up, the longest turn (`[talk]`), the
-history kept (`[history]`), the invitation rules (`[invites]`) and how
-long announcements wait (`[announcements]`). What they set is kept in
+history kept (`[history]`), the invitation rules (`[invites]`), how
+long announcements wait (`[announcements]`) and the channel rules
+(`[channels]`). What they set is kept in
 the database and counts instead of this file; until they set one, it is
 as here. Everything else is set only here, on the server.
 
@@ -145,6 +146,33 @@ are closed or need approval. See [server invitations](accounts.md#server-invitat
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `keep_days` | `7` | Days an announcement from the admins waits for users who were not logged in, from 1 to 365. |
+
+## `[channels]`
+
+Who may make channels, how many and how big, and which everyone joins.
+The server's owners change these from the apps too. "Staff" here are the
+server's moderators, admins and owners (see
+[owners, admins and moderators](accounts.md#owners-admins-and-moderators)).
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `public` | `"everyone"` | Who may make public channels: `"everyone"`, `"staff"` or `"nobody"`. |
+| `private` | `"everyone"` | Who may make invite-only channels, the same way. |
+| `per_account` | `0` | Most channels one account may have made and still have; 0 for no limit, at most 100,000. Staff are not limited. Channels made before this version count for nobody. Every account may also make at most 100 channels in all, staff aside. |
+| `members` | `0` | Most members one channel may have: accounts that opened it in the last 30 days. 0 for no limit, at most 100,000. A member already counted always comes back; staff count like anyone. |
+| `auto_join` | `[]` | Public channels everyone's apps join once, such as `["Lobby"]`, at most 20. None by default. |
+
+Public channel names can also be blocked, by admins from the apps; see
+[owners, admins and moderators](accounts.md#owners-admins-and-moderators).
+
+```toml
+[channels]
+public = "everyone"
+private = "staff"
+per_account = 5
+members = 500
+auto_join = ["Lobby"]
+```
 
 ## `[web]`
 

@@ -20,8 +20,8 @@ for anything.
 - [TLS, nginx and QUIC](tls-and-nginx.md): nginx in front for the
   WebSocket and web pages, QUIC on its own UDP port, Let's Encrypt and the
   deploy hook, and the server's own certificate.
-- [Accounts, sign-ups and admins](accounts.md): sign-up modes, server
-  invitations, admins, the `heimdall-server` account commands, passwords
+- [Accounts, sign-ups and staff](accounts.md): sign-up modes, server
+  invitations, staff roles and reports, the `heimdall-server` account commands, passwords
   and resetting second factors.
 - [Web pages and OAuth](web-pages-and-oauth.md): the optional web pages,
   their script policy, OAuth for other apps and the device grant.
@@ -46,7 +46,7 @@ for anything.
 
 4. Put nginx in front and open UDP port 7373 for QUIC:
    [TLS, nginx and QUIC](tls-and-nginx.md).
-5. Decide who may sign up: [Accounts, sign-ups and admins](accounts.md).
+5. Decide who may sign up: [Accounts, sign-ups and staff](accounts.md).
 
 ## Elsewhere
 

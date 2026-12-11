@@ -33,10 +33,10 @@ One line is the exception to "no account at `info`": if two accounts'
 names turn out to be the same under the name rules when the database is
 updated, a warning names them, because you have to remove one.
 
-No level logs what is said, who is in which room, keys, passwords,
-tokens or login links.
+No level logs what is said, who is in which room, what a report says or
+whom it names, keys, passwords, tokens or login links.
 
-To keep a record of what admins did without turning on `debug`
+To keep a record of what the server's staff did without turning on `debug`
 everywhere, give that part its own level:
 `level = "info,heimdall_server::admin=debug"`.
 
@@ -184,8 +184,12 @@ of its own:
 - The sealed data of people's accounts: their vaults, inboxes, sealed
   recovery copies, sealed profiles (display name and status message),
   published keys and device certificates, which the server cannot open.
-- Channels: names of public ones, signed rules and admin lists, bans, and
-  the groups' sealed state; stored messages and voice turns, sealed.
+- Channels: names of public ones, signed rules and staff lists, bans, and
+  the groups' sealed state; stored messages and voice turns, sealed; who
+  made each, which accounts opened each in the last 30 days, and who the
+  server's moderators keep out of each.
+- Blocked channel names, and the reports people sent the moderators until
+  one dismisses them.
 
 Treat the database, its backups and the Let's Encrypt private key as
 secrets: readable by root and the `heimdall` user only, and encrypted if

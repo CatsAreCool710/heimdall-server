@@ -79,7 +79,7 @@ Start at the [documentation index](docs/index.md). In it:
 - [Installing the server](docs/install.md)
 - [Configuration](docs/configuration.md)
 - [TLS, nginx and QUIC](docs/tls-and-nginx.md)
-- [Accounts, sign-ups and admins](docs/accounts.md)
+- [Accounts, sign-ups and staff](docs/accounts.md)
 - [Web pages and OAuth](docs/web-pages-and-oauth.md)
 - [Operating a server](docs/operating.md)
 - [Privacy for operators](docs/privacy-for-operators.md)

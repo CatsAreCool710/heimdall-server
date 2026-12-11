@@ -138,8 +138,8 @@ apps.
 ## Changes from the command line do not take effect
 
 A running server checks its connections every 30 seconds and picks up a
-new announcement or message of the day within a minute. Admin rights
-given show in an app once its person logs in again.
+new announcement or message of the day within a minute. A staff role
+given or taken reaches the person's open apps within 30 seconds.
 
 ## Old history, logins or invitations are not deleted
 

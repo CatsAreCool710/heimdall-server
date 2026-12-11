@@ -1,9 +1,10 @@
-# Accounts, sign-ups and admins
+# Accounts, sign-ups and staff
 
-Admins decide who gets an account on the server. They manage accounts and
-nothing else: no command, page or menu lets an admin, or anyone, see
-someone else's contacts or channels, join their conversations or listen
-in, because the server does not have that to show. See
+Admins decide who gets an account on the server; moderators handle
+reports and channels. That is all: no command, page or menu lets any of
+the server's staff, or anyone, see someone else's contacts or channels,
+join their conversations or listen in, because the server does not have
+that to show. See
 [Privacy for operators](privacy-for-operators.md).
 
 Every command on this page works whether the server is running or not.
@@ -16,7 +17,7 @@ sudo -u heimdall heimdall-server user list
 A running server checks its open connections against the database every
 30 seconds. So a password changed, or an account disabled or deleted, from
 the command line ends that account's open connections within 30 seconds,
-and admin rights given or taken show up in them within that time.
+and staff roles given or taken show up in them within that time.
 
 ## Names and passwords
 
@@ -119,7 +120,7 @@ Admins can make invitations from the apps too (`server invite create
 one person each, lasting at most `[invites] days`, and with at most
 `[invites] per_member` waiting at once (5 by default).
 
-## Owners and admins
+## Owners, admins and moderators
 
 ```sh
 heimdall-server user add yourname --owner
@@ -127,54 +128,115 @@ heimdall-server user make-owner NAME
 heimdall-server user remove-owner NAME
 heimdall-server user make-admin NAME
 heimdall-server user remove-admin NAME
+heimdall-server user make-moderator NAME
+heimdall-server user remove-moderator NAME
 ```
 
-The server's owners run the server; its admins look after its accounts.
-An owner is always an admin too. Owners alone can:
+The server's staff have one of three roles. Each role may do what the
+roles below it may.
 
-- change the server's settings from an app: its name, the sign-up
-  mode, the longest turn anywhere on the server (up to ten minutes), how
-  much history it keeps, the invitation rules and how long
-  announcements wait. Each starts as the configuration file has it;
-  what an owner sets is kept in the database and counts instead. The
-  rest (the domain, addresses, certificates, storage, limits, logging,
-  push) is set only in the configuration file;
-- make accounts admins, or take their admin rights (never an owner's:
-  remove their ownership first, here);
-- plan a restart, or call it off.
+Moderators keep order:
 
-Admins can:
+- read the reports people send, and dismiss each once it is dealt with
+  (see [reports](#reports));
+- list the server's channels: each public one's name, when it was made,
+  its owners, how many accounts opened it in the last 30 days, how many
+  connections are in it now (not counting invisible ones) and who is kept
+  out of it. Never what is said in it;
+- close a channel for everyone: its room, history, rules and members are
+  deleted, and those in it are told. A public channel's name can be made
+  again afterwards, unless it is blocked;
+- keep an account out of a channel: its connections there are put out at
+  once, and it cannot open the channel again until a moderator lets it
+  back in. The channel's own members still hold it in their encrypted
+  group until one of the channel's staff bans it.
+
+Admins also look after accounts:
 
 - approve or turn away sign-up requests;
 - approve accounts as bots, after reading what each does;
 - disable and enable accounts (disabling logs them out everywhere at once),
   but not an owner's: that is done here;
+- block public channel names, so nobody can make a channel with that name
+  (however it is written); a channel that has it already stays until it
+  is closed;
 - make server invitations for any number of people;
 - send announcements and set the message of the day (see
   [announcements](operating.md#announcements-and-the-message-of-the-day)).
 
-They do this on the `/admin` web page, from the apps' admin commands, or
-with `heimdall-server`. Deleting accounts, resetting second factors and
-setting passwords are command-line only. A new admin sees the apps' admin
-menu after logging in again. Taking admin rights away stops admin requests
-at once; an open connection stops hearing about sign-ups within 30
-seconds.
+Owners also run the server itself:
 
-Being a server admin gives no power inside channels. A channel's admins
-are its creator and those they make admins, and they sign what they do
-with their own keys; see [channel moderation](../protocol/docs/encryption.md#channel-moderation).
+- change the server's settings from an app: its name, the sign-up
+  mode, the longest turn anywhere on the server (up to ten minutes), how
+  much history it keeps, the invitation rules, how long announcements
+  wait, and the channel rules (who makes channels, how many, how big, and
+  which everyone joins; see [`[channels]`](configuration.md#channels)).
+  Each starts as the configuration file has it; what an owner sets is
+  kept in the database and counts instead. The rest (the domain,
+  addresses, certificates, storage, limits, logging, push) is set only in
+  the configuration file;
+- make accounts moderators or admins from the apps, or take their role.
+  Owners are made only here, on the server, and no owner's role is
+  changed from the apps: remove their ownership here first;
+- plan a restart, or call it off.
+
+Staff do this from the apps' admin commands; admins and owners also on
+the `/admin` web page and with `heimdall-server`. Deleting accounts,
+resetting second factors and setting passwords are command-line only. A
+role given or taken from the apps reaches the person's open apps at once;
+one given or taken here, within 30 seconds. Each request is checked
+against the account's role as it is then.
+
+Staff hear what their role can act on: moderators and up are told of each
+new report, admins and owners of sign-ups and bot requests.
+
+### Channel staff
+
+Being on the server's staff gives no power inside a channel's own
+moderation, only the tools above. A channel's staff are on its signed
+roster, each at a level, and sign what they do with their own keys; see
+[channel moderation](../protocol/docs/encryption.md#channel-moderation):
+
+- a channel's **moderators** put a connection out of the room, delete a
+  message or turn, nudge the channel and talk over someone;
+- its **admins** also ban people, change the channel's settings (longest
+  turn, history, voice quality, welcome message) and choose its
+  moderators;
+- its **owners** also choose its admins and owners, move it (to make it
+  invite-only or public) and close it for everyone.
+
+Nobody acts on someone above them: the server refuses a kick of, or
+taking the floor from, someone higher on the roster than the one who
+signed, and rules that ban someone above their signer do not count.
+Every roster keeps at least one owner. Those on a roster from before
+levels are owners.
+
+### Reports
+
+Anyone with an account can report someone to the server's moderators,
+from the apps: whom it is about (their full address), where it happened,
+what they say happened, and, if they like, a copy of what was said. The
+copy is plain text the reporter typed or copied, never the signed
+message, so a report proves nothing outside the server. One account may
+send ten reports an hour.
+
+Reports are kept in the database until a moderator dismisses one, at most
+the newest 1,000. The server never logs what a report says, nor who sent
+it or whom it is about.
 
 ## Account commands
 
 | Command | What it does |
 |---------|--------------|
-| `user add NAME [--admin] [--owner]` | Makes an account, asking for its password twice. `--admin` makes it an admin; `--owner` the server's owner, and an admin. |
+| `user add NAME [--admin] [--owner] [--moderator]` | Makes an account, asking for its password twice. `--admin` makes it an admin; `--owner` the server's owner, and an admin; `--moderator` a moderator. |
 | `user passwd NAME` | Sets a new password, asking for it twice, and logs out the account's browsers and devices. |
-| `user list` | Lists accounts, marking owners, admins and disabled ones. |
+| `user list` | Lists accounts, marking owners, admins, moderators and disabled ones. |
 | `user make-owner NAME` | Makes the account an owner of the server, and an admin. |
 | `user remove-owner NAME` | Takes owner rights away; it stays an admin. |
 | `user make-admin NAME` | Makes the account an admin. |
 | `user remove-admin NAME` | Takes admin rights away, unless it is an owner. |
+| `user make-moderator NAME` | Makes the account a moderator. |
+| `user remove-moderator NAME` | Takes moderator rights away; an admin or owner stays one. |
 | `user disable NAME` | Stops the account logging in, without deleting it, and logs out its devices. |
 | `user enable NAME` | Lets a disabled account log in again. |
 | `user delete NAME` | Deletes the account, its keys, vault and inbox. |

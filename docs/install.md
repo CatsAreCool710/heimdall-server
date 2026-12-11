@@ -7,7 +7,7 @@ and these instructions are for Linux.
 
 Whichever way you install it, you then need nginx in front for TLS (see
 [TLS, nginx and QUIC](tls-and-nginx.md)) and an admin account (see
-[Accounts, sign-ups and admins](accounts.md)).
+[Accounts, sign-ups and staff](accounts.md)).
 
 ## What you need
 

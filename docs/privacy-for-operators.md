@@ -23,10 +23,22 @@ intent, not a guarantee.
   whom and when, and for how long someone talks. It keeps that in memory
   only and does not log it, using it to pass conversations on and keep
   banned people out of channels.
-- **Public channels:** their names, rules and admins, and who is in them.
-- **Invite-only channels:** that they exist, their admins, rules and bans,
-  and who is in them while connected, but not their names. Admins see
-  only how many there are.
+- **Public channels:** their names, rules and staff, and who is in them.
+- **Invite-only channels:** that they exist, their staff, rules and bans,
+  and who is in them while connected, but not their names.
+- **Who made each channel,** for the owners' limit on channels per
+  account (channels from before this was kept say nobody), and **which
+  accounts opened each channel in the last 30 days**, with the last time
+  only, for the limit on members per channel and for staff's list of
+  channels. Older ones are forgotten.
+- **Accounts kept out of a channel** by the server's moderators, and
+  **blocked channel names**.
+- **Reports** people send the moderators: who sent each, whom it is
+  about, the conversation, what the reporter says, and any copy of what
+  was said that they chose to include. That copy is plain text, not the
+  signed message: it proves nothing about who said what. Reports are kept
+  until a moderator dismisses them (at most the newest 1,000), never
+  logged, and seen only by the server's staff.
 - **Stored history:** when each stored message or voice turn was sent and
   how big it is, for as long as it is kept, but not who sent it or what it
   says.
@@ -55,8 +67,8 @@ intent, not a guarantee.
 ## What is on your disk
 
 The database holds the sealed data above, plus the server's own secrets;
-see [backups](operating.md#backups). Logs hold logins, admin actions and
-failures, with IP addresses only as `[logging] addresses` says (failed
+see [backups](operating.md#backups). Logs hold logins, staff actions and
+failures (never what a report says, nor whom it names), with IP addresses only as `[logging] addresses` says (failed
 logins only, by default); never rooms or who is in them. Set the
 `[history]` limits to what your users need: anything the server does not
 keep, it cannot lose.

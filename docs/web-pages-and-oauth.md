@@ -52,7 +52,7 @@ reader.
 | `/account` | Making a one-time login link for the app (also as a QR code), the devices and browsers that stay logged in, turning an authenticator app on or off (its secret as text and a QR code), new backup codes, removing passkeys, the apps given a token, and logging out. | No |
 | `/account/password` | Changing your password, which logs out everything else, and adding a passkey. | Yes |
 | `/device` | Approving an app that shows a code (the device grant, below). | No |
-| `/admin` | For server admins: the sign-up mode, waiting requests, accounts (disable and enable), announcements and the message of the day. | No |
+| `/admin` | For the server's admins and owners (moderators use the apps): the sign-up mode, waiting requests, accounts (disable and enable), announcements and the message of the day. | No |
 
 A login link from the account page works once, within ten minutes, and
 logs the app in like a password would; the apps ask before using one.
@@ -133,7 +133,7 @@ An app that only does this registers with no redirect URIs.
 |-------|--------|
 | `read` | `GET /api/v1/accounts/verify_credentials`: the account's name, address, and whether it is an admin. |
 | `talk` | Logging in to the WebSocket with the token (`token_login`) and using conversations, Echo and push. Unlike the Heimdall apps' own logins, such an app cannot change the account: its keys, devices, vault, recovery copy and inbox, and linking devices, stay with apps the person logged in to themselves. |
-| `admin` | Server administration over the WebSocket, for admins. Without it, an admin's app sees a plain account. |
+| `admin` | Server administration over the WebSocket, for the server's staff (moderators, admins and owners), each as their role allows. Without it, a staff member's app sees a plain account. |
 | `account` | For the person's own Heimdall apps logging in through the browser. The approval page says plainly that it gives the app everything the password does. The first WebSocket login with the token uses it up, as a one-time login link is, and gets a device token instead: the app becomes one of the account's devices, with its keys, as if it had logged in with the password. It is an admin's device only if `admin` was approved with it. Only an app with no secret (`token_endpoint_auth_method` `none`) whose redirect URIs are all plain `http` to this computer, or that has none and logs in with a code, may register for it; the code approval page at `/device` gives the same warning. |
 
 Tokens last a year from their last use, like device tokens, and show on
