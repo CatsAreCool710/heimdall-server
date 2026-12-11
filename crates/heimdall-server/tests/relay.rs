@@ -2358,6 +2358,91 @@ async fn talker_disconnect_frees_the_floor() {
     sam.talk_start(&key, b"").await;
 }
 
+// --- stopping ---------------------------------------------------------------
+
+/// Reads to the end of a connection the server is closing, and gives the
+/// close frame's code.
+async fn closed_with(ws: &mut Ws) -> Option<u16> {
+    let mut code = None;
+    while let Ok(Some(Ok(msg))) = tokio::time::timeout(WAIT, ws.inner.next()).await {
+        if let Message::Close(frame) = msg {
+            code = frame.map(|f| u16::from(f.code));
+        }
+    }
+    code
+}
+
+#[tokio::test]
+async fn stopping_tells_everyone_ends_turns_and_closes_as_going_away() {
+    let db = Db::open_in_memory().await.unwrap();
+    for name in ["Kim", "Sam"] {
+        db.create_user(name, PASSWORD).await.unwrap();
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("ws://{addr}/ws");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let config = Config {
+        domain: "example.org".into(),
+        restart_seconds: 7,
+        ..Config::default()
+    };
+    let served = tokio::spawn(heimdall_server::serve_until(
+        listener,
+        config,
+        db.clone(),
+        None,
+        async {
+            let _ = stopped.await;
+        },
+    ));
+
+    let mut kim = connect(&url, "Kim").await;
+    let mut sam = connect(&url, "Sam").await;
+    let key = RoomKey::random();
+    kim.open(&key).await;
+    sam.open(&key).await;
+    recv_room(&mut kim.ws).await;
+    let stream = kim.talk_start(&key, b"").await;
+    recv_room(&mut sam.ws).await; // talk started
+    // Someone connected who has not logged in yet.
+    let mut early = Ws::connect(&url).await;
+
+    stop.send(()).unwrap();
+
+    // Kim's turn ends for Sam as if Kim had let go, then both hear the
+    // server is restarting, and are closed as going away.
+    assert_eq!(
+        recv_room(&mut sam.ws).await,
+        RoomEvent::TalkEnded {
+            room: key.id(),
+            stream,
+            reason: None
+        }
+    );
+    assert_eq!(
+        recv_event(&mut sam.ws).await,
+        ServerMessage::Restarting { seconds: 7 }
+    );
+    assert_eq!(
+        recv_event(&mut kim.ws).await,
+        ServerMessage::Restarting { seconds: 7 }
+    );
+    assert_eq!(closed_with(&mut sam.ws).await, Some(1001));
+    assert_eq!(closed_with(&mut kim.ws).await, Some(1001));
+    assert_eq!(closed_with(&mut early).await, Some(1001));
+
+    // The server ends by itself, well within its wait, with the database
+    // closed and nothing listening.
+    let ended = tokio::time::timeout(heimdall_server::STOP_WAIT, served)
+        .await
+        .expect("the server stopped in time")
+        .unwrap();
+    assert!(ended.is_ok(), "{ended:?}");
+    assert!(db.find_user("Kim").await.is_err());
+    assert!(connect_async(&url).await.is_err());
+}
+
 // --- closing rooms and channels ----------------------------------------------------
 
 #[tokio::test]

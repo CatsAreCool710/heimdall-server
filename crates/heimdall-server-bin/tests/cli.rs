@@ -212,3 +212,96 @@ fn invitations_from_the_command_line() {
     assert!(!ok(&config, &["invite", "list"], None).contains("made by the command line"));
     assert!(fails(&config, &["invite", "revoke", "1"]).contains("no invitation"));
 }
+
+#[test]
+fn server_status_and_migrate() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("heimdall.toml");
+    ok(
+        &config,
+        &["config", "init", "--domain", "example.org"],
+        None,
+    );
+    let check = ok(&config, &["config", "check"], None);
+    assert!(
+        check.contains("Copy before a database update: yes"),
+        "{check}"
+    );
+    assert!(
+        check.contains("Restart estimate told to the apps: 10 seconds"),
+        "{check}"
+    );
+
+    // Before the database exists, status changes nothing and says so.
+    let status = ok(&config, &["server", "status"], None);
+    assert!(status.starts_with("Heimdall "), "{status}");
+    assert!(status.contains("not made yet"), "{status}");
+    assert!(!dir.path().join("heimdall.db").exists());
+
+    // Migrating makes it, without serving; after that nothing waits.
+    let migrated = ok(&config, &["server", "migrate"], None);
+    assert!(migrated.contains("Made the database"), "{migrated}");
+    assert!(dir.path().join("heimdall.db").exists());
+    let status = ok(&config, &["server", "status"], None);
+    assert!(status.contains("Migrations waiting: none"), "{status}");
+    assert!(!status.contains("Copies kept"), "{status}");
+    let again = ok(&config, &["server", "migrate"], None);
+    assert!(again.contains("Nothing to do"), "{again}");
+
+    // The commands are in their group, not at the top level.
+    assert!(fails(&config, &["status"]).contains("unrecognized"));
+    assert!(fails(&config, &["migrate"]).contains("unrecognized"));
+}
+
+/// The real program, told to stop as systemd does: it says so in its log,
+/// and ends with status 0.
+#[cfg(unix)]
+#[test]
+fn sigterm_stops_the_server_cleanly() {
+    use std::io::{BufRead, BufReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("heimdall.toml");
+    std::fs::write(
+        &config,
+        "[server]\ndomain = \"example.org\"\nbind = \"127.0.0.1:0\"\n\
+         [quic]\nenabled = false\n[push]\nenabled = false\n[web]\nenabled = false\n",
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_heimdall-server"))
+        .env("HEIMDALL_ALLOW_ROOT", "1")
+        .env_remove("RUST_LOG")
+        .env_remove("HEIMDALL_CONFIG")
+        .arg("--config")
+        .arg(&config)
+        .arg("serve")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
+    let mut seen = String::new();
+    // Once it listens, its signal handlers are in place.
+    for line in log.by_ref() {
+        let line = line.unwrap();
+        seen.push_str(&line);
+        seen.push('\n');
+        if line.contains("listening on") {
+            break;
+        }
+    }
+    assert!(seen.contains("listening on"), "{seen}");
+    // A moment for the handlers, which are set as serving starts.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let pid = rustix::process::Pid::from_child(&child);
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+    for line in log {
+        seen.push_str(&line.unwrap());
+        seen.push('\n');
+    }
+    let status = child.wait().unwrap();
+    assert!(status.success(), "{status:?}\n{seen}");
+    assert!(seen.contains("asked to stop"), "{seen}");
+    assert!(seen.contains("stopped"), "{seen}");
+}

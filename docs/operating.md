@@ -1,7 +1,8 @@
 # Operating a server
 
-Day-to-day running of a Heimdall server: logs, backups, upgrades, stored
-history, announcements, channels, limits and sizing.
+Day-to-day running of a Heimdall server: logs, crashes, stopping and
+restarting, backups, upgrades, stored history, announcements, channels,
+limits and sizing.
 
 ## Logs
 
@@ -18,10 +19,41 @@ followed by the date; the last 14 are kept. Under the service, use
 `[logging] level` (`info` by default) unless `RUST_LOG` is set. See
 [configuration](configuration.md#logging).
 
-At `info` the log has startup and its settings, logins and failed logins,
-sign-ups, new accounts, admin actions, and failures. `debug` adds more
-detail for finding bugs. Nothing about rooms, who is in them or what is
-said is logged.
+What each level holds:
+
+| Level | What is logged |
+|-------|----------------|
+| `error` | Failures of the server itself: the database, a panic. |
+| `warn` | Also failed logins and what the server turned away or could not do. |
+| `info` (the default) | Also startup and its settings, logins, sign-ups, new accounts, that an admin request was carried out or refused, password and second-factor changes, and stopping. No line at this level or above names an account. |
+| `debug` | Also which account each of those lines was about, what an admin request did, every talk turn's start and end, and dropped frames. Use it to find a bug, then go back to `info`: logs outlive what the server otherwise remembers of who did what. |
+| `trace` | Also the detail of the libraries underneath (the database, QUIC, HTTP). Very large. |
+
+One line is the exception to "no account at `info`": if two accounts'
+names turn out to be the same under the name rules when the database is
+updated, a warning names them, because you have to remove one.
+
+No level logs what is said, who is in which room, keys, passwords,
+tokens or login links.
+
+To keep a record of what admins did without turning on `debug`
+everywhere, give that part its own level:
+`level = "info,heimdall_server::admin=debug"`.
+
+Each connection's lines carry a short random id, as `conn{id=7f3a}`, so
+one connection can be followed through the log. The id is made up for the
+connection and says nothing about the account.
+
+To change the level without a restart, edit `[logging] level` and run:
+
+```sh
+sudo systemctl reload heimdall
+```
+
+That sends SIGHUP: the server reads the level again and logs "log level
+read again". Nothing else in the config is read again. It does nothing if
+`RUST_LOG` is set, which always wins. On other systems than Linux, restart
+the server instead.
 
 Which lines carry the client's IP address is set by `[logging] addresses`:
 only failed logins by default (for tools such as fail2ban), every login,
@@ -31,6 +63,44 @@ everyone's address either.
 
 The `heimdall-server` commands other than `serve` print only warnings and
 their own results.
+
+## Crashes
+
+If something in the server panics, the log gets the message, the place in
+the code and a backtrace. With `[logging] directory` set, the same is
+written at once to `crash-DATE-TIME.txt` in that folder, such as
+`crash-2026-12-10-142501.txt`. A crash file holds only the panic's text
+and code locations: no account, address, key or message. Send it with a
+bug report.
+
+A panic while serving one connection ends only that connection; its lines
+carry the connection's id. A crash that ends the whole server is restarted
+by systemd, as is one that hangs: the service pings systemd's watchdog,
+and 30 seconds without a ping count as a crash.
+
+## Stopping and restarting
+
+`systemctl stop heimdall` and `systemctl restart heimdall` (SIGTERM), and
+Ctrl+C in a terminal, stop the server gracefully:
+
+1. It takes no new connections.
+2. It tells every connected app that it is restarting and about how long
+   that takes: `[server] restart_seconds`, 10 by default.
+3. Talk turns in progress end as if their talkers had let go, and what was
+   said so far is kept like any other turn.
+4. Each connection is closed once it has taken what was queued for it
+   (a WebSocket with close code 1001, going away). The server waits at
+   most 5 seconds for this.
+5. It closes the database, writes out the log and exits with status 0.
+
+The apps keep their sessions: they say "Connection lost. Reconnecting.",
+wait the time the server gave, then log in again by themselves with the
+device's kept login and say "Reconnected." People need not do anything.
+If the server stays down, the apps keep trying, at most every 30 seconds.
+
+A server that is killed outright (SIGKILL, a power cut) tells nobody; the
+apps notice the connection is gone and reconnect the same way. The
+database is not harmed: at most the last moment's changes are lost.
 
 ## Backups
 
@@ -100,18 +170,63 @@ delete them on a schedule that matches your stored-history settings.
    an update can change the protocol, so apps and server need updating
    together, and can mean people set their passwords again or link their
    devices again.
-2. Back up the database (above).
+2. Back up the database (above), or rely on the copy the server makes
+   itself (below).
 3. Install the new version (`makepkg -si` again, `scripts/install.sh`
    again, or the new program by hand).
-4. Restart: `sudo systemctl restart heimdall`.
+4. See what the update will do to the database:
+   `sudo -u heimdall heimdall-server server status`.
+5. Warn people: `sudo -u heimdall heimdall-server announce "The server
+   restarts in five minutes for an update."` Those logged in hear it
+   within a minute.
+6. Restart: `sudo systemctl restart heimdall`. The apps reconnect by
+   themselves (see [stopping and restarting](#stopping-and-restarting)).
 
 The database schema is updated by the program itself: its migrations are
 built in, and each runs once, in order, the first time the new program
 opens the database (the server starting, or any `heimdall-server` command
 that opens it). There is no going back: an older program refuses a
 database a newer one has updated, with an error asking whether the server
-is older than the database. To downgrade, restore the backup made before
-the upgrade.
+is older than the database. To downgrade, restore a copy made before the
+upgrade.
+
+### The copy made before a database update
+
+Before it runs migrations on a database that already holds something,
+the server copies the database beside it, as
+`heimdall.db.before-NUMBER`, where NUMBER is the first migration about to
+run: `/var/lib/heimdall/heimdall.db.before-0016`, say. The copy is one
+whole file, made with SQLite's `VACUUM INTO`, so it is consistent even
+while the server runs. Only the last three copies are kept; older ones
+are deleted. If the copy cannot be made (a full disk), the update does
+not start.
+
+A copy holds everything the database does and is as secret: keep it as
+private as the database, and delete copies you no longer need. To go
+back, stop the server, install the older version, and put the copy in
+the database's place (removing `heimdall.db-wal` and `heimdall.db-shm`).
+
+`[database] backup_before_migrate = false` turns the copies off, for
+those with their own backups.
+
+### Seeing and running an update's migrations
+
+```sh
+sudo -u heimdall heimdall-server server status
+```
+
+shows the program's version, the config file and database it uses, the
+migrations waiting to run, where the copy would go, and the copies kept
+from earlier updates. It changes nothing, and works while the server
+runs.
+
+```sh
+sudo -u heimdall heimdall-server server migrate
+```
+
+runs the waiting migrations without starting the server, and says which
+ran and where the copy is. Use it to update in two steps: stop the
+server, migrate, look, start.
 
 The apps check the protocol version in the discovery document and refuse
 a server whose version is not theirs, saying which needs updating.

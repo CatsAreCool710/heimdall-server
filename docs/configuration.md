@@ -35,7 +35,8 @@ heimdall-server config check
 Unknown keys and bad values are errors, not silently ignored, so a typo is
 caught here rather than at startup. `config check` also shows the settings
 in use: the domain, the listening address, where clients connect, whether
-the web pages are on, the database, the talk limit, the log level and log
+the web pages are on, the database and whether it is copied before an
+update, the restart estimate, the talk limit, the log level and log
 folder, and the fingerprint of the server's OPAQUE key once it exists.
 
 ## `[server]`
@@ -47,6 +48,7 @@ folder, and the fingerprint of the server's OPAQUE key once it exists.
 | `websocket_url` | not set | Where clients connect, as published in the discovery document. Needed when the server runs on another host than the domain, such as `"wss://heimdall.example.org/ws"` for users addressed as `kim@example.org`. Must start with `wss://` (or `ws://` for testing). Not set, it is `wss://` plus whichever host the discovery request came to, then `/ws`. |
 | `motd` | not set | The message of the day, sent at login: what the server is for, its rules, who runs it. At most 2,000 characters. |
 | `motd_file` | not set | The message of the day read from a file, for a longer one. Set `motd` or `motd_file`, not both. |
+| `restart_seconds` | `10` | How long until the server is back after a restart, in seconds. A server that is stopped tells the apps this; they keep their sessions, wait that long, then connect again by themselves. See [stopping and restarting](operating.md#stopping-and-restarting). |
 
 Admins can change the message of the day while the server runs (see
 [announcements and the message of the day](operating.md#announcements-and-the-message-of-the-day));
@@ -57,6 +59,7 @@ that overrides the config until `heimdall-server motd --reset`.
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `path` | `"heimdall.db"` | The SQLite database file. The Arch package and install script set `"/var/lib/heimdall/heimdall.db"`. |
+| `backup_before_migrate` | `true` | Before a new version of the server changes the database's layout, copy the database to `PATH.before-NUMBER` beside it, keeping the last three copies. See [the copy made before a database update](operating.md#the-copy-made-before-a-database-update). |
 
 ## `[talk]`
 
@@ -149,8 +152,8 @@ A server built without the web pages ignores this section.
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `level` | `"info"` | A level (`error`, `warn`, `info`, `debug`, `trace`) or a filter such as `"info,heimdall_server=debug"`. The `RUST_LOG` environment variable overrides it. |
-| `directory` | not set | Also write logs to a file per day in this folder, keeping the last 14. Logs always go to standard error too, which systemd sends to the journal. The service may write only to `/var/log/heimdall` and `/var/lib/heimdall`. |
+| `level` | `"info"` | A level (`error`, `warn`, `info`, `debug`, `trace`) or a filter such as `"info,heimdall_server=debug"`. The `RUST_LOG` environment variable overrides it. `systemctl reload heimdall` reads it again without a restart. |
+| `directory` | not set | Also write logs to a file per day in this folder, keeping the last 14, and a crash file there if the server panics. Logs always go to standard error too, which systemd sends to the journal. The service may write only to `/var/log/heimdall` and `/var/lib/heimdall`. |
 | `format` | `"text"` | `"text"` or `"json"`. |
 | `addresses` | `"failures"` | Which lines carry the client's IP address: `"all"` (logins, sign-ups and failures), `"failures"` (failed logins only, for tools such as fail2ban) or `"none"`. |
 

@@ -134,6 +134,11 @@ impl Rooms {
         self.recorder = Some(recorder);
     }
 
+    /// No more recordings come: the recorder stores what waits, then ends.
+    pub fn drop_recorder(&mut self) {
+        self.recorder = None;
+    }
+
     pub fn connect(&mut self, tx: OutTx, account: String, user_id: i64) -> RoomConnId {
         self.next_conn += 1;
         self.conns.insert(
@@ -725,6 +730,20 @@ impl Rooms {
             if let Some(c) = self.conns.get(target) {
                 let _ = c.tx.send(Outbound::Binary(frame.clone()));
             }
+        }
+    }
+
+    /// Ends every talk turn in progress as if its talker had let go: the
+    /// server is stopping.
+    pub fn end_talks(&mut self) {
+        let talking: Vec<RoomConnId> = self
+            .conns
+            .iter()
+            .filter(|(_, c)| c.talk.is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        for conn in talking {
+            self.talk_end(conn, None);
         }
     }
 

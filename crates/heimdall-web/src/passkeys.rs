@@ -232,7 +232,8 @@ pub(crate) async fn add_finish(
     let passkey = match rp.finish_passkey_registration(&asked.credential, &ceremony) {
         Ok(passkey) => passkey,
         Err(e) => {
-            tracing::info!(user = %s.account.username, "passkey not added: {e}");
+            tracing::info!("passkey not added: {e}");
+            tracing::debug!(user = %s.account.username, "passkey not added: {e}");
             return problem(
                 StatusCode::BAD_REQUEST,
                 "the passkey could not be checked; try again, or with another passkey",
@@ -270,7 +271,8 @@ pub(crate) async fn add(
     {
         anyhow::bail!("that passkey is added already");
     }
-    tracing::info!(user = %account.username, "added a passkey");
+    tracing::info!("added a passkey");
+    tracing::debug!(user = %account.username, "added a passkey");
     if state.db().has_backup_codes(account.id).await? {
         return Ok(None);
     }
@@ -375,7 +377,11 @@ pub(crate) async fn login_finish(
     if let Err(e) = state.db().record_login(account.id).await {
         return server_error(format!("{e:#}"));
     }
-    tracing::info!(user = %account.username, addr = state.config().log_addr(&addr, false), "web login with a passkey");
+    tracing::info!(
+        addr = state.config().log_addr(&addr, false),
+        "web login with a passkey"
+    );
+    tracing::debug!(user = %account.username, addr = state.config().log_addr(&addr, false), "web login with a passkey");
     (
         jar.add(session_cookie(token)),
         Json(json!({ "redirect": after_login(&asked.next) })),

@@ -142,3 +142,22 @@ given show in an app once its person logs in again.
 If the journal says the service was killed for memory, it restarts by
 itself. For a server that has outgrown the defaults, see
 [large servers](operating.md#large-servers).
+
+## The server stopped or keeps restarting
+
+Look at the journal, `journalctl -u heimdall -e`, for a line starting
+`panic:`. It gives the message, the place in the code and a backtrace.
+With `[logging] directory` set, the same is in the newest
+`crash-DATE-TIME.txt` there; it holds no account, address or message, so
+it can go in a bug report as it is. See [crashes](operating.md#crashes).
+
+A line saying the watchdog timed out means the server hung for 30 seconds
+and systemd restarted it. Connected apps reconnect by themselves either
+way.
+
+## An update went wrong
+
+The server copies the database before a new version changes its layout:
+see [the copy made before a database update](operating.md#the-copy-made-before-a-database-update)
+for where the copy is and how to go back to it.
+`heimdall-server server status` shows the migrations still waiting.

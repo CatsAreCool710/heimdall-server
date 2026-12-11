@@ -32,6 +32,9 @@ pub enum Outbound {
     Binary(bytes::Bytes),
     /// Close the connection after sending what is queued.
     Close,
+    /// As `Close`, from a server that is stopping: the close says it is
+    /// going away (WebSocket code 1001), so apps come back by themselves.
+    GoingAway,
 }
 
 /// What a queued message is counted as: its bytes, and a little for the
@@ -43,7 +46,7 @@ impl Outbound {
         match self {
             Outbound::Text(s) => s.len() + QUEUED_OVERHEAD,
             Outbound::Binary(b) => b.len() + QUEUED_OVERHEAD,
-            Outbound::Close => 0,
+            Outbound::Close | Outbound::GoingAway => 0,
         }
     }
 }
@@ -469,6 +472,29 @@ impl Hub {
             if Some(conn) != except {
                 self.send(conn, msg);
             }
+        }
+    }
+
+    /// Tells every connection the server is stopping and will be back in
+    /// about `seconds`, and closes each once it has taken that. They stay
+    /// listed until their sessions end. Gives how many were told.
+    pub fn going_away(&mut self, seconds: u32) -> usize {
+        let restarting = ServerMessage::Restarting { seconds }.to_json();
+        for user in self.users.values_mut() {
+            user.echo.cancel_playback();
+            let _ = user.tx.send(Outbound::Text(restarting.clone()));
+            let _ = user.tx.send(Outbound::GoingAway);
+        }
+        self.users.len()
+    }
+
+    /// [`Hub::going_away`] for one connection.
+    pub fn going_away_conn(&mut self, conn: ConnId, seconds: u32) {
+        if let Some(user) = self.users.get(&conn) {
+            let _ = user.tx.send(Outbound::Text(
+                ServerMessage::Restarting { seconds }.to_json(),
+            ));
+            let _ = user.tx.send(Outbound::GoingAway);
         }
     }
 

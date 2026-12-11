@@ -32,12 +32,24 @@ StartLimitIntervalSec=0
 User=heimdall
 Group=heimdall
 Environment=HEIMDALL_CONFIG=/etc/heimdall/heimdall.toml
+# The server says when it is ready: once the database is up to date and
+# it listens. It then pings the watchdog; one that hangs for 30 seconds is
+# restarted like one that crashed.
+Type=notify
+NotifyAccess=main
+WatchdogSec=30
 ExecStart=/usr/bin/heimdall-server serve
+# systemctl reload heimdall: read [logging] level from the config again,
+# without a restart. Nothing else is read again.
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2
 RestartSteps=6
 RestartMaxDelaySec=60
-# Stop gracefully: clients are told the server is going away.
+# Stop gracefully: on SIGTERM the server takes no new connections, tells
+# the apps it is restarting (they keep their sessions and come back by
+# themselves), ends talk turns as if let go, closes each connection,
+# waiting at most 5 seconds, closes the database and exits with status 0.
 KillSignal=SIGTERM
 TimeoutStopSec=15
 

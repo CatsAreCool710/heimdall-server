@@ -33,9 +33,17 @@ pub(crate) async fn apply(
     };
     let result = run(state, &actor, request).await;
     match &result {
-        Ok(Some(done)) => tracing::info!(admin = %actor.username, "{done}"),
+        // What was done names accounts, so it is said at debug only:
+        // info lines name nobody.
+        Ok(Some(done)) => {
+            tracing::info!("an admin request was carried out");
+            tracing::debug!(admin = %actor.username, "{done}");
+        }
         Ok(None) => {}
-        Err(problem) => tracing::info!(admin = %actor.username, "admin request refused: {problem}"),
+        Err(problem) => {
+            tracing::info!("an admin request was refused");
+            tracing::debug!(admin = %actor.username, "admin request refused: {problem}");
+        }
     }
     result
 }

@@ -5,7 +5,7 @@
 //! apps made, and the server's OPAQUE key is kept with its other secrets
 //! (see [`Db::opaque_key`]).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use anyhow::Context;
@@ -371,6 +371,42 @@ pub struct Db {
     pool: SqlitePool,
 }
 
+/// How many copies made before migrations are kept beside the database.
+pub const BACKUPS_KEPT: usize = 3;
+
+/// Where the copy made before migration number `first` goes: the
+/// database's own name with `.before-NUMBER`, beside it.
+pub fn backup_path(path: &Path, first: i64) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".before-{first:04}"));
+    path.with_file_name(name)
+}
+
+/// The copies made before migrations that are beside the database,
+/// oldest first.
+pub fn backups(path: &Path) -> Vec<PathBuf> {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Vec::new();
+    };
+    let prefix = format!("{name}.before-");
+    let dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let mut found: Vec<(i64, PathBuf)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let file = entry.file_name();
+            let number = file.to_str()?.strip_prefix(&prefix)?.parse().ok()?;
+            Some((number, entry.path()))
+        })
+        .collect();
+    found.sort();
+    found.into_iter().map(|(_, path)| path).collect()
+}
+
 impl Db {
     /// Opens (creating if needed) the database file and brings the schema up
     /// to date.
@@ -380,6 +416,18 @@ impl Db {
 
     /// [`Db::open`], with up to `connections` connections to the file.
     pub async fn open_with(path: &Path, connections: u32) -> anyhow::Result<Self> {
+        Self::open_with_backup(path, connections, true).await
+    }
+
+    /// [`Db::open_with`]. With `backup`, a database whose layout is about
+    /// to change is first copied to `PATH.before-NUMBER` beside it
+    /// ([`backup_path`]), and only the last [`BACKUPS_KEPT`] copies are
+    /// kept; without, it is changed as it is.
+    pub async fn open_with_backup(
+        path: &Path,
+        connections: u32,
+        backup: bool,
+    ) -> anyhow::Result<Self> {
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
@@ -401,8 +449,82 @@ impl Db {
             .await
             .with_context(|| format!("opening database {}", path.display()))?;
         let db = Db { pool };
+        if backup {
+            db.backup_before_migrating(path).await?;
+        }
         db.migrate().await?;
         Ok(db)
+    }
+
+    /// The migrations this version of the server has that the database has
+    /// not run yet, oldest first: their numbers and what they are called.
+    pub async fn pending_migrations(&self) -> anyhow::Result<Vec<(i64, String)>> {
+        let applied = self.applied_migrations().await?;
+        Ok(MIGRATOR
+            .iter()
+            .filter(|m| !m.migration_type.is_down_migration() && !applied.contains(&m.version))
+            .map(|m| (m.version, m.description.to_string()))
+            .collect())
+    }
+
+    /// The numbers of the migrations the database has run. None for a new
+    /// database.
+    async fn applied_migrations(&self) -> anyhow::Result<Vec<i64>> {
+        let known: Option<(String,)> =
+            sqlx::query_as("SELECT name FROM sqlite_master WHERE name = '_sqlx_migrations'")
+                .fetch_optional(&self.pool)
+                .await?;
+        if known.is_none() {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<(i64,)> =
+            sqlx::query_as("SELECT version FROM _sqlx_migrations WHERE success ORDER BY version")
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(rows.into_iter().map(|(v,)| v).collect())
+    }
+
+    /// Copies a database that is about to be migrated, with `VACUUM INTO`
+    /// (a consistent copy, whatever else has the file open), and deletes
+    /// all but the newest copies. A new database has nothing to keep.
+    /// Gives the copy made, if one was.
+    async fn backup_before_migrating(&self, path: &Path) -> anyhow::Result<Option<PathBuf>> {
+        if self.applied_migrations().await?.is_empty() {
+            return Ok(None);
+        }
+        let Some((first, _)) = self.pending_migrations().await?.into_iter().next() else {
+            return Ok(None);
+        };
+        let copy = backup_path(path, first);
+        // Left by an update that did not finish: the database is as it
+        // was then, or newer.
+        match std::fs::remove_file(&copy) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("replacing {}", copy.display()));
+            }
+            _ => {}
+        }
+        sqlx::query("VACUUM INTO ?")
+            .bind(copy.to_string_lossy().to_string())
+            .execute(&self.pool)
+            .await
+            .with_context(|| {
+                format!(
+                    "copying the database to {} before updating it (set [database] backup_before_migrate = false to update without a copy)",
+                    copy.display()
+                )
+            })?;
+        tracing::info!(
+            "copied the database to {} before updating its layout",
+            copy.display()
+        );
+        for old in backups(path).into_iter().rev().skip(BACKUPS_KEPT) {
+            match std::fs::remove_file(&old) {
+                Ok(()) => tracing::info!("deleted the older copy {}", old.display()),
+                Err(e) => tracing::warn!("could not delete the older copy {}: {e}", old.display()),
+            }
+        }
+        Ok(Some(copy))
     }
 
     /// Opens the database file only to read it, as it is, for checks such
@@ -418,6 +540,12 @@ impl Db {
             .await
             .with_context(|| format!("opening database {}", path.display()))?;
         Ok(Db { pool })
+    }
+
+    /// Closes the database: waits for what is being written, then lets go
+    /// of the file. Every copy of this `Db` is closed with it.
+    pub async fn close(&self) {
+        self.pool.close().await;
     }
 
     /// A private in-memory database, for tests.
@@ -2385,6 +2513,72 @@ mod tests {
         // Opening it, as the command line does, fills the key in.
         let db = Db::open(&path).await.unwrap();
         assert!(db.find_user("KIM").await.unwrap().is_some());
+    }
+
+    /// Makes the database at `path` look one migration behind, as before
+    /// an update, and gives that migration's number.
+    async fn forget_last_migration(db: &Db) -> i64 {
+        let (last,): (i64,) = sqlx::query_as("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM _sqlx_migrations WHERE version = ?")
+            .bind(last)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        last
+    }
+
+    #[tokio::test]
+    async fn a_copy_is_kept_before_migrating_and_only_the_last_three() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("heimdall.db");
+        let db = Db::open(&path).await.unwrap();
+        // A new database had nothing to copy, and one up to date has
+        // nothing to run.
+        assert!(backups(&path).is_empty());
+        assert!(db.pending_migrations().await.unwrap().is_empty());
+        assert_eq!(db.backup_before_migrating(&path).await.unwrap(), None);
+        db.create_user("Kim", "correct horse").await.unwrap();
+
+        // Copies from earlier updates, and something that is not one.
+        for n in 1..=3 {
+            std::fs::write(backup_path(&path, n), b"old").unwrap();
+        }
+        std::fs::write(dir.path().join("heimdall.db.before-notes"), b"mine").unwrap();
+
+        let last = forget_last_migration(&db).await;
+        let pending = db.pending_migrations().await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].0, last);
+        let copy = db
+            .backup_before_migrating(&path)
+            .await
+            .unwrap()
+            .expect("a copy");
+        assert_eq!(copy, backup_path(&path, last));
+        assert_eq!(
+            copy.file_name().unwrap().to_string_lossy(),
+            format!("heimdall.db.before-{last:04}")
+        );
+        // The newest three stay; what is not a copy is left alone.
+        assert_eq!(
+            backups(&path),
+            vec![backup_path(&path, 2), backup_path(&path, 3), copy.clone()]
+        );
+        assert!(dir.path().join("heimdall.db.before-notes").exists());
+
+        // The copy is a whole database, as it was.
+        let copied = Db::open_read_only(&copy).await.unwrap();
+        assert!(copied.find_user("kim").await.unwrap().is_some());
+        assert_eq!(copied.pending_migrations().await.unwrap().len(), 1);
+        copied.close().await;
+
+        // A copy left by an update that did not finish is replaced.
+        db.backup_before_migrating(&path).await.unwrap();
+        assert_eq!(backups(&path).len(), 3);
+        db.close().await;
     }
 
     #[tokio::test]

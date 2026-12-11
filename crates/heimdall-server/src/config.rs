@@ -251,6 +251,11 @@ pub struct ServerSection {
     /// the config file.
     #[serde(default)]
     pub motd_file: Option<PathBuf>,
+    /// How long until the server is back after a restart, in seconds, as
+    /// it tells the apps when it stops. They wait that long before they
+    /// connect again.
+    #[serde(default = "default_restart_seconds")]
+    pub restart_seconds: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -259,6 +264,10 @@ pub struct DatabaseSection {
     /// SQLite file. Relative paths are relative to the config file.
     #[serde(default = "default_db_path")]
     pub path: PathBuf,
+    /// Copy the database to `PATH.before-VERSION` before a new version of
+    /// the server changes its layout, keeping the last three copies.
+    #[serde(default = "yes")]
+    pub backup_before_migrate: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -382,6 +391,9 @@ fn default_bind() -> SocketAddr {
 fn default_db_path() -> PathBuf {
     PathBuf::from("heimdall.db")
 }
+fn default_restart_seconds() -> u32 {
+    crate::RESTART_SECONDS
+}
 fn default_max_seconds() -> u64 {
     heimdall_proto::MAX_TALK_SECONDS
 }
@@ -393,6 +405,7 @@ impl Default for DatabaseSection {
     fn default() -> Self {
         DatabaseSection {
             path: default_db_path(),
+            backup_before_migrate: true,
         }
     }
 }
@@ -541,6 +554,7 @@ impl FileConfig {
             announcement_days: self.announcements.keep_days,
             invites: self.invites.clone(),
             motd: self.server.motd.clone().filter(|m| !m.trim().is_empty()),
+            restart_seconds: self.server.restart_seconds,
         }
     }
 }
@@ -571,9 +585,18 @@ bind = "127.0.0.1:{port}"
 # motd = "Welcome to {domain}. Be kind."
 # motd_file = "motd.txt"
 
+# When the server is stopped (a restart, an update), it tells the apps it
+# will be back in about this many seconds. They keep their sessions, wait
+# that long, then connect again by themselves.
+restart_seconds = {restart}
+
 [database]
 # SQLite file. A relative path is relative to this config file.
 path = "heimdall.db"
+# Before a new version of the server changes the database's layout, it
+# copies the database to PATH.before-VERSION beside it and keeps the last
+# three copies. Turn it off if you make your own backups.
+backup_before_migrate = true
 
 [talk]
 # Longest a single talk turn may last, in seconds.
@@ -675,6 +698,7 @@ bind = "[::]:{port}"
 # push_burst = {push_burst}
 "#,
         port = heimdall_proto::DEFAULT_PORT,
+        restart = crate::RESTART_SECONDS,
         web_port = heimdall_proto::DEFAULT_PORT + 1,
         max = heimdall_proto::MAX_TALK_SECONDS,
         connections = crate::MAX_CONNECTIONS,
@@ -693,6 +717,24 @@ bind = "[::]:{port}"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restarts_and_database_copies_have_defaults_and_can_be_set() {
+        let c = FileConfig::parse(&sample("example.org")).unwrap();
+        assert_eq!(c.server.restart_seconds, crate::RESTART_SECONDS);
+        assert_eq!(c.runtime().restart_seconds, 10);
+        assert!(c.database.backup_before_migrate);
+        let c = FileConfig::parse("[server]\ndomain = \"example.org\"\n").unwrap();
+        assert_eq!(c.server.restart_seconds, 10);
+        assert!(c.database.backup_before_migrate);
+        let c = FileConfig::parse(
+            "[server]\ndomain = \"example.org\"\nrestart_seconds = 45\n\
+             [database]\nbackup_before_migrate = false\n",
+        )
+        .unwrap();
+        assert_eq!(c.runtime().restart_seconds, 45);
+        assert!(!c.database.backup_before_migrate);
+    }
 
     #[test]
     fn limits_can_be_raised_and_are_checked() {

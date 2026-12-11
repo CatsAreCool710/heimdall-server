@@ -893,7 +893,8 @@ async fn make_link(
             None
         }
     };
-    tracing::info!(user = %s.account.username, "made a login link");
+    tracing::info!("made a login link");
+    tracing::debug!(user = %s.account.username, "made a login link");
     page(
         "Login link",
         Some(&s),
@@ -1056,7 +1057,8 @@ async fn change_password(
     let Ok(Some(fresh)) = state.db().use_token(&token, TokenKind::Web).await else {
         return internal(anyhow::anyhow!("new session not found"));
     };
-    tracing::info!(user = %s.account.username, "changed password on the web");
+    tracing::info!("changed password on the web");
+    tracing::debug!(user = %s.account.username, "changed password on the web");
     let response = account_page(
         &state,
         &fresh,

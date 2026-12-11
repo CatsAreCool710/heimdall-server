@@ -165,8 +165,11 @@ pub(crate) fn person(room: Retention, keep: Retention) -> Retention {
     room.min(keep)
 }
 
-/// Stores finished recordings, and tells the room each one is there.
-pub(crate) fn start_recorder(state: &AppState) {
+/// Stores finished recordings, and tells the room each one is there. The
+/// task ends once the rooms have let go of the recorder
+/// ([`crate::rooms::Rooms::drop_recorder`]) and everything waiting is
+/// stored.
+pub(crate) fn start_recorder(state: &AppState) -> tokio::task::JoinHandle<()> {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Recording>(RECORDER_QUEUE);
     state.rooms.lock().set_recorder(tx);
     let state = state.clone();
@@ -176,7 +179,7 @@ pub(crate) fn start_recorder(state: &AppState) {
                 tracing::error!("storing a turn: {e:#}");
             }
         }
-    });
+    })
 }
 
 async fn store_recording(state: &AppState, r: Recording) -> anyhow::Result<()> {
@@ -224,9 +227,8 @@ async fn store_recording(state: &AppState, r: Recording) -> anyhow::Result<()> {
 /// voice under their caps, and sends announcements and message-of-the-day
 /// changes made from the command line while the server runs. Woken
 /// sooner to send an announcement made here.
-pub(crate) fn start_sweeper(state: &AppState) {
-    let state = state.clone();
-    tokio::spawn(async move {
+pub(crate) async fn sweeper(state: AppState) {
+    {
         let mut tick = tokio::time::interval(SWEEP_EVERY);
         let mut announced = state.db.last_announcement_id().await.unwrap_or(0);
         let mut motd = current_motd(&state).await.ok().flatten();
@@ -255,7 +257,7 @@ pub(crate) fn start_sweeper(state: &AppState) {
                 send_all(&state, &ServerMessage::Motd { motd: current });
             }
         }
-    });
+    }
 }
 
 async fn sweep(state: &AppState) -> anyhow::Result<()> {

@@ -177,11 +177,13 @@ pub async fn signup_finish(
     };
     let logged = state.config.log_addr(addr, false);
     if pending {
-        tracing::info!(user = %account.username, addr = logged, "sign-up request");
+        tracing::info!(addr = logged, "sign-up request");
+        tracing::debug!(user = %account.username, addr = logged, "sign-up request");
         admin::announce_signup(state, &account.username).await;
         Ok(Signed::Pending(account))
     } else {
-        tracing::info!(user = %account.username, addr = logged, invited = invite.is_some(), "new account");
+        tracing::info!(addr = logged, invited = invite.is_some(), "new account");
+        tracing::debug!(user = %account.username, addr = logged, invited = invite.is_some(), "new account");
         Ok(Signed::Active(account))
     }
 }
@@ -303,7 +305,11 @@ pub async fn change_password_finish(
         )));
     }
     if login.finish(finalization).is_err() {
-        tracing::warn!(addr = state.config.log_addr(addr, true), user = %name, "wrong current password");
+        tracing::warn!(
+            addr = state.config.log_addr(addr, true),
+            "wrong current password"
+        );
+        tracing::debug!(addr = state.config.log_addr(addr, true), user = %name, "wrong current password");
         return Err(PasswordError::WrongCurrent);
     }
     state.throttle.login_succeeded(name);
@@ -315,7 +321,8 @@ pub async fn change_password_finish(
         Err(AuthError::Internal(e)) => return Err(PasswordError::Internal(e)),
         Err(e) => return Err(PasswordError::Problem(capitalize(&e.to_string()))),
     };
-    tracing::info!(user = %name, "changed password");
+    tracing::info!("changed password");
+    tracing::debug!(user = %name, "changed password");
     let mut hub = state.hub.lock();
     let message = "Your password was changed. Log in again with the new one.";
     match this {
@@ -382,13 +389,15 @@ pub async fn security(
                     "there is no such passkey; it may be gone already".into()
                 ));
             }
-            tracing::info!(user = %account.username, "removed a passkey");
+            tracing::info!("removed a passkey");
+            tracing::debug!(user = %account.username, "removed a passkey");
             vec![status(state).await?]
         }
         SecurityRequest::ApproveBrowser { code } => {
             match state.approve_browser(addr, account.id, &code).await {
                 Ok(true) => {
-                    tracing::info!(user = %account.username, "approved a browser login");
+                    tracing::info!("approved a browser login");
+                    tracing::debug!(user = %account.username, "approved a browser login");
                     vec![SecurityEvent::BrowserApproved]
                 }
                 Ok(false) => {

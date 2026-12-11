@@ -31,7 +31,7 @@ random and stay there. On Windows, stop a running test server before
 building: Windows locks a running program's file.
 
 Operator commands go in subject groups (`user`, `channel`, `room`,
-`invite`, `signups`, `config`), not at the top level.
+`invite`, `signups`, `config`, `server`), not at the top level.
 
 ## Rules that hold for every change
 

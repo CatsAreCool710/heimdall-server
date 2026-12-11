@@ -6,7 +6,8 @@ use clap::{Parser, Subcommand};
 use heimdall_proto::SignupMode;
 use heimdall_server::config::{self, FileConfig};
 use heimdall_server::db::{AuthError, Db, NewAccount};
-use heimdall_server::{SERVER_NAME, WebPages, history, logging, serve_with};
+use heimdall_server::{SERVER_NAME, WebPages, crash, history, logging, serve_until};
+use secrecy::{ExposeSecret, SecretString};
 
 /// The config file when neither `--config` nor `HEIMDALL_CONFIG` names one.
 /// Packages set `HEIMDALL_DEFAULT_CONFIG` at build time, such as
@@ -45,6 +46,10 @@ struct Args {
 enum Command {
     /// Start the server (the default).
     Serve,
+    /// The server program itself: what version it is, and what an update
+    /// will do to the database.
+    #[command(subcommand)]
+    Server(ServerCommand),
     /// Create or check the config file.
     #[command(subcommand)]
     Config(ConfigCommand),
@@ -80,6 +85,18 @@ enum Command {
     /// Stored conversations, which the server keeps sealed and cannot read.
     #[command(subcommand)]
     Room(RoomCommand),
+}
+
+#[derive(Subcommand)]
+enum ServerCommand {
+    /// Show this program's version, the database it uses, and the changes
+    /// to the database's layout (migrations) it would make on starting.
+    /// Changes nothing.
+    Status,
+    /// Make those changes now, without starting the server: the second
+    /// step of an update done in two. A copy of the database is kept
+    /// first, unless the config turns that off.
+    Migrate,
 }
 
 #[derive(Subcommand)]
@@ -219,6 +236,10 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     match args.command.unwrap_or(Command::Serve) {
         Command::Serve => run_server(&args.config).await,
+        Command::Server(cmd) => {
+            logging::init_for_commands();
+            server_command(cmd, &args.config).await
+        }
         Command::Config(cmd) => config_command(cmd, &args.config).await,
         Command::User(cmd) => {
             logging::init_for_commands();
@@ -295,7 +316,100 @@ async fn main() -> anyhow::Result<()> {
 async fn open_db(config_path: &Path) -> anyhow::Result<Db> {
     not_root()?;
     let config = FileConfig::load(config_path)?;
-    Db::open(&config.database.path).await
+    Db::open_with_backup(
+        &config.database.path,
+        heimdall_server::db::DATABASE_CONNECTIONS,
+        config.database.backup_before_migrate,
+    )
+    .await
+}
+
+/// "16 (profiles)", as `server status` and `server migrate` list them.
+fn migration_lines(migrations: &[(i64, String)]) -> String {
+    migrations
+        .iter()
+        .map(|(number, name)| format!("  {number} ({name})"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+async fn server_command(cmd: ServerCommand, config_path: &Path) -> anyhow::Result<()> {
+    let config = FileConfig::load(config_path)?;
+    let path = &config.database.path;
+    // What waits, read without changing anything. A database not made
+    // yet has every migration waiting, which is no update.
+    let pending = if path.exists() {
+        let db = Db::open_read_only(path).await?;
+        let pending = db.pending_migrations().await?;
+        db.close().await;
+        Some(pending)
+    } else {
+        None
+    };
+    match cmd {
+        ServerCommand::Status => {
+            println!("{SERVER_NAME}");
+            println!("Config: {}", config_path.display());
+            match &pending {
+                None => println!(
+                    "Database: {} (not made yet; the server makes it when it first starts)",
+                    path.display()
+                ),
+                Some(pending) if pending.is_empty() => {
+                    println!("Database: {}", path.display());
+                    println!(
+                        "Migrations waiting: none. The database is up to date with this version."
+                    );
+                }
+                Some(pending) => {
+                    println!("Database: {}", path.display());
+                    println!(
+                        "Migrations waiting: {}. Starting this version, or `heimdall-server server migrate`, runs:",
+                        pending.len()
+                    );
+                    println!("{}", migration_lines(pending));
+                    if config.database.backup_before_migrate {
+                        println!(
+                            "A copy of the database is kept first, as {}.",
+                            heimdall_server::db::backup_path(path, pending[0].0).display()
+                        );
+                    } else {
+                        println!(
+                            "No copy of the database is kept first: [database] backup_before_migrate is off."
+                        );
+                    }
+                }
+            }
+            let copies = heimdall_server::db::backups(path);
+            if !copies.is_empty() {
+                println!("Copies kept from earlier updates:");
+                for copy in copies {
+                    println!("  {}", copy.display());
+                }
+            }
+        }
+        ServerCommand::Migrate => {
+            let before = heimdall_server::db::backups(path);
+            let db = open_db(config_path).await?;
+            db.close().await;
+            match pending {
+                None => println!("Made the database {}.", path.display()),
+                Some(pending) if pending.is_empty() => {
+                    println!("Nothing to do: the database is up to date with this version.")
+                }
+                Some(pending) => {
+                    println!("Ran {} migrations:", pending.len());
+                    println!("{}", migration_lines(&pending));
+                    for copy in heimdall_server::db::backups(path) {
+                        if !before.contains(&copy) {
+                            println!("The database as it was is kept as {}.", copy.display());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The server and the commands that touch the database run as the server's
@@ -319,9 +433,16 @@ fn not_root() -> anyhow::Result<()> {
 async fn run_server(config_path: &Path) -> anyhow::Result<()> {
     not_root()?;
     let file = FileConfig::load(config_path)?;
-    let _log_guard = logging::init(&file.logging)?;
+    let log = logging::init(&file.logging)?;
+    // From here on a panic leaves a line in the log and a crash file.
+    crash::install(file.logging.directory.clone());
 
-    let db = Db::open_with(&file.database.path, file.limits.database_connections).await?;
+    let db = Db::open_with_backup(
+        &file.database.path,
+        file.limits.database_connections,
+        file.database.backup_before_migrate,
+    )
+    .await?;
     let listener = tokio::net::TcpListener::bind(file.server.bind)
         .await
         .with_context(|| format!("listening on {}", file.server.bind))?;
@@ -334,12 +455,81 @@ async fn run_server(config_path: &Path) -> anyhow::Result<()> {
     );
     let web = web_pages(&file.web).await?;
 
-    tokio::select! {
-        result = serve_with(listener, file.runtime(), db, web) => result,
-        _ = shutdown_signal() => {
-            tracing::info!("shutting down");
-            Ok(())
+    let reload = tokio::spawn(reload_on_hangup(config_path.to_path_buf(), log));
+    // The database is up to date and the listeners are bound: systemd may
+    // count the server as started, and watch that it stays alive.
+    let watchdog = tokio::spawn(tell_systemd());
+    let stop = async {
+        shutdown_signal().await;
+        tracing::info!("asked to stop");
+        systemd_stopping();
+    };
+    // Returns once the connections are told and closed and the database
+    // is closed: the program then ends with status 0.
+    let served = serve_until(listener, file.runtime(), db, web, stop).await;
+    // The log's writer goes with the task that holds it: what is still
+    // waiting is written out before the program ends.
+    watchdog.abort();
+    reload.abort();
+    let _ = reload.await;
+    served
+}
+
+/// Tells systemd the server is ready (the unit is `Type=notify`), then
+/// pings its watchdog twice in every `WatchdogSec`, so a server that hangs
+/// is restarted like one that crashed. Without systemd, or without a
+/// watchdog asked for, this does nothing; so too off Linux.
+async fn tell_systemd() {
+    #[cfg(target_os = "linux")]
+    {
+        use sd_notify::NotifyState;
+        if let Err(e) = sd_notify::notify(&[NotifyState::Ready]) {
+            tracing::warn!("could not tell systemd the server is ready: {e}");
         }
+        if let Some(every) = sd_notify::watchdog_enabled().filter(|every| !every.is_zero()) {
+            let mut tick = tokio::time::interval(every / 2);
+            loop {
+                tick.tick().await;
+                let _ = sd_notify::notify(&[NotifyState::Watchdog]);
+            }
+        }
+    }
+}
+
+/// Tells systemd the server is stopping on purpose.
+fn systemd_stopping() {
+    #[cfg(target_os = "linux")]
+    let _ = sd_notify::notify(&[sd_notify::NotifyState::Stopping]);
+}
+
+/// Holds the log, and on SIGHUP (`systemctl reload heimdall`) reads
+/// `[logging] level` from the config file again and logs at that level
+/// from then on. Nothing else in the config is read again. Elsewhere than
+/// Unix there is no such signal: the level is set at the start.
+async fn reload_on_hangup(config_path: PathBuf, log: logging::LogGuard) {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let Ok(mut hangup) = signal(SignalKind::hangup()) else {
+            return std::future::pending().await;
+        };
+        while hangup.recv().await.is_some() {
+            match FileConfig::load(&config_path) {
+                Ok(file) => match log.set_level(&file.logging.level) {
+                    Ok(true) => tracing::info!(level = %file.logging.level, "log level read again"),
+                    Ok(false) => tracing::info!(
+                        "asked to read the log level again, but RUST_LOG is set and wins"
+                    ),
+                    Err(e) => tracing::warn!("the log level stays as it was: {e:#}"),
+                },
+                Err(e) => tracing::warn!("the log level stays as it was: {e:#}"),
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _hold = (config_path, log);
+        std::future::pending().await
     }
 }
 
@@ -415,6 +605,18 @@ async fn config_command(cmd: ConfigCommand, path: &Path) -> anyhow::Result<()> {
             }
             println!("Database: {}", c.database.path.display());
             println!(
+                "Copy before a database update: {}",
+                if c.database.backup_before_migrate {
+                    "yes"
+                } else {
+                    "no"
+                }
+            );
+            println!(
+                "Restart estimate told to the apps: {} seconds",
+                c.server.restart_seconds
+            );
+            println!(
                 "Password logins: OPAQUE (ristretto255, 3DH, Argon2id 19 MiB x 2, run by the apps)"
             );
             match opaque_key_state(&c.database.path).await {
@@ -458,7 +660,11 @@ async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
         } => {
             let password = read_new_password(password_stdin)?;
             let account = db
-                .create_account(&name, &password, NewAccount::Active { admin })
+                .create_account(
+                    &name,
+                    password.expose_secret(),
+                    NewAccount::Active { admin },
+                )
                 .await
                 .map_err(auth_error)?;
             println!(
@@ -475,7 +681,7 @@ async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
                 bail!("no user called {name}");
             }
             let password = read_new_password(password_stdin)?;
-            db.set_password(&name, &password)
+            db.set_password(&name, password.expose_secret())
                 .await
                 .map_err(auth_error)?;
             println!(
@@ -711,24 +917,27 @@ fn auth_error(e: AuthError) -> anyhow::Error {
     }
 }
 
-fn read_new_password(from_stdin: bool) -> anyhow::Result<String> {
+/// The new password, held so that it is wiped from memory when dropped
+/// and never shows in debug output.
+fn read_new_password(from_stdin: bool) -> anyhow::Result<SecretString> {
     if from_stdin {
-        let mut line = String::new();
+        let mut line = zeroize::Zeroizing::new(String::new());
         std::io::stdin()
             .lock()
             .read_line(&mut line)
             .context("reading password from standard input")?;
-        return Ok(line.trim_end_matches(['\r', '\n']).to_string());
+        return Ok(line.trim_end_matches(['\r', '\n']).into());
     }
-    let first = rpassword::prompt_password("New password: ")?;
-    let second = rpassword::prompt_password("Same password again: ")?;
-    if first != second {
+    let first = SecretString::from(rpassword::prompt_password("New password: ")?);
+    let second = SecretString::from(rpassword::prompt_password("Same password again: ")?);
+    if first.expose_secret() != second.expose_secret() {
         bail!("the passwords did not match");
     }
     Ok(first)
 }
 
-/// Resolves on Ctrl+C, or on SIGTERM under Linux (systemd stop).
+/// Resolves on Ctrl+C, or on SIGTERM under Linux (systemd stop): the
+/// server then stops gracefully ([`serve_until`]).
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;

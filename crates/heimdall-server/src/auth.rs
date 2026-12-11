@@ -234,7 +234,11 @@ impl AppState {
         }
         // Guesses at one name from many addresses.
         if self.throttle.login_locked(&name) {
-            tracing::warn!(addr = self.config.log_addr(addr, true), user = ?name.trim(), "login for a locked name");
+            tracing::warn!(
+                addr = self.config.log_addr(addr, true),
+                "login for a locked name"
+            );
+            tracing::debug!(addr = self.config.log_addr(addr, true), user = ?name.trim(), "login for a locked name");
             return Err(AuthError::Locked);
         }
         let found = self.db.login_record(&name).await?;
@@ -272,7 +276,8 @@ impl AppState {
                 found
             }
             _ => {
-                tracing::warn!(addr = self.config.log_addr(addr, true), user = ?name.trim(), "failed login");
+                tracing::warn!(addr = self.config.log_addr(addr, true), "failed login");
+                tracing::debug!(addr = self.config.log_addr(addr, true), user = ?name.trim(), "failed login");
                 return Err(AuthError::BadCredentials);
             }
         };
@@ -324,7 +329,11 @@ impl AppState {
             }
             Ok(false) => {
                 self.throttle.login_failed(&account.username);
-                tracing::warn!(addr = self.config.log_addr(addr, true), user = %account.username, "wrong second-factor code");
+                tracing::warn!(
+                    addr = self.config.log_addr(addr, true),
+                    "wrong second-factor code"
+                );
+                tracing::debug!(addr = self.config.log_addr(addr, true), user = %account.username, "wrong second-factor code");
                 if tries + 1 >= CODE_TRIES {
                     return Err(CodeError::Failed(AuthError::Invalid(
                         "that code was not right either; log in again".into(),
@@ -437,7 +446,8 @@ impl AppState {
             ));
         };
         self.db.enable_totp(account.id, step as i64).await?;
-        tracing::info!(user = %account.username, "turned on an authenticator app");
+        tracing::info!("turned on an authenticator app");
+        tracing::debug!(user = %account.username, "turned on an authenticator app");
         let codes = if self.db.has_backup_codes(account.id).await? {
             None
         } else {
@@ -458,7 +468,8 @@ impl AppState {
             return Ok(Err("that code is not right".into()));
         }
         self.db.disable_totp(account.id).await?;
-        tracing::info!(user = %account.username, "turned off the authenticator app");
+        tracing::info!("turned off the authenticator app");
+        tracing::debug!(user = %account.username, "turned off the authenticator app");
         Ok(Ok(()))
     }
 

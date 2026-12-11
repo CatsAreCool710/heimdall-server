@@ -11,6 +11,7 @@ pub mod accounts;
 mod admin;
 mod auth;
 pub mod config;
+pub mod crash;
 pub mod db;
 pub mod history;
 pub mod hub;
@@ -35,7 +36,7 @@ use parking_lot::Mutex;
 use std::time::{Duration, Instant};
 
 use axum::Router;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
 use axum::extract::{ConnectInfo, State};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
@@ -50,6 +51,7 @@ use hub::{ConnId, ECHO_DELAY, EchoPlayback, Hub, OutTx, Outbound, out_queue};
 use rooms::Rooms;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
+use tracing::Instrument;
 
 /// Name and version reported in `Welcome`.
 pub const SERVER_NAME: &str = concat!("Heimdall ", env!("CARGO_PKG_VERSION"));
@@ -96,6 +98,12 @@ pub const SESSION_CHECK: Duration = Duration::from_secs(30);
 
 /// Connections one account may have at once.
 pub const MAX_CONNECTIONS: usize = 20;
+/// How long a stopping server waits for its connections to take what is
+/// queued for them and close, and for finished turns to be stored.
+pub const STOP_WAIT: Duration = Duration::from_secs(5);
+/// How long until a restarted server is back, as it tells the apps, unless
+/// the config says otherwise (`[server] restart_seconds`).
+pub const RESTART_SECONDS: u32 = 10;
 
 /// Server settings.
 #[derive(Debug, Clone)]
@@ -146,6 +154,9 @@ pub struct Config {
     pub motd: Option<String>,
     /// Who may make server invitations, and for how long.
     pub invites: config::InvitesSection,
+    /// How long until it is back, as a stopping server tells the apps
+    /// ([`RESTART_SECONDS`]).
+    pub restart_seconds: u32,
 }
 
 /// Where and how to take QUIC connections.
@@ -183,6 +194,7 @@ impl Default for Config {
             announcement_days: config::AnnouncementsSection::default().keep_days,
             motd: None,
             invites: config::InvitesSection::default(),
+            restart_seconds: RESTART_SECONDS,
         }
     }
 }
@@ -241,6 +253,26 @@ pub struct AppState {
     quic: Arc<std::sync::OnceLock<quic::QuicInfo>>,
     /// What waits to go out to every connection together.
     send_budget: Arc<hub::SendBudget>,
+    /// Stopping, and the connections to wait for then.
+    stop: Arc<Stop>,
+}
+
+/// The server stopping: nothing new is let in once `stopping` is
+/// cancelled, and `connections` says when the last one has closed.
+#[derive(Default)]
+struct Stop {
+    stopping: tokio_util::sync::CancellationToken,
+    connections: tokio_util::task::TaskTracker,
+}
+
+/// A short random id for a connection's log lines (`conn{id=7f3a}`), so
+/// they can be read together. Made up per connection: it says nothing of
+/// the account.
+fn log_id() -> String {
+    let mut bytes = [0u8; 2];
+    // Zeros if the system has no randomness: it only labels log lines.
+    let _ = getrandom::fill(&mut bytes);
+    hex::encode(bytes)
 }
 
 /// Runs the server on an already bound listener until the process stops,
@@ -257,6 +289,23 @@ pub async fn serve_with(
     config: Config,
     db: Db,
     web: Option<WebPages>,
+) -> anyhow::Result<()> {
+    serve_until(listener, config, db, web, std::future::pending()).await
+}
+
+/// As [`serve_with`], until `stop` resolves; then the server stops
+/// gracefully. It takes no new connections, tells every connection it is
+/// restarting ([`ServerMessage::Restarting`]), ends talk turns in progress
+/// as if their talkers had let go, closes each connection (a WebSocket
+/// with code 1001, going away) once it has taken what was queued for it,
+/// waiting at most [`STOP_WAIT`], stores the turns just ended, and closes
+/// the database.
+pub async fn serve_until(
+    listener: TcpListener,
+    config: Config,
+    db: Db,
+    web: Option<WebPages>,
+    stop: impl Future<Output = ()> + Send,
 ) -> anyhow::Result<()> {
     let config = Arc::new(config);
     let push = if config.push_enabled {
@@ -283,9 +332,12 @@ pub async fn serve_with(
         announce_now: Arc::default(),
         quic: Arc::default(),
         send_budget: hub::SendBudget::new(config.total_send_budget),
+        stop: Arc::default(),
     };
-    history::start_recorder(&state);
-    history::start_sweeper(&state);
+    // What runs beside the connections, ended when the server stops.
+    let mut background = tokio::task::JoinSet::new();
+    let recorder = history::start_recorder(&state);
+    background.spawn(history::sweeper(state.clone()));
     if let Some(q) = state.config.quic.clone() {
         // Without QUIC, clients still get in over the WebSocket.
         match quic::start(state.clone(), &q).await {
@@ -298,7 +350,7 @@ pub async fn serve_with(
 
     let (sweeper_hub, sweeper_rooms) = (state.hub.clone(), state.rooms.clone());
     let max_talk = state.config.max_talk;
-    tokio::spawn(async move {
+    background.spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         loop {
             tick.tick().await;
@@ -309,7 +361,7 @@ pub async fn serve_with(
     });
 
     let checker = state.clone();
-    tokio::spawn(async move {
+    background.spawn(async move {
         let mut tick = tokio::time::interval(checker.config.session_check);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -325,7 +377,7 @@ pub async fn serve_with(
     let sweeper_throttle = state.throttle.clone();
     let sweeper_push = state.push.clone();
     let sweeper_logins = state.clone();
-    tokio::spawn(async move {
+    background.spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(3600));
         loop {
             tick.tick().await;
@@ -352,26 +404,66 @@ pub async fn serve_with(
     // they are not, their addresses are simply not found.
     let mut own_listener = None;
     if let Some(web) = web {
-        let pages = (web.routes)(&state).with_state(state);
+        let pages = (web.routes)(&state).with_state(state.clone());
         match web.listener {
             None => app = app.merge(pages),
             Some(listener) => own_listener = Some((listener, pages)),
         }
     }
+    // Once stopping, the listeners take nothing new.
+    let stopping = state.stop.stopping.clone();
     let main = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
-    );
-    match own_listener {
-        None => main.await?,
-        Some((listener, pages)) => {
-            let pages = axum::serve(
-                listener,
-                pages.into_make_service_with_connect_info::<SocketAddr>(),
-            );
-            tokio::try_join!(main.into_future(), pages.into_future())?;
+    )
+    .with_graceful_shutdown(stopping.clone().cancelled_owned());
+    let listening = async move {
+        match own_listener {
+            None => main.await?,
+            Some((listener, pages)) => {
+                let pages = axum::serve(
+                    listener,
+                    pages.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(stopping.cancelled_owned());
+                tokio::try_join!(main.into_future(), pages.into_future())?;
+            }
         }
+        anyhow::Ok(())
+    };
+    tokio::pin!(listening);
+    tokio::select! {
+        // The listeners only end by failing.
+        ended = &mut listening => return ended,
+        _ = stop => {}
     }
+
+    let seconds = state.config.restart_seconds;
+    state.stop.stopping.cancel();
+    // Turns in progress end as if their talkers had let go, so the others
+    // hear them end and what was said is kept.
+    state.rooms.lock().end_talks();
+    let told = state.hub.lock().going_away(seconds);
+    tracing::info!(
+        connections = told,
+        restart_seconds = seconds,
+        "stopping: told the connections, waiting for them to close"
+    );
+    state.stop.connections.close();
+    let closed = async {
+        state.stop.connections.wait().await;
+        let _ = listening.await;
+        // The turns just ended are stored: with the connections gone,
+        // nothing more comes.
+        state.rooms.lock().drop_recorder();
+        let _ = recorder.await;
+    };
+    if tokio::time::timeout(STOP_WAIT, closed).await.is_err() {
+        tracing::warn!("stopping: some connections did not close in time");
+    }
+    background.shutdown().await;
+    state.db.close().await;
+    tracing::info!("stopped");
     Ok(())
 }
 
@@ -549,23 +641,32 @@ async fn ws_handler(
 ) -> impl IntoResponse {
     let addr = client_addr(peer, &headers);
     // Room for MLS GroupInfos of large channels; audio frames are small.
+    let span = tracing::info_span!("conn", id = %log_id());
     ws.max_message_size(1024 * 1024)
-        .on_upgrade(move |socket| handle_socket(state, socket, addr))
+        .on_upgrade(move |socket| handle_socket(state, socket, addr).instrument(span))
 }
 
 async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
+    // A stopping server waits for this connection to close.
+    let _serving = state.stop.connections.token();
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = out_queue(state.config.send_budget, &state.send_budget);
     let write_timeout = state.config.write_timeout;
 
-    let writer = tokio::spawn(async move {
+    let writer = async move {
         let mut ping = tokio::time::interval(PING_INTERVAL);
         ping.tick().await; // the first tick is immediate
+        // The server is stopping: the close says so (1001, going away).
+        let mut going_away = false;
         loop {
             let msg = tokio::select! {
                 out = rx.recv() => match out {
                     Some(Outbound::Text(s)) => Message::Text(s.into()),
                     Some(Outbound::Binary(b)) => Message::Binary(b),
+                    Some(Outbound::GoingAway) => {
+                        going_away = true;
+                        break;
+                    }
                     Some(Outbound::Close) | None => break,
                 },
                 _ = ping.tick() => Message::Ping(Default::default()),
@@ -593,8 +694,16 @@ async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
             tracing::info!("closing a connection that stopped reading");
             return;
         }
+        if going_away {
+            let close = Message::Close(Some(CloseFrame {
+                code: close_code::AWAY,
+                reason: "the server is restarting".into(),
+            }));
+            let _ = tokio::time::timeout(write_timeout.min(STOP_WAIT), sink.send(close)).await;
+        }
         let _ = tokio::time::timeout(write_timeout, sink.close()).await;
-    });
+    };
+    let writer = tokio::spawn(writer.in_current_span());
 
     let (in_tx, inbound) = mpsc::channel::<Inbound>(INBOUND_QUEUE);
     let reader = tokio::spawn(async move {
@@ -638,7 +747,14 @@ pub(crate) async fn run_session(
     idle: Option<Duration>,
     pre_login: Option<quic::PreLoginSlot>,
 ) {
-    let first = match tokio::time::timeout(LOGIN_TIMEOUT, inbound.recv()).await {
+    let stopping = state.stop.stopping.clone();
+    // A connection not logged in when the server stops is closed as going
+    // away; it has no session to keep.
+    let first = tokio::select! {
+        first = tokio::time::timeout(LOGIN_TIMEOUT, inbound.recv()) => first,
+        _ = stopping.cancelled() => return finish_with(tx, writer, Outbound::GoingAway).await,
+    };
+    let first = match first {
         Ok(Some(Inbound::Text(text))) => ClientMessage::from_json(&text),
         Ok(_) => return finish(tx, writer).await,
         Err(_) => {
@@ -672,12 +788,25 @@ pub(crate) async fn run_session(
         key_device,
         may_admin,
         first_party,
-    }) = login(&state, first, &tx, &addr, &mut inbound).await
+    }) = (tokio::select! {
+        logged_in = login(&state, first, &tx, &addr, &mut inbound) => logged_in,
+        _ = stopping.cancelled() => return finish_with(tx, writer, Outbound::GoingAway).await,
+    })
     else {
         return finish(tx, writer).await;
     };
     drop(pre_login);
-    tracing::info!(conn, user = %name, addr = state.config.log_addr(&addr, false), "logged in");
+    // Info lines name no account; the connection's id ties them to this
+    // one, which names it at debug.
+    tracing::info!(addr = state.config.log_addr(&addr, false), "logged in");
+    tracing::debug!(conn, user = %name, "this connection's account");
+    if stopping.is_cancelled() {
+        // Logged in just as the server began to stop: told like the rest.
+        state
+            .hub
+            .lock()
+            .going_away_conn(conn, state.config.restart_seconds);
+    }
 
     // Conversations happen on this same connection.
     let challenge = heimdall_proto::keys::random_challenge();
@@ -774,7 +903,7 @@ pub(crate) async fn run_session(
 
     state.rooms.lock().disconnect(room_conn);
     state.hub.lock().disconnect(conn);
-    tracing::info!(conn, user = %name, "disconnected");
+    tracing::info!("disconnected");
     if writer_done {
         // We closed (a kick): let the client answer the close before the
         // socket goes, or it may lose what was sent just before.
@@ -803,8 +932,14 @@ async fn next_inbound(
 
 /// Closes a connection once what is queued for it is sent, or after
 /// [`CLOSE_WAIT`] if the client is not taking it.
-async fn finish(tx: OutTx, mut writer: tokio::task::JoinHandle<()>) {
-    let _ = tx.send(Outbound::Close);
+async fn finish(tx: OutTx, writer: tokio::task::JoinHandle<()>) {
+    finish_with(tx, writer, Outbound::Close).await
+}
+
+/// [`finish`], closing as `close` says: [`Outbound::Close`], or
+/// [`Outbound::GoingAway`] from a server that is stopping.
+async fn finish_with(tx: OutTx, mut writer: tokio::task::JoinHandle<()>, close: Outbound) {
+    let _ = tx.send(close);
     drop(tx);
     if tokio::time::timeout(CLOSE_WAIT, &mut writer).await.is_err() {
         writer.abort();
@@ -1011,7 +1146,8 @@ async fn handle_inner(
                 return Ok(());
             }
             if starting_over {
-                tracing::info!(user = %name, "the account changed its keys");
+                tracing::info!("an account changed its keys");
+                tracing::debug!(user = %name, "the account that changed its keys");
                 // The other devices no longer have the keys: their logins
                 // go too, so a lost one cannot come back and start over.
                 db.revoke_tokens_except(user_id, device_token).await?;
@@ -1634,7 +1770,8 @@ async fn login(
         {
             Ok(true) => Some(id),
             Ok(false) => {
-                tracing::warn!(user = %account.username, "device id belongs to another account or device");
+                tracing::warn!("device id belongs to another account or device");
+                tracing::debug!(user = %account.username, "the account whose login gave that device id");
                 None
             }
             Err(e) => {

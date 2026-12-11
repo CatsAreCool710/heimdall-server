@@ -196,11 +196,18 @@ systemd-analyze security heimdall
 ```
 
 Its limits are 1 GiB of memory (`MemoryMax=1G`), 512 tasks and 65,536
-open files. If it is stopped for going over its memory, or crashes,
-systemd starts it again, waiting a little longer each time (from 2
-seconds up to a minute on systemd 254 and later), and never gives up.
-Stopping it tells connected apps the server is going away. Change these
-with `systemctl edit heimdall`; see [large servers](operating.md#large-servers).
+open files. If it is stopped for going over its memory, crashes, or
+hangs (the unit is `Type=notify` with `WatchdogSec=30`: the server tells
+systemd when it is ready and pings it while it runs), systemd starts it
+again, waiting a little longer each time (from 2 seconds up to a minute
+on systemd 254 and later), and never gives up. Change these with
+`systemctl edit heimdall`; see [large servers](operating.md#large-servers).
+
+Stopping or restarting it tells connected apps the server is restarting;
+they keep their sessions and reconnect by themselves. `systemctl reload
+heimdall` makes it read the log level again. See
+[stopping and restarting](operating.md#stopping-and-restarting) and
+[logs](operating.md#logs).
 
 To listen on a port below 1024 without nginx, the unit's comments say
 which capability lines to add. With nginx in front, as recommended, the

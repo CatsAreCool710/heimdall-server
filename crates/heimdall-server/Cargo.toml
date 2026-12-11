@@ -40,7 +40,7 @@ ipnet = "2.12.0"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
 rcgen = "0.14.12"
-tokio-util = { version = "0.7.20", features = ["codec"] }
+tokio-util = { version = "0.7.20", features = ["codec", "rt"] }
 bytes = "1"
 parking_lot = "0.12.5"
 socket2 = "0.6.5"

@@ -6,24 +6,80 @@
 //!
 //! What gets logged at `info`: startup and settings, logins and logouts with
 //! the client's address, failed logins, new accounts, channel and contact
-//! changes, and talk turns being cut by the time limit. `debug` adds every
-//! talk turn and dropped frames.
+//! changes, and talk turns being cut by the time limit, without naming any
+//! account. `debug` adds every talk turn, dropped frames, and which account
+//! each of those lines was about. `trace` adds the libraries' own detail.
+//! No level logs what is said, keys, passwords, tokens or login links: the
+//! WebSocket library, whose own trace output prints whole messages, is
+//! held at `info` ([`QUIET`]).
+//!
+//! Each connection's lines carry a span with a short random id
+//! (`conn{id=7f3a}`), so they can be read together.
+//!
+//! The level can change while the server runs ([`LogGuard::set_level`]):
+//! the program re-reads `[logging] level` on SIGHUP.
 
 use tracing_appender::non_blocking::WorkerGuard;
-use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::writer::MakeWriterExt;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{EnvFilter, Layer, Registry, reload};
 
 use crate::config::{LogFormat, LoggingSection};
 
 /// Daily log files kept; older ones are deleted.
 const KEEP_DAYS: usize = 14;
 
-/// Keeps the log file writer flushing; hold it until the program exits.
-pub struct LogGuard(#[allow(dead_code)] Option<WorkerGuard>);
+/// Keeps the log file writer flushing, and changes the level; hold it
+/// until the program exits. Dropping it writes out what is still waiting.
+pub struct LogGuard {
+    #[allow(dead_code)]
+    writer: Option<WorkerGuard>,
+    level: reload::Handle<EnvFilter, Registry>,
+    /// `RUST_LOG` is set: it wins over the config's level, now and later.
+    from_env: bool,
+}
+
+impl LogGuard {
+    /// Changes the level to `level` (as `[logging] level`: a level or a
+    /// filter) at once. False if `RUST_LOG` is set, which keeps winning.
+    pub fn set_level(&self, level: &str) -> anyhow::Result<bool> {
+        if self.from_env {
+            return Ok(false);
+        }
+        self.level.reload(quiet(EnvFilter::try_new(level)?))?;
+        Ok(true)
+    }
+}
+
+/// Libraries held at `info` whatever level is asked for: at trace the
+/// WebSocket library prints every message it carries, which would put
+/// login tokens and people's sealed messages in the log.
+pub const QUIET: [&str; 2] = ["tungstenite", "tokio_tungstenite"];
+
+/// `filter` with the libraries in [`QUIET`] held at `info`, if it asks
+/// for more than that anywhere.
+fn quiet(mut filter: EnvFilter) -> EnvFilter {
+    use tracing_subscriber::filter::LevelFilter;
+    if filter
+        .max_level_hint()
+        .is_none_or(|most| most > LevelFilter::INFO)
+    {
+        for library in QUIET {
+            if let Ok(directive) = format!("{library}=info").parse() {
+                filter = filter.add_directive(directive);
+            }
+        }
+    }
+    filter
+}
 
 pub fn init(settings: &LoggingSection) -> anyhow::Result<LogGuard> {
-    let filter =
-        EnvFilter::try_from_default_env().or_else(|_| EnvFilter::try_new(&settings.level))?;
+    let (filter, from_env) = match EnvFilter::try_from_default_env() {
+        Ok(filter) => (filter, true),
+        Err(_) => (EnvFilter::try_new(&settings.level)?, false),
+    };
+    let (filter, level) = reload::Layer::new(quiet(filter));
 
     let (file, guard) = match &settings.directory {
         Some(dir) => {
@@ -40,19 +96,27 @@ pub fn init(settings: &LoggingSection) -> anyhow::Result<LogGuard> {
     };
 
     // Standard error always; the file as well when configured.
-    let builder = tracing_subscriber::fmt().with_env_filter(filter);
-    match (settings.format, file) {
-        (LogFormat::Text, Some(file)) => builder
+    let layer = tracing_subscriber::fmt::layer();
+    let output = match (settings.format, file) {
+        (LogFormat::Text, Some(file)) => layer
             .with_writer(std::io::stderr.and(file))
             .with_ansi(false)
-            .init(),
-        (LogFormat::Text, None) => builder.with_writer(std::io::stderr).init(),
+            .boxed(),
+        (LogFormat::Text, None) => layer.with_writer(std::io::stderr).boxed(),
         (LogFormat::Json, Some(file)) => {
-            builder.json().with_writer(std::io::stderr.and(file)).init()
+            layer.json().with_writer(std::io::stderr.and(file)).boxed()
         }
-        (LogFormat::Json, None) => builder.json().with_writer(std::io::stderr).init(),
-    }
-    Ok(LogGuard(guard))
+        (LogFormat::Json, None) => layer.json().with_writer(std::io::stderr).boxed(),
+    };
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(output)
+        .init();
+    Ok(LogGuard {
+        writer: guard,
+        level,
+        from_env,
+    })
 }
 
 /// Plain stderr logging for admin commands, which talk to the user on
@@ -63,4 +127,20 @@ pub fn init_for_commands() {
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_websocket_library_stays_quiet_at_trace() {
+        let all = quiet(EnvFilter::new("trace")).to_string();
+        for library in QUIET {
+            assert!(all.contains(&format!("{library}=info")), "{all}");
+        }
+        // At info and below nothing is added: nothing could say more.
+        let info = quiet(EnvFilter::new("info")).to_string();
+        assert!(!info.contains("tungstenite"), "{info}");
+    }
 }

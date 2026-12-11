@@ -41,6 +41,7 @@ use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
+use tracing::Instrument;
 
 use crate::hub::{Outbound, out_queue};
 use crate::{AppState, INBOUND_QUEUE, Inbound, LOGIN_TIMEOUT, QuicConfig, run_session};
@@ -55,6 +56,9 @@ const KEEP_ALIVE: Duration = Duration::from_secs(25);
 /// A stream message waits this long after the last datagram, so the end of
 /// a turn cannot overtake the turn's last audio.
 const AFTER_AUDIO: Duration = Duration::from_millis(60);
+/// The code a stopping server closes QUIC connections with, as a
+/// WebSocket's 1001 (going away).
+const GOING_AWAY: u32 = 1001;
 /// Connections that have not logged in yet, from one address (an IPv6
 /// /64), and from everywhere together.
 pub(crate) const PRE_LOGIN_PER_ADDRESS: usize = 16;
@@ -222,8 +226,20 @@ pub(crate) async fn start(state: AppState, quic: &QuicConfig) -> anyhow::Result<
         limits.quic_waiting,
         limits.quic_waiting_per_address,
     ));
+    let stopping = state.stop.stopping.clone();
     tokio::spawn(async move {
-        while let Some(incoming) = endpoint.accept().await {
+        loop {
+            let incoming = tokio::select! {
+                incoming = endpoint.accept() => incoming,
+                // Stopping: nothing new is taken. The endpoint lives on
+                // while its connections close.
+                _ = stopping.cancelled() => {
+                    endpoint.set_server_config(None);
+                    stopping_endpoint(endpoint).await;
+                    return;
+                }
+            };
+            let Some(incoming) = incoming else { return };
             // First prove the address: a Retry, which the client answers
             // from it with the token it carries.
             if !incoming.remote_address_validated() && incoming.may_retry() {
@@ -235,7 +251,8 @@ pub(crate) async fn start(state: AppState, quic: &QuicConfig) -> anyhow::Result<
             let addr = incoming.remote_address().ip().to_canonical().to_string();
             match gate.admit(&addr) {
                 Some(slot) => {
-                    tokio::spawn(connection(state.clone(), incoming, addr, slot));
+                    let span = tracing::info_span!("conn", id = %crate::log_id());
+                    tokio::spawn(connection(state.clone(), incoming, addr, slot).instrument(span));
                 }
                 None => {
                     tracing::debug!(
@@ -357,7 +374,14 @@ impl Drop for PreLoginSlot {
     }
 }
 
+/// Keeps a stopping server's endpoint until its connections have closed.
+async fn stopping_endpoint(endpoint: quinn::Endpoint) {
+    let _ = tokio::time::timeout(crate::STOP_WAIT, endpoint.wait_idle()).await;
+}
+
 async fn connection(state: AppState, incoming: quinn::Incoming, addr: String, slot: PreLoginSlot) {
+    // A stopping server waits for this connection to close.
+    let _serving = state.stop.connections.token();
     // The handshake and opening the stream share the login's time limit.
     let deadline = tokio::time::Instant::now() + LOGIN_TIMEOUT;
     let conn = match tokio::time::timeout_at(deadline, incoming).await {
@@ -382,10 +406,13 @@ async fn connection(state: AppState, incoming: quinn::Incoming, addr: String, sl
     let (tx, mut rx) = out_queue(state.config.send_budget, &state.send_budget);
     let out_conn = conn.clone();
     let write_timeout = state.config.write_timeout;
-    let writer = tokio::spawn(async move {
+    let writer = async move {
         let mut frames = FramedWrite::new(send, codec());
         let mut last_audio: Option<tokio::time::Instant> = None;
+        // The server is stopping: the close says so.
+        let mut going_away = false;
         while let Some(out) = rx.recv().await {
+            going_away = matches!(out, Outbound::GoingAway);
             let write = async {
                 match out {
                     Outbound::Text(text) => {
@@ -417,7 +444,7 @@ async fn connection(state: AppState, incoming: quinn::Incoming, addr: String, sl
                             .is_ok_and(|r| r.is_ok()),
                         }
                     }
-                    Outbound::Close => false,
+                    Outbound::Close | Outbound::GoingAway => false,
                 }
             };
             // A client stuck on a full window is let go at once if its
@@ -441,8 +468,13 @@ async fn connection(state: AppState, incoming: quinn::Incoming, addr: String, sl
         let mut send = frames.into_inner();
         let _ = send.finish();
         let _ = tokio::time::timeout(Duration::from_secs(2), out_conn.closed()).await;
-        out_conn.close(0u32.into(), b"bye");
-    });
+        if going_away {
+            out_conn.close(GOING_AWAY.into(), b"the server is restarting");
+        } else {
+            out_conn.close(0u32.into(), b"bye");
+        }
+    };
+    let writer = tokio::spawn(writer.in_current_span());
 
     let (in_tx, from_client) = mpsc::channel::<Inbound>(INBOUND_QUEUE);
     let session_conn = conn.clone();
