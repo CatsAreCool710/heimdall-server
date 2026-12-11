@@ -27,6 +27,21 @@ use tracing_subscriber::{EnvFilter, Layer, Registry, reload};
 
 use crate::config::{LogFormat, LoggingSection};
 
+/// An account's name for a log line, given only while debug lines are
+/// kept: info and warning lines name no account. Use it as a field,
+/// `tracing::info!(user = who!(&name), "...")`; at info the field is left
+/// out of the line.
+#[macro_export]
+macro_rules! who {
+    ($name:expr) => {
+        if ::tracing::enabled!(::tracing::Level::DEBUG) {
+            ::core::option::Option::Some(::tracing::field::display($name))
+        } else {
+            ::core::option::Option::None
+        }
+    };
+}
+
 /// Daily log files kept; older ones are deleted.
 const KEEP_DAYS: usize = 14;
 
@@ -132,6 +147,49 @@ pub fn init_for_commands() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What one log line at `level` says, written by `log`.
+    fn logged(level: &str, log: impl FnOnce()) -> String {
+        use std::sync::{Arc, Mutex};
+        let out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let writer = out.clone();
+        let subscriber = tracing_subscriber::registry()
+            .with(EnvFilter::new(level))
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(move || SharedBuf(writer.clone())),
+            );
+        tracing::subscriber::with_default(subscriber, log);
+        String::from_utf8(out.lock().unwrap().clone()).unwrap()
+    }
+
+    struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn info_lines_name_an_account_only_at_debug() {
+        let name = String::from("Kim");
+        let info = logged("info", || {
+            tracing::info!(user = crate::who!(&name), addr = "a", "logged in")
+        });
+        assert!(info.contains("logged in"), "{info}");
+        assert!(!info.contains("Kim") && !info.contains("user"), "{info}");
+        let debug = logged("debug", || {
+            tracing::info!(user = crate::who!(&name), addr = "a", "logged in")
+        });
+        assert!(debug.contains("user=Kim"), "{debug}");
+        assert_eq!(debug.matches("logged in").count(), 1, "{debug}");
+    }
 
     #[test]
     fn the_websocket_library_stays_quiet_at_trace() {

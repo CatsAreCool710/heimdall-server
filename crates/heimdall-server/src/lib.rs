@@ -796,10 +796,13 @@ pub(crate) async fn run_session(
         return finish(tx, writer).await;
     };
     drop(pre_login);
-    // Info lines name no account; the connection's id ties them to this
-    // one, which names it at debug.
-    tracing::info!(addr = state.config.log_addr(&addr, false), "logged in");
-    tracing::debug!(conn, user = %name, "this connection's account");
+    // The account is named only at debug; the connection's id ties the
+    // other lines to this one.
+    tracing::info!(
+        user = crate::who!(&name),
+        addr = state.config.log_addr(&addr, false),
+        "logged in"
+    );
     if stopping.is_cancelled() {
         // Logged in just as the server began to stop: told like the rest.
         state
@@ -1147,8 +1150,7 @@ async fn handle_inner(
                 return Ok(());
             }
             if starting_over {
-                tracing::info!("an account changed its keys");
-                tracing::debug!(user = %name, "the account that changed its keys");
+                tracing::info!(user = crate::who!(&name), "an account changed its keys");
                 // The other devices no longer have the keys: their logins
                 // go too, so a lost one cannot come back and start over.
                 db.revoke_tokens_except(user_id, device_token).await?;
@@ -1782,8 +1784,10 @@ async fn login(
         {
             Ok(true) => Some(id),
             Ok(false) => {
-                tracing::warn!("device id belongs to another account or device");
-                tracing::debug!(user = %account.username, "the account whose login gave that device id");
+                tracing::warn!(
+                    user = crate::who!(&account.username),
+                    "device id belongs to another account or device"
+                );
                 None
             }
             Err(e) => {

@@ -294,8 +294,10 @@ pub(crate) async fn remove_passkey(
     };
     let f = match state.db().remove_passkey(s.account.id, form.id).await {
         Ok(true) => {
-            tracing::info!("removed a passkey");
-            tracing::debug!(user = %s.account.username, "removed a passkey");
+            tracing::info!(
+                user = heimdall_server::who!(&s.account.username),
+                "removed a passkey"
+            );
             Flash::Ok("Passkey removed. It no longer logs you in.".into())
         }
         Ok(false) => Flash::Problem("That passkey was removed already.".into()),
@@ -408,8 +410,11 @@ pub(crate) async fn logged_in(
         Ok(token) => token,
         Err(e) => return internal(e),
     };
-    tracing::info!(addr = state.config().log_addr(addr, false), "{what}");
-    tracing::debug!(user = %account.username, addr = state.config().log_addr(addr, false), "{what}");
+    tracing::info!(
+        user = heimdall_server::who!(&account.username),
+        addr = state.config().log_addr(addr, false),
+        "{what}"
+    );
     (
         jar.add(session_cookie(token)),
         Redirect::to(after_login(next)),
@@ -744,8 +749,11 @@ pub(crate) async fn device_decide(
         }
         Err(e) => return internal(e),
     }
-    tracing::info!(approved = approve, "answered an app's code");
-    tracing::debug!(user = %s.account.username, approved = approve, "answered an app's code");
+    tracing::info!(
+        user = heimdall_server::who!(&s.account.username),
+        approved = approve,
+        "answered an app's code"
+    );
     let text = if approve {
         "Approved. The app logs in within a few seconds; you can close this page."
     } else {
