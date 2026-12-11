@@ -435,10 +435,12 @@ async fn connection(state: AppState, incoming: quinn::Incoming, addr: String, sl
             out_conn.close(1u32.into(), b"too slow");
             return;
         }
-        // Let the client read everything before the connection goes.
+        // Let the client read everything before the connection goes: it
+        // closes the connection once it has read to the stream's end. Its
+        // acknowledging the bytes is not its having read them.
         let mut send = frames.into_inner();
         let _ = send.finish();
-        let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), out_conn.closed()).await;
         out_conn.close(0u32.into(), b"bye");
     });
 
