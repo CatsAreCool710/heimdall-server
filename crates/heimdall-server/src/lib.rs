@@ -863,6 +863,7 @@ fn app_may(msg: &ClientMessage) -> bool {
         | ClientMessage::LinkFetch
         | ClientMessage::LinkAnswer { .. }
         | ClientMessage::SetKeep { .. }
+        | ClientMessage::SetProfile { .. }
         | ClientMessage::ForgetDevice { device: Some(_) }
         | ClientMessage::ListDevices
         | ClientMessage::ChangePasswordStart { .. }
@@ -915,6 +916,15 @@ async fn handle_inner(
         // Handled by the connection loop, which keeps the room budget.
         ClientMessage::Room { .. } => {}
         ClientMessage::EchoStart => state.hub.lock().echo_start(conn),
+        ClientMessage::SetProfile { data } => {
+            // Sealed and signed on the account's devices: the server only
+            // keeps it, as it is, within the size limit.
+            if data.len() > heimdall_proto::MAX_PROFILE {
+                return Ok(send(error("that profile is too large")));
+            }
+            db.set_profile(user_id, &data).await?;
+            send(ServerMessage::ProfileSaved);
+        }
         ClientMessage::SetKeep { keep } => {
             db.set_keep(user_id, keep).await?;
             // The person's other devices show it too.

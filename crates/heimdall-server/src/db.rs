@@ -206,6 +206,8 @@ pub struct DirectoryEntry {
     pub identity: IdentityInfo,
     pub devices: Vec<DeviceCert>,
     pub device_list: Option<SignedDeviceList>,
+    /// The account's sealed profile, as it sent it.
+    pub profile: Option<Vec<u8>>,
 }
 
 /// The columns an `Account` is read from.
@@ -1183,7 +1185,7 @@ impl Db {
     /// certificate signed with the old one worthless, so they all go.
     pub async fn set_identity(&self, user_id: i64, identity: &IdentityInfo) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query("UPDATE users SET identity = ?, device_list = NULL, device_list_version = 0 WHERE id = ?")
+        sqlx::query("UPDATE users SET identity = ?, device_list = NULL, device_list_version = 0, profile = NULL WHERE id = ?")
             .bind(serde_json::to_string(identity)?)
             .bind(user_id)
             .execute(&mut *tx)
@@ -1217,7 +1219,8 @@ impl Db {
             None => None,
         };
         let mut tx = self.pool.begin().await?;
-        let done = sqlx::query("UPDATE users SET identity = ?, device_list = ?, device_list_version = ? WHERE id = ? AND identity IS ?")
+        // A profile signed with the old keys no longer checks out.
+        let done = sqlx::query("UPDATE users SET identity = ?, device_list = ?, device_list_version = ?, profile = NULL WHERE id = ? AND identity IS ?")
             .bind(serde_json::to_string(identity)?)
             .bind(list.as_ref().map(|(_, json)| json.as_str()))
             .bind(list.as_ref().map_or(0, |(version, _)| *version))
@@ -1353,7 +1356,7 @@ impl Db {
     /// its devices' certificates and its own signed list of its devices.
     /// `None` for no such account, or one disabled or waiting.
     pub async fn directory(&self, name: &str) -> anyhow::Result<Option<DirectoryEntry>> {
-        let row = sqlx::query("SELECT id, username, identity, device_list FROM users WHERE name_key = ? AND disabled = 0 AND pending = 0")
+        let row = sqlx::query("SELECT id, username, identity, device_list, profile FROM users WHERE name_key = ? AND disabled = 0 AND pending = 0")
             .bind(heimdall_proto::user_key(name))
             .fetch_optional(&self.pool)
             .await?;
@@ -1372,7 +1375,19 @@ impl Db {
             device_list: row
                 .get::<Option<String>, _>("device_list")
                 .and_then(|j| serde_json::from_str(&j).ok()),
+            profile: row.get("profile"),
         }))
+    }
+
+    /// Keeps an account's sealed profile as it came, replacing the last.
+    /// The server cannot open it; the caller checked its size.
+    pub async fn set_profile(&self, user_id: i64, data: &[u8]) -> anyhow::Result<()> {
+        sqlx::query("UPDATE users SET profile = ? WHERE id = ?")
+            .bind(data)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     // --- vault and inbox ------------------------------------------------

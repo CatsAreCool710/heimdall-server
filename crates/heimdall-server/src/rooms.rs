@@ -72,6 +72,10 @@ struct RoomConn {
     talk: Option<(String, u32, Instant)>,
     /// When the server last cut this connection's turn for its length.
     cut_at: Option<Instant>,
+    /// The account is invisible: the room's other connections are not
+    /// told this one opened or left, nor given its number when they open
+    /// the room ([`RoomRequest::Visibility`]).
+    hidden: bool,
 }
 
 #[derive(Default)]
@@ -142,9 +146,56 @@ impl Rooms {
                 keys: HashMap::new(),
                 talk: None,
                 cut_at: None,
+                hidden: false,
             },
         );
         self.next_conn
+    }
+
+    /// Whether a connection is hidden from the others in its rooms.
+    fn is_hidden(&self, conn: RoomConnId) -> bool {
+        self.conns.get(&conn).is_some_and(|c| c.hidden)
+    }
+
+    /// The numbers of a room's connections others may be told of: all but
+    /// hidden ones, and `except`.
+    fn shown_subs(&self, room: &str, except: Option<u32>) -> Vec<u32> {
+        self.rooms.get(room).map_or_else(Vec::new, |live| {
+            live.subs
+                .iter()
+                .filter(|(s, c)| Some(**s) != except && !self.is_hidden(**c))
+                .map(|(s, _)| *s)
+                .collect()
+        })
+    }
+
+    /// Hides a connection from the others in its rooms, or shows it again
+    /// ([`RoomRequest::Visibility`]): each room it has open is told it
+    /// left, or came back. The server still knows, as it must to pass
+    /// conversations on.
+    pub fn set_hidden(&mut self, conn: RoomConnId, hidden: bool) {
+        let Some(c) = self.conns.get_mut(&conn) else {
+            return;
+        };
+        if c.hidden == hidden {
+            return;
+        }
+        c.hidden = hidden;
+        let rooms: Vec<(String, u32)> = c.rooms.iter().map(|(r, s)| (r.clone(), *s)).collect();
+        for (room, sub) in rooms {
+            let event = if hidden {
+                RoomEvent::Left {
+                    room: room.clone(),
+                    sub,
+                }
+            } else {
+                RoomEvent::Joined {
+                    room: room.clone(),
+                    sub,
+                }
+            };
+            self.broadcast(&room, Some(conn), &event);
+        }
     }
 
     pub fn send(&self, conn: RoomConnId, event: &RoomEvent) {
@@ -172,11 +223,13 @@ impl Rooms {
             return;
         };
         for room in c.rooms.into_keys() {
-            self.drop_sub(conn, &room);
+            self.drop_sub(conn, &room, c.hidden);
         }
     }
 
-    fn drop_sub(&mut self, conn: RoomConnId, room: &str) {
+    /// Takes a connection out of a room; the others are told, unless it
+    /// was `hidden`.
+    fn drop_sub(&mut self, conn: RoomConnId, room: &str, hidden: bool) {
         let Some(live) = self.rooms.get_mut(room) else {
             return;
         };
@@ -187,7 +240,7 @@ impl Rooms {
         live.watching.remove(&conn);
         if live.subs.is_empty() {
             self.rooms.remove(room);
-        } else {
+        } else if !hidden {
             self.broadcast(
                 room,
                 None,
@@ -260,19 +313,15 @@ impl Rooms {
             .keys
             .insert(room.to_string(), auth_key);
         let c = self.conns.get(&conn)?;
+        let hidden = c.hidden;
         if let Some(sub) = c.rooms.get(room) {
-            let others = self.rooms[room]
-                .subs
-                .keys()
-                .copied()
-                .filter(|s| s != sub)
-                .collect();
-            return Some((*sub, others));
+            let sub = *sub;
+            return Some((sub, self.shown_subs(room, Some(sub))));
         }
+        let others = self.shown_subs(room, None);
         let live = self.rooms.entry(room.to_string()).or_default();
         live.next_sub += 1;
         let sub = live.next_sub;
-        let others: Vec<u32> = live.subs.keys().copied().collect();
         live.subs.insert(sub, conn);
         if let Some(watch) = watch {
             live.watching.insert(conn, watch);
@@ -281,14 +330,16 @@ impl Rooms {
             .get_mut(&conn)?
             .rooms
             .insert(room.to_string(), sub);
-        self.broadcast(
-            room,
-            Some(conn),
-            &RoomEvent::Joined {
-                room: room.to_string(),
-                sub,
-            },
-        );
+        if !hidden {
+            self.broadcast(
+                room,
+                Some(conn),
+                &RoomEvent::Joined {
+                    room: room.to_string(),
+                    sub,
+                },
+            );
+        }
         Some((sub, others))
     }
 
@@ -301,11 +352,12 @@ impl Rooms {
         {
             self.talk_end(conn, None);
         }
+        let hidden = self.is_hidden(conn);
         if let Some(c) = self.conns.get_mut(&conn) {
             c.rooms.remove(room);
             c.keys.remove(room);
         }
-        self.drop_sub(conn, room);
+        self.drop_sub(conn, room, hidden);
     }
 
     /// The room is gone: everyone in it is told, and it is closed for them.
@@ -823,12 +875,14 @@ async fn handle_inner(
                     identity: Some(entry.identity),
                     devices: entry.devices,
                     device_list: entry.device_list,
+                    profile: entry.profile,
                 },
                 None => RoomEvent::DirectoryEntry {
                     name: name.trim().to_string(),
                     identity: None,
                     devices: Vec::new(),
                     device_list: None,
+                    profile: None,
                 },
             };
             send(event);
@@ -1182,6 +1236,7 @@ async fn handle_inner(
             }
         }
         RoomRequest::Leave { room } => state.rooms.lock().leave(conn, &room),
+        RoomRequest::Visibility { hidden } => state.rooms.lock().set_hidden(conn, hidden),
         RoomRequest::Close { room } => {
             if !open(&room) {
                 send(RoomEvent::Error {

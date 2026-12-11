@@ -1074,6 +1074,7 @@ async fn identities_and_signed_devices_are_published() {
         identity,
         devices,
         device_list: _,
+        profile: None,
     } = recv_room(&mut phone).await
     else {
         panic!()
@@ -1973,6 +1974,244 @@ async fn posts_reach_the_room_or_one_connection() {
     );
     quiet(&mut ana.ws).await;
     quiet(&mut kim.ws).await;
+}
+
+#[tokio::test]
+async fn invisible_connections_are_not_shown_but_still_hear() {
+    let server = start().await;
+    let mut kim = connect(&server.url, "Kim").await;
+    let mut sam = connect(&server.url, "Sam").await;
+    let mut ana = connect(&server.url, "Ana").await;
+    let key = RoomKey::random();
+    let kim_sub = kim.open(&key).await;
+
+    // Sam is invisible: opening the room tells nobody, though Sam is
+    // told who else is there.
+    send_room(&mut sam.ws, RoomRequest::Visibility { hidden: true }).await;
+    let open = sam.open_request(&key, None);
+    send_room(&mut sam.ws, open).await;
+    let RoomEvent::Opened {
+        sub: sam_sub,
+        others,
+        ..
+    } = recv_room(&mut sam.ws).await
+    else {
+        panic!()
+    };
+    assert_eq!(others, [kim_sub]);
+    quiet(&mut kim.ws).await;
+    // Someone opening the room later is not given Sam's number either.
+    let open = ana.open_request(&key, None);
+    send_room(&mut ana.ws, open).await;
+    let RoomEvent::Opened {
+        sub: ana_sub,
+        others,
+        ..
+    } = recv_room(&mut ana.ws).await
+    else {
+        panic!()
+    };
+    assert_eq!(others, [kim_sub]);
+    // Sam, though hidden, hears that Ana came.
+    assert_eq!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::Joined {
+            room: key.id(),
+            sub: ana_sub
+        }
+    );
+    assert_eq!(
+        recv_room(&mut sam.ws).await,
+        RoomEvent::Joined {
+            room: key.id(),
+            sub: ana_sub
+        }
+    );
+
+    // Still in the room: what is posted there reaches Sam...
+    send_room(
+        &mut kim.ws,
+        RoomRequest::Post {
+            room: key.id(),
+            to: None,
+            data: b"here".to_vec(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_room(&mut sam.ws).await,
+        RoomEvent::Posted { from, .. } if from == kim_sub
+    ));
+    recv_room(&mut ana.ws).await;
+    // ...and what Sam posts says which connection it came from, for that
+    // moment.
+    send_room(
+        &mut sam.ws,
+        RoomRequest::Post {
+            room: key.id(),
+            to: None,
+            data: b"hello".to_vec(),
+        },
+    )
+    .await;
+    for ws in [&mut kim.ws, &mut ana.ws] {
+        assert!(matches!(
+            recv_room(ws).await,
+            RoomEvent::Posted { from, .. } if from == sam_sub
+        ));
+    }
+
+    // Shown again: the room is told Sam came; hidden again, that Sam left.
+    send_room(&mut sam.ws, RoomRequest::Visibility { hidden: false }).await;
+    for ws in [&mut kim.ws, &mut ana.ws] {
+        assert_eq!(
+            recv_room(ws).await,
+            RoomEvent::Joined {
+                room: key.id(),
+                sub: sam_sub
+            }
+        );
+    }
+    send_room(&mut sam.ws, RoomRequest::Visibility { hidden: true }).await;
+    for ws in [&mut kim.ws, &mut ana.ws] {
+        assert_eq!(
+            recv_room(ws).await,
+            RoomEvent::Left {
+                room: key.id(),
+                sub: sam_sub
+            }
+        );
+    }
+    // Leaving or dropping the connection while hidden says nothing.
+    send_room(&mut sam.ws, RoomRequest::Leave { room: key.id() }).await;
+    quiet(&mut kim.ws).await;
+    let sam_sub = sam.open(&key).await;
+    drop(sam);
+    quiet(&mut kim.ws).await;
+    quiet(&mut ana.ws).await;
+    // Ana leaving, while shown, is told as ever.
+    send_room(&mut ana.ws, RoomRequest::Leave { room: key.id() }).await;
+    assert_eq!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::Left {
+            room: key.id(),
+            sub: ana_sub
+        }
+    );
+    assert_ne!(sam_sub, ana_sub);
+}
+
+#[tokio::test]
+async fn profiles_are_kept_sealed_and_handed_out_with_the_directory() {
+    use heimdall_e2ee::{Profile, ProfileShare, open_profile};
+    let server = start().await;
+    let secret = AccountSecret::generate();
+    let mut sam = connect(&server.url, "Sam").await;
+    send(
+        &mut sam.ws,
+        ClientMessage::SetIdentity {
+            identity: secret.identity_info(),
+            replace: false,
+            device: None,
+            device_list: None,
+        },
+    )
+    .await;
+    wait_for(&mut sam.ws, |m| {
+        matches!(m, ServerMessage::Devices { .. }).then_some(())
+    })
+    .await;
+
+    // No profile yet.
+    let mut kim = connect(&server.url, "Kim").await;
+    send_room(&mut kim.ws, RoomRequest::Directory { name: "Sam".into() }).await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::DirectoryEntry {
+            profile: None,
+            identity: Some(_),
+            ..
+        }
+    ));
+
+    let share = ProfileShare::generate(1);
+    let profile = Profile {
+        display_name: "Sam Jones".into(),
+        status: "driving to Oslo".into(),
+    };
+    let sealed = secret
+        .seal_profile("sam@example.org", &share, &profile)
+        .unwrap();
+    send(
+        &mut sam.ws,
+        ClientMessage::SetProfile {
+            data: sealed.clone(),
+        },
+    )
+    .await;
+    wait_for(&mut sam.ws, |m| {
+        matches!(m, ServerMessage::ProfileSaved).then_some(())
+    })
+    .await;
+
+    // The directory hands it out as it came; only the key opens it.
+    send_room(&mut kim.ws, RoomRequest::Directory { name: "sam".into() }).await;
+    let RoomEvent::DirectoryEntry {
+        profile: Some(data),
+        identity: Some(identity),
+        ..
+    } = recv_room(&mut kim.ws).await
+    else {
+        panic!("no profile")
+    };
+    assert_eq!(data, sealed);
+    assert_eq!(
+        open_profile("sam@example.org", &identity.identity_key, &share, &data).unwrap(),
+        (1, profile)
+    );
+    // The server never had the name or the message in the clear: what
+    // it stores is the sealed bytes, which hold neither.
+    let stored = server.db.directory("Sam").await.unwrap().unwrap().profile;
+    assert_eq!(stored.as_deref(), Some(sealed.as_slice()));
+    for clear in ["Sam Jones", "driving", "Oslo"] {
+        assert!(!String::from_utf8_lossy(&sealed).contains(clear));
+    }
+
+    // Too large is refused, and what was kept stays.
+    send(
+        &mut sam.ws,
+        ClientMessage::SetProfile {
+            data: vec![0; heimdall_proto::MAX_PROFILE + 1],
+        },
+    )
+    .await;
+    assert!(
+        matches!(recv_event(&mut sam.ws).await, ServerMessage::Error { message } if message.contains("too large"))
+    );
+    let stored = server.db.directory("Sam").await.unwrap().unwrap().profile;
+    assert_eq!(stored.as_deref(), Some(sealed.as_slice()));
+
+    // New keys: the old profile, signed with the old ones, goes.
+    send(
+        &mut sam.ws,
+        ClientMessage::SetIdentity {
+            identity: AccountSecret::generate().identity_info(),
+            replace: true,
+            device: None,
+            device_list: None,
+        },
+    )
+    .await;
+    wait_for(&mut sam.ws, |m| {
+        matches!(
+            m,
+            ServerMessage::IdentityChanged { .. } | ServerMessage::Devices { .. }
+        )
+        .then_some(())
+    })
+    .await;
+    let stored = server.db.directory("Sam").await.unwrap().unwrap().profile;
+    assert_eq!(stored, None);
 }
 
 // --- talk -------------------------------------------------------------------
