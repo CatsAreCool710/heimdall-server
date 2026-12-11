@@ -2185,6 +2185,7 @@ fn refused_if_moved(request: &RoomRequest) -> Option<(&str, bool)> {
         | R::Nudge { room, .. }
         | R::Message { room, .. }
         | R::Remove { room, .. }
+        | R::Close { room }
         | R::SetRetention { room, .. } => (room, false),
         _ => return None,
     })

@@ -2250,11 +2250,21 @@ impl Db {
         Ok(())
     }
 
-    /// Deletes a room that may be closed, with its commits and push
-    /// watches, and in any case its stored history: a room with history
-    /// but no group (or one already gone) is closed all the same. False if
-    /// there was no room that may be closed.
+    /// Deletes a room that may be closed, with its commits, push watches
+    /// and stored history. A room with history but no group (or one
+    /// already gone) is closed all the same. False, with nothing deleted,
+    /// if the room may not be closed or a channel moved away from it.
     pub async fn delete_room(&self, id: &str) -> anyhow::Result<bool> {
+        let kept: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM rooms WHERE id = ?1 AND closable = 0)
+                 OR EXISTS (SELECT 1 FROM moved_rooms WHERE room = ?1)",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await?;
+        if kept {
+            return Ok(false);
+        }
         let done = sqlx::query("DELETE FROM rooms WHERE id = ? AND closable = 1")
             .bind(id)
             .execute(&self.pool)
@@ -2952,6 +2962,21 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!db.delete_room(&room).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_room_that_cannot_be_closed_keeps_its_history() {
+        let db = Db::open_in_memory().await.unwrap();
+        let made = db.create_room("kept", b"auth", b"info", false, None);
+        assert_eq!(made.await.unwrap(), Ok(true));
+        db.store_text("kept", None, 1, b"sealed").await.unwrap();
+        assert!(!db.delete_room("kept").await.unwrap());
+        let all = Window {
+            since: 0,
+            count: 100,
+        };
+        let (history, _) = db.history("kept", 0, 10, all).await.unwrap();
+        assert_eq!(history.len(), 1, "history stays");
     }
 
     #[tokio::test]
