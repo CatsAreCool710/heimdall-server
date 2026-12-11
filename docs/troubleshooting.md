@@ -140,6 +140,16 @@ A running server checks its connections every 30 seconds and picks up a
 new announcement or message of the day within a minute. Admin rights
 given show in an app once its person logs in again.
 
+## Old history, logins or invitations are not deleted
+
+Nothing is deleted by age while the clock reads before 2026, and for a
+day after it jumps by more than an hour, while the server runs or
+across a restart (the server keeps the last time it trusted its clock in
+the database): the journal says "the clock jumped" or "the clock is far
+from when this server last ran". A server stopped for more than a day
+waits a day too. Deleting by count goes on meanwhile. Set the clock
+right; it catches up by itself.
+
 ## Memory or many connections
 
 If the journal says the service was killed for memory, it restarts by

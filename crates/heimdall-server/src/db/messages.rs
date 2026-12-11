@@ -425,17 +425,22 @@ impl Db {
         Ok(done.rows_affected())
     }
 
-    /// Deletes what a room keeps beyond `retention`.
+    /// Deletes what a room keeps beyond `retention`. While the clock
+    /// cannot be trusted ([`crate::clock`]), only by count.
     pub async fn prune_room(
         &self,
         room: &str,
         retention: Retention,
         now: i64,
     ) -> anyhow::Result<()> {
-        for (kind, window) in [
+        let by_time = crate::clock::may_delete_by_time();
+        for (kind, mut window) in [
             (Kind::Text, Window::text(retention, now)),
             (Kind::Voice, Window::voice(retention, now)),
         ] {
+            if !by_time {
+                window.since = window.since.min(0);
+            }
             let floor = self.floor(room, kind, window).await?;
             sqlx::query(
                 "DELETE FROM room_items WHERE room = ? AND kind = ? AND (seq < ? OR at < ?)",

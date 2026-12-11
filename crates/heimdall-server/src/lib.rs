@@ -377,6 +377,7 @@ pub async fn serve_until(
     // What runs beside the connections, ended when the server stops.
     let mut background = tokio::task::JoinSet::new();
     let recorder = history::start_recorder(&state);
+    clock::load(&state.db).await?;
     background.spawn(history::sweeper(state.clone()));
     background.spawn(restart::watch(state.clone()));
     if let Some(q) = state.config.quic.clone() {

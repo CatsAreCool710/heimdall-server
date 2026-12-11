@@ -5,8 +5,11 @@
 //! jumps, would delete them for good: a server that starts with its clock
 //! years ahead, then has it corrected, has nothing left. So deleting by
 //! time waits while the clock reads before this server was made, and for a
-//! day after it jumps while the server runs. Nothing else waits: what is
-//! kept is only kept longer.
+//! day after it jumps while the server runs. The last time the clock was
+//! trusted is kept in the database, so a server that starts with its
+//! clock far from it (stopped a long while, or set wrong while stopped)
+//! waits a day too. Every delete by time asks [`may_delete_by_time`]
+//! first. Nothing else waits: what is kept is only kept longer.
 
 use std::time::{Duration, Instant};
 
@@ -32,6 +35,52 @@ struct Look {
 }
 
 static LAST: Mutex<Option<Look>> = Mutex::new(None);
+
+/// The setting the last trusted wall clock time is kept under.
+const LAST_TRUSTED: &str = "clock_last_trusted";
+
+/// At startup: holds deleting by time for a day if the clock is far from
+/// when it was last trusted, before this server stopped.
+pub async fn load(db: &crate::Db) -> anyhow::Result<()> {
+    let last = db
+        .setting(LAST_TRUSTED)
+        .await?
+        .and_then(|s| s.parse::<i64>().ok());
+    let wall = crate::history::now();
+    let steady = Instant::now();
+    let held_until = restart_jumped(last, wall).then(|| {
+        tracing::warn!(
+            "the clock is far from when this server last ran: nothing is deleted by time for a day, in case it is wrong"
+        );
+        steady + HOLD
+    });
+    *LAST.lock() = Some(Look {
+        steady,
+        wall,
+        held_until,
+    });
+    Ok(())
+}
+
+/// Keeps the clock's time as trusted, if it is, for [`load`] after a
+/// restart.
+pub async fn remember(db: &crate::Db) -> anyhow::Result<()> {
+    if may_delete_by_time() {
+        db.set_setting(LAST_TRUSTED, &crate::history::now().to_string())
+            .await?;
+    }
+    Ok(())
+}
+
+/// Whether the clock at a start, `wall`, is far from the time it was last
+/// trusted: back by more than a jump, or ahead by more than a day (a
+/// server is not often stopped that long; when it was, deleting only
+/// waits).
+fn restart_jumped(last: Option<i64>, wall: i64) -> bool {
+    last.is_some_and(|last| {
+        wall < last - JUMP.as_secs() as i64 || wall > last + HOLD.as_secs() as i64
+    })
+}
 
 /// Whether deleting by the wall clock may go ahead now. Says in the log
 /// why not, when it may not.
@@ -93,5 +142,14 @@ mod tests {
         ));
         // Back a day: held again.
         assert!(!check(&mut last, now, at(130 + 86_460)));
+    }
+
+    #[test]
+    fn a_start_far_from_the_last_trusted_time_holds_deleting() {
+        let last = 1_800_000_000;
+        assert!(!restart_jumped(None, last), "a new server");
+        assert!(!restart_jumped(Some(last), last + 3_600), "restarted");
+        assert!(restart_jumped(Some(last), last + 31_536_000), "a year on");
+        assert!(restart_jumped(Some(last), last - 86_400), "back a day");
     }
 }

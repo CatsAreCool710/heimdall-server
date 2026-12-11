@@ -559,9 +559,13 @@ impl Db {
         scopes: &str,
         seconds: i64,
     ) -> anyhow::Result<(String, String)> {
-        sqlx::query("DELETE FROM device_grants WHERE expires_at <= unixepoch()")
-            .execute(&self.pool)
-            .await?;
+        // Expired ones go only while the clock can be trusted
+        // ([`crate::clock`]); kept, they are still refused.
+        if crate::clock::may_delete_by_time() {
+            sqlx::query("DELETE FROM device_grants WHERE expires_at <= unixepoch()")
+                .execute(&self.pool)
+                .await?;
+        }
         let secret = super::new_secret();
         // A clash with a code in use is unlikely; try again if it happens.
         for _ in 0..5 {

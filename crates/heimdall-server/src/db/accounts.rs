@@ -100,11 +100,15 @@ impl Db {
         Ok(run.await?)
     }
 
-    /// Drops invitations used up or expired.
+    /// Drops invitations used up, and expired ones while the clock can be
+    /// trusted ([`crate::clock`]).
     async fn drop_dead_invites(&self) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM invites WHERE uses_left <= 0 OR expires_at <= unixepoch()")
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "DELETE FROM invites WHERE uses_left <= 0 OR (?1 AND expires_at <= unixepoch())",
+        )
+        .bind(crate::clock::may_delete_by_time())
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 

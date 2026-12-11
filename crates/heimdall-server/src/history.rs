@@ -261,6 +261,9 @@ pub(crate) async fn sweeper(state: AppState) {
                     if let Err(e) = sweep(&state).await {
                         tracing::error!("sweeping history: {e:#}");
                     }
+                    if let Err(e) = crate::clock::remember(&state.db).await {
+                        tracing::error!("keeping the clock's time: {e:#}");
+                    }
                 }
                 _ = state.announce_now.notified() => {}
             }
