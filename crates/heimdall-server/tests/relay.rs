@@ -801,6 +801,28 @@ async fn ending_a_login_ends_its_token_and_keeps_the_device() {
 }
 
 #[tokio::test]
+async fn an_app_asks_for_a_login_link_for_another_device() {
+    let server = start().await;
+    let mut kim = login(&server.url, "Kim").await;
+    send(&mut kim, ClientMessage::LoginLink).await;
+    let (token, seconds) = wait_for(&mut kim, |m| match m {
+        ServerMessage::LoginToken { token, seconds } => Some((token, seconds)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(seconds, 600);
+    // A phone logs in with it, as Kim, and sets itself up as a device.
+    let (_, reply) = first_reply(&server.url, token_login(&token, Some("Phone"))).await;
+    assert!(
+        matches!(&reply, ServerMessage::Welcome { name, device_token: Some(_), .. } if name == "Kim"),
+        "{reply:?}"
+    );
+    // Once.
+    let (_, reply) = first_reply(&server.url, token_login(&token, None)).await;
+    assert!(matches!(reply, ServerMessage::Error { .. }), "{reply:?}");
+}
+
+#[tokio::test]
 async fn login_links_work_once() {
     let server = start().await;
     let kim = server.db.find_user("Kim").await.unwrap().unwrap();

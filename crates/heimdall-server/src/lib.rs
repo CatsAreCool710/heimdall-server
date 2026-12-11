@@ -1053,6 +1053,7 @@ fn app_may(msg: &ClientMessage) -> bool {
         | ClientMessage::BotRequest { .. }
         | ClientMessage::ForgetDevice { device: Some(_) }
         | ClientMessage::ListDevices
+        | ClientMessage::LoginLink
         | ClientMessage::ChangePasswordStart { .. }
         | ClientMessage::ChangePasswordFinish { .. }
         | ClientMessage::Security { .. }
@@ -1375,6 +1376,15 @@ async fn handle_inner(
             send_devices(state, user_id).await?;
             let devices = accounts::devices(db, user_id, device_token).await?;
             send(ServerMessage::DeviceList { devices });
+        }
+        ClientMessage::LoginLink => {
+            // As the account page's login link: once, within minutes.
+            let token = db.issue_token(user_id, db::TokenKind::Link, "").await?;
+            tracing::info!(user = crate::who!(session.name), "made a login link");
+            send(ServerMessage::LoginToken {
+                token,
+                seconds: db::LINK_SECONDS as u32,
+            });
         }
         ClientMessage::ListDevices => {
             let devices = accounts::devices(db, user_id, device_token).await?;
