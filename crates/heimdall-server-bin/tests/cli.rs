@@ -110,7 +110,7 @@ fn admin_commands() {
     assert!(ok(&config, &["user", "list"], None).contains("Kim (admin)"));
     ok(&config, &["user", "make-admin", "sam"], None);
     ok(&config, &["user", "remove-admin", "Sam"], None);
-    assert!(fails(&config, &["user", "make-admin", "Nobody"]).contains("no user"));
+    assert!(fails(&config, &["user", "make-admin", "Nobody"]).contains("No account named"));
 
     // Channels: names and sizes only. There is no command to see who is
     // in one, or what anyone's lists hold.
@@ -121,9 +121,9 @@ fn admin_commands() {
 
     // Sign-ups.
     assert!(ok(&config, &["signups", "list"], None).contains("Sign-ups: closed"));
-    assert!(ok(&config, &["signups", "require-approval"], None).contains("an admin lets them in"));
+    assert!(ok(&config, &["signups", "require-approval"], None).contains("an admin approves"));
     assert!(ok(&config, &["signups", "list"], None).contains("No requests waiting"));
-    assert!(fails(&config, &["signups", "approve", "Nobody"]).contains("no sign-up"));
+    assert!(fails(&config, &["signups", "approve", "Nobody"]).contains("No sign-up request"));
 
     // Logging out: one account or everyone, browsers or everywhere.
     assert!(
@@ -143,7 +143,7 @@ fn admin_commands() {
     );
     assert!(fails(&config, &["user", "logout"]).contains("required"));
     assert!(fails(&config, &["user", "logout", "Sam", "--everyone"]).contains("cannot be used"));
-    assert!(fails(&config, &["user", "logout", "Nobody"]).contains("no user"));
+    assert!(fails(&config, &["user", "logout", "Nobody"]).contains("No account named"));
     assert!(!ok(&config, &["user", "list"], None).contains("Sam (disabled)"));
 
     ok(&config, &["user", "disable", "Sam"], None);
@@ -165,10 +165,10 @@ fn admin_commands() {
         "{check}"
     );
     assert!(ok(&config, &["user", "second-factor-off", "kim"], None).contains("Turned off"));
-    assert!(fails(&config, &["user", "second-factor-off", "Nobody"]).contains("no user"));
+    assert!(fails(&config, &["user", "second-factor-off", "Nobody"]).contains("No account named"));
 
     ok(&config, &["user", "delete", "Sam"], None);
-    assert!(fails(&config, &["user", "delete", "Sam"]).contains("no user"));
+    assert!(fails(&config, &["user", "delete", "Sam"]).contains("No account named"));
 
     // The database sits next to the config file.
     assert!(dir.path().join("heimdall.db").exists());
@@ -201,16 +201,16 @@ fn invitations_from_the_command_line() {
         &["invite", "create", "--uses", "2", "--days", "3"],
         None,
     );
-    assert!(made.contains("Invitation 1 lets 2 people"), "{made}");
+    assert!(made.contains("Invite 1: 2 people can sign up"), "{made}");
     assert!(
         made.contains("heimdall://invite?domain=example.org"),
         "{made}"
     );
     let listed = ok(&config, &["invite", "list"], None);
-    assert!(listed.contains("made by the command line"), "{listed}");
+    assert!(listed.contains("created by the command line"), "{listed}");
     ok(&config, &["invite", "revoke", "1"], None);
-    assert!(!ok(&config, &["invite", "list"], None).contains("made by the command line"));
-    assert!(fails(&config, &["invite", "revoke", "1"]).contains("no invitation"));
+    assert!(!ok(&config, &["invite", "list"], None).contains("created by the command line"));
+    assert!(fails(&config, &["invite", "revoke", "1"]).contains("There is no invite"));
 }
 
 #[test]

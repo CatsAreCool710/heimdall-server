@@ -63,11 +63,11 @@ enum Command {
     /// Sign-ups: whether they are allowed, and the requests waiting.
     #[command(subcommand)]
     Signups(SignupsCommand),
-    /// Bots: accounts that asked to be marked as programs, and those that
-    /// are.
+    /// Bots: accounts that asked for the bot label, and those that have
+    /// it.
     #[command(subcommand)]
     Bots(BotsCommand),
-    /// Server invitations: codes that let someone sign up from the apps
+    /// Server invites: codes that let someone sign up from the apps
     /// even when sign-ups are closed or need approval.
     #[command(subcommand)]
     Invite(InviteCommand),
@@ -101,21 +101,21 @@ enum ServerCommand {
     /// step of an update done in two. A copy of the database is kept
     /// first, unless the config turns that off.
     Migrate,
-    /// Plan a restart ahead, so everyone hears in time: when planned, ten
+    /// Schedule a restart, so everyone hears in time: when scheduled, ten
     /// minutes, one minute and ten seconds before, and at login. The
     /// server then stops and is started again (by systemd), on a new
     /// version if one was installed meanwhile. With no options, says what
-    /// is planned.
+    /// is scheduled.
     Restart {
         /// How long until the restart: 5m, 1h30m, 90s, 2 hours. A bare
         /// number is minutes.
         #[arg(long = "in", value_name = "WAIT", conflicts_with = "cancel")]
         after: Option<String>,
-        /// Why, told to everyone. It comes from the server, not end-to-end
+        /// The reason, shown to everyone. It comes from the server, not end-to-end
         /// encrypted.
         #[arg(long, requires = "after")]
         reason: Option<String>,
-        /// Call off the planned restart.
+        /// Cancel the scheduled restart.
         #[arg(long)]
         cancel: bool,
     },
@@ -123,15 +123,15 @@ enum ServerCommand {
 
 #[derive(Subcommand)]
 enum RoomCommand {
-    /// Delete everything a conversation has stored (its text messages and
-    /// voice turns), by room id. For a channel in the directory, `channel
+    /// Delete everything a conversation has stored (its text and voice
+    /// messages), by room id. For a channel in the directory, `channel
     /// purge` takes its name; an invite-only channel has only its room id.
     Purge { room: String },
 }
 
 #[derive(Subcommand)]
 enum InviteCommand {
-    /// Make an invitation and show its code and link, this once: only a
+    /// Create an invite and show its code and link, this once: only a
     /// hash of the code is kept.
     Create {
         /// How many people it lets in.
@@ -141,9 +141,9 @@ enum InviteCommand {
         #[arg(long)]
         days: Option<u32>,
     },
-    /// List the invitations still usable.
+    /// List the unused invites.
     List,
-    /// Withdraw an invitation, by the number `list` shows.
+    /// Revoke an invite, by the number `list` shows.
     Revoke { id: i64 },
 }
 
@@ -151,15 +151,16 @@ enum InviteCommand {
 enum SignupsCommand {
     /// Show the setting and the waiting requests.
     List,
-    /// Nobody can sign up; admins make accounts with `user add`.
+    /// Nobody can sign up; admins create accounts with `user add`, and
+    /// invites still work.
     Close,
     /// Anyone can ask for an account; an admin approves each one.
     RequireApproval,
     /// Anyone can sign up and use the account at once.
     Open,
-    /// Let a waiting request in.
+    /// Approve a waiting request.
     Approve { name: String },
-    /// Turn a waiting request away.
+    /// Reject a waiting request.
     Reject { name: String },
 }
 
@@ -167,9 +168,9 @@ enum SignupsCommand {
 enum BotsCommand {
     /// Show the bots, and the requests waiting with what each bot does.
     List,
-    /// Mark an account that asked as a bot.
+    /// Give the bot label to an account that asked for it.
     Approve { name: String },
-    /// Turn a request down, or take an account's bot mark away.
+    /// Reject a request, or remove an account's bot label.
     Reject { name: String },
 }
 
@@ -199,12 +200,12 @@ enum UserCommand {
         #[arg(long)]
         admin: bool,
         /// Make it an owner, and so an admin: owners also restart the
-        /// server, set its longest turn and sign-up mode, and choose its
+        /// server, set its talk time limit and sign-up mode, and choose its
         /// staff.
         #[arg(long)]
         owner: bool,
-        /// Make it a moderator: moderators handle reports, close channels
-        /// and keep someone out of one.
+        /// Make it a moderator: moderators handle reports, delete channels
+        /// and block someone from one.
         #[arg(long, conflicts_with_all = ["admin", "owner"])]
         moderator: bool,
         /// Read the password from the first line of standard input instead
@@ -220,25 +221,25 @@ enum UserCommand {
         #[arg(long)]
         password_stdin: bool,
     },
-    /// Turn off an account's second factors (authenticator app, passkeys
+    /// Turn off an account's two-step verification (authenticator app, passkeys
     /// and backup codes), for someone who lost them. They can log in with
     /// their password alone, then turn them on again.
     SecondFactorOff { name: String },
     /// Let an account approve sign-ups and manage accounts.
     MakeAdmin { name: String },
-    /// Take admin rights away from an account. Not an owner's: remove
+    /// Remove an account's admin role. Not an owner's: remove
     /// their ownership first.
     RemoveAdmin { name: String },
     /// Make an account an owner of the server, and so an admin: owners
-    /// may also restart it, set its longest turn and sign-up mode, and
-    /// choose its admins from the app.
+    /// can also restart it, set its talk time limit and sign-up mode, and
+    /// choose its staff from the app.
     MakeOwner { name: String },
-    /// Take owner rights away from an account; it stays an admin.
+    /// Remove an account's owner role; it stays an admin.
     RemoveOwner { name: String },
     /// Make an account one of the server's moderators: they handle
-    /// reports, close channels and keep someone out of one.
+    /// reports, delete channels and block someone from one.
     MakeModerator { name: String },
-    /// Take an account's moderator rights away. An admin or owner keeps
+    /// Remove an account's moderator role. An admin or owner keeps
     /// theirs.
     RemoveModerator { name: String },
     /// Stop an account from logging in, without deleting it.
@@ -256,7 +257,7 @@ enum UserCommand {
         /// Every account on this server.
         #[arg(long)]
         everyone: bool,
-        /// Apps, devices that stay logged in, and open connections too, not
+        /// Apps, logged-in devices, and open connections too, not
         /// only browsers. Everyone affected logs in again.
         #[arg(long)]
         everywhere: bool,
@@ -270,8 +271,8 @@ enum ChannelCommand {
     /// List channel names, and count invite-only channels, which have none.
     List,
     /// Take a channel out of the directory, and delete its conversation
-    /// and stored history. Those in it are put out of the conversation;
-    /// a channel made later with the name starts a new one.
+    /// and stored history. Those in it are removed from the conversation;
+    /// a channel created later with the name starts a new one.
     Delete { name: String },
     /// Start a channel's conversation over with a fresh group, for one
     /// that was broken or taken over. Members join the new one the next
@@ -281,7 +282,7 @@ enum ChannelCommand {
     /// server does not know.
     ResetRoom { room: String },
     /// Delete everything a channel's conversation has stored: its text
-    /// messages and voice turns.
+    /// and voice messages.
     Purge { name: String },
 }
 
@@ -460,10 +461,10 @@ async fn server_command(cmd: ServerCommand, config_path: &Path) -> anyhow::Resul
             if cancel {
                 if restart::cancel(&db).await? {
                     println!(
-                        "The planned restart is called off. A running server tells everyone within 15 seconds."
+                        "Planned restart canceled. A running server tells everyone within 15 seconds."
                     );
                 } else {
-                    println!("No restart is planned.");
+                    println!("No restart is scheduled.");
                 }
             } else if let Some(after) = after {
                 let seconds = wait_seconds(&after)?;
@@ -482,14 +483,14 @@ async fn server_command(cmd: ServerCommand, config_path: &Path) -> anyhow::Resul
                     Some(p) if p.at > now => {
                         let left = u32::try_from(p.at - now).unwrap_or(u32::MAX);
                         println!(
-                            "A restart is planned in {}.",
+                            "A restart is scheduled in {}.",
                             heimdall_proto::duration_words(left)
                         );
                         if let Some(reason) = p.reason {
                             println!("Reason given: {reason}");
                         }
                     }
-                    _ => println!("No restart is planned."),
+                    _ => println!("No restart is scheduled."),
                 }
             }
             db.close().await;
@@ -596,7 +597,7 @@ async fn run_server(config_path: &Path) -> anyhow::Result<()> {
     if served? == heimdall_server::Stopped::PlannedRestart {
         systemd_stopping();
         eprintln!(
-            "Stopped for the planned restart. Start the server again (systemd does that by itself)."
+            "Stopped for the scheduled restart. Start the server again (systemd does that by itself)."
         );
         std::process::exit(heimdall_server::restart::PLANNED_RESTART_EXIT);
     }
@@ -756,7 +757,7 @@ async fn config_command(cmd: ConfigCommand, path: &Path) -> anyhow::Result<()> {
                 ),
                 Err(e) => println!("OPAQUE server key: could not check ({e:#})"),
             }
-            println!("Talk limit: {} seconds", c.talk.max_seconds);
+            println!("Talk time limit: {} seconds", c.talk.max_seconds);
             println!("Log level: {}", c.logging.level);
             match &c.logging.directory {
                 Some(dir) => println!("Log files: {}", dir.display()),
@@ -824,7 +825,7 @@ async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
             password_stdin,
         } => {
             if db.find_user(&name).await?.is_none() {
-                bail!("no user called {name}");
+                bail!("No account named {name}.");
             }
             let password = read_new_password(password_stdin)?;
             db.set_password(&name, password.expose_secret())
@@ -836,7 +837,7 @@ async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
         }
         UserCommand::SecondFactorOff { name } => {
             if !db.clear_second_factors(&name).await? {
-                bail!("no user called {name}");
+                bail!("No account named {name}.");
             }
             println!(
                 "Turned off the authenticator app, passkeys and backup codes of {name}. They log in with their password alone until they turn them on again."
@@ -844,14 +845,14 @@ async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
         }
         UserCommand::MakeAdmin { name } => {
             if !db.set_admin(&name, true).await? {
-                bail!("no user called {name}");
+                bail!("No account named {name}.");
             }
             println!("{name} is an admin. They see the Admin menu after logging in again.");
         }
         UserCommand::RemoveAdmin { name } => {
             if !db.set_admin(&name, false).await? {
                 bail!(
-                    "no user called {name}, or they own the server: remove their ownership first with user remove-owner"
+                    "No account named {name}, or they are a server owner: remove their owner role first with user remove-owner"
                 );
             }
             println!(
@@ -862,7 +863,7 @@ async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
             let account = db
                 .find_user(&name)
                 .await?
-                .with_context(|| format!("no user called {name}"))?;
+                .with_context(|| format!("No account named {name}."))?;
             db.set_disabled(&name, true).await?;
             db.revoke_all_tokens(account.id).await?;
             println!(
@@ -871,13 +872,13 @@ async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
         }
         UserCommand::Enable { name } => {
             if !db.set_disabled(&name, false).await? {
-                bail!("no user called {name}");
+                bail!("No account named {name}.");
             }
             println!("Enabled {name}.");
         }
         UserCommand::Delete { name } => {
             if !db.delete_user(&name).await? {
-                bail!("no user called {name}");
+                bail!("No account named {name}.");
             }
             println!(
                 "Deleted {name}. If the server is running, connections already open end within 30 seconds."
@@ -892,7 +893,7 @@ async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
                 Some(name) => Some(
                     db.find_user(name)
                         .await?
-                        .with_context(|| format!("no user called {name}"))?,
+                        .with_context(|| format!("No account named {name}."))?,
                 ),
                 None => None,
             };
@@ -929,7 +930,7 @@ async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
         }
         UserCommand::MakeOwner { name } => {
             if !db.set_owner(&name, true).await? {
-                bail!("no user called {name}");
+                bail!("No account named {name}.");
             }
             println!(
                 "{name} owns the server, and is an admin. Their app offers the owner's commands within 30 seconds."
@@ -937,13 +938,13 @@ async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
         }
         UserCommand::RemoveOwner { name } => {
             if !db.set_owner(&name, false).await? {
-                bail!("no user called {name}");
+                bail!("No account named {name}.");
             }
             println!("{name} no longer owns the server, and stays an admin.");
         }
         UserCommand::MakeModerator { name } => {
             if !db.set_moderator(&name, true).await? {
-                bail!("no user called {name}");
+                bail!("No account named {name}.");
             }
             println!(
                 "{name} is a moderator. Their app offers the moderators' tools within 30 seconds."
@@ -951,7 +952,7 @@ async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
         }
         UserCommand::RemoveModerator { name } => {
             if !db.set_moderator(&name, false).await? {
-                bail!("no user called {name}");
+                bail!("No account named {name}.");
             }
             println!(
                 "{name} is no longer a moderator. If they are an admin or owner, they stay one."
@@ -1033,7 +1034,7 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
                     name.trim()
                 );
             } else {
-                anyhow::bail!("there is no channel called {}", name.trim());
+                anyhow::bail!("No channel named {}.", name.trim());
             }
         }
     }
@@ -1072,15 +1073,15 @@ async fn signups_command(cmd: SignupsCommand, db: &Db) -> anyhow::Result<()> {
         SignupsCommand::Open => set(SignupMode::Open).await?,
         SignupsCommand::Approve { name } => {
             if !db.approve_signup(&name).await? {
-                bail!("no sign-up from {name} is waiting");
+                bail!("No sign-up request from {name}.");
             }
             println!("Approved {name}.");
         }
         SignupsCommand::Reject { name } => {
             if !db.reject_signup(&name).await? {
-                bail!("no sign-up from {name} is waiting");
+                bail!("No sign-up request from {name}.");
             }
-            println!("Turned {name} away.");
+            println!("Rejected {name}.");
         }
     }
     Ok(())
@@ -1097,7 +1098,7 @@ async fn bots_command(cmd: BotsCommand, db: &Db) -> anyhow::Result<()> {
                 .map(|a| a.name)
                 .collect();
             if bots.is_empty() {
-                println!("No accounts are marked as bots.");
+                println!("No accounts have the bot label.");
             } else {
                 println!("Bots: {}.", bots.join(", "));
             }
@@ -1106,20 +1107,20 @@ async fn bots_command(cmd: BotsCommand, db: &Db) -> anyhow::Result<()> {
                 println!("No requests waiting.");
             }
             for p in pending {
-                println!("{} asks to be a bot: {}", p.name, p.about);
+                println!("{} asks for the bot label: {}", p.name, p.about);
             }
         }
         BotsCommand::Approve { name } => {
             if db.approve_bot(&name).await?.is_none() {
-                bail!("{name} has not asked to be a bot");
+                bail!("{name} has not asked for the bot label.");
             }
-            println!("{name} is marked as a bot.");
+            println!("{name} now has the bot label.");
         }
         BotsCommand::Reject { name } => {
             if db.reject_bot(&name).await?.is_none() {
-                bail!("{name} is not a bot and has not asked to be");
+                bail!("{name} does not have the bot label and has not asked for it.");
             }
-            println!("{name} is not marked as a bot.");
+            println!("{name} does not have the bot label.");
         }
     }
     Ok(())
@@ -1144,9 +1145,9 @@ fn read_new_password(from_stdin: bool) -> anyhow::Result<SecretString> {
         return Ok(line.trim_end_matches(['\r', '\n']).into());
     }
     let first = SecretString::from(rpassword::prompt_password("New password: ")?);
-    let second = SecretString::from(rpassword::prompt_password("Same password again: ")?);
+    let second = SecretString::from(rpassword::prompt_password("Confirm password: ")?);
     if first.expose_secret() != second.expose_secret() {
-        bail!("the passwords did not match");
+        bail!("The passwords do not match.");
     }
     Ok(first)
 }
