@@ -61,7 +61,12 @@ impl AppState {
         peer: std::net::SocketAddr,
         headers: &axum::http::HeaderMap,
     ) -> String {
-        crate::client_addr(peer, headers, &self.config.trusted_proxies)
+        crate::client_addr(
+            peer,
+            headers,
+            &self.config.trusted_proxies,
+            self.config.proxy_header,
+        )
     }
 
     /// Counts one log-in or sign-up attempt from client address `addr`;

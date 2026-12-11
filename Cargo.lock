@@ -1727,6 +1727,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "forwarded-header-value"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83102b43289568a15b9b750fb2665a1567167a5f84234393f30aa6c4961299b9"
+dependencies = [
+ "nonempty",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "fs_extra"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2173,6 +2183,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "chrono",
+ "forwarded-header-value",
  "futures-util",
  "governor",
  "heimdall-build",
@@ -3433,6 +3444,12 @@ dependencies = [
  "memchr",
  "minimal-lexical",
 ]
+
+[[package]]
+name = "nonempty"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9737e026353e5cd0736f98eddae28665118eb6f6600902a7f50db585621fecb6"
 
 [[package]]
 name = "nonzero_ext"

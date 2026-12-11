@@ -256,16 +256,44 @@ pub struct ServerSection {
     /// connect again.
     #[serde(default = "default_restart_seconds")]
     pub restart_seconds: u32,
-    /// Reverse proxies whose `X-Real-IP` header names the client: their
-    /// addresses or networks, such as `127.0.0.1` for nginx on the same
-    /// machine. From any other peer the header is ignored. None by
+    /// Reverse proxies whose header names the client ([`Self::proxy_header`]):
+    /// their addresses or networks, such as `127.0.0.1` for nginx on the
+    /// same machine. From any other peer the header is ignored. None by
     /// default.
     #[serde(default)]
     pub trusted_proxies: Vec<String>,
+    /// Which header the proxies in `trusted_proxies` name the client in.
+    /// Only that one is read: a proxy passes on the others as the client
+    /// sent them, made up or not.
+    #[serde(default)]
+    pub proxy_header: ProxyHeader,
+}
+
+/// The header a reverse proxy names the client in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProxyHeader {
+    /// One address, as nginx's sample config sets it.
+    #[default]
+    XRealIp,
+    /// A list, each proxy adding the address it heard from on the right.
+    XForwardedFor,
+    /// The standard one (RFC 7239), a list like `X-Forwarded-For`.
+    Forwarded,
+}
+
+impl ProxyHeader {
+    pub fn name(self) -> &'static str {
+        match self {
+            ProxyHeader::XRealIp => "x-real-ip",
+            ProxyHeader::XForwardedFor => "x-forwarded-for",
+            ProxyHeader::Forwarded => "forwarded",
+        }
+    }
 }
 
 /// An address (`127.0.0.1`) or a network (`10.0.0.0/8`).
-fn parse_net(text: &str) -> Option<ipnet::IpNet> {
+pub(crate) fn parse_net(text: &str) -> Option<ipnet::IpNet> {
     let text = text.trim();
     text.parse()
         .ok()
@@ -587,6 +615,7 @@ impl FileConfig {
                 .iter()
                 .filter_map(|p| parse_net(p))
                 .collect(),
+            proxy_header: self.server.proxy_header,
         }
     }
 }
@@ -625,6 +654,10 @@ restart_seconds = {restart}
 # nginx in front passes each client's address in X-Real-IP. It is only
 # believed from these peers; without nginx on this machine, leave it out.
 trusted_proxies = ["127.0.0.1", "::1"]
+# The header those proxies name the client in: "x-real-ip" (nginx's
+# sample config), "x-forwarded-for", or "forwarded" (RFC 7239). Most
+# other proxies send "x-forwarded-for". Only this one header is read.
+proxy_header = "x-real-ip"
 
 [database]
 # SQLite file. A relative path is relative to this config file.

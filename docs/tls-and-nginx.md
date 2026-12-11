@@ -77,7 +77,10 @@ What the sample does:
 - Sends `X-Real-IP` with the client's address. Heimdall believes that
   header only from the peers in `[server] trusted_proxies` (the sample
   config names 127.0.0.1 and ::1, that is nginx on the same machine), and
-  uses it for rate limits and logs.
+  uses it for rate limits and logs. Behind another proxy that sends
+  `X-Forwarded-For` or `Forwarded` instead, set `[server] proxy_header`
+  to match; with more than one proxy in a row, name each in
+  `trusted_proxies`.
 - Rate-limits by client address: 10 form posts a minute, 60 other
   requests a minute, 30 new WebSocket connections a minute, and 20
   connections at once.

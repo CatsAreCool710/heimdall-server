@@ -30,7 +30,7 @@ pub mod web_api;
 pub use auth::{CodeError, LoginStep, TotpSetup};
 pub use web_api::WebPages;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -170,8 +170,11 @@ pub struct Config {
     /// How long until it is back, as a stopping server tells the apps
     /// ([`RESTART_SECONDS`]).
     pub restart_seconds: u32,
-    /// Peers whose `X-Real-IP` header is believed (`server.trusted_proxies`).
+    /// Peers whose header naming the client is believed
+    /// (`server.trusted_proxies`).
     pub trusted_proxies: Vec<ipnet::IpNet>,
+    /// The header they name it in (`server.proxy_header`).
+    pub proxy_header: config::ProxyHeader,
 }
 
 /// Where and how to take QUIC connections.
@@ -211,6 +214,7 @@ impl Default for Config {
             invites: config::InvitesSection::default(),
             restart_seconds: RESTART_SECONDS,
             trusted_proxies: Vec::new(),
+            proxy_header: config::ProxyHeader::default(),
         }
     }
 }
@@ -668,31 +672,68 @@ async fn play_echo(
 }
 
 /// The client's address. Behind a reverse proxy the TCP peer is the proxy
-/// itself, so the address it passes in `X-Real-IP` is used instead: only
-/// from a peer in `trusted` (`server.trusted_proxies`), and only if it is
-/// an address.
+/// itself, so the address it names in `header` is used instead, and only
+/// when the peer is in `trusted` (`server.trusted_proxies`).
+///
+/// A list (`X-Forwarded-For`, `Forwarded`) is read from the right: each
+/// proxy adds the address it heard from there, and anything to the left
+/// of the first untrusted address could be made up by the client. That
+/// address is the client's. If every hop is trusted, the leftmost one is;
+/// at a hop that is hidden or not an address, the proxy that named it is.
 pub(crate) fn client_addr(
     peer: SocketAddr,
     headers: &HeaderMap,
     trusted: &[ipnet::IpNet],
+    header: config::ProxyHeader,
 ) -> String {
-    let real = headers.get("x-real-ip").and_then(|v| v.to_str().ok());
     let peer_ip = peer.ip().to_canonical();
-    if let Some(real) = real {
-        if trusted.iter().any(|net| net.contains(&peer_ip)) {
-            if let Ok(ip) = real.trim().parse::<std::net::IpAddr>() {
-                return ip.to_string();
-            }
-        } else if peer_ip.is_loopback() {
+    let is_trusted = |ip: &IpAddr| trusted.iter().any(|net| net.contains(&ip.to_canonical()));
+    let values: Vec<&str> = headers
+        .get_all(header.name())
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    if values.is_empty() {
+        return peer_ip.to_string();
+    }
+    if !is_trusted(&peer_ip) {
+        if peer_ip.is_loopback() {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| {
                 tracing::warn!(
-                    "a local proxy sends X-Real-IP, but server.trusted_proxies does not name it: every client counts as the proxy's address"
+                    "a proxy on this machine sends {}, but server.trusted_proxies does not name it: every client counts as the proxy's address",
+                    header.name()
                 )
             });
         }
+        return peer_ip.to_string();
     }
-    peer_ip.to_string()
+    // Several header lines make one list, in order.
+    let hops = values.iter().flat_map(|v| v.split(','));
+    let hop_ip = |hop: &str| -> Option<IpAddr> {
+        let hop = hop.trim();
+        match header {
+            config::ProxyHeader::XRealIp | config::ProxyHeader::XForwardedFor => hop.parse().ok(),
+            config::ProxyHeader::Forwarded => hop
+                .parse::<forwarded_header_value::ForwardedStanza>()
+                .ok()?
+                .forwarded_for_ip(),
+        }
+    };
+    let hops: Vec<&str> = match header {
+        // One address only: a second one could only be the client's.
+        config::ProxyHeader::XRealIp => values.last().copied().into_iter().collect(),
+        _ => hops.filter(|h| !h.trim().is_empty()).collect(),
+    };
+    let mut client = peer_ip;
+    for hop in hops.into_iter().rev() {
+        let Some(ip) = hop_ip(hop) else { break };
+        client = ip.to_canonical();
+        if !is_trusted(&client) {
+            break;
+        }
+    }
+    client.to_string()
 }
 
 async fn ws_handler(
@@ -1980,4 +2021,133 @@ async fn login(
         may_admin,
         first_party,
     })
+}
+
+#[cfg(test)]
+mod client_addr_tests {
+    use super::*;
+    use config::ProxyHeader;
+
+    const PROXY: &str = "127.0.0.1:40000";
+
+    fn addr(peer: &str, header: ProxyHeader, lines: &[&str], trusted: &[&str]) -> String {
+        let mut headers = HeaderMap::new();
+        for line in lines {
+            headers.append(header.name(), line.parse().unwrap());
+        }
+        let trusted: Vec<ipnet::IpNet> = trusted
+            .iter()
+            .map(|t| config::parse_net(t).unwrap())
+            .collect();
+        client_addr(peer.parse().unwrap(), &headers, &trusted, header)
+    }
+
+    #[test]
+    fn a_header_counts_only_from_a_trusted_proxy() {
+        for header in [ProxyHeader::XRealIp, ProxyHeader::XForwardedFor] {
+            assert_eq!(
+                addr(PROXY, header, &["203.0.113.5"], &["127.0.0.1"]),
+                "203.0.113.5"
+            );
+            // Straight from a client, the header is its own say-so.
+            assert_eq!(
+                addr(
+                    "198.51.100.9:5000",
+                    header,
+                    &["203.0.113.5"],
+                    &["127.0.0.1"]
+                ),
+                "198.51.100.9"
+            );
+            // A proxy not named is not believed.
+            assert_eq!(addr(PROXY, header, &["203.0.113.5"], &[]), "127.0.0.1");
+        }
+        assert_eq!(
+            addr(PROXY, ProxyHeader::XRealIp, &[], &["127.0.0.1"]),
+            "127.0.0.1"
+        );
+    }
+
+    #[test]
+    fn only_the_header_chosen_is_read() {
+        // nginx passes on a client's X-Forwarded-For as it came.
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "192.0.2.1".parse().unwrap());
+        headers.insert("forwarded", "for=192.0.2.1".parse().unwrap());
+        headers.insert("x-real-ip", "203.0.113.5".parse().unwrap());
+        let trusted = [config::parse_net("127.0.0.1").unwrap()];
+        assert_eq!(
+            client_addr(
+                PROXY.parse().unwrap(),
+                &headers,
+                &trusted,
+                ProxyHeader::XRealIp
+            ),
+            "203.0.113.5"
+        );
+    }
+
+    #[test]
+    fn a_list_is_read_from_the_right_up_to_the_first_untrusted_hop() {
+        let trusted = ["127.0.0.1", "10.0.0.0/8"];
+        // The client made up 192.0.2.1; the first proxy heard 203.0.113.5.
+        let xff = ProxyHeader::XForwardedFor;
+        assert_eq!(
+            addr(PROXY, xff, &["192.0.2.1, 203.0.113.5"], &trusted),
+            "203.0.113.5"
+        );
+        // Through a second proxy of ours.
+        assert_eq!(
+            addr(PROXY, xff, &["192.0.2.1, 203.0.113.5, 10.1.2.3"], &trusted),
+            "203.0.113.5"
+        );
+        // Split over header lines, the same.
+        assert_eq!(
+            addr(
+                PROXY,
+                xff,
+                &["192.0.2.1, 203.0.113.5", "10.1.2.3"],
+                &trusted
+            ),
+            "203.0.113.5"
+        );
+        // Every hop ours: the leftmost.
+        assert_eq!(
+            addr(PROXY, xff, &["10.9.9.9, 10.1.2.3"], &trusted),
+            "10.9.9.9"
+        );
+        // A hop that is not an address stops the walk at the proxy that named it.
+        assert_eq!(
+            addr(PROXY, xff, &["192.0.2.1, nonsense, 10.1.2.3"], &trusted),
+            "10.1.2.3"
+        );
+        assert_eq!(addr(PROXY, xff, &["nonsense"], &trusted), "127.0.0.1");
+    }
+
+    #[test]
+    fn the_standard_forwarded_header_reads_the_same_way() {
+        let fwd = ProxyHeader::Forwarded;
+        let trusted = ["127.0.0.1", "::1"];
+        assert_eq!(
+            addr(
+                PROXY,
+                fwd,
+                &[r#"for=192.0.2.1, for=203.0.113.5;proto=https"#],
+                &trusted
+            ),
+            "203.0.113.5"
+        );
+        assert_eq!(
+            addr(
+                PROXY,
+                fwd,
+                &[r#"for="[2001:db8::7]:4711";by=127.0.0.1"#],
+                &trusted
+            ),
+            "2001:db8::7"
+        );
+        // A hidden client: the proxy that hid it.
+        assert_eq!(addr(PROXY, fwd, &["for=unknown"], &trusted), "127.0.0.1");
+        assert_eq!(addr(PROXY, fwd, &["for=_hidden, for=::1"], &trusted), "::1");
+    }
 }

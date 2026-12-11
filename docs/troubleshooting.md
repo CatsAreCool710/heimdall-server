@@ -109,7 +109,8 @@ nginx is not sending `X-Real-IP`, or the server does not believe it, so
 rate limits count every client as nginx. Add
 `proxy_set_header X-Real-IP $remote_addr;` as in the sample site, and
 `trusted_proxies = ["127.0.0.1", "::1"]` under `[server]` in
-`heimdall.toml`.
+`heimdall.toml`. A proxy that sends `X-Forwarded-For` or `Forwarded`
+needs `proxy_header` set to that header too.
 
 ## Web pages
 
