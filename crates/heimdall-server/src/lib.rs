@@ -903,6 +903,15 @@ pub(crate) async fn run_session(
         );
         room_conn
     };
+    // However the session ends, a panic in it too, the connection leaves
+    // the hub and its rooms, and any floor it holds.
+    let left = scopeguard::guard((), {
+        let state = state.clone();
+        move |()| {
+            state.rooms.lock().disconnect(room_conn);
+            state.hub.lock().disconnect(conn);
+        }
+    });
 
     let mut writer_done = false;
     loop {
@@ -969,8 +978,7 @@ pub(crate) async fn run_session(
         }
     }
 
-    state.rooms.lock().disconnect(room_conn);
-    state.hub.lock().disconnect(conn);
+    drop(left);
     tracing::info!("disconnected");
     if writer_done {
         // We closed (a kick): let the client answer the close before the

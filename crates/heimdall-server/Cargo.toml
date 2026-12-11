@@ -47,6 +47,7 @@ rcgen = "0.14.12"
 tokio-util = { version = "0.7.20", features = ["codec", "rt"] }
 bytes = "1"
 parking_lot = "0.12.5"
+scopeguard = "1.2.0"
 socket2 = "0.6.5"
 
 [dev-dependencies]
