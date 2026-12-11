@@ -14,7 +14,7 @@ use crate::db::Db;
 use crate::{AppState, Config, admin, history};
 
 pub use crate::admin::describe as describe_signups;
-pub use crate::{client_addr, web_base, websocket_url};
+pub use crate::{web_base, websocket_url};
 
 /// The web pages to serve alongside the relay, for [`crate::serve_with`].
 pub struct WebPages {
@@ -54,26 +54,20 @@ impl AppState {
         &self.config
     }
 
+    /// The client's address: the peer's, or the one a trusted proxy
+    /// passes in `X-Real-IP` (see `server.trusted_proxies`).
+    pub fn client_addr(
+        &self,
+        peer: std::net::SocketAddr,
+        headers: &axum::http::HeaderMap,
+    ) -> String {
+        crate::client_addr(peer, headers, &self.config.trusted_proxies)
+    }
+
     /// Counts one log-in or sign-up attempt from client address `addr`;
     /// false when that address is trying too often.
     pub fn allow_attempt(&self, addr: &str) -> bool {
         self.limits.allow(addr)
-    }
-
-    /// Whether logins to this account are paused after too many wrong
-    /// passwords.
-    pub fn login_locked(&self, username: &str) -> bool {
-        self.throttle.login_locked(username)
-    }
-
-    /// Counts a wrong password for this account.
-    pub fn login_failed(&self, username: &str) {
-        self.throttle.login_failed(username);
-    }
-
-    /// Ends every connection of this account, telling it why.
-    pub fn kick_account(&self, username: &str, message: &str) {
-        self.hub.lock().kick(username, message);
     }
 
     /// Ends the connections of one device of this account, telling it why.

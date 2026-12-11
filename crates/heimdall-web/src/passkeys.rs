@@ -24,7 +24,7 @@ use webauthn_rs::prelude::*;
 
 use heimdall_server::AppState;
 use heimdall_server::db::{Account, StoredPasskey, TokenKind};
-use heimdall_server::web_api::{client_addr, web_base};
+use heimdall_server::web_api::web_base;
 
 use crate::password::problem;
 use crate::web::{after_login, csrf_ok, same_site, session, session_cookie};
@@ -296,7 +296,7 @@ pub(crate) async fn login_start(
     if !same_site(&headers) {
         return refused();
     }
-    if !state.allow_attempt(&client_addr(peer, &headers)) {
+    if !state.allow_attempt(&state.client_addr(peer, &headers)) {
         return problem(
             StatusCode::TOO_MANY_REQUESTS,
             "too many attempts; wait a minute and try again",
@@ -351,7 +351,7 @@ pub(crate) async fn login_finish(
             None,
         );
     };
-    let addr = client_addr(peer, &headers);
+    let addr = state.client_addr(peer, &headers);
     let account = match check_login(&state, &rp, ceremony, &asked.credential).await {
         Ok(account) => account,
         Err(Some(text)) => {

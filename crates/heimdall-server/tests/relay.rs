@@ -455,63 +455,116 @@ async fn ended(ws: &mut Ws) -> String {
     error.expect("told why")
 }
 
-#[tokio::test]
-async fn guessing_one_name_from_many_addresses_locks_it() {
+/// A server behind nginx on this machine, which passes each client's
+/// address in X-Real-IP.
+async fn start_behind_proxy() -> Server {
+    start_with(Config {
+        domain: "example.org".into(),
+        trusted_proxies: vec!["127.0.0.1/32".parse().unwrap()],
+        ..Config::default()
+    })
+    .await
+}
+
+/// A password login's first step for `name` from `addr` (through the
+/// proxy): its answer, or the error.
+async fn login_from(server: &Server, addr: &str, name: &str, password: &str) -> String {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-    let server = start().await;
-    // As if through nginx, from a new address each time.
-    let attempt = |n: u32, password: &'static str| {
-        let url = server.url.clone();
-        async move {
-            let mut request = url.into_client_request().unwrap();
-            let addr = format!("192.0.2.{n}");
-            request
-                .headers_mut()
-                .insert("x-real-ip", addr.parse().unwrap());
-            let (inner, _) = connect_async(request).await.unwrap();
-            let mut ws = Ws {
-                inner,
-                account: VecDeque::new(),
-                room: VecDeque::new(),
-                audio: VecDeque::new(),
-                challenge: None,
-            };
-            // Each login's first step lets the client try one password
-            // (it finds out a wrong one itself, from the server's
-            // answer), so each counts as a failure until it is proved
-            // right: a guess needs no more than the first step, and the
-            // server's answer to it comes after it is counted.
-            let (_, request) = heimdall_opaque::login_start(password).unwrap();
-            send(
-                &mut ws,
-                ClientMessage::LoginStart {
-                    username: "Kim".into(),
-                    request,
-                    protocol: PROTOCOL_VERSION,
-                    device: None,
-                    key_device: None,
-                },
-            )
-            .await;
-            match recv(&mut ws).await {
-                ServerMessage::Error { message } => message,
-                other => format!("{other:?}"),
-            }
-        }
+    let mut request = server.url.clone().into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("x-real-ip", addr.parse().unwrap());
+    let (inner, _) = connect_async(request).await.unwrap();
+    let mut ws = Ws {
+        inner,
+        account: VecDeque::new(),
+        room: VecDeque::new(),
+        audio: VecDeque::new(),
+        challenge: None,
     };
-    for n in 0..10 {
-        let answer = attempt(n, "wrong password").await;
-        assert!(answer.starts_with("LoginChallenge"), "{answer}");
+    let answer = if password == PASSWORD {
+        hello_on(&mut ws, password_login(name, None, None)).await
+    } else {
+        // Each login's first step lets the client try one password (it
+        // finds out a wrong one itself, from the server's answer), so each
+        // counts as a failure until it is proved right: a guess needs no
+        // more than the first step, and the server's answer to it comes
+        // after it is counted.
+        let (_, request) = heimdall_opaque::login_start(password).unwrap();
+        send(
+            &mut ws,
+            ClientMessage::LoginStart {
+                username: name.into(),
+                request,
+                protocol: PROTOCOL_VERSION,
+                device: None,
+                key_device: None,
+            },
+        )
+        .await;
+        recv(&mut ws).await
+    };
+    match answer {
+        ServerMessage::Welcome { .. } => "Welcome".into(),
+        ServerMessage::LoginChallenge { .. } => "LoginChallenge".into(),
+        ServerMessage::Error { message } => message,
+        other => format!("{other:?}"),
     }
-    // Locked now, even with the right password, from anywhere.
-    let answer = attempt(100, PASSWORD).await;
-    assert!(answer.contains("too many failed logins"), "{answer}");
-    // Other names are not.
-    let (_, welcome) = first_reply(&server.url, password_login("Sam", None, None)).await;
-    assert!(
-        matches!(welcome, ServerMessage::Welcome { .. }),
-        "{welcome:?}"
+}
+
+#[tokio::test]
+async fn guessing_a_name_locks_one_address_and_slows_the_rest() {
+    let server = start_behind_proxy().await;
+    // Kim logs in from home first.
+    assert_eq!(
+        login_from(&server, "198.51.100.7", "Kim", PASSWORD).await,
+        "Welcome"
     );
+    // Guesses from one address shut that address out (by its own limit
+    // first, then by the name's lockout there, which the unit tests show).
+    for _ in 0..10 {
+        let answer = login_from(&server, "192.0.2.1", "Kim", "wrong password").await;
+        assert_eq!(answer, "LoginChallenge");
+    }
+    let answer = login_from(&server, "192.0.2.1", "Kim", PASSWORD).await;
+    assert!(answer.contains("too many"), "{answer}");
+    // Guesses from many addresses only slow the name down...
+    let mut n = 2;
+    loop {
+        let answer = login_from(&server, &format!("192.0.2.{n}"), "Kim", "wrong password").await;
+        if answer != "LoginChallenge" {
+            assert!(answer.contains("too many attempts"), "{answer}");
+            break;
+        }
+        n += 1;
+        assert!(n < 100, "never slowed");
+    }
+    // ...and not where Kim logs in from.
+    assert_eq!(
+        login_from(&server, "198.51.100.7", "Kim", PASSWORD).await,
+        "Welcome"
+    );
+    // Other names are not touched.
+    assert_eq!(
+        login_from(&server, "192.0.2.250", "Sam", PASSWORD).await,
+        "Welcome"
+    );
+}
+
+#[tokio::test]
+async fn x_real_ip_is_believed_only_from_a_trusted_proxy() {
+    // Not configured: the header is ignored, so all of these come from
+    // one address and the address's own limit runs out.
+    let server = start().await;
+    let mut refused = false;
+    for n in 0..20 {
+        let answer = login_from(&server, &format!("192.0.2.{n}"), "Kim", "wrong password").await;
+        if answer.contains("too many") {
+            refused = true;
+            break;
+        }
+    }
+    assert!(refused, "the header was believed");
 }
 
 #[tokio::test]

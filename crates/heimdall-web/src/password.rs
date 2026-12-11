@@ -23,7 +23,6 @@ use serde_json::json;
 use heimdall_server::AppState;
 use heimdall_server::accounts::{self, SignupError, SignupField};
 use heimdall_server::db::AuthError;
-use heimdall_server::web_api::client_addr;
 
 use crate::web::{csrf_ok, icon, same_site, session};
 
@@ -222,7 +221,7 @@ pub(crate) async fn login_start(
     let Some(request) = decode(&asked.request) else {
         return bad_message();
     };
-    let addr = client_addr(peer, &headers);
+    let addr = state.client_addr(peer, &headers);
     match state
         .password_login_start(&addr, &asked.username, &request)
         .await
@@ -260,7 +259,7 @@ pub(crate) async fn signup_start(
     let Some(request) = decode(&asked.request) else {
         return bad_message();
     };
-    let addr = client_addr(peer, &headers);
+    let addr = state.client_addr(peer, &headers);
     let signup = accounts::Signup {
         username: &asked.username,
         note: &asked.note,
@@ -325,7 +324,7 @@ pub(crate) async fn change_start(
     else {
         return bad_message();
     };
-    let addr = client_addr(peer, &headers);
+    let addr = state.client_addr(peer, &headers);
     match accounts::change_password_start(&state, &addr, &s.account, None, &login, &registration)
         .await
     {

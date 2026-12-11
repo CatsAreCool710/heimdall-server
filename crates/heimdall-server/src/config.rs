@@ -256,6 +256,20 @@ pub struct ServerSection {
     /// connect again.
     #[serde(default = "default_restart_seconds")]
     pub restart_seconds: u32,
+    /// Reverse proxies whose `X-Real-IP` header names the client: their
+    /// addresses or networks, such as `127.0.0.1` for nginx on the same
+    /// machine. From any other peer the header is ignored. None by
+    /// default.
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
+}
+
+/// An address (`127.0.0.1`) or a network (`10.0.0.0/8`).
+fn parse_net(text: &str) -> Option<ipnet::IpNet> {
+    let text = text.trim();
+    text.parse()
+        .ok()
+        .or_else(|| text.parse::<std::net::IpAddr>().ok().map(Into::into))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -482,6 +496,14 @@ impl FileConfig {
                 "server.websocket_url must start with wss:// (or ws:// for testing), like wss://heimdall.example.org/ws"
             );
         }
+        if let Some(bad) = config
+            .server
+            .trusted_proxies
+            .iter()
+            .find(|p| parse_net(p).is_none())
+        {
+            bail!("server.trusted_proxies: {bad} is not an address or a network");
+        }
         if config.quic.cert.is_some() != config.quic.key.is_some() {
             bail!("quic.cert and quic.key go together: set both, or neither");
         }
@@ -563,6 +585,12 @@ impl FileConfig {
             invites: self.invites.clone(),
             motd: self.server.motd.clone().filter(|m| !m.trim().is_empty()),
             restart_seconds: self.server.restart_seconds,
+            trusted_proxies: self
+                .server
+                .trusted_proxies
+                .iter()
+                .filter_map(|p| parse_net(p))
+                .collect(),
         }
     }
 }
@@ -597,6 +625,10 @@ bind = "127.0.0.1:{port}"
 # will be back in about this many seconds. They keep their sessions, wait
 # that long, then connect again by themselves.
 restart_seconds = {restart}
+
+# nginx in front passes each client's address in X-Real-IP. It is only
+# believed from these peers; without nginx on this machine, leave it out.
+trusted_proxies = ["127.0.0.1", "::1"]
 
 [database]
 # SQLite file. A relative path is relative to this config file.

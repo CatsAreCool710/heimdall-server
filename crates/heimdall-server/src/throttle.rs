@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use parking_lot::Mutex;
 
+use crate::db::AuthError;
+
 /// Commits one account may make per minute. A device makes one when it
 /// joins a room or tidies it, so even a busy account makes a few.
 pub(crate) const COMMITS_PER_MINUTE: u32 = 30;
@@ -29,6 +31,20 @@ const DELIVERY_BURST: u32 = 100;
 /// many it has.
 const WATCHES_PER_HOUR: u32 = 600;
 const WATCH_BURST: u32 = 600;
+
+/// Messages one account may send per minute, from all its connections
+/// together: everything, not just room requests. Many of them reach
+/// everyone in a room, so more connections must not mean more.
+pub(crate) const REQUESTS_PER_MINUTE: u32 = 600;
+
+/// Audio frames one account may send per second, from all its
+/// connections together: 20 ms frames make 50, and a little more is room
+/// for uneven sending.
+pub(crate) const FRAMES_PER_SECOND: u32 = 75;
+
+/// Audio frames one account may send at once, beyond the steady rate: two
+/// seconds' worth, the network handing over what it held after a stall.
+pub(crate) const FRAME_BURST: u32 = 100;
 
 /// Text messages one account may send per minute.
 pub(crate) const MESSAGES_PER_MINUTE: u32 = 30;
@@ -55,16 +71,31 @@ const EDIT_BURST: u32 = 300;
 const STORED_KIB_PER_HOUR: u32 = 64 * 1024;
 const STORED_KIB_BURST: u32 = 16 * 1024;
 
-/// Failed logins one username may have in [`FAILURE_WINDOW`] before more
-/// tries are refused until the window ends, whoever makes them.
+/// Failed logins one username may have from one address (an IPv6 /64
+/// counts as one) in [`FAILURE_WINDOW`] before more tries from there are
+/// refused until the window ends.
 pub(crate) const MAX_LOGIN_FAILURES: u32 = 10;
 pub(crate) const FAILURE_WINDOW: Duration = Duration::from_secs(15 * 60);
+
+/// Password tries at one username from all addresses together, after a
+/// burst: past it, guesses spread over many addresses come slowly rather
+/// than lock the name, so nobody can lock someone out by guessing.
+/// Addresses the name logged in from lately are not slowed.
+const NAME_GUESS_BURST: u32 = 20;
+const NAME_GUESS_EVERY: Duration = Duration::from_secs(30);
+
+/// How long an address a name logged in from stays one it is not slowed
+/// from, and how many such addresses are kept per name.
+const KNOWN_FOR: Duration = Duration::from_secs(30 * 86_400);
+const KNOWN_PER_NAME: usize = 8;
 
 fn nz(n: u32) -> NonZeroU32 {
     NonZeroU32::new(n).expect("limits are not zero")
 }
 
 pub(crate) struct Throttle {
+    requests: DefaultKeyedRateLimiter<i64>,
+    frames: DefaultKeyedRateLimiter<i64>,
     commits: DefaultKeyedRateLimiter<i64>,
     delivery_pairs: DefaultKeyedRateLimiter<(i64, String)>,
     deliveries: DefaultKeyedRateLimiter<i64>,
@@ -75,13 +106,30 @@ pub(crate) struct Throttle {
     history: DefaultKeyedRateLimiter<i64>,
     edits: DefaultKeyedRateLimiter<i64>,
     stored: DefaultKeyedRateLimiter<i64>,
-    /// Lowercased username to its failures and when the first of them was.
-    failures: Mutex<HashMap<String, (u32, Instant)>>,
+    /// (username key, address key) to its failures and when the first of
+    /// them was.
+    failures: Mutex<HashMap<(String, String), (u32, Instant)>>,
+    /// Password tries per username key, from anywhere.
+    name_guesses: DefaultKeyedRateLimiter<String>,
+    /// Per username key, the address keys it logged in from lately.
+    known: Mutex<HashMap<String, Vec<(String, Instant)>>>,
+}
+
+/// The key a login from `addr` for `username` is counted under.
+fn failure_key(username: &str, addr: &str) -> (String, String) {
+    (
+        heimdall_proto::user_key(username),
+        crate::login_limits::limit_key(addr),
+    )
 }
 
 impl Default for Throttle {
     fn default() -> Self {
         Throttle {
+            requests: RateLimiter::keyed(Quota::per_minute(nz(REQUESTS_PER_MINUTE))),
+            frames: RateLimiter::keyed(
+                Quota::per_second(nz(FRAMES_PER_SECOND)).allow_burst(nz(FRAME_BURST)),
+            ),
             commits: RateLimiter::keyed(Quota::per_minute(nz(COMMITS_PER_MINUTE))),
             delivery_pairs: RateLimiter::keyed(
                 Quota::per_minute(nz(DELIVERIES_PER_PAIR_PER_MINUTE))
@@ -108,11 +156,27 @@ impl Default for Throttle {
                 Quota::per_hour(nz(STORED_KIB_PER_HOUR)).allow_burst(nz(STORED_KIB_BURST)),
             ),
             failures: Mutex::new(HashMap::new()),
+            name_guesses: RateLimiter::keyed(
+                Quota::with_period(NAME_GUESS_EVERY)
+                    .expect("not zero")
+                    .allow_burst(nz(NAME_GUESS_BURST)),
+            ),
+            known: Mutex::new(HashMap::new()),
         }
     }
 }
 
 impl Throttle {
+    /// Whether account `user_id` may send another message now.
+    pub(crate) fn request(&self, user_id: i64) -> bool {
+        self.requests.check_key(&user_id).is_ok()
+    }
+
+    /// Whether account `user_id` may send another audio frame now.
+    pub(crate) fn frame(&self, user_id: i64) -> bool {
+        self.frames.check_key(&user_id).is_ok()
+    }
+
     /// Whether account `user_id` may make another commit now.
     pub(crate) fn commit(&self, user_id: i64) -> bool {
         self.commits.check_key(&user_id).is_ok()
@@ -165,49 +229,86 @@ impl Throttle {
         matches!(self.stored.check_key_n(&user_id, nz(kib)), Ok(Ok(())))
     }
 
-    /// Whether `username` has failed to log in too often lately for
-    /// another try.
-    pub(crate) fn login_locked(&self, username: &str) -> bool {
-        let key = heimdall_proto::user_key(username);
-        let mut failures = self.failures.lock();
-        match failures.get(&key) {
-            Some((_, since)) if since.elapsed() >= FAILURE_WINDOW => {
-                failures.remove(&key);
-                false
+    /// Whether `username` may try a password from `addr` now: not if it
+    /// failed too often from there lately (`Locked`), nor if the name has
+    /// been tried too often from everywhere and `addr` is not one it
+    /// logged in from lately (`TooMany`, which passes in a while). A try
+    /// that may go ahead is counted toward the name's slowing.
+    pub(crate) fn login_try(&self, username: &str, addr: &str) -> Result<(), AuthError> {
+        let key = failure_key(username, addr);
+        {
+            let mut failures = self.failures.lock();
+            match failures.get(&key) {
+                Some((_, since)) if since.elapsed() >= FAILURE_WINDOW => {
+                    failures.remove(&key);
+                }
+                Some((count, _)) if *count >= MAX_LOGIN_FAILURES => {
+                    return Err(AuthError::Locked);
+                }
+                _ => {}
             }
-            Some((count, _)) => *count >= MAX_LOGIN_FAILURES,
-            None => false,
         }
+        let known = self.known.lock().get(&key.0).is_some_and(|addrs| {
+            addrs
+                .iter()
+                .any(|(a, at)| *a == key.1 && at.elapsed() < KNOWN_FOR)
+        });
+        if !known && self.name_guesses.check_key(&key.0).is_err() {
+            return Err(AuthError::TooMany);
+        }
+        Ok(())
     }
 
-    /// Counts a failed login for `username`.
-    pub(crate) fn login_failed(&self, username: &str) {
-        let key = heimdall_proto::user_key(username);
+    /// Counts a failed login for `username` from `addr`.
+    pub(crate) fn login_failed(&self, username: &str, addr: &str) {
         let mut failures = self.failures.lock();
-        let entry = failures.entry(key).or_insert((0, Instant::now()));
+        let entry = failures
+            .entry(failure_key(username, addr))
+            .or_insert((0, Instant::now()));
         if entry.1.elapsed() >= FAILURE_WINDOW {
             *entry = (0, Instant::now());
         }
         entry.0 = entry.0.saturating_add(1);
     }
 
-    /// Takes back one failure counted for `username`: an OPAQUE login is
-    /// counted when it starts (each start lets one password be tried,
-    /// whether or not the client comes back to finish), and taken back
-    /// when it turns out right.
-    pub(crate) fn login_succeeded(&self, username: &str) {
-        let key = heimdall_proto::user_key(username);
-        let mut failures = self.failures.lock();
-        if let Some(entry) = failures.get_mut(&key) {
-            entry.0 = entry.0.saturating_sub(1);
-            if entry.0 == 0 {
-                failures.remove(&key);
+    /// Counts a wrong code typed by someone logged in as `username`
+    /// (turning a second factor off, say) toward the name's slowing.
+    pub(crate) fn code_failed(&self, username: &str) {
+        let _ = self
+            .name_guesses
+            .check_key(&heimdall_proto::user_key(username));
+    }
+
+    /// Takes back one failure counted for `username` from `addr`, and
+    /// remembers the address as one the name logs in from: an OPAQUE
+    /// login is counted when it starts (each start lets one password be
+    /// tried, whether or not the client comes back to finish), and taken
+    /// back when it turns out right.
+    pub(crate) fn login_succeeded(&self, username: &str, addr: &str) {
+        let key = failure_key(username, addr);
+        {
+            let mut failures = self.failures.lock();
+            if let Some(entry) = failures.get_mut(&key) {
+                entry.0 = entry.0.saturating_sub(1);
+                if entry.0 == 0 {
+                    failures.remove(&key);
+                }
             }
         }
+        let (name, addr) = key;
+        let mut known = self.known.lock();
+        let addrs = known.entry(name).or_default();
+        addrs.retain(|(a, at)| *a != addr && at.elapsed() < KNOWN_FOR);
+        if addrs.len() >= KNOWN_PER_NAME {
+            addrs.remove(0);
+        }
+        addrs.push((addr, Instant::now()));
     }
 
     /// Forgets what no longer counts, so memory does not grow.
     pub(crate) fn tidy(&self) {
+        self.requests.retain_recent();
+        self.frames.retain_recent();
         self.commits.retain_recent();
         self.delivery_pairs.retain_recent();
         self.deliveries.retain_recent();
@@ -221,12 +322,31 @@ impl Throttle {
         self.failures
             .lock()
             .retain(|_, (_, since)| since.elapsed() < FAILURE_WINDOW);
+        self.name_guesses.retain_recent();
+        self.known.lock().retain(|_, addrs| {
+            addrs.retain(|(_, at)| at.elapsed() < KNOWN_FOR);
+            !addrs.is_empty()
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn messages_and_audio_are_limited_per_account_not_connection() {
+        let t = Throttle::default();
+        // However many connections send them, they count as one.
+        let sent = (0..REQUESTS_PER_MINUTE * 3)
+            .filter(|_| t.request(1))
+            .count();
+        assert_eq!(sent as u32, REQUESTS_PER_MINUTE);
+        assert!(t.request(2));
+        let frames = (0..FRAME_BURST * 3).filter(|_| t.frame(1)).count();
+        assert_eq!(frames as u32, FRAME_BURST);
+        assert!(t.frame(2));
+    }
 
     #[test]
     fn commits_are_limited_per_account() {
@@ -293,15 +413,39 @@ mod tests {
     }
 
     #[test]
-    fn failed_logins_lock_a_name() {
+    fn failed_logins_lock_a_name_from_one_address() {
         let t = Throttle::default();
         for _ in 0..MAX_LOGIN_FAILURES {
-            assert!(!t.login_locked("Kim"));
-            t.login_failed("Kim");
+            assert!(t.login_try("Kim", "192.0.2.1").is_ok());
+            t.login_failed("Kim", "192.0.2.1");
         }
-        assert!(t.login_locked("kim"));
-        assert!(!t.login_locked("Sam"));
+        assert!(matches!(
+            t.login_try("kim", "192.0.2.1"),
+            Err(AuthError::Locked)
+        ));
+        assert!(t.login_try("Kim", "192.0.2.2").is_ok(), "only from there");
+        assert!(t.login_try("Sam", "192.0.2.1").is_ok());
         t.tidy();
-        assert!(t.login_locked("KIM"));
+        assert!(matches!(
+            t.login_try("KIM", "192.0.2.1"),
+            Err(AuthError::Locked)
+        ));
+    }
+
+    #[test]
+    fn guesses_from_many_addresses_slow_a_name_but_not_where_it_logs_in() {
+        let t = Throttle::default();
+        assert!(t.login_try("Kim", "198.51.100.1").is_ok());
+        t.login_succeeded("Kim", "198.51.100.1");
+        let tried = (0..100)
+            .take_while(|n| t.login_try("Kim", &format!("192.0.2.{n}")).is_ok())
+            .count();
+        assert_eq!(tried as u32, NAME_GUESS_BURST - 1);
+        assert!(matches!(
+            t.login_try("Kim", "192.0.2.200"),
+            Err(AuthError::TooMany)
+        ));
+        assert!(t.login_try("kim", "198.51.100.1").is_ok(), "known address");
+        assert!(t.login_try("Sam", "192.0.2.200").is_ok());
     }
 }

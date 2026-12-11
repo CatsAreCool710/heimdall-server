@@ -93,9 +93,10 @@ NAME` once.
 
 ### "wrong username or password", and then no tries left
 
-After 10 wrong passwords for one name within 15 minutes, that name
-cannot log in with a password for the rest of the 15 minutes. Wait, and
-check the name. See [limits](operating.md#limits).
+After 10 wrong passwords for one name from one address within 15
+minutes, that name cannot log in with a password from there for the
+rest of the 15 minutes. Wait, and check the name. See
+[limits](operating.md#limits).
 
 ### Someone lost their authenticator app and backup codes
 
@@ -104,9 +105,11 @@ check the name. See [limits](operating.md#limits).
 
 ### Every login seems to come from 127.0.0.1
 
-nginx is not sending `X-Real-IP`, so rate limits count every client as
-nginx. Add `proxy_set_header X-Real-IP $remote_addr;` as in the sample
-site.
+nginx is not sending `X-Real-IP`, or the server does not believe it, so
+rate limits count every client as nginx. Add
+`proxy_set_header X-Real-IP $remote_addr;` as in the sample site, and
+`trusted_proxies = ["127.0.0.1", "::1"]` under `[server]` in
+`heimdall.toml`.
 
 ## Web pages
 

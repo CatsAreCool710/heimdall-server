@@ -37,18 +37,6 @@ const OWNER_LEN: usize = 32;
 /// The longest a channel's signed rules may be.
 const MAX_POLICY: usize = 64 * 1024;
 
-/// Room requests one connection may send per minute.
-pub(crate) const MESSAGES_PER_MINUTE: u32 = 600;
-
-/// Audio frames a connection may send per second: 20 ms frames make 50,
-/// and a little more is room for uneven sending.
-pub(crate) const FRAMES_PER_SECOND: std::num::NonZeroU32 = std::num::NonZeroU32::new(75).unwrap();
-
-/// Audio frames a connection may send at once, beyond the steady rate:
-/// two seconds' worth, the network handing over what it held after a
-/// stall.
-pub(crate) const FRAME_BURST: std::num::NonZeroU32 = std::num::NonZeroU32::new(100).unwrap();
-
 /// Longest push watch name: they are random ids.
 const MAX_WATCH: usize = 64;
 

@@ -227,26 +227,30 @@ impl AppState {
             .config
             .local_name(username)
             .map_err(AuthError::Invalid)?;
+        // No account has a longer name; one is not kept as a key below.
+        if name.chars().count() > heimdall_proto::MAX_NAME_CHARS {
+            return Err(AuthError::Invalid("that name is too long".into()));
+        }
         // The same limit as the web login form, per address.
         if !self.limits.allow(addr) {
             tracing::warn!(addr = self.config.log_addr(addr, true), "too many logins");
             return Err(AuthError::TooMany);
         }
-        // Guesses at one name from many addresses.
-        if self.throttle.login_locked(&name) {
+        // Guesses at one name: from this address, and from many.
+        if let Err(e) = self.throttle.login_try(&name, addr) {
             tracing::warn!(
                 user = crate::who!(name.trim()),
                 addr = self.config.log_addr(addr, true),
-                "login for a locked name"
+                "too many logins for one name"
             );
-            return Err(AuthError::Locked);
+            return Err(e);
         }
         let found = self.db.login_record(&name).await?;
         let record = found.as_ref().and_then(|f| f.record.clone());
         // Each start lets the client try one password, whether or not it
         // finishes (it learns a wrong one without asking again): counted
         // now, and taken back if it turns out right.
-        self.throttle.login_failed(&name);
+        self.throttle.login_failed(&name, addr);
         let (login, response) = heimdall_opaque::login_response(
             &self.auth.key,
             record.as_deref(),
@@ -272,7 +276,7 @@ impl AppState {
         let proved = login.finish(finalization).is_ok();
         let found = match found {
             Some(found) if proved => {
-                self.throttle.login_succeeded(&name);
+                self.throttle.login_succeeded(&name, addr);
                 found
             }
             _ => {
@@ -319,8 +323,8 @@ impl AppState {
         else {
             return Err(CodeError::Failed(AuthError::Expired));
         };
-        if self.throttle.login_locked(&account.username) {
-            return Err(CodeError::Failed(AuthError::Locked));
+        if let Err(e) = self.throttle.login_try(&account.username, addr) {
+            return Err(CodeError::Failed(e));
         }
         match self.check_code(&account, code).await {
             Ok(true) => {
@@ -331,7 +335,7 @@ impl AppState {
                 Ok(account)
             }
             Ok(false) => {
-                self.throttle.login_failed(&account.username);
+                self.throttle.login_failed(&account.username, addr);
                 tracing::warn!(
                     user = crate::who!(&account.username),
                     addr = self.config.log_addr(addr, true),
@@ -469,7 +473,7 @@ impl AppState {
         code: &str,
     ) -> anyhow::Result<Result<(), String>> {
         if !self.check_code(account, code).await? {
-            self.throttle.login_failed(&account.username);
+            self.throttle.code_failed(&account.username);
             return Ok(Err("that code is not right".into()));
         }
         self.db.disable_totp(account.id).await?;
@@ -493,7 +497,7 @@ impl AppState {
             ));
         }
         if !self.check_code(account, code).await? {
-            self.throttle.login_failed(&account.username);
+            self.throttle.code_failed(&account.username);
             return Ok(Err("that code is not right".into()));
         }
         Ok(Ok(self.db.new_backup_codes(account.id).await?))

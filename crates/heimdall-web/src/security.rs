@@ -23,7 +23,7 @@ use maud::{Markup, PreEscaped, html};
 use serde::Deserialize;
 
 use heimdall_server::db::{Account, GrantKind, GrantState, TokenKind, TokenUse};
-use heimdall_server::web_api::client_addr;
+
 use heimdall_server::{AppState, CodeError};
 
 use crate::web::{
@@ -153,7 +153,7 @@ pub(crate) async fn totp(
         Ok(s) => s,
         Err(response) => return response,
     };
-    if !state.allow_attempt(&client_addr(peer, &headers)) {
+    if !state.allow_attempt(&state.client_addr(peer, &headers)) {
         return slow_down();
     }
     match form.action.as_str() {
@@ -364,7 +364,7 @@ pub(crate) async fn login_code(
     if !same_site(&headers) {
         return forbidden();
     }
-    let addr = client_addr(peer, &headers);
+    let addr = state.client_addr(peer, &headers);
     if !state.allow_attempt(&addr) {
         return slow_down();
     }
@@ -482,7 +482,7 @@ pub(crate) async fn app_login_start(
     if !same_site(&headers) {
         return forbidden();
     }
-    if !state.allow_attempt(&client_addr(peer, &headers)) {
+    if !state.allow_attempt(&state.client_addr(peer, &headers)) {
         return slow_down();
     }
     let (secret, code) = match state
@@ -538,7 +538,7 @@ pub(crate) async fn app_login_continue(
     if !same_site(&headers) {
         return forbidden();
     }
-    let addr = client_addr(peer, &headers);
+    let addr = state.client_addr(peer, &headers);
     let Some(secret) = jar.get(WAITING_COOKIE).map(|c| c.value().to_string()) else {
         return start_over(&form.next);
     };
@@ -718,7 +718,7 @@ pub(crate) async fn device_decide(
         Ok(s) => s,
         Err(response) => return response,
     };
-    if !state.allow_attempt(&client_addr(peer, &headers)) {
+    if !state.allow_attempt(&state.client_addr(peer, &headers)) {
         return slow_down();
     }
     let grant = match state.db().grant_by_code(GrantKind::App, &form.code).await {

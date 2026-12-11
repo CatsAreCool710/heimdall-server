@@ -610,9 +610,7 @@ async fn the_account_scope_trades_once_for_a_full_device_login() {
 async fn only_an_app_on_this_computer_may_ask_for_account() {
     let site = start().await;
     for body in [
-        format!(
-            r#"{{"client_name":"Web","redirect_uris":"https://app.example.net/cb","scopes":"read account","token_endpoint_auth_method":"none"}}"#
-        ),
+        r#"{"client_name":"Web","redirect_uris":"https://app.example.net/cb","scopes":"read account","token_endpoint_auth_method":"none"}"#.to_string(),
         format!(
             r#"{{"client_name":"Secret","redirect_uris":"{LOOPBACK}","scopes":"read account"}}"#
         ),

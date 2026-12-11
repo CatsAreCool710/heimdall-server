@@ -36,7 +36,7 @@ use serde::Deserialize;
 use heimdall_server::LoginStep;
 use heimdall_server::accounts;
 use heimdall_server::db::{AuthError, TokenKind, TokenUse};
-use heimdall_server::web_api::{client_addr, describe_signups, websocket_url};
+use heimdall_server::web_api::{describe_signups, websocket_url};
 use heimdall_server::{AppState, SERVER_NAME};
 
 use crate::{passkeys, password, security};
@@ -537,7 +537,7 @@ async fn signup(
     if !same_site(&headers) {
         return forbidden();
     }
-    let addr = client_addr(peer, &headers);
+    let addr = state.client_addr(peer, &headers);
     let mode = match state.db().signup_mode().await {
         Ok(mode) => mode,
         Err(e) => return internal(e),
@@ -700,7 +700,7 @@ async fn login(
     if !same_site(&headers) {
         return forbidden();
     }
-    let addr = client_addr(peer, &headers);
+    let addr = state.client_addr(peer, &headers);
     let again = |f: Flash| login_form(&form.username, &form.next, f);
     let finalization = heimdall_proto::from_b64(&form.finalization).filter(|f| !f.is_empty());
     let (Some(finalization), false) = (finalization, form.login_id.is_empty()) else {
@@ -1020,7 +1020,7 @@ async fn change_password(
         Ok(s) => s,
         Err(response) => return response,
     };
-    let addr = client_addr(peer, &headers);
+    let addr = state.client_addr(peer, &headers);
     let (Some(finalization), Some(record)) = (
         heimdall_proto::from_b64(&form.finalization).filter(|f| !f.is_empty()),
         heimdall_proto::from_b64(&form.record).filter(|r| !r.is_empty()),

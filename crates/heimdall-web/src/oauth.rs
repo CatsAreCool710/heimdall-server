@@ -56,7 +56,7 @@ use serde_json::json;
 
 use heimdall_server::AppState;
 use heimdall_server::db::{DEVICE_SECONDS, Db, OAuthClient, TokenKind, TokenUse};
-use heimdall_server::web_api::{client_addr, web_base};
+use heimdall_server::web_api::web_base;
 
 use crate::web::{self, csrf_field, page};
 
@@ -668,7 +668,7 @@ async fn register(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let addr = client_addr(peer, &headers);
+    let addr = state.client_addr(peer, &headers);
     if !state.allow_attempt(&addr) {
         return api_error(
             StatusCode::TOO_MANY_REQUESTS,
@@ -849,7 +849,7 @@ async fn token(
     headers: HeaderMap,
     request: OAuthRequest,
 ) -> Response {
-    let addr = client_addr(peer, &headers);
+    let addr = state.client_addr(peer, &headers);
     if !state.allow_attempt(&addr) {
         return api_error(
             StatusCode::TOO_MANY_REQUESTS,
@@ -929,7 +929,7 @@ async fn device_authorization(
     body: Bytes,
 ) -> Response {
     use oauth2::DeviceCodeErrorResponseType as E;
-    if !state.allow_attempt(&client_addr(peer, &headers)) {
+    if !state.allow_attempt(&state.client_addr(peer, &headers)) {
         return device_error(
             StatusCode::TOO_MANY_REQUESTS,
             E::SlowDown,

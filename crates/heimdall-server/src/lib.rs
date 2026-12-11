@@ -36,7 +36,7 @@ use std::sync::atomic::Ordering;
 // No lock poisoning: a panic in one connection must not take the hub
 // down for every other.
 use parking_lot::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
@@ -169,6 +169,8 @@ pub struct Config {
     /// How long until it is back, as a stopping server tells the apps
     /// ([`RESTART_SECONDS`]).
     pub restart_seconds: u32,
+    /// Peers whose `X-Real-IP` header is believed (`server.trusted_proxies`).
+    pub trusted_proxies: Vec<ipnet::IpNet>,
 }
 
 /// Where and how to take QUIC connections.
@@ -207,6 +209,7 @@ impl Default for Config {
             motd: None,
             invites: config::InvitesSection::default(),
             restart_seconds: RESTART_SECONDS,
+            trusted_proxies: Vec::new(),
         }
     }
 }
@@ -671,16 +674,32 @@ async fn play_echo(
     }));
 }
 
-/// The client's address. Behind a reverse proxy on the same machine the TCP
-/// peer is the proxy itself, so the address nginx passes in `X-Real-IP` is
-/// used instead. The header is only trusted from a loopback peer.
-pub fn client_addr(peer: SocketAddr, headers: &HeaderMap) -> String {
-    if peer.ip().is_loopback()
-        && let Some(real) = headers.get("x-real-ip").and_then(|v| v.to_str().ok())
-    {
-        return real.to_string();
+/// The client's address. Behind a reverse proxy the TCP peer is the proxy
+/// itself, so the address it passes in `X-Real-IP` is used instead: only
+/// from a peer in `trusted` (`server.trusted_proxies`), and only if it is
+/// an address.
+pub(crate) fn client_addr(
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    trusted: &[ipnet::IpNet],
+) -> String {
+    let real = headers.get("x-real-ip").and_then(|v| v.to_str().ok());
+    let peer_ip = peer.ip().to_canonical();
+    if let Some(real) = real {
+        if trusted.iter().any(|net| net.contains(&peer_ip)) {
+            if let Ok(ip) = real.trim().parse::<std::net::IpAddr>() {
+                return ip.to_string();
+            }
+        } else if peer_ip.is_loopback() {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    "a local proxy sends X-Real-IP, but server.trusted_proxies does not name it: every client counts as the proxy's address"
+                )
+            });
+        }
     }
-    peer.ip().to_string()
+    peer_ip.to_string()
 }
 
 async fn ws_handler(
@@ -689,12 +708,17 @@ async fn ws_handler(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let addr = client_addr(peer, &headers);
+    let addr = state.client_addr(peer, &headers);
     // Room for MLS GroupInfos of large channels; audio frames are small.
     let span = tracing::info_span!("conn", id = %log_id());
-    ws.max_message_size(1024 * 1024)
+    // One frame may not be bigger than a whole message.
+    ws.max_message_size(MAX_WS_MESSAGE)
+        .max_frame_size(MAX_WS_MESSAGE)
         .on_upgrade(move |socket| handle_socket(state, socket, addr).instrument(span))
 }
+
+/// The biggest WebSocket message, and frame, a client may send.
+const MAX_WS_MESSAGE: usize = 1024 * 1024;
 
 async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
     // A stopping server waits for this connection to close.
@@ -878,10 +902,6 @@ pub(crate) async fn run_session(
         );
         room_conn
     };
-    let mut budget = (rooms::MESSAGES_PER_MINUTE, Instant::now());
-    let frames = governor::RateLimiter::direct(
-        governor::Quota::per_second(rooms::FRAMES_PER_SECOND).allow_burst(rooms::FRAME_BURST),
-    );
 
     let mut writer_done = false;
     loop {
@@ -899,21 +919,18 @@ pub(crate) async fn run_session(
         if !state.hub.lock().is_online(conn) {
             break; // the account was disabled
         }
-        if let Inbound::Text(_) = &msg {
-            // Every message counts, not just room requests.
-            if budget.1.elapsed() >= Duration::from_secs(60) {
-                budget = (rooms::MESSAGES_PER_MINUTE, Instant::now());
-            }
-            if budget.0 == 0 {
-                state.hub.lock().send(
-                    conn,
-                    &ServerMessage::Error {
-                        message: "slow down".into(),
-                    },
-                );
-                continue;
-            }
-            budget.0 -= 1;
+        // Every message counts, not just room requests, and all the
+        // account's connections together.
+        if let Inbound::Text(_) = &msg
+            && !state.throttle.request(user_id)
+        {
+            state.hub.lock().send(
+                conn,
+                &ServerMessage::Error {
+                    message: "slow down".into(),
+                },
+            );
+            continue;
         }
         match msg {
             Inbound::Text(text) => match ClientMessage::from_json(&text) {
@@ -943,7 +960,7 @@ pub(crate) async fn run_session(
             Inbound::Binary(bytes) => {
                 // Faster than anyone talks: dropped. A burst after a
                 // stall, as the network hands over what it held, is not.
-                if frames.check().is_ok() && !state.hub.lock().audio(conn, &bytes) {
+                if state.throttle.frame(user_id) && !state.hub.lock().audio(conn, &bytes) {
                     state.rooms.lock().audio(room_conn, &bytes);
                 }
             }

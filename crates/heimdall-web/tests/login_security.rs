@@ -49,6 +49,7 @@ async fn start() -> Site {
     let config = Config {
         domain: "example.org".into(),
         websocket_url: Some(format!("ws://localhost:{port}/ws")),
+        trusted_proxies: vec!["127.0.0.1/32".parse().unwrap()],
         ..Config::default()
     };
     tokio::spawn(serve_with(

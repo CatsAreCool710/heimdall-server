@@ -244,10 +244,8 @@ pub async fn change_password_start(
         return Err(PasswordError::TooMany);
     }
     let name = &account.username;
-    if state.throttle.login_locked(name) {
-        return Err(PasswordError::Problem(capitalize(
-            &AuthError::Locked.to_string(),
-        )));
+    if let Err(e) = state.throttle.login_try(name, addr) {
+        return Err(PasswordError::Problem(capitalize(&e.to_string())));
     }
     let found = state
         .db
@@ -257,7 +255,7 @@ pub async fn change_password_start(
     let record = found.and_then(|f| f.record);
     let credential = crate::db::opaque_credential(name);
     // Counted now, as a login is, and taken back if the password is right.
-    state.throttle.login_failed(name);
+    state.throttle.login_failed(name, addr);
     let invalid = |_| PasswordError::Problem("That password change message is not valid.".into());
     let (server_login, login_response) =
         heimdall_opaque::login_response(&state.auth.key, record.as_deref(), login, &credential)
@@ -319,7 +317,7 @@ pub async fn change_password_finish(
         );
         return Err(PasswordError::WrongCurrent);
     }
-    state.throttle.login_succeeded(name);
+    state.throttle.login_succeeded(name, addr);
     let record = heimdall_opaque::registration_record(upload)
         .map_err(|_| PasswordError::Problem("That password change message is not valid.".into()))?;
     let keep = this.and_then(|t| t.device_token);

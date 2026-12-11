@@ -58,6 +58,7 @@ as here. Everything else is set only here, on the server.
 | `motd` | not set | The message of the day, sent at login: what the server is for, its rules, who runs it. At most 2,000 characters. |
 | `motd_file` | not set | The message of the day read from a file, for a longer one. Set `motd` or `motd_file`, not both. |
 | `restart_seconds` | `10` | How long until the server is back after a restart, in seconds. A server that is stopped tells the apps this; they keep their sessions, wait that long, then connect again by themselves. See [stopping and restarting](operating.md#stopping-and-restarting). |
+| `trusted_proxies` | `[]` | Reverse proxies whose `X-Real-IP` header names the client, as addresses or networks: `["127.0.0.1", "::1"]` for nginx on the same machine, as the sample config has. From any other peer the header is ignored, and the server logs once that it saw one from this machine. Without it behind nginx, every client counts as nginx for rate limits. |
 
 Admins can change the message of the day while the server runs (see
 [announcements and the message of the day](operating.md#announcements-and-the-message-of-the-day));
