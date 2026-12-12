@@ -1,169 +1,226 @@
 # Configuration
 
 The server reads one TOML file, `heimdall.toml`. Only `[server] domain`
-is required; every other key has a default.
+is required. Every other key has a default, given below with each key as
+"(to start with)". The sections are in the order `config init` writes
+them.
 
 ## Which file is read
 
-Every `heimdall-server` command takes `--config PATH` (or `-c PATH`). The
+Every `heimdall-server` command takes `--config PATH`, or `-c PATH`. The
 `HEIMDALL_CONFIG` environment variable does the same. With neither, the
-server reads the default it was built with: `/etc/heimdall/heimdall.toml`
+program reads the file it was built to read: `/etc/heimdall/heimdall.toml`
 for the Arch package and `scripts/install.sh`, and `heimdall.toml` in the
-current folder otherwise. Builders choose that default with the
+current folder for any other build. Builders choose that file with the
 `HEIMDALL_DEFAULT_CONFIG` environment variable at build time.
 
-Relative paths inside the file (the database, the log folder, the QUIC
-certificate and key, the message-of-the-day file) are relative to the
+Relative paths in the file (the database, the log folder, the QUIC
+certificate and key, and the message-of-the-day file) are relative to the
 folder the config file is in.
 
 ## Making and checking it
 
-Write a commented starting file:
+To write a commented file to start from:
 
 ```sh
 heimdall-server config init --domain example.org
 ```
 
-It refuses to replace a file that exists; add `--force` to overwrite it.
+It refuses to replace a file that exists, with "PATH already exists; add
+--force to overwrite it". Add `--force` to overwrite it. It then says
+"Wrote PATH. Edit it, then add an account with: heimdall-server user add
+NAME".
 
-After every edit:
+After every edit, run:
 
 ```sh
 heimdall-server config check
 ```
 
-Unknown keys and bad values are errors, not silently ignored, so a typo is
-caught here rather than at startup. `config check` also shows the settings
-in use: the domain, the listening address, where clients connect, whether
-the web pages are on, the database and whether it is copied before an
-update, the restart estimate, the talk limit, the log level and log
-folder, and the fingerprint of the server's OPAQUE key once it exists.
+Unknown keys and values out of range are errors, not ignored, so a typo is
+caught here instead of when the server starts. The error names the key.
+`config check` then shows the settings in use, one per line:
+
+- **Domain**.
+- **Listening on**: `[server] bind`.
+- **Clients connect to**: `[server] websocket_url`, or "wss:// plus the
+  host that serves the discovery document".
+- **Web pages**: off, on their own address, or "beside the WebSocket".
+  A build without the web pages adds "This build has no web pages,
+  whatever the config says."
+- **Database**, and **Copy before a database update**: yes or no.
+- **Restart estimate told to the apps**, in seconds.
+- **Password logins**: how passwords are checked.
+- **OPAQUE server key**: its fingerprint once it exists. See
+  [what must stay secret](operating.md#what-is-in-the-database-and-what-must-stay-secret).
+- **Talk time limit**, **Log level** and **Log files**.
+
+The talk time limit shown is the config file's. An owner may have set
+another from an app (below).
+
+`config init` and `config check` do not need the server's user, and may be
+run as root.
 
 ## What owners change from the apps
 
-The server's owners change some settings from an app (Admin, Server
-settings): its name, who can sign up, the talk time limit (`[talk]`), the
-history kept (`[history]`), the invite rules (`[invites]`), how
-long announcements are kept (`[announcements]`) and the channel rules
-(`[channels]`). What they set is kept in
-the database and counts instead of this file; until they set one, it is
-as here. Everything else is set only here, on the server.
+The server's owners change some settings from the apps, in **Server
+settings**: the server's name, who can sign up, the talk time limit, the
+history kept per conversation, the invite rules, how long announcements
+are kept, and the channel rules. What an owner sets is kept in the
+database and counts instead of this file. Until an owner sets one, the
+file's value counts, and a change to the file still takes effect. Each is
+marked "Owners can change this from the apps" below.
+
+Everything else (the domain, addresses, certificates, storage, the total
+size of stored history, limits, logging and push) is set only in this
+file, on the server.
+
+If a value kept in the database is out of range, the server logs "a
+server setting in the database is out of bounds" and uses the file's
+values instead, apart from the name and who can sign up.
 
 ## `[server]`
 
-| Key | Default | Meaning |
-|-----|---------|---------|
-| `domain` | none: required | The domain users are addressed under, as in `kim@example.org`. Letters, digits, dots and hyphens, with an optional `:port`; stored in lower case. Choose it once: it is part of every address and every public channel's room. |
-| `bind` | `"127.0.0.1:7373"` | The TCP address for the WebSocket (`/ws`), the discovery document and, unless they have their own address, the web pages. Plain HTTP: keep it on `127.0.0.1` behind nginx. |
-| `websocket_url` | not set | Where clients connect, as published in the discovery document. Needed when the server runs on another host than the domain, such as `"wss://heimdall.example.org/ws"` for users addressed as `kim@example.org`. Must start with `wss://` (or `ws://` for testing). Not set, it is `wss://` plus whichever host the discovery request came to, then `/ws`. |
-| `motd` | not set | The message of the day, sent at login: what the server is for, its rules, who runs it. At most 2,000 characters. |
-| `motd_file` | not set | The message of the day read from a file, for a longer one. Set `motd` or `motd_file`, not both. |
-| `restart_seconds` | `10` | How long until the server is back after a restart, in seconds. A server that is stopped tells the apps this; they keep their sessions, wait that long, then connect again by themselves. See [stopping and restarting](operating.md#stopping-and-restarting). |
-| `trusted_proxies` | `[]` | Reverse proxies whose header names the client (`proxy_header`), as addresses or networks: `["127.0.0.1", "::1"]` for nginx on the same machine, as the sample config has. From any other peer the header is ignored, and the server logs once that it saw one from this machine. Without it behind a proxy, every client counts as the proxy for rate limits. |
-| `proxy_header` | `"x-real-ip"` | The header those proxies name the client in: `"x-real-ip"` (the sample nginx site), `"x-forwarded-for"`, or `"forwarded"` (RFC 7239). Most other proxies send `"x-forwarded-for"`. Only this one is read, since a proxy passes on the others as the client sent them. A list is read from the right: the client is the first address that is not a trusted proxy, so a chain of proxies works when each is in `trusted_proxies`. |
+- `domain` (required, no default): the domain people are addressed under,
+  as in `kim@example.org`. Letters, digits, dots and hyphens, with an
+  optional `:port`, kept in lower case. Choose it once: it is part of
+  every address and every public channel's room.
+- `bind` (`"127.0.0.1:7373"` to start with): the TCP address for the
+  WebSocket (`/ws`), the discovery document and, unless they have their
+  own address, the web pages. It speaks plain HTTP, so keep it on
+  `127.0.0.1` behind nginx.
+- `websocket_url` (not set to start with): where the apps connect, as the
+  discovery document gives it. Set it when the server runs on another
+  host than the domain, such as `"wss://heimdall.example.org/ws"` for
+  people addressed as `kim@example.org`. It must start with `wss://`, or
+  `ws://` for testing. Not set, it is `wss://`, then the host the
+  discovery request came to, then `/ws`.
+- `motd` (not set to start with): the message of the day, sent at login:
+  what the server is for, its rules, who runs it. At most 2,000
+  characters.
+- `motd_file` (not set to start with): the message of the day read from a
+  file, for a longer one. Set `motd` or `motd_file`, not both.
+- `restart_seconds` (`10` to start with): how long until the server is
+  back after it stops, in seconds. The server tells the apps this when it
+  stops; they keep their sessions, wait that long, then connect again by
+  themselves. See [stopping and restarting](operating.md#stopping-and-restarting).
+- `trusted_proxies` (`[]` to start with, none): the reverse proxies whose
+  `proxy_header` names the client, as addresses or networks, such as
+  `["127.0.0.1", "::1"]` for nginx on the same machine. The file
+  `config init` writes has those two. From any other peer the header is
+  ignored. Without it, behind a proxy, every client counts as the proxy
+  for rate limits and logs, and the server logs once that a proxy on this
+  machine sends the header but is not named here.
+- `proxy_header` (`"x-real-ip"` to start with): the header those proxies
+  name the client in: `"x-real-ip"`, as the sample nginx site sends;
+  `"x-forwarded-for"`; or `"forwarded"` (RFC 7239). Only this one header
+  is read, since a proxy passes the others on as the client sent them. A
+  list is read from the right: the client is the first address that is
+  not a trusted proxy, so a chain of proxies works when each one is in
+  `trusted_proxies`.
 
-Admins can change the message of the day while the server runs (see
-[announcements and the message of the day](operating.md#announcements-and-the-message-of-the-day));
-that overrides the config until `heimdall-server motd --reset`.
+Admins can change the message of the day while the server runs. That
+counts instead of `motd` and `motd_file` until `heimdall-server motd
+--reset`. See
+[announcements and the message of the day](operating.md#announcements-and-the-message-of-the-day).
 
 ## `[database]`
 
-| Key | Default | Meaning |
-|-----|---------|---------|
-| `path` | `"heimdall.db"` | The SQLite database file. The Arch package and install script set `"/var/lib/heimdall/heimdall.db"`. |
-| `backup_before_migrate` | `true` | Before a new version of the server changes the database's layout, copy the database to `PATH.before-NUMBER` beside it, keeping the last three copies. See [the copy made before a database update](operating.md#the-copy-made-before-a-database-update). |
+- `path` (`"heimdall.db"` to start with): the SQLite database file. The
+  Arch package and the install script set
+  `"/var/lib/heimdall/heimdall.db"`.
+- `backup_before_migrate` (`true` to start with): before a new version of
+  the server changes the database's layout, copy the database to
+  `PATH.before-NUMBER` beside it, keeping the last three copies. See
+  [the copy made before a database update](operating.md#the-copy-made-before-a-database-update).
 
 ## `[talk]`
 
-| Key | Default | Meaning |
-|-----|---------|---------|
-| `max_seconds` | `60` | The talk time limit: how long one person can talk at a time, in seconds, from 1 to 600. The server stops anyone who talks longer. Channel admins can set a shorter limit for their channel. Once the server's owners set it from an app, what they set counts instead. |
-
-## `[quic]`
-
-QUIC is the apps' first choice. It does not go through nginx; see
-[TLS, nginx and QUIC](tls-and-nginx.md).
-
-| Key | Default | Meaning |
-|-----|---------|---------|
-| `enabled` | `true` | Take QUIC connections. Off, the apps use the WebSocket. |
-| `bind` | `"[::]:7373"` | The UDP address. `[::]` is every address, IPv6 and IPv4; where IPv6 is turned off, IPv4 alone. Open this port in the firewall. |
-| `host` | not set | The host the apps reach QUIC at, when it is not the WebSocket's host. |
-| `cert` | not set | A PEM certificate chain, such as Let's Encrypt's `fullchain.pem`. |
-| `key` | not set | Its PEM private key, such as `privkey.pem`. Set both `cert` and `key`, or neither. |
-
-Without `cert` and `key` the server makes its own certificate on first
-start, keeps it in the database, and publishes its SHA-256 in the
-discovery document for the apps to accept. With them, the apps check the
-certificate like any HTTPS site's, and the server loads renewed files by
-itself within ten minutes. The files must be readable by the `heimdall`
-user. If QUIC cannot start (the port is taken, the files cannot be read),
-the server logs a warning and carries on with the WebSocket alone.
+- `max_seconds` (`60` to start with): the talk time limit, how long one
+  person can talk at a time, in seconds, from 1 to 600. The server stops
+  anyone who talks longer. A channel's admins can set a shorter limit for
+  their channel. Owners can change this from the apps.
 
 ## `[push]`
 
-Push notifications (UnifiedPush / Web Push) for phones that are not
-connected. The phone app that uses them is still to come.
+Push notifications, through UnifiedPush and Web Push, for phones that are
+not connected.
 
-| Key | Default | Meaning |
-|-----|---------|---------|
-| `enabled` | `true` | Send push notifications to devices that asked for them. |
-| `contact` | `https://DOMAIN` | How push services can reach you, sent with each push (RFC 8292): a `mailto:` or `https://` URL. |
+- `enabled` (`true` to start with): send push notifications to devices
+  that asked for them.
+- `contact` (not set to start with, which means `https://` and the
+  domain): how push services can reach you, sent with each push
+  (RFC 8292). A `mailto:` or `https://` URL.
 
 ## `[history]`
 
 The most the server keeps of each conversation's history: text and voice
-messages, encrypted on the devices, which the server stores
-but cannot open. Each limit is reached by count or by age, whichever comes
-first.
+messages, encrypted on the devices, which the server stores but cannot
+open. Each limit is reached by count or by age, whichever comes first.
+Conversations and people can choose to keep less; see
+[stored history](operating.md#stored-history).
 
-| Key | Default | Meaning |
-|-----|---------|---------|
-| `text_days` | `30` | Days a text message is kept. |
-| `text_per_conversation` | `10000` | Text messages kept per conversation. |
-| `voice_hours` | `24` | Hours a voice message is kept. |
-| `voice_per_conversation` | `50` | Voice messages kept per conversation. |
-| `voice_total_mb` | `1024` | Megabytes all stored voice together may take; past it, the oldest voice messages go first. |
-| `text_total_mb` | `1024` | Megabytes all stored text together may take; past it, the oldest messages go first. |
+- `text_days` (`30` to start with): days a text message is kept, at most
+  3,650.
+- `text_per_conversation` (`10000` to start with): text messages kept per
+  conversation, at most 1,000,000.
+- `voice_hours` (`24` to start with): hours a voice message is kept, at
+  most 8,760.
+- `voice_per_conversation` (`50` to start with): voice messages kept per
+  conversation, at most 100,000.
+- `voice_total_mb` (`1024` to start with): megabytes (MiB) all stored
+  voice together may take. Past it, the oldest voice messages are deleted
+  first.
+- `text_total_mb` (`1024` to start with): megabytes (MiB) all stored text
+  together may take. Past it, the oldest text messages are deleted first.
 
-Zero keeps none: a server with `text_days` and `voice_hours` at zero
-stores nothing and is live only. What is kept, and the other levels that
-can keep less, are in [stored history](operating.md#stored-history).
+Zero keeps none: with `text_days` and `voice_hours` at 0, the server
+stores nothing and is live only. Owners can change the first four from
+the apps; the two totals are set only here.
 
 ## `[invites]`
 
-Server invites let someone sign up from the apps even when sign-ups
-are closed or need approval. See [server invites](accounts.md#server-invites).
+Server invites let someone sign up from the apps even when sign-ups are
+closed or need approval. Admins can always create them. See
+[server invites](accounts.md#server-invites). Owners can change these
+from the apps.
 
-| Key | Default | Meaning |
-|-----|---------|---------|
-| `members` | `false` | Let every account, not only admins, create invites, each for one person. Admins can always create them. |
-| `days` | `7` | Days an invite lasts unless its creator says otherwise, from 1 to 365; also the most a member's can last. |
-| `per_member` | `5` | Unused invites one member (not an admin) can have at once, at most 1,000. |
+- `members` (`false` to start with, off): let every account create
+  invites, each for one person.
+- `days` (`7` to start with): days an invite lasts unless its creator
+  says otherwise, from 1 to 365. Also the most a member's invite can last.
+- `per_member` (`5` to start with): unused invites one member, not an
+  admin, can have at once, at most 1,000.
 
 ## `[announcements]`
 
-| Key | Default | Meaning |
-|-----|---------|---------|
-| `keep_days` | `7` | Days an announcement from the admins waits for users who were not logged in, from 1 to 365. |
+- `keep_days` (`7` to start with): days an announcement waits for people
+  who were not logged in, from 1 to 365. Owners can change this from the
+  apps.
 
 ## `[channels]`
 
-Who may make channels, how many and how big, and which everyone joins.
-The server's owners change these from the apps too. "Staff" here are the
-server's moderators, admins and owners (see
-[owners, admins and moderators](accounts.md#owners-admins-and-moderators)).
+Who may create channels, how many and how big, and which channels everyone
+joins. "Staff" here are the server's moderators, admins and owners; see
+[server roles](accounts.md#server-roles). Owners can change these from the
+apps.
 
-| Key | Default | Meaning |
-|-----|---------|---------|
-| `public` | `"everyone"` | Who may make public channels: `"everyone"`, `"staff"` or `"nobody"`. |
-| `private` | `"everyone"` | Who may make invite-only channels, the same way. |
-| `per_account` | `0` | Most channels one account may have made and still have; 0 for no limit, at most 100,000. Staff are not limited. Channels made before this version count for nobody. Every account may also make at most 100 channels in all, staff aside. |
-| `members` | `0` | Most members one channel may have: accounts that opened it in the last 30 days. 0 for no limit, at most 100,000. A member already counted always comes back; staff count like anyone. |
-| `auto_join` | `[]` | Public channels everyone's apps join once, such as `["Lobby"]`, at most 20. None by default. |
+- `public` (`"everyone"` to start with): who may create public channels:
+  `"everyone"`, `"staff"` or `"nobody"`.
+- `private` (`"everyone"` to start with): who may create invite-only
+  channels, with the same choices.
+- `per_account` (`0` to start with, no limit): the most channels one
+  account may have created and still have, at most 100,000. Staff are not
+  limited. Separately, each account other than staff may create at most
+  100 channels in all.
+- `members` (`0` to start with, no limit): the most members one channel
+  may have, at most 100,000. Members are the accounts that opened the
+  channel in the last 30 days. Staff count like anyone else.
+- `auto_join` (`[]` to start with, none): public channels everyone's apps
+  join once, such as `["Lobby"]`, at most 20.
 
-Public channel names can also be blocked, by admins from the apps; see
-[owners, admins and moderators](accounts.md#owners-admins-and-moderators).
+Admins can also block public channel names from the apps; see
+[server roles](accounts.md#server-roles).
 
 ```toml
 [channels]
@@ -178,57 +235,107 @@ auto_join = ["Lobby"]
 
 The web pages: sign-up, log-in, the account and admin pages, and the
 OAuth endpoints apps use to log in through the browser. See
-[Web pages and OAuth](web-pages-and-oauth.md).
+[Web pages and logging in through the browser](web-pages-and-oauth.md).
 
-| Key | Default | Meaning |
-|-----|---------|---------|
-| `enabled` | `true` | Serve them. Off, their addresses are not found, accounts are made from the apps or with `heimdall-server user add`, and apps cannot log in through the browser. |
-| `bind` | not set | Serve them on a TCP address of their own, such as `"127.0.0.1:7374"`, instead of beside the WebSocket on `server.bind`. It cannot be the same as `server.bind`. `/ws` and `/.well-known/heimdall` stay on `server.bind`. |
+- `enabled` (`true` to start with): serve them. Off, their addresses are
+  not found, accounts are made from the apps or with `heimdall-server user
+  add`, and apps cannot log in through the browser.
+- `bind` (not set to start with): serve them on a TCP address of their
+  own, such as `"127.0.0.1:7374"`, instead of beside the WebSocket on
+  `[server] bind`. It cannot be the same address as `[server] bind`.
+  `/ws` and `/.well-known/heimdall` stay on `[server] bind`.
 
-A server built without the web pages ignores this section.
+A server built without the web pages ignores this section. If the file
+turns them on with `enabled = true`, it logs "the config turns the web
+pages on, but this build of the server has none: they are off".
 
 ## `[logging]`
 
-| Key | Default | Meaning |
-|-----|---------|---------|
-| `level` | `"info"` | A level (`error`, `warn`, `info`, `debug`, `trace`) or a filter such as `"info,heimdall_server=debug"`. The `RUST_LOG` environment variable overrides it. `systemctl reload heimdall` reads it again without a restart. |
-| `directory` | not set | Also write logs to a file per day in this folder, keeping the last 14, and a crash file there if the server panics. Logs always go to standard error too, which systemd sends to the journal. The service may write only to `/var/log/heimdall` and `/var/lib/heimdall`. |
-| `format` | `"text"` | `"text"` or `"json"`. |
-| `addresses` | `"failures"` | Which lines carry the client's IP address: `"all"` (logins, sign-ups and failures), `"failures"` (failed logins only, for tools such as fail2ban) or `"none"`. |
+- `level` (`"info"` to start with): a level (`error`, `warn`, `info`,
+  `debug` or `trace`) or a filter such as `"info,heimdall_server=debug"`.
+  The `RUST_LOG` environment variable overrides it. `systemctl reload
+  heimdall` reads it again without a restart. See [logs](operating.md#logs)
+  for what each level holds.
+- `directory` (not set to start with): also write logs to a file per day
+  in this folder, keeping the last 14, and a crash file there if the
+  server panics. Logs always go to standard error too, which systemd sends
+  to the journal. Under the service, use `/var/log/heimdall`.
+- `format` (`"text"` to start with): `"text"` or `"json"`.
+- `addresses` (`"failures"` to start with): which lines carry the client's
+  IP address: `"all"` (logins, sign-ups and failed logins), `"failures"`
+  (failed logins only, for tools that ban addresses) or `"none"`. Logging
+  every address is off to start with.
 
-See [logs](operating.md#logs) for what is logged.
+## `[quic]`
+
+QUIC over UDP is what the apps try first. It does not go through nginx;
+see [TLS and the reverse proxy](tls-and-nginx.md).
+
+- `enabled` (`true` to start with): take QUIC connections. Off, the apps
+  use the WebSocket.
+- `bind` (`"[::]:7373"` to start with): the UDP address. `[::]` is every
+  address, IPv6 and IPv4; where IPv6 is turned off, the server logs
+  "cannot listen on UDP ..., so IPv4 only" and uses `0.0.0.0`. Open this
+  port in the firewall.
+- `host` (not set to start with): the host the apps reach QUIC at, when
+  it is not the WebSocket's host.
+- `cert` (not set to start with): a PEM certificate chain, such as Let's
+  Encrypt's `fullchain.pem`.
+- `key` (not set to start with): its PEM private key, such as
+  `privkey.pem`. Set both `cert` and `key`, or neither.
+
+Without `cert` and `key`, the server makes its own certificate the first
+time it starts, keeps it in the database, and publishes its SHA-256 in the
+discovery document for the apps to accept. With them, the apps check the
+certificate as a browser does, and the server loads renewed files by
+itself within ten minutes. The files must be readable by the `heimdall`
+user. If QUIC cannot start, because the port is taken or the files cannot
+be read, the server logs "QUIC is off, clients will use the WebSocket"
+with the reason, and runs with the WebSocket alone.
 
 ## `[limits]`
 
 What depends on the server's size. The defaults suit a few thousand
-people on a small machine; see [large servers](operating.md#large-servers)
-before raising them.
+people on a small machine. Read [large servers](operating.md#large-servers)
+before raising them. Each must be at least 1. In the file `config init`
+writes, these lines are commented out.
 
-| Key | Default | Allowed | Meaning |
-|-----|---------|---------|---------|
-| `connections_per_account` | `20` | 1 to 1,000 | Connections one account may have at once: its devices and apps. |
-| `rooms_per_connection` | `500` | 1 to 100,000 | Conversations one connection may have open at once. |
-| `send_queue_mb` | `8` | 1 to 1,024 | Megabytes that may wait to go out to one slow client before it is disconnected. No more than `total_send_queue_mb`. |
-| `total_send_queue_mb` | `256` | 1 to 1,048,576 | Megabytes that may wait to go out to all clients together. Keep it well under the service's `MemoryMax`. |
-| `database_connections` | `8` | 1 to 256 | Database connections. SQLite writes one at a time; reads go in parallel. |
-| `quic_waiting` | `256` | 1 to 1,048,576 | QUIC connections that have not logged in yet, from everywhere together. |
-| `quic_waiting_per_address` | `16` | 1 to 1,048,576 | The same, from one address (an IPv6 /64 counts as one). |
-| `pushes_at_once` | `32` | 1 to 100,000 | Push notifications being sent at once. |
-| `pushes_per_second_per_service` | `10` | 1 to 1,000,000 | Push notifications a second to one push service host, after a burst of `push_burst`. |
-| `push_burst` | `100` | 1 to 1,000,000 | The burst allowed before that rate applies. |
+- `connections_per_account` (`20` to start with, at most 1,000):
+  connections one account may have at once, its devices and apps.
+- `rooms_per_connection` (`500` to start with, at most 100,000):
+  conversations one connection may have open at once.
+- `send_queue_mb` (`8` to start with, at most 1,024): megabytes (MiB) that
+  may wait to go out to one slow client before it is disconnected. No more
+  than `total_send_queue_mb`.
+- `total_send_queue_mb` (`256` to start with, at most 1,048,576): megabytes
+  (MiB) that may wait to go out to all clients together. Keep it well
+  under the service's `MemoryMax`.
+- `database_connections` (`8` to start with, at most 256): database
+  connections. SQLite writes one at a time, and reads go in parallel.
+- `quic_waiting` (`256` to start with, at most 1,048,576): QUIC
+  connections that have not logged in yet, from everywhere together.
+- `quic_waiting_per_address` (`16` to start with, at most 1,048,576): the
+  same, from one address. An IPv6 /64 counts as one address.
+- `pushes_at_once` (`32` to start with, at most 100,000): push
+  notifications being sent at once.
+- `pushes_per_second_per_service` (`10` to start with, at most
+  1,000,000): push notifications a second to one push service host, after
+  a burst of `push_burst`.
+- `push_burst` (`100` to start with, at most 1,000,000): the burst allowed
+  before that rate applies.
 
 ## Environment variables
 
-| Variable | Effect |
-|----------|--------|
-| `HEIMDALL_CONFIG` | The config file, as `--config`. |
-| `RUST_LOG` | The log filter, overriding `[logging] level`. |
-| `HEIMDALL_ALLOW_ROOT` | Set to `1` to let the server and its commands run as root, for containers. |
-| `HEIMDALL_DEFAULT_CONFIG` | At build time only: the config file read when none is named. |
+- `HEIMDALL_CONFIG`: the config file, as `--config`.
+- `RUST_LOG`: the log filter, overriding `[logging] level`.
+- `HEIMDALL_ALLOW_ROOT`: set to `1` to let the server and its commands run
+  as root, for containers with no other user. Off to start with.
+- `HEIMDALL_DEFAULT_CONFIG`: at build time only, the config file read
+  when none is named.
 
 ## A complete example
 
-Users addressed as `kim@example.org`, the server on
+People addressed as `kim@example.org`, the server on
 `heimdall.example.org`, with a Let's Encrypt certificate for QUIC:
 
 ```toml
@@ -237,18 +344,16 @@ domain = "example.org"
 bind = "127.0.0.1:7373"
 websocket_url = "wss://heimdall.example.org/ws"
 motd = "Welcome to example.org. Be kind."
+restart_seconds = 10
+trusted_proxies = ["127.0.0.1", "::1"]
+proxy_header = "x-real-ip"
 
 [database]
 path = "/var/lib/heimdall/heimdall.db"
+backup_before_migrate = true
 
 [talk]
 max_seconds = 60
-
-[quic]
-enabled = true
-bind = "[::]:7373"
-cert = "/etc/heimdall/tls/fullchain.pem"
-key = "/etc/heimdall/tls/privkey.pem"
 
 [push]
 enabled = true
@@ -270,11 +375,25 @@ per_member = 5
 [announcements]
 keep_days = 7
 
+[channels]
+public = "everyone"
+private = "everyone"
+per_account = 0
+members = 0
+auto_join = []
+
 [web]
 enabled = true
 
 [logging]
 level = "info"
+directory = "/var/log/heimdall"
 format = "text"
 addresses = "failures"
+
+[quic]
+enabled = true
+bind = "[::]:7373"
+cert = "/etc/heimdall/tls/fullchain.pem"
+key = "/etc/heimdall/tls/privkey.pem"
 ```
