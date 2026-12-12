@@ -216,10 +216,16 @@ fn describe_channels(before: &ChannelRules, after: &ChannelRules) -> Vec<String>
             limit_words(after.private_per_account)
         ));
     }
-    if before.members != after.members {
+    if before.private_members != after.private_members {
         said.push(format!(
-            "Members per channel: {}.",
-            limit_words(after.members)
+            "Members per invite-only channel: {}.",
+            limit_words(after.private_members)
+        ));
+    }
+    if before.public_members != after.public_members {
+        said.push(format!(
+            "Members per public channel: {}.",
+            limit_words(after.public_members)
         ));
     }
     if before.auto_join != after.auto_join {
@@ -279,7 +285,8 @@ mod tests {
         let change = SettingsChange {
             public_channels: Some(ChannelMakers::Everyone),
             private_channels_per_account: Some(3),
-            members_per_channel: Some(50),
+            private_members_per_channel: Some(50),
+            public_members_per_channel: Some(0),
             auto_join: Some(vec!["Lobby".into()]),
             ..Default::default()
         };
@@ -295,7 +302,14 @@ mod tests {
             said.contains("Invite-only channels per account: 3."),
             "{said}"
         );
-        assert!(said.contains("Members per channel: 50."), "{said}");
+        assert!(
+            said.contains("Members per invite-only channel: 50."),
+            "{said}"
+        );
+        assert!(
+            said.contains("Members per public channel: no limit."),
+            "{said}"
+        );
         assert!(
             said.contains("Everyone joins these channels once: Lobby."),
             "{said}"

@@ -1130,6 +1130,54 @@ struct AdminForm {
     mode: String,
     #[serde(default)]
     text: String,
+    /// The channel a form is about, by its room.
+    #[serde(default)]
+    room: String,
+    #[serde(default)]
+    amount: String,
+}
+
+/// The most members a channel can have, as the form gives it: a number,
+/// 0 for no limit, or nothing for the server's number.
+fn members_most(typed: &str) -> Result<Option<u32>, String> {
+    let typed = typed.trim();
+    match typed.parse::<u32>() {
+        _ if typed.is_empty() => Ok(None),
+        Ok(most) if most <= heimdall_proto::MOST_CHANNEL_LIMIT => Ok(Some(most)),
+        _ => Err(
+            "Give a number of members, 0 for no limit, or leave the field empty for the server's number."
+                .into(),
+        ),
+    }
+}
+
+/// A channel as the form to set its members lists it: its address or,
+/// for an invite-only one, when it was made and by whom, then how many
+/// members it has and can have. `server` is the server's number for a
+/// channel of its kind.
+fn channel_line(c: &heimdall_proto::ServerChannel, domain: &str, server: u32) -> String {
+    let what = match &c.name {
+        Some(name) => heimdall_proto::channel_address(name, domain),
+        None if c.owners.is_empty() => {
+            format!("Invite-only channel made {}", when(c.created_at))
+        }
+        None => format!(
+            "Invite-only channel made {} by {}",
+            when(c.created_at),
+            c.owners.join(", ")
+        ),
+    };
+    let members = match c.members {
+        1 => "1 member".to_string(),
+        n => format!("{n} members"),
+    };
+    let most = match (c.members_most, server) {
+        (Some(0), _) => "no limit, set for this channel".to_string(),
+        (Some(own), _) => format!("at most {own}, set for this channel"),
+        (None, 0) => "no limit".to_string(),
+        (None, server) => format!("at most {server}"),
+    };
+    format!("{what}: {members}, {most}")
 }
 
 async fn admin_action(
@@ -1166,6 +1214,13 @@ async fn admin_action(
         "disable" => AdminRequest::Disable { name },
         "enable" => AdminRequest::Enable { name },
         "announce" => AdminRequest::Announce { text: form.text },
+        "channel_members" => match members_most(&form.amount) {
+            Ok(most) => AdminRequest::SetChannelMembers {
+                room: form.room,
+                most,
+            },
+            Err(problem) => return admin_view(&state, &s, Flash::Problem(problem)).await,
+        },
         "motd" => AdminRequest::SetMotd {
             motd: Some(form.text).filter(|t| !t.trim().is_empty()),
         },
@@ -1190,15 +1245,23 @@ async fn admin_action(
 }
 
 async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
-    let (mode, pending, accounts, bots, motd) = match tokio::try_join!(
+    let (mode, pending, accounts, bots, motd, channels) = match tokio::try_join!(
         state.db().signup_mode(),
         state.db().pending_signups(),
         state.db().account_list(),
         state.db().pending_bots(),
-        state.current_motd()
+        state.current_motd(),
+        // How many are in each right now is not shown here.
+        state.db().server_channels(|_| 0)
     ) {
         Ok(all) => all,
         Err(e) => return internal(e),
+    };
+    let rules = state.settings().channels;
+    let limit_words = |most: u32| match most {
+        0 => "any number of members".to_string(),
+        1 => "1 member".to_string(),
+        n => format!("{n} members"),
     };
     let action_form = |action: &'static str, name: &str, label: String, class: &'static str| {
         html! {
@@ -1318,6 +1381,33 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
             }
 
             section class="card" {
+                h2 { "Members per channel" }
+                p { "A channel's members are the accounts that opened it in the last " (heimdall_proto::ACTIVE_MEMBER_DAYS) " days, from this server or another. An invite-only channel can have " (limit_words(rules.private_members)) " and a public channel " (limit_words(rules.public_members)) ", unless you give a channel its own number here. Those who are members already stay." }
+                @if channels.is_empty() {
+                    p { "This server has no channels." }
+                } @else {
+                    form method="post" action="/admin" {
+                        (csrf_field(s))
+                        input type="hidden" name="action" value="channel_members";
+                        div class="field" {
+                            label for="members-room" { "Channel" }
+                            select id="members-room" name="room" required {
+                                @for c in &channels {
+                                    option value=(c.room) { (channel_line(c, &state.config().domain, rules.members(c.name.is_none()))) }
+                                }
+                            }
+                        }
+                        div class="field" {
+                            label for="members-amount" { "Most members this channel can have" }
+                            p class="hint" id="members-hint" { "0 is no limit. Leave it empty to follow the server's number for its kind." }
+                            input type="number" id="members-amount" name="amount" min="0" max=(heimdall_proto::MOST_CHANNEL_LIMIT) aria-describedby="members-hint";
+                        }
+                        button type="submit" { "Set the most members" }
+                    }
+                }
+            }
+
+            section class="card" {
                 h2 { "Accounts (" (accounts.len()) ")" }
                 ul class="rows" {
                     @for a in &accounts {
@@ -1356,6 +1446,44 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_channels_members_are_a_number_or_left_empty() {
+        assert_eq!(members_most(" 40 "), Ok(Some(40)));
+        assert_eq!(members_most("0"), Ok(Some(0)));
+        assert_eq!(members_most(""), Ok(None));
+        for bad in ["-1", "many", "1.5", "100001"] {
+            assert!(members_most(bad).is_err(), "{bad}");
+        }
+        let mut channel = heimdall_proto::ServerChannel {
+            room: "r".into(),
+            name: Some("General".into()),
+            created_at: 0,
+            owners: vec!["kim@example.org".into()],
+            members: 12,
+            members_most: None,
+            online: 0,
+            removed: Vec::new(),
+            suspended: false,
+        };
+        assert_eq!(
+            channel_line(&channel, "example.org", 1000),
+            "#General@example.org: 12 members, at most 1000"
+        );
+        channel.name = None;
+        channel.members = 1;
+        channel.members_most = Some(40);
+        assert_eq!(
+            channel_line(&channel, "example.org", 100),
+            "Invite-only channel made 1970-01-01 00:00 UTC by kim@example.org: 1 member, at most 40, set for this channel"
+        );
+        channel.members_most = Some(0);
+        assert!(
+            channel_line(&channel, "example.org", 100).ends_with("no limit, set for this channel")
+        );
+        channel.members_most = None;
+        assert!(channel_line(&channel, "example.org", 0).ends_with("1 member, no limit"));
+    }
 
     #[test]
     fn dates() {

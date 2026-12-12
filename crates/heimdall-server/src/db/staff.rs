@@ -102,6 +102,34 @@ impl Db {
         .await?)
     }
 
+    /// The channel's own number of members it may have, if an admin gave
+    /// it one: 0 is no limit, and none follows the server's number for
+    /// its kind.
+    pub async fn channel_members_most(&self, room: &str) -> anyhow::Result<Option<u32>> {
+        let own: Option<Option<i64>> =
+            sqlx::query_scalar("SELECT members_most FROM channels WHERE room_id = ?")
+                .bind(room)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(own.flatten().map(|n| u32::try_from(n).unwrap_or(u32::MAX)))
+    }
+
+    /// Gives the channel in `room` its own number of members, or with
+    /// none puts it back on the server's. False if there is no such
+    /// channel.
+    pub async fn set_channel_members_most(
+        &self,
+        room: &str,
+        most: Option<u32>,
+    ) -> anyhow::Result<bool> {
+        let done = sqlx::query("UPDATE channels SET members_most = ? WHERE room_id = ?")
+            .bind(most.map(i64::from))
+            .bind(room)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
     /// How many accounts opened channel `room` in the last
     /// [`ACTIVE_MEMBER_DAYS`] days, and whether `user_id` is one of them.
     pub async fn member_status(&self, room: &str, user_id: i64) -> anyhow::Result<(u32, bool)> {
@@ -263,7 +291,7 @@ impl Db {
         online: impl Fn(&str) -> u32,
     ) -> anyhow::Result<Vec<ServerChannel>> {
         let rows = sqlx::query(
-            "SELECT c.room_id, c.name, c.created_at, c.state, c.suspended_at,
+            "SELECT c.room_id, c.name, c.created_at, c.state, c.suspended_at, c.members_most,
                     (SELECT COUNT(*) FROM channel_members m
                       WHERE m.room = c.room_id AND m.last_open >= ?) AS members
                FROM channels c WHERE c.room_id IS NOT NULL ORDER BY c.name IS NULL, c.name, c.created_at",
@@ -312,6 +340,9 @@ impl Db {
                     created_at: r.get("created_at"),
                     owners,
                     members: u32::try_from(r.get::<i64, _>("members")).unwrap_or(u32::MAX),
+                    members_most: r
+                        .get::<Option<i64>, _>("members_most")
+                        .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
                     removed,
                     suspended: r.get::<i64, _>("suspended_at") != 0,
                     room,

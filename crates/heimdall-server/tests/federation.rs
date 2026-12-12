@@ -5529,3 +5529,89 @@ async fn an_account_of_another_server_uses_none_of_this_servers_channels() {
     assert_eq!(limits(&mut sam).await.used, 2);
     assert_eq!(limits(&mut kim).await.used, 1);
 }
+
+/// The server that hosts a channel holds it to its own number of
+/// members, counting those of other servers, whatever number the
+/// servers they come from have.
+#[tokio::test]
+async fn the_hosting_server_counts_members_of_every_server() {
+    use heimdall_proto::{AdminRequest, SettingsChange};
+    let all = servers(&[ORG, NET], |_, _| {}).await;
+    // Two members to a public channel on example.org, one on
+    // example.net.
+    for (server, most) in [(&all[0], 2), (&all[1], 1)] {
+        server.db.set_owner("Ana", true).await.unwrap();
+        let mut owner = Person::login(server, "Ana", "owner-device").await;
+        owner
+            .send(ClientMessage::Admin(AdminRequest::SetSettings {
+                change: SettingsChange {
+                    public_members_per_channel: Some(most),
+                    ..Default::default()
+                },
+            }))
+            .await;
+        owner
+            .wait(|m| matches!(m, ServerMessage::AdminState { .. }).then_some(()))
+            .await;
+    }
+    let mut kim = Person::login(&all[0], "Kim", "kim-device").await;
+    let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
+    let key = RoomKey::for_channel("Lobby", ORG);
+    let room = key.id();
+    kim.ask(RoomRequest::ChannelCreate {
+        name: "Lobby".into(),
+        roster: None,
+        rules: None,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::Channel { created: true, .. }).then_some(()))
+        .await;
+    kim.open(&key, None).await;
+    kim.ask(RoomRequest::Create {
+        room: room.clone(),
+        group_info: b"info 0".to_vec(),
+        closable: false,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
+        .await;
+    // Sam comes in from example.net, whose own number of one does not
+    // count here, and is the second member.
+    sam.open(&key, Some(ORG)).await;
+    async fn full(person: &mut Person, key: &RoomKey, hub: Option<&str>) -> u32 {
+        person.ask_open(key, hub).await;
+        person
+            .find(|e| match e {
+                RoomEvent::ChannelFull { room, members } => {
+                    assert_eq!(room, key.id());
+                    Some(members)
+                }
+                _ => None,
+            })
+            .await
+    }
+    // A third is told the channel is full: one of the hosting server's
+    // own accounts, and one from the other server, through its server.
+    let mut here = Person::login(&all[0], "Sam", "here-device").await;
+    assert_eq!(full(&mut here, &key, None).await, 2);
+    let mut there = Person::login(&all[1], "Kim", "there-device").await;
+    assert_eq!(full(&mut there, &key, Some(ORG)).await, 2);
+    // It can ask again: nothing of the refused opening is kept.
+    assert_eq!(full(&mut there, &key, Some(ORG)).await, 2);
+    // Sam is a member, and comes back after leaving.
+    sam.ask(RoomRequest::Leave { room: room.clone() }).await;
+    sam.open(&key, Some(ORG)).await;
+    // The hosting server's admin gives the channel room for one more.
+    let mut owner = Person::login(&all[0], "Ana", "owner-device-2").await;
+    owner
+        .send(ClientMessage::Admin(AdminRequest::SetChannelMembers {
+            room: room.clone(),
+            most: Some(3),
+        }))
+        .await;
+    owner
+        .wait(|m| matches!(m, ServerMessage::AdminState { .. }).then_some(()))
+        .await;
+    there.open(&key, Some(ORG)).await;
+    assert_eq!(full(&mut here, &key, None).await, 3);
+}

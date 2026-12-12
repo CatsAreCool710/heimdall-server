@@ -52,6 +52,8 @@ the server's own user, `sudo -u heimdall heimdall-server ...`; see
   [blocking an account from one channel](#blocking-an-account-from-one-channel).
 - `channel suspend NAME` and `channel unsuspend NAME`: see
   [suspending a channel](#suspending-a-channel).
+- `channel max-members NAME N` and `channel max-members NAME default`:
+  see [a channel's own member limit](#a-channels-own-member-limit).
 - `channel servers NAME`, `channel allow-server NAME DOMAIN`,
   `channel remove-server NAME DOMAIN` and `channel any-server NAME`:
   see [which servers a channel takes people from](#which-servers-a-channel-takes-people-from).
@@ -565,6 +567,31 @@ looks like kim@example.org."
 `channel delete` needs a name, so it cannot delete an invite-only
 channel; the server's moderators can, from the apps. `channel reset-room`
 and `room purge` work on one by room id.
+
+### A channel's own member limit
+
+A channel can have as many members as `[channels] private_members` says
+for an invite-only channel, 100 to start with, and `[channels]
+public_members` for a public one, 1,000 to start with. You can give one
+channel its own number, larger or smaller.
+
+- `channel max-members NAME N` sets it: "General can have 40 members."
+  `N` is at most 100,000. `0` is no limit: "General can have any number
+  of members."
+- `channel max-members NAME default` puts the channel back on the
+  server's number for its kind: "General can have as many members as the
+  server allows a channel of its kind."
+
+`NAME` is a public channel's name, or an invite-only channel's room id,
+which `channel list --rooms` shows. For an invite-only channel the
+answers start with "That invite-only channel" in place of a name. The
+number stays with the channel when its owner moves it, makes it public
+or makes it invite-only. Those who are members already stay, whatever the
+number: a lower number only keeps new members out. Each change is in
+`audit list`, as "operator set how many members there can be in
+#General@example.org: 40." Admins and owners can do the same under
+**Members per channel** on the `/admin` web page. There is no command
+that shows who a channel's members are.
 
 ### Suspending a channel
 

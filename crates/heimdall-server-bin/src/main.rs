@@ -369,6 +369,17 @@ enum ChannelCommand {
     },
     /// Lift a channel's suspension.
     Unsuspend { name: String },
+    /// Give one channel its own number of members it may have, in place
+    /// of `[channels] private_members` or `public_members`. NAME is a
+    /// public channel's name, or an invite-only channel's room id. N is
+    /// a number, with 0 for no limit, or `default` to follow the
+    /// server's number again.
+    MaxMembers {
+        name: String,
+        /// A number, or `default`.
+        #[arg(value_name = "N", value_parser = pool_size)]
+        most: PoolSize,
+    },
     /// Block an account from one channel: it is put out and cannot open
     /// the channel until you unblock it. NAME is a public channel's
     /// name, or an invite-only channel's room id. ACCOUNT is the name of
@@ -1425,6 +1436,14 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
                 .map_err(anyhow::Error::msg)?;
             println!("{}", plain(&done));
         }
+        ChannelCommand::MaxMembers { name, most } => {
+            let room = any_channel(db, &name, domain).await?;
+            let by = heimdall_server::actions::By::operator(domain);
+            let done = heimdall_server::actions::set_channel_members(db, by, &room, most.0)
+                .await?
+                .map_err(anyhow::Error::msg)?;
+            println!("{done}");
+        }
         ChannelCommand::Unsuspend { name } => {
             let room = any_channel(db, &name, domain).await?;
             let by = heimdall_server::actions::By::operator(domain);
@@ -1568,8 +1587,8 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
     Ok(())
 }
 
-/// How many invite-only channels an account may have: a number, or none
-/// for the server's own number.
+/// How many invite-only channels an account may have, or how many
+/// members a channel: a number, or none for the server's own number.
 #[derive(Debug, Clone, Copy)]
 struct PoolSize(Option<u32>);
 

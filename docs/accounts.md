@@ -176,6 +176,8 @@ Admins also look after accounts:
 - Suspend an account for a time, and end a suspension early.
 - Give one account its own number of invite-only channels it may have
   created and still have, in place of the server's number.
+- Give one channel its own number of members it may have, in place of
+  the server's number for its kind, on the `/admin` web page.
 - Block public channel names, so nobody can create a channel with that
   name, however it is written. A channel that has the name already stays
   until it is deleted.

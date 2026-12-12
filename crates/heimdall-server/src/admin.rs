@@ -235,6 +235,11 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
         AdminRequest::Unrestrict { name } => crate::actions::unrestrict(db, by(), &name)
             .await
             .map_err(internal)??,
+        AdminRequest::SetChannelMembers { room, most } => {
+            crate::actions::set_channel_members(db, by(), &room, most)
+                .await
+                .map_err(internal)??
+        }
         AdminRequest::SetPrivateChannels { name, most } => {
             crate::actions::set_private_channels(db, by(), &name, most)
                 .await

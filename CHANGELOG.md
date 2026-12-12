@@ -6,12 +6,15 @@ What changed in each release of the Heimdall server. Each version starts with Br
 
 ### Breaking changes
 
+- `[channels] members` is no longer a setting. The server does not start with a configuration that names it, and says: "channels.members is no longer a setting. Use channels.private_members for invite-only channels and channels.public_members for public channels, and delete the members line".
 - A channel's address is now written `#Name@domain`, as in `#General@example.org`. `channel list`, `channel list --rooms`, reports and the record of what the staff did show public channels that way. An app that asks for a channel on another server as `General@example.net`, without the `#`, is refused with "A channel's address starts with #. If you mean the channel, type #General@example.net." Account names and channel names can no longer start with `#`.
 - The server needs apps of the same release. Before version 1.0, the protocol changes between releases while its version on the wire stays 1, so older apps may be refused, or work only in part.
 - A channel's staff on another server sign the deletion of someone's item for that item, by its hash. A server from before this refuses such a deletion from a newer app, and this server refuses one from an older app.
 
 ### Upgrading
 
+- Before you start the new server, open its configuration file and look under `[channels]` for a `members` line. The file that `heimdall-server config init` wrote has one, `members = 0`, so most servers do. Delete the line, and add `private_members` and `public_members` if you want numbers other than 100 and 1,000; use 0 for no limit, which is what `members = 0` meant. `members` under `[invites]` is another setting: leave it.
+- Channels now have a member limit where they had none: 100 for an invite-only channel and 1,000 for a public one. A channel that already has more keeps its members, and takes no new ones until it has fewer or you raise its number. If an owner had set **Most members per channel** from an app, that number is not carried over: set the two new numbers.
 - `[channels] public` now starts at `"staff"`: on a server whose configuration does not name it, only the staff (Owners, Admins and Moderators) create public channels, where everyone could before. A configuration file that names `public` keeps what it says. The file that `heimdall-server config init` wrote before this change names it, as `public = "everyone"`, so such a server keeps letting everyone create public channels until you change the line. A file that has no `[channels]` section, or no `public` line in it, now means `"staff"`: add `public = "everyone"` to keep the old behavior. If an owner already chose who creates public channels from an app, that choice is kept.
 - `[channels] per_account` now counts public channels only. Invite-only channels have their own limit, `private_per_account`, which starts at 25. An account that already has more than 25 invite-only channels keeps them and creates no more until it has fewer than 25, or until an admin gives it its own number with `user channels NAME N`. Set `private_per_account = 0` for no limit.
 - Scripts that read the output of `channel list` now get `#Name@domain` on each line where they got the bare name. The `channel` commands still take the bare name. They also take `'#Name'` and `'#Name@domain'`; put those in quotes, because most shells read `#` as the start of a comment. Reports made before this change keep the channel as it was written then.
@@ -25,6 +28,8 @@ What changed in each release of the Heimdall server. Each version starts with Br
 
 ### Added
 
+- Separate member limits: `[channels] private_members`, 100 to start with, for invite-only channels, and `[channels] public_members`, 1,000 to start with, for public ones. Owners can change both from the apps. Accounts of other servers count as members of a channel this server hosts.
+- A channel's own member limit: `heimdall-server channel max-members NAME N`, `channel max-members NAME default`, and **Members per channel** on the `/admin` web page give one channel its own number in place of the server's. Each change is recorded.
 - A pool of invite-only channels for each account: `[channels] private_per_account`, 25 to start with, is the most invite-only channels one account may have created and still have. Public channels are counted apart, staff are not limited, and deleting a channel frees its slot. Owners can change the number from the apps. Admins give one account its own number with `heimdall-server user channels NAME N`, or `user channels NAME default` for the server's number again, and with **Invite-only channels NAME can have** on the account's web page. Apps can ask the server how many channels of each kind an account has and may have.
 - Where a command, the apps or the web pages take an account, a whole address may have `@` in front, as in `@kim@example.net`. A channel's address where an account is asked for, and an account's where a channel is asked for, are refused with a message that says what to type.
 - Withdrawing a report across servers, with federation on: when a reporter takes back a report that your staff passed on to another server, your server tells that server, which deletes what its copy held. Your server tries again every 5 minutes until that server answers. A report that another server passed on to yours is withdrawn here in the same way, unless your staff resolved it already. Before, the copy stayed on the other server.
@@ -71,6 +76,7 @@ What changed in each release of the Heimdall server. Each version starts with Br
 
 ### Changed
 
+- A channel that is full now tells the app how many members it has, so the app can say "General is full: it has 100 members, the most this server allows." in place of "This channel is full."
 - New servers start with `[channels] public = "staff"`: only the staff create public channels until an owner opens that to everyone, in the configuration or from an app. `heimdall-server config init` writes `public = "staff"`.
 - Making an invite-only channel public, or a public channel invite-only, now follows `[channels] public` and `[channels] private`, and counts the channel with its new kind for the account that created it. Before, a channel owner who could not create a public channel could create an invite-only one and make it public.
 - The message at the limit of channels per account now reads "You have 5 public channels, the most this server allows one account. Deleting one frees a slot.", and says "invite-only" for the other kind.

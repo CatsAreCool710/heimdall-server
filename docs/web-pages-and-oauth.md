@@ -87,6 +87,14 @@ admins and owners) or **Log in** and **Sign up**.
     and **Reject**, each followed by the name.
   - **Bot requests**: each request, with what the bot does and who runs
     it, and **Approve NAME as a bot** and **Reject NAME as a bot**.
+  - **Members per channel**: the server's numbers, then one form.
+    **Channel** lists every channel with how many members it has and can
+    have, as in "#General@example.org: 12 members, at most 1000". An
+    invite-only channel is listed by when it was created and its owners,
+    since the server does not know its name. **Most members this channel
+    can have** takes a number, with 0 for no limit; leave it empty to
+    follow the server's number for its kind. Then **Set the most
+    members**.
   - **Accounts**: each account with its role, whether it is disabled,
     suspended and until when, or kept out of public channels, then
     **Disable** or **Enable** followed by the name (not for your own

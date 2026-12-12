@@ -268,6 +268,48 @@ fn admin_commands() {
     );
     assert!(!ok(&config, &["channel", "list", "--rooms"], None).contains("suspended"));
 
+    // One channel's own number of members: a number, no limit, or the
+    // server's number again, by its name, its address or its room id.
+    assert!(
+        ok(&config, &["channel", "max-members", "Hiking", "40"], None)
+            .contains("Hiking can have 40 members.")
+    );
+    assert!(
+        ok(&config, &["channel", "max-members", "#hiking", "0"], None)
+            .contains("Hiking can have any number of members.")
+    );
+    assert!(
+        ok(&config, &["channel", "max-members", &room, "default"], None).contains(
+            "Hiking can have as many members as the server allows a channel of its kind."
+        )
+    );
+    assert!(
+        fails(&config, &["channel", "max-members", "Hiking", "many"])
+            .contains("Give a number, 0 for no limit, or default for the server's number.")
+    );
+    assert!(
+        fails(&config, &["channel", "max-members", "Hiking", "100001"]).contains("at most 100000")
+    );
+    assert!(
+        fails(&config, &["channel", "max-members", "Nothing", "5"]).contains("No channel named")
+    );
+    let record = ok(&config, &["audit", "list"], None);
+    for detail in ["40", "no limit", "the server's number"] {
+        let line = format!(
+            "operator set how many members there can be in #Hiking@{}: {detail}.",
+            file.server.domain
+        );
+        assert!(record.contains(&line), "{line}: {record}");
+    }
+    // The config that `config init` writes names the two limits, and
+    // one that still names the old `members` is refused.
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(
+        text.contains("private_members = 100\npublic_members = 1000\n"),
+        "{text}"
+    );
+    assert!(!text.contains("\nmembers = 0"), "{text}");
+
     // Blocking an account from one channel: one of this server's by
     // name, one of another server's by its full address.
     let block = |account: &str| ok(&config, &["channel", "block", "Hiking", account], None);
@@ -392,10 +434,11 @@ fn admin_commands() {
     assert!(fails(&config, &["report", "show", "7"]).contains("There is no report 7."));
     assert!(fails(&config, &["report", "forward", "7"]).contains("Federation is off"));
     // So far the record holds that a channel was suspended and let
-    // open again, that two accounts were blocked from it and let back
-    // in, and that Sam was disabled, and nothing about reports.
+    // open again, that it was given its own number of members three
+    // times, that two accounts were blocked from it and let back in,
+    // and that Sam was disabled, and nothing about reports.
     let record = ok(&config, &["audit", "list"], None);
-    assert!(record.contains("7 entries."), "{record}");
+    assert!(record.contains("10 entries."), "{record}");
     assert!(
         record.contains("operator disabled Sam@ptt.example.org."),
         "{record}"
@@ -553,7 +596,7 @@ fn admin_commands() {
     // What was done with it is recorded, reading it too.
     let record = ok(&config, &["audit", "list"], None);
     for line in [
-        "11 entries.",
+        "14 entries.",
         &format!("operator read a report about sam@example.net (report {id})."),
         &format!("operator saved the recordings of a report about sam@example.net (report {id})."),
         &format!("operator resolved a report about sam@example.net (report {id}): acted."),

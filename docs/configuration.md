@@ -275,9 +275,29 @@ this server allows one account. Deleting one frees a slot." Separately,
 each account other than staff may create at most 100 channels in all, of
 both kinds together; deleting a channel does not give one of those back.
 
-- `members` (`0` to start with, no limit): the most members one channel
-  may have, at most 100,000. Members are the accounts that opened the
-  channel in the last 30 days. Staff count like anyone else.
+- `private_members` (`100` to start with): the most members one
+  invite-only channel may have, at most 100,000; `0` is no limit.
+- `public_members` (`1000` to start with): the most members one public
+  channel may have, at most 100,000; `0` is no limit.
+
+A channel's members are the accounts that opened it in the last 30 days.
+Staff count like anyone else. With federation on, accounts of other
+servers count too: the server that hosts a channel holds it to its own
+number, whatever number the other servers have. When a channel has that
+many members, an account that is not one of them does not get in, and
+its app says "General is full: it has 100 members, the most this server
+allows." Those who are members already keep opening it. Lowering a number
+puts nobody out. An admin can give one channel its own number with
+`heimdall-server channel max-members NAME N`, or on the `/admin` web
+page; see [a channel's own member limit](operating.md#a-channels-own-member-limit).
+
+`members`, the one limit there was before these two, is no longer a
+setting. A file that still names it under `[channels]` is refused:
+"channels.members is no longer a setting. Use channels.private_members
+for invite-only channels and channels.public_members for public channels,
+and delete the members line". `members` under `[invites]` is another
+setting and stays.
+
 - `auto_join` (`[]` to start with, none): public channels everyone's apps
   join once, such as `["Lobby"]`, at most 20.
 
@@ -290,7 +310,8 @@ public = "everyone"
 private = "staff"
 per_account = 5
 private_per_account = 10
-members = 500
+private_members = 50
+public_members = 500
 auto_join = ["Lobby"]
 ```
 
@@ -586,7 +607,8 @@ public = "staff"
 private = "everyone"
 per_account = 0
 private_per_account = 25
-members = 0
+private_members = 100
+public_members = 1000
 auto_join = []
 
 [web]

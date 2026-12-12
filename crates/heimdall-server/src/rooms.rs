@@ -2135,12 +2135,19 @@ async fn handle_inner(
                         return Ok(send(refuse(NOT_FROM_YOUR_SERVER)));
                     }
                 }
-                // Server staff count as members like anyone.
-                let most = state.settings().channels.members;
+                // Only so many members: the channel's own number, where
+                // the admins gave it one, else the server's for its
+                // kind. Server staff count as members like anyone, and
+                // so do accounts of other servers.
+                let private = found.as_ref().is_some_and(|(name, _)| name.is_none());
+                let most = match db.channel_members_most(&room).await? {
+                    Some(own) => own,
+                    None => state.settings().channels.members(private),
+                };
                 if most > 0 {
                     let (members, counted) = db.member_status(&room, user_id).await?;
                     if !counted && members >= most {
-                        return Ok(send(refuse("This channel is full.")));
+                        return Ok(send(RoomEvent::ChannelFull { room, members }));
                     }
                 }
             }

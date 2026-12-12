@@ -6453,22 +6453,142 @@ async fn a_full_channel_takes_no_new_members_not_even_staff() {
         &mut kim.ws,
         AdminRequest::SetSettings {
             change: SettingsChange {
-                members_per_channel: Some(2),
+                public_members_per_channel: Some(2),
                 ..Default::default()
             },
         },
     )
     .await;
+    // Kim leaves each channel she makes, so that what others do in it
+    // is not told her connection. She stays one of its members.
     let club = plain_channel(&mut kim, "Club").await;
+    send_room(&mut kim.ws, RoomRequest::Leave { room: club.id() }).await;
     let mut sam = connect(&server.url, "Sam").await;
     sam.open(&club).await;
     let mut ana = connect(&server.url, "Ana").await;
-    let open = ana.open_request(&club, None);
-    send_room(&mut ana.ws, open).await;
-    refused(&mut ana.ws, &club.id(), "open", "This channel is full.").await;
+    // Full: she is told how many members it has, not let in.
+    async fn full(person: &mut Person, key: &RoomKey, members: u32) {
+        let open = person.open_request(key, None);
+        send_room(&mut person.ws, open).await;
+        assert_eq!(
+            recv_room(&mut person.ws).await,
+            RoomEvent::ChannelFull {
+                room: key.id(),
+                members
+            }
+        );
+    }
+    full(&mut ana, &club, 2).await;
     // Those counted already come back.
     send_room(&mut sam.ws, RoomRequest::Leave { room: club.id() }).await;
     sam.open(&club).await;
+
+    // Invite-only channels have a number of their own: the two public
+    // members allowed do not hold for one, and its one does not hold
+    // for public channels.
+    admin_done(
+        &mut kim.ws,
+        AdminRequest::SetSettings {
+            change: SettingsChange {
+                private_members_per_channel: Some(1),
+                ..Default::default()
+            },
+        },
+    )
+    .await;
+    let admin = ChannelAdmin::generate();
+    let den = RoomKey::random();
+    private_channel(&mut kim, &den, &admin).await;
+    kim.open(&den).await;
+    send_room(&mut kim.ws, RoomRequest::Leave { room: den.id() }).await;
+    full(&mut sam, &den, 1).await;
+    let lobby = plain_channel(&mut kim, "Lobby").await;
+    send_room(&mut kim.ws, RoomRequest::Leave { room: lobby.id() }).await;
+    sam.open(&lobby).await;
+    full(&mut ana, &lobby, 2).await;
+
+    // An admin gives one channel its own number, which counts in place
+    // of the server's: more, none at all, and the server's again.
+    let own = |room: String, most| AdminRequest::SetChannelMembers { room, most };
+    admin_done(&mut kim.ws, own(den.id(), Some(2))).await;
+    sam.open(&den).await;
+    send_room(&mut sam.ws, RoomRequest::Leave { room: den.id() }).await;
+    full(&mut ana, &den, 2).await;
+    admin_done(&mut kim.ws, own(den.id(), Some(0))).await;
+    ana.open(&den).await;
+    send_room(&mut ana.ws, RoomRequest::Leave { room: den.id() }).await;
+    admin_done(&mut kim.ws, own(club.id(), Some(1))).await;
+    let listed = server_channels(&mut kim.ws).await;
+    let most = |room: &str| {
+        listed
+            .iter()
+            .find(|c| c.room == room)
+            .map(|c| (c.members, c.members_most))
+    };
+    assert_eq!(most(&den.id()), Some((3, Some(0))));
+    assert_eq!(most(&club.id()), Some((2, Some(1))));
+    assert_eq!(most(&lobby.id()), Some((2, None)));
+    // A lower number puts nobody out: those who are members stay, and
+    // nobody new comes in.
+    send_room(&mut sam.ws, RoomRequest::Leave { room: club.id() }).await;
+    sam.open(&club).await;
+    full(&mut ana, &club, 2).await;
+    admin_done(&mut kim.ws, own(den.id(), None)).await;
+    assert_eq!(
+        server_channels(&mut kim.ws)
+            .await
+            .iter()
+            .find(|c| c.room == den.id())
+            .map(|c| c.members_most),
+        Some(None)
+    );
+    // Moderators do not set it, a channel that is not there has none,
+    // and each change is on the record.
+    admin_state(&mut ana.ws).await;
+    admin_says_no(&mut ana.ws, own(den.id(), Some(9)), "").await;
+    admin_says_no(
+        &mut kim.ws,
+        own("no-such-room".into(), Some(9)),
+        "That channel no longer exists.",
+    )
+    .await;
+    admin_says_no(
+        &mut kim.ws,
+        own(den.id(), Some(heimdall_proto::MOST_CHANNEL_LIMIT + 1)),
+        "A channel can have at most 100000 members, or 0 for no limit.",
+    )
+    .await;
+    let record = server
+        .db
+        .audit_about("#Club@example.org", 10)
+        .await
+        .unwrap();
+    assert!(
+        record
+            .iter()
+            .any(|e| e.action == "set how many members there can be in" && e.detail == "1"),
+        "{record:?}"
+    );
+    let record = server.db.audit_about(&den.id(), 10).await.unwrap();
+    let details: Vec<_> = record.iter().map(|e| e.detail.as_str()).collect();
+    for detail in ["2", "no limit", "the server's number"] {
+        assert!(details.contains(&detail), "{details:?}");
+    }
+}
+
+/// As a server starts, an invite-only channel has 100 members at most
+/// and a public one 1,000.
+#[tokio::test]
+async fn channels_start_with_a_member_limit_for_each_kind() {
+    let server = start().await;
+    server.db.set_owner("Kim", true).await.unwrap();
+    let mut kim = connect(&server.url, "Kim").await;
+    let state = admin_state(&mut kim.ws).await;
+    let ServerMessage::AdminState { settings, .. } = state else {
+        panic!("{state:?}");
+    };
+    let rules = settings.channels;
+    assert_eq!((rules.private_members, rules.public_members), (100, 1000));
 }
 
 #[tokio::test]

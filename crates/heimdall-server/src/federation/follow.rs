@@ -318,6 +318,7 @@ fn event_room(event: &RoomEvent) -> Result<Option<&str>, ()> {
         | E::Banned { room }
         | E::Restricted { room, .. }
         | E::ChannelSuspended { room, .. }
+        | E::ChannelFull { room, .. }
         | E::Kicked { room }
         | E::Joined { room, .. }
         | E::Left { room, .. }
@@ -1484,6 +1485,7 @@ async fn pass_event(
                 RoomEvent::Banned { .. }
                     | RoomEvent::Restricted { .. }
                     | RoomEvent::ChannelSuspended { .. }
+                    | RoomEvent::ChannelFull { .. }
                     | RoomEvent::Kicked { .. }
                     | RoomEvent::Closed { .. }
             );

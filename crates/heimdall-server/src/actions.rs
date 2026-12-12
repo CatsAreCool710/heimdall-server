@@ -32,6 +32,7 @@ pub mod did {
     pub const UNSUSPENDED: &str = "lifted the suspension of";
     pub const RESTRICTED: &str = "closed public channels to";
     pub const UNRESTRICTED: &str = "opened public channels to";
+    pub const CHANNEL_MEMBERS: &str = "set how many members there can be in";
     pub const PRIVATE_CHANNELS: &str = "set how many invite-only channels there can be for";
     pub const CHANNEL_BLOCKED: &str = "blocked from a channel";
     pub const CHANNEL_UNBLOCKED: &str = "let back into a channel";
@@ -581,6 +582,44 @@ pub async fn unsuspend_channel(
     db.audit(&by.name(), did::CHANNEL_UNSUSPENDED, &about, None, "")
         .await?;
     Ok(Ok(format!("{name} can be opened again.")))
+}
+
+/// Gives the channel in `room` its own number of members it may have,
+/// in place of the server's number for its kind: 0 for no limit, none
+/// to follow the server's number again. Those who are members already
+/// stay, whatever the number.
+pub async fn set_channel_members(
+    db: &Db,
+    by: By<'_>,
+    room: &str,
+    most: Option<u32>,
+) -> anyhow::Result<Result<String, String>> {
+    let Some((name, about)) = channel_named(db, room, by.domain).await? else {
+        return Ok(Err("That channel no longer exists.".into()));
+    };
+    if most.is_some_and(|most| most > heimdall_proto::MOST_CHANNEL_LIMIT) {
+        return Ok(Err(format!(
+            "A channel can have at most {} members, or 0 for no limit.",
+            heimdall_proto::MOST_CHANNEL_LIMIT
+        )));
+    }
+    if !db.set_channel_members_most(room, most).await? {
+        return Ok(Err("That channel no longer exists.".into()));
+    }
+    let (detail, done) = match most {
+        None => (
+            "the server's number".to_string(),
+            format!("{name} can have as many members as the server allows a channel of its kind."),
+        ),
+        Some(0) => (
+            "no limit".to_string(),
+            format!("{name} can have any number of members."),
+        ),
+        Some(most) => (most.to_string(), format!("{name} can have {most} members.")),
+    };
+    db.audit(&by.name(), did::CHANNEL_MEMBERS, &about, None, &detail)
+        .await?;
+    Ok(Ok(done))
 }
 
 /// Makes what the database says so for those logged in: ends the
