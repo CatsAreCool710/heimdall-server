@@ -4,7 +4,7 @@
 use axum::Router;
 use axum::extract::{FromRequest, Request, State};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use bytes::Bytes;
 use heimdall_proto::federation::{
     ChannelAnswer, ChannelQuery, DirectoryAnswer, DirectoryQuery, MAX_DIRECTORY_BATCH, Note, Ping,
@@ -27,6 +27,9 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/s2s/1/directory", post(directory))
         .route("/s2s/1/channel", post(channel))
         .route("/s2s/1/inbox", post(inbox))
+        .route("/s2s/1/deliver", post(super::host::deliver))
+        .route("/s2s/1/since", post(super::host::since))
+        .route("/s2s/1/ws", get(super::host::link))
 }
 
 impl IntoResponse for Refused {

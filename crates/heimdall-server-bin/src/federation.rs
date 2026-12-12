@@ -352,8 +352,20 @@ async fn list(db: &Db, section: &FederationSection, config_path: &Path) -> anyho
         } else {
             "No requests this hour.".to_string()
         };
+        // What rooms here keep, held for it while it cannot be reached.
+        let waiting = match db.deliveries_waiting(&peer.domain).await? {
+            (0, _) => String::new(),
+            (1, bytes) => format!(
+                " 1 item waits to be sent to it ({} KiB).",
+                bytes.div_ceil(1024)
+            ),
+            (items, bytes) => format!(
+                " {items} items wait to be sent to it ({} KiB).",
+                bytes.div_ceil(1024)
+            ),
+        };
         println!(
-            "{}: {standing}. First seen {}, last seen {}. {keys} {traffic}",
+            "{}: {standing}. First seen {}, last seen {}. {keys} {traffic}{waiting}",
             peer.domain,
             when(peer.first_seen),
             when(peer.last_seen)

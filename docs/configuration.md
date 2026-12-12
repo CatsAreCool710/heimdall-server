@@ -403,9 +403,22 @@ writes, these lines are commented out.
 - `notes_per_sender_per_minute` (`6` to start with, from 1 to
   1,000,000): the notes one account on another server may leave a
   minute.
+- `link_requests_per_second` (`100` to start with, from 1 to 100,000):
+  the requests one server may pass on a second from its people's
+  devices, for conversations your server hosts, after a burst of ten
+  seconds' worth. Past that, the device is told "Your server is sending
+  too fast. Slow down."
+- `link_connections` (`2000` to start with, from 1 to 1,000,000): the
+  devices of one server's people that may have conversations open on
+  your server at the same time. Past that, the device is told "Too many
+  people from your server are connected there."
+- `queue_megabytes` (`64` to start with, from 1 to 100,000): the
+  megabytes of encrypted messages your server holds for one server that
+  it cannot reach. Past that, it drops the oldest, and that server's
+  people are told that messages may be missing.
 - `new_peer_percent` (`25` to start with, from 1 to 100): the share of
   each limit, in percent, that a server gets during the first day your
-  server has to do with it.
+  server has to do with it. It does not apply to `queue_megabytes`.
 
 ## Environment variables
 

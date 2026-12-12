@@ -68,8 +68,32 @@ pub(crate) async fn sign(
         .method(Method::POST)
         .uri(url.as_str())
         .header(ORIGIN_HEADER, origin)
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(Full::new(body.clone()))?;
+        .header(http::header::CONTENT_TYPE, "application/json");
+    sign_request(signer, request, body, how).await
+}
+
+/// The headers of a signed `GET` of `url` from the server of domain
+/// `origin`: the origin and the signature. For the live link's upgrade.
+pub(crate) async fn sign_get(
+    signer: &Signer,
+    origin: &str,
+    url: &url::Url,
+    how: &Signing,
+) -> anyhow::Result<HeaderMap> {
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(url.as_str())
+        .header(ORIGIN_HEADER, origin);
+    sign_request(signer, request, &Bytes::new(), how).await
+}
+
+async fn sign_request(
+    signer: &Signer,
+    request: http::request::Builder,
+    body: &Bytes,
+    how: &Signing,
+) -> anyhow::Result<HeaderMap> {
+    let request = request.body(Full::new(body.clone()))?;
     let mut covered = COVERED.to_vec();
     let parts = if !body.is_empty() && how.digest {
         covered.push(DIGEST);

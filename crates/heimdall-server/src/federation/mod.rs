@@ -13,6 +13,8 @@
 //! The command line changes keys and lists in the database while the
 //! server runs; [`Federation::watch`] sees that and reads them again.
 
+mod follow;
+mod host;
 mod keys;
 mod peers;
 mod policy;
@@ -22,7 +24,7 @@ mod sign;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,8 +34,8 @@ use bytes::Bytes;
 use governor::clock::{Clock, DefaultClock};
 use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use heimdall_proto::federation::{
-    FederationInfo, MAX_SIGNATURE_AGE, MAX_SIGNATURE_AHEAD, Ping, Pong, REVOKED_LISTED, Refusal,
-    S2S_PATH, refusal,
+    FederationInfo, LINK_PATH, MAX_SIGNATURE_AGE, MAX_SIGNATURE_AHEAD, Ping, Pong, REVOKED_LISTED,
+    Refusal, S2S_PATH, refusal,
 };
 use http::StatusCode;
 use parking_lot::{Mutex, RwLock};
@@ -45,6 +47,7 @@ use crate::config::FederationSection;
 use crate::db::{Db, Traffic};
 use crate::history::now;
 
+pub(crate) use follow::route as route_room;
 pub use keys::{DOCUMENT_MAX_AGE, NEW_KEY_WAIT, rotate as rotate_key, signing as signing_key};
 pub use policy::read_block_file;
 pub(crate) use remote::problem as lookup_problem;
@@ -202,6 +205,11 @@ struct Limits {
     notes: Limit<String>,
     /// Notes left by one account, by domain and the account's address.
     senders: Limit<(String, String)>,
+    /// Room requests passed on over the live link, by domain.
+    link_requests: Limit<String>,
+    /// Conversations started here by one account on another server, by
+    /// its address: as many a day as this server's own accounts may.
+    rooms_made: DefaultKeyedRateLimiter<String>,
 }
 
 impl Limits {
@@ -215,6 +223,16 @@ impl Limits {
             lookups: Limit::new(limits.lookups_per_minute, minute, 1, percent),
             notes: Limit::new(limits.notes_per_minute, minute, 1, percent),
             senders: Limit::new(limits.notes_per_sender_per_minute, minute, 1, percent),
+            link_requests: Limit::new(limits.link_requests_per_second, second, 10, percent),
+            rooms_made: {
+                let a_day = u32::try_from(crate::db::MAX_ROOMS_PER_DAY).unwrap_or(u32::MAX);
+                let a_day = NonZeroU32::new(a_day).unwrap_or(NonZeroU32::MIN);
+                RateLimiter::keyed(
+                    Quota::with_period(Duration::from_secs(86_400) / a_day.get())
+                        .expect("a period longer than nothing")
+                        .allow_burst(a_day),
+                )
+            },
         }
     }
 
@@ -223,6 +241,7 @@ impl Limits {
         self.lookups.tidy();
         self.notes.tidy();
         self.senders.tidy();
+        self.link_requests.tidy();
     }
 }
 
@@ -251,6 +270,15 @@ pub struct Federation {
     generation: AtomicU64,
     /// How often [`Federation::watch`] looks at the database.
     check_every: Duration,
+    /// The rooms this server hosts that another server follows.
+    followed: Arc<RwLock<HashSet<String>>>,
+    /// Proofs that opened rooms here for accounts on other servers, by
+    /// their hash, and when each may be forgotten.
+    proofs: Mutex<HashMap<[u8; 32], u64>>,
+    /// The links other servers have open here, and the queues to them.
+    host: host::Host,
+    /// What this server's devices have open at other servers.
+    follow: follow::Follow,
 }
 
 /// The host of a URL, with its port if it names one.
@@ -302,6 +330,10 @@ impl Federation {
             counts: Mutex::default(),
             generation: AtomicU64::new(db.federation_generation().await?),
             check_every: config.session_check.min(CHECK_EVERY),
+            followed: Arc::default(),
+            proofs: Mutex::default(),
+            host: host::Host::default(),
+            follow: follow::Follow::default(),
             db: db.clone(),
             endpoint,
             names,
@@ -536,22 +568,68 @@ impl Federation {
         if status.is_success() {
             return Ok(answer);
         }
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            return Err(SendError::Busy {
-                domain: domain.to_string(),
-                seconds: retry_after.unwrap_or(60),
-            });
+        Err(refused(domain, status, retry_after, &answer))
+    }
+
+    /// Opens a live link to `domain`: a WebSocket under its endpoint,
+    /// with the upgrade request signed. Gives the connection once the
+    /// other server has switched protocols.
+    pub(crate) async fn open_link(&self, domain: &str) -> Result<reqwest::Upgraded, SendError> {
+        use tokio_tungstenite::tungstenite::handshake::{client::generate_key, derive_accept_key};
+        if !self.allows(domain) {
+            return Err(SendError::NotAllowed(domain.to_string()));
         }
-        let reason = serde_json::from_slice::<Refusal>(&answer)
-            .map(|r| r.reason)
-            // What a proxy in front of it says, or a server that is not
-            // Heimdall: only the status means anything.
-            .unwrap_or_else(|_| format!("status {}", status.as_u16()));
-        Err(SendError::Refused {
+        let unreachable = |why: String| SendError::Unreachable {
             domain: domain.to_string(),
-            status: status.as_u16(),
-            reason: reason.chars().take(200).collect(),
-        })
+            why,
+        };
+        let peer = self.peers.get(domain).await.map_err(unreachable)?;
+        let url = url::Url::parse(&format!(
+            "{}{LINK_PATH}",
+            peer.info.endpoint.trim_end_matches('/')
+        ))
+        .map_err(|_| unreachable("its endpoint is not a URL".into()))?;
+        let signer = self.keys.read().signer.clone();
+        let mut headers = sign::sign_get(&signer, &self.domain, &url, &sign::Signing::now())
+            .await
+            .map_err(|e| unreachable(format!("{e:#}")))?;
+        let key = generate_key();
+        let value = |v: &str| http::HeaderValue::from_str(v).expect("a header value");
+        headers.insert(http::header::CONNECTION, value("Upgrade"));
+        headers.insert(http::header::UPGRADE, value("websocket"));
+        headers.insert(http::header::SEC_WEBSOCKET_VERSION, value("13"));
+        headers.insert(http::header::SEC_WEBSOCKET_KEY, value(&key));
+        self.count(domain, |t| t.requests_out += 1);
+        let sent = self
+            .peers
+            .link_http(domain)
+            .get(url)
+            .headers(headers)
+            .send();
+        let response = tokio::time::timeout(SEND_TIMEOUT, sent)
+            .await
+            .map_err(|_| unreachable("it took too long to answer".into()))?
+            .map_err(|_| unreachable("it did not answer".into()))?;
+        let status = response.status();
+        if status == StatusCode::SWITCHING_PROTOCOLS {
+            let accepted = response
+                .headers()
+                .get(http::header::SEC_WEBSOCKET_ACCEPT)
+                .is_some_and(|accept| {
+                    accept.as_bytes() == derive_accept_key(key.as_bytes()).as_bytes()
+                });
+            if !accepted {
+                return Err(SendError::BadAnswer {
+                    domain: domain.to_string(),
+                });
+            }
+            return response
+                .upgrade()
+                .await
+                .map_err(|_| unreachable("it did not answer".into()));
+        }
+        let answer = read_capped(response, 4096).await.unwrap_or_default();
+        Err(refused(domain, status, None, &answer))
     }
 
     /// Sends `body` as JSON to `path` at `domain` and reads the answer as
@@ -765,11 +843,17 @@ impl Federation {
                 self.peers.tidy();
                 self.limits.tidy();
                 self.tidy_remote().await;
+                self.tidy_hosting(true).await;
+                self.tidy_following().await;
             }
+            self.tidy_hosting(false).await;
             if changed {
                 if let Err(e) = self.reload().await {
                     tracing::error!("reading federation's keys and lists again: {e:#}");
                 }
+                // A server blocked since has its links closed.
+                self.drop_refused_links();
+                self.drop_refused_hubs();
             } else {
                 // A key that replaced another starts to sign some time
                 // after it was made.
@@ -795,6 +879,26 @@ impl Federation {
                 self.flush_counts().await;
             }
         }
+    }
+}
+
+/// What an answer that is not a success means.
+fn refused(domain: &str, status: StatusCode, retry_after: Option<u64>, answer: &[u8]) -> SendError {
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        return SendError::Busy {
+            domain: domain.to_string(),
+            seconds: retry_after.unwrap_or(60),
+        };
+    }
+    let reason = serde_json::from_slice::<Refusal>(answer)
+        .map(|r| r.reason)
+        // What a proxy in front of it says, or a server that is not
+        // Heimdall: only the status means anything.
+        .unwrap_or_else(|_| format!("status {}", status.as_u16()));
+    SendError::Refused {
+        domain: domain.to_string(),
+        status: status.as_u16(),
+        reason: reason.chars().take(200).collect(),
     }
 }
 

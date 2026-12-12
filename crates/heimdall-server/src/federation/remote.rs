@@ -377,6 +377,12 @@ impl Federation {
                 );
             }
         }
+        // Nothing waits for it any more, and nothing more is queued.
+        for domain in self.db.follower_domains().await? {
+            if !self.allows(&domain) {
+                self.db.drop_follower(&domain).await?;
+            }
+        }
         Ok(())
     }
 

@@ -14,11 +14,12 @@ use std::time::{Duration, Instant};
 
 use heimdall_proto::{
     AudioDown, AudioUp, ECHO_STREAM, LookupProblem, MAX_GROUP_MESSAGE, MAX_HISTORY_BATCH,
-    MAX_MESSAGE, MAX_MOVE_NOTE, MAX_NOTE, MAX_SEALED_WELCOME, Retention, RoomCommit, RoomEvent,
-    RoomRequest, ServerMessage, ServerRole, room_id, valid_room, verify_room_proof,
+    MAX_MESSAGE, MAX_MOVE_NOTE, MAX_NOTE, MAX_SEALED_WELCOME, REMOTE_PROOF_SECONDS, Retention,
+    RoomCommit, RoomEvent, RoomRequest, ServerMessage, ServerRole, room_id, valid_room,
+    verify_remote_room_proof, verify_room_proof,
 };
 
-use heimdall_proto::federation::federation_domain;
+use heimdall_proto::federation::{DeliveryItem, LinkFrame, federation_domain};
 use heimdall_proto::moderation::{Admin, ChannelState, Level};
 
 use crate::AppState;
@@ -52,8 +53,59 @@ const MAX_FETCH_BYTES: usize = 1 << 20;
 /// waits this long before it may take the floor again, so others get a go.
 const FLOOR_COOLDOWN: Duration = Duration::from_secs(3);
 
+/// Where a room connection's events go.
+#[derive(Clone)]
+pub enum Sink {
+    /// To a device connected to this server.
+    Device(OutTx),
+    /// To a device of an account on another server, over that server's
+    /// link: `link` is this server's number for the link, `conn` the
+    /// other server's number for the device's connection.
+    Link { link: u64, tx: OutTx, conn: u64 },
+}
+
+/// Something a room keeps, for the servers that follow the room.
+pub struct Kept {
+    pub room: String,
+    /// When, seconds since 1970.
+    pub at: i64,
+    pub item: DeliveryItem,
+}
+
+/// Where what rooms keep goes, to be sent to the servers that follow
+/// them.
+pub struct Relay {
+    pub tx: tokio::sync::mpsc::UnboundedSender<Kept>,
+    /// The rooms with a follower.
+    pub followed: Arc<parking_lot::RwLock<HashSet<String>>>,
+}
+
+/// What of `event` goes to a room's followers through their delivery
+/// queues, and so not to their connections directly: a follower keeps it
+/// under a number of its own before its devices hear of it.
+fn kept_item(event: &RoomEvent) -> Option<(i64, DeliveryItem)> {
+    Some(match event {
+        RoomEvent::Message { seq, at, data, .. } => (
+            *at,
+            DeliveryItem::Message {
+                seq: *seq,
+                data: data.clone(),
+            },
+        ),
+        RoomEvent::Removed { seq, .. } => (history::now(), DeliveryItem::Removed { seq: *seq }),
+        RoomEvent::RetentionChanged { retention, .. } => (
+            history::now(),
+            DeliveryItem::Retention {
+                retention: *retention,
+            },
+        ),
+        RoomEvent::Closed { .. } => (history::now(), DeliveryItem::Closed),
+        _ => return None,
+    })
+}
+
 struct RoomConn {
-    tx: OutTx,
+    tx: Sink,
     /// Whose it is: the account's address.
     account: String,
     /// The account's id, for what it stores.
@@ -108,10 +160,25 @@ pub struct Rooms {
     rooms: HashMap<String, LiveRoom>,
     /// Where finished recordings go to be stored.
     recorder: Option<crate::history::RecorderTx>,
+    /// Where what rooms keep goes for their followers, where federation
+    /// is on.
+    relay: Option<Relay>,
 }
 
-fn send_to(tx: &OutTx, event: &RoomEvent) {
-    let _ = tx.send(Outbound::Text(wrap(event)));
+fn send_to(tx: &Sink, event: &RoomEvent) {
+    let _ = match tx {
+        Sink::Device(tx) => tx.send(Outbound::Text(wrap(event))),
+        Sink::Link { tx, conn, .. } => tx.send(Outbound::Text(link_events(vec![*conn], event))),
+    };
+}
+
+/// A room event as sent to another server, for its connections `to`.
+fn link_events(to: Vec<u64>, event: &RoomEvent) -> String {
+    serde_json::to_string(&LinkFrame::Events {
+        to,
+        event: event.clone(),
+    })
+    .expect("a link frame is JSON")
 }
 
 /// A room event as sent: in a `ServerMessage::Room`.
@@ -133,7 +200,27 @@ impl Rooms {
         self.recorder = None;
     }
 
-    pub fn connect(&mut self, tx: OutTx, account: String, user_id: i64) -> RoomConnId {
+    /// Sends what rooms keep to `relay`, for the servers that follow
+    /// them.
+    pub fn set_relay(&mut self, relay: Relay) {
+        self.relay = Some(relay);
+    }
+
+    /// Hands something `room` keeps to its followers' queues, if it has
+    /// followers.
+    fn relay(&self, room: &str, at: i64, item: DeliveryItem) {
+        if let Some(relay) = &self.relay
+            && relay.followed.read().contains(room)
+        {
+            let _ = relay.tx.send(Kept {
+                room: room.to_string(),
+                at,
+                item,
+            });
+        }
+    }
+
+    pub fn connect(&mut self, tx: Sink, account: String, user_id: i64) -> RoomConnId {
         self.next_conn += 1;
         self.conns.insert(
             self.next_conn,
@@ -149,6 +236,11 @@ impl Rooms {
             },
         );
         self.next_conn
+    }
+
+    /// Whether a connection's account is invisible.
+    pub fn hidden(&self, conn: RoomConnId) -> bool {
+        self.is_hidden(conn)
     }
 
     /// Whether a connection is hidden from the others in its rooms.
@@ -205,14 +297,36 @@ impl Rooms {
 
     /// Sends to the room's connections, but not `except`.
     fn broadcast(&self, room: &str, except: Option<RoomConnId>, event: &RoomEvent) {
+        let kept = kept_item(event);
+        let queued = kept.is_some();
+        if let Some((at, item)) = kept {
+            self.relay(room, at, item);
+        }
         let Some(live) = self.rooms.get(room) else {
             return;
         };
-        let json = wrap(event);
+        let mut json = None;
+        // One copy for each server, naming its connections.
+        let mut links: Vec<(u64, &OutTx, Vec<u64>)> = Vec::new();
         for conn in live.subs.values().filter(|c| Some(**c) != except) {
-            if let Some(c) = self.conns.get(conn) {
-                let _ = c.tx.send(Outbound::Text(json.clone()));
+            match self.conns.get(conn).map(|c| &c.tx) {
+                Some(Sink::Device(tx)) => {
+                    let json = json.get_or_insert_with(|| wrap(event));
+                    let _ = tx.send(Outbound::Text(json.clone()));
+                }
+                // What a room keeps reaches a follower through its queue.
+                Some(Sink::Link { .. }) if queued => {}
+                Some(Sink::Link { link, tx, conn }) => {
+                    match links.iter_mut().find(|(l, _, _)| l == link) {
+                        Some((_, _, to)) => to.push(*conn),
+                        None => links.push((*link, tx, vec![*conn])),
+                    }
+                }
+                None => {}
             }
+        }
+        for (_, tx, to) in links {
+            let _ = tx.send(Outbound::Text(link_events(to, event)));
         }
     }
 
@@ -383,6 +497,8 @@ impl Rooms {
     /// The room is gone: everyone in it is told, and it is closed for them.
     pub fn closed(&mut self, room: &str) {
         let Some(live) = self.rooms.get(room) else {
+            // Its followers hear of it though nobody has it open.
+            self.relay(room, history::now(), DeliveryItem::Closed);
             return;
         };
         let conns: Vec<RoomConnId> = live.subs.values().copied().collect();
@@ -808,8 +924,8 @@ impl Rooms {
         .encode();
         let frame = bytes::Bytes::from(frame);
         for target in live.subs.values().filter(|c| **c != conn) {
-            if let Some(c) = self.conns.get(target) {
-                let _ = c.tx.send(Outbound::Binary(frame.clone()));
+            if let Some(Sink::Device(tx)) = self.conns.get(target).map(|c| &c.tx) {
+                let _ = tx.send(Outbound::Binary(frame.clone()));
             }
         }
     }
@@ -918,7 +1034,40 @@ pub(crate) async fn handle(
     challenge: &[u8],
     request: RoomRequest,
 ) {
-    let who = Who { user_id, may_admin };
+    let who = Who {
+        user_id,
+        may_admin,
+        remote: false,
+    };
+    answer(state, conn, who, challenge, request).await
+}
+
+/// Handles one request that another server passes on from a device of
+/// one of its accounts: `conn` is this server's connection for that
+/// device, `user_id` its number for the account, and `challenge` what
+/// the other server gave the device to sign with.
+pub(crate) async fn handle_remote(
+    state: &AppState,
+    conn: RoomConnId,
+    user_id: i64,
+    challenge: &[u8],
+    request: RoomRequest,
+) {
+    let who = Who {
+        user_id,
+        may_admin: false,
+        remote: true,
+    };
+    answer(state, conn, who, challenge, request).await
+}
+
+async fn answer(
+    state: &AppState,
+    conn: RoomConnId,
+    who: Who,
+    challenge: &[u8],
+    request: RoomRequest,
+) {
     if let Err(e) = handle_inner(state, conn, who, challenge, request).await {
         tracing::error!("room request: {e:#}");
         state.rooms.lock().send(
@@ -965,6 +1114,57 @@ struct Who {
     user_id: i64,
     /// The login may use the account's staff role.
     may_admin: bool,
+    /// The account is on another server, which passes its requests on.
+    remote: bool,
+}
+
+/// Why a request another server passes on is not taken, if it is not.
+/// Lookups, notes, history and push watches are the device's own
+/// server's to answer, and a channel's staff act through their own
+/// server.
+fn not_for_remote(request: &RoomRequest) -> Option<&'static str> {
+    use RoomRequest as R;
+    match request {
+        R::Open { .. }
+        | R::Leave { .. }
+        | R::Visibility { .. }
+        | R::Close { .. }
+        | R::Fetch { .. }
+        | R::Create { .. }
+        | R::Commit { .. }
+        | R::Post { .. }
+        | R::Message { .. }
+        | R::SetRetention { .. }
+        | R::Nudge { admin: None, .. }
+        | R::Remove { admin: None, .. } => None,
+        R::TalkStart { .. } | R::TalkEnd => Some("Talking across servers is not supported yet."),
+        _ => Some("That cannot be asked of another server."),
+    }
+}
+
+/// Whether `proof` opens `room` for the account of `conn`, a device on
+/// another server: made for this server, for that account, just now,
+/// and not seen before.
+#[allow(clippy::too_many_arguments)]
+fn remote_proof(
+    state: &AppState,
+    conn: RoomConnId,
+    challenge: &[u8],
+    room: &str,
+    hub: Option<&str>,
+    at: Option<u64>,
+    auth_key: &[u8],
+    proof: &[u8],
+) -> bool {
+    let (Some(hub), Some(at), Some(federation)) = (hub, at, &state.federation) else {
+        return false;
+    };
+    let now = u64::try_from(history::now()).unwrap_or(0);
+    let account = state.rooms.lock().account(conn);
+    hub.eq_ignore_ascii_case(&state.config.domain)
+        && at.abs_diff(now) <= REMOTE_PROOF_SECONDS
+        && verify_remote_room_proof(auth_key, challenge, room, hub, &account, at, proof)
+        && federation.fresh_proof(proof, at)
 }
 
 impl Who {
@@ -1019,6 +1219,15 @@ async fn handle_inner(
             });
         }
         return Ok(());
+    }
+    if who.remote
+        && let Some(message) = not_for_remote(&request)
+    {
+        return Ok(send(RoomEvent::Error {
+            room: None,
+            request: None,
+            message: message.into(),
+        }));
     }
     match request {
         RoomRequest::Directory { name } => {
@@ -1420,10 +1629,14 @@ async fn handle_inner(
         }
         RoomRequest::Open {
             room,
+            hub,
+            at,
             auth_key,
             proof,
             watch,
         } => {
+            // Push watches stay with a device's own server.
+            let watch = watch.filter(|_| !who.remote);
             if !valid_room(&room) {
                 send(RoomEvent::Error {
                     room: None,
@@ -1443,8 +1656,23 @@ async fn handle_inner(
             // The id is a hash of the auth key, so a key that fits the id
             // is the room's own, whether or not the room exists yet.
             let stored = db.room(&room).await?;
-            if room_id(&auth_key) != room || !verify_room_proof(&auth_key, challenge, &room, &proof)
-            {
+            let proved = if who.remote {
+                remote_proof(
+                    state,
+                    conn,
+                    challenge,
+                    &room,
+                    hub.as_deref(),
+                    at,
+                    &auth_key,
+                    &proof,
+                )
+            } else {
+                // A room another server hosts never gets here
+                // ([`crate::federation::follow`]).
+                hub.is_none() && verify_room_proof(&auth_key, challenge, &room, &proof)
+            };
+            if room_id(&auth_key) != room || !proved {
                 send(RoomEvent::Error {
                     room: None,
                     request: None,
@@ -1516,6 +1744,13 @@ async fn handle_inner(
             };
             if is_channel {
                 db.note_member(&room, user_id).await?;
+            }
+            if who.remote
+                && let Some(federation) = &state.federation
+            {
+                // What the room keeps goes to this account's server too.
+                let account = state.rooms.lock().account(conn);
+                federation.follow(&room, &account).await?;
             }
             send(RoomEvent::Opened {
                 room: room.clone(),
@@ -1642,8 +1877,32 @@ async fn handle_inner(
                 reject(state, conn, room, "Open the conversation again.");
                 return Ok(());
             };
+            // An account elsewhere is held to the same number a day, by
+            // its address.
+            if who.remote {
+                let account = state.rooms.lock().account(conn);
+                if !state
+                    .federation
+                    .as_ref()
+                    .is_some_and(|f| f.may_make_room(&account))
+                {
+                    reject(
+                        state,
+                        conn,
+                        room,
+                        "You have reached today's limit of new conversations. Try again tomorrow.",
+                    );
+                    return Ok(());
+                }
+            }
             match db
-                .create_room(&room, &auth_key, &group_info, closable, Some(user_id))
+                .create_room(
+                    &room,
+                    &auth_key,
+                    &group_info,
+                    closable,
+                    (!who.remote).then_some(user_id),
+                )
                 .await?
             {
                 Ok(true) => send(RoomEvent::Accepted { room, epoch: 0 }),

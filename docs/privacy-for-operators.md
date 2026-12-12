@@ -60,6 +60,15 @@ intends, not as a guarantee.
   channel invite that crosses servers, both servers see the sender's
   address and whom it is for, as your server does for one that stays on
   it. Neither can read it. The server does not log any of this.
+- **Conversations across servers**, with federation on: one server hosts
+  each conversation. It sees which accounts on which servers have the
+  conversation open, when each sends something, and whether an account
+  is invisible, as it does for its own accounts. It does not see the IP
+  addresses, the push addresses or the history requests of people on
+  other servers: those stay with their own server. Each server keeps the
+  stored messages for its own people, encrypted. The hosting server
+  holds encrypted messages for a server it cannot reach for up to 24
+  hours, then deletes them. No server can read or hear any of it.
 
 ## What it cannot see
 

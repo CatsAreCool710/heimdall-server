@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use heimdall_e2ee::AccountSecret;
+use heimdall_e2ee::{AccountSecret, RoomKey};
 use heimdall_proto::{
     BlockTarget, ClientMessage, LookupProblem, PROTOCOL_VERSION, RoomEvent, RoomRequest,
     ServerMessage,
@@ -104,6 +104,10 @@ struct Person {
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
     account: VecDeque<ServerMessage>,
     room: VecDeque<RoomEvent>,
+    /// What the server gave this connection to sign with.
+    challenge: Vec<u8>,
+    /// The account's address, as addresses are compared.
+    address: String,
 }
 
 impl Person {
@@ -114,6 +118,8 @@ impl Person {
             ws,
             account: VecDeque::new(),
             room: VecDeque::new(),
+            challenge: Vec::new(),
+            address: heimdall_proto::address_key(name, server.domain),
         };
         let (client, request) = heimdall_opaque::login_start(PASSWORD).unwrap();
         person
@@ -177,8 +183,8 @@ impl Person {
             match msg {
                 Message::Text(t) => match ServerMessage::from_json(t.as_str()).unwrap() {
                     ServerMessage::Room {
-                        event: RoomEvent::Ready { .. },
-                    } => continue,
+                        event: RoomEvent::Ready { challenge },
+                    } => self.challenge = challenge,
                     ServerMessage::Room { event } => self.room.push_back(event),
                     other => self.account.push_back(other),
                 },
@@ -258,6 +264,108 @@ impl Person {
         self.send(ClientMessage::Block { who, blocked }).await;
         self.wait(|m| match m {
             ServerMessage::Blocked { people, domains } => Some((people, domains)),
+            _ => None,
+        })
+        .await
+    }
+
+    /// The next room event `pick` takes; the others are dropped.
+    async fn find<T>(&mut self, mut pick: impl FnMut(RoomEvent) -> Option<T>) -> T {
+        loop {
+            let event = self.event().await;
+            if let RoomEvent::Error { message, .. } = &event {
+                panic!("unexpected error: {message}");
+            }
+            if let Some(found) = pick(event) {
+                return found;
+            }
+        }
+    }
+
+    /// Asserts that no room event arrives for a short while.
+    async fn quiet(&mut self) {
+        while self.pull(Duration::from_millis(300)).await {}
+        assert!(self.room.is_empty(), "room events arrived: {:?}", self.room);
+    }
+
+    /// Asks to open the room of `key`: on this person's own server, or
+    /// through it on `hub`.
+    async fn ask_open(&mut self, key: &RoomKey, hub: Option<&str>) {
+        while self.challenge.is_empty() {
+            assert!(self.pull(WAIT).await, "no challenge");
+        }
+        let request = match hub {
+            None => RoomRequest::Open {
+                room: key.id(),
+                hub: None,
+                at: None,
+                auth_key: key.auth_key(),
+                proof: key.prove(&self.challenge),
+                watch: None,
+            },
+            Some(hub) => {
+                let at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs();
+                RoomRequest::Open {
+                    room: key.id(),
+                    hub: Some(hub.into()),
+                    at: Some(at),
+                    auth_key: key.auth_key(),
+                    proof: key.prove_remote(&self.challenge, hub, &self.address, at),
+                    watch: None,
+                }
+            }
+        };
+        self.ask(request).await;
+    }
+
+    /// Opens the room of `key` and gives this connection's number in
+    /// it, the others' numbers, and the newest stored item's number.
+    async fn open(&mut self, key: &RoomKey, hub: Option<&str>) -> (u32, Vec<u32>, u64) {
+        self.ask_open(key, hub).await;
+        self.find(|e| match e {
+            RoomEvent::Opened {
+                sub, others, last, ..
+            } => Some((sub, others, last)),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Sends a sealed text message that `token` deletes.
+    async fn say(&mut self, key: &RoomKey, data: &[u8], token: &[u8]) {
+        use sha2::Digest;
+        self.ask(RoomRequest::Message {
+            room: key.id(),
+            data: data.to_vec(),
+            owner: Some(sha2::Sha256::digest(token).to_vec()),
+        })
+        .await;
+    }
+
+    /// The next message in the room: its number here and what it holds.
+    async fn hears(&mut self) -> (u64, Vec<u8>) {
+        self.find(|e| match e {
+            RoomEvent::Message { seq, data, .. } => Some((seq, data)),
+            _ => None,
+        })
+        .await
+    }
+
+    /// What this person's server keeps of the room, as (number, data).
+    async fn history(&mut self, key: &RoomKey) -> Vec<(u64, Vec<u8>)> {
+        self.ask(RoomRequest::History {
+            room: key.id(),
+            after: 0,
+            limit: 50,
+        })
+        .await;
+        self.find(|e| match e {
+            RoomEvent::History { messages, .. } => {
+                Some(messages.into_iter().map(|m| (m.seq, m.data)).collect())
+            }
             _ => None,
         })
         .await
@@ -561,4 +669,391 @@ async fn servers_that_do_not_federate_say_so() {
             other => panic!("{other:?}"),
         }
     }
+}
+
+/// Starts the conversation of `key` on Kim's own server, as whoever
+/// added the other first does.
+async fn start_room(kim: &mut Person, key: &RoomKey) -> u32 {
+    let (sub, _, _) = kim.open(key, None).await;
+    kim.ask(RoomRequest::Create {
+        room: key.id(),
+        group_info: b"info 0".to_vec(),
+        closable: true,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
+        .await;
+    sub
+}
+
+#[tokio::test]
+async fn two_people_on_two_servers_share_a_room() {
+    let both = servers(&[ORG, NET], |_, _| {}).await;
+    let (org, net) = (&both[0], &both[1]);
+    let mut kim = Person::login(org, "Kim", "kim-device").await;
+    let mut sam = Person::login(net, "Sam", "sam-device").await;
+    let key = RoomKey::random();
+    let room = key.id();
+    let kim_sub = start_room(&mut kim, &key).await;
+
+    // Sam opens it through his own server. Each hears of the other.
+    let (sam_sub, others, last) = sam.open(&key, Some(ORG)).await;
+    assert_eq!((others, last), (vec![kim_sub], 0));
+    assert_eq!(
+        kim.event().await,
+        RoomEvent::Joined {
+            room: room.clone(),
+            sub: sam_sub
+        }
+    );
+
+    // The group is the hub's: Sam fetches it and commits to it there.
+    sam.ask(RoomRequest::Fetch {
+        room: room.clone(),
+        from_epoch: None,
+    })
+    .await;
+    let epoch = sam
+        .find(|e| match e {
+            RoomEvent::State { epoch, .. } => Some(epoch),
+            _ => None,
+        })
+        .await;
+    assert_eq!(epoch, Some(0));
+    sam.ask(RoomRequest::Commit {
+        room: room.clone(),
+        epoch: 0,
+        commit: b"commit 1".to_vec(),
+        group_info: b"info 1".to_vec(),
+    })
+    .await;
+    assert_eq!(
+        sam.event().await,
+        RoomEvent::Accepted {
+            room: room.clone(),
+            epoch: 1
+        }
+    );
+    assert_eq!(
+        kim.event().await,
+        RoomEvent::Committed {
+            room: room.clone(),
+            epoch: 0,
+            commit: b"commit 1".to_vec()
+        }
+    );
+
+    // Sealed notes go both ways.
+    kim.ask(RoomRequest::Post {
+        room: room.clone(),
+        to: None,
+        data: b"status".to_vec(),
+    })
+    .await;
+    assert_eq!(
+        sam.event().await,
+        RoomEvent::Posted {
+            room: room.clone(),
+            from: kim_sub,
+            data: b"status".to_vec()
+        }
+    );
+    sam.ask(RoomRequest::Nudge {
+        room: room.clone(),
+        data: b"nudge".to_vec(),
+        admin: None,
+    })
+    .await;
+    assert_eq!(
+        kim.event().await,
+        RoomEvent::Nudged {
+            room: room.clone(),
+            from: sam_sub,
+            data: b"nudge".to_vec()
+        }
+    );
+
+    // Messages are kept on both servers, each under its own numbers.
+    kim.say(&key, b"from kim", b"kim token").await;
+    assert_eq!(kim.hears().await, (1, b"from kim".to_vec()));
+    assert_eq!(sam.hears().await, (1, b"from kim".to_vec()));
+    sam.say(&key, b"from sam", b"sam token").await;
+    assert_eq!(kim.hears().await, (2, b"from sam".to_vec()));
+    assert_eq!(sam.hears().await, (2, b"from sam".to_vec()));
+    let both_messages = vec![(1, b"from kim".to_vec()), (2, b"from sam".to_vec())];
+    assert_eq!(sam.history(&key).await, both_messages);
+    assert_eq!(kim.history(&key).await, both_messages);
+    // Sam's are kept by his own server, under the room's name there.
+    assert_eq!(net.db.hub_items(&room, ORG).await.unwrap(), 2);
+
+    // Only its sender deletes a message, and it goes from both servers.
+    sam.ask(RoomRequest::Remove {
+        room: room.clone(),
+        seq: 1,
+        admin: None,
+        token: Some(b"sam token".to_vec()),
+    })
+    .await;
+    assert!(matches!(sam.event().await, RoomEvent::Error { .. }));
+    sam.ask(RoomRequest::Remove {
+        room: room.clone(),
+        seq: 2,
+        admin: None,
+        token: Some(b"sam token".to_vec()),
+    })
+    .await;
+    let removed = RoomEvent::Removed {
+        room: room.clone(),
+        seq: 2,
+    };
+    assert_eq!(kim.event().await, removed);
+    assert_eq!(sam.event().await, removed);
+    assert_eq!(sam.history(&key).await, vec![(1, b"from kim".to_vec())]);
+
+    // The history setting is shared: the lower of their choices, on
+    // both servers.
+    let short = heimdall_proto::Retention {
+        text_days: 1,
+        text_count: 5,
+        voice_hours: 1,
+        voice_count: 5,
+    };
+    sam.ask(RoomRequest::SetRetention {
+        room: room.clone(),
+        retention: short,
+    })
+    .await;
+    let changed = RoomEvent::RetentionChanged {
+        room: room.clone(),
+        retention: short,
+    };
+    assert_eq!(kim.event().await, changed);
+    assert_eq!(sam.event().await, changed);
+
+    // Invisible, Sam is gone for Kim; visible again, back.
+    sam.ask(RoomRequest::Visibility { hidden: true }).await;
+    assert_eq!(
+        kim.event().await,
+        RoomEvent::Left {
+            room: room.clone(),
+            sub: sam_sub
+        }
+    );
+    sam.ask(RoomRequest::Visibility { hidden: false }).await;
+    assert_eq!(
+        kim.event().await,
+        RoomEvent::Joined {
+            room: room.clone(),
+            sub: sam_sub
+        }
+    );
+
+    // What the hub does not take from another server is refused there,
+    // and history never reaches it.
+    sam.ask(RoomRequest::TalkStart {
+        room: room.clone(),
+        note: b"note".to_vec(),
+        admin: None,
+        owner: None,
+    })
+    .await;
+    assert!(matches!(sam.event().await, RoomEvent::Error { .. }));
+
+    // When Sam's connection closes, Kim hears he left.
+    drop(sam);
+    assert_eq!(
+        kim.event().await,
+        RoomEvent::Left {
+            room: room.clone(),
+            sub: sam_sub
+        }
+    );
+
+    // Closing the conversation closes it on both servers.
+    let mut sam = Person::login(net, "Sam", "sam-device").await;
+    let (_, _, last) = sam.open(&key, Some(ORG)).await;
+    assert_eq!(last, 2);
+    kim.find(|e| matches!(e, RoomEvent::Joined { .. }).then_some(()))
+        .await;
+    kim.ask(RoomRequest::Close { room: room.clone() }).await;
+    let closed = RoomEvent::Closed { room: room.clone() };
+    assert_eq!(kim.event().await, closed);
+    assert_eq!(sam.event().await, closed);
+    for _ in 0..100 {
+        if net.db.hub_items(&room, ORG).await.unwrap() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(net.db.hub_items(&room, ORG).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn what_a_room_keeps_waits_for_a_server_with_nobody_connected() {
+    let both = servers(&[ORG, NET], |_, _| {}).await;
+    let (org, net) = (&both[0], &both[1]);
+    let mut kim = Person::login(org, "Kim", "kim-device").await;
+    let key = RoomKey::random();
+    start_room(&mut kim, &key).await;
+    // Sam opens the room once, so his server follows it, and goes.
+    let mut sam = Person::login(net, "Sam", "sam-device").await;
+    sam.open(&key, Some(ORG)).await;
+    kim.find(|e| matches!(e, RoomEvent::Joined { .. }).then_some(()))
+        .await;
+    drop(sam);
+    kim.find(|e| matches!(e, RoomEvent::Left { .. }).then_some(()))
+        .await;
+
+    // With no link, what Kim sends still reaches Sam's server.
+    kim.say(&key, b"one", b"t1").await;
+    kim.say(&key, b"two", b"t2").await;
+    kim.say(&key, b"three", b"t3").await;
+    for _ in 0..3 {
+        kim.hears().await;
+    }
+    kim.ask(RoomRequest::Remove {
+        room: key.id(),
+        seq: 2,
+        admin: None,
+        token: Some(b"t2".to_vec()),
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::Removed { .. }).then_some(()))
+        .await;
+    let waiting = || async { org.db.deliveries_waiting(NET).await.unwrap().0 };
+    for _ in 0..100 {
+        if waiting().await == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Delivered, and so no longer held by the hub.
+    assert_eq!(waiting().await, 0);
+
+    // Sam comes back and finds them, under his server's numbers.
+    let mut sam = Person::login(net, "Sam", "sam-device").await;
+    let (_, _, last) = sam.open(&key, Some(ORG)).await;
+    assert_eq!(last, 3);
+    assert_eq!(
+        sam.history(&key).await,
+        vec![(1, b"one".to_vec()), (3, b"three".to_vec())]
+    );
+}
+
+#[tokio::test]
+async fn a_device_is_told_when_the_hub_cannot_be_asked() {
+    // The first server does not talk to the third; the second one talks
+    // to both. Nothing listens where the third is said to be.
+    let both = servers(&[ORG, NET], |domain, federation| {
+        if domain == ORG {
+            federation.block = vec![COM.into()];
+        }
+    })
+    .await;
+    let (org, net) = (&both[0], &both[1]);
+    let key = RoomKey::random();
+    let unreachable = |hub: &str, problem| RoomEvent::Unreachable {
+        room: key.id(),
+        hub: hub.into(),
+        problem,
+    };
+
+    let mut kim = Person::login(org, "Kim", "kim-device").await;
+    kim.ask_open(&key, Some(COM)).await;
+    assert_eq!(
+        kim.event().await,
+        unreachable(COM, LookupProblem::NotFederating)
+    );
+
+    let mut sam = Person::login(net, "Sam", "sam-device").await;
+    sam.ask_open(&key, Some(COM)).await;
+    assert_eq!(
+        sam.event().await,
+        unreachable(COM, LookupProblem::Unreachable)
+    );
+
+    // A proof made for another hub, another account or another time
+    // opens nothing, and is not passed on.
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let open = |hub: &str, proof: Vec<u8>, at: u64| RoomRequest::Open {
+        room: key.id(),
+        hub: Some(hub.into()),
+        at: Some(at),
+        auth_key: key.auth_key(),
+        proof,
+        watch: None,
+    };
+    let challenge = sam.challenge.clone();
+    let address = sam.address.clone();
+    for request in [
+        open(ORG, key.prove_remote(&challenge, COM, &address, at), at),
+        open(ORG, key.prove_remote(&challenge, ORG, &kim.address, at), at),
+        open(
+            ORG,
+            key.prove_remote(&challenge, ORG, &address, at - 600),
+            at - 600,
+        ),
+        open(ORG, key.prove(&challenge), at),
+    ] {
+        sam.ask(request).await;
+        match sam.event().await {
+            RoomEvent::Error { message, .. } => {
+                assert_eq!(message, "You do not have access to that conversation.")
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_device_is_told_when_the_hub_goes_and_comes_back() {
+    let both = servers(&[ORG, NET], |_, _| {}).await;
+    let (org, net) = (&both[0], &both[1]);
+    let mut kim = Person::login(org, "Kim", "kim-device").await;
+    let mut sam = Person::login(net, "Sam", "sam-device").await;
+    let key = RoomKey::random();
+    let room = key.id();
+    start_room(&mut kim, &key).await;
+    sam.open(&key, Some(ORG)).await;
+    kim.find(|e| matches!(e, RoomEvent::Joined { .. }).then_some(()))
+        .await;
+
+    // Sam's server stops talking to Kim's: the link closes, Sam is told
+    // the room is not open any more, and Kim that he left.
+    net.db.set_federation_policy(ORG, true).await.unwrap();
+    let told = sam
+        .find(|e| match e {
+            RoomEvent::Unreachable { room, hub, .. } => Some((room, hub)),
+            _ => None,
+        })
+        .await;
+    assert_eq!(told, (room.clone(), ORG.to_string()));
+    kim.find(|e| matches!(e, RoomEvent::Left { .. }).then_some(()))
+        .await;
+    // Nothing can be sent there meanwhile.
+    sam.say(&key, b"lost", b"t").await;
+    assert!(matches!(sam.event().await, RoomEvent::Error { .. }));
+    // What Kim says meanwhile is refused by Sam's server, and held.
+    kim.say(&key, b"while away", b"t").await;
+    kim.hears().await;
+
+    // It talks to Kim's again: Sam is told, opens the room again with a
+    // new proof, and finds what was held.
+    net.db.clear_federation_policy(ORG, true).await.unwrap();
+    sam.find(|e| matches!(e, RoomEvent::Reachable { .. }).then_some(()))
+        .await;
+    sam.open(&key, Some(ORG)).await;
+    kim.find(|e| matches!(e, RoomEvent::Joined { .. }).then_some(()))
+        .await;
+    for _ in 0..100 {
+        if !sam.history(&key).await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(sam.history(&key).await, vec![(1, b"while away".to_vec())]);
+    sam.quiet().await;
 }

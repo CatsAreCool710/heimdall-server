@@ -269,6 +269,17 @@ of its own:
   another server, that server's domain.
 - Each account's block list: the addresses and the servers whose contact
   requests and channel invites it does not take.
+- With federation on, for conversations your server hosts: the address
+  of each account on another server that opened one, with a number and
+  when it was last seen, deleted 30 days after; which servers follow
+  each conversation, deleted 30 days after the last time one of their
+  people opened it; and the encrypted messages waiting to be sent to a
+  server that cannot be reached, deleted when delivered or after 24
+  hours.
+- With federation on, for conversations other servers host: which
+  conversations your people opened there and when last, the stored
+  messages of each, encrypted, and the times for which a hosting server
+  said it dropped messages.
 
 Treat the database, its backups and the Let's Encrypt private key as
 secrets: readable by root and the `heimdall` user only, and encrypted if
@@ -487,14 +498,17 @@ independent audit.
 
 In this version servers prove who they are to each other, and you choose
 which servers yours talks to. People on your server can look up people
-and public channels on those servers, and send and get contact requests
-and channel invites across them. Talking across servers builds on that.
+and public channels on those servers, send and get contact requests and
+channel invites across them, and share conversations with people there:
+messages, nudges, status and stored history. Talking in a conversation
+that crosses servers is not built yet.
 
 ### Turning it on
 
 1. Set `enabled = true` under `[federation]` in the config file. See
    [`[federation]`](configuration.md#federation) for every key.
-2. Pass `/s2s/` through nginx. See
+2. Pass `/s2s/` through nginx, with the WebSocket at `/s2s/1/ws` in a
+   location of its own. See
    [the server-to-server address](tls-and-nginx.md#the-server-to-server-address).
 3. If the people's domain is on another machine, pass
    `/.well-known/heimdall` on from there instead of serving a copy. See
@@ -529,6 +543,14 @@ another server, that server learns that someone on yours asked about
 that name. It does not learn who asked. Your server keeps the answer for
 5 minutes and does not ask again in that time.
 
+When someone on your server opens a conversation that another server
+hosts, that server learns the person's address, that they have the
+conversation open and when, whether they are invisible, and when they
+send something. It does not learn their IP address, their devices' push
+addresses or what they ask of the stored history. For a conversation
+your server hosts, your server learns the same of the people on other
+servers. See [conversations across servers](#conversations-across-servers).
+
 When someone on your server sends a contact request or a channel invite
 to a person on another server, that server learns the sender's address
 and whom the note is for. It needs both to keep each sender within
@@ -539,6 +561,62 @@ Other servers can look up the accounts and public channels on yours:
 each account's public keys, device certificates, signed device list and
 encrypted profile, and each public channel's name. That is what your
 own people get from the directory. Invite-only channels are not listed.
+
+### Conversations across servers
+
+Every conversation is hosted by one server. A public channel is hosted
+by the server it is on. An invite-only channel is hosted by the server
+of whoever made it. A conversation between two contacts is hosted by
+the server of whoever added the other first.
+
+When someone on your server opens a conversation that another server
+hosts, your server opens one WebSocket to that server, at `/s2s/1/ws`
+under its `[federation] endpoint`. It carries every conversation the two
+servers share, and your server closes it when none of your people has
+one open there. Other servers open the same link to yours for the
+conversations your server hosts.
+
+- **The hosting server** does what a server does for any conversation:
+  it keeps the group's encrypted state, takes the first change of
+  members in each step, and holds everyone to the channel's rules and
+  bans, by address. It knows which accounts on which servers have the
+  conversation open, and when each sends something.
+- **The other server** passes its people's requests on and passes the
+  answers back. It checks each device's proof that it holds the
+  conversation's key before it passes anything on. It answers history
+  requests itself, and it keeps push subscriptions to itself: the
+  hosting server never learns a push address.
+- **Stored messages** are kept by each server for its own people,
+  encrypted, under its own `[history]` settings and the conversation's
+  history setting. A server that does not host a conversation keeps a
+  message only when the hosting server keeps it too. When the sender
+  deletes a message, the hosting server tells every other server, and
+  each deletes its copy.
+- **A server that cannot be reached** misses nothing for 24 hours. The
+  hosting server holds what the conversation keeps for it, encrypted,
+  and sends it when it is back, trying again after 2 seconds, then 4,
+  and so on up to every 5 minutes. A server that starts again asks
+  every hosting server for what waits. After 24 hours, or past
+  `queue_megabytes` under
+  [`[federation.limits]`](configuration.md#federationlimits), the
+  hosting server drops the oldest, and that server's people are told
+  "Some messages ... may be missing". What was delivered is deleted
+  from the queue at once.
+- **When the hosting server cannot be reached**, your people cannot send
+  in that conversation, and their apps say so. Your server tries again
+  after 1 second, then 2, and so on up to every minute, for as long as
+  one of your people has the app open on that conversation. No other
+  server takes over: one server orders each conversation, so its group
+  cannot split.
+
+When you block a server, the links to and from it close within 5
+seconds, what your server held for it is deleted, and your people get
+"Your server does not talk to SERVER" for conversations it hosts. What
+your server keeps of those conversations for your own people stays
+until its history settings delete it.
+
+`heimdall-server federation list` shows, for each server, how many items
+wait to be sent to it and their size.
 
 ### Signing keys
 
@@ -650,6 +728,16 @@ A request from another server that your server refuses is logged at the
 `info` level as "refused a request from another server", with the
 server's domain and the reason. The log never holds what a request
 carried.
+
+The links are logged at the `info` level, each with the other server's
+domain: "another server opened its link" and "another server's link
+closed" for a server whose people have conversations on yours, "opened
+a link to another server" and "the link to another server closed" for
+a server that hosts conversations your people are in. A closed link
+says why, such as "it closed", "it went quiet" or "it named an account
+that is not its own". "dropped items held for a server that could not
+be reached" gives the server and how many. The log never names a
+conversation or an account for any of this.
 
 ## Limits
 

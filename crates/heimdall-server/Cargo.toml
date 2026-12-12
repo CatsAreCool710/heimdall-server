@@ -55,9 +55,12 @@ httpsig-hyper = "=0.0.27"
 httpsig = "=0.0.27"
 http = "1"
 http-body-util = "0.1"
+# The live link to another server, as its client: the upgrade itself is
+# made with reqwest, like every other request to another server.
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 
 [dev-dependencies]
 heimdall-e2ee = { path = "../../protocol/crates/heimdall-e2ee" }
 reqwest = { version = "0.13.5", default-features = false, features = ["form"] }
 tempfile = "3.27.0"
-tokio-tungstenite = "0.30.0"
+tokio-tungstenite = { version = "0.30.0", features = ["connect"] }

@@ -60,6 +60,9 @@ pub(crate) struct Peers {
     http: reqwest::Client,
     /// For test peers only: takes plain HTTP and local addresses.
     test_http: reqwest::Client,
+    /// For live links, and the same for test peers.
+    link_http: reqwest::Client,
+    test_link_http: reqwest::Client,
     cached: Mutex<HashMap<String, Arc<Peer>>>,
     /// Domains whose document could not be fetched: when, and why.
     failed: Mutex<HashMap<String, (i64, String)>>,
@@ -72,17 +75,28 @@ pub(crate) struct Peers {
 /// An HTTP client for talking to other servers: no proxy, no redirects,
 /// and only public addresses over HTTPS, unless `local` (test peers).
 pub(crate) fn client(local: bool) -> anyhow::Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+    Ok(builder(local).timeout(Duration::from_secs(20)).build()?)
+}
+
+/// As [`client`], for the live link: HTTP/1.1, which a WebSocket is an
+/// upgrade of, and no end to how long the connection may last.
+fn link_client(local: bool) -> anyhow::Result<reqwest::Client> {
+    Ok(builder(local)
+        .http1_only()
+        .connect_timeout(Duration::from_secs(10))
+        .build()?)
+}
+
+fn builder(local: bool) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
         // A proxy would look names up itself, past the filter below.
         .no_proxy()
         // A redirect would have this server sign for, or fetch from,
         // somewhere the domain's own certificate does not vouch for.
         .redirect(reqwest::redirect::Policy::none())
         .https_only(!local)
-        .timeout(Duration::from_secs(20))
         .user_agent(crate::SERVER_NAME)
         .dns_resolver(Arc::new(crate::push::PublicOnly { allow_local: local }))
-        .build()?)
 }
 
 impl Peers {
@@ -97,6 +111,8 @@ impl Peers {
             test_peers,
             http: client(false)?,
             test_http: client(true)?,
+            link_http: link_client(false)?,
+            test_link_http: link_client(true)?,
             cached: Mutex::default(),
             failed: Mutex::default(),
             again: RateLimiter::keyed(Quota::per_minute(NonZeroU32::MIN)),
@@ -113,6 +129,15 @@ impl Peers {
             &self.test_http
         } else {
             &self.http
+        }
+    }
+
+    /// The client a live link to `domain` is opened with.
+    pub(crate) fn link_http(&self, domain: &str) -> &reqwest::Client {
+        if self.test_peers.contains_key(domain) {
+            &self.test_link_http
+        } else {
+            &self.link_http
         }
     }
 

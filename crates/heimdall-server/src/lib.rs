@@ -407,6 +407,8 @@ pub async fn serve_until(
     background.spawn(history::sweeper(state.clone()));
     background.spawn(restart::watch(state.clone()));
     if let Some(federation) = state.federation.clone() {
+        federation::Federation::start_hosting(&state, &mut background).await?;
+        federation.start_following().await;
         background.spawn(federation.watch());
     }
     if let Some(q) = state.config.quic.clone() {
@@ -972,7 +974,7 @@ pub(crate) async fn run_session(
     let room_conn = {
         let mut rooms = state.rooms.lock();
         let room_conn = rooms.connect(
-            tx.clone(),
+            rooms::Sink::Device(tx.clone()),
             address_key(&name, &state.config.domain),
             user_id,
         );
@@ -989,6 +991,9 @@ pub(crate) async fn run_session(
     let left = scopeguard::guard((), {
         let state = state.clone();
         move |()| {
+            if let Some(federation) = &state.federation {
+                federation.left(room_conn);
+            }
             state.rooms.lock().disconnect(room_conn);
             state.hub.lock().disconnect(conn);
         }
@@ -1026,7 +1031,14 @@ pub(crate) async fn run_session(
         match msg {
             Inbound::Text(text) => match ClientMessage::from_json(&text) {
                 Ok(ClientMessage::Room { request }) => {
-                    rooms::handle(&state, room_conn, user_id, may_admin, &challenge, request).await
+                    // A room another server hosts is that server's.
+                    let request =
+                        federation::route_room(&state, room_conn, user_id, &challenge, request)
+                            .await;
+                    if let Some(request) = request {
+                        rooms::handle(&state, room_conn, user_id, may_admin, &challenge, request)
+                            .await
+                    }
                 }
                 Ok(msg) => {
                     let session = Session {

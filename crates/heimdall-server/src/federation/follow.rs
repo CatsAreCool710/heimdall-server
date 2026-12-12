@@ -1,0 +1,1111 @@
+//! Rooms other servers host: this server as a follower.
+//!
+//! A device opens a room on another server, its hub, through this
+//! server ([`route`]). This server checks the device's proof, keeps one
+//! live link to each hub its devices have rooms at, passes the devices'
+//! requests on and the hub's events back, and never invents a request
+//! of its own. It answers history requests itself, from what the hub
+//! delivered ([`deliveries`]), under numbers of its own, and it keeps
+//! push watches to itself. The rules are in `docs/federation.md` of the
+//! protocol repository.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use heimdall_proto::federation::{
+    Delivery, DeliveryItem, FOLLOWER_SECONDS, LinkFrame, MAX_DELIVERIES, federation_domain,
+};
+use heimdall_proto::{
+    LookupProblem, MAX_FRAME, MAX_HISTORY_BATCH, MAX_MESSAGE, REMOTE_PROOF_SECONDS, RoomEvent,
+    RoomRequest, room_id, valid_room, verify_remote_room_proof,
+};
+use parking_lot::Mutex;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
+
+use super::host::{LINK_BUDGET, LINK_IDLE, write_link};
+use super::{Federation, lookup_problem};
+use crate::AppState;
+use crate::db::{Window, hub_key};
+use crate::history::{self, now};
+use crate::hub::{OutTx, Outbound, out_queue};
+use crate::rooms::RoomConnId;
+
+/// The first wait before a hub that could not be reached is tried again;
+/// it doubles each time, up to [`MAX_REDIAL`].
+const FIRST_REDIAL: Duration = Duration::from_secs(1);
+const MAX_REDIAL: Duration = Duration::from_secs(60);
+
+/// How long a link that came back stays open with no room open on it,
+/// for the devices that were told to open theirs again.
+const REOPEN_WAIT: Duration = Duration::from_secs(30);
+
+/// What this server's devices have open at other servers, and its links
+/// to them.
+#[derive(Default)]
+pub(crate) struct Follow {
+    state: Mutex<Following>,
+    /// One batch of deliveries at a time from each hub, so they are
+    /// taken in order.
+    taking: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+#[derive(Default)]
+struct Following {
+    /// The rooms each device connection has open at other servers: room
+    /// to hub.
+    opens: HashMap<RoomConnId, HashMap<String, Arc<str>>>,
+    /// The connections with each room open, by the name the room is
+    /// filed under here ([`hub_key`]).
+    rooms: HashMap<String, BTreeSet<RoomConnId>>,
+    links: HashMap<Arc<str>, Uplink>,
+}
+
+/// This server's link to one hub.
+struct Uplink {
+    state: LinkState,
+    /// The connections the hub has been told of.
+    told: HashSet<RoomConnId>,
+    /// Rooms asked for and not yet answered, as (connection, room).
+    opening: HashSet<(RoomConnId, String)>,
+    /// Rooms that are open.
+    open: HashSet<(RoomConnId, String)>,
+    /// Rooms devices want that could not be opened: they are told when
+    /// the hub answers again.
+    waiting: HashSet<(RoomConnId, String)>,
+}
+
+enum LinkState {
+    /// Being opened for the first time: what to ask once it is.
+    Dialing(Vec<Ask>),
+    Up(OutTx),
+    /// It could not be opened, or it broke. Tried again while anyone
+    /// waits.
+    Down(LookupProblem),
+}
+
+/// A device's request to open a room, held until the link is up.
+struct Ask {
+    conn: RoomConnId,
+    intro: LinkFrame,
+    request: RoomRequest,
+}
+
+fn frame(frame: &LinkFrame) -> Outbound {
+    Outbound::Text(serde_json::to_string(frame).expect("a link frame is JSON"))
+}
+
+impl Following {
+    /// The hub `conn` has `room` open at, if it is another server.
+    fn hub_of(&self, conn: RoomConnId, room: &str) -> Option<Arc<str>> {
+        self.opens.get(&conn)?.get(room).cloned()
+    }
+
+    /// Takes `room` at `hub` away from `conn`.
+    fn drop_open(&mut self, conn: RoomConnId, room: &str, hub: &str) {
+        if let Some(opens) = self.opens.get_mut(&conn) {
+            opens.remove(room);
+            if opens.is_empty() {
+                self.opens.remove(&conn);
+            }
+        }
+        let key = hub_key(room, hub);
+        if let Some(conns) = self.rooms.get_mut(&key) {
+            conns.remove(&conn);
+            if conns.is_empty() {
+                self.rooms.remove(&key);
+            }
+        }
+        if let Some(link) = self.links.get_mut(hub) {
+            link.open.remove(&(conn, room.to_string()));
+            link.opening.remove(&(conn, room.to_string()));
+            link.close_if_idle();
+        }
+    }
+}
+
+impl Uplink {
+    /// Sends to the hub. False if the link is not up.
+    fn send(&self, frame_: &LinkFrame) -> bool {
+        match &self.state {
+            LinkState::Up(tx) => tx.send(frame(frame_)).is_ok(),
+            _ => false,
+        }
+    }
+
+    /// Closes a link no device has a room on.
+    fn close_if_idle(&self) {
+        if self.open.is_empty()
+            && self.opening.is_empty()
+            && let LinkState::Up(tx) = &self.state
+        {
+            let _ = tx.send(Outbound::Close);
+        }
+    }
+}
+
+/// The room a request names, for those a hub takes or this server
+/// answers for it.
+fn room_of(request: &RoomRequest) -> Option<&str> {
+    use RoomRequest as R;
+    Some(match request {
+        R::Open { room, .. }
+        | R::Leave { room }
+        | R::Close { room }
+        | R::Fetch { room, .. }
+        | R::Create { room, .. }
+        | R::Commit { room, .. }
+        | R::Post { room, .. }
+        | R::TalkStart { room, .. }
+        | R::SetPolicy { room, .. }
+        | R::SetAdmins { room, .. }
+        | R::CloseChannel { room, .. }
+        | R::Kick { room, .. }
+        | R::Nudge { room, .. }
+        | R::Message { room, .. }
+        | R::History { room, .. }
+        | R::Missed { room, .. }
+        | R::FetchTurn { room, .. }
+        | R::Remove { room, .. }
+        | R::SetRetention { room, .. }
+        | R::SetWelcome { room, .. }
+        | R::MoveChannel { room, .. }
+        | R::Watch { room, .. }
+        | R::Unwatch { room, .. } => room,
+        R::Directory { .. }
+        | R::ChannelFind { .. }
+        | R::ChannelCreate { .. }
+        | R::PrivateChannelCreate { .. }
+        | R::Deliver { .. }
+        | R::Visibility { .. }
+        | R::TalkEnd => return None,
+    })
+}
+
+/// The room an event from a hub is about, for those a hub may send a
+/// device. `Err` for an event a hub never sends: this server makes those
+/// itself.
+fn event_room(event: &RoomEvent) -> Result<Option<&str>, ()> {
+    use RoomEvent as E;
+    Ok(Some(match event {
+        E::Opened { room, .. }
+        | E::ChannelChanged { room, .. }
+        | E::RulesOutdated { room, .. }
+        | E::Banned { room }
+        | E::Kicked { room }
+        | E::Joined { room, .. }
+        | E::Left { room, .. }
+        | E::Closed { room }
+        | E::State { room, .. }
+        | E::Accepted { room, .. }
+        | E::Rejected { room, .. }
+        | E::Committed { room, .. }
+        | E::Posted { room, .. }
+        | E::TalkGranted { room, .. }
+        | E::Busy { room, .. }
+        | E::TalkStarted { room, .. }
+        | E::TalkEnded { room, .. }
+        | E::Nudged { room, .. }
+        | E::Moved { room, .. }
+        | E::PrivateChannel { room }
+        | E::Welcome { room, .. }
+        | E::Removed { room, .. } => room,
+        E::Error { room, .. } => return Ok(room.as_deref()),
+        E::Ready { .. }
+        | E::DirectoryEntry { .. }
+        | E::Channel { .. }
+        | E::Delivered { .. }
+        | E::Message { .. }
+        | E::History { .. }
+        | E::Missed { .. }
+        | E::Turn { .. }
+        | E::TurnStored { .. }
+        | E::RetentionChanged { .. }
+        | E::Unreachable { .. }
+        | E::Reachable { .. }
+        | E::Gap { .. } => return Err(()),
+    }))
+}
+
+/// Takes a device's room request if it is about a room another server
+/// hosts, and gives it back if it is this server's to handle.
+pub(crate) async fn route(
+    state: &AppState,
+    conn: RoomConnId,
+    user_id: i64,
+    challenge: &[u8],
+    request: RoomRequest,
+) -> Option<RoomRequest> {
+    let send = |event: RoomEvent| state.rooms.lock().send(conn, &event);
+    let federation = state.federation.clone();
+    match request {
+        RoomRequest::Open {
+            room,
+            hub: Some(hub),
+            at,
+            auth_key,
+            proof,
+            watch,
+        } if !hub.eq_ignore_ascii_case(&state.config.domain) => {
+            // The watch stays here: the hub never learns of it.
+            let _ = watch;
+            let Some(federation) = federation else {
+                send(RoomEvent::Unreachable {
+                    room,
+                    hub,
+                    problem: LookupProblem::NotFederating,
+                });
+                return None;
+            };
+            let wanted = Wanted {
+                room,
+                hub,
+                at,
+                auth_key,
+                proof,
+            };
+            open(state, &federation, conn, challenge, wanted);
+            None
+        }
+        RoomRequest::Visibility { hidden } => {
+            // Every hub it has rooms at hears it too.
+            if let Some(federation) = &federation {
+                let following = federation.follow.state.lock();
+                for link in following.links.values().filter(|l| l.told.contains(&conn)) {
+                    link.send(&LinkFrame::Request {
+                        conn,
+                        request: RoomRequest::Visibility { hidden },
+                    });
+                }
+            }
+            Some(RoomRequest::Visibility { hidden })
+        }
+        request => {
+            let Some(federation) = federation else {
+                return Some(request);
+            };
+            let hub = room_of(&request)
+                .and_then(|room| federation.follow.state.lock().hub_of(conn, room));
+            let Some(hub) = hub else {
+                return Some(request);
+            };
+            if let RoomRequest::Open { room, .. } = &request {
+                // Opened here now: it is no longer open there.
+                let mut following = federation.follow.state.lock();
+                if let Some(link) = following.links.get(&hub) {
+                    link.send(&LinkFrame::Request {
+                        conn,
+                        request: RoomRequest::Leave { room: room.clone() },
+                    });
+                }
+                following.drop_open(conn, room, &hub);
+                return Some(request);
+            }
+            if let Err(e) = for_hub(state, &federation, conn, user_id, &hub, request).await {
+                tracing::error!("a request about a room on another server: {e:#}");
+                send(RoomEvent::Error {
+                    room: None,
+                    request: None,
+                    message: "server error".into(),
+                });
+            }
+            None
+        }
+    }
+}
+
+/// A room a device asks to open at another server.
+struct Wanted {
+    room: String,
+    hub: String,
+    at: Option<u64>,
+    auth_key: Vec<u8>,
+    proof: Vec<u8>,
+}
+
+/// Opens a room at another server for `conn`, or says why not.
+fn open(
+    state: &AppState,
+    federation: &Arc<Federation>,
+    conn: RoomConnId,
+    challenge: &[u8],
+    wanted: Wanted,
+) {
+    let Wanted {
+        room,
+        hub: named,
+        at,
+        auth_key,
+        proof,
+    } = wanted;
+    let send = |event: RoomEvent| state.rooms.lock().send(conn, &event);
+    let refuse = |message: &str| {
+        send(RoomEvent::Error {
+            room: None,
+            request: None,
+            message: message.into(),
+        })
+    };
+    if !valid_room(&room) {
+        return refuse("Invalid conversation ID.");
+    }
+    let Ok(hub) = federation_domain(&named) else {
+        return refuse("That is not a server's domain.");
+    };
+    // Checked here as the hub will: nothing that fails is passed on.
+    let (account, hidden) = {
+        let rooms = state.rooms.lock();
+        (rooms.account(conn), rooms.hidden(conn))
+    };
+    let at_now = u64::try_from(now()).unwrap_or(0);
+    let proved = room_id(&auth_key) == room
+        && at.is_some_and(|at| {
+            at.abs_diff(at_now) <= REMOTE_PROOF_SECONDS
+                && verify_remote_room_proof(
+                    &auth_key, challenge, &room, &named, &account, at, &proof,
+                )
+        });
+    if !proved {
+        return refuse("You do not have access to that conversation.");
+    }
+    if !federation.allows(&hub) {
+        return send(RoomEvent::Unreachable {
+            room,
+            hub,
+            problem: LookupProblem::NotFederating,
+        });
+    }
+    let hub: Arc<str> = hub.into();
+    let mut following = federation.follow.state.lock();
+    let most = state.config.limits.rooms_per_connection;
+    if following.opens.get(&conn).is_some_and(|o| o.len() >= most) {
+        return refuse("Too many conversations open.");
+    }
+    let request = RoomRequest::Open {
+        room: room.clone(),
+        hub: Some(named),
+        at,
+        auth_key,
+        proof,
+        watch: None,
+    };
+    let intro = LinkFrame::Conn {
+        conn,
+        account,
+        challenge: challenge.to_vec(),
+        hidden,
+    };
+    let link = following.links.entry(hub.clone()).or_insert_with(|| {
+        tokio::spawn(run_uplink(state.clone(), federation.clone(), hub.clone()));
+        Uplink {
+            state: LinkState::Dialing(Vec::new()),
+            told: HashSet::new(),
+            opening: HashSet::new(),
+            open: HashSet::new(),
+            waiting: HashSet::new(),
+        }
+    });
+    let problem = match &mut link.state {
+        LinkState::Dialing(asks) => {
+            asks.push(Ask {
+                conn,
+                intro,
+                request,
+            });
+            return;
+        }
+        LinkState::Up(tx) => {
+            let told = link.told.contains(&conn) || tx.send(frame(&intro)).is_ok();
+            if told
+                && tx
+                    .send(frame(&LinkFrame::Request { conn, request }))
+                    .is_ok()
+            {
+                link.told.insert(conn);
+                link.opening.insert((conn, room));
+                return;
+            }
+            // It is closing: the device is told when it is back.
+            LookupProblem::Unreachable
+        }
+        LinkState::Down(problem) => *problem,
+    };
+    link.waiting.insert((conn, room.clone()));
+    drop(following);
+    send(RoomEvent::Unreachable {
+        room,
+        hub: hub.to_string(),
+        problem,
+    });
+}
+
+/// Handles a request about a room `conn` has open at `hub`: history and
+/// push watches here, everything else passed on.
+async fn for_hub(
+    state: &AppState,
+    federation: &Arc<Federation>,
+    conn: RoomConnId,
+    user_id: i64,
+    hub: &Arc<str>,
+    request: RoomRequest,
+) -> anyhow::Result<()> {
+    let db = &state.db;
+    let send = |event: RoomEvent| state.rooms.lock().send(conn, &event);
+    let pass = |request: RoomRequest| {
+        let following = federation.follow.state.lock();
+        let sent = following
+            .links
+            .get(hub)
+            .is_some_and(|link| link.send(&LinkFrame::Request { conn, request }));
+        drop(following);
+        if !sent {
+            send(RoomEvent::Error {
+                room: None,
+                request: None,
+                message: format!("Could not reach {hub}. Try again later."),
+            });
+        }
+    };
+    // What this server keeps of the room for this person.
+    let window = |voice: bool| async move {
+        if !state.throttle.history(user_id) {
+            state.rooms.lock().send(
+                conn,
+                &RoomEvent::Error {
+                    room: None,
+                    request: None,
+                    message: "Too many history requests. Wait a minute.".into(),
+                },
+            );
+            return anyhow::Ok(None);
+        }
+        Ok(Some(voice))
+    };
+    let kept = |key: String, voice: bool| async move {
+        let retention = history::retention(state, &key, None).await?;
+        let keep = history::person(retention, state.db.keep(user_id).await?);
+        anyhow::Ok(if voice {
+            Window::voice(keep, now())
+        } else {
+            Window::text(keep, now())
+        })
+    };
+    match request {
+        RoomRequest::History { room, after, limit } => {
+            if window(false).await?.is_none() {
+                return Ok(());
+            }
+            let key = hub_key(&room, hub);
+            let window = kept(key.clone(), false).await?;
+            let limit = limit.clamp(1, MAX_HISTORY_BATCH);
+            let (messages, more) = db.history(&key, after, limit, window).await?;
+            send(RoomEvent::History {
+                room,
+                messages,
+                more,
+            });
+        }
+        RoomRequest::Missed { room, after } => {
+            if window(true).await?.is_none() {
+                return Ok(());
+            }
+            let key = hub_key(&room, hub);
+            let window = kept(key.clone(), true).await?;
+            let (turns, more) = db.missed(&key, after, MAX_HISTORY_BATCH, window).await?;
+            send(RoomEvent::Missed { room, turns, more });
+        }
+        RoomRequest::FetchTurn { room, seq } => {
+            if window(true).await?.is_none() {
+                return Ok(());
+            }
+            let key = hub_key(&room, hub);
+            let window = kept(key.clone(), true).await?;
+            match db.turn(&key, seq, window).await? {
+                Some(turn) => send(RoomEvent::Turn {
+                    room,
+                    seq,
+                    at: turn.at,
+                    epoch: turn.epoch,
+                    note: turn.note,
+                    frames: turn.frames,
+                }),
+                None => send(RoomEvent::Removed { room, seq }),
+            }
+        }
+        // Push watches are this server's alone. Nothing wakes a phone
+        // about a room on another server yet.
+        RoomRequest::Watch { .. } | RoomRequest::Unwatch { .. } => {}
+        RoomRequest::Remove {
+            room,
+            seq,
+            admin,
+            token,
+        } => {
+            // The hub knows the item by its own number.
+            match db.hub_seq_of(&hub_key(&room, hub), seq).await? {
+                Some(hub_seq) => pass(RoomRequest::Remove {
+                    room,
+                    seq: hub_seq,
+                    admin,
+                    token,
+                }),
+                None => send(RoomEvent::Removed { room, seq }),
+            }
+        }
+        RoomRequest::Leave { room } => {
+            pass(RoomRequest::Leave { room: room.clone() });
+            federation.follow.state.lock().drop_open(conn, &room, hub);
+        }
+        request => pass(request),
+    }
+    Ok(())
+}
+
+impl Federation {
+    /// A device's connection closed: the hubs it had rooms at are told,
+    /// and nothing more is passed to it.
+    pub(crate) fn left(&self, conn: RoomConnId) {
+        let mut following = self.follow.state.lock();
+        if let Some(opens) = following.opens.remove(&conn) {
+            for (room, hub) in opens {
+                let key = hub_key(&room, &hub);
+                if let Some(conns) = following.rooms.get_mut(&key) {
+                    conns.remove(&conn);
+                    if conns.is_empty() {
+                        following.rooms.remove(&key);
+                    }
+                }
+            }
+        }
+        for link in following.links.values_mut() {
+            link.open.retain(|(c, _)| *c != conn);
+            link.opening.retain(|(c, _)| *c != conn);
+            link.waiting.retain(|(c, _)| *c != conn);
+            if let LinkState::Dialing(asks) = &mut link.state {
+                asks.retain(|ask| ask.conn != conn);
+            }
+            if link.told.remove(&conn) {
+                link.send(&LinkFrame::Gone { conn });
+            }
+            link.close_if_idle();
+        }
+    }
+
+    /// Closes the links to servers this one no longer talks to; their
+    /// rooms are closed for the devices that had them open.
+    pub(crate) fn drop_refused_hubs(&self) {
+        let policy = self.policy.read();
+        let following = self.follow.state.lock();
+        for (hub, link) in &following.links {
+            if !policy.allows(hub)
+                && let LinkState::Up(tx) = &link.state
+            {
+                let _ = tx.send(Outbound::Close);
+            }
+        }
+    }
+
+    /// Tells every hub this server's people have rooms at that it is
+    /// back, so what waits for it comes now, and forgets rooms nobody
+    /// here opened for a long time.
+    pub(crate) async fn start_following(self: &Arc<Self>) {
+        let hubs = match self.db.hubs().await {
+            Ok(hubs) => hubs,
+            Err(e) => return tracing::warn!("reading the servers that host rooms: {e:#}"),
+        };
+        for hub in hubs {
+            if !self.allows(&hub) {
+                continue;
+            }
+            let federation = self.clone();
+            tokio::spawn(async move {
+                let Ok(through) = federation.db.delivered_through(&hub).await else {
+                    return;
+                };
+                let body = heimdall_proto::federation::DeliveriesAnswer { through };
+                let said: Result<serde_json::Value, _> =
+                    federation.post(&hub, "/since", &body).await;
+                if let Err(e) = said {
+                    tracing::debug!(peer = %hub, "could not ask another server for what waits: {e}");
+                }
+            });
+        }
+    }
+
+    /// Forgets rooms at other servers that nobody here opened for a long
+    /// time and of which nothing is kept any more, and old gaps.
+    pub(crate) async fn tidy_following(&self) {
+        let before = now() - FOLLOWER_SECONDS;
+        let tidied = async {
+            for (room, hub) in self.db.stale_hub_rooms(before).await? {
+                self.db.forget_hub_room(&room, &hub).await?;
+            }
+            self.db.tidy_hub_gaps(before).await
+        };
+        if let Err(e) = tidied.await {
+            tracing::warn!("tidying rooms on other servers: {e:#}");
+        }
+    }
+}
+
+/// Keeps this server's link to `hub`: opens it, serves it, and opens it
+/// again when it breaks, for as long as a device wants a room there.
+async fn run_uplink(state: AppState, federation: Arc<Federation>, hub: Arc<str>) {
+    let stopping = state.stop.stopping.clone();
+    let mut wait = FIRST_REDIAL;
+    loop {
+        let dialed = tokio::select! {
+            dialed = federation.open_link(&hub) => dialed,
+            _ = stopping.cancelled() => return,
+        };
+        let problem = match dialed {
+            Ok(upgraded) => {
+                wait = FIRST_REDIAL;
+                let config = WebSocketConfig::default()
+                    .max_message_size(Some(MAX_FRAME))
+                    .max_frame_size(Some(MAX_FRAME));
+                let socket =
+                    WebSocketStream::from_raw_socket(upgraded, Role::Client, Some(config)).await;
+                serve_uplink(&state, &federation, &hub, socket).await;
+                LookupProblem::Unreachable
+            }
+            Err(e) => {
+                tracing::debug!(peer = %hub, "could not open a link to another server: {e}");
+                lookup_problem(&e)
+            }
+        };
+        // Whoever had a room there, or asked for one, is told, and told
+        // again when the hub is back.
+        let mut told: Vec<(RoomConnId, String)> = Vec::new();
+        {
+            let mut following = federation.follow.state.lock();
+            let Some(link) = following.links.get_mut(&hub) else {
+                return;
+            };
+            if let LinkState::Dialing(asks) = &mut link.state {
+                for ask in asks.drain(..) {
+                    if let RoomRequest::Open { room, .. } = ask.request {
+                        told.push((ask.conn, room));
+                    }
+                }
+            }
+            told.extend(link.opening.drain());
+            let open: Vec<(RoomConnId, String)> = link.open.drain().collect();
+            link.told.clear();
+            link.state = LinkState::Down(problem);
+            link.waiting.extend(told.iter().cloned());
+            link.waiting.extend(open.iter().cloned());
+            for (conn, room) in &open {
+                following.drop_open(*conn, room, &hub);
+            }
+            told.extend(open);
+        }
+        {
+            let rooms = state.rooms.lock();
+            for (conn, room) in told {
+                rooms.send(
+                    conn,
+                    &RoomEvent::Unreachable {
+                        room,
+                        hub: hub.to_string(),
+                        problem,
+                    },
+                );
+            }
+        }
+        {
+            // Nobody waits any more: the link is not kept.
+            let mut following = federation.follow.state.lock();
+            let connected = state.rooms.lock();
+            let Some(link) = following.links.get_mut(&hub) else {
+                return;
+            };
+            link.waiting
+                .retain(|(conn, _)| connected.user_id(*conn).is_some());
+            if link.waiting.is_empty() {
+                following.links.remove(&hub);
+                return;
+            }
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = stopping.cancelled() => return,
+        }
+        wait = (wait * 2).min(MAX_REDIAL);
+    }
+}
+
+/// Serves an open link to `hub` until it closes.
+async fn serve_uplink<S>(
+    state: &AppState,
+    federation: &Arc<Federation>,
+    hub: &Arc<str>,
+    socket: WebSocketStream<S>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let stopping = state.stop.stopping.clone();
+    let (sink, mut stream) = socket.split();
+    let (tx, rx) = out_queue(LINK_BUDGET, &state.send_budget);
+    let mut writer = tokio::spawn(write_link(
+        sink,
+        rx,
+        |s| Message::Text(s.into()),
+        || Message::Ping(Default::default()),
+    ));
+    {
+        // What was asked while it opened goes now; whoever was told the
+        // hub could not be reached opens again.
+        let mut following = federation.follow.state.lock();
+        let Some(link) = following.links.get_mut(hub) else {
+            return;
+        };
+        let asks = match std::mem::replace(&mut link.state, LinkState::Up(tx.clone())) {
+            LinkState::Dialing(asks) => asks,
+            _ => Vec::new(),
+        };
+        for ask in asks {
+            if link.told.insert(ask.conn) {
+                let _ = tx.send(frame(&ask.intro));
+            }
+            if let RoomRequest::Open { room, .. } = &ask.request {
+                link.opening.insert((ask.conn, room.clone()));
+            }
+            let _ = tx.send(frame(&LinkFrame::Request {
+                conn: ask.conn,
+                request: ask.request,
+            }));
+        }
+        let waiting: Vec<(RoomConnId, String)> = link.waiting.drain().collect();
+        let rooms = state.rooms.lock();
+        for (conn, room) in waiting {
+            rooms.send(conn, &RoomEvent::Reachable { room });
+        }
+    }
+    tracing::info!(peer = %hub, "opened a link to another server");
+    // Devices told the hub is back get a while to open their rooms
+    // again; a link nobody uses by then is closed.
+    let unused = tokio::time::sleep(REOPEN_WAIT);
+    tokio::pin!(unused);
+    let mut writer_done = false;
+    let why = loop {
+        let msg = tokio::select! {
+            msg = tokio::time::timeout(LINK_IDLE, stream.next()) => msg,
+            _ = &mut unused, if !unused.is_elapsed() => {
+                if let Some(link) = federation.follow.state.lock().links.get(hub) {
+                    link.close_if_idle();
+                }
+                continue;
+            }
+            _ = &mut writer => {
+                writer_done = true;
+                break "its queue closed";
+            }
+            _ = stopping.cancelled() => break "this server is stopping",
+        };
+        let text = match msg {
+            Err(_) => break "it went quiet",
+            Ok(None | Some(Err(_)) | Some(Ok(Message::Close(_)))) => break "it closed",
+            Ok(Some(Ok(Message::Text(text)))) => text,
+            Ok(Some(Ok(_))) => continue,
+        };
+        if !federation.allows(hub) {
+            break "this server no longer talks to it";
+        }
+        let Ok(frame_) = serde_json::from_str::<LinkFrame>(text.as_str()) else {
+            break "it sent what could not be read";
+        };
+        let taken = match frame_ {
+            LinkFrame::Events { to, event } => pass_event(state, federation, hub, to, event).await,
+            LinkFrame::Deliver { deliveries: sent } => {
+                if sent.len() > MAX_DELIVERIES {
+                    break "it sent too much at once";
+                }
+                deliveries(state, hub, sent).await.map(|through| {
+                    let _ = tx.send(frame(&LinkFrame::Delivered { through }));
+                })
+            }
+            _ => break "it sent what only a follower sends",
+        };
+        if let Err(e) = taken {
+            tracing::error!("taking what another server sent: {e:#}");
+            break "the database failed";
+        }
+    };
+    tracing::info!(peer = %hub, why, "the link to another server closed");
+    if !writer_done {
+        // What is queued goes out first.
+        let _ = tx.send(Outbound::Close);
+        let _ = tokio::time::timeout(Duration::from_secs(5), &mut writer).await;
+        writer.abort();
+    }
+}
+
+/// Passes an event from `hub` to those of the connections it names that
+/// have its room open there.
+async fn pass_event(
+    state: &AppState,
+    federation: &Arc<Federation>,
+    hub: &Arc<str>,
+    to: Vec<u64>,
+    event: RoomEvent,
+) -> anyhow::Result<()> {
+    let db = &state.db;
+    // A hub does not send what this server makes itself.
+    let Ok(room) = event_room(&event) else {
+        return Ok(());
+    };
+    let room = room.map(str::to_string);
+    let follow = &federation.follow;
+    match event {
+        RoomEvent::Opened {
+            room,
+            sub,
+            exists,
+            others,
+            talk_limit,
+            channel,
+            retention,
+            ..
+        } => {
+            let key = hub_key(&room, hub);
+            for conn in to {
+                // Only what was asked for.
+                let asked = follow
+                    .state
+                    .lock()
+                    .links
+                    .get_mut(hub)
+                    .is_some_and(|link| link.opening.remove(&(conn, room.clone())));
+                if !asked {
+                    continue;
+                }
+                db.opened_hub_room(&room, hub, now()).await?;
+                // No more is kept here than the hub keeps, and no more
+                // than this server's own settings say.
+                db.set_hub_retention(&key, retention).await?;
+                let kept = history::retention(state, &key, None).await?;
+                let last = db.last_seq(&key).await?;
+                let gaps = db.hub_gaps(&room, hub, now() - FOLLOWER_SECONDS).await?;
+                {
+                    let mut following = follow.state.lock();
+                    let rooms = state.rooms.lock();
+                    if rooms.user_id(conn).is_none() {
+                        // It closed meanwhile.
+                        continue;
+                    }
+                    let Some(link) = following.links.get_mut(hub) else {
+                        continue;
+                    };
+                    link.open.insert((conn, room.clone()));
+                    following
+                        .opens
+                        .entry(conn)
+                        .or_default()
+                        .insert(room.clone(), hub.clone());
+                    following.rooms.entry(key.clone()).or_default().insert(conn);
+                    rooms.send(
+                        conn,
+                        &RoomEvent::Opened {
+                            room: room.clone(),
+                            sub,
+                            exists,
+                            others: others.clone(),
+                            talk_limit,
+                            channel: channel.clone(),
+                            retention: kept,
+                            last,
+                        },
+                    );
+                    for (from, to) in gaps {
+                        rooms.send(
+                            conn,
+                            &RoomEvent::Gap {
+                                room: room.clone(),
+                                hub: hub.to_string(),
+                                from,
+                                to,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        RoomEvent::Removed { room, seq } => {
+            // Deleted before it could be fetched: named by this server's
+            // number, if it is kept here.
+            if let Some(own) = db.seq_of_hub_item(&hub_key(&room, hub), seq).await? {
+                let following = follow.state.lock();
+                let rooms = state.rooms.lock();
+                for conn in to {
+                    if following.hub_of(conn, &room).as_ref() == Some(hub) {
+                        rooms.send(
+                            conn,
+                            &RoomEvent::Removed {
+                                room: room.clone(),
+                                seq: own,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        event => {
+            let out = matches!(
+                event,
+                RoomEvent::Banned { .. } | RoomEvent::Kicked { .. } | RoomEvent::Closed { .. }
+            );
+            let mut following = follow.state.lock();
+            for conn in to {
+                let known = following.links.get(hub).is_some_and(|link| {
+                    link.told.contains(&conn)
+                        && room.as_ref().is_none_or(|room| {
+                            let pair = (conn, room.clone());
+                            link.open.contains(&pair) || link.opening.contains(&pair)
+                        })
+                });
+                if !known {
+                    continue;
+                }
+                if out && let Some(room) = &room {
+                    following.drop_open(conn, room, hub);
+                }
+                state.rooms.lock().send(conn, &event);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Takes what `hub` delivers of rooms it hosts: keeps it for this
+/// server's people and tells those connected. Returns the last delivery
+/// this server now has from it.
+pub(crate) async fn deliveries(
+    state: &AppState,
+    hub: &str,
+    deliveries: Vec<Delivery>,
+) -> anyhow::Result<u64> {
+    let Some(federation) = state.federation.clone() else {
+        anyhow::bail!("federation is off");
+    };
+    let one = federation
+        .follow
+        .taking
+        .lock()
+        .entry(hub.to_string())
+        .or_default()
+        .clone();
+    let _one = one.lock().await;
+    let had = state.db.delivered_through(hub).await?;
+    let mut through = had;
+    for delivery in deliveries {
+        if delivery.id <= through {
+            continue;
+        }
+        through = delivery.id;
+        take(state, &federation, hub, delivery).await?;
+    }
+    if through != had {
+        state.db.set_delivered_through(hub, through).await?;
+    }
+    Ok(through)
+}
+
+/// Takes one delivery.
+async fn take(
+    state: &AppState,
+    federation: &Arc<Federation>,
+    hub: &str,
+    delivery: Delivery,
+) -> anyhow::Result<()> {
+    let db = &state.db;
+    let Delivery { room, at, item, .. } = delivery;
+    // Only rooms someone here opened there: anything else is dropped.
+    if !valid_room(&room) || !db.is_hub_room(&room, hub, now() - FOLLOWER_SECONDS).await? {
+        return Ok(());
+    }
+    let key = hub_key(&room, hub);
+    let tell = |event: RoomEvent| {
+        let conns: Vec<RoomConnId> = federation
+            .follow
+            .state
+            .lock()
+            .rooms
+            .get(&key)
+            .map(|conns| conns.iter().copied().collect())
+            .unwrap_or_default();
+        let rooms = state.rooms.lock();
+        for conn in conns {
+            rooms.send(conn, &event);
+        }
+    };
+    match item {
+        DeliveryItem::Message { seq, data } => {
+            if data.len() > MAX_MESSAGE {
+                return Ok(());
+            }
+            // A hub's clock does not put a message in the future here.
+            let at = at.min(now());
+            let retention = history::retention(state, &key, None).await?;
+            // Kept only if the hub keeps it, so that a deletion there
+            // always reaches the copy here.
+            let own = if seq != 0 && retention.keeps_text() {
+                let own = db.store_hub_text(&key, seq, at, &data).await?.unwrap_or(0);
+                db.prune_room(&key, retention, now()).await?;
+                own
+            } else {
+                0
+            };
+            tell(RoomEvent::Message {
+                room,
+                seq: own,
+                at,
+                data,
+            });
+        }
+        DeliveryItem::Removed { seq } => {
+            if let Some(own) = db.seq_of_hub_item(&key, seq).await? {
+                db.remove_item(&key, own).await?;
+                tell(RoomEvent::Removed { room, seq: own });
+            }
+        }
+        DeliveryItem::Retention { retention } => {
+            db.set_hub_retention(&key, retention).await?;
+            let kept = history::retention(state, &key, None).await?;
+            db.prune_room(&key, kept, now()).await?;
+            tell(RoomEvent::RetentionChanged {
+                room,
+                retention: kept,
+            });
+        }
+        DeliveryItem::Closed => {
+            db.forget_hub_room(&room, hub).await?;
+            tell(RoomEvent::Closed { room: room.clone() });
+            let mut following = federation.follow.state.lock();
+            let conns: Vec<RoomConnId> = following
+                .rooms
+                .get(&key)
+                .map(|conns| conns.iter().copied().collect())
+                .unwrap_or_default();
+            for conn in conns {
+                following.drop_open(conn, &room, hub);
+            }
+        }
+        DeliveryItem::Gap { from, to } => {
+            let to = to.min(now());
+            if from <= to {
+                db.add_hub_gap(&room, hub, from, to).await?;
+                tell(RoomEvent::Gap {
+                    room,
+                    hub: hub.to_string(),
+                    from,
+                    to,
+                });
+            }
+        }
+    }
+    Ok(())
+}

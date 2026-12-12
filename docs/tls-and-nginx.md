@@ -131,6 +131,35 @@ location /s2s/ {
 - Leave the location out when federation is off. The server answers
   `/s2s/` with "not found" anyway.
 
+Conversations that people on two servers share go over a WebSocket
+between the servers, at `/s2s/1/ws`. It needs a location of its own,
+before the one above, because a WebSocket needs the `Upgrade` and
+`Connection` headers that the other requests must not have:
+
+```nginx
+location = /s2s/1/ws {
+    proxy_pass http://heimdall;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_read_timeout 120s;
+    proxy_send_timeout 120s;
+    access_log off;
+}
+```
+
+- Each server pings the other every 20 seconds, so 120 seconds is
+  enough for both timeouts. With nginx's own 60 seconds the link also
+  holds.
+- Without this location the link's request reaches Heimdall without its
+  `Upgrade` header and is refused. People then get "SERVER cannot be
+  reached" for every conversation on another server, while lookups and
+  contact requests still work.
+- The upgrade request is signed like every other request. Do not add an
+  nginx rate limit here either.
+
 With federation on, the discovery document carries `Cache-Control:
 max-age=3600`. Other servers keep it for that long. Do not let nginx or
 a CDN keep it longer.

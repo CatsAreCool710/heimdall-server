@@ -1,0 +1,658 @@
+//! Hosting rooms for people on other servers: this server as a room's
+//! hub.
+//!
+//! A server whose people have rooms open here keeps one live link to
+//! this server ([`link`]). Each of their devices' connections becomes a
+//! room connection here, as if the device had connected itself: its
+//! requests come over the link and are handled by [`crate::rooms`], and
+//! the events it would get go back over the link, one copy for each
+//! server.
+//!
+//! What a room keeps (sealed messages, deletions, its history setting,
+//! its closing) goes to each server that follows the room through a
+//! queue in the database, so a server that is down gets it when it is
+//! back: over the link when there is one, otherwise as a signed request
+//! ([`deliver`]). The rules are in `docs/federation.md` of the protocol
+//! repository.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{OriginalUri, State};
+use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use heimdall_proto::federation::{
+    DELIVERY_SECONDS, Deliveries, DeliveriesAnswer, Delivery, DeliveryItem, LinkFrame,
+    MAX_DELIVERIES,
+};
+use heimdall_proto::{MAX_FRAME, RoomEvent, split_address};
+use http::{HeaderMap, Method, StatusCode};
+use parking_lot::Mutex;
+use tokio::sync::{Notify, watch};
+
+use super::routes::{Signed, bad_request};
+use super::{Federation, sign};
+use crate::AppState;
+use crate::history::now;
+use crate::hub::{OutTx, Outbound, out_queue};
+use crate::rooms::{self, Kept, Relay, RoomConnId, Sink};
+
+/// How much may wait to be written to one link: every device of a whole
+/// server reads through it.
+pub(crate) const LINK_BUDGET: usize = 16 * 1024 * 1024;
+
+/// How often each end of a link pings the other.
+pub(crate) const LINK_PING: Duration = Duration::from_secs(20);
+
+/// A link that says nothing for this long is closed.
+pub(crate) const LINK_IDLE: Duration = Duration::from_secs(70);
+
+/// How long one write to a link may take.
+pub(crate) const LINK_WRITE: Duration = Duration::from_secs(20);
+
+/// How long a follower has to say that a batch sent over the link
+/// arrived.
+const ACK_WAIT: Duration = Duration::from_secs(15);
+
+/// The first wait before a follower that could not be reached is tried
+/// again; it doubles each time, up to [`MAX_RETRY`].
+const FIRST_RETRY: Duration = Duration::from_secs(2);
+const MAX_RETRY: Duration = Duration::from_secs(300);
+
+/// Most bytes of items in one batch, well under the largest request.
+const MAX_BATCH_BYTES: usize = MAX_FRAME / 2;
+
+/// The longest account address a follower may name.
+const MAX_ADDRESS: usize = 320;
+
+/// The links followers have open to this server, and the queues to them.
+#[derive(Default)]
+pub(crate) struct Host {
+    next_link: AtomicU64,
+    /// The newest link from each server.
+    links: Mutex<HashMap<String, HostLink>>,
+    /// What sends each server its queue.
+    deliverers: Mutex<HashMap<String, Arc<Deliverer>>>,
+}
+
+#[derive(Clone)]
+struct HostLink {
+    id: u64,
+    tx: OutTx,
+    /// The last delivery the follower said it has, over this link.
+    acked: Arc<watch::Sender<u64>>,
+}
+
+/// Wakes the task that sends one server its queue.
+#[derive(Default)]
+struct Deliverer {
+    /// Something new waits.
+    wake: Notify,
+    /// The server is back: try now, whatever the wait.
+    retry: Notify,
+}
+
+/// One device of another server's account, as this server knows it.
+struct Remote {
+    conn: RoomConnId,
+    user_id: i64,
+    challenge: Vec<u8>,
+}
+
+impl Federation {
+    /// Starts passing what rooms keep to the servers that follow them.
+    pub(crate) async fn start_hosting(
+        state: &AppState,
+        background: &mut tokio::task::JoinSet<()>,
+    ) -> anyhow::Result<()> {
+        let Some(federation) = state.federation.clone() else {
+            return Ok(());
+        };
+        *federation.followed.write() = state.db.followed_rooms().await?.into_iter().collect();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Kept>();
+        state.rooms.lock().set_relay(Relay {
+            tx,
+            followed: federation.followed.clone(),
+        });
+        // What waited when the server stopped goes out now.
+        for domain in state.db.delivery_domains().await? {
+            federation.kick(state, &domain, false);
+        }
+        let state = state.clone();
+        background.spawn(async move {
+            while let Some(kept) = rx.recv().await {
+                if let Err(e) = queue(&state, &federation, kept).await {
+                    tracing::error!("queueing for other servers: {e:#}");
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// Someone of `account`'s server opened `room`: what it keeps goes
+    /// there too from now on.
+    pub(crate) async fn follow(&self, room: &str, account: &str) -> anyhow::Result<()> {
+        let (_, Some(domain)) = split_address(account) else {
+            return Ok(());
+        };
+        self.db.follow_room(room, domain, now()).await?;
+        self.followed.write().insert(room.to_string());
+        Ok(())
+    }
+
+    /// Whether `proof`, made at `at`, opens a room for the first time:
+    /// each is taken once, and remembered for as long as it could be
+    /// sent again.
+    pub(crate) fn fresh_proof(&self, proof: &[u8], at: u64) -> bool {
+        use sha2::Digest;
+        let seen: [u8; 32] = sha2::Sha256::digest(proof).into();
+        let forget_at = at + 2 * heimdall_proto::REMOTE_PROOF_SECONDS;
+        self.proofs.lock().insert(seen, forget_at).is_none()
+    }
+
+    /// Counts a conversation that `account`, on another server, starts
+    /// here. False once it has started as many as an account may a day.
+    pub(crate) fn may_make_room(&self, account: &str) -> bool {
+        self.limits
+            .rooms_made
+            .check_key(&account.to_string())
+            .is_ok()
+    }
+
+    /// Wakes what sends `domain` its queue, starting it if need be.
+    /// `at_once`: the server is known to be back, so do not wait out a
+    /// retry.
+    pub(crate) fn kick(self: &Arc<Self>, state: &AppState, domain: &str, at_once: bool) {
+        let deliverer = {
+            let mut deliverers = self.host.deliverers.lock();
+            match deliverers.get(domain) {
+                Some(deliverer) => deliverer.clone(),
+                None => {
+                    let deliverer = Arc::new(Deliverer::default());
+                    deliverers.insert(domain.to_string(), deliverer.clone());
+                    tokio::spawn(run_deliverer(
+                        state.clone(),
+                        self.clone(),
+                        domain.to_string(),
+                        deliverer.clone(),
+                    ));
+                    deliverer
+                }
+            }
+        };
+        deliverer.wake.notify_one();
+        if at_once {
+            deliverer.retry.notify_one();
+        }
+    }
+
+    /// Closes the links of servers this one no longer talks to.
+    pub(crate) fn drop_refused_links(&self) {
+        let policy = self.policy.read();
+        self.host.links.lock().retain(|domain, link| {
+            let keep = policy.allows(domain);
+            if !keep {
+                let _ = link.tx.send(Outbound::Close);
+            }
+            keep
+        });
+    }
+
+    /// Forgets proofs too old to be sent again, and followers that are
+    /// gone.
+    pub(crate) async fn tidy_hosting(&self, hourly: bool) {
+        let at = u64::try_from(now()).unwrap_or(0);
+        self.proofs.lock().retain(|_, forget_at| at < *forget_at);
+        if !hourly {
+            return;
+        }
+        self.limits.rooms_made.retain_recent();
+        let before = now() - heimdall_proto::federation::FOLLOWER_SECONDS;
+        let tidied = async {
+            self.db.tidy_followers(before).await?;
+            self.db.followed_rooms().await
+        };
+        match tidied.await {
+            // A room followed since the list was read stays in it.
+            Ok(rooms) => self.followed.write().extend(rooms),
+            Err(e) => tracing::warn!("tidying the rooms other servers follow: {e:#}"),
+        }
+    }
+}
+
+/// Puts something a room keeps in the queue of each server that follows
+/// the room, and wakes what sends them.
+async fn queue(state: &AppState, federation: &Arc<Federation>, kept: Kept) -> anyhow::Result<()> {
+    let domains: Vec<String> = state
+        .db
+        .room_followers(&kept.room)
+        .await?
+        .into_iter()
+        .filter(|d| federation.allows(d))
+        .collect();
+    let closed = matches!(kept.item, DeliveryItem::Closed);
+    if !domains.is_empty() {
+        let item = serde_json::to_vec(&kept.item)?;
+        state
+            .db
+            .queue_delivery(&domains, &kept.room, kept.at, &item)
+            .await?;
+        for domain in &domains {
+            federation.kick(state, domain, false);
+        }
+    }
+    if closed {
+        // Nothing more of it goes anywhere.
+        state.db.unfollow_room(&kept.room).await?;
+        federation.followed.write().remove(&kept.room);
+    }
+    Ok(())
+}
+
+/// Sends `domain` what waits for it, for as long as the server runs:
+/// when something new waits, and again after a wait when it could not be
+/// reached.
+async fn run_deliverer(
+    state: AppState,
+    federation: Arc<Federation>,
+    domain: String,
+    deliverer: Arc<Deliverer>,
+) {
+    let stopping = state.stop.stopping.clone();
+    let mut wait = FIRST_RETRY;
+    loop {
+        if stopping.is_cancelled() {
+            return;
+        }
+        match deliver_batch(&state, &federation, &domain).await {
+            Ok(true) => wait = FIRST_RETRY,
+            Ok(false) => {
+                wait = FIRST_RETRY;
+                tokio::select! {
+                    _ = deliverer.wake.notified() => {}
+                    _ = stopping.cancelled() => return,
+                }
+            }
+            Err(e) => {
+                tracing::debug!(peer = %domain, "could not deliver to another server: {e:#}");
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = deliverer.retry.notified() => {}
+                    _ = stopping.cancelled() => return,
+                }
+                wait = (wait * 2).min(MAX_RETRY);
+            }
+        }
+    }
+}
+
+/// Sends `domain` the first batch of what waits for it. False if nothing
+/// waits.
+async fn deliver_batch(
+    state: &AppState,
+    federation: &Arc<Federation>,
+    domain: &str,
+) -> anyhow::Result<bool> {
+    let db = &state.db;
+    if !federation.allows(domain) {
+        db.drop_follower(domain).await?;
+        return Ok(false);
+    }
+    let max_bytes = u64::from(federation.section.limits.queue_megabytes) * 1024 * 1024;
+    let dropped = db
+        .expire_deliveries(domain, now() - DELIVERY_SECONDS, max_bytes, |from, to| {
+            serde_json::to_vec(&DeliveryItem::Gap { from, to }).expect("a gap is JSON")
+        })
+        .await?;
+    if dropped > 0 {
+        tracing::info!(
+            peer = domain,
+            dropped,
+            "dropped items held for a server that could not be reached"
+        );
+    }
+    let waiting = db.waiting_deliveries(domain, MAX_DELIVERIES).await?;
+    let Some(last) = waiting.last().map(|w| w.id) else {
+        return Ok(false);
+    };
+    let mut deliveries = Vec::with_capacity(waiting.len());
+    let mut bytes = 0;
+    let mut through = last;
+    for w in waiting {
+        bytes += w.item.len();
+        if !deliveries.is_empty() && bytes > MAX_BATCH_BYTES {
+            break;
+        }
+        through = w.id;
+        // Written by this server: one that does not read is skipped.
+        if let Ok(item) = serde_json::from_slice(&w.item) {
+            deliveries.push(Delivery {
+                id: w.id,
+                room: w.room,
+                at: w.at,
+                item,
+            });
+        }
+    }
+    let link = federation.host.links.lock().get(domain).cloned();
+    let has = match link {
+        Some(link) => {
+            let frame = serde_json::to_string(&LinkFrame::Deliver { deliveries })?;
+            let mut acked = link.acked.subscribe();
+            link.tx
+                .send(Outbound::Text(frame))
+                .map_err(|()| anyhow::anyhow!("its link is closing"))?;
+            let reached = tokio::time::timeout(ACK_WAIT, acked.wait_for(|has| *has >= through))
+                .await
+                .map_err(|_| anyhow::anyhow!("it did not say the batch arrived"))?
+                .map_err(|_| anyhow::anyhow!("its link closed"))?;
+            *reached
+        }
+        None => {
+            let answer: DeliveriesAnswer = federation
+                .post(domain, "/deliver", &Deliveries { deliveries })
+                .await?;
+            answer.through
+        }
+    };
+    db.delivered(domain, has.min(through)).await?;
+    anyhow::ensure!(has >= through, "it did not take the whole batch");
+    Ok(true)
+}
+
+/// `POST /s2s/1/since`: the sender has everything up to a delivery, and
+/// is back to take what waits.
+pub(crate) async fn since(State(state): State<AppState>, signed: Signed) -> Response {
+    let answer: DeliveriesAnswer = match signed.json() {
+        Ok(answer) => answer,
+        Err(refused) => return refused,
+    };
+    let Some(federation) = state.federation.clone() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if let Err(e) = state.db.delivered(&signed.origin, answer.through).await {
+        tracing::error!("noting what another server has: {e:#}");
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    federation.kick(&state, &signed.origin, true);
+    axum::Json(serde_json::json!({})).into_response()
+}
+
+/// `GET /s2s/1/ws`: a follower's live link. The upgrade request is
+/// signed like any other.
+pub(crate) async fn link(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+) -> Response {
+    let Some(federation) = state.federation.clone() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let target = uri.path_and_query().map_or(uri.path(), |t| t.as_str());
+    let body = Bytes::new();
+    let received = sign::Received {
+        method: &method,
+        target,
+        headers: &headers,
+        body: &body,
+    };
+    let accepted = match federation.accept(&received).await {
+        Ok(accepted) => accepted,
+        Err(refused) => return refused.into_response(),
+    };
+    ws.max_message_size(MAX_FRAME)
+        .max_frame_size(MAX_FRAME)
+        .on_upgrade(move |socket| serve(state, federation, accepted.origin, accepted.new, socket))
+}
+
+/// Writes what is queued for a link to its socket, and pings it. Ends
+/// when the queue closes, runs over, or the socket stops taking.
+pub(crate) async fn write_link<S, M>(
+    mut sink: S,
+    mut rx: crate::hub::OutRx,
+    text: impl Fn(String) -> M,
+    ping: impl Fn() -> M,
+) where
+    S: futures_util::Sink<M> + Unpin,
+{
+    let mut tick = tokio::time::interval(LINK_PING);
+    tick.tick().await;
+    loop {
+        let msg = tokio::select! {
+            out = rx.recv() => match out {
+                Some(Outbound::Text(s)) => text(s),
+                Some(Outbound::Binary(_)) => continue,
+                Some(Outbound::Close | Outbound::GoingAway) | None => break,
+            },
+            _ = tick.tick() => ping(),
+        };
+        match tokio::time::timeout(LINK_WRITE, sink.send(msg)).await {
+            Ok(Ok(())) => {}
+            _ => break,
+        }
+    }
+    let _ = tokio::time::timeout(LINK_WRITE, sink.close()).await;
+}
+
+/// Serves one follower's link until it closes.
+async fn serve(
+    state: AppState,
+    federation: Arc<Federation>,
+    origin: String,
+    new: bool,
+    socket: WebSocket,
+) {
+    let _serving = state.stop.connections.token();
+    let stopping = state.stop.stopping.clone();
+    let (sink, mut stream) = socket.split();
+    let (tx, rx) = out_queue(LINK_BUDGET, &state.send_budget);
+    let mut writer = tokio::spawn(write_link(
+        sink,
+        rx,
+        |s| Message::Text(s.into()),
+        || Message::Ping(Default::default()),
+    ));
+    let id = federation.host.next_link.fetch_add(1, Ordering::SeqCst) + 1;
+    let (acked, _) = watch::channel(0u64);
+    let acked = Arc::new(acked);
+    federation.host.links.lock().insert(
+        origin.clone(),
+        HostLink {
+            id,
+            tx: tx.clone(),
+            acked: acked.clone(),
+        },
+    );
+    tracing::info!(peer = %origin, "another server opened its link");
+    // What waits for it goes over the link now.
+    federation.kick(&state, &origin, true);
+
+    let mut conns: HashMap<u64, Remote> = HashMap::new();
+    // However the link ends, its connections leave their rooms.
+    let most = {
+        let limit = federation.section.limits.link_connections as usize;
+        if new {
+            (limit * federation.section.limits.new_peer_percent as usize / 100).max(1)
+        } else {
+            limit
+        }
+    };
+    let mut writer_done = false;
+    let why = loop {
+        let msg = tokio::select! {
+            msg = tokio::time::timeout(LINK_IDLE, stream.next()) => msg,
+            _ = &mut writer => {
+                writer_done = true;
+                break "its queue closed";
+            }
+            _ = stopping.cancelled() => break "this server is stopping",
+        };
+        let text = match msg {
+            Err(_) => break "it went quiet",
+            Ok(None | Some(Err(_)) | Some(Ok(Message::Close(_)))) => break "it closed",
+            Ok(Some(Ok(Message::Text(text)))) => text,
+            Ok(Some(Ok(_))) => continue,
+        };
+        if !federation.allows(&origin) {
+            break "this server no longer talks to it";
+        }
+        let Ok(frame) = serde_json::from_str::<LinkFrame>(text.as_str()) else {
+            break "it sent what could not be read";
+        };
+        let error = |conn: u64, message: &str| {
+            let frame = LinkFrame::Events {
+                to: vec![conn],
+                event: RoomEvent::Error {
+                    room: None,
+                    request: None,
+                    message: message.into(),
+                },
+            };
+            if let Ok(frame) = serde_json::to_string(&frame) {
+                let _ = tx.send(Outbound::Text(frame));
+            }
+        };
+        match frame {
+            LinkFrame::Conn {
+                conn,
+                account,
+                challenge,
+                hidden,
+            } => {
+                // Only its own accounts, named as addresses are compared.
+                let (name, domain) = split_address(&account);
+                let own = domain == Some(origin.as_str())
+                    && account.len() <= MAX_ADDRESS
+                    && !name.is_empty()
+                    && heimdall_proto::address_key(name, &origin) == account;
+                if !own || challenge.len() != 32 {
+                    break "it named an account that is not its own";
+                }
+                if let Some(old) = conns.remove(&conn) {
+                    state.rooms.lock().disconnect(old.conn);
+                }
+                if conns.len() >= most {
+                    federation.count(&origin, |t| t.refused += 1);
+                    error(
+                        conn,
+                        "Too many people from your server are connected there.",
+                    );
+                    continue;
+                }
+                let user_id = match state.db.remote_member(&account, now()).await {
+                    Ok(id) => -id,
+                    Err(e) => {
+                        tracing::error!("numbering an account on another server: {e:#}");
+                        break "the database failed";
+                    }
+                };
+                let room_conn = {
+                    let mut rooms = state.rooms.lock();
+                    let room_conn = rooms.connect(
+                        Sink::Link {
+                            link: id,
+                            tx: tx.clone(),
+                            conn,
+                        },
+                        account,
+                        user_id,
+                    );
+                    rooms.set_hidden(room_conn, hidden);
+                    room_conn
+                };
+                conns.insert(
+                    conn,
+                    Remote {
+                        conn: room_conn,
+                        user_id,
+                        challenge,
+                    },
+                );
+            }
+            LinkFrame::Request { conn, request } => {
+                let Some(remote) = conns.get(&conn) else {
+                    error(conn, "Open the conversation again.");
+                    continue;
+                };
+                if federation
+                    .limits
+                    .link_requests
+                    .check(&origin, 1, new)
+                    .is_err()
+                {
+                    federation.count(&origin, |t| t.refused += 1);
+                    error(conn, "Your server is sending too fast. Slow down.");
+                    continue;
+                }
+                federation.count(&origin, |t| t.requests_in += 1);
+                rooms::handle_remote(
+                    &state,
+                    remote.conn,
+                    remote.user_id,
+                    &remote.challenge,
+                    request,
+                )
+                .await;
+            }
+            LinkFrame::Gone { conn } => {
+                if let Some(remote) = conns.remove(&conn) {
+                    state.rooms.lock().disconnect(remote.conn);
+                }
+            }
+            LinkFrame::Delivered { through } => {
+                acked.send_if_modified(|has| {
+                    let more = through > *has;
+                    *has = (*has).max(through);
+                    more
+                });
+            }
+            LinkFrame::Events { .. } | LinkFrame::Deliver { .. } => {
+                break "it sent what only a room's own server sends";
+            }
+        }
+    };
+    tracing::info!(peer = %origin, why, "another server's link closed");
+    {
+        let mut rooms = state.rooms.lock();
+        for remote in conns.values() {
+            rooms.disconnect(remote.conn);
+        }
+    }
+    {
+        let mut links = federation.host.links.lock();
+        if links.get(&origin).is_some_and(|l| l.id == id) {
+            links.remove(&origin);
+        }
+    }
+    if !writer_done {
+        // What is queued goes out first.
+        let _ = tx.send(Outbound::Close);
+        let _ = tokio::time::timeout(LINK_WRITE, &mut writer).await;
+        writer.abort();
+    }
+}
+
+/// `POST /s2s/1/deliver`: what rooms the sender hosts keep, for this
+/// server's people ([`super::follow`]).
+pub(crate) async fn deliver(State(state): State<AppState>, signed: Signed) -> Response {
+    let deliveries: Deliveries = match signed.json() {
+        Ok(deliveries) => deliveries,
+        Err(refused) => return refused,
+    };
+    if deliveries.deliveries.len() > MAX_DELIVERIES {
+        return bad_request("too many deliveries at once");
+    }
+    match super::follow::deliveries(&state, &signed.origin, deliveries.deliveries).await {
+        Ok(through) => axum::Json(DeliveriesAnswer { through }).into_response(),
+        Err(e) => {
+            tracing::error!("taking deliveries from another server: {e:#}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}

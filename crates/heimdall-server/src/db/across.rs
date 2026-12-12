@@ -1,0 +1,467 @@
+//! What rooms shared with other servers keep: for a room this server
+//! hosts, which servers follow it and what waits to be sent them; for a
+//! room another server hosts, that this server's people opened it, the
+//! hub's numbers for what is kept of it here, and what the hub dropped.
+
+use heimdall_proto::Retention;
+use sqlx::Row;
+
+use super::Db;
+
+/// One thing waiting to be sent to another server.
+pub struct Waiting {
+    pub id: u64,
+    pub room: String,
+    pub at: i64,
+    /// A `DeliveryItem`, as JSON.
+    pub item: Vec<u8>,
+}
+
+/// The name a room another server hosts is filed under here.
+pub fn hub_key(room: &str, hub: &str) -> String {
+    format!("{room}@{hub}")
+}
+
+impl Db {
+    // --- a room this server hosts -------------------------------------------
+
+    /// The number of the account `address` on another server, made the
+    /// first time it is seen. Always above zero: callers negate it.
+    pub async fn remote_member(&self, address: &str, now: i64) -> anyhow::Result<i64> {
+        Ok(sqlx::query_scalar(
+            "INSERT INTO remote_members (address, seen_at) VALUES (?1, ?2)
+             ON CONFLICT (address) DO UPDATE SET seen_at = excluded.seen_at RETURNING id",
+        )
+        .bind(address)
+        .bind(now)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// Someone on `domain` opened `room`: what it keeps goes there too.
+    pub async fn follow_room(&self, room: &str, domain: &str, now: i64) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO room_followers (room, domain, seen_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (room, domain) DO UPDATE SET seen_at = excluded.seen_at",
+        )
+        .bind(room)
+        .bind(domain)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Every room with a follower.
+    pub async fn followed_rooms(&self) -> anyhow::Result<Vec<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT DISTINCT room FROM room_followers")
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
+    /// The servers that follow `room`.
+    pub async fn room_followers(&self, room: &str) -> anyhow::Result<Vec<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT domain FROM room_followers WHERE room = ? ORDER BY domain")
+                .bind(room)
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
+    /// Forgets followers none of whose people opened the room since
+    /// `before`, every follower of a room that is gone when `room` names
+    /// it, and gap notes older than `before`.
+    pub async fn tidy_followers(&self, before: i64) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM room_followers WHERE seen_at < ?")
+            .bind(before)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("DELETE FROM federation_outbox WHERE gap = 1 AND at < ?")
+            .bind(before)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("DELETE FROM remote_members WHERE seen_at < ?")
+            .bind(before)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// `room` is gone: nothing more of it goes anywhere.
+    pub async fn unfollow_room(&self, room: &str) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM room_followers WHERE room = ?")
+            .bind(room)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Puts `item` of `room` in the queue of each of `domains`.
+    pub async fn queue_delivery(
+        &self,
+        domains: &[String],
+        room: &str,
+        at: i64,
+        item: &[u8],
+    ) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        for domain in domains {
+            sqlx::query(
+                "INSERT INTO federation_outbox (domain, room, at, item) VALUES (?, ?, ?, ?)",
+            )
+            .bind(domain)
+            .bind(room)
+            .bind(at)
+            .bind(item)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The first `limit` things waiting for `domain`.
+    pub async fn waiting_deliveries(
+        &self,
+        domain: &str,
+        limit: usize,
+    ) -> anyhow::Result<Vec<Waiting>> {
+        Ok(sqlx::query(
+            "SELECT id, room, at, item FROM federation_outbox WHERE domain = ? ORDER BY id LIMIT ?",
+        )
+        .bind(domain)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(|r| Waiting {
+            id: r.get::<i64, _>(0) as u64,
+            room: r.get(1),
+            at: r.get(2),
+            item: r.get(3),
+        })
+        .collect())
+    }
+
+    /// `domain` has everything up to and including delivery `through`.
+    pub async fn delivered(&self, domain: &str, through: u64) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM federation_outbox WHERE domain = ? AND id <= ?")
+            .bind(domain)
+            .bind(i64::try_from(through).unwrap_or(i64::MAX))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// How many things wait for `domain`, and their bytes.
+    pub async fn deliveries_waiting(&self, domain: &str) -> anyhow::Result<(u64, u64)> {
+        let row = sqlx::query(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(item)), 0) FROM federation_outbox WHERE domain = ?",
+        )
+        .bind(domain)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok((row.get::<i64, _>(0) as u64, row.get::<i64, _>(1) as u64))
+    }
+
+    /// The servers something waits for.
+    pub async fn delivery_domains(&self) -> anyhow::Result<Vec<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT DISTINCT domain FROM federation_outbox")
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
+    /// The servers that follow a room here, or that something waits for.
+    pub async fn follower_domains(&self) -> anyhow::Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT domain FROM room_followers UNION SELECT domain FROM federation_outbox",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Drops what has waited for `domain` since before `before`, and the
+    /// oldest of what waits while it is more than `max_bytes` in all.
+    /// Each room that lost something gets a note of the gap, made by
+    /// `gap` from the times of the first and last item dropped. Returns
+    /// how many items were dropped.
+    pub async fn expire_deliveries(
+        &self,
+        domain: &str,
+        before: i64,
+        max_bytes: u64,
+        gap: impl Fn(i64, i64) -> Vec<u8>,
+    ) -> anyhow::Result<u64> {
+        let mut tx = self.pool.begin().await?;
+        let rows = sqlx::query(
+            "SELECT id, room, at, LENGTH(item) FROM federation_outbox
+              WHERE domain = ? AND gap = 0 ORDER BY id",
+        )
+        .bind(domain)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut total: u64 = rows.iter().map(|r| r.get::<i64, _>(3) as u64).sum();
+        // Room to the times of the first and last item dropped.
+        let mut gaps: Vec<(String, i64, i64)> = Vec::new();
+        let mut dropped = 0u64;
+        let mut last_id = 0i64;
+        for row in &rows {
+            let (id, room, at, size): (i64, String, i64, i64) =
+                (row.get(0), row.get(1), row.get(2), row.get(3));
+            if at >= before && total <= max_bytes {
+                break;
+            }
+            total = total.saturating_sub(size as u64);
+            dropped += 1;
+            last_id = id;
+            match gaps.iter_mut().find(|(r, _, _)| *r == room) {
+                Some((_, from, to)) => {
+                    *from = (*from).min(at);
+                    *to = (*to).max(at);
+                }
+                None => gaps.push((room, at, at)),
+            }
+        }
+        if dropped == 0 {
+            return Ok(0);
+        }
+        sqlx::query("DELETE FROM federation_outbox WHERE domain = ? AND gap = 0 AND id <= ?")
+            .bind(domain)
+            .bind(last_id)
+            .execute(&mut *tx)
+            .await?;
+        for (room, from, to) in gaps {
+            sqlx::query(
+                "INSERT INTO federation_outbox (domain, room, at, gap, item) VALUES (?, ?, ?, 1, ?)",
+            )
+            .bind(domain)
+            .bind(&room)
+            .bind(to)
+            .bind(gap(from, to))
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(dropped)
+    }
+
+    /// Forgets everything about `domain` as a follower: an operator
+    /// blocked it.
+    pub async fn drop_follower(&self, domain: &str) -> anyhow::Result<()> {
+        for table in ["room_followers", "federation_outbox"] {
+            sqlx::query(&format!("DELETE FROM {table} WHERE domain = ?"))
+                .bind(domain)
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(())
+    }
+
+    // --- a room another server hosts ----------------------------------------
+
+    /// Someone here opened `room` at `hub`.
+    pub async fn opened_hub_room(&self, room: &str, hub: &str, now: i64) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO hub_rooms (room, hub, opened_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (room, hub) DO UPDATE SET opened_at = excluded.opened_at",
+        )
+        .bind(room)
+        .bind(hub)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Whether someone here opened `room` at `hub` since `since`.
+    pub async fn is_hub_room(&self, room: &str, hub: &str, since: i64) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar::<_, i64>(
+            "SELECT 1 FROM hub_rooms WHERE room = ? AND hub = ? AND opened_at >= ?",
+        )
+        .bind(room)
+        .bind(hub)
+        .bind(since)
+        .fetch_optional(&self.pool)
+        .await?
+        .is_some())
+    }
+
+    /// The servers that host rooms this server's people opened.
+    pub async fn hubs(&self) -> anyhow::Result<Vec<String>> {
+        Ok(sqlx::query_scalar("SELECT DISTINCT hub FROM hub_rooms")
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    /// Rooms at other servers nobody here opened since `before` and of
+    /// which nothing is kept any more, as (room, hub).
+    pub async fn stale_hub_rooms(&self, before: i64) -> anyhow::Result<Vec<(String, String)>> {
+        Ok(sqlx::query(
+            "SELECT room, hub FROM hub_rooms h WHERE opened_at < ?
+              AND NOT EXISTS (SELECT 1 FROM room_items i WHERE i.room = h.room || '@' || h.hub)",
+        )
+        .bind(before)
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect())
+    }
+
+    /// Forgets `room` at `hub` and everything kept of it here.
+    pub async fn forget_hub_room(&self, room: &str, hub: &str) -> anyhow::Result<()> {
+        self.purge_room(&hub_key(room, hub)).await?;
+        for table in ["hub_rooms", "hub_gaps"] {
+            sqlx::query(&format!("DELETE FROM {table} WHERE room = ? AND hub = ?"))
+                .bind(room)
+                .bind(hub)
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// How many items are kept here of `room` at `hub`.
+    pub async fn hub_items(&self, room: &str, hub: &str) -> anyhow::Result<u64> {
+        Ok(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM room_items WHERE room = ?")
+                .bind(hub_key(room, hub))
+                .fetch_one(&self.pool)
+                .await? as u64,
+        )
+    }
+
+    /// The last delivery this server has from `hub`.
+    pub async fn delivered_through(&self, hub: &str) -> anyhow::Result<u64> {
+        Ok(
+            sqlx::query_scalar::<_, i64>("SELECT through FROM federation_hubs WHERE domain = ?")
+                .bind(hub)
+                .fetch_optional(&self.pool)
+                .await?
+                .unwrap_or(0) as u64,
+        )
+    }
+
+    pub async fn set_delivered_through(&self, hub: &str, through: u64) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO federation_hubs (domain, through) VALUES (?1, ?2)
+             ON CONFLICT (domain) DO UPDATE SET through = excluded.through",
+        )
+        .bind(hub)
+        .bind(i64::try_from(through).unwrap_or(i64::MAX))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Keeps a sealed text message of a room another server hosts, filed
+    /// under `key`, with the hub's number for it. Returns this server's
+    /// number; the one it already has if the hub sent it before.
+    pub async fn store_hub_text(
+        &self,
+        key: &str,
+        hub_seq: u64,
+        at: i64,
+        data: &[u8],
+    ) -> anyhow::Result<Option<u64>> {
+        if let Some(seq) = self.seq_of_hub_item(key, hub_seq).await? {
+            return Ok(Some(seq));
+        }
+        let Some(seq) = self.store_text(key, None, at, data).await? else {
+            return Ok(None);
+        };
+        sqlx::query("UPDATE room_items SET hub_seq = ? WHERE room = ? AND seq = ?")
+            .bind(hub_seq as i64)
+            .bind(key)
+            .bind(seq as i64)
+            .execute(&self.pool)
+            .await?;
+        Ok(Some(seq))
+    }
+
+    /// This server's number for the item the hub numbered `hub_seq`.
+    pub async fn seq_of_hub_item(&self, key: &str, hub_seq: u64) -> anyhow::Result<Option<u64>> {
+        Ok(sqlx::query_scalar::<_, i64>(
+            "SELECT seq FROM room_items WHERE room = ? AND hub_seq = ?",
+        )
+        .bind(key)
+        .bind(hub_seq as i64)
+        .fetch_optional(&self.pool)
+        .await?
+        .map(|seq| seq as u64))
+    }
+
+    /// The hub's number for the item this server numbered `seq`.
+    pub async fn hub_seq_of(&self, key: &str, seq: u64) -> anyhow::Result<Option<u64>> {
+        Ok(sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT hub_seq FROM room_items WHERE room = ? AND seq = ?",
+        )
+        .bind(key)
+        .bind(seq as i64)
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten()
+        .map(|seq| seq as u64))
+    }
+
+    /// What the hub says is kept of a room it hosts: this server keeps
+    /// no more.
+    pub async fn set_hub_retention(&self, key: &str, retention: Retention) -> anyhow::Result<()> {
+        self.set_room_retention(key, 0, retention).await
+    }
+
+    /// The hub dropped what it held for this server between two times.
+    pub async fn add_hub_gap(
+        &self,
+        room: &str,
+        hub: &str,
+        from: i64,
+        to: i64,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO hub_gaps (room, hub, from_at, to_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (room, hub, from_at) DO UPDATE SET to_at = MAX(to_at, excluded.to_at)",
+        )
+        .bind(room)
+        .bind(hub)
+        .bind(from)
+        .bind(to)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The gaps in `room` at `hub` that ended since `since`.
+    pub async fn hub_gaps(
+        &self,
+        room: &str,
+        hub: &str,
+        since: i64,
+    ) -> anyhow::Result<Vec<(i64, i64)>> {
+        Ok(sqlx::query(
+            "SELECT from_at, to_at FROM hub_gaps WHERE room = ? AND hub = ? AND to_at >= ? ORDER BY from_at",
+        )
+        .bind(room)
+        .bind(hub)
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect())
+    }
+
+    /// Forgets gaps that ended before `before`.
+    pub async fn tidy_hub_gaps(&self, before: i64) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM hub_gaps WHERE to_at < ?")
+            .bind(before)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+}

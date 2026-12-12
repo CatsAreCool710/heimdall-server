@@ -367,6 +367,8 @@ struct Person {
 impl Person {
     fn open_request(&self, key: &RoomKey, watch: Option<&str>) -> RoomRequest {
         RoomRequest::Open {
+            hub: None,
+            at: None,
             room: key.id(),
             auth_key: key.auth_key(),
             proof: key.prove(&self.challenge),
@@ -2108,6 +2110,8 @@ async fn rooms_open_only_with_their_key() {
     );
     let other = RoomKey::random();
     let squat = RoomRequest::Open {
+        hub: None,
+        at: None,
         room: key.id(),
         auth_key: other.auth_key(),
         proof: other.prove(&kim.challenge),
@@ -3548,6 +3552,8 @@ async fn sleeping_devices_get_encrypted_push() {
     let challenge = challenge(&mut phone).await;
     let room = RoomKey::random();
     let open = RoomRequest::Open {
+        hub: None,
+        at: None,
         room: room.id(),
         auth_key: room.auth_key(),
         proof: room.prove(&challenge),

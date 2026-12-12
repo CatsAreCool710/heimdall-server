@@ -116,6 +116,14 @@ pub struct FederationLimits {
     pub notes_per_minute: u32,
     /// Notes one of its accounts may leave a minute.
     pub notes_per_sender_per_minute: u32,
+    /// Room requests a second it may pass on from its people's devices
+    /// over its live link, after a burst of ten seconds' worth.
+    pub link_requests_per_second: u32,
+    /// Devices of its people that may have rooms open here at once.
+    pub link_connections: u32,
+    /// Megabytes of sealed items kept for it while it cannot be reached.
+    /// Past that the oldest are dropped, and it is told of the gap.
+    pub queue_megabytes: u32,
     /// The share of each limit, in percent, a server gets on its first
     /// day.
     pub new_peer_percent: u32,
@@ -128,6 +136,9 @@ impl Default for FederationLimits {
             lookups_per_minute: 600,
             notes_per_minute: 60,
             notes_per_sender_per_minute: 6,
+            link_requests_per_second: 100,
+            link_connections: 2000,
+            queue_megabytes: 64,
             new_peer_percent: 25,
         }
     }
@@ -149,6 +160,13 @@ impl FederationLimits {
             self.notes_per_sender_per_minute,
             1_000_000,
         )?;
+        within(
+            "link_requests_per_second",
+            self.link_requests_per_second,
+            100_000,
+        )?;
+        within("link_connections", self.link_connections, 1_000_000)?;
+        within("queue_megabytes", self.queue_megabytes, 100_000)?;
         within("new_peer_percent", self.new_peer_percent, 100)
     }
 }

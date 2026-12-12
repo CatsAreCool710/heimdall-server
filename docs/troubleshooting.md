@@ -224,6 +224,30 @@ A contact request that the other person never sees, with no message on
 either side, can mean they blocked the sender or the sender's server.
 Nobody is told about a block.
 
+## A conversation on another server cannot be reached
+
+The app names the server and says why.
+
+- The app says the server cannot be reached, while adding people there
+  still works: the WebSocket between the servers does not get through.
+  Check that nginx on both servers has the `/s2s/1/ws` location with
+  the `Upgrade` and `Connection` headers. See
+  [the server-to-server address](tls-and-nginx.md#the-server-to-server-address).
+  The log of the server that hosts the conversation shows "another
+  server opened its link" when the link works.
+- The app says your server does not talk to that server, or that server
+  does not talk to yours: see
+  [which servers yours talks to](operating.md#which-servers-yours-talks-to).
+- The app says some messages may be missing: the hosting server could
+  not reach yours for more than 24 hours, or held more for it than its
+  `queue_megabytes`. Messages from that time are on the devices that
+  were connected then, and not on your server.
+- Messages arrive late after your server was down: the hosting server
+  tries again at most every 5 minutes. Your server asks for what waits
+  when it starts.
+- `heimdall-server federation list` shows how many items wait for each
+  server.
+
 ## Old history, logins or invites are not deleted
 
 Nothing is deleted by age while the clock reads earlier than 2026, and for
