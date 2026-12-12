@@ -8667,9 +8667,9 @@ async fn an_owner_puts_an_invite_only_channel_on_the_public_list_and_takes_it_of
         answer(&mut ana).await,
         RoomEvent::Channel {
             query: "general".into(),
-            name: None,
+            name: Some("General".into()),
             created: false,
-            invite_only: false,
+            invite_only: true,
             problem: None,
         }
     );

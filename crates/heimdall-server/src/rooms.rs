@@ -2014,13 +2014,19 @@ async fn handle_inner(
                         problem: None,
                     })
                 }
-                Ok(None) => send(RoomEvent::Channel {
-                    query,
-                    name: None,
-                    created: false,
-                    invite_only: false,
-                    problem: None,
-                }),
+                // The name is taken: by a public channel, which the maker
+                // can join, or by an invite-only channel on the public
+                // list, which says so.
+                Ok(None) => {
+                    let listed = db.listed_room(&name, &state.config.domain).await?;
+                    send(RoomEvent::Channel {
+                        query,
+                        invite_only: listed.is_some(),
+                        name: listed.map(|(_, name)| name),
+                        created: false,
+                        problem: None,
+                    })
+                }
                 Err(message) => send(RoomEvent::Error {
                     room: None,
                     request: None,
