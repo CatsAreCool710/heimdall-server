@@ -300,6 +300,30 @@ enum ChannelCommand {
     /// Delete everything a channel's conversation has stored: its text
     /// and voice messages.
     Purge { name: String },
+    /// Show which other servers a public channel takes people from: the
+    /// list set here, and the list in the rules its staff signed.
+    Servers { name: String },
+    /// Take people from another server in a public channel. The first
+    /// server allowed starts the channel's list: from then on, people on
+    /// other servers get in only from the servers on it. This server's
+    /// own people are not held to the list. Takes effect within seconds,
+    /// without a restart.
+    AllowServer {
+        name: String,
+        /// The server's domain, such as example.net.
+        domain: String,
+    },
+    /// Take a server off a public channel's list. Its people are put out
+    /// of the channel. Taking the last server off leaves no list, so the
+    /// channel takes people from any server again.
+    RemoveServer {
+        name: String,
+        /// The server's domain, such as example.net.
+        domain: String,
+    },
+    /// Delete a public channel's list of servers: it takes people from
+    /// any server again.
+    AnyServer { name: String },
 }
 
 #[tokio::main]
@@ -1132,6 +1156,81 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
             let gone = db.purge_room(&room).await?;
             println!("Deleted {gone} stored items from {}.", name.trim());
         }
+        ChannelCommand::Servers { name } => {
+            let (room, name) = public_channel(db, &name, domain).await?;
+            let listed = db.channel_servers(&room).await?;
+            if listed.is_empty() {
+                println!("{name} takes people from any server: no list is set here.");
+            } else {
+                println!(
+                    "{name} takes people on other servers only from: {}.",
+                    listed.join(", ")
+                );
+            }
+            let signed = db
+                .channel_by_room(&room)
+                .await?
+                .and_then(|(_, state)| state)
+                .and_then(|state| state.rules_for(&room, None))
+                .map(|rules| rules.servers)
+                .unwrap_or_default();
+            if signed.is_empty() {
+                println!("Its staff's rules list no servers.");
+            } else {
+                println!(
+                    "Its staff's rules take people only from: {}.",
+                    signed.join(", ")
+                );
+            }
+        }
+        ChannelCommand::AllowServer {
+            name,
+            domain: server,
+        } => {
+            let (room, name) = public_channel(db, &name, domain).await?;
+            let server = other_server(&server, domain)?;
+            let first = db.channel_servers(&room).await?.is_empty();
+            if !db.allow_channel_server(&room, &server).await? {
+                println!("{server} is on {name}'s list already.");
+            } else if first {
+                println!(
+                    "{name} now takes people on other servers only from {server}. People on any other server are put out of it. A running server follows within seconds."
+                );
+            } else {
+                println!(
+                    "{name} takes people from {server} too. A running server follows within seconds."
+                );
+            }
+        }
+        ChannelCommand::RemoveServer {
+            name,
+            domain: server,
+        } => {
+            let (room, name) = public_channel(db, &name, domain).await?;
+            let server = other_server(&server, domain)?;
+            if db.remove_channel_server(&room, Some(&server)).await? == 0 {
+                anyhow::bail!(
+                    "{server} is not on {name}'s list. `heimdall-server channel servers {name}` shows the list."
+                );
+            }
+            if db.channel_servers(&room).await?.is_empty() {
+                println!(
+                    "Took {server} off {name}'s list. The list is empty now, so {name} takes people from any server again."
+                );
+            } else {
+                println!(
+                    "Took {server} off {name}'s list. Its people are put out of {name}. A running server follows within seconds."
+                );
+            }
+        }
+        ChannelCommand::AnyServer { name } => {
+            let (room, name) = public_channel(db, &name, domain).await?;
+            if db.remove_channel_server(&room, None).await? == 0 {
+                println!("{name} had no list: it takes people from any server.");
+            } else {
+                println!("Deleted {name}'s list. It takes people from any server again.");
+            }
+        }
         ChannelCommand::Delete { name } => {
             if db.delete_channel(&name, domain).await? {
                 println!(
@@ -1144,6 +1243,29 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
         }
     }
     Ok(())
+}
+
+/// The room of the public channel called `name` and the name as the
+/// channel spells it.
+async fn public_channel(db: &Db, name: &str, domain: &str) -> anyhow::Result<(String, String)> {
+    match db.find_channel(name, domain).await? {
+        Some(found) => Ok((heimdall_proto::channel_room_id(name, domain), found)),
+        None => anyhow::bail!(
+            "No public channel named {}. An invite-only channel's staff set its servers from the app.",
+            name.trim()
+        ),
+    }
+}
+
+/// The domain of another server, in lower case.
+fn other_server(raw: &str, own: &str) -> anyhow::Result<String> {
+    let domain = heimdall_proto::federation::federation_domain(raw).map_err(anyhow::Error::msg)?;
+    if domain == own {
+        anyhow::bail!(
+            "{domain} is this server. Its own people are not held to a channel's list of servers."
+        );
+    }
+    Ok(domain)
 }
 
 async fn signups_command(cmd: SignupsCommand, db: &Db) -> anyhow::Result<()> {

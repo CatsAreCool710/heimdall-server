@@ -119,6 +119,86 @@ fn admin_commands() {
     assert!(fails(&config, &["channel", "reset-room", "nowhere"]).contains("not a channel"));
     assert!(fails(&config, &["user", "show", "Sam"]).contains("unrecognized"));
 
+    // The servers a public channel takes people from.
+    assert!(
+        fails(&config, &["channel", "servers", "Hiking"])
+            .contains("No public channel named Hiking")
+    );
+    let file = heimdall_server::config::FileConfig::load(&config).unwrap();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let db = heimdall_server::db::Db::open_with_backup(
+            &file.database.path,
+            heimdall_server::db::DATABASE_CONNECTIONS,
+            false,
+        )
+        .await
+        .unwrap();
+        db.create_channel("Hiking", &file.server.domain, None, None)
+            .await
+            .unwrap()
+            .unwrap();
+    });
+    let servers = ok(&config, &["channel", "servers", "hiking"], None);
+    assert!(
+        servers.contains("Hiking takes people from any server: no list is set here."),
+        "{servers}"
+    );
+    assert!(
+        servers.contains("Its staff's rules list no servers."),
+        "{servers}"
+    );
+    let allow = |domain: &str| {
+        ok(
+            &config,
+            &["channel", "allow-server", "Hiking", domain],
+            None,
+        )
+    };
+    assert!(
+        allow("Example.NET")
+            .starts_with("Hiking now takes people on other servers only from example.net.")
+    );
+    assert!(allow("example.net").contains("is on Hiking's list already"));
+    assert!(allow("example.edu").starts_with("Hiking takes people from example.edu too."));
+    assert!(
+        ok(&config, &["channel", "servers", "Hiking"], None)
+            .contains("Hiking takes people on other servers only from: example.edu, example.net.")
+    );
+    assert!(
+        fails(
+            &config,
+            &["channel", "allow-server", "Hiking", "ptt.example.org"]
+        )
+        .contains("is this server")
+    );
+    assert!(
+        fails(&config, &["channel", "allow-server", "Hiking", "192.0.2.1"])
+            .contains("not a domain")
+    );
+    let remove = |domain: &str| {
+        ok(
+            &config,
+            &["channel", "remove-server", "Hiking", domain],
+            None,
+        )
+    };
+    assert!(remove("example.edu").contains("Its people are put out of Hiking."));
+    assert!(
+        fails(
+            &config,
+            &["channel", "remove-server", "Hiking", "example.edu"]
+        )
+        .contains("is not on Hiking's list")
+    );
+    assert!(remove("example.net").contains("takes people from any server again"));
+    allow("example.net");
+    assert!(
+        ok(&config, &["channel", "any-server", "Hiking"], None)
+            .starts_with("Deleted Hiking's list.")
+    );
+    assert!(ok(&config, &["channel", "any-server", "Hiking"], None).contains("had no list"));
+    ok(&config, &["channel", "delete", "Hiking"], None);
+
     // Sign-ups.
     assert!(ok(&config, &["signups", "list"], None).contains("Sign-ups: closed"));
     assert!(ok(&config, &["signups", "require-approval"], None).contains("an admin approves"));

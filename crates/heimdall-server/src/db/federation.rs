@@ -208,7 +208,7 @@ impl Db {
             .unwrap_or(0))
     }
 
-    async fn bump_federation(&self) -> anyhow::Result<()> {
+    pub(super) async fn bump_federation(&self) -> anyhow::Result<()> {
         sqlx::query(
             "INSERT INTO settings (key, value) VALUES (?1, '1')
              ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",

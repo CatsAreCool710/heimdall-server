@@ -31,6 +31,9 @@ intends, not as a guarantee.
   and for the staff's list of channels. Older ones are forgotten.
 - **Accounts blocked from a channel** by the server's moderators, and
   **blocked channel names**.
+- **The servers a channel takes people from**: the domains its staff
+  list in its signed rules, and the domains you list for it with
+  `channel allow-server`. Neither names a person.
 - **Reports** people send the moderators: who sent each, whom it is
   about, the conversation, what the reporter says, and any copy of what
   was said that they chose to add. That copy is plain text, not the

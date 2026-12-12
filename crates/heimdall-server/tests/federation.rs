@@ -2426,13 +2426,15 @@ async fn a_follower_keeps_its_own_people_to_a_channels_bans() {
         key: owner.identity_key(),
         level: Level::Owner,
     }]));
-    // The channel as its owner signed it, with `banned` shut out.
-    let channel = |version: u64, banned: &str| {
+    // The channel as its owner signed it, with `banned` shut out, and
+    // people taken only from `servers` if any are named.
+    let channel = |version: u64, banned: &str, servers: &[&str]| {
         let rules = owner.sign_policy(&Policy {
             room: room.clone(),
             version,
             roster: 1,
             banned: vec![banned.into()],
+            servers: servers.iter().map(|s| s.to_string()).collect(),
             private: true,
             ..Policy::default()
         });
@@ -2471,7 +2473,7 @@ async fn a_follower_keeps_its_own_people_to_a_channels_bans() {
             ..
         })
     ));
-    hub_says(&mut hub, &opened(sam_conn, channel(1, &sam.address))).await;
+    hub_says(&mut hub, &opened(sam_conn, channel(1, &sam.address, &[]))).await;
     sam.find(|e| matches!(e, RoomEvent::Banned { .. }).then_some(()))
         .await;
     match hub_hears(&mut hub).await {
@@ -2515,7 +2517,7 @@ async fn a_follower_keeps_its_own_people_to_a_channels_bans() {
             ..
         })
     ));
-    hub_says(&mut hub, &opened(ana_conn, channel(1, &sam.address))).await;
+    hub_says(&mut hub, &opened(ana_conn, channel(1, &sam.address, &[]))).await;
     ana.find(|e| matches!(e, RoomEvent::Opened { .. }).then_some(()))
         .await;
 
@@ -2527,7 +2529,7 @@ async fn a_follower_keeps_its_own_people_to_a_channels_bans() {
             to: vec![ana_conn],
             event: RoomEvent::ChannelChanged {
                 room: room.clone(),
-                state: channel(2, &format!("@{NET}")),
+                state: channel(2, &format!("@{NET}"), &[]),
                 talk_limit: 60,
             },
         },
@@ -2545,6 +2547,46 @@ async fn a_follower_keeps_its_own_people_to_a_channels_bans() {
         other => panic!("unexpected {other:?}"),
     }
     ana.quiet().await;
+    loop {
+        match hub_hears(&mut hub).await {
+            Some(LinkFrame::Gone { .. }) => continue,
+            None => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    // The same for a list of servers that leaves this one out: the hub
+    // lets Kim in, and her own server does not.
+    let mut bo = Person::login(&all[0], "Kim", "kim-device").await;
+    bo.ask_open(&key, Some(EDU)).await;
+    let mut hub = tokio::time::timeout(WAIT, links.recv())
+        .await
+        .expect("no link was opened")
+        .unwrap();
+    let Some(LinkFrame::Conn { conn: bo_conn, .. }) = hub_hears(&mut hub).await else {
+        panic!("no connection was named");
+    };
+    assert!(matches!(
+        hub_hears(&mut hub).await,
+        Some(LinkFrame::Request {
+            request: RoomRequest::Open { .. },
+            ..
+        })
+    ));
+    hub_says(
+        &mut hub,
+        &opened(bo_conn, channel(3, &sam.address, &[EDU, ORG])),
+    )
+    .await;
+    bo.find(|e| matches!(e, RoomEvent::Banned { .. }).then_some(()))
+        .await;
+    match hub_hears(&mut hub).await {
+        Some(LinkFrame::Request {
+            conn,
+            request: RoomRequest::Leave { room: left },
+        }) => assert_eq!((conn, left), (bo_conn, room.clone())),
+        other => panic!("unexpected {other:?}"),
+    }
 }
 
 /// Asks as server staff, and gives what the server said was done.
@@ -3027,4 +3069,210 @@ async fn nobody_talks_across_servers_without_a_voice_link() {
     // The live link is still up: text crosses as before.
     kim.say(&key, b"more text", b"token 2").await;
     assert_eq!(sam.hears().await.1, b"more text");
+}
+
+/// Waits until `check` holds, for a few seconds.
+async fn settles<F: std::future::Future<Output = bool>>(what: &str, check: impl Fn() -> F) {
+    for _ in 0..200 {
+        if check().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("{what}");
+}
+
+/// Whether a device gets into the room: opened, or banned or refused.
+async fn gets_in(person: &mut Person, key: &RoomKey) -> Result<(), String> {
+    person.ask_open(key, Some(ORG)).await;
+    loop {
+        match person.event().await {
+            RoomEvent::Opened { .. } => return Ok(()),
+            RoomEvent::Banned { .. } => return Err("banned".into()),
+            RoomEvent::Error { message, .. } => return Err(message),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_channel_takes_people_only_from_the_servers_on_its_list() {
+    use heimdall_proto::moderation::{Admin, Level, NextRoster, Policy};
+    let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
+    let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
+    let (mut sam, sam_secret) = Person::with_keys(&all[1], "Sam").await;
+    let mut eve = Person::login(&all[2], "Ana", "ana-device").await;
+    let key = RoomKey::for_channel("Lobby", ORG);
+    let room = key.id();
+    // Kim owns the channel on her server. Sam, on another, is an admin.
+    let roster = kim_secret.sign_roster(&NextRoster::first(&room).roster(vec![
+        Admin {
+            address: kim.address.clone(),
+            key: kim_secret.identity_key(),
+            level: Level::Owner,
+        },
+        Admin {
+            address: sam.address.clone(),
+            key: sam_secret.identity_key(),
+            level: Level::Admin,
+        },
+    ]));
+    let rules = |version: u64, servers: &[&str]| Policy {
+        room: room.clone(),
+        version,
+        roster: 1,
+        servers: servers.iter().map(|s| s.to_string()).collect(),
+        ..Policy::default()
+    };
+    kim.ask(RoomRequest::ChannelCreate {
+        name: "Lobby".into(),
+        roster: Some(roster),
+        rules: None,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::Channel { created: true, .. }).then_some(()))
+        .await;
+    kim.open(&key, None).await;
+    kim.ask(RoomRequest::Create {
+        room: room.clone(),
+        group_info: b"info 0".to_vec(),
+        closable: false,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
+        .await;
+    sam.open(&key, Some(ORG)).await;
+    eve.open(&key, Some(ORG)).await;
+    kim.say(&key, b"one", b"t1").await;
+    for person in [&mut sam, &mut eve] {
+        person.hears().await;
+    }
+    let kept = |n: usize| {
+        let db = all[n].db.clone();
+        let room = room.clone();
+        move || {
+            let (db, room) = (db.clone(), room.clone());
+            async move { db.hub_items(&room, ORG).await.unwrap() }
+        }
+    };
+    let followers = || async { all[0].db.room_followers(&room).await.unwrap() };
+    assert_eq!(followers().await, vec![EDU.to_string(), NET.to_string()]);
+    let changed = |e: RoomEvent| matches!(e, RoomEvent::ChannelChanged { .. }).then_some(());
+
+    // A list names domains, and the channel's own server among them.
+    kim.ask(RoomRequest::SetPolicy {
+        room: room.clone(),
+        policy: kim_secret.sign_policy(&rules(1, &[ORG, "not a domain"])),
+    })
+    .await;
+    assert!(refused(&mut kim).await.contains("64 domains"));
+    kim.ask(RoomRequest::SetPolicy {
+        room: room.clone(),
+        policy: kim_secret.sign_policy(&rules(1, &[NET])),
+    })
+    .await;
+    assert!(
+        refused(&mut kim)
+            .await
+            .contains("the server the channel is on")
+    );
+    // An admin's list does not leave out the server of an owner.
+    sam.ask(RoomRequest::SetPolicy {
+        room: room.clone(),
+        policy: sam_secret.sign_policy(&rules(1, &[NET])),
+    })
+    .await;
+    assert!(refused(&mut sam).await.contains("keep out someone"));
+
+    // Two servers on the list: the third server's people are put out,
+    // after the rules that say so, and are not let back in.
+    kim.ask(RoomRequest::SetPolicy {
+        room: room.clone(),
+        policy: kim_secret.sign_policy(&rules(1, &[ORG, NET])),
+    })
+    .await;
+    eve.find(changed).await;
+    eve.find(|e| matches!(e, RoomEvent::Banned { .. }).then_some(()))
+        .await;
+    assert_eq!(gets_in(&mut eve, &key).await, Err("banned".into()));
+    // Her server follows the room no more, and deleted what it kept.
+    settles("the server left out still follows the room", || async {
+        followers().await == vec![NET.to_string()]
+    })
+    .await;
+    let at_edu = kept(2);
+    settles("the server left out kept the room", || async {
+        at_edu().await == 0
+    })
+    .await;
+    // What is said from then on goes to the listed server alone.
+    sam.find(changed).await;
+    kim.say(&key, b"two", b"t2").await;
+    assert_eq!(sam.hears().await.1, b"two");
+    let at_net = kept(1);
+    settles("the listed server did not get the message", || async {
+        at_net().await == 2
+    })
+    .await;
+    assert_eq!(all[0].db.deliveries_waiting(EDU).await.unwrap().0, 0);
+    assert_eq!(at_edu().await, 0);
+    // Nor does her server find the channel by its name.
+    eve.ask(RoomRequest::ChannelFind {
+        name: at("lobby", ORG),
+    })
+    .await;
+    assert_eq!(
+        eve.find(|e| match e {
+            RoomEvent::Channel { name, problem, .. } => Some((name, problem)),
+            _ => None,
+        })
+        .await,
+        (None, None)
+    );
+
+    // With no list, any server again.
+    kim.ask(RoomRequest::SetPolicy {
+        room: room.clone(),
+        policy: kim_secret.sign_policy(&rules(2, &[])),
+    })
+    .await;
+    sam.find(changed).await;
+    assert_eq!(gets_in(&mut eve, &key).await, Ok(()));
+
+    // The operator's own list, set from the command line while the
+    // server runs: only Eve's server from now on. Sam is put out and
+    // told why when he comes back. Kim, on the channel's server, is
+    // not held to the list.
+    assert!(all[0].db.allow_channel_server(&room, EDU).await.unwrap());
+    sam.find(|e| matches!(e, RoomEvent::Kicked { .. }).then_some(()))
+        .await;
+    assert_eq!(
+        gets_in(&mut sam, &key).await,
+        Err("This channel does not take people from your server.".into())
+    );
+    settles(
+        "the server off the operator's list still follows",
+        || async { followers().await == vec![EDU.to_string()] },
+    )
+    .await;
+    settles(
+        "the server off the operator's list kept the room",
+        || async { at_net().await == 0 },
+    )
+    .await;
+    kim.say(&key, b"three", b"t3").await;
+    assert_eq!(eve.hears().await.1, b"three");
+    assert_eq!(all[0].db.deliveries_waiting(NET).await.unwrap().0, 0);
+
+    // The list deleted, he is let in again.
+    assert_eq!(
+        all[0].db.remove_channel_server(&room, None).await.unwrap(),
+        1
+    );
+    let mut tries = 0;
+    while gets_in(&mut sam, &key).await.is_err() {
+        tries += 1;
+        assert!(tries < 200, "the list still holds");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }

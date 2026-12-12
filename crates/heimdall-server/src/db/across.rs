@@ -102,6 +102,135 @@ impl Db {
         Ok(())
     }
 
+    /// `domain` follows `room` no more: what waited for it of the room
+    /// goes, `closed` is queued in its place, so that it deletes what it
+    /// kept of the room, and nothing more of the room goes there.
+    pub async fn stop_following(
+        &self,
+        room: &str,
+        domain: &str,
+        at: i64,
+        closed: &[u8],
+    ) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM federation_outbox WHERE domain = ? AND room = ? AND gap = 0")
+            .bind(domain)
+            .bind(room)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO federation_outbox (domain, room, at, item) VALUES (?, ?, ?, ?)")
+            .bind(domain)
+            .bind(room)
+            .bind(at)
+            .bind(closed)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM room_followers WHERE room = ? AND domain = ?")
+            .bind(room)
+            .bind(domain)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    // --- the servers an operator lets into a channel ------------------------
+
+    /// The servers the operator takes people from in the channel of
+    /// `room`, in order; none for any server.
+    pub async fn channel_servers(&self, room: &str) -> anyhow::Result<Vec<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT domain FROM channel_servers WHERE room = ? ORDER BY domain")
+                .bind(room)
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
+    /// Whether the operator takes people from `domain` in the channel of
+    /// `room`: it is on the channel's list, or the channel has none.
+    pub async fn channel_takes(&self, room: &str, domain: &str) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT NOT EXISTS (SELECT 1 FROM channel_servers WHERE room = ?1)
+                 OR EXISTS (SELECT 1 FROM channel_servers WHERE room = ?1 AND domain = ?2)",
+        )
+        .bind(room)
+        .bind(domain.trim().to_ascii_lowercase())
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// Puts `domain` on the list of the channel of `room`. False if it
+    /// was on it. A running server takes the list into use by itself.
+    pub async fn allow_channel_server(&self, room: &str, domain: &str) -> anyhow::Result<bool> {
+        let added =
+            sqlx::query("INSERT OR IGNORE INTO channel_servers (room, domain) VALUES (?, ?)")
+                .bind(room)
+                .bind(domain.trim().to_ascii_lowercase())
+                .execute(&self.pool)
+                .await?
+                .rows_affected()
+                > 0;
+        if added {
+            self.bump_federation().await?;
+        }
+        Ok(added)
+    }
+
+    /// Takes `domain` off the list of the channel of `room`, or with no
+    /// domain takes the whole list away. Returns how many went.
+    pub async fn remove_channel_server(
+        &self,
+        room: &str,
+        domain: Option<&str>,
+    ) -> anyhow::Result<u64> {
+        let gone = match domain {
+            Some(domain) => {
+                sqlx::query("DELETE FROM channel_servers WHERE room = ? AND domain = ?")
+                    .bind(room)
+                    .bind(domain.trim().to_ascii_lowercase())
+                    .execute(&self.pool)
+                    .await?
+            }
+            None => {
+                sqlx::query("DELETE FROM channel_servers WHERE room = ?")
+                    .bind(room)
+                    .execute(&self.pool)
+                    .await?
+            }
+        }
+        .rows_affected();
+        if gone > 0 {
+            self.bump_federation().await?;
+        }
+        Ok(gone)
+    }
+
+    /// Each follower of a room whose channel's operator list leaves its
+    /// server out: the room and the server.
+    pub async fn unlisted_followers(&self) -> anyhow::Result<Vec<(String, String)>> {
+        Ok(sqlx::query(
+            "SELECT f.room, f.domain FROM room_followers f
+             WHERE EXISTS (SELECT 1 FROM channel_servers s WHERE s.room = f.room)
+               AND NOT EXISTS (SELECT 1 FROM channel_servers s
+                               WHERE s.room = f.room AND s.domain = f.domain)",
+        )
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(|row| (row.get("room"), row.get("domain")))
+        .collect())
+    }
+
+    /// Every room whose channel has an operator's list of servers.
+    pub async fn rooms_with_server_lists(&self) -> anyhow::Result<Vec<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT DISTINCT room FROM channel_servers")
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
     /// Puts `item` of `room` in the queue of each of `domains`.
     pub async fn queue_delivery(
         &self,

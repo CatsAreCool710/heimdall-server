@@ -47,6 +47,9 @@ the server's own user, `sudo -u heimdall heimdall-server ...`; see
 - `channel list`, `channel delete NAME`, `channel reset NAME`,
   `channel reset-room ROOM` and `channel purge NAME`: see
   [channels and rooms](#channels-and-rooms).
+- `channel servers NAME`, `channel allow-server NAME DOMAIN`,
+  `channel remove-server NAME DOMAIN` and `channel any-server NAME`:
+  see [which servers a channel takes people from](#which-servers-a-channel-takes-people-from).
 - `room purge ROOM`: delete a room's stored history.
 - `federation list`, `federation block DOMAIN`, `federation allow DOMAIN`,
   `federation unblock DOMAIN`, `federation block-account ADDRESS`,
@@ -256,7 +259,8 @@ of its own:
 - Channels: the names of public ones, signed rules and staff lists, bans,
   and the groups' encrypted state; stored text and voice messages,
   encrypted; who created each channel, which accounts opened each in the
-  last 30 days, and whom the server's moderators blocked from each.
+  last 30 days, whom the server's moderators blocked from each, and
+  the servers you let into each with `channel allow-server`.
 - The server's settings as owners set them, the message of the day as
   admins set it, and announcements waiting to be delivered.
 - Blocked channel names, and the reports people sent the moderators until
@@ -488,6 +492,56 @@ name on the server, only a room id.
 `channel delete` needs a name, so it cannot delete an invite-only
 channel; the server's moderators can, from the apps. `channel reset-room`
 and `room purge` work on one by room id.
+
+### Which servers a channel takes people from
+
+With [federation](#federation) on, people on other servers can join the
+channels your server hosts. Two lists decide which servers a channel
+takes people from. A channel with neither list takes people from every
+server yours talks to.
+
+- **The staff's list.** An owner or admin of a channel sets it from the
+  app. It is part of the channel's signed rules, so every server and
+  every member's app holds people to it, your own server's people too.
+  The list always names the channel's own server.
+- **Your list.** You set it for a public channel with the commands
+  below. Only your server holds people to it, and only people on other
+  servers: your own server's people are not held to it.
+
+Someone on a server that either list leaves out cannot open the
+channel. Your server puts the people of such a server out of the
+channel, stops sending that server anything of the channel, and tells
+it to delete what it kept of the channel. It answers that server's
+lookups of the channel's name as if there were no such channel.
+Someone your list keeps out is told "This channel does not take people
+from your server." Someone the staff's list keeps out is told what a
+banned person is told.
+
+- `channel servers NAME` shows both lists of a public channel. With no
+  list of yours it says "NAME takes people from any server: no list is
+  set here." With one, "NAME takes people on other servers only from:
+  DOMAINS." Then "Its staff's rules list no servers.", or "Its staff's
+  rules take people only from: DOMAINS."
+- `channel allow-server NAME DOMAIN` puts a server on your list. The
+  first server starts the list, and the command says "NAME now takes
+  people on other servers only from DOMAIN. People on any other server
+  are put out of it. A running server follows within seconds." For
+  each server after that it says "NAME takes people from DOMAIN too. A
+  running server follows within seconds."
+- `channel remove-server NAME DOMAIN` takes a server off your list. Its
+  people are put out of the channel. When the last server goes, the
+  list is gone, and the command says so: the channel takes people from
+  any server again.
+- `channel any-server NAME` deletes your list. It says "Deleted NAME's
+  list. It takes people from any server again."
+
+A running server follows each of these within 5 seconds, without a
+restart. The commands need the channel's name, so they work on public
+channels only. The staff of an invite-only channel set its list from
+the app. Your list moves with a channel that its owner moves to a new
+key, and goes when the channel is deleted. Neither list lets in a
+server that yours does not talk to: see
+[which servers yours talks to](#which-servers-yours-talks-to).
 
 ## Federation
 

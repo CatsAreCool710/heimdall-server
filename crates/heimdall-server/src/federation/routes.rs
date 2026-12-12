@@ -207,15 +207,39 @@ async fn channel(
     federation
         .may_look_up(&signed.origin, signed.new, 1)
         .map_err(IntoResponse::into_response)?;
-    let name = if query.name.len() <= MAX_ASKED_NAME {
+    let failed = |e: anyhow::Error| failed("a channel lookup for another server", &e);
+    let mut name = if query.name.len() <= MAX_ASKED_NAME {
         state
             .db
             .find_channel(&query.name, &state.config.domain)
             .await
-            .map_err(|e| failed("a channel lookup for another server", &e))?
+            .map_err(failed)?
     } else {
         None
     };
+    // A channel that does not take people from the asking server is
+    // answered as no channel: by its staff's signed rules, or by the
+    // operator's list.
+    if name.is_some() {
+        let room = heimdall_proto::channel_room_id(&query.name, &state.config.domain);
+        let ruled_out = state
+            .db
+            .channel_by_room(&room)
+            .await
+            .map_err(failed)?
+            .and_then(|(_, channel)| channel)
+            .and_then(|c| crate::rooms::server_rules(&c, &room))
+            .is_some_and(|rules| !rules.takes_server(&signed.origin));
+        if ruled_out
+            || !state
+                .db
+                .channel_takes(&room, &signed.origin)
+                .await
+                .map_err(failed)?
+        {
+            name = None;
+        }
+    }
     Ok(axum::Json(ChannelAnswer { name }))
 }
 

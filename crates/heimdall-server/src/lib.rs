@@ -408,7 +408,7 @@ pub async fn serve_until(
     if let Some(federation) = state.federation.clone() {
         federation::Federation::start_hosting(&state, &mut background).await?;
         federation.start_following().await;
-        background.spawn(federation.watch());
+        background.spawn(federation.watch(state.clone()));
     }
     if let Some(q) = state.config.quic.clone() {
         // Without QUIC, clients still get in over the WebSocket.

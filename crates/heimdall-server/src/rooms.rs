@@ -76,6 +76,9 @@ pub struct Kept {
     /// When, seconds since 1970.
     pub at: i64,
     pub item: DeliveryItem,
+    /// For this server alone, which follows the room no more after it:
+    /// the channel does not take its people.
+    pub only: Option<String>,
 }
 
 /// Where what rooms keep goes, to be sent to the servers that follow
@@ -222,8 +225,64 @@ impl Rooms {
                 room: room.to_string(),
                 at,
                 item,
+                only: None,
             });
         }
+    }
+
+    /// The server of `domain` follows `room` no more: its channel does
+    /// not take that server's people. It is told to delete what it kept
+    /// of the room, after everything queued for the room before.
+    pub fn stop_following(&self, room: &str, domain: &str) {
+        if let Some(relay) = &self.relay
+            && relay.followed.read().contains(room)
+        {
+            let _ = relay.tx.send(Kept {
+                room: room.to_string(),
+                at: crate::history::now(),
+                item: DeliveryItem::Closed,
+                only: Some(domain.to_string()),
+            });
+        }
+    }
+
+    /// Puts every connection from another server out of `room` whose
+    /// server `takes` does not hold for, telling each it was put out.
+    /// Returns the domains of the servers that had someone in it.
+    pub fn put_out_servers(&mut self, room: &str, takes: impl Fn(&str) -> bool) -> Vec<String> {
+        let Some(live) = self.rooms.get(room) else {
+            return Vec::new();
+        };
+        let mut domains = Vec::new();
+        let out: Vec<RoomConnId> = live
+            .subs
+            .values()
+            .copied()
+            .filter(|c| {
+                let Some(conn) = self.conns.get(c).filter(|c| c.user_id < 0) else {
+                    return false;
+                };
+                match heimdall_proto::split_address(&conn.account).1 {
+                    Some(domain) if !takes(domain) => {
+                        domains.push(domain.to_string());
+                        true
+                    }
+                    _ => false,
+                }
+            })
+            .collect();
+        for conn in out {
+            self.leave(conn, room);
+            self.send(
+                conn,
+                &RoomEvent::Kicked {
+                    room: room.to_string(),
+                },
+            );
+        }
+        domains.sort();
+        domains.dedup();
+        domains
     }
 
     /// Queues something `room` keeps for the servers that follow it:
@@ -1472,17 +1531,19 @@ async fn handle_inner(
                     }));
                 }
                 None => None,
-                Some(roster) => match first_state(&room, roster, rules, false) {
-                    Some(first) => Some(first),
-                    None => {
-                        return Ok(send(RoomEvent::Error {
-                            room: None,
-                            request: None,
-                            message: "Those are not this channel's first staff list or rules."
-                                .into(),
-                        }));
+                Some(roster) => {
+                    match first_state(&room, roster, rules, false, &state.config.domain) {
+                        Some(first) => Some(first),
+                        None => {
+                            return Ok(send(RoomEvent::Error {
+                                room: None,
+                                request: None,
+                                message: "Those are not this channel's first staff list or rules."
+                                    .into(),
+                            }));
+                        }
                     }
-                },
+                }
             };
             let role = who.role(state).await?;
             if !state.settings().channels.public.allow(role) {
@@ -1536,7 +1597,7 @@ async fn handle_inner(
             roster,
             rules,
         } => {
-            let Some(first) = first_state(&room, roster, rules, true) else {
+            let Some(first) = first_state(&room, roster, rules, true, &state.config.domain) else {
                 return Ok(send(RoomEvent::Error {
                     room: None,
                     request: None,
@@ -1830,6 +1891,18 @@ async fn handle_inner(
                     return Ok(send(refuse(
                         "Server staff have blocked you from this channel.",
                     )));
+                }
+                // The operator's own list of servers, for people on
+                // other servers.
+                if user_id < 0 {
+                    let account = state.rooms.lock().account(conn);
+                    let listed = match heimdall_proto::split_address(&account).1 {
+                        Some(domain) => db.channel_takes(&room, domain).await?,
+                        None => true,
+                    };
+                    if !listed {
+                        return Ok(send(refuse(NOT_FROM_YOUR_SERVER)));
+                    }
                 }
                 // Server staff count as members like anyone.
                 let most = state.settings().channels.members;
@@ -2237,11 +2310,11 @@ async fn handle_inner(
                 });
                 return Ok(());
             }
-            if !rules.bans_are_whole() {
+            if let Some(message) = unfit(&rules, &state.config.domain) {
                 send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: BANS_NOT_WHOLE.into(),
+                    message: message.into(),
                 });
                 return Ok(());
             }
@@ -2283,6 +2356,7 @@ async fn handle_inner(
             for watch in watches {
                 db.unwatch(&room, &watch).await?;
             }
+            drop_untaken(state, &room, &rules).await?;
         }
         RoomRequest::SetAdmins {
             room,
@@ -2333,14 +2407,14 @@ async fn handle_inner(
                 .and_then(|a| policy.open(&a.roster.admins, a.roster.index));
             let Some(rules) = rules else {
                 return Ok(send(err(
-                    "Those rules are not signed by an admin or owner in the new staff list, or they ban someone with a higher role than the signer.",
+                    "Those rules are not signed by an admin or owner in the new staff list, or they keep out someone with a higher role than the signer.",
                 )));
             };
             if rules.room != room || rules.private != name.is_none() {
                 return Ok(send(err("Those rules are for another channel.")));
             }
-            if !rules.bans_are_whole() {
-                return Ok(send(err(BANS_NOT_WHOLE)));
+            if let Some(message) = unfit(&rules, &state.config.domain) {
+                return Ok(send(err(message)));
             }
             if rules.version <= version {
                 return Ok(send(err("Those rules are older than the channel's.")));
@@ -2357,6 +2431,7 @@ async fn handle_inner(
             for watch in watches {
                 db.unwatch(&room, &watch).await?;
             }
+            drop_untaken(state, &room, &rules).await?;
         }
         RoomRequest::Watch {
             room,
@@ -2684,8 +2759,8 @@ async fn handle_inner(
             let Some(rules) = policy.open(&admins.roster.admins, admins.roster.index) else {
                 return Ok(send(err(RULES_REFUSED.into())));
             };
-            if !rules.bans_are_whole() {
-                return Ok(send(err(BANS_NOT_WHOLE.into())));
+            if let Some(message) = unfit(&rules, &state.config.domain) {
+                return Ok(send(err(message.into())));
             }
             let key = policy.by.clone();
             let owner = admins
@@ -2914,11 +2989,12 @@ fn first_state(
     roster: heimdall_proto::moderation::SignedRoster,
     rules: Option<heimdall_proto::moderation::SignedPolicy>,
     private: bool,
+    domain: &str,
 ) -> Option<ChannelState> {
     if roster.roster.len() > MAX_ROSTER
         || rules
             .as_ref()
-            .is_some_and(|r| r.policy.len() > MAX_POLICY || !bans_whole(r))
+            .is_some_and(|r| r.policy.len() > MAX_POLICY || !fit(r, domain))
     {
         return None;
     }
@@ -3029,15 +3105,68 @@ impl Signer<'_> {
 const BANS_NOT_WHOLE: &str =
     "A ban names a whole address, like kim@example.org, or a whole server, like @example.org.";
 
-/// Whether signed rules, checked or not, ban only whole addresses and
-/// whole servers.
-fn bans_whole(policy: &heimdall_proto::moderation::SignedPolicy) -> bool {
+/// Said when rules list something that is not a server's domain, or too
+/// many servers.
+const SERVERS_NOT_DOMAINS: &str =
+    "A channel's list of servers names up to 64 domains, like example.org.";
+
+/// Said when rules list servers and leave out the one the channel is on.
+const SERVERS_WITHOUT_OURS: &str =
+    "A channel's list of servers names the server the channel is on too.";
+
+/// Said to someone on another server that the operator's list for a
+/// channel leaves out.
+pub(crate) const NOT_FROM_YOUR_SERVER: &str = "This channel does not take people from your server.";
+
+/// What is wrong with rules for a channel on this server, of domain
+/// `domain`, whoever signed them: a ban that is not a whole address or a
+/// whole server, or a list of servers that is not domains or leaves this
+/// server out.
+fn unfit(rules: &heimdall_proto::moderation::Policy, domain: &str) -> Option<&'static str> {
+    if !rules.bans_are_whole() {
+        Some(BANS_NOT_WHOLE)
+    } else if !rules.servers_are_domains() {
+        Some(SERVERS_NOT_DOMAINS)
+    } else if !rules.servers.is_empty()
+        && !rules
+            .servers
+            .iter()
+            .any(|s| s.trim().eq_ignore_ascii_case(domain))
+    {
+        Some(SERVERS_WITHOUT_OURS)
+    } else {
+        None
+    }
+}
+
+/// Whether signed rules, checked or not, are ones a channel on this
+/// server can have ([`unfit`]).
+fn fit(policy: &heimdall_proto::moderation::SignedPolicy, domain: &str) -> bool {
     serde_json::from_slice::<heimdall_proto::moderation::Policy>(&policy.policy)
-        .is_ok_and(|p| p.bans_are_whole())
+        .is_ok_and(|p| unfit(&p, domain).is_none())
+}
+
+/// Stops following `room` for each server its new rules no longer take
+/// people from, by their list of servers or by a ban of the whole
+/// server. Its people were put out already ([`Rooms::rule_out`]).
+async fn drop_untaken(
+    state: &AppState,
+    room: &str,
+    rules: &heimdall_proto::moderation::Policy,
+) -> anyhow::Result<()> {
+    if state.federation.is_none() {
+        return Ok(());
+    }
+    for domain in state.db.room_followers(room).await? {
+        if !rules.takes_server(&domain) {
+            state.rooms.lock().stop_following(room, &domain);
+        }
+    }
+    Ok(())
 }
 
 /// What someone is told when the rules they sent do not hold.
-const RULES_REFUSED: &str = "Those rules are not signed by one of the channel's admins or owners, or they ban someone with a higher role than the signer.";
+const RULES_REFUSED: &str = "Those rules are not signed by one of the channel's admins or owners, or they keep out someone with a higher role than the signer.";
 
 /// Who may make a kind of channel, as said to someone who may not.
 fn makers_refusal(makers: heimdall_proto::ChannelMakers, kind: &str) -> String {

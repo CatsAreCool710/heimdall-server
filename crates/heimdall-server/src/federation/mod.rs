@@ -867,7 +867,7 @@ impl Federation {
     /// command line or the block file changed them, replaces the signing
     /// key when it is due, writes traffic counts down and forgets nonces
     /// too old to be replayed.
-    pub(crate) async fn watch(self: Arc<Self>) {
+    pub(crate) async fn watch(self: Arc<Self>, state: crate::AppState) {
         let mut tick = tokio::time::interval(self.check_every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut counted = Instant::now();
@@ -905,6 +905,9 @@ impl Federation {
                 // A server blocked since has its links closed.
                 self.drop_refused_links();
                 self.drop_refused_hubs();
+                if let Err(e) = self.drop_unlisted(&state).await {
+                    tracing::error!("holding channels to their lists of servers: {e:#}");
+                }
             } else {
                 // A key that replaced another starts to sign some time
                 // after it was made.

@@ -318,6 +318,24 @@ impl Federation {
         }
     }
 
+    /// Holds the rooms this server hosts to its operator's lists of
+    /// servers for channels, after the command line changed one: people
+    /// of a server a list leaves out are put out of the channel's room,
+    /// and that server follows the room no more.
+    pub(crate) async fn drop_unlisted(&self, state: &AppState) -> anyhow::Result<()> {
+        for room in state.db.rooms_with_server_lists().await? {
+            let listed = state.db.channel_servers(&room).await?;
+            let _ = state
+                .rooms
+                .lock()
+                .put_out_servers(&room, |domain| listed.iter().any(|l| l == domain));
+        }
+        for (room, domain) in state.db.unlisted_followers().await? {
+            state.rooms.lock().stop_following(&room, &domain);
+        }
+        Ok(())
+    }
+
     /// Forgets proofs too old to be sent again, and followers that are
     /// gone.
     pub(crate) async fn tidy_hosting(&self, hourly: bool) {
@@ -348,6 +366,19 @@ impl Federation {
 /// Puts something a room keeps in the queue of each server that follows
 /// the room, and wakes what sends them.
 async fn queue(state: &AppState, federation: &Arc<Federation>, kept: Kept) -> anyhow::Result<()> {
+    if let Some(domain) = &kept.only {
+        // That server follows the room no more: what waited for it of
+        // the room goes, and it is told to delete what it kept.
+        let item = serde_json::to_vec(&kept.item)?;
+        state
+            .db
+            .stop_following(&kept.room, domain, kept.at, &item)
+            .await?;
+        if federation.allows(domain) {
+            federation.kick(state, domain, false);
+        }
+        return Ok(());
+    }
     let domains: Vec<String> = state
         .db
         .room_followers(&kept.room)

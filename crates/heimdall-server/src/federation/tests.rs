@@ -1079,6 +1079,43 @@ async fn public_channels_are_found_on_another_server() {
         .unwrap()
         .unwrap();
     assert_eq!(fed.find_channel("Nothing", NET).await, Ok(None));
+
+    // A channel whose operator takes people only from other servers
+    // than the asking one is answered as no channel.
+    net.db
+        .create_channel("Staff Room", NET, None, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let room = heimdall_proto::channel_room_id("Staff Room", NET);
+    assert!(
+        net.db
+            .allow_channel_server(&room, "Example.EDU.heimdall.test")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        net.db.channel_servers(&room).await.unwrap(),
+        vec!["example.edu.heimdall.test".to_string()]
+    );
+    assert_eq!(fed.find_channel("Staff Room", NET).await, Ok(None));
+    // On the list, it is found. Each name is asked once here, as
+    // answers are kept for a while.
+    net.db
+        .create_channel("Garden", NET, None, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let garden = heimdall_proto::channel_room_id("Garden", NET);
+    assert!(net.db.allow_channel_server(&garden, ORG).await.unwrap());
+    assert!(!net.db.allow_channel_server(&garden, ORG).await.unwrap());
+    assert_eq!(
+        fed.find_channel("garden", NET).await,
+        Ok(Some("Garden".into()))
+    );
+    // A channel that is deleted takes its list along.
+    assert!(net.db.delete_channel("Garden", NET).await.unwrap());
+    assert!(net.db.channel_servers(&garden).await.unwrap().is_empty());
 }
 
 #[tokio::test]

@@ -319,6 +319,7 @@ async fn forget_room(conn: &mut sqlx::SqliteConnection, room: &str) -> anyhow::R
         "DELETE FROM room_welcome WHERE room = ?",
         "DELETE FROM channel_members WHERE room = ?",
         "DELETE FROM channel_removals WHERE room = ?",
+        "DELETE FROM channel_servers WHERE room = ?",
     ] {
         sqlx::query(sql).bind(room).execute(&mut *conn).await?;
     }
@@ -2154,6 +2155,7 @@ impl Db {
         for sql in [
             "DELETE FROM channel_members WHERE room = ?",
             "DELETE FROM channel_removals WHERE room = ?",
+            "DELETE FROM channel_servers WHERE room = ?",
         ] {
             sqlx::query(sql).bind(&room).execute(&mut *conn).await?;
         }
@@ -2571,10 +2573,12 @@ impl Db {
             .bind(m.room)
             .execute(&mut *tx)
             .await?;
-        // Its members, and those kept out of it, go along.
+        // Its members, those kept out of it, and the servers its
+        // operator takes people from go along.
         for sql in [
             "UPDATE channel_members SET room = ?1 WHERE room = ?2",
             "UPDATE channel_removals SET room = ?1 WHERE room = ?2",
+            "UPDATE channel_servers SET room = ?1 WHERE room = ?2",
         ] {
             sqlx::query(sql)
                 .bind(m.new_room)
