@@ -583,7 +583,17 @@ async fn check_sessions(state: &AppState) -> anyhow::Result<()> {
     let mut new_admins = false;
     {
         let mut hub = state.hub.lock();
+        // A connection that changed while the database was read is
+        // left to the next check. Changing the password gives the
+        // connection that did it the account's new generation: held
+        // against what it had a moment ago, that device would be
+        // logged out with the others.
+        let now: std::collections::HashMap<_, _> =
+            hub.sessions().into_iter().map(|s| (s.conn, s)).collect();
         for s in sessions {
+            if now.get(&s.conn) != Some(&s) {
+                continue;
+            }
             match accounts.get(&s.user_id) {
             Some(a) if !a.disabled && a.auth_generation == s.auth_generation => {
                 if s.device.is_some_and(|d| !live.contains(&d)) {
