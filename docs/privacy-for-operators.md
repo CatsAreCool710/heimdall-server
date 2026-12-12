@@ -34,19 +34,29 @@ intends, not as a guarantee.
 - **The servers a channel takes people from**: the domains its staff
   list in its signed rules, and the domains you list for it with
   `channel allow-server`. Neither names a person.
-- **Reports** people send the moderators: who sent each, whom it is
-  about, the conversation, what the reporter says, and any copy of what
-  was said that they chose to add. That copy is plain text, not the
-  signed message, so it proves nothing about who said what. Reports are
-  kept until a moderator dismisses them, at most the newest 1,000, never
-  logged, and seen only by the server's staff. With federation on, a
-  report also keeps whether the reporter allows your moderators to pass
-  it on to another server's moderators, and whether with their address.
-  A report that is passed on carries the reported person's address,
-  what the reporter says, the copy of what was said, and the time. It
-  carries the reporter's address only if they chose that, and names the
-  conversation only to the server that hosts it. The other server
-  learns which server passed it on.
+- **Reports** people send the moderators: who sent each, whom or what
+  it is about, the conversation, what kind of thing happened, the
+  reporter's note, and the items the reporter chose to include. Text is
+  kept as plain text and voice messages as plain audio recordings, not
+  as the signed or sealed messages, so a report proves nothing about
+  who said what. The server's staff see those items and nothing else of
+  the conversation: this is the one place where your server holds
+  something that was said, and it is there because someone in the
+  conversation chose to show it to you. Reports are never logged, and
+  are seen only by the server's staff and whoever can read the
+  database. What a report held is deleted 90 days after it is resolved
+  and at once when its reporter takes it back. A summary without what
+  it held stays for 365 days, and the record of what the staff did with
+  reports for 730 days. See
+  [how long reports are kept](accounts.md#how-long-reports-are-kept).
+  With federation on, a report also keeps whether the reporter allows
+  your moderators to pass it on to another server's moderators, and
+  whether with their address and their note. A report that is passed
+  on carries whom or what it is about, what happened, the chosen items
+  and the time. It carries the reporter's address and note only if
+  they chose that, names nobody else but the reported person, and
+  names the conversation only to the server that hosts it. The other
+  server learns which server passed it on.
 - **Stored history**: when each stored text or voice message was sent and
   how big it is, for as long as it is kept, but not who sent it or what it
   says.

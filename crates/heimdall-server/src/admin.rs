@@ -162,11 +162,28 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
             }
             format!("A channel named {} can be created again.", name.trim())
         }
-        AdminRequest::DismissReport { id } => {
-            if !db.dismiss_report(id).await.map_err(internal)? {
-                return Err("That report was already dismissed.".into());
-            }
-            "Report dismissed.".to_string()
+        AdminRequest::ResolveReport { id, outcome } => {
+            let by = format!("{}@{}", actor.username, state.config.domain);
+            crate::reports::resolve(state, &by, &id, outcome)
+                .await
+                .map_err(internal)??
+        }
+        AdminRequest::DeleteReport { id } => {
+            let Some(kept) = db.report(&id).await.map_err(internal)? else {
+                return Err(format!("There is no report {id}."));
+            };
+            db.delete_report(&id).await.map_err(internal)?;
+            let by = format!("{}@{}", actor.username, state.config.domain);
+            db.audit(
+                &by,
+                crate::reports::did::DELETED,
+                kept.report.about.name(),
+                Some(&id),
+                "",
+            )
+            .await
+            .map_err(internal)?;
+            format!("Report {id} is deleted.")
         }
         AdminRequest::ForwardReport { id } => {
             let Some(federation) = &state.federation else {
@@ -174,7 +191,11 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
                     "Federation is off on this server, so a report cannot be passed on.".into(),
                 );
             };
-            federation.forward_report(id).await.map_err(internal)??
+            let by = format!("{}@{}", actor.username, state.config.domain);
+            federation
+                .forward_report(&id, &by)
+                .await
+                .map_err(internal)??
         }
         AdminRequest::Approve { name } => {
             if !db.approve_signup(&name).await.map_err(internal)? {
@@ -336,11 +357,12 @@ pub(crate) async fn admin_state(
     state: &AppState,
     role: ServerRole,
 ) -> anyhow::Result<ServerMessage> {
-    let (settings, reports, blocked_names) = tokio::try_join!(
+    let (settings, open, blocked_names) = tokio::try_join!(
         state.reload_settings(),
-        state.db.reports(),
+        state.db.reports(false),
         state.db.blocked_names()
     )?;
+    let (reports, more_reports) = that_fit(open.into_iter().map(|kept| kept.report));
     let (pending, accounts, bots) = if role >= ServerRole::Admin {
         tokio::try_join!(
             state.db.pending_signups(),
@@ -356,8 +378,34 @@ pub(crate) async fn admin_state(
         bots,
         settings,
         reports,
+        more_reports,
         blocked_names,
     })
+}
+
+/// The bytes of reports one `admin_state` carries: well under a frame,
+/// with room for the accounts and sign-ups beside them.
+const REPORTS_BUDGET: usize = 256 * 1024;
+
+/// The open reports that fit in one message, oldest first, and how
+/// many are left out. One too large to fit is left out, and the ones
+/// after it still go.
+fn that_fit(
+    open: impl Iterator<Item = heimdall_proto::Report>,
+) -> (Vec<heimdall_proto::Report>, u32) {
+    let mut left = REPORTS_BUDGET;
+    let mut fit = Vec::new();
+    let mut more = 0u32;
+    for report in open {
+        let size = serde_json::to_vec(&report).map_or(usize::MAX, |json| json.len());
+        if size <= left {
+            left -= size;
+            fit.push(report);
+        } else {
+            more += 1;
+        }
+    }
+    (fit, more)
 }
 
 /// Sends every member of staff who is online the state for their role.

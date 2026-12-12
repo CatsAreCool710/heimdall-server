@@ -2604,11 +2604,83 @@ async fn staff_asks(person: &mut Person, request: heimdall_proto::AdminRequest) 
     }
 }
 
+/// A new id for a report, as an app makes one.
+fn report_id() -> String {
+    uuid::Uuid::now_v7().as_hyphenated().to_string()
+}
+
+/// Something `from` wrote, as a reporter copies it into a report.
+fn said(from: &str, text: &str) -> heimdall_proto::ReportedItem {
+    heimdall_proto::ReportedItem {
+        seq: Some(3),
+        from: from.into(),
+        at: 1_765_400_000,
+        kind: heimdall_proto::ReportedKind::Text { text: text.into() },
+    }
+}
+
+/// A voice message of `from`, with a recording.
+fn recorded(from: &str, audio: &[u8]) -> heimdall_proto::ReportedItem {
+    heimdall_proto::ReportedItem {
+        seq: None,
+        from: from.into(),
+        at: 1_765_400_060,
+        kind: heimdall_proto::ReportedKind::Voice {
+            millis: 4000,
+            audio: Some(audio.to_vec()),
+            kept_audio: 0,
+        },
+    }
+}
+
+/// A report about the person `about`, with nothing in it yet.
+fn report_about(about: &str) -> heimdall_proto::NewReport {
+    heimdall_proto::NewReport {
+        id: report_id(),
+        about: heimdall_proto::ReportAbout::Person {
+            address: about.into(),
+        },
+        category: heimdall_proto::ReportCategory::Harassment,
+        note: String::new(),
+        items: Vec::new(),
+        room: None,
+        hub: None,
+        forward: false,
+        forward_with_name: false,
+        forward_note: false,
+    }
+}
+
+/// Sends a report, and waits until the server says it has it.
+async fn reported(person: &mut Person, report: heimdall_proto::NewReport) -> String {
+    let id = report.id.clone();
+    person.send(ClientMessage::Report { report }).await;
+    let got = person
+        .wait(|m| match m {
+            ServerMessage::ReportSent { id } => Some(id),
+            _ => None,
+        })
+        .await;
+    assert_eq!(got, id);
+    id
+}
+
+/// Every account on `server` was made two days ago: an account made in
+/// the last day sends one report a day.
+async fn accounts_are_not_new(server: &Server) {
+    let made = heimdall_server::history::now() - 2 * 86_400;
+    for name in ["Kim", "Sam", "Ana"] {
+        server.db.set_account_made(name, made).await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn a_report_is_passed_on_only_as_its_reporter_allows() {
-    use heimdall_proto::AdminRequest;
+    use heimdall_proto::report::{ANOTHER_MEMBER, THE_REPORTER};
+    use heimdall_proto::{AdminRequest, NewReport, ReportAbout, ReportedKind};
     let all = servers(&[ORG, NET], |_, _| {}).await;
     let (org, net) = (&all[0], &all[1]);
+    accounts_are_not_new(org).await;
     org.db.set_moderator("Sam", true).await.unwrap();
     let mut kim = Person::login(org, "Kim", "kim-device").await;
     let mut staff = Person::login(org, "Sam", "sam-device").await;
@@ -2620,96 +2692,100 @@ async fn a_report_is_passed_on_only_as_its_reporter_allows() {
     kim.open(&key, Some(NET)).await;
 
     let sam_net = at("sam", NET);
-    let report = |about: &str, forward: bool, with_name: bool| ClientMessage::Report {
-        about: about.into(),
-        room: None,
-        hub: None,
-        reason: "they keep shouting".into(),
-        quoted: Some("the words".into()),
+    let kim_org = at("kim", ORG);
+    let audio = b"OggS what the reporter's device played".to_vec();
+    // What Kim copies out: the person reported, Kim, and a bystander.
+    let items = vec![
+        said(&sam_net, "the words"),
+        said(&kim_org, "stop it"),
+        said(&at("ana", ORG), "hey now"),
+        recorded(&sam_net, &audio),
+    ];
+    let report = |about: &str, forward: bool, with_name: bool, with_note: bool| NewReport {
+        note: "This has gone on for a week. Kim.".into(),
+        items: items.clone(),
         forward,
         forward_with_name: with_name,
+        forward_note: with_note,
+        ..report_about(about)
     };
-    async fn reported(kim: &mut Person, report: ClientMessage) {
-        kim.send(report).await;
-        kim.wait(|m| (m == ServerMessage::Reported).then_some(()))
-            .await;
-    }
-    async fn pass(staff: &mut Person, id: i64) -> String {
-        staff_asks(staff, AdminRequest::ForwardReport { id }).await
+    async fn pass(staff: &mut Person, id: &str) -> String {
+        staff_asks(staff, AdminRequest::ForwardReport { id: id.into() }).await
     }
 
-    // 1: not to be passed on. 2: passed on, without a name. 3: with it.
-    // 4: about someone on this server, in the room the other hosts.
-    // 5: about someone here, and nowhere else.
-    reported(&mut kim, report(&sam_net, false, true)).await;
-    reported(&mut kim, report(&sam_net, true, false)).await;
-    reported(&mut kim, report(&sam_net, true, true)).await;
-    reported(
-        &mut kim,
-        ClientMessage::Report {
-            about: at("ana", ORG),
-            room: Some(key.id()),
-            hub: Some(NET.into()),
-            reason: "in that room".into(),
-            quoted: None,
-            forward: true,
-            forward_with_name: false,
-        },
-    )
-    .await;
-    reported(&mut kim, report(&at("ana", ORG), true, false)).await;
+    // 1: not to be passed on. 2: passed on, without a name or the note.
+    // 3: with both. 4: about someone on this server, in the room the
+    // other hosts. 5: about someone here, and nowhere else.
+    let mut ids = vec![
+        reported(&mut kim, report(&sam_net, false, true, true)).await,
+        reported(&mut kim, report(&sam_net, true, false, false)).await,
+        reported(&mut kim, report(&sam_net, true, true, true)).await,
+    ];
+    ids.push(
+        reported(
+            &mut kim,
+            NewReport {
+                room: Some(key.id()),
+                hub: Some(NET.into()),
+                ..report(&at("ana", ORG), true, false, false)
+            },
+        )
+        .await,
+    );
+    ids.push(reported(&mut kim, report(&at("ana", ORG), true, false, false)).await);
     // A room on a server where nobody here opened it is not believed.
     kim.send(ClientMessage::Report {
-        about: sam_net.clone(),
-        room: Some(RoomKey::random().id()),
-        hub: Some(NET.into()),
-        reason: "made up".into(),
-        quoted: None,
-        forward: true,
-        forward_with_name: false,
+        report: NewReport {
+            room: Some(RoomKey::random().id()),
+            hub: Some(NET.into()),
+            ..report(&sam_net, true, false, false)
+        },
     })
     .await;
     assert_eq!(kim.error().await, "Invalid conversation ID.");
 
-    let kept = org.db.reports().await.unwrap();
-    assert_eq!(kept.len(), 5);
-    let ids: Vec<i64> = kept.iter().map(|r| r.id).collect();
-    // Asking to be named without allowing it to be passed on names
-    // nobody.
-    assert!(!kept[0].forward && !kept[0].forward_with_name);
-    assert_eq!(kept[3].hub.as_deref(), Some(NET));
+    let kept = org.db.reports(false).await.unwrap();
+    assert_eq!(
+        kept.iter().map(|k| k.report.id.clone()).collect::<Vec<_>>(),
+        ids
+    );
+    // Asking to be named, or for the note to go, without allowing the
+    // report to be passed on means neither.
+    let first = &kept[0].report;
+    assert!(!first.forward && !first.forward_with_name && !first.forward_note);
+    assert_eq!(kept[3].report.hub.as_deref(), Some(NET));
 
     assert_eq!(
-        pass(&mut staff, ids[0]).await,
+        pass(&mut staff, &ids[0]).await,
         format!(
             "The reporter did not allow report {} to be passed on to {NET}.",
             ids[0]
         )
     );
-    assert!(net.db.reports().await.unwrap().is_empty());
+    assert!(net.db.reports(true).await.unwrap().is_empty());
     assert_eq!(
-        pass(&mut staff, ids[1]).await,
+        pass(&mut staff, &ids[1]).await,
         format!(
-            "Passed report {} on to {NET}, without the reporter's name.",
+            "Passed report {} on to {NET}, without the reporter's name and without their note.",
             ids[1]
         )
     );
     assert_eq!(
-        pass(&mut staff, ids[2]).await,
+        pass(&mut staff, &ids[2]).await,
         format!(
-            "Passed report {} on to {NET}, with the reporter's name.",
+            "Passed report {} on to {NET}, with the reporter's name and with their note.",
             ids[2]
         )
     );
     assert_eq!(
-        pass(&mut staff, ids[3]).await,
+        pass(&mut staff, &ids[3]).await,
         format!(
-            "Passed report {} on to {NET}, without the reporter's name.",
+            "Passed report {} on to {NET}, without the reporter's name and without their note.",
             ids[3]
         )
     );
     assert_eq!(
-        pass(&mut staff, ids[4]).await,
+        pass(&mut staff, &ids[4]).await,
         format!(
             "Report {} is about nobody and no conversation on another server.",
             ids[4]
@@ -2717,52 +2793,453 @@ async fn a_report_is_passed_on_only_as_its_reporter_allows() {
     );
     // Once only, and not one that is gone.
     assert_eq!(
-        pass(&mut staff, ids[1]).await,
+        pass(&mut staff, &ids[1]).await,
         format!("Report {} was already passed on to {NET}.", ids[1])
     );
-    assert_eq!(pass(&mut staff, 999).await, "There is no report 999.");
+    let gone = report_id();
+    assert_eq!(
+        pass(&mut staff, &gone).await,
+        format!("There is no report {gone}.")
+    );
     // Only staff pass reports on.
     kim.send(ClientMessage::Admin(AdminRequest::ForwardReport {
-        id: ids[1],
+        id: ids[1].clone(),
     }))
     .await;
     kim.error().await;
 
-    // What the other server's staff have: no name unless the reporter
-    // chose, the room only where that server hosts it, and where it
-    // came from.
-    let there = net.db.reports().await.unwrap();
+    // What the other server's staff have. Nobody but the person
+    // reported is named unless the reporter chose to be: Kim's own
+    // lines read "The reporter" and the bystander's "Another member".
+    // The note stays behind unless Kim chose to send it. The room is
+    // named only where that server hosts it.
+    let there = net.db.reports(false).await.unwrap();
     assert_eq!(there.len(), 3);
-    assert!(
-        there
+    assert!(there.iter().all(|k| {
+        let r = &k.report;
+        r.forwarded_by.as_deref() == Some(ORG) && !r.forward && r.hub.is_none()
+    }));
+    let speakers = |n: usize| -> Vec<String> {
+        there[n]
+            .report
+            .items
             .iter()
-            .all(|r| r.forwarded_by.as_deref() == Some(ORG) && !r.forward && r.hub.is_none())
-    );
+            .map(|i| i.from.clone())
+            .collect()
+    };
+    let unnamed = &there[0].report;
     assert_eq!(
-        (there[0].from.as_str(), there[0].about.as_str()),
+        (unnamed.from.as_str(), unnamed.about.name()),
         ("", sam_net.as_str())
     );
-    assert_eq!(there[0].reason, "they keep shouting");
-    assert_eq!(there[0].quoted.as_deref(), Some("the words"));
-    assert_eq!(there[1].from, format!("Kim@{ORG}"));
+    assert_eq!(unnamed.note, "");
+    assert_eq!(unnamed.room, None);
     assert_eq!(
-        (there[2].from.as_str(), there[2].room.clone()),
+        speakers(0),
+        [
+            sam_net.as_str(),
+            THE_REPORTER,
+            ANOTHER_MEMBER,
+            sam_net.as_str()
+        ]
+    );
+    assert!(
+        unnamed.items.iter().all(|i| i.seq.is_none()),
+        "numbers in a conversation this server does not host mean nothing here"
+    );
+    // Nothing in what crossed names Kim or the bystander.
+    let crossed = serde_json::to_string(unnamed).unwrap().to_lowercase();
+    assert!(!crossed.contains("kim") && !crossed.contains("ana@"));
+    // The words and the recording are the ones Kim chose.
+    let full = net
+        .db
+        .report_with_audio(&unnamed.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        &full.report.items[0].kind,
+        ReportedKind::Text { text } if text == "the words"
+    ));
+    assert!(matches!(
+        &full.report.items[3].kind,
+        ReportedKind::Voice { audio: Some(a), .. } if *a == audio
+    ));
+
+    let named = &there[1].report;
+    assert_eq!(named.from, format!("Kim@{ORG}"));
+    assert_eq!(named.note, "This has gone on for a week. Kim.");
+    assert_eq!(
+        speakers(1),
+        [
+            sam_net.as_str(),
+            kim_org.as_str(),
+            ANOTHER_MEMBER,
+            sam_net.as_str()
+        ]
+    );
+
+    // About someone on this server, in a room the other server hosts:
+    // everyone but that person is unnamed there too, and the items keep
+    // their numbers in that room.
+    let hosted = &there[2].report;
+    assert_eq!(
+        (hosted.from.as_str(), hosted.room.clone()),
         ("", Some(key.id()))
     );
-    assert_eq!(there[0].room, None);
+    assert_eq!(
+        hosted.about,
+        ReportAbout::Person {
+            address: at("ana", ORG)
+        }
+    );
+    assert_eq!(
+        speakers(2),
+        [
+            ANOTHER_MEMBER,
+            THE_REPORTER,
+            at("ana", ORG).as_str(),
+            ANOTHER_MEMBER
+        ]
+    );
+    assert_eq!(hosted.items[0].seq, Some(3));
+
     // And what this server's staff see of theirs.
-    let here = org.db.reports().await.unwrap();
-    assert_eq!(here[1].passed_to.as_deref(), Some(NET));
-    assert_eq!(here[0].passed_to, None);
+    let here = org.db.reports(false).await.unwrap();
+    assert_eq!(here[1].report.passed_to.as_deref(), Some(NET));
+    assert_eq!(here[0].report.passed_to, None);
+    // Passing a report on is recorded with who did it.
+    let record = org.db.audit_list(0).await.unwrap();
+    assert_eq!(record.len(), 3);
+    assert!(record.iter().all(|e| {
+        e.admin == format!("Sam@{ORG}") && e.action == "passed on a report about" && e.detail == NET
+    }));
     // One that came from another server is not passed on again.
     net.db.set_moderator("Ana", true).await.unwrap();
+    let theirs = &there[1].report.id;
     assert_eq!(
-        staff_asks(&mut ana, AdminRequest::ForwardReport { id: there[1].id }).await,
+        staff_asks(&mut ana, AdminRequest::ForwardReport { id: theirs.clone() }).await,
         format!(
-            "Report {} was passed on to this server by {ORG}. It is not passed on again.",
-            there[1].id
+            "Report {theirs} was passed on to this server by {ORG}. It is not passed on again."
         )
     );
+}
+
+#[tokio::test]
+async fn a_report_is_kept_for_the_staff_withdrawn_and_resolved() {
+    use heimdall_proto::{
+        AdminRequest, NewReport, ReportAbout, ReportOutcome, ReportState, ReportedKind,
+    };
+    let all = servers(&[ORG], |_, _| {}).await;
+    let org = &all[0];
+    accounts_are_not_new(org).await;
+    org.db.set_moderator("Sam", true).await.unwrap();
+    let mut kim = Person::login(org, "Kim", "kim-device").await;
+    let mut ana = Person::login(org, "Ana", "ana-device").await;
+    let mut staff = Person::login(org, "Sam", "sam-device").await;
+    let sam_net = at("sam", NET);
+    let audio = b"OggS what the reporter's device played".to_vec();
+    let report = || NewReport {
+        note: "every day".into(),
+        items: vec![said(&sam_net, "the words"), recorded(&sam_net, &audio)],
+        ..report_about(&sam_net)
+    };
+    let about = ReportAbout::Person {
+        address: sam_net.clone(),
+    };
+
+    // What is wrong with a report is said, and nothing is kept.
+    for (bad, says) in [
+        (
+            NewReport {
+                id: "7".into(),
+                ..report()
+            },
+            "That report has no valid id.",
+        ),
+        (
+            NewReport {
+                about: ReportAbout::Person {
+                    address: "sam".into(),
+                },
+                ..report()
+            },
+            "Give the full address of the person you are reporting, as name@domain.",
+        ),
+        (
+            NewReport {
+                about: ReportAbout::PrivateChannel {
+                    room: "nowhere".into(),
+                },
+                ..report()
+            },
+            "Invalid conversation ID.",
+        ),
+        (
+            NewReport {
+                note: "n".repeat(heimdall_proto::MAX_REPORT_NOTE + 1),
+                ..report()
+            },
+            "The note is too long: at most 1,000 characters.",
+        ),
+        (
+            NewReport {
+                items: vec![recorded(&sam_net, b"RIFF not an Ogg file")],
+                ..report()
+            },
+            "A recording in the report is not an Ogg Opus file.",
+        ),
+        (
+            NewReport {
+                items: vec![said(" ", "the words")],
+                ..report()
+            },
+            "An item in the report does not say who it is from.",
+        ),
+    ] {
+        kim.send(ClientMessage::Report { report: bad }).await;
+        assert_eq!(kim.error().await, says);
+    }
+    assert!(org.db.reports(true).await.unwrap().is_empty());
+
+    // Kept once, however often it is sent, and nobody else's report
+    // takes its id.
+    let first = report();
+    let id = reported(&mut kim, first.clone()).await;
+    reported(&mut kim, first.clone()).await;
+    ana.send(ClientMessage::Report {
+        report: first.clone(),
+    })
+    .await;
+    assert_eq!(ana.error().await, "That report has no valid id.");
+    let kept = org.db.reports(false).await.unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].report.from, format!("Kim@{ORG}"));
+
+    // The staff's apps get what the reporter chose, without the
+    // recording: its size only.
+    let seen = staff
+        .wait(|m| match m {
+            ServerMessage::AdminState { reports, .. } if !reports.is_empty() => Some(reports),
+            _ => None,
+        })
+        .await;
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].id, id);
+    assert_eq!(seen[0].note, "every day");
+    assert_eq!(seen[0].items[0], first.items[0]);
+    assert!(matches!(
+        seen[0].items[1].kind,
+        ReportedKind::Voice {
+            audio: None,
+            kept_audio,
+            ..
+        } if kept_audio as usize == audio.len()
+    ));
+
+    // The reporter sees their own reports, and only theirs.
+    async fn sent(person: &mut Person) -> Vec<heimdall_proto::SentReport> {
+        person.send(ClientMessage::SentReports).await;
+        person
+            .wait(|m| match m {
+                ServerMessage::SentReports { reports } => Some(reports),
+                _ => None,
+            })
+            .await
+    }
+    let mine = sent(&mut kim).await;
+    assert_eq!(mine.len(), 1);
+    assert_eq!(
+        (mine[0].id.as_str(), &mine[0].about, mine[0].state),
+        (id.as_str(), &about, ReportState::Open)
+    );
+    assert!(sent(&mut ana).await.is_empty());
+
+    // Only its reporter takes it back, once, and then nothing it held
+    // is kept.
+    ana.send(ClientMessage::ReportWithdraw { id: id.clone() })
+        .await;
+    assert_eq!(ana.error().await, "You have no report with that id.");
+    kim.send(ClientMessage::ReportWithdraw { id: id.clone() })
+        .await;
+    kim.wait(|m| (m == ServerMessage::ReportWithdrawn { id: id.clone() }).then_some(()))
+        .await;
+    kim.send(ClientMessage::ReportWithdraw { id: id.clone() })
+        .await;
+    assert_eq!(
+        kim.error().await,
+        "That report is no longer open, so it cannot be taken back."
+    );
+    let gone = org.db.report_with_audio(&id).await.unwrap().unwrap();
+    assert!(!gone.contents);
+    assert!(gone.report.note.is_empty() && gone.report.items.is_empty());
+    assert_eq!(sent(&mut kim).await[0].state, ReportState::Withdrawn);
+    assert_eq!(
+        staff_asks(
+            &mut staff,
+            AdminRequest::ResolveReport {
+                id: id.clone(),
+                outcome: ReportOutcome::Acted
+            }
+        )
+        .await,
+        format!("Report {id} is not open.")
+    );
+
+    // A moderator resolves one. Its reporter is told once that the
+    // staff looked at it, and never what they did.
+    let second = reported(&mut kim, report()).await;
+    assert_eq!(
+        staff_asks(
+            &mut staff,
+            AdminRequest::ResolveReport {
+                id: second.clone(),
+                outcome: ReportOutcome::False
+            }
+        )
+        .await,
+        format!("Report {second} is resolved: found false.")
+    );
+    let told = kim
+        .wait(|m| match m {
+            ServerMessage::ReportReviewed { id, about } => Some((id, about)),
+            _ => None,
+        })
+        .await;
+    assert_eq!(told, (second.clone(), about.clone()));
+    let mine = sent(&mut kim).await;
+    assert_eq!(
+        (mine[0].id.as_str(), mine[0].state),
+        (second.as_str(), ReportState::Resolved)
+    );
+    assert!(
+        !serde_json::to_string(&mine).unwrap().contains("false"),
+        "the reporter is not told what the staff made of it"
+    );
+    assert!(org.db.reviewed_untold(None).await.unwrap().is_empty());
+
+    // One resolved while its reporter is away is told at their next
+    // login, and not at the one after.
+    let third = reported(&mut ana, report()).await;
+    drop(ana);
+    // Until the server has seen Ana's connection end.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        staff_asks(
+            &mut staff,
+            AdminRequest::ResolveReport {
+                id: third.clone(),
+                outcome: ReportOutcome::NoAction
+            }
+        )
+        .await,
+        format!("Report {third} is resolved: no action.")
+    );
+    let mut ana = Person::login(org, "Ana", "ana-device").await;
+    let told = ana
+        .wait(|m| match m {
+            ServerMessage::ReportReviewed { id, .. } => Some(id),
+            _ => None,
+        })
+        .await;
+    assert_eq!(told, third);
+    drop(ana);
+    let mut ana = Person::login(org, "Ana", "ana-device").await;
+    assert!(sent(&mut ana).await.len() == 1);
+    assert!(
+        !ana.account
+            .iter()
+            .any(|m| matches!(m, ServerMessage::ReportReviewed { .. })),
+        "a reporter is told once"
+    );
+
+    // A moderator deletes one, with what the server remembered of it.
+    assert_eq!(
+        staff_asks(&mut staff, AdminRequest::DeleteReport { id: third.clone() }).await,
+        format!("Report {third} is deleted.")
+    );
+    assert!(org.db.report(&third).await.unwrap().is_none());
+    assert!(sent(&mut ana).await.is_empty());
+
+    // What the staff did is recorded, with who did it.
+    let record: Vec<(String, String, String)> = org
+        .db
+        .audit_list(0)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.admin, e.action, e.detail))
+        .collect();
+    let by = format!("Sam@{ORG}");
+    assert_eq!(
+        record,
+        [
+            (
+                by.clone(),
+                "resolved a report about".to_string(),
+                "false".to_string()
+            ),
+            (
+                by.clone(),
+                "resolved a report about".to_string(),
+                "no-action".to_string()
+            ),
+            (by, "deleted a report about".to_string(), String::new()),
+        ]
+    );
+
+    // An account whose reports the server no longer takes is told so.
+    org.db.set_no_reports("Kim", true).await.unwrap();
+    kim.send(ClientMessage::Report { report: report() }).await;
+    assert_eq!(
+        kim.error().await,
+        "Your server does not take reports from your account."
+    );
+}
+
+#[tokio::test]
+async fn an_account_is_held_to_its_reports() {
+    let all = servers(&[ORG], |_, _| {}).await;
+    let org = &all[0];
+    let sam_net = at("sam", NET);
+    const MANY: &str = "You have sent many reports recently. Try again later.";
+
+    // An account made in the last day sends one report a day.
+    let mut ana = Person::login(org, "Ana", "ana-device").await;
+    reported(&mut ana, report_about(&sam_net)).await;
+    ana.send(ClientMessage::Report {
+        report: report_about(&sam_net),
+    })
+    .await;
+    assert_eq!(ana.error().await, MANY);
+
+    // An older one sends five an hour. One sent twice counts once, and
+    // one that is refused for what it is does not count.
+    org.db
+        .set_account_made("Kim", heimdall_server::history::now() - 2 * 86_400)
+        .await
+        .unwrap();
+    let mut kim = Person::login(org, "Kim", "kim-device").await;
+    let first = report_about(&sam_net);
+    reported(&mut kim, first.clone()).await;
+    reported(&mut kim, first).await;
+    kim.send(ClientMessage::Report {
+        report: heimdall_proto::NewReport {
+            id: "7".into(),
+            ..report_about(&sam_net)
+        },
+    })
+    .await;
+    kim.error().await;
+    for _ in 0..4 {
+        reported(&mut kim, report_about(&sam_net)).await;
+    }
+    kim.send(ClientMessage::Report {
+        report: report_about(&sam_net),
+    })
+    .await;
+    assert_eq!(kim.error().await, MANY);
+    assert_eq!(org.db.reports(false).await.unwrap().len(), 6);
 }
 
 // --- the voice link on a network that loses packets ---------------------------

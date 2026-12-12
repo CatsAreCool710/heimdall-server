@@ -149,8 +149,8 @@ has the commands here.
 
 Moderators keep order:
 
-- Read the reports people send, and dismiss each one when it is dealt
-  with; see [reports](#reports).
+- Read the reports people send, say what came of each, and delete one;
+  see [reports](#reports).
 - List the server's channels: each public one's name, when it was
   created, its owners, how many accounts opened it in the last 30 days,
   how many connections are in it now (not counting invisible ones), and
@@ -224,74 +224,221 @@ count. Every staff list keeps at least one owner.
 
 ### Reports
 
-Anyone with an account can report someone to the server's moderators from
-the apps: whom it is about (their full address), where it happened, what
-they say happened, and if they like, a copy of what was said. The copy is
-plain text the reporter typed or copied, never the signed message, so a
-report proves nothing outside the server. One account may send ten
-reports an hour.
+Anyone with an account can report a person or a channel to the server's
+moderators from the apps. A report holds:
 
-Reports are kept in the database until a moderator dismisses them, at
-most the newest 1,000. The server never logs what a report says, who sent
-it or whom it is about.
+- Whom or what it is about: a person's full address, a public channel
+  as `Name@domain`, or an invite-only channel, which the server knows
+  only by its room id.
+- What happened, one of: Spam, Harassment or threats, Hate, Sexual
+  content, Pretending to be someone else, Illegal, Something else.
+- A note in the reporter's own words, at most 1,000 characters. It can
+  be left out.
+- The items the reporter chose to include, at most 50: text messages as
+  plain text, voice messages as plain Ogg Opus recordings that the
+  reporter's device made from what it played, and a channel's welcome
+  message. Each item says who said it and when, as the reporter's
+  device read it.
+- The conversation it happened in, if any.
 
-Moderators read and dismiss reports in the apps. An operator can do the
-same from the command line:
+A report is a claim. It never holds a signed message, a signature or a
+key, so nothing in it can be checked against anyone's keys, and it
+proves nothing outside your server. The moderators see the items the
+reporter chose and nothing else of the conversation. The server cannot
+read the conversation, so it cannot check the items against it.
 
-- `heimdall-server report list` shows the reports that wait, oldest
-  first, one on each line: its number, when it was made, who reported
-  whom, where and why, and what was quoted.
-- `heimdall-server report dismiss ID` deletes one. It says "Report ID
-  dismissed."
+The reported person is not told about a report.
+
+#### Limits
+
+- One account may send 5 reports an hour and 20 a day:
+  [`per_hour` and `per_day`](configuration.md#reports).
+- An account that was made in the last day may send 1 report a day.
+- A report is at most 1,000,000 bytes, recordings included:
+  [`max_bytes`](configuration.md#reports). The recordings in one report
+  are at most 700 KiB together.
+- The server keeps at most 1,000 reports with what they hold. Past
+  that, the oldest is deleted.
+
+Someone who is over a limit is told "You have sent many reports
+recently. Try again later."
+
+#### Reading reports
+
+Moderators read the open reports in the apps, without the recordings:
+the apps show how large each recording is. An operator reads them from
+the command line, and saves the recordings there. The commands work
+whether or not the server is running.
+
+- `heimdall-server report list` shows the open reports. For each person
+  or channel there is one line that sums up the reports about them,
+  then one line for each report:
+
+  ```
+  2 open reports. What a report holds is what its reporter copied out. It is not proof of what was said.
+  sam@example.org: 2 open reports from 2 reporters since 10 December 2026. Harassment or threats (1), Spam (1).
+  Report 019b0f5e-7c3a-7abc-8def-0123456789ab, 2026-12-10 20:55 UTC: from kim@example.org, Harassment or threats, in Lobby, 3 items, 1 recording, with a note.
+  Report 019b0f61-22d0-7f01-9c2e-5a1b3c4d5e6f, 2026-12-11 09:12 UTC: from ana@example.org, Spam, 1 item.
+  ```
+
+  With none it says "No reports are open."
+- `report list --all` also shows the reports that were resolved or
+  withdrawn, for as long as the server remembers them. Such a line ends
+  with "It is resolved, acted on.", "It is resolved, no action.", "It
+  is resolved, found false." or "It is withdrawn by its reporter.", and
+  with "What it held is deleted." once that is so.
+- `report list --about NAME` shows only the reports about one person or
+  channel. `NAME` is a name on your server or a full address.
+- `heimdall-server report show ID` prints one report in full: where it
+  stands, who made it, whom or what it is about, what happened, where,
+  when, every item, and the note. Then it says what came of the
+  reporter's earlier reports, for example "kim@example.org has sent 6
+  reports: 3 led to action, 2 to none, none found false, none
+  withdrawn, 1 open.", when the reporter's account was made, when the
+  reported account was made if it is on your server, and what the staff
+  did before about the same person or channel. `ID` is the report's id
+  or the start of it, when no other report's id starts the same.
+- `report show ID --save-audio DIR` also writes each recording into the
+  folder `DIR` as `report-ID-item-N.ogg`, and says "Saved item N to
+  PATH." for each. Play the files with any audio player. The server
+  plays nothing itself.
+
+A deleted account's report says "a deleted account" in place of the
+reporter.
+
+#### Resolving, withdrawing and deleting
+
+- `heimdall-server report resolve ID OUTCOME` says what came of a
+  report. `OUTCOME` is `acted`, `no-action` or `false`. It says "Report
+  ID is resolved: acted on.", "no action." or "found false." A report
+  that is not open is refused with "Report ID is not open." Moderators
+  do the same in the apps.
+- The reporter is told once that the moderators looked at the report,
+  and never what they did. The apps say "example.org's admins have
+  looked at your report about Sam." The reporter is told within a
+  minute if they are logged in, and otherwise when they next log in.
+- `false` counts against the reporter in what `report show` says of
+  their earlier reports. To stop taking reports from an account, run
+  `heimdall-server user no-reports NAME`. Their reports are then
+  refused with "Your server does not take reports from your account."
+  `heimdall-server user reports-ok NAME` takes them again.
+- A reporter can take a report back from the apps while it is open.
+  What it held is deleted at once. The server remembers only that the
+  report was made and withdrawn.
+- `heimdall-server report delete ID` deletes a report and everything
+  the server remembers of it, at once. Moderators do the same in the
+  apps.
+
+#### How long reports are kept
+
+The [`[reports]`](configuration.md#reports) section sets these.
+
+- What a resolved report held, its note, items and recordings, is
+  deleted 90 days after it was resolved (`keep_days`).
+- An open report that nobody resolved in 180 days ends as no action,
+  and what it held is deleted (`open_days`). Its reporter is not told
+  that anyone looked at it.
+- What stays after that is the summary: who reported whom or what,
+  what happened, the dates and the outcome. It is deleted 365 days
+  after the report was resolved or withdrawn (`summary_days`).
+- When an account is deleted, its open reports are deleted, and its
+  name is taken out of what the server remembers of its other reports.
+
+#### The record of what the staff did
+
+The server records what the staff do with reports: reading one from
+the command line, saving its recordings, resolving, deleting and
+passing one on, and `user no-reports` and `user reports-ok`. Each
+entry says when, who, what, about whom, and for which report. Who is a
+staff member's address, or `operator` for the command line. Reading
+reports in the apps is not recorded.
+
+- `heimdall-server audit list` shows the entries, oldest first:
+
+  ```
+  2 entries.
+  1. 2026-12-11 14:03 UTC: operator read a report about sam@example.org (report 019b0f5e-7c3a-7abc-8def-0123456789ab).
+  2. 2026-12-11 14:05 UTC: operator resolved a report about sam@example.org (report 019b0f5e-7c3a-7abc-8def-0123456789ab): acted.
+  ```
+
+  With none it says "Nothing is recorded."
+- `audit list --about NAME` shows only what concerns one person or
+  channel, `--admin NAME` only what one staff member did, with
+  `operator` for the command line, and `--since DATE` only from a day
+  on, written as `2026-12-01`.
+
+No command changes or deletes an entry. Entries are deleted after 730
+days (`audit_days`). Whoever can write to the database file can change
+it, so the record is for staff who mean well to keep each other
+straight.
 
 #### Reports and other servers
 
 With [federation](operating.md#federation) on, a report can be about
-someone on another server, or about something that happened in a
-conversation another server hosts. The report still goes to your
-server's moderators only. The reporter chooses in the app whether your
-moderators may pass it on to the moderators of that server, and whether
-their own address may go with it. Passing on is allowed to start with,
-and the reporter's address is left out to start with.
+someone or a channel on another server, or about something that
+happened in a conversation another server hosts. The report still goes
+to your server's moderators only. The reporter chooses three things in
+the app:
+
+- Whether your moderators may pass the report on to the moderators of
+  that server. This is allowed to start with.
+- Whether the reporter's address goes with it. It does not, to start
+  with.
+- Whether the reporter's note goes with it. It does not, to start
+  with.
 
 `report list` ends such a report with one of these:
 
 - "example.net is another server; the reporter allows passing it on,
-  without their name."
-- "example.net is another server; the reporter allows passing it on,
-  with their name."
+  without their name and without their note." The words "with" and
+  "without" follow what the reporter chose.
 - "example.net is another server; the reporter does not allow passing
   it on."
 - "Passed on to example.net."
 
 A moderator passes a report on from the apps, or you run
 `heimdall-server report forward ID` while the server is running. It
-goes to the server the reported person is on. If that person is on
+goes to the server the reported person or channel is on. If that is
 your server, it goes to the server that hosts the conversation. The
 command says "Passed report ID on to example.net, without the
-reporter's name." or "with the reporter's name." It refuses when the
-reporter did not allow it, when the report was passed on before, and
-when the report is about nobody and no conversation on another server.
+reporter's name and without their note.", with "with" where the
+reporter chose so. It refuses when the reporter did not allow it, when
+the report is not open, when it was passed on before, and when it is
+about nobody and no conversation on another server.
 
-What crosses is the reported person's address, what the reporter says
-happened, the copy of what was said if there is one, and when the
-report was made. The reporter's address crosses only if they chose
-that. The conversation is named only to the server that hosts it, and
-a public channel on your server by its name. A report never carries a
-signed message, so it proves nothing on the other server either.
+What crosses is whom or what the report is about, what happened, when
+the report was made, and the items the reporter chose, recordings
+included. Before your server sends it, it takes out:
 
-A report that another server passed on to yours is in the same list.
-`report list` says "someone on example.net, who is not named," in
-place of the reporter when the address was left out, and ends the line
-with "Passed on by example.net." When that server passed on more than
-one report about the same person on the same day, the later ones say
-how many came before and "together they count as one", so that one
-server cannot make a person look reported by many. Your server takes a
-report from another server only about one of your accounts or a
-conversation your server hosts, and at most
-[`reports_per_hour`](configuration.md#federationlimits) from each
-server. A report that was passed on to your server is not passed on
-again.
+- The reporter's address, unless they chose to be named. The
+  reporter's own items then say "The reporter" in place of the
+  address.
+- Everyone else's address. An item from anyone but the reporter and
+  the reported person says "Another member", whatever the reporter
+  chose.
+- The note, unless the reporter chose to send it.
+- The conversation, unless the other server hosts it. A public channel
+  on your server is named by its name.
+
+A report never carries a signed message, so it proves nothing on the
+other server either.
+
+A report that another server passed on to yours is in the same list,
+under an id of your server's own. `report list` says "someone on
+example.net, who is not named" in place of the reporter when the
+address was left out, and ends the line with "Passed on by
+example.net." When that server passed on more than one open report
+about the same person or channel, the line that sums them up says
+"example.net passed on 2 of them; those it passed on in one day count
+as one reporter.", so that one server cannot make a person look
+reported by many. `report show` says what came of that server's
+earlier reports in place of the reporter's. Your server takes a report
+from another server only about one of your accounts, one of your
+channels or a conversation your server hosts, holds it to the same
+sizes as a report from your own people, keeps one sent twice once, and
+takes at most [`reports_per_hour`](configuration.md#federationlimits)
+from each server. A report that was passed on to your server is not
+passed on again.
 
 When you do not want a report passed on, or it was not allowed, you can
 still act on your own server: `heimdall-server federation block-account

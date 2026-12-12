@@ -251,9 +251,220 @@ fn admin_commands() {
     assert!(fails(&config, &["user", "delete", "Sam"]).contains("No account named"));
 
     // Reports: none yet, and none is passed on while federation is off.
-    assert!(ok(&config, &["report", "list"], None).contains("No reports are waiting."));
-    assert!(fails(&config, &["report", "dismiss", "7"]).contains("There is no report 7."));
+    assert!(ok(&config, &["report", "list"], None).contains("No reports are open."));
+    assert!(
+        ok(&config, &["report", "list", "--all"], None)
+            .contains("The server remembers no reports.")
+    );
+    assert!(fails(&config, &["report", "show", "7"]).contains("There is no report 7."));
     assert!(fails(&config, &["report", "forward", "7"]).contains("Federation is off"));
+    assert!(ok(&config, &["audit", "list"], None).contains("Nothing is recorded."));
+
+    // One that Kim made, about someone on another server.
+    let id = "019b0f5e-7c3a-7abc-8def-0123456789ab";
+    let recording = b"OggS what the reporter's device played";
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        use heimdall_proto::{ReportAbout, ReportCategory, ReportedItem, ReportedKind};
+        let db = heimdall_server::db::Db::open_with_backup(
+            &file.database.path,
+            heimdall_server::db::DATABASE_CONNECTIONS,
+            false,
+        )
+        .await
+        .unwrap();
+        let kim = db.find_user("Kim").await.unwrap().unwrap();
+        let from = |kind| ReportedItem {
+            seq: None,
+            from: "sam@example.net".into(),
+            at: 1_765_400_000,
+            kind,
+        };
+        let added = db
+            .add_report(&heimdall_server::db::NewReportRow {
+                id,
+                reporter: Some(kim.id),
+                from: &format!("Kim@{}", file.server.domain),
+                about: &ReportAbout::Person {
+                    address: "sam@example.net".into(),
+                },
+                category: ReportCategory::Harassment,
+                note: "every day",
+                items: &[
+                    from(ReportedKind::Text {
+                        text: "the words".into(),
+                    }),
+                    from(ReportedKind::Voice {
+                        millis: 4000,
+                        audio: Some(recording.to_vec()),
+                        kept_audio: 0,
+                    }),
+                ],
+                room: None,
+                channel: None,
+                hub: None,
+                forward: true,
+                forward_with_name: false,
+                forward_note: false,
+                forwarded_by: None,
+                origin_id: None,
+                at: 1_765_400_100,
+            })
+            .await
+            .unwrap();
+        assert!(added);
+    });
+    let list = ok(&config, &["report", "list"], None);
+    assert!(
+        list.contains("1 open report. What a report holds"),
+        "{list}"
+    );
+    assert!(
+        list.contains(
+            "sam@example.net: 1 open report from 1 reporter since 10 December 2025. Harassment or threats (1)."
+        ),
+        "{list}"
+    );
+    assert!(
+        list.contains(&format!(
+            "Report {id}, 2025-12-10 20:55 UTC: from Kim@{}, Harassment or threats, 2 items, 1 recording, with a note. example.net is another server; the reporter allows passing it on, without their name and without their note.",
+            file.server.domain
+        )),
+        "{list}"
+    );
+    assert!(
+        ok(&config, &["report", "list", "--about", "kim"], None)
+            .contains("No reports about kim are open.")
+    );
+    assert!(
+        ok(
+            &config,
+            &["report", "list", "--about", "SAM@example.net"],
+            None
+        )
+        .contains("1 open report.")
+    );
+
+    // The whole report, by the start of its id, with its recording
+    // saved to play elsewhere. The server plays nothing itself.
+    let audio = dir.path().join("audio");
+    let show = ok(
+        &config,
+        &[
+            "report",
+            "show",
+            "019b0f5e",
+            "--save-audio",
+            audio.to_str().unwrap(),
+        ],
+        None,
+    );
+    for line in [
+        format!("Report {id}, open."),
+        format!("From: Kim@{}", file.server.domain),
+        "About: sam@example.net".to_string(),
+        "What happened: Harassment or threats".to_string(),
+        "2 items:".to_string(),
+        "1. sam@example.net, 2025-12-10 20:53 UTC: the words".to_string(),
+        "2. sam@example.net, 2025-12-10 20:53 UTC: a voice message, 4 seconds, with a recording of 1 kilobyte".to_string(),
+        "Note: every day".to_string(),
+        format!(
+            "Kim@{} has sent 1 report: none led to action, none to none, none found false, none withdrawn, 1 open.",
+            file.server.domain
+        ),
+        "It is not proof of what was said.".to_string(),
+        "Saved item 2 to ".to_string(),
+    ] {
+        assert!(show.contains(&line), "{line} is not in: {show}");
+    }
+    assert_eq!(
+        std::fs::read(audio.join(format!("report-{id}-item-2.ogg"))).unwrap(),
+        recording
+    );
+
+    // What came of it. Its reporter is told only that it was looked at.
+    assert!(
+        fails(&config, &["report", "resolve", id, "maybe"])
+            .contains("maybe is not an outcome. Type acted, no-action or false.")
+    );
+    let resolved = ok(&config, &["report", "resolve", id, "acted"], None);
+    assert!(
+        resolved.contains(&format!("Report {id} is resolved: acted on.")),
+        "{resolved}"
+    );
+    assert!(resolved.contains("and not what they did"), "{resolved}");
+    assert!(
+        fails(&config, &["report", "resolve", id, "false"])
+            .contains(&format!("Report {id} is not open."))
+    );
+    assert!(ok(&config, &["report", "list"], None).contains("No reports are open."));
+    let all = ok(&config, &["report", "list", "--all"], None);
+    assert!(all.contains("1 report, 0 of them open."), "{all}");
+    assert!(all.contains("sam@example.net: no open reports."), "{all}");
+    assert!(all.contains("It is resolved, acted on."), "{all}");
+    assert!(
+        ok(&config, &["report", "show", id], None).contains("Resolved: "),
+        "who resolved it and when"
+    );
+
+    // What was done with it is recorded, reading it too.
+    let record = ok(&config, &["audit", "list"], None);
+    for line in [
+        "4 entries.",
+        &format!("operator read a report about sam@example.net (report {id})."),
+        &format!("operator saved the recordings of a report about sam@example.net (report {id})."),
+        &format!("operator resolved a report about sam@example.net (report {id}): acted."),
+    ] {
+        assert!(record.contains(line), "{line} is not in: {record}");
+    }
+    assert!(
+        ok(
+            &config,
+            &[
+                "audit",
+                "list",
+                "--about",
+                "sam@example.net",
+                "--admin",
+                "operator",
+                "--since",
+                "2020-01-01"
+            ],
+            None
+        )
+        .contains("4 entries.")
+    );
+    assert!(
+        ok(&config, &["audit", "list", "--about", "kim"], None).contains("Nothing is recorded.")
+    );
+    assert!(
+        fails(&config, &["audit", "list", "--since", "yesterday"])
+            .contains("yesterday is not a date. Type it as 2026-12-01.")
+    );
+
+    // An account whose reports the server stops taking, and takes again.
+    assert!(
+        ok(&config, &["user", "no-reports", "kim"], None)
+            .contains("The server no longer takes reports from kim.")
+    );
+    assert!(
+        ok(&config, &["user", "reports-ok", "kim"], None)
+            .contains("The server takes reports from kim again.")
+    );
+    assert!(fails(&config, &["user", "no-reports", "Nobody"]).contains("No account named"));
+    assert!(
+        ok(&config, &["audit", "list", "--about", "kim"], None)
+            .contains("operator stopped taking reports from Kim@")
+    );
+
+    // Deleted, with what the server remembered of it.
+    assert!(
+        ok(&config, &["report", "delete", id], None).contains(&format!("Report {id} is deleted"))
+    );
+    assert!(fails(&config, &["report", "show", id]).contains(&format!("There is no report {id}.")));
+    assert!(
+        ok(&config, &["report", "list", "--all"], None)
+            .contains("The server remembers no reports.")
+    );
 
     // The database sits next to the config file.
     assert!(dir.path().join("heimdall.db").exists());

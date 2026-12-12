@@ -206,6 +206,32 @@ from the apps.
 - `per_member` (`5` to start with): unused invites one member, not an
   admin, can have at once, at most 1,000.
 
+## `[reports]`
+
+Reports are what people choose to show your moderators. See
+[reports](accounts.md#reports). Every setting has a default, so the
+section can be left out.
+
+- `keep_days` (`90` to start with, from 0 to 3,650): days the server
+  keeps what a resolved report held, its note, items and recordings,
+  after it is resolved. With `0` they are deleted within a minute.
+- `open_days` (`180` to start with, from 1 to 3,650): days an open
+  report waits for a moderator. After that it ends as no action and
+  what it held is deleted.
+- `summary_days` (`365` to start with, from 1 to 3,650): days the
+  server keeps a report's summary after it is resolved or withdrawn:
+  who reported whom or what, what happened, the dates and the outcome.
+- `audit_days` (`730` to start with, from 1 to 3,650): days the server
+  keeps the record of what the staff did with reports.
+- `per_hour` (`5` to start with, from 1 to 1,000) and `per_day` (`20`
+  to start with, from 1 to 10,000): the reports one account may send
+  an hour and a day. An account made in the last day may send 1 a day,
+  whatever these say.
+- `max_bytes` (`1000000` to start with, from 10,000 to 1,000,000): the
+  largest report the server takes, in bytes, recordings included.
+
+The server reads these when it starts.
+
 ## `[announcements]`
 
 - `keep_days` (`7` to start with): days an announcement waits for people

@@ -96,10 +96,14 @@ enum Command {
     /// the keys it signs with. Off unless the config file turns it on.
     #[command(subcommand)]
     Federation(federation::FederationCommand),
-    /// Reports people sent the server's moderators: read them, pass one
-    /// on to another server's moderators, or delete one.
+    /// Reports people sent the server's moderators: read them, say
+    /// what came of one, pass one on to another server's moderators,
+    /// or delete one.
     #[command(subcommand)]
     Report(reports::ReportCommand),
+    /// The record of what the staff did with reports.
+    #[command(subcommand)]
+    Audit(reports::AuditCommand),
 }
 
 #[derive(Subcommand)]
@@ -264,6 +268,11 @@ enum UserCommand {
     Enable { name: String },
     /// Delete an account, its keys, vault and inbox.
     Delete { name: String },
+    /// Stop taking reports from an account, for someone who files
+    /// false ones. Their reports are refused, and they are told so.
+    NoReports { name: String },
+    /// Take reports from an account again.
+    ReportsOk { name: String },
     /// Log an account out of the web pages, or everyone with --everyone.
     /// Add --everywhere to log out its apps and devices too.
     Logout {
@@ -338,7 +347,8 @@ async fn main() -> anyhow::Result<()> {
         Command::Config(cmd) => config_command(cmd, &args.config).await,
         Command::User(cmd) => {
             logging::init_for_commands();
-            user_command(cmd, &open_db(&args.config).await?).await
+            let domain = FileConfig::load(&args.config)?.server.domain;
+            user_command(cmd, &open_db(&args.config).await?, &domain).await
         }
         Command::Channel(cmd) => {
             logging::init_for_commands();
@@ -416,6 +426,12 @@ async fn main() -> anyhow::Result<()> {
             let config = FileConfig::load(&args.config)?;
             let db = open_db(&args.config).await?;
             reports::command(cmd, &db, &config, &args.config).await
+        }
+        Command::Audit(cmd) => {
+            logging::init_for_commands();
+            let config = FileConfig::load(&args.config)?;
+            let db = open_db(&args.config).await?;
+            reports::audit(cmd, &db, &config).await
         }
         Command::Room(RoomCommand::Purge { room }) => {
             logging::init_for_commands();
@@ -909,7 +925,7 @@ async fn federation_key_state(path: &Path) -> Option<(String, String)> {
     })
 }
 
-async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
+async fn user_command(cmd: UserCommand, db: &Db, domain: &str) -> anyhow::Result<()> {
     match cmd {
         UserCommand::Add {
             name,
@@ -1004,6 +1020,40 @@ async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
                 bail!("No account named {name}.");
             }
             println!("Enabled {name}.");
+        }
+        UserCommand::NoReports { name } => {
+            let account = db
+                .find_user(&name)
+                .await?
+                .with_context(|| format!("No account named {name}."))?;
+            db.set_no_reports(&name, true).await?;
+            db.audit(
+                heimdall_server::reports::OPERATOR,
+                heimdall_server::reports::did::NO_REPORTS,
+                &format!("{}@{domain}", account.username),
+                None,
+                "",
+            )
+            .await?;
+            println!(
+                "The server no longer takes reports from {name}. When they send one, they are told \"Your server does not take reports from your account.\""
+            );
+        }
+        UserCommand::ReportsOk { name } => {
+            let account = db
+                .find_user(&name)
+                .await?
+                .with_context(|| format!("No account named {name}."))?;
+            db.set_no_reports(&name, false).await?;
+            db.audit(
+                heimdall_server::reports::OPERATOR,
+                heimdall_server::reports::did::REPORTS_OK,
+                &format!("{}@{domain}", account.username),
+                None,
+                "",
+            )
+            .await?;
+            println!("The server takes reports from {name} again.");
         }
         UserCommand::Delete { name } => {
             if !db.delete_user(&name).await? {

@@ -71,8 +71,9 @@ const EDIT_BURST: u32 = 300;
 const STORED_KIB_PER_HOUR: u32 = 64 * 1024;
 const STORED_KIB_BURST: u32 = 16 * 1024;
 
-/// Reports one account may send to the server's moderators per hour.
-const REPORTS_PER_HOUR: u32 = 10;
+/// How long an account that is younger than this waits between its
+/// reports to the server's moderators.
+const NEW_ACCOUNT: Duration = Duration::from_secs(86_400);
 
 /// Failed logins one username may have from one address (an IPv6 /64
 /// counts as one) in [`FAILURE_WINDOW`] before more tries from there are
@@ -115,7 +116,11 @@ pub(crate) struct Throttle {
     history: DefaultKeyedRateLimiter<i64>,
     edits: DefaultKeyedRateLimiter<i64>,
     stored: DefaultKeyedRateLimiter<i64>,
+    /// Reports to the server's moderators, per account: an hour, a day,
+    /// and for an account made in the last day.
     reports: DefaultKeyedRateLimiter<i64>,
+    reports_a_day: DefaultKeyedRateLimiter<i64>,
+    reports_when_new: DefaultKeyedRateLimiter<i64>,
     /// (username key, address key) to its failures and when the first of
     /// them was.
     failures: Mutex<HashMap<(String, String), (u32, Instant)>>,
@@ -135,6 +140,14 @@ fn failure_key(username: &str, addr: &str) -> (String, String) {
 
 impl Default for Throttle {
     fn default() -> Self {
+        Throttle::new(&crate::config::ReportsSection::default())
+    }
+}
+
+impl Throttle {
+    /// The limits, with those on reports as the configuration sets
+    /// them.
+    pub(crate) fn new(reports: &crate::config::ReportsSection) -> Self {
         Throttle {
             requests: RateLimiter::keyed(Quota::per_minute(nz(REQUESTS_PER_MINUTE))),
             frames: RateLimiter::keyed(
@@ -165,7 +178,15 @@ impl Default for Throttle {
             stored: RateLimiter::keyed(
                 Quota::per_hour(nz(STORED_KIB_PER_HOUR)).allow_burst(nz(STORED_KIB_BURST)),
             ),
-            reports: RateLimiter::keyed(Quota::per_hour(nz(REPORTS_PER_HOUR))),
+            reports: RateLimiter::keyed(Quota::per_hour(nz(reports.per_hour.max(1)))),
+            reports_a_day: RateLimiter::keyed(
+                Quota::with_period(NEW_ACCOUNT / reports.per_day.max(1))
+                    .expect("not zero")
+                    .allow_burst(nz(reports.per_day.max(1))),
+            ),
+            reports_when_new: RateLimiter::keyed(
+                Quota::with_period(NEW_ACCOUNT).expect("not zero"),
+            ),
             failures: Mutex::new(HashMap::new()),
             name_guesses: RateLimiter::keyed(
                 Quota::with_period(NAME_GUESS_EVERY)
@@ -231,9 +252,13 @@ impl Throttle {
         self.edits.check_key(&user_id).is_ok()
     }
 
-    /// Whether account `user_id` may send another report now.
-    pub(crate) fn report(&self, user_id: i64) -> bool {
-        self.reports.check_key(&user_id).is_ok()
+    /// Whether account `user_id` may send another report now. An
+    /// account made in the last day (`new`) sends one a day.
+    pub(crate) fn report(&self, user_id: i64, new: bool) -> bool {
+        if new && self.reports_when_new.check_key(&user_id).is_err() {
+            return false;
+        }
+        self.reports.check_key(&user_id).is_ok() && self.reports_a_day.check_key(&user_id).is_ok()
     }
 
     /// Whether account `user_id` may have `bytes` more stored now. If not,
@@ -335,6 +360,9 @@ impl Throttle {
         self.history.retain_recent();
         self.edits.retain_recent();
         self.stored.retain_recent();
+        self.reports.retain_recent();
+        self.reports_a_day.retain_recent();
+        self.reports_when_new.retain_recent();
         self.failures
             .lock()
             .retain(|_, (_, since)| since.elapsed() < FAILURE_WINDOW);

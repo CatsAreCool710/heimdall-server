@@ -23,17 +23,20 @@ mod accounts;
 mod across;
 mod federation;
 mod messages;
+mod reports;
 mod security;
 mod staff;
 pub use accounts::NewInvite;
 pub use across::{Waiting, hub_key};
 pub use federation::{RemoteAnswer, StoredKey, StoredPeer, StoredRemote, Traffic};
 pub use messages::{Kind, NewTurn, StoredTurn, Window};
+pub use reports::{
+    AuditEntry, KeptReport, MAX_REPORTS, NewReportRow, ReportTimes, Standing, Withdrawn,
+};
 pub use security::{
     BACKUP_CODES, Grant, GrantKind, GrantState, LoginRecord, StoredPasskey, TotpSecret,
     normalize_user_code,
 };
-pub use staff::{MAX_REPORTS, NewReport};
 
 /// The schema, as sqlx migrations in `migrations/`, built into the program.
 /// Each runs once, in order, and is checksummed: a released migration must
@@ -844,12 +847,25 @@ impl Db {
         Ok(done.rows_affected() > 0)
     }
 
+    /// Deletes an account. Its open reports go with it, and its name
+    /// goes out of what the server remembers of its other reports.
     pub async fn delete_user(&self, username: &str) -> anyhow::Result<bool> {
-        let done = sqlx::query("DELETE FROM users WHERE name_key = ?")
-            .bind(heimdall_proto::user_key(username))
-            .execute(&self.pool)
+        let key = heimdall_proto::user_key(username);
+        let mut tx = self.begin_write().await?;
+        let id: Option<i64> = sqlx::query_scalar("SELECT id FROM users WHERE name_key = ?")
+            .bind(&key)
+            .fetch_optional(&mut *tx)
             .await?;
-        Ok(done.rows_affected() > 0)
+        let Some(id) = id else {
+            return Ok(false);
+        };
+        Self::forget_reporter(&mut tx, id).await?;
+        sqlx::query("DELETE FROM users WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// An active account by name. Sign-ups still waiting for approval are

@@ -6108,8 +6108,11 @@ async fn each_server_role_may_do_what_it_needs_and_no_more() {
     assert_eq!((listed[0].members, listed[0].online), (1, 1));
     admin_says_no(
         &mut sam,
-        AdminRequest::DismissReport { id: 99 },
-        "already dismissed",
+        AdminRequest::ResolveReport {
+            id: "99".into(),
+            outcome: heimdall_proto::ReportOutcome::Acted,
+        },
+        "There is no report 99.",
     )
     .await;
     // ...but does not manage accounts, block names or announce.
@@ -6553,33 +6556,62 @@ async fn reports_reach_moderators_and_stay_out_of_logs() {
     admin_state(&mut sam).await;
     let mut kim = connect(&server.url, "Kim").await;
     let club = plain_channel(&mut kim, "Club").await;
-    let report = |about: &str, reason: &str| ClientMessage::Report {
-        about: about.into(),
-        room: Some(club.id()),
-        hub: None,
-        reason: reason.into(),
-        quoted: Some("the very secret words".into()),
-        forward: false,
-        forward_with_name: false,
+    let words = |text: &str| heimdall_proto::ReportedItem {
+        seq: None,
+        from: "ana@example.org".into(),
+        at: 1_765_400_000,
+        kind: heimdall_proto::ReportedKind::Text { text: text.into() },
+    };
+    let report = |about: &str, note: &str, text: &str| ClientMessage::Report {
+        report: heimdall_proto::NewReport {
+            id: uuid::Uuid::now_v7().as_hyphenated().to_string(),
+            about: heimdall_proto::ReportAbout::Person {
+                address: about.into(),
+            },
+            category: heimdall_proto::ReportCategory::Harassment,
+            note: note.into(),
+            items: vec![words(text)],
+            room: Some(club.id()),
+            hub: None,
+            forward: false,
+            forward_with_name: false,
+            forward_note: false,
+        },
     };
 
     for (bad, says) in [
-        (report("Ana", "rude"), "full address"),
-        (report("ana@example.org", "  "), "Describe what happened"),
+        (report("Ana", "rude", "words"), "full address"),
         (
             report(
                 "ana@example.org",
+                &"x".repeat(heimdall_proto::MAX_REPORT_NOTE + 1),
+                "words",
+            ),
+            "The note is too long",
+        ),
+        (
+            report(
+                "ana@example.org",
+                "rude",
                 &"x".repeat(heimdall_proto::MAX_REPORT_TEXT + 1),
             ),
-            "at most",
+            "An item in the report is too long.",
         ),
     ] {
         send(&mut kim.ws, bad).await;
         admin_refused(&mut kim.ws, says).await;
     }
-    send(&mut kim.ws, report("ana@example.org", "a secret reason")).await;
+    send(
+        &mut kim.ws,
+        report(
+            "ana@example.org",
+            "a secret reason",
+            "the very secret words",
+        ),
+    )
+    .await;
     wait_for(&mut kim.ws, |m| {
-        (m == ServerMessage::Reported).then_some(())
+        matches!(m, ServerMessage::ReportSent { .. }).then_some(())
     })
     .await;
     let ServerMessage::AdminState { reports, .. } = admin_state(&mut sam).await else {
@@ -6588,13 +6620,19 @@ async fn reports_reach_moderators_and_stay_out_of_logs() {
     assert_eq!(reports.len(), 1);
     let kept = &reports[0];
     assert_eq!(kept.from, "Kim@example.org");
-    assert_eq!(kept.about, "ana@example.org");
+    assert_eq!(kept.about.name(), "ana@example.org");
     assert_eq!(kept.channel.as_deref(), Some("Club"));
-    assert_eq!(kept.reason, "a secret reason");
-    assert_eq!(kept.quoted.as_deref(), Some("the very secret words"));
+    assert_eq!(kept.note, "a secret reason");
+    assert_eq!(kept.items, [words("the very secret words")]);
 
-    let ServerMessage::AdminState { reports, .. } =
-        admin_done(&mut sam, AdminRequest::DismissReport { id: kept.id }).await
+    let ServerMessage::AdminState { reports, .. } = admin_done(
+        &mut sam,
+        AdminRequest::ResolveReport {
+            id: kept.id.clone(),
+            outcome: heimdall_proto::ReportOutcome::Acted,
+        },
+    )
+    .await
     else {
         unreachable!()
     };

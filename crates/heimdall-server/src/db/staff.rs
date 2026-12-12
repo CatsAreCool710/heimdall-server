@@ -1,55 +1,12 @@
 //! What the server's staff keep: who opened which channel lately (its
-//! members), accounts kept out of a channel, blocked channel names,
-//! reports, and closing a channel altogether.
+//! members), accounts kept out of a channel, blocked channel names, and
+//! closing a channel altogether. Reports are in `reports.rs`.
 
 use heimdall_proto::moderation::{ChannelState, Level};
-use heimdall_proto::{ACTIVE_MEMBER_DAYS, Report, ServerChannel};
+use heimdall_proto::{ACTIVE_MEMBER_DAYS, ServerChannel};
 use sqlx::Row;
 
 use super::{Db, forget_room, moved_from};
-
-/// Most reports kept: past it, the oldest go.
-pub const MAX_REPORTS: i64 = 1000;
-
-/// A report as it comes in, for [`Db::add_report`].
-pub struct NewReport<'a> {
-    pub from: &'a str,
-    pub about: &'a str,
-    pub room: Option<&'a str>,
-    pub channel: Option<&'a str>,
-    pub reason: &'a str,
-    pub quoted: Option<&'a str>,
-    /// The server that hosts `room`, if it is another.
-    pub hub: Option<&'a str>,
-    /// The reporter lets the staff pass it on to another server's, and
-    /// with their address.
-    pub forward: bool,
-    pub forward_with_name: bool,
-    /// The server that passed it on to this one.
-    pub forwarded_by: Option<&'a str>,
-    /// When it was made: Unix time.
-    pub at: i64,
-}
-
-const REPORT_COLUMNS: &str = "id, from_address, about, room, channel, reason, quoted, at,                               forward, forward_with_name, hub, forwarded_by, passed_to";
-
-fn report_from(r: &sqlx::sqlite::SqliteRow) -> Report {
-    Report {
-        id: r.get("id"),
-        from: r.get("from_address"),
-        about: r.get("about"),
-        room: r.get("room"),
-        channel: r.get("channel"),
-        reason: r.get("reason"),
-        quoted: r.get("quoted"),
-        at: r.get("at"),
-        forward: r.get("forward"),
-        forward_with_name: r.get("forward_with_name"),
-        hub: r.get("hub"),
-        forwarded_by: r.get("forwarded_by"),
-        passed_to: r.get("passed_to"),
-    }
-}
 
 /// The Unix time members who opened a channel before it no longer count.
 fn members_since() -> i64 {
@@ -245,109 +202,11 @@ impl Db {
                 .await?,
         )
     }
-
-    // --- reports ----------------------------------------------------------
-
-    /// Keeps a report, dropping the oldest past [`MAX_REPORTS`]. Returns
-    /// its id.
-    pub async fn add_report(&self, report: &NewReport<'_>) -> anyhow::Result<i64> {
-        let mut tx = self.begin_write().await?;
-        let id = sqlx::query(
-            "INSERT INTO reports (from_address, about, room, channel, reason, quoted, at,
-                                  forward, forward_with_name, hub, forwarded_by)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(report.from)
-        .bind(report.about)
-        .bind(report.room)
-        .bind(report.channel)
-        .bind(report.reason)
-        .bind(report.quoted)
-        .bind(report.at)
-        .bind(report.forward)
-        .bind(report.forward_with_name)
-        .bind(report.hub)
-        .bind(report.forwarded_by)
-        .execute(&mut *tx)
-        .await?
-        .last_insert_rowid();
-        sqlx::query(
-            "DELETE FROM reports WHERE id NOT IN (SELECT id FROM reports ORDER BY id DESC LIMIT ?)",
-        )
-        .bind(MAX_REPORTS)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(id)
-    }
-
-    /// Every report kept, oldest first.
-    pub async fn reports(&self) -> anyhow::Result<Vec<Report>> {
-        let sql = format!("SELECT {REPORT_COLUMNS} FROM reports ORDER BY id");
-        let rows = sqlx::query(&sql).fetch_all(&self.pool).await?;
-        Ok(rows.iter().map(report_from).collect())
-    }
-
-    /// One report, if it is still kept.
-    pub async fn report(&self, id: i64) -> anyhow::Result<Option<Report>> {
-        let sql = format!("SELECT {REPORT_COLUMNS} FROM reports WHERE id = ?");
-        let row = sqlx::query(&sql)
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await?;
-        Ok(row.as_ref().map(report_from))
-    }
-
-    /// Notes that a report was passed on to the server of `domain`.
-    pub async fn report_passed(&self, id: i64, domain: &str) -> anyhow::Result<()> {
-        sqlx::query("UPDATE reports SET passed_to = ? WHERE id = ?")
-            .bind(domain)
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
-    /// Deletes a report. False if there is none with that id.
-    pub async fn dismiss_report(&self, id: i64) -> anyhow::Result<bool> {
-        let done = sqlx::query("DELETE FROM reports WHERE id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(done.rows_affected() > 0)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn reports_are_kept_up_to_the_most_and_dismissed() {
-        let db = Db::open_in_memory().await.unwrap();
-        for i in 0..MAX_REPORTS + 2 {
-            db.add_report(&NewReport {
-                from: "kim@example.org",
-                about: "sam@example.org",
-                room: None,
-                channel: None,
-                reason: &format!("report {i}"),
-                quoted: None,
-                hub: None,
-                forward: false,
-                forward_with_name: false,
-                forwarded_by: None,
-                at: i,
-            })
-            .await
-            .unwrap();
-        }
-        let kept = db.reports().await.unwrap();
-        assert_eq!(kept.len() as i64, MAX_REPORTS);
-        assert_eq!(kept[0].reason, "report 2", "the oldest went");
-        assert!(db.dismiss_report(kept[0].id).await.unwrap());
-        assert!(!db.dismiss_report(kept[0].id).await.unwrap());
-    }
 
     #[tokio::test]
     async fn blocked_names_compare_as_channel_names_do() {

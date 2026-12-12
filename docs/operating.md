@@ -56,7 +56,9 @@ the server's own user, `sudo -u heimdall heimdall-server ...`; see
   `federation unblock-account ADDRESS`, `federation forget DOMAIN`,
   `federation rotate-key`, `federation revoke-key ID` and
   `federation ping DOMAIN`: see [federation](#federation).
-- `report list`, `report forward ID` and `report dismiss ID`: see
+- `report list`, `report show ID`, `report resolve ID OUTCOME`,
+  `report forward ID`, `report delete ID`, `audit list`,
+  `user no-reports NAME` and `user reports-ok NAME`: see
   [reports](accounts.md#reports).
 
 Apart from `serve`, the commands print only warnings and their own
@@ -263,8 +265,12 @@ of its own:
   the servers you let into each with `channel allow-server`.
 - The server's settings as owners set them, the message of the day as
   admins set it, and announcements waiting to be delivered.
-- Blocked channel names, and the reports people sent the moderators until
-  one dismisses them.
+- Blocked channel names.
+- The reports people sent the moderators, readable: whom or what each is
+  about, what happened, the note, the items the reporter chose as plain
+  text, and their recordings as plain audio. Then, for longer, a summary
+  of each without what it held, and the record of what the staff did
+  with reports. See [how long reports are kept](accounts.md#how-long-reports-are-kept).
 - With federation on: the servers yours has talked to, each with its
   discovery document, when it was first and last seen and this hour's
   request counts, and the domains you allowed or blocked from the command

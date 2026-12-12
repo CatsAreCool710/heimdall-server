@@ -33,6 +33,8 @@ pub struct FileConfig {
     #[serde(default)]
     pub invites: InvitesSection,
     #[serde(default)]
+    pub reports: ReportsSection,
+    #[serde(default)]
     pub channels: ChannelsSection,
     #[serde(default)]
     pub web: WebSection,
@@ -324,6 +326,80 @@ impl Default for InvitesSection {
             members: false,
             days: 7,
             per_member: 5,
+        }
+    }
+}
+
+/// Reports to the server's moderators: how long they are kept, and how
+/// many one account may send.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ReportsSection {
+    /// Days a resolved report's note, items and recordings are kept
+    /// after it is resolved.
+    pub keep_days: u32,
+    /// Days an open report waits. After that it is resolved as no
+    /// action and what it held is deleted.
+    pub open_days: u32,
+    /// Days a report's summary is kept after it is resolved or
+    /// withdrawn: who reported whom, the category, the dates and the
+    /// outcome.
+    pub summary_days: u32,
+    /// Days the record of what the staff did with reports is kept.
+    pub audit_days: u32,
+    /// Reports one account may send an hour, and a day.
+    pub per_hour: u32,
+    pub per_day: u32,
+    /// The largest report the server takes, in bytes, recordings
+    /// included.
+    pub max_bytes: usize,
+}
+
+/// The largest report a server can take: it leaves room in a frame for
+/// the report as it is passed on to another server.
+pub const MOST_REPORT_BYTES: usize = 1_000_000;
+
+impl Default for ReportsSection {
+    fn default() -> Self {
+        ReportsSection {
+            keep_days: 90,
+            open_days: 180,
+            summary_days: 365,
+            audit_days: 730,
+            per_hour: 5,
+            per_day: 20,
+            max_bytes: MOST_REPORT_BYTES,
+        }
+    }
+}
+
+impl ReportsSection {
+    fn check(&self) -> anyhow::Result<()> {
+        let within = |name: &str, value: u32, least: u32, most: u32| {
+            if value < least || value > most {
+                bail!("reports.{name} must be between {least} and {most}");
+            }
+            Ok(())
+        };
+        within("keep_days", self.keep_days, 0, 3650)?;
+        within("open_days", self.open_days, 1, 3650)?;
+        within("summary_days", self.summary_days, 1, 3650)?;
+        within("audit_days", self.audit_days, 1, 3650)?;
+        within("per_hour", self.per_hour, 1, 1000)?;
+        within("per_day", self.per_day, 1, 10_000)?;
+        if self.max_bytes < 10_000 || self.max_bytes > MOST_REPORT_BYTES {
+            bail!("reports.max_bytes must be between 10000 and {MOST_REPORT_BYTES}");
+        }
+        Ok(())
+    }
+
+    /// How long reports are kept.
+    pub fn times(&self) -> crate::db::ReportTimes {
+        crate::db::ReportTimes {
+            keep_days: self.keep_days,
+            open_days: self.open_days,
+            summary_days: self.summary_days,
+            audit_days: self.audit_days,
         }
     }
 }
@@ -818,6 +894,7 @@ impl FileConfig {
         if config.invites.per_member > 1000 {
             bail!("invites.per_member can be at most 1000");
         }
+        config.reports.check()?;
         crate::settings::from_config(&config.runtime())
             .check()
             .map_err(|problem| anyhow::anyhow!("{problem}"))?;
@@ -855,6 +932,7 @@ impl FileConfig {
             text_total: self.history.text_total_mb.saturating_mul(1 << 20),
             announcement_days: self.announcements.keep_days,
             invites: self.invites.clone(),
+            reports: self.reports.clone(),
             channels: self.channels.rules(),
             motd: self.server.motd.clone().filter(|m| !m.trim().is_empty()),
             restart_seconds: self.server.restart_seconds,
@@ -949,6 +1027,25 @@ voice_per_conversation = 50
 voice_total_mb = 1024
 # Megabytes all stored text messages may take; the oldest go first.
 text_total_mb = 1024
+
+[reports]
+# Reports are what people choose to show your moderators: plain text and
+# plain recordings that they copied out of a conversation. The server
+# keeps them readable, for the moderators.
+# Days a resolved report's note, items and recordings are kept.
+# keep_days = {report_keep}
+# Days an open report waits before it ends as no action.
+# open_days = {report_open}
+# Days a report's summary is kept after that: who reported whom, the
+# category, the dates and the outcome.
+# summary_days = {report_summary}
+# Days the record of what the staff did with reports is kept.
+# audit_days = {report_audit}
+# Reports one account may send an hour, and a day.
+# per_hour = {report_hour}
+# per_day = {report_day}
+# The largest report, in bytes, recordings included.
+# max_bytes = {report_bytes}
 
 [invites]
 # Server invites let someone sign up from the apps even when sign-ups
@@ -1111,6 +1208,13 @@ mode = "open"
         fed_link_kilobytes = FederationLimits::default().link_kilobytes_per_second,
         fed_link_connections = FederationLimits::default().link_connections,
         fed_reports = FederationLimits::default().reports_per_hour,
+        report_keep = ReportsSection::default().keep_days,
+        report_open = ReportsSection::default().open_days,
+        report_summary = ReportsSection::default().summary_days,
+        report_audit = ReportsSection::default().audit_days,
+        report_hour = ReportsSection::default().per_hour,
+        report_day = ReportsSection::default().per_day,
+        report_bytes = ReportsSection::default().max_bytes,
         fed_queue = FederationLimits::default().queue_megabytes,
     )
 }

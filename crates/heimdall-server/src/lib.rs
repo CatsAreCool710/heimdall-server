@@ -21,6 +21,7 @@ pub mod logging;
 mod login_limits;
 mod push;
 mod quic;
+pub mod reports;
 pub mod restart;
 pub mod rooms;
 pub mod settings;
@@ -168,6 +169,8 @@ pub struct Config {
     pub motd: Option<String>,
     /// Who may make server invitations, and for how long.
     pub invites: config::InvitesSection,
+    /// How long reports are kept, and how many one account may send.
+    pub reports: config::ReportsSection,
     /// Who may make channels, how many and how big, and which everyone
     /// joins: the first values, until the owners change them.
     pub channels: heimdall_proto::ChannelRules,
@@ -219,6 +222,7 @@ impl Default for Config {
             announcement_days: config::AnnouncementsSection::default().keep_days,
             motd: None,
             invites: config::InvitesSection::default(),
+            reports: config::ReportsSection::default(),
             channels: heimdall_proto::ChannelRules::default(),
             restart_seconds: RESTART_SECONDS,
             trusted_proxies: Vec::new(),
@@ -390,7 +394,7 @@ pub async fn serve_until(
         config: config.clone(),
         limits: Arc::default(),
         web_login: web.is_some(),
-        throttle: Arc::default(),
+        throttle: Arc::new(throttle::Throttle::new(&config.reports)),
         room_locks: Arc::default(),
         announce_now: Arc::default(),
         quic: Arc::default(),
@@ -1189,6 +1193,9 @@ fn app_may(msg: &ClientMessage) -> bool {
         | ClientMessage::ChangePasswordStart { .. }
         | ClientMessage::ChangePasswordFinish { .. }
         | ClientMessage::Security { .. }
+        // Which reports the account made is the account's own.
+        | ClientMessage::ReportWithdraw { .. }
+        | ClientMessage::SentReports
         | ClientMessage::Invite { .. } => false,
     }
 }
@@ -1553,33 +1560,21 @@ async fn handle_inner(
             }
             Err(message) => send(error(&message)),
         },
-        ClientMessage::Report {
-            about,
-            room,
-            hub,
-            reason,
-            quoted,
-            forward,
-            forward_with_name,
-        } => match report(
-            state,
-            user_id,
-            name,
-            Reported {
-                about,
-                room,
-                hub,
-                reason,
-                quoted,
-                forward,
-                forward_with_name,
-            },
-        )
-        .await?
-        {
-            Ok(()) => send(ServerMessage::Reported),
-            Err(message) => send(error(&message)),
-        },
+        ClientMessage::Report { report } => {
+            match reports::make(state, user_id, name, report).await? {
+                Ok(id) => send(ServerMessage::ReportSent { id }),
+                Err(message) => send(error(&message)),
+            }
+        }
+        ClientMessage::ReportWithdraw { id } => {
+            match reports::withdraw(state, user_id, &id).await? {
+                Ok(()) => send(ServerMessage::ReportWithdrawn { id }),
+                Err(message) => send(error(&message)),
+            }
+        }
+        ClientMessage::SentReports => send(ServerMessage::SentReports {
+            reports: reports::sent(state, user_id).await?,
+        }),
         ClientMessage::ForgetDevice { device: Some(id) } if Some(id) != device_token => {
             if !accounts::forget_device(
                 state,
@@ -1718,114 +1713,6 @@ async fn handle_inner(
         | ClientMessage::SignupFinish { .. } => send(error("Already logged in.")),
     }
     Ok(())
-}
-
-/// What a device's `report` request carries.
-struct Reported {
-    about: String,
-    room: Option<String>,
-    hub: Option<String>,
-    reason: String,
-    quoted: Option<String>,
-    forward: bool,
-    forward_with_name: bool,
-}
-
-/// Keeps a report for the server's moderators and tells those online.
-/// `Err` says what is wrong with it. What it says is never logged.
-async fn report(
-    state: &AppState,
-    user_id: i64,
-    name: &str,
-    reported: Reported,
-) -> anyhow::Result<Result<(), String>> {
-    use heimdall_proto::MAX_REPORT_TEXT;
-    let Reported {
-        about,
-        room,
-        hub,
-        reason,
-        quoted,
-        forward,
-        forward_with_name,
-    } = reported;
-    let about = about.trim();
-    let (who, domain) = heimdall_proto::split_address(about);
-    if who.is_empty() || domain.is_none_or(|d| heimdall_proto::validate_domain(d).is_err()) {
-        return Ok(Err(
-            "Give the full address of the person you are reporting, as name@domain.".into(),
-        ));
-    }
-    let reason = reason.trim();
-    if reason.is_empty() {
-        return Ok(Err("Describe what happened, for the moderators.".into()));
-    }
-    let quoted = quoted.as_deref().map(str::trim).filter(|q| !q.is_empty());
-    if reason.chars().count() > MAX_REPORT_TEXT
-        || quoted.is_some_and(|q| q.chars().count() > MAX_REPORT_TEXT)
-    {
-        return Ok(Err(format!(
-            "A report and what it quotes can each be at most {MAX_REPORT_TEXT} characters."
-        )));
-    }
-    if room
-        .as_deref()
-        .is_some_and(|r| !heimdall_proto::valid_room(r))
-    {
-        return Ok(Err("Invalid conversation ID.".into()));
-    }
-    // A conversation another server hosts: one this server's people
-    // opened there, or it is not named at all.
-    let hub = match (&room, hub) {
-        (Some(room), Some(hub)) => {
-            let known = match heimdall_proto::federation::federation_domain(&hub) {
-                Ok(hub) if state.federation.is_some() && hub != state.config.domain => {
-                    state.db.is_hub_room(room, &hub, 0).await?.then_some(hub)
-                }
-                _ => None,
-            };
-            if known.is_none() {
-                return Ok(Err("Invalid conversation ID.".into()));
-            }
-            known
-        }
-        _ => None,
-    };
-    if !state.throttle.report(user_id) {
-        return Ok(Err(
-            "You have sent many reports recently. Try again later.".into()
-        ));
-    }
-    let channel = match &room {
-        Some(room) if hub.is_none() => state.db.channel_by_room(room).await?.and_then(|(n, _)| n),
-        _ => None,
-    };
-    let from = format!("{name}@{}", state.config.domain);
-    state
-        .db
-        .add_report(&db::NewReport {
-            from: &from,
-            about,
-            room: room.as_deref(),
-            channel: channel.as_deref(),
-            reason,
-            quoted,
-            hub: hub.as_deref(),
-            forward,
-            forward_with_name: forward && forward_with_name,
-            forwarded_by: None,
-            at: history::now(),
-        })
-        .await?;
-    // Nobody named, and nothing it says.
-    tracing::info!("a report was made");
-    admin::tell_staff(
-        state,
-        heimdall_proto::ServerRole::Moderator,
-        "A new report is waiting.".into(),
-    );
-    admin::broadcast_state(state).await;
-    Ok(Ok(()))
 }
 
 /// Tells all of an account's devices what its devices are now.
@@ -2220,6 +2107,15 @@ async fn login(
         });
     }
     welcome.extend(restart::at_login(state));
+    // That the staff looked at a report it made, for the person's own
+    // apps.
+    let reviewed = if first_party {
+        let (ids, told) = reports::at_login(state, account.id).await;
+        welcome.extend(told);
+        ids
+    } else {
+        Vec::new()
+    };
     if !inbox.is_empty() {
         welcome.push(ServerMessage::Inbox { items: inbox });
     }
@@ -2243,6 +2139,12 @@ async fn login(
                 .into(),
         );
         return None;
+    }
+
+    for id in &reviewed {
+        if let Err(e) = state.db.report_told(id).await {
+            tracing::error!("noting a reporter was told: {e:#}");
+        }
     }
 
     // Noted only for the person's own apps: another app may not show it.

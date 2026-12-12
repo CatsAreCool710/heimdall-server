@@ -1238,89 +1238,182 @@ async fn notes_from_another_server_are_checked_before_they_are_kept() {
 #[tokio::test]
 async fn reports_from_another_server_are_checked_before_they_are_kept() {
     use heimdall_proto::federation::ForwardedReport;
+    use heimdall_proto::{ReportAbout, ReportCategory, ReportedItem, ReportedKind};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const LIMIT: usize = 30;
     let (org, net) = two(|_, section| {
         section.limits.new_peer_percent = 100;
-        section.limits.reports_per_hour = 14;
+        section.limits.reports_per_hour = LIMIT as u32;
     })
     .await;
     account(&net, "Sam", 1).await;
-    let report = |about: &str| ForwardedReport {
-        about: about.into(),
+    let person = |address: &str| ReportAbout::Person {
+        address: address.into(),
+    };
+    let said = |from: &str, text: &str| ReportedItem {
+        seq: None,
+        from: from.into(),
+        at: crate::history::now() - 90,
+        kind: ReportedKind::Text { text: text.into() },
+    };
+    let recording = |audio: &[u8]| ReportedItem {
+        seq: None,
+        from: format!("sam@{NET}"),
+        at: crate::history::now() - 80,
+        kind: ReportedKind::Voice {
+            millis: 3000,
+            audio: Some(audio.to_vec()),
+            kept_audio: 0,
+        },
+    };
+    let sam = format!("sam@{NET}");
+    let report = |about: ReportAbout| ForwardedReport {
+        id: uuid::Uuid::now_v7().as_hyphenated().to_string(),
+        about,
         from: None,
         room: None,
         channel: None,
-        reason: "they keep shouting".into(),
-        quoted: Some("the words".into()),
+        category: ReportCategory::Harassment,
+        note: None,
+        items: vec![
+            said(&sam, "the words"),
+            said(heimdall_proto::report::THE_REPORTER, "stop it"),
+            said(heimdall_proto::report::ANOTHER_MEMBER, "hey now"),
+            recording(b"OggS a recording"),
+        ],
         at: crate::history::now() - 60,
     };
+    let sent = AtomicUsize::new(0);
     let pass = |report: ForwardedReport| {
         let (org, net) = (&org, &net);
+        sent.fetch_add(1, Ordering::Relaxed);
         async move { signed_post(org, net, "/report", &report).await }
     };
-    let kept = || async { net.db.reports().await.unwrap() };
-    let sam = format!("sam@{NET}");
+    let kept = || async { net.db.reports(false).await.unwrap() };
 
-    // Kept, with the server that passed it on and nobody who made it.
-    assert_eq!(pass(report(&sam)).await.0, StatusCode::OK);
+    // Kept, with the server that passed it on and nobody who made it,
+    // under an id of this server's own.
+    let first = report(person(&sam));
+    assert_eq!(pass(first.clone()).await.0, StatusCode::OK);
     let reports = kept().await;
     assert_eq!(reports.len(), 1);
-    let first = &reports[0];
+    let got = &reports[0].report;
     assert_eq!(
-        (first.from.as_str(), first.forwarded_by.as_deref()),
+        (got.from.as_str(), got.forwarded_by.as_deref()),
         ("", Some(ORG))
     );
-    assert_eq!(
-        (first.about.as_str(), first.quoted.as_deref()),
-        (sam.as_str(), Some("the words"))
-    );
-    assert!(!first.forward && first.other_server(NET).is_none());
+    assert_ne!(got.id, first.id);
+    assert!(heimdall_proto::report::valid_report_id(&got.id));
+    assert_eq!(reports[0].reporter, None);
+    assert_eq!(got.about, person(&sam));
+    assert_eq!(got.category, ReportCategory::Harassment);
+    assert_eq!(got.note, "");
+    assert_eq!(got.items[..3], first.items[..3]);
+    // The staff's view has the recording's size, and the recording is
+    // kept beside it.
+    assert_eq!(got.items[3], first.items[3].clone().without_audio());
+    let full = net.db.report_with_audio(&got.id).await.unwrap().unwrap();
+    assert_eq!(full.report.items, first.items);
+    assert!(!got.forward && got.other_server(NET).is_none());
+    // The same one again is answered and kept once.
+    assert_eq!(pass(first.clone()).await.0, StatusCode::OK);
+    assert_eq!(kept().await.len(), 1);
 
     // A server names only its own people as reporters and its own
-    // channels.
+    // channels, and what it sends is held to the sizes of any report.
+    let long = "x".repeat(heimdall_proto::MAX_REPORT_TEXT + 1);
+    const UNREADABLE: &str = "the report is too large, or an item in it could not be read";
     for (bad, says) in [
         (
             ForwardedReport {
                 from: Some(format!("kim@{COM}")),
-                ..report(&sam)
+                ..report(person(&sam))
             },
             "the reporter is not an account of yours",
         ),
         (
             ForwardedReport {
                 channel: Some(format!("General@{COM}")),
-                ..report(&sam)
+                ..report(person(&sam))
             },
             "the channel is not one of yours",
         ),
         // Nothing of this server's: someone on a third server, or on
-        // the sender, in a room this server does not host.
-        (report(&format!("sam@{COM}")), refusal::NOT_ABOUT_HERE),
+        // the sender, in a room this server does not host, or an
+        // invite-only channel it does not host.
+        (
+            report(person(&format!("sam@{COM}"))),
+            refusal::NOT_ABOUT_HERE,
+        ),
         (
             ForwardedReport {
                 room: Some(heimdall_e2ee::RoomKey::random().id()),
-                ..report(&format!("kim@{ORG}"))
+                ..report(person(&format!("kim@{ORG}")))
             },
             refusal::NOT_ABOUT_HERE,
         ),
-        (report("sam"), "the report names no address"),
         (
-            ForwardedReport {
-                reason: "  ".into(),
-                ..report(&sam)
-            },
-            "a report says what happened",
+            report(ReportAbout::PrivateChannel {
+                room: heimdall_e2ee::RoomKey::random().id(),
+            }),
+            refusal::NOT_ABOUT_HERE,
+        ),
+        (
+            report(ReportAbout::Channel {
+                address: format!("General@{COM}"),
+            }),
+            refusal::NOT_ABOUT_HERE,
+        ),
+        (
+            report(person("sam")),
+            "the report does not say whom or what it is about",
         ),
         (
             ForwardedReport {
-                quoted: Some("x".repeat(heimdall_proto::MAX_REPORT_TEXT + 1)),
-                ..report(&sam)
+                id: "1".into(),
+                ..report(person(&sam))
             },
-            "a report says what happened",
+            "the report has no valid id",
+        ),
+        (
+            ForwardedReport {
+                items: vec![said(&sam, &long)],
+                ..report(person(&sam))
+            },
+            UNREADABLE,
+        ),
+        (
+            ForwardedReport {
+                items: vec![recording(b"not an Ogg file")],
+                ..report(person(&sam))
+            },
+            UNREADABLE,
+        ),
+        (
+            ForwardedReport {
+                items: vec![said("  ", "the words")],
+                ..report(person(&sam))
+            },
+            UNREADABLE,
+        ),
+        (
+            ForwardedReport {
+                items: vec![said(&sam, "again"); heimdall_proto::MAX_REPORT_ITEMS + 1],
+                ..report(person(&sam))
+            },
+            UNREADABLE,
+        ),
+        (
+            ForwardedReport {
+                note: Some("n".repeat(heimdall_proto::MAX_REPORT_NOTE + 1)),
+                ..report(person(&sam))
+            },
+            UNREADABLE,
         ),
         (
             ForwardedReport {
                 room: Some("not a room".into()),
-                ..report(&sam)
+                ..report(person(&sam))
             },
             "the conversation's id could not be read",
         ),
@@ -1329,42 +1422,54 @@ async fn reports_from_another_server_are_checked_before_they_are_kept() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{reason}");
         assert!(reason.contains(says), "{reason}");
     }
-    // One about an account this server does not have is answered like
-    // one that was kept, and dropped.
+    // One about an account or a channel this server does not have is
+    // answered like one that was kept, and dropped.
     assert_eq!(
-        pass(report(&format!("nobody@{NET}"))).await.0,
+        pass(report(person(&format!("nobody@{NET}")))).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        pass(report(ReportAbout::Channel {
+            address: format!("Nowhere@{NET}"),
+        }))
+        .await
+        .0,
         StatusCode::OK
     );
     assert_eq!(kept().await.len(), 1);
-    // A time from the future is not believed.
-    let ahead = ForwardedReport {
+    // The reporter's name and note come only when the sender put them
+    // in, and a time from the future is not believed.
+    let mut named = ForwardedReport {
         from: Some(format!("Kim@{ORG}")),
         channel: Some(format!("General@{ORG}")),
+        note: Some("  a week of this ".into()),
         at: crate::history::now() + 86_400,
-        ..report(&sam)
+        ..report(person(&sam))
     };
-    assert_eq!(pass(ahead).await.0, StatusCode::OK);
+    named.items[0].at = crate::history::now() + 86_400;
+    assert_eq!(pass(named).await.0, StatusCode::OK);
     let reports = kept().await;
     assert_eq!(reports.len(), 2);
-    assert_eq!(reports[1].from, format!("Kim@{ORG}"));
-    assert_eq!(reports[1].channel, Some(format!("General@{ORG}")));
-    assert!(reports[1].at <= crate::history::now());
+    let got = &reports[1].report;
+    assert_eq!(got.from, format!("Kim@{ORG}"));
+    assert_eq!(got.channel, Some(format!("General@{ORG}")));
+    assert_eq!(got.note, "a week of this");
+    assert!(got.at <= crate::history::now());
+    assert!(got.items[0].at <= crate::history::now());
 
-    // A server is held to its reports an hour: fourteen, and those
-    // refused above counted too.
-    let mut told = None;
-    for _ in 0..9 {
-        let (status, reason) = pass(report(&sam)).await;
-        if status != StatusCode::OK {
-            told = Some((status, reason));
-            break;
-        }
+    // A server is held to its reports an hour, and those refused above
+    // counted too.
+    let before = kept().await.len();
+    let mut more = 0;
+    while sent.load(Ordering::Relaxed) < LIMIT {
+        assert_eq!(pass(report(person(&sam))).await.0, StatusCode::OK);
+        more += 1;
     }
     assert_eq!(
-        told,
-        Some((StatusCode::TOO_MANY_REQUESTS, OVER_LIMIT.to_string()))
+        pass(report(person(&sam))).await,
+        (StatusCode::TOO_MANY_REQUESTS, OVER_LIMIT.to_string())
     );
-    assert_eq!(kept().await.len(), 5);
+    assert_eq!(kept().await.len(), before + more);
 }
 
 #[tokio::test]

@@ -284,6 +284,9 @@ pub(crate) async fn sweeper(state: AppState) {
                     if let Err(e) = crate::clock::remember(&state.db).await {
                         tracing::error!("keeping the clock's time: {e:#}");
                     }
+                    // Reports the command line resolved while the
+                    // server runs.
+                    crate::reports::tell_reviewed(&state).await;
                 }
                 _ = state.announce_now.notified() => {}
             }
@@ -321,6 +324,10 @@ async fn sweep(state: &AppState) -> anyhow::Result<()> {
     state.db.cap_voice(state.config.voice_total).await?;
     state.db.cap_text(state.config.text_total).await?;
     state.db.sweep_announcements(now).await?;
+    state
+        .db
+        .sweep_reports(state.config.reports.times(), now)
+        .await?;
     state.db.vacuum_freed().await
 }
 
