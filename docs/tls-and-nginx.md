@@ -131,8 +131,10 @@ location /s2s/ {
 - Leave the location out when federation is off. The server answers
   `/s2s/` with "not found" anyway.
 
-Conversations that people on two servers share, with their voice, go
-over a WebSocket between the servers, at `/s2s/1/ws`. It needs a
+Conversations that people on two servers share go over a WebSocket
+between the servers, at `/s2s/1/ws`. Their voice does not: see
+[the voice link between servers](#the-voice-link-between-servers). The
+WebSocket needs a
 location of its own, before the one above, because a WebSocket needs
 the `Upgrade` and `Connection` headers that the other requests must not
 have:
@@ -266,12 +268,48 @@ but the certificate lives only in the database: restoring another
 database's backup, or starting a new one, gives a new certificate, and a
 copied discovery document must then be updated.
 
+### The voice link between servers
+
+With [federation](operating.md#federation) on, voice between two servers
+goes over QUIC and nothing else. The server that does not host a
+conversation opens a QUIC connection to the UDP port of the server that
+does, the same port the apps use. It carries the audio of every
+conversation the two share, each frame in a packet of its own.
+
+- It does not go through nginx, and needs no nginx location. The ticket
+  that opens it is a request under `/s2s/`, which the location above
+  already passes.
+- Let other servers reach the UDP port in `[quic] bind`, 7373 to start
+  with, and let your server send UDP to the ports other servers use.
+- It uses the same certificate as the apps' QUIC. With `[quic] cert` and
+  `key` set, the other server checks the certificate as for any HTTPS
+  site, for the host in `[quic] host`, or else the host in `[federation]
+  endpoint`. With the server's own certificate, the other server takes
+  exactly the certificate whose SHA-256 the discovery document gives, in
+  `federation.quic.cert_sha256`.
+- The discovery document's `federation.quic` says where the port is:
+  `port`, `host` and `cert_sha256`. It is missing when QUIC is off.
+- With `[quic] enabled = false`, or when UDP does not get through
+  between two servers, nobody talks across them. Messages, status and
+  stored voice messages still cross, over the WebSocket. Someone who
+  presses the push-to-talk key is told "Can't talk: the voice link to
+  SERVER is not open."
+- The log says "opened a voice link to another server" and "another
+  server opened its voice link", each with the server's domain, when it
+  works. When it does not, it says "could not open a voice link to
+  another server" with the reason, or "opening a voice link to another
+  server took too long". Your server tries again after 1 second, then 2,
+  up to once a minute, for as long as the WebSocket to that server is
+  open.
+
 ### When QUIC is not used
 
 With `[quic] enabled = false`, or if QUIC cannot start (the port is taken,
 or the certificate files cannot be read), the discovery document has no
 `quic`, the log says why, and the apps use the WebSocket. The apps also
-use the WebSocket by themselves when UDP does not get through.
+use the WebSocket by themselves when UDP does not get through. Voice
+between servers has no such fallback: see
+[the voice link between servers](#the-voice-link-between-servers).
 
 ### Limits on new QUIC connections
 

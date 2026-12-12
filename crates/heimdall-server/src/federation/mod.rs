@@ -24,6 +24,7 @@ mod routes;
 mod sign;
 #[cfg(test)]
 mod tests;
+mod voice;
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
@@ -53,6 +54,8 @@ pub use keys::{DOCUMENT_MAX_AGE, NEW_KEY_WAIT, rotate as rotate_key, signing as 
 pub use policy::read_block_file;
 pub(crate) use remote::problem as lookup_problem;
 pub(crate) use routes::routes;
+pub use voice::Voice;
+pub(crate) use voice::accept as accept_voice;
 
 /// How long the first-day limits last for a server not talked to before,
 /// in seconds.
@@ -298,6 +301,8 @@ pub struct Federation {
     host: host::Host,
     /// What this server's devices have open at other servers.
     follow: follow::Follow,
+    /// Where this server takes voice links, once its QUIC is up.
+    quic: std::sync::OnceLock<heimdall_proto::federation::FederationQuic>,
 }
 
 /// The host of a URL, with its port if it names one.
@@ -353,6 +358,7 @@ impl Federation {
             proofs: Mutex::default(),
             host: host::Host::default(),
             follow: follow::Follow::default(),
+            quic: std::sync::OnceLock::new(),
             db: db.clone(),
             endpoint,
             names,
@@ -372,10 +378,16 @@ impl Federation {
             endpoint: self.endpoint.clone(),
             keys: keys.published.clone(),
             revoked: keys.revoked.clone(),
-            quic: None,
+            quic: self.quic.get().cloned(),
             contact: self.section.contact.clone(),
             max_frame: heimdall_proto::MAX_FRAME,
         }
+    }
+
+    /// This server takes QUIC there: other servers open their voice
+    /// links to it.
+    pub(crate) fn set_quic(&self, quic: heimdall_proto::federation::FederationQuic) {
+        let _ = self.quic.set(quic);
     }
 
     /// The id of the key this server signs with now.

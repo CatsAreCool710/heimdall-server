@@ -132,6 +132,11 @@ impl Peers {
         }
     }
 
+    /// Whether `domain` is a test peer, which may be at a local address.
+    pub(crate) fn is_test(&self, domain: &str) -> bool {
+        self.test_peers.contains_key(domain)
+    }
+
     /// The client a live link to `domain` is opened with.
     pub(crate) fn link_http(&self, domain: &str) -> &reqwest::Client {
         if self.test_peers.contains_key(domain) {

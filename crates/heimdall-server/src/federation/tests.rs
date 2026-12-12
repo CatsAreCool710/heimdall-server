@@ -78,6 +78,13 @@ fn config(domain: &str, base: &str, peers: &[(&str, &str)]) -> Config {
     Config {
         domain: domain.into(),
         session_check: Duration::from_millis(50),
+        // Voice between servers goes over QUIC and nothing else.
+        quic: Some(crate::QuicConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            host: None,
+            cert: None,
+            key: None,
+        }),
         federation: FederationSection {
             enabled: true,
             endpoint: Some(format!("{base}/s2s/1")),
@@ -1874,13 +1881,16 @@ async fn a_server_that_keeps_sending_past_its_limits_loses_its_link() {
         },
     )
     .await;
-    // Audio counts against the link's bytes: three frames of 4,000
-    // bytes are more than it may send at once. The last is dropped
+    // Audio counts against the same bytes, on the voice link: three
+    // frames of 4,000 bytes, too large for datagrams and so sent on its
+    // stream, are more than it may send at once. The last is dropped
     // without a word, as audio is.
+    let mut voice = voice_link(&net, ORG).await;
     for _ in 0..3 {
         let framed = heimdall_proto::federation::link_audio_up(1, &[0u8; 4000]);
-        hostile.send(Message::Binary(framed.into())).await.unwrap();
+        voice.out.send(Bytes::from(framed)).await.unwrap();
     }
+    tokio::time::sleep(Duration::from_millis(200)).await;
     // Requests use up what is left (each of these is refused for
     // itself, which still counts), and then they are refused for the
     // limit and their device is told.
@@ -1930,6 +1940,15 @@ async fn a_server_that_keeps_sending_past_its_limits_loses_its_link() {
         }
         other => panic!("a new link was not refused: {:?}", other.map(|_| ())),
     }
+    // Its voice link went with it, and it gets no ticket for another.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), voice.conn.closed())
+            .await
+            .is_ok(),
+        "the voice link stayed open"
+    );
+    let again = super::voice::dial(&*net.federation().await, ORG).await;
+    assert!(again.is_err(), "a new voice link was not refused");
 }
 
 #[tokio::test]
@@ -2145,20 +2164,24 @@ async fn blocking_a_server_closes_its_link_and_drops_what_waited_for_it() {
     assert!(matches!(again, Err(SendError::Refused { status: 403, .. })));
 }
 
-/// Sends an audio frame up the link as connection `conn`'s.
-async fn say_audio(link: &mut Link, conn: u64, seq: u32, fill: u8) {
-    use futures_util::SinkExt;
+/// Opens a voice link from `from` to `to`, as `from`'s server would:
+/// the test then sends on it whatever a faulty or hostile follower
+/// might.
+async fn voice_link(from: &Server, to: &str) -> super::voice::Dialed {
+    super::voice::dial(&*from.federation().await, to)
+        .await
+        .unwrap()
+}
+
+/// Sends an audio frame up the voice link as connection `conn`'s.
+fn say_audio(voice: &super::voice::Dialed, conn: u64, seq: u32, fill: u8) {
     let frame = heimdall_proto::AudioUp {
         seq,
         payload: vec![fill; 20],
     }
     .encode();
     let framed = heimdall_proto::federation::link_audio_up(conn, &frame);
-    link.send(tokio_tungstenite::tungstenite::Message::Binary(
-        framed.into(),
-    ))
-    .await
-    .unwrap();
+    voice.conn.send_datagram(framed.into()).unwrap();
 }
 
 /// The next frame of the hub's that `pick` takes; the others are
@@ -2174,7 +2197,6 @@ async fn hears<T>(link: &mut Link, mut pick: impl FnMut(LinkFrame) -> Option<T>)
 
 #[tokio::test]
 async fn a_follower_is_held_to_the_floor_and_the_frame_rate() {
-    use futures_util::SinkExt;
     let (_org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
     let key = RoomKey::random();
     let room = key.id();
@@ -2182,6 +2204,7 @@ async fn a_follower_is_held_to_the_floor_and_the_frame_rate() {
     let sam = heimdall_proto::address_key("Sam", NET);
     let ana = heimdall_proto::address_key("Ana", NET);
     let mut hostile = link(&net, ORG).await;
+    let voice = voice_link(&net, ORG).await;
     for (conn, account) in [(1, &sam), (2, &ana)] {
         say(
             &mut hostile,
@@ -2234,7 +2257,7 @@ async fn a_follower_is_held_to_the_floor_and_the_frame_rate() {
     .await;
 
     // Audio before anyone has the floor goes nowhere.
-    say_audio(&mut hostile, 2, 0, 9).await;
+    say_audio(&voice, 2, 0, 9);
     // The first connection takes the floor. The other is told, on the
     // same link.
     say(
@@ -2290,19 +2313,22 @@ async fn a_follower_is_held_to_the_floor_and_the_frame_rate() {
     // that does not hold the floor, as one it never named, or as no
     // frame at all, is dropped.
     for seq in 0..5 {
-        say_audio(&mut hostile, 1, seq, 1).await;
+        say_audio(&voice, 1, seq, 1);
+        // One datagram to a packet, so they arrive in this order.
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    say_audio(&mut hostile, 2, 5, 9).await;
-    say_audio(&mut hostile, 77, 6, 9).await;
-    hostile
-        .send(tokio_tungstenite::tungstenite::Message::Binary(
-            vec![1, 2, 3].into(),
-        ))
-        .await
+    say_audio(&voice, 2, 5, 9);
+    say_audio(&voice, 77, 6, 9);
+    voice
+        .conn
+        .send_datagram(Bytes::from_static(&[1, 2, 3]))
         .unwrap();
     // More than anyone talks is cut to what one device may send.
     for seq in 0..600 {
-        say_audio(&mut hostile, 1, 100 + seq, 2).await;
+        say_audio(&voice, 1, 100 + seq, 2);
+        if seq % 50 == 49 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
     tokio::time::sleep(Duration::from_millis(600)).await;
     say(
@@ -2334,5 +2360,152 @@ async fn a_follower_is_held_to_the_floor_and_the_frame_rate() {
         frames.len() >= 100 && frames.len() < 400,
         "{} frames were taken",
         frames.len()
+    );
+}
+
+/// Why the hub closed a voice link.
+async fn voice_closed(voice: &super::voice::Dialed) -> String {
+    let closed = tokio::time::timeout(Duration::from_secs(5), voice.conn.closed())
+        .await
+        .expect("the voice link stayed open");
+    match closed {
+        quinn::ConnectionError::ApplicationClosed(close) => {
+            String::from_utf8_lossy(&close.reason).into_owned()
+        }
+        other => panic!("not closed by the hub: {other}"),
+    }
+}
+
+#[tokio::test]
+async fn a_voice_link_opens_only_with_a_ticket_the_hub_gave() {
+    use futures_util::{SinkExt, StreamExt};
+    use heimdall_proto::federation::{QuicTicket, TICKET_LEN, TICKET_PATH, VOICE_OK};
+    let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
+    let federation = net.federation().await;
+    // The discovery document says where voice links are taken, and
+    // which certificate to expect there.
+    let quic = org.info().await.unwrap().quic.expect("no QUIC named");
+    assert!(quic.port > 0);
+    assert_eq!(quic.cert_sha256.map(|sha| sha.len()), Some(64));
+
+    // A ticket must be asked for with a signed request.
+    let (status, reason) = send(
+        &org.base,
+        TICKET_PATH,
+        HeaderMap::new(),
+        Bytes::from_static(b"{}"),
+    )
+    .await;
+    assert_eq!(
+        (status, reason.as_str()),
+        (StatusCode::UNAUTHORIZED, refusal::UNSIGNED)
+    );
+
+    // What is not a ticket the hub gave closes the connection, whatever
+    // its size.
+    for forged in [vec![7u8; TICKET_LEN], vec![7u8; 5], Vec::new()] {
+        let mut voice = super::voice::connect(&federation, ORG).await.unwrap();
+        voice.out.send(Bytes::from(forged)).await.unwrap();
+        assert_eq!(voice_closed(&voice).await, refusal::BAD_TICKET);
+    }
+
+    // A ticket opens one link, once.
+    let ticket: QuicTicket = federation
+        .post(ORG, TICKET_PATH, &serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(ticket.ticket.len(), TICKET_LEN);
+    let mut first = super::voice::connect(&federation, ORG).await.unwrap();
+    first
+        .out
+        .send(Bytes::from(ticket.ticket.clone()))
+        .await
+        .unwrap();
+    let answer = first.frames.next().await.unwrap().unwrap();
+    assert_eq!(answer.as_ref(), [VOICE_OK]);
+    let mut again = super::voice::connect(&federation, ORG).await.unwrap();
+    again.out.send(Bytes::from(ticket.ticket)).await.unwrap();
+    assert_eq!(voice_closed(&again).await, refusal::BAD_TICKET);
+
+    // A newer link from the same server takes the older one's place.
+    let second = voice_link(&net, ORG).await;
+    assert_eq!(voice_closed(&first).await, "replaced");
+    assert!(second.conn.close_reason().is_none());
+
+    // No more tickets are held unspent than a server needs.
+    let mut given = 0;
+    let refused = loop {
+        match federation
+            .post::<_, QuicTicket>(ORG, TICKET_PATH, &serde_json::json!({}))
+            .await
+        {
+            Ok(_) => given += 1,
+            Err(e) => break e,
+        }
+        assert!(given < 50, "tickets are not limited");
+    };
+    assert!(given >= 1, "no ticket was given");
+    assert!(
+        matches!(refused, SendError::Busy { seconds, .. } if seconds <= 60),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn audio_is_not_taken_on_the_live_link() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let (_org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
+    let mut hostile = link(&net, ORG).await;
+    say(
+        &mut hostile,
+        &LinkFrame::Conn {
+            conn: 1,
+            account: heimdall_proto::address_key("Sam", NET),
+            challenge: vec![7u8; 32],
+            hidden: false,
+        },
+    )
+    .await;
+    let frame = heimdall_proto::AudioUp {
+        seq: 0,
+        payload: vec![1; 20],
+    }
+    .encode();
+    let framed = heimdall_proto::federation::link_audio_up(1, &frame);
+    hostile.send(Message::Binary(framed.into())).await.unwrap();
+    // The hub closes the link for it.
+    while heard(&mut hostile).await.is_some() {}
+}
+
+#[tokio::test]
+async fn a_server_without_quic_gives_no_ticket_and_names_no_port() {
+    use heimdall_proto::federation::{QuicTicket, TICKET_PATH};
+    let (org, net) = (place().await, place().await);
+    let mut org_config = config(ORG, &org.base, &[(NET, &net.base)]);
+    org_config.quic = None;
+    let net_config = config(NET, &net.base, &[(ORG, &org.base)]);
+    let org = serve(ORG, org, org_config).await;
+    let net = serve(NET, net, net_config).await;
+    assert_eq!(org.info().await.unwrap().quic, None);
+    assert!(net.info().await.unwrap().quic.is_some());
+    let federation = net.federation().await;
+    let refused = federation
+        .post::<_, QuicTicket>(ORG, TICKET_PATH, &serde_json::json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused,
+        SendError::Refused {
+            domain: ORG.into(),
+            status: 404,
+            reason: refusal::NO_QUIC.into(),
+        }
+    );
+    // A follower does not ask: the document names no port.
+    let dialed = super::voice::dial(&federation, ORG).await;
+    assert_eq!(
+        dialed.err().map(|e| e.to_string()).as_deref(),
+        Some("it takes no QUIC")
     );
 }

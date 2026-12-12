@@ -36,6 +36,7 @@ use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
 use super::host::{LINK_BUDGET, LINK_IDLE, write_link};
 use super::routes::Signed;
+use super::voice::{VOICE_WAIT, Voice};
 use super::{Federation, lookup_problem};
 use crate::AppState;
 use crate::db::{NewTurn, Window, hub_key};
@@ -136,6 +137,8 @@ struct Uplink {
     streams: HashMap<u32, Stream>,
     /// Told when no room is open on the link, or being opened.
     idle: Arc<tokio::sync::Notify>,
+    /// The voice link beside it, where audio for the hub goes.
+    voice: Voice,
 }
 
 enum LinkState {
@@ -548,6 +551,7 @@ fn open(
             waiting: HashSet::new(),
             streams: HashMap::new(),
             idle: Arc::default(),
+            voice: Voice::default(),
         }
     });
     let problem = match &mut link.state {
@@ -743,6 +747,30 @@ async fn for_hub(
             pass(RoomRequest::Leave { room: room.clone() });
             federation.follow.state.lock().drop_open(conn, &room, hub);
         }
+        RoomRequest::TalkStart { .. } => {
+            // Audio crosses on the voice link only: with none, nobody
+            // there would hear a word.
+            let voice = federation
+                .follow
+                .state
+                .lock()
+                .links
+                .get(hub)
+                .map(|link| link.voice.clone());
+            let up = match voice {
+                Some(voice) => voice.wait_up(VOICE_WAIT).await,
+                None => false,
+            };
+            if up {
+                pass(request);
+            } else {
+                send(RoomEvent::Error {
+                    room: None,
+                    request: None,
+                    message: format!("Can't talk: the voice link to {hub} is not open."),
+                });
+            }
+        }
         request => pass(request),
     }
     Ok(())
@@ -844,6 +872,9 @@ impl Federation {
     /// in a room another server hosts: it goes to the hub, and straight
     /// to this server's other devices in the room, which do not wait
     /// for the hub. False if the frame is not for another server.
+    ///
+    /// Audio goes on the hub's voice link and nowhere else: with none,
+    /// the hub hears nothing, and the device was refused the floor.
     pub(crate) fn audio(&self, state: &AppState, conn: RoomConnId, bytes: &[u8]) -> bool {
         let following = self.follow.state.lock();
         let Some(talk) = following.talking.get(&conn) else {
@@ -852,12 +883,8 @@ impl Federation {
         let Ok(up) = AudioUp::decode(bytes) else {
             return true;
         };
-        if let Some(Uplink {
-            state: LinkState::Up(tx),
-            ..
-        }) = following.links.get(&talk.hub)
-        {
-            let _ = tx.send(Outbound::Binary(link_audio_up(conn, bytes).into()));
+        if let Some(link) = following.links.get(&talk.hub) {
+            link.voice.send(link_audio_up(conn, bytes).into());
         }
         let frame = AudioDown {
             stream: talk.stream,
@@ -877,7 +904,7 @@ impl Federation {
 
     /// Passes an audio frame from `hub` to this server's devices in the
     /// room its turn is in, under this server's number for the stream.
-    fn heard(&self, state: &AppState, hub: &str, bytes: &[u8]) {
+    pub(super) fn heard(&self, state: &AppState, hub: &str, bytes: &[u8]) {
         let Ok(down) = AudioDown::decode(bytes) else {
             return;
         };
@@ -1077,13 +1104,17 @@ async fn serve_uplink<S>(
         Message::Binary,
         || Message::Ping(Default::default()),
     ));
-    let idle = {
+    let (idle, voice) = {
         // What was asked while it opened goes now; whoever was told the
         // hub could not be reached opens again.
         let mut following = federation.follow.state.lock();
         let Some(link) = following.links.get_mut(hub) else {
             return;
         };
+        // Being opened from now, so a device that opens a room or asks
+        // to talk at once waits for it.
+        let voice = link.voice.clone();
+        voice.opening();
         let asks = match std::mem::replace(&mut link.state, LinkState::Up(tx.clone())) {
             LinkState::Dialing(asks) => asks,
             _ => Vec::new(),
@@ -1105,9 +1136,16 @@ async fn serve_uplink<S>(
         for (conn, room) in waiting {
             rooms.send(conn, &RoomEvent::Reachable { room });
         }
-        link.idle.clone()
+        (link.idle.clone(), voice)
     };
     tracing::info!(peer = %hub, "opened a link to another server");
+    // The voice link lives as long as this one.
+    let voice_task = tokio::spawn(super::voice::run(
+        state.clone(),
+        federation.clone(),
+        hub.clone(),
+        voice.clone(),
+    ));
     // Devices told the hub is back get a while to open their rooms
     // again; a link nobody uses by then is closed.
     let unused = tokio::time::sleep(REOPEN_WAIT);
@@ -1139,10 +1177,8 @@ async fn serve_uplink<S>(
             Err(_) => break "it went quiet",
             Ok(None | Some(Err(_)) | Some(Ok(Message::Close(_)))) => break "it closed",
             Ok(Some(Ok(Message::Text(text)))) => text,
-            Ok(Some(Ok(Message::Binary(audio)))) => {
-                federation.heard(state, hub, &audio);
-                continue;
-            }
+            // Audio comes on the voice link, never here.
+            Ok(Some(Ok(Message::Binary(_)))) => break "it sent audio on the live link",
             Ok(Some(Ok(_))) => continue,
         };
         if !federation.allows(hub) {
@@ -1170,6 +1206,8 @@ async fn serve_uplink<S>(
         }
     };
     tracing::info!(peer = %hub, why, "the link to another server closed");
+    voice_task.abort();
+    voice.close(b"bye");
     if !writer_done {
         // What is queued goes out first.
         let _ = tx.send(Outbound::Close);
@@ -1206,6 +1244,18 @@ async fn pass_event(
             ..
         } => {
             let key = hub_key(&room, hub);
+            // A device told a room is open hears what is said in it: a
+            // voice link that is still being opened is waited for. One
+            // that failed is not: the room is as open without it.
+            let voice = follow
+                .state
+                .lock()
+                .links
+                .get(hub)
+                .map(|link| link.voice.clone());
+            if let Some(voice) = voice {
+                voice.wait_up(VOICE_WAIT).await;
+            }
             for conn in to {
                 // Only what was asked for.
                 let asked = follow

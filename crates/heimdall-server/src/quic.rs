@@ -218,6 +218,11 @@ pub(crate) async fn start(state: AppState, quic: &QuicConfig) -> anyhow::Result<
         .with_no_client_auth()
         .with_cert_resolver(current);
     tls.alpn_protocols = vec![QUIC_ALPN.to_vec()];
+    if state.federation.is_some() {
+        // Other servers open their voice links here.
+        tls.alpn_protocols
+            .push(heimdall_proto::federation::S2S_ALPN.to_vec());
+    }
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     let mut transport = quinn::TransportConfig::default();
@@ -420,6 +425,15 @@ async fn connection(state: AppState, incoming: quinn::Incoming, addr: String, sl
             return;
         }
     };
+    // Another server's voice link, not a device.
+    let between_servers = conn
+        .handshake_data()
+        .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+        .and_then(|data| data.protocol)
+        .is_some_and(|protocol| protocol == heimdall_proto::federation::S2S_ALPN);
+    if between_servers {
+        return crate::federation::accept_voice(state, conn, deadline, slot).await;
+    }
     let (send, recv) = match tokio::time::timeout_at(deadline, conn.accept_bi()).await {
         Ok(Ok(streams)) => streams,
         _ => {

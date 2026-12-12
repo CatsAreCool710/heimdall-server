@@ -503,8 +503,9 @@ In this version servers prove who they are to each other, and you choose
 which servers yours talks to. People on your server can look up people
 and public channels on those servers, send and get contact requests and
 channel invites across them, and share conversations with people there:
-messages, nudges, status and stored history. Talking in a conversation
-that crosses servers is not built yet.
+messages, nudges, status, stored history and voice. Voice between two
+servers goes over QUIC, so talking across servers needs
+[`[quic]`](configuration.md#quic) on at both.
 
 ### Turning it on
 
@@ -516,11 +517,16 @@ that crosses servers is not built yet.
 3. If the people's domain is on another machine, pass
    `/.well-known/heimdall` on from there instead of serving a copy. See
    [the people's domain](tls-and-nginx.md#the-peoples-domain).
-4. Restart the server. It makes its signing key the first time it starts
+4. Keep `[quic] enabled = true`, the value to start with, and let other
+   servers reach its UDP port, 7373 to start with. Let your server send
+   UDP to other servers' ports too. Without QUIC nobody talks across
+   servers with yours. See
+   [the voice link between servers](tls-and-nginx.md#the-voice-link-between-servers).
+5. Restart the server. It makes its signing key the first time it starts
    with federation on.
-5. Run `heimdall-server config check`. It shows "Federation: on", the
+6. Run `heimdall-server config check`. It shows "Federation: on", the
    address other servers reach yours at, and the signing key.
-6. Run `heimdall-server federation ping DOMAIN` against a server you
+7. Run `heimdall-server federation ping DOMAIN` against a server you
    know. See [checking that two servers accept each other](#checking-that-two-servers-accept-each-other).
 
 To turn it off, set `enabled = false` and restart the server. The keys
@@ -623,8 +629,21 @@ conversations your server hosts.
   listen there: about 24 kbit/s for each such server while someone
   talks. No server keeps frames back: each is passed on as it arrives.
   The audio stays end-to-end encrypted, and no server can hear it.
-  Voice uses the same WebSocket as everything else between two
-  servers. It needs no port of its own.
+- **The voice link.** Audio between two servers never goes over the
+  WebSocket. It goes over a QUIC connection beside it, to the UDP port
+  in the other server's `[quic] bind`, so a lost packet costs the
+  audio in it and never holds up the audio behind it. Your server opens
+  the voice link when it opens the WebSocket and closes it with it. It
+  first asks the other server for a ticket with a signed request,
+  `/s2s/1/quic-ticket`, and shows the ticket on the connection: that is
+  how the other server knows the connection is yours. A ticket is good
+  once, for 60 seconds. Without a voice link, messages still cross.
+  Someone on your server who presses the push-to-talk key in a
+  conversation the other server hosts is told "Can't talk: the voice
+  link to SERVER is not open.", and nobody on your server hears live
+  what is said there. Voice messages the hosting server keeps still
+  arrive. See
+  [the voice link between servers](tls-and-nginx.md#the-voice-link-between-servers).
 - **Stored voice messages**: the hosting server keeps a voice message
   as it does for a conversation of its own, and sends it whole to every
   other server with people in the conversation once the talker has

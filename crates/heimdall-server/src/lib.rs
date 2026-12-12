@@ -414,6 +414,13 @@ pub async fn serve_until(
         // Without QUIC, clients still get in over the WebSocket.
         match quic::start(state.clone(), &q).await {
             Ok(info) => {
+                if let Some(federation) = &state.federation {
+                    federation.set_quic(heimdall_proto::federation::FederationQuic {
+                        port: info.port,
+                        host: q.host.clone(),
+                        cert_sha256: info.cert_sha256.clone(),
+                    });
+                }
                 let _ = state.quic.set(info);
             }
             Err(e) => tracing::warn!("QUIC is off, clients will use the WebSocket: {e:#}"),

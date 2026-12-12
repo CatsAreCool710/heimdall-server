@@ -2202,6 +2202,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rustls",
+ "rustls-platform-verifier",
  "scopeguard",
  "serde",
  "serde_json",

@@ -27,7 +27,7 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use heimdall_proto::federation::{
     DELIVERY_SECONDS, Deliveries, DeliveriesAnswer, Delivery, DeliveryItem, LinkFrame,
-    MAX_DELIVERIES, WAKE_SECONDS, Wake, split_link_audio_up,
+    MAX_DELIVERIES, WAKE_SECONDS, Wake,
 };
 use heimdall_proto::{MAX_FRAME, RoomEvent, split_address};
 use http::{HeaderMap, Method, StatusCode};
@@ -35,6 +35,7 @@ use parking_lot::Mutex;
 use tokio::sync::{Notify, watch};
 
 use super::routes::{Signed, bad_request};
+use super::voice::Voice;
 use super::{Federation, sign};
 use crate::AppState;
 use crate::history::now;
@@ -82,6 +83,29 @@ pub(crate) struct Host {
     /// Servers whose link was closed for sending past their limits, and
     /// when each may open another.
     barred: Mutex<HashMap<String, Instant>>,
+    /// Each server's voice link, where audio for it goes.
+    voices: Mutex<HashMap<String, Voice>>,
+    /// The tickets for voice links given out and not yet spent.
+    pub(super) tickets: super::voice::Tickets,
+}
+
+impl Host {
+    /// Where audio for `origin` goes: its voice link, while it has one.
+    pub(super) fn voice(&self, origin: &str) -> Voice {
+        self.voices
+            .lock()
+            .entry(origin.to_string())
+            .or_default()
+            .clone()
+    }
+
+    /// The room connection and account number of the device `origin`
+    /// knows as `conn`, on its live link.
+    pub(super) fn talker(&self, origin: &str, conn: u64) -> Option<(RoomConnId, i64)> {
+        let links = self.links.lock();
+        let talkers = links.get(origin)?.talkers.lock();
+        talkers.get(&conn).copied()
+    }
 }
 
 /// What a link's device is told when its server is over its limits.
@@ -102,6 +126,9 @@ struct HostLink {
     tx: OutTx,
     /// The last delivery the follower said it has, over this link.
     acked: Arc<watch::Sender<u64>>,
+    /// The devices it has told of, by its number for each: whose audio
+    /// its voice link may carry.
+    talkers: Arc<Mutex<HashMap<u64, (RoomConnId, i64)>>>,
 }
 
 /// Wakes the task that sends one server its queue.
@@ -197,6 +224,17 @@ impl Federation {
             .is_ok()
     }
 
+    /// How many seconds `origin` must wait before it may open a link
+    /// again, if its last was closed for sending past its limits.
+    pub(crate) fn barred(&self, origin: &str) -> Option<u64> {
+        let mut barred = self.host.barred.lock();
+        let now = Instant::now();
+        barred.retain(|_, until| *until > now);
+        barred
+            .get(origin)
+            .map(|until| until.duration_since(now).as_secs().max(1))
+    }
+
     /// Wakes what sends `domain` its queue, starting it if need be.
     /// `at_once`: the server is known to be back, so do not wait out a
     /// retry.
@@ -234,6 +272,11 @@ impl Federation {
             }
             keep
         });
+        for (domain, voice) in self.host.voices.lock().iter() {
+            if !policy.allows(domain) {
+                voice.close(b"this server no longer talks to yours");
+            }
+        }
     }
 
     /// Someone started talking in `room`, which this server hosts: the
@@ -284,6 +327,7 @@ impl Federation {
             .woken
             .lock()
             .retain(|_, at| at.elapsed() < Duration::from_secs(WAKE_SECONDS));
+        self.host.tickets.tidy();
         if !hourly {
             return;
         }
@@ -484,15 +528,7 @@ pub(crate) async fn link(
         Err(refused) => return refused.into_response(),
     };
     // Its last link was closed for sending past its limits.
-    let barred = {
-        let mut barred = federation.host.barred.lock();
-        let now = Instant::now();
-        barred.retain(|_, until| *until > now);
-        barred
-            .get(&accepted.origin)
-            .map(|until| until.duration_since(now).as_secs().max(1))
-    };
-    if let Some(seconds) = barred {
+    if let Some(seconds) = federation.barred(&accepted.origin) {
         return super::Refused {
             status: StatusCode::TOO_MANY_REQUESTS,
             reason: super::OVER_LIMIT,
@@ -557,14 +593,18 @@ async fn serve(
     let id = federation.host.next_link.fetch_add(1, Ordering::SeqCst) + 1;
     let (acked, _) = watch::channel(0u64);
     let acked = Arc::new(acked);
+    let talkers: Arc<Mutex<HashMap<u64, (RoomConnId, i64)>>> = Arc::default();
     federation.host.links.lock().insert(
         origin.clone(),
         HostLink {
             id,
             tx: tx.clone(),
             acked: acked.clone(),
+            talkers: talkers.clone(),
         },
     );
+    // Audio for its devices goes on its voice link.
+    let voice = federation.host.voice(&origin);
     tracing::info!(peer = %origin, "another server opened its link");
     // What waits for it goes over the link now.
     federation.kick(&state, &origin, true);
@@ -607,6 +647,7 @@ async fn serve(
                 .barred
                 .lock()
                 .insert(origin.clone(), Instant::now() + LINK_BARRED);
+            voice.close(b"your server kept sending past its limits");
             tracing::warn!(
                 peer = %origin,
                 seconds = LINK_BARRED.as_secs(),
@@ -631,6 +672,7 @@ async fn serve(
                 let keep = !federation.blocks_account(&remote.account);
                 if !keep {
                     state.rooms.lock().disconnect(remote.conn);
+                    talkers.lock().remove(conn);
                     link_error(&tx, *conn, cut_off());
                 }
                 keep
@@ -640,22 +682,8 @@ async fn serve(
             Err(_) => break "it went quiet",
             Ok(None | Some(Err(_)) | Some(Ok(Message::Close(_)))) => break "it closed",
             Ok(Some(Ok(Message::Text(text)))) => text,
-            Ok(Some(Ok(Message::Binary(audio)))) => {
-                if !within(audio.len()) {
-                    strike(&mut strikes);
-                    continue;
-                }
-                // A talking device's audio: dropped unless its
-                // connection holds the floor, and held to the frame
-                // rate a device of this server's own has.
-                if let Some((conn, frame)) = split_link_audio_up(&audio)
-                    && let Some(remote) = conns.get(&conn)
-                    && state.throttle.frame(remote.user_id)
-                {
-                    state.rooms.lock().audio(remote.conn, frame);
-                }
-                continue;
-            }
+            // Audio goes on the voice link, never here.
+            Ok(Some(Ok(Message::Binary(_)))) => break "it sent audio on the live link",
             Ok(Some(Ok(_))) => continue,
         };
         if !federation.allows(&origin) {
@@ -686,6 +714,7 @@ async fn serve(
                 }
                 if let Some(old) = conns.remove(&conn) {
                     state.rooms.lock().disconnect(old.conn);
+                    talkers.lock().remove(&conn);
                 }
                 if over {
                     strike(&mut strikes);
@@ -719,6 +748,7 @@ async fn serve(
                             link: id,
                             tx: tx.clone(),
                             conn,
+                            voice: voice.clone(),
                         },
                         account,
                         user_id,
@@ -726,6 +756,7 @@ async fn serve(
                     rooms.set_hidden(room_conn, hidden);
                     room_conn
                 };
+                talkers.lock().insert(conn, (room_conn, user_id));
                 conns.insert(
                     conn,
                     Remote {
@@ -765,6 +796,7 @@ async fn serve(
             LinkFrame::Gone { conn } => {
                 if let Some(remote) = conns.remove(&conn) {
                     state.rooms.lock().disconnect(remote.conn);
+                    talkers.lock().remove(&conn);
                 }
             }
             LinkFrame::Delivered { through } => {
@@ -786,6 +818,7 @@ async fn serve(
             rooms.disconnect(remote.conn);
         }
     }
+    talkers.lock().clear();
     {
         let mut links = federation.host.links.lock();
         if links.get(&origin).is_some_and(|l| l.id == id) {

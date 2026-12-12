@@ -60,8 +60,14 @@ pub enum Sink {
     Device(OutTx),
     /// To a device of an account on another server, over that server's
     /// link: `link` is this server's number for the link, `conn` the
-    /// other server's number for the device's connection.
-    Link { link: u64, tx: OutTx, conn: u64 },
+    /// other server's number for the device's connection. Audio goes on
+    /// that server's voice link, `voice`.
+    Link {
+        link: u64,
+        tx: OutTx,
+        conn: u64,
+        voice: crate::federation::Voice,
+    },
 }
 
 /// Something a room keeps, for the servers that follow the room.
@@ -348,7 +354,7 @@ impl Rooms {
                 }
                 // What a room keeps reaches a follower through its queue.
                 Some(Sink::Link { .. }) if queued => {}
-                Some(Sink::Link { link, tx, conn }) => {
+                Some(Sink::Link { link, tx, conn, .. }) => {
                     match links.iter_mut().find(|(l, _, _)| l == link) {
                         Some((_, _, to)) => to.push(*conn),
                         None => links.push((*link, tx, vec![*conn])),
@@ -971,11 +977,11 @@ impl Rooms {
                 Some(Sink::Device(tx)) => {
                     let _ = tx.send(Outbound::Binary(frame.clone()));
                 }
-                Some(Sink::Link { link, tx, .. })
+                Some(Sink::Link { link, voice, .. })
                     if Some(*link) != from && !sent.contains(link) =>
                 {
                     sent.push(*link);
-                    let _ = tx.send(Outbound::Binary(frame.clone()));
+                    voice.send(frame.clone());
                 }
                 _ => {}
             }

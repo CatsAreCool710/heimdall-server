@@ -77,6 +77,13 @@ async fn servers(
             domain: domains[n].into(),
             session_check: Duration::from_millis(50),
             push_allow_local: true,
+            // Voice between servers goes over QUIC and nothing else.
+            quic: Some(heimdall_server::QuicConfig {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                host: None,
+                cert: None,
+                key: None,
+            }),
             federation,
             ..Config::default()
         };
@@ -1532,11 +1539,72 @@ async fn talk_on_another_server_wakes_a_sleeping_device() {
 
 type HubLink = axum::extract::ws::WebSocket;
 
+/// A voice link a follower opened to the hostile hub. Its stream is
+/// kept, so the link stays open.
+struct HubVoice {
+    conn: quinn::Connection,
+    _stream: (quinn::SendStream, quinn::RecvStream),
+}
+
+/// Takes voice links as a hub does, with a certificate of its own, and
+/// whatever ticket: the port, the certificate's SHA-256, and the links
+/// followers open.
+fn hostile_voice() -> (u16, String, tokio::sync::mpsc::UnboundedReceiver<HubVoice>) {
+    use sha2::Digest;
+    let made = rcgen::generate_simple_self_signed(vec![EDU.to_string()]).unwrap();
+    let cert = made.cert.der().clone();
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(made.signing_key.serialize_der().into());
+    let sha256 = hex::encode(sha2::Sha256::digest(&cert));
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .unwrap();
+    tls.alpn_protocols = vec![heimdall_proto::federation::S2S_ALPN.to_vec()];
+    let config = quinn::ServerConfig::with_crypto(std::sync::Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap(),
+    ));
+    let endpoint = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = endpoint.local_addr().unwrap().port();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else { return };
+                let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+                    return;
+                };
+                // The ticket's frame: a four-byte length and 32 bytes.
+                let mut ticket = [0u8; 36];
+                if recv.read_exact(&mut ticket).await.is_err() {
+                    return;
+                }
+                let taken = [0, 0, 0, 1, heimdall_proto::federation::VOICE_OK];
+                if send.write_all(&taken).await.is_err() {
+                    return;
+                }
+                let _ = tx.send(HubVoice {
+                    conn,
+                    _stream: (send, recv),
+                });
+            });
+        }
+    });
+    (port, sha256, rx)
+}
+
 /// A server in place of `EDU` that is not what it should be: it
-/// publishes a discovery document and takes a follower's live link, and
-/// the test says on the link whatever a faulty or hostile hub might.
-/// Gives where it is, and the links followers open.
-async fn hostile_hub() -> (String, tokio::sync::mpsc::UnboundedReceiver<HubLink>) {
+/// publishes a discovery document and takes a follower's live link and
+/// its voice link, and the test says on them whatever a faulty or
+/// hostile hub might. Gives where it is, and the links followers open.
+async fn hostile_hub() -> (
+    String,
+    tokio::sync::mpsc::UnboundedReceiver<HubLink>,
+    tokio::sync::mpsc::UnboundedReceiver<HubVoice>,
+) {
     // A real server's document, with the endpoint moved here.
     let real = servers(&[EDU], |_, _| {}).await;
     let at = real[0].url.replace("ws://", "http://").replace("/ws", "");
@@ -1550,8 +1618,18 @@ async fn hostile_hub() -> (String, tokio::sync::mpsc::UnboundedReceiver<HubLink>
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     document["federation"]["endpoint"] = format!("{base}/s2s/1").into();
+    let (port, sha256, voices) = hostile_voice();
+    document["federation"]["quic"] = serde_json::json!({"port": port, "cert_sha256": sha256});
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let app = axum::Router::new()
+        .route(
+            "/s2s/1/quic-ticket",
+            axum::routing::post(|| async {
+                axum::Json(heimdall_proto::federation::QuicTicket {
+                    ticket: vec![7; heimdall_proto::federation::TICKET_LEN],
+                })
+            }),
+        )
         .route(
             "/.well-known/heimdall",
             axum::routing::get(move || {
@@ -1573,7 +1651,7 @@ async fn hostile_hub() -> (String, tokio::sync::mpsc::UnboundedReceiver<HubLink>
             }),
         );
     tokio::spawn(async move { axum::serve(listener, app).await });
-    (base, rx)
+    (base, rx, voices)
 }
 
 async fn hub_says(link: &mut HubLink, frame: &LinkFrame) {
@@ -1583,15 +1661,14 @@ async fn hub_says(link: &mut HubLink, frame: &LinkFrame) {
         .unwrap();
 }
 
-async fn hub_audio(link: &mut HubLink, stream: u32, seq: u32, fill: u8) {
+/// Sends an audio frame down the voice link.
+fn hub_audio(voice: &HubVoice, stream: u32, seq: u32, fill: u8) {
     let frame = AudioDown {
         stream,
         seq,
         payload: vec![fill; 20],
     };
-    link.send(axum::extract::ws::Message::Binary(frame.encode().into()))
-        .await
-        .unwrap();
+    voice.conn.send_datagram(frame.encode().into()).unwrap();
 }
 
 /// The next frame the follower sends, or `None` once it closed the
@@ -1614,7 +1691,7 @@ async fn hub_hears(link: &mut HubLink) -> Option<LinkFrame> {
 
 #[tokio::test]
 async fn a_hub_that_is_not_what_it_should_be_is_not_believed() {
-    let (base, mut links) = hostile_hub().await;
+    let (base, mut links, mut voices) = hostile_hub().await;
     let all = servers(&[NET], |_, federation| {
         federation.test_peers.insert(EDU.into(), base.clone());
     })
@@ -1627,6 +1704,11 @@ async fn a_hub_that_is_not_what_it_should_be_is_not_believed() {
     let mut hub = tokio::time::timeout(WAIT, links.recv())
         .await
         .expect("no link was opened")
+        .unwrap();
+    // The voice link comes beside it.
+    let voice = tokio::time::timeout(WAIT, voices.recv())
+        .await
+        .expect("no voice link was opened")
         .unwrap();
     let conn = match hub_hears(&mut hub).await {
         Some(LinkFrame::Conn { conn, account, .. }) => {
@@ -1672,9 +1754,11 @@ async fn a_hub_that_is_not_what_it_should_be_is_not_believed() {
     // Audio for a turn nobody was told of goes nowhere. Neither does a
     // turn in a room he did not open, or what the hub stored, said as
     // an event.
-    hub_audio(&mut hub, 99, 0, 9).await;
+    hub_audio(&voice, 99, 0, 9);
     hub_says(&mut hub, &to_sam(started(&other, 3))).await;
-    hub_audio(&mut hub, 3, 0, 9).await;
+    hub_audio(&voice, 3, 0, 9);
+    // Audio on the live link would close it: it carries none.
+
     hub_says(
         &mut hub,
         &to_sam(RoomEvent::TurnStored {
@@ -1706,13 +1790,18 @@ async fn a_hub_that_is_not_what_it_should_be_is_not_believed() {
     assert_eq!(from, 2);
     assert_ne!(own, 5);
     for seq in 0..3 {
-        hub_audio(&mut hub, 5, seq, 4).await;
+        hub_audio(&voice, 5, seq, 4);
+        // One datagram to a packet, so they arrive in this order.
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     sam.hears_frames(own, 0..3, 4).await;
 
     // More than anyone talks is cut to what one device may send.
     for seq in 0..600 {
-        hub_audio(&mut hub, 5, 10 + seq, 4).await;
+        hub_audio(&voice, 5, 10 + seq, 4);
+        if seq % 50 == 49 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
     while sam.pull(Duration::from_millis(300)).await {}
     assert!(
@@ -1734,7 +1823,7 @@ async fn a_hub_that_is_not_what_it_should_be_is_not_believed() {
     .await;
     assert_eq!(sam.ended().await, (own, None));
     tokio::time::sleep(Duration::from_secs(2)).await;
-    hub_audio(&mut hub, 5, 700, 4).await;
+    hub_audio(&voice, 5, 700, 4);
     sam.quiet().await;
 
     // A hub has no more turns going than there are rooms open with it,
@@ -2324,7 +2413,7 @@ async fn a_channels_staff_act_from_another_server() {
 #[tokio::test]
 async fn a_follower_keeps_its_own_people_to_a_channels_bans() {
     use heimdall_proto::moderation::{Admin, ChannelState, Level, NextRoster, Policy};
-    let (base, mut links) = hostile_hub().await;
+    let (base, mut links, _voices) = hostile_hub().await;
     let all = servers(&[NET], |_, federation| {
         federation.test_peers.insert(EDU.into(), base.clone());
     })
@@ -2632,4 +2721,310 @@ async fn a_report_is_passed_on_only_as_its_reporter_allows() {
             there[1].id
         )
     );
+}
+
+// --- the voice link on a network that loses packets ---------------------------
+
+/// What a relay does with the packets going one way.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Packets {
+    Pass,
+    /// Dropped, as a network loses them.
+    Lose,
+    /// Kept back until [`Relay::release`], as a network delays them.
+    Hold,
+}
+
+/// A UDP relay in front of a server's QUIC port: every packet between a
+/// follower and the hub goes through it, and it loses or holds back
+/// what the test says.
+struct Relay {
+    port: u16,
+    /// From the follower to the hub.
+    up: std::sync::Arc<parking_lot::Mutex<Packets>>,
+    /// From the hub to the follower.
+    down: std::sync::Arc<parking_lot::Mutex<Packets>>,
+    release: std::sync::Arc<tokio::sync::Notify>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Relay {
+    async fn to(hub: std::net::SocketAddr) -> Relay {
+        use tokio::net::UdpSocket;
+        let front = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let back = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        back.connect(hub).await.unwrap();
+        let port = front.local_addr().unwrap().port();
+        let up = std::sync::Arc::new(parking_lot::Mutex::new(Packets::Pass));
+        let down = std::sync::Arc::new(parking_lot::Mutex::new(Packets::Pass));
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let task = tokio::spawn({
+            let (up, down, release) = (up.clone(), down.clone(), release.clone());
+            async move {
+                let mut follower = None;
+                let (mut from_follower, mut from_hub) = (vec![0u8; 65536], vec![0u8; 65536]);
+                let mut held_up: Vec<Vec<u8>> = Vec::new();
+                let mut held_down: Vec<Vec<u8>> = Vec::new();
+                loop {
+                    tokio::select! {
+                        got = front.recv_from(&mut from_follower) => {
+                            let Ok((n, from)) = got else { continue };
+                            follower = Some(from);
+                            let packet = &from_follower[..n];
+                            let how = *up.lock();
+                            match how {
+                                Packets::Pass => { let _ = back.send(packet).await; }
+                                Packets::Lose => {}
+                                Packets::Hold => held_up.push(packet.to_vec()),
+                            }
+                        }
+                        got = back.recv(&mut from_hub) => {
+                            let (Ok(n), Some(follower)) = (got, follower) else { continue };
+                            let packet = &from_hub[..n];
+                            let how = *down.lock();
+                            match how {
+                                Packets::Pass => { let _ = front.send_to(packet, follower).await; }
+                                Packets::Lose => {}
+                                Packets::Hold => held_down.push(packet.to_vec()),
+                            }
+                        }
+                        _ = release.notified() => {
+                            for packet in held_up.drain(..) {
+                                let _ = back.send(&packet).await;
+                            }
+                            if let Some(follower) = follower {
+                                for packet in held_down.drain(..) {
+                                    let _ = front.send_to(&packet, follower).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Relay {
+            port,
+            up,
+            down,
+            release,
+            task,
+        }
+    }
+
+    /// Lets the packets held back go on, late.
+    fn release(&self) {
+        self.release.notify_one();
+    }
+}
+
+/// The hub and a follower, with a [`Relay`] between the follower and
+/// the hub's QUIC port: the follower reads the hub's discovery document
+/// from a copy that names the relay's port.
+async fn servers_with_a_relay() -> (Vec<Server>, Relay) {
+    let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front_base = format!("http://{}", front.local_addr().unwrap());
+    let all = servers(&[ORG, NET], |domain, federation| {
+        if domain == NET {
+            federation.test_peers.insert(ORG.into(), front_base.clone());
+        }
+    })
+    .await;
+    let at = all[0].url.replace("ws://", "http://").replace("/ws", "");
+    let text = reqwest::get(format!("{at}/.well-known/heimdall"))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let mut document: serde_json::Value = serde_json::from_slice(&text).unwrap();
+    let port = document["federation"]["quic"]["port"].as_u64().unwrap();
+    let relay = Relay::to(format!("127.0.0.1:{port}").parse().unwrap()).await;
+    document["federation"]["quic"]["port"] = relay.port.into();
+    let app = axum::Router::new().route(
+        "/.well-known/heimdall",
+        axum::routing::get(move || {
+            let document = document.clone();
+            async move { axum::Json(document) }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(front, app).await });
+    (all, relay)
+}
+
+/// The numbers of the audio frames that came, in the order they came.
+fn heard_seqs(person: &mut Person) -> Vec<u32> {
+    person
+        .audio
+        .drain(..)
+        .map(|frame| AudioDown::decode(&frame).unwrap().seq)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_lost_packet_does_not_hold_up_the_audio_behind_it() {
+    let (all, relay) = servers_with_a_relay().await;
+    let key = RoomKey::random();
+    let mut kim = Person::login(&all[0], "Kim", "kim-device").await;
+    start_room(&mut kim, &key).await;
+    let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
+    sam.open(&key, Some(ORG)).await;
+    kim.find(|e| matches!(e, RoomEvent::Joined { .. }).then_some(()))
+        .await;
+
+    // Sam talks from the follower. Each frame is a datagram of its
+    // own, and Kim, on the hub, hears each as it comes.
+    sam.talk(&key, b"sam's note", b"sam's token").await;
+    let (stream, _) = kim.started().await;
+    for seq in 0..3 {
+        sam.frames(seq..seq + 1, 1).await;
+        kim.hears_frames(stream, seq..seq + 1, 1).await;
+    }
+    // The network loses the packet with the next frame.
+    *relay.up.lock() = Packets::Lose;
+    sam.frames(3..4, 1).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    *relay.up.lock() = Packets::Pass;
+    // The frames behind it arrive at once, each as it is sent. Nothing
+    // waits for the lost one, and it is never sent again.
+    for seq in 4..8 {
+        let sent = std::time::Instant::now();
+        sam.frames(seq..seq + 1, 1).await;
+        kim.hears_frames(stream, seq..seq + 1, 1).await;
+        assert!(
+            sent.elapsed() < Duration::from_secs(1),
+            "frame {seq} took {:?}",
+            sent.elapsed()
+        );
+    }
+    while kim.pull(Duration::from_millis(500)).await {}
+    assert_eq!(heard_seqs(&mut kim), Vec::<u32>::new());
+    sam.ask(RoomRequest::TalkEnd).await;
+    kim.ended().await;
+    for person in [&mut kim, &mut sam] {
+        while person.pull(Duration::from_millis(200)).await {}
+        person.room.clear();
+    }
+
+    // The other way: Kim talks on the hub, and the network holds back
+    // one packet on its way to the follower.
+    kim.talk(&key, b"kim's note", b"kim's token").await;
+    let (stream, _) = sam.started().await;
+    for seq in 0..3 {
+        kim.frames(seq..seq + 1, 2).await;
+        sam.hears_frames(stream, seq..seq + 1, 2).await;
+    }
+    *relay.down.lock() = Packets::Hold;
+    kim.frames(3..4, 2).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    *relay.down.lock() = Packets::Pass;
+    // What was sent after it is heard while it is still missing.
+    for seq in 4..7 {
+        kim.frames(seq..seq + 1, 2).await;
+        sam.hears_frames(stream, seq..seq + 1, 2).await;
+    }
+    // It arrives late, and is passed on as it comes: the apps put
+    // frames in order, or drop one that is too late to play.
+    relay.release();
+    sam.hears_frames(stream, 3..4, 2).await;
+    kim.ask(RoomRequest::TalkEnd).await;
+    sam.ended().await;
+}
+
+#[tokio::test]
+async fn nobody_talks_across_servers_without_a_voice_link() {
+    // The hub takes no QUIC: its discovery document names no port.
+    let listeners = [
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+    ];
+    let bases: Vec<String> = listeners
+        .iter()
+        .map(|l| format!("http://{}", l.local_addr().unwrap()))
+        .collect();
+    let mut all = Vec::new();
+    for (n, listener) in listeners.into_iter().enumerate() {
+        let (domain, other) = [(ORG, NET), (NET, ORG)][n];
+        let mut federation = FederationSection {
+            enabled: true,
+            endpoint: Some(format!("{}/s2s/1", bases[n])),
+            test_peers: [(other.to_string(), bases[1 - n].clone())].into(),
+            ..FederationSection::default()
+        };
+        federation.limits.new_peer_percent = 100;
+        let config = Config {
+            domain: domain.into(),
+            session_check: Duration::from_millis(50),
+            quic: (domain == NET).then(|| heimdall_server::QuicConfig {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                host: None,
+                cert: None,
+                key: None,
+            }),
+            federation,
+            ..Config::default()
+        };
+        let db = Db::open_in_memory().await.unwrap();
+        for name in ["Kim", "Sam", "Ana"] {
+            db.create_user(name, PASSWORD).await.unwrap();
+        }
+        let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+        let task = tokio::spawn({
+            let db = db.clone();
+            async move {
+                serve_with(listener, config, db, None).await.unwrap();
+            }
+        });
+        all.push(Server {
+            domain,
+            url,
+            db,
+            task,
+        });
+    }
+    let key = RoomKey::random();
+    let mut kim = Person::login(&all[0], "Kim", "kim-device").await;
+    start_room(&mut kim, &key).await;
+    let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
+    // The room opens all the same, and text crosses.
+    sam.open(&key, Some(ORG)).await;
+    kim.find(|e| matches!(e, RoomEvent::Joined { .. }).then_some(()))
+        .await;
+    sam.say(&key, b"sealed text", b"token").await;
+    assert_eq!(kim.hears().await.1, b"sealed text");
+
+    // Sam is refused the floor, and told why, at once.
+    let asked = std::time::Instant::now();
+    sam.ask(RoomRequest::TalkStart {
+        room: key.id(),
+        note: b"note".to_vec(),
+        admin: None,
+        owner: None,
+    })
+    .await;
+    assert_eq!(
+        refused(&mut sam).await,
+        format!("Can't talk: the voice link to {ORG} is not open.")
+    );
+    assert!(asked.elapsed() < Duration::from_secs(1));
+    // Kim, on the hub, may talk: Sam's server is told, so its people
+    // know and are woken, and no audio crosses. Nothing of it goes on
+    // the live link, which would close for it.
+    let own = kim.talk(&key, b"kim's note", b"kim's token").await;
+    sam.started().await;
+    kim.frames(0..5, 1).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    kim.ask(RoomRequest::TalkEnd).await;
+    sam.ended().await;
+    let _ = own;
+    while sam.pull(Duration::from_millis(300)).await {}
+    assert!(sam.audio.is_empty(), "audio crossed without a voice link");
+    // The live link is still up: text crosses as before.
+    kim.say(&key, b"more text", b"token 2").await;
+    assert_eq!(sam.hears().await.1, b"more text");
 }

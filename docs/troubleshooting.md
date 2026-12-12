@@ -248,6 +248,31 @@ The app names the server and says why.
 - `heimdall-server federation list` shows how many items wait for each
   server.
 
+## Nobody can talk in a conversation on another server
+
+The app says "Can't talk: the voice link to SERVER is not open.", or
+people on one server hear nothing live from the other while messages
+still arrive. Voice between two servers goes over QUIC only. See
+[the voice link between servers](tls-and-nginx.md#the-voice-link-between-servers).
+
+- Check `[quic] enabled` on both servers. A server with QUIC off has no
+  `quic` in the `federation` object of its discovery document.
+- Check that UDP port 7373, or the port in `[quic] bind`, of the server
+  that hosts the conversation is open to the other server, in the
+  firewall and in any cloud provider's firewall rules. Check that the
+  other server may send UDP out.
+- Look in the log of the server that does not host the conversation for
+  "could not open a voice link to another server", with the reason. "it
+  takes no QUIC" means the hosting server's QUIC is off. "opening a voice
+  link to another server took too long" means UDP does not get through.
+- With `[quic] cert` and `key` set on the hosting server, check that the
+  certificate is for the host in `[quic] host`, or else for the host in
+  `[federation] endpoint`.
+- After the hosting server got a new certificate of its own, from a
+  restored or new database, the other server keeps the old discovery
+  document for up to an hour. The voice link opens once it has fetched
+  the new one.
+
 ## Old history, logins or invites are not deleted
 
 Nothing is deleted by age while the clock reads earlier than 2026, and for

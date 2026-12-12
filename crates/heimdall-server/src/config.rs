@@ -1005,6 +1005,8 @@ addresses = "failures"
 # QUIC (UDP) is what the apps try first: lost audio is skipped instead of
 # holding up the rest, and phones keep their connection when switching
 # networks. They fall back to the WebSocket when UDP is blocked.
+# With federation on, voice between servers goes over this port and
+# nothing else: with QUIC off, nobody talks across servers with this one.
 enabled = true
 # It does not go through nginx: open this UDP port in the firewall.
 # "[::]" is every address, IPv6 and IPv4 (IPv4 only where IPv6 is off).

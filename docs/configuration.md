@@ -286,7 +286,10 @@ QUIC over UDP is what the apps try first. It does not go through nginx;
 see [TLS and the reverse proxy](tls-and-nginx.md).
 
 - `enabled` (`true` to start with): take QUIC connections. Off, the apps
-  use the WebSocket.
+  use the WebSocket. With [federation](#federation) on, other servers
+  open their voice links to the same port, and with QUIC off nobody
+  talks across servers with this one. See
+  [the voice link between servers](tls-and-nginx.md#the-voice-link-between-servers).
 - `bind` (`"[::]:7373"` to start with): the UDP address. `[::]` is every
   address, IPv6 and IPv4; where IPv6 is turned off, the server logs
   "cannot listen on UDP ..., so IPv4 only" and uses `0.0.0.0`. Open this
