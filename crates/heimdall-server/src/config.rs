@@ -131,6 +131,9 @@ pub struct FederationLimits {
     /// Megabytes of sealed items kept for it while it cannot be reached.
     /// Past that the oldest are dropped, and it is told of the gap.
     pub queue_megabytes: u32,
+    /// Megabytes of sealed items kept for all servers together. Past
+    /// that, the server most is kept for loses its oldest.
+    pub queue_total_megabytes: u32,
     /// The share of each limit, in percent, a server gets on its first
     /// day.
     pub new_peer_percent: u32,
@@ -159,6 +162,7 @@ impl Default for FederationLimits {
             link_connections: 2000,
             reports_per_hour: 20,
             queue_megabytes: 64,
+            queue_total_megabytes: 1024,
             new_peer_percent: 25,
             hub_events_per_second: 500,
             hub_kilobytes_per_second: 1024,
@@ -201,6 +205,11 @@ impl FederationLimits {
             "hub_kilobytes_per_second",
             self.hub_kilobytes_per_second,
             100_000,
+        )?;
+        within(
+            "queue_total_megabytes",
+            self.queue_total_megabytes,
+            1_000_000,
         )?;
         within(
             "hub_deliveries_per_minute",
@@ -1206,6 +1215,9 @@ mode = "open"
 # reports_per_hour = {fed_reports}
 # Megabytes of encrypted messages held for it while it cannot be reached.
 # queue_megabytes = {fed_queue}
+# And for all servers together: past it, the server most is held for
+# loses its oldest.
+# queue_total_megabytes = {fed_queue_total}
 # new_peer_percent = {fed_new}
 # What a server that hosts conversations for this server's people may
 # send here: room events a second and kilobytes a second over its link,
@@ -1248,6 +1260,7 @@ mode = "open"
         report_day = ReportsSection::default().per_day,
         report_bytes = ReportsSection::default().max_bytes,
         fed_queue = FederationLimits::default().queue_megabytes,
+        fed_queue_total = FederationLimits::default().queue_total_megabytes,
         fed_hub_events = FederationLimits::default().hub_events_per_second,
         fed_hub_kilobytes = FederationLimits::default().hub_kilobytes_per_second,
         fed_hub_deliveries = FederationLimits::default().hub_deliveries_per_minute,

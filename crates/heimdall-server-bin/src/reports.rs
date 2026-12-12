@@ -14,8 +14,15 @@ use heimdall_proto::{ReportOutcome, ReportState, ReportedKind};
 use heimdall_server::config::FileConfig;
 use heimdall_server::db::{AuditEntry, Db, KeptReport};
 use heimdall_server::federation::Federation;
-use heimdall_server::report_words::{NOT_PROOF, audit_line, count, is_about, lines, shown};
+use heimdall_server::report_words::{NOT_PROOF, audit_line, count, is_about, lines, plain, shown};
 use heimdall_server::reports::{OPERATOR, did, outcome_words};
+
+/// Prints one line, made safe for the terminal ([`plain`]).
+macro_rules! say {
+    ($($arg:tt)*) => {
+        println!("{}", plain(&format!($($arg)*)))
+    };
+}
 
 #[derive(Subcommand)]
 pub enum ReportCommand {
@@ -120,7 +127,7 @@ async fn show(
         .with_context(|| format!("There is no report {id}."))?;
     let r = &kept.report;
     for line in shown(db, &config.server.domain, &kept).await? {
-        println!("{line}");
+        say!("{line}");
     }
     db.audit(OPERATOR, did::READ, r.about.name(), Some(&id), "")
         .await?;
@@ -136,12 +143,12 @@ async fn show(
                 let path = dir.join(format!("report-{id}-item-{}.ogg", n + 1));
                 std::fs::write(&path, audio)
                     .with_context(|| format!("writing {}", path.display()))?;
-                println!("Saved item {} to {}.", n + 1, path.display());
+                say!("Saved item {} to {}.", n + 1, path.display());
                 saved += 1;
             }
         }
         if saved == 0 {
-            println!("Report {id} holds no recordings.");
+            say!("Report {id} holds no recordings.");
         } else {
             db.audit(OPERATOR, did::SAVED, r.about.name(), Some(&id), "")
                 .await?;
@@ -170,7 +177,7 @@ pub async fn command(
                 })
                 .collect();
             if reports.is_empty() {
-                println!(
+                say!(
                     "{}",
                     match (all, &about) {
                         (false, None) => "No reports are open.".to_string(),
@@ -185,7 +192,7 @@ pub async fn command(
                 .iter()
                 .filter(|k| k.report.state == ReportState::Open)
                 .count();
-            println!(
+            say!(
                 "{}. {NOT_PROOF}",
                 if all {
                     format!(
@@ -197,7 +204,7 @@ pub async fn command(
                 }
             );
             for line in lines(&reports, domain) {
-                println!("{line}");
+                say!("{line}");
             }
         }
         ReportCommand::Show { id, save_audio } => show(db, config, &id, save_audio).await?,
@@ -221,9 +228,9 @@ pub async fn command(
                 outcome.name(),
             )
             .await?;
-            println!("Report {id} is resolved: {}.", outcome_words(outcome));
+            say!("Report {id} is resolved: {}.", outcome_words(outcome));
             if kept.reporter.is_some() {
-                println!(
+                say!(
                     "Its reporter is told that the admins looked at it, and not what they did: within a minute if the server is running and they are logged in, or when they next log in."
                 );
             }
@@ -240,7 +247,7 @@ pub async fn command(
                 "",
             )
             .await?;
-            println!("Report {id} is deleted, with what the server remembered of it.");
+            say!("Report {id} is deleted, with what the server remembered of it.");
         }
         ReportCommand::Forward { id } => {
             if !config.federation.enabled {
@@ -260,7 +267,7 @@ pub async fn command(
             let result = federation.forward_report(&id, OPERATOR).await;
             federation.flush_counts().await;
             match result? {
-                Ok(done) => println!("{done}"),
+                Ok(done) => say!("{done}"),
                 Err(why) => bail!("{why}"),
             }
         }
@@ -301,12 +308,12 @@ pub async fn audit(cmd: AuditCommand, db: &Db, config: &FileConfig) -> anyhow::R
         })
         .collect();
     if entries.is_empty() {
-        println!("Nothing is recorded.");
+        say!("Nothing is recorded.");
         return Ok(());
     }
-    println!("{}.", count(entries.len(), "entry", "entries"));
+    say!("{}.", count(entries.len(), "entry", "entries"));
     for entry in &entries {
-        println!("{}", audit_line(entry));
+        say!("{}", audit_line(entry));
     }
     Ok(())
 }

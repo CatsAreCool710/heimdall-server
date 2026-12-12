@@ -246,9 +246,11 @@ what comes under a number it has passed.
   numbers past everything it sent before. You do not have to do
   anything.
 - This relies on the clock. If the clock was also behind when the
-  server started, another server may have passed the new numbers. Your
-  server notices when that server says so, numbers what waits for it
-  anew, and sends it again. The log then has "another server had
+  server started, another server may have passed the new numbers. So
+  before your server sends another server anything after it starts, it
+  asks what that server has. What waits under a number that server has
+  passed, and was not sent before, it numbers anew and sends. It
+  deletes as delivered only what it did send. The log then has "another server had
   deliveries numbered past this server's: what waits for it was
   numbered anew" with that server's domain as `peer`.
 - A server that says it has numbers from more than a day in the future
@@ -753,7 +755,8 @@ conversations your server hosts.
   and sends it when it is back, trying again after 2 seconds, then 4,
   and so on up to every 5 minutes. A server that starts again asks
   every hosting server for what waits. After 24 hours, or past
-  `queue_megabytes` under
+  `queue_megabytes` for that server or `queue_total_megabytes` for all
+  servers together, under
   [`[federation.limits]`](configuration.md#federationlimits), the
   hosting server drops the oldest, and that server's people are told
   "Some messages ... may be missing". What was delivered is deleted
@@ -825,7 +828,8 @@ A server is blocked when it is in `[federation] block`, in the block
 file, or blocked from the command line. A block wins over every allow.
 Your server refuses a blocked server's requests with "this server does
 not talk to yours", before it fetches anything from it, and sends it
-nothing.
+nothing. A link that server has open is closed within seconds, whether
+or not anything is being said on it.
 
 When a server is blocked, or no longer allowed, your server also deletes
 what it keeps from it: the contact requests and channel invites it left

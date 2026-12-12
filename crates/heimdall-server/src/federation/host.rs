@@ -77,7 +77,7 @@ pub(crate) struct Host {
     /// The newest link from each server.
     links: Mutex<HashMap<String, HostLink>>,
     /// What sends each server its queue.
-    deliverers: Mutex<HashMap<String, Arc<Deliverer>>>,
+    deliverers: Deliverers,
     /// When each server with no link was last woken about each room.
     woken: Mutex<HashMap<(String, String), Instant>>,
     /// Servers whose link was closed for sending past their limits, and
@@ -85,9 +85,19 @@ pub(crate) struct Host {
     barred: Mutex<HashMap<String, Instant>>,
     /// Each server's voice link, where audio for it goes.
     voices: Mutex<HashMap<String, Voice>>,
+    /// The servers that were asked, since this server started, which
+    /// deliveries they have: what waits for one is sent only after.
+    asked: Mutex<std::collections::HashSet<String>>,
     /// The tickets for voice links given out and not yet spent.
     pub(super) tickets: super::voice::Tickets,
+    /// The bytes queued since the queues were last held to their total
+    /// ([`Federation::hold_queues`]).
+    queued: AtomicU64,
 }
+
+/// The queues are held to their total each time this many bytes were
+/// queued: adding them all up reads every queue.
+const QUEUE_CHECK_BYTES: u64 = 4 * 1024 * 1024;
 
 impl Host {
     /// Where audio for `origin` goes: its voice link, while it has one.
@@ -111,6 +121,11 @@ impl Host {
 /// What a link's device is told when its server is over its limits.
 const TOO_FAST: &str = "Your server is sending too fast. Slow down.";
 
+/// What a link's device is told when its server has named too many
+/// accounts this server had not seen before.
+const TOO_MANY_NEW: &str =
+    "Too many new people from your server joined there in the last hour. Try again later.";
+
 /// A server refused this many times within [`LINK_STRIKE_WINDOW`] for
 /// being over its limits on its link keeps at it: the link is closed.
 pub(crate) const LINK_STRIKES: u32 = 200;
@@ -124,8 +139,12 @@ const LINK_BARRED: Duration = Duration::from_secs(300);
 struct HostLink {
     id: u64,
     tx: OutTx,
-    /// The last delivery the follower said it has, over this link.
-    acked: Arc<watch::Sender<u64>>,
+    /// How many batches of deliveries the follower answered for over
+    /// this link, and the last delivery it said it has. It answers
+    /// each batch once, in order.
+    acked: Arc<watch::Sender<(u64, u64)>>,
+    /// How many batches were sent over this link.
+    asked: Arc<AtomicU64>,
     /// The devices it has told of, by its number for each: whose audio
     /// its voice link may carry.
     talkers: Arc<Mutex<HashMap<u64, (RoomConnId, i64)>>>,
@@ -134,10 +153,56 @@ struct HostLink {
 /// Wakes the task that sends one server its queue.
 #[derive(Default)]
 struct Deliverer {
-    /// Something new waits.
-    wake: Notify,
     /// The server is back: try now, whatever the wait.
     retry: Notify,
+    /// Woken since it last looked. Set and read with the deliverers
+    /// held, so that a task with nothing to send ends only when nobody
+    /// woke it meanwhile.
+    woken: std::sync::atomic::AtomicBool,
+}
+
+/// The tasks that send servers their queues: one for each server that
+/// has something waiting, and none for the others. A task for every
+/// server that ever followed a room would be kept for good otherwise.
+#[derive(Default)]
+struct Deliverers(Mutex<HashMap<String, Arc<Deliverer>>>);
+
+impl Deliverers {
+    /// Something waits for `domain`. Gives its task's waker, and
+    /// whether the task is to be started: it has none.
+    fn wake(&self, domain: &str) -> (Arc<Deliverer>, bool) {
+        let mut all = self.0.lock();
+        let (deliverer, start) = match all.get(domain) {
+            Some(deliverer) => (deliverer.clone(), false),
+            None => {
+                let deliverer = Arc::new(Deliverer::default());
+                all.insert(domain.to_string(), deliverer.clone());
+                (deliverer, true)
+            }
+        };
+        deliverer.woken.store(true, Ordering::SeqCst);
+        (deliverer, start)
+    }
+
+    /// The task of `deliverer` is about to look at what waits: a wake
+    /// from now on is for something it may not see.
+    fn looking(deliverer: &Deliverer) {
+        deliverer.woken.store(false, Ordering::SeqCst);
+    }
+
+    /// The task of `deliverer` found nothing waiting for `domain`.
+    /// True if it is to end: nobody woke it since it looked. It is
+    /// forgotten then, and the next wake starts another.
+    fn idle(&self, domain: &str, deliverer: &Arc<Deliverer>) -> bool {
+        let mut all = self.0.lock();
+        if deliverer.woken.load(Ordering::SeqCst) {
+            return false;
+        }
+        if all.get(domain).is_some_and(|d| Arc::ptr_eq(d, deliverer)) {
+            all.remove(domain);
+        }
+        true
+    }
 }
 
 /// One device of another server's account, as this server knows it.
@@ -179,6 +244,8 @@ impl Federation {
             tx,
             followed: federation.followed.clone(),
         });
+        // The total may have been set lower since.
+        federation.hold_queues().await?;
         // What waited when the server stopped goes out now.
         for domain in state.db.delivery_domains().await? {
             federation.kick(state, &domain, false);
@@ -192,6 +259,51 @@ impl Federation {
             }
         });
         Ok(())
+    }
+
+    /// Holds what waits for all servers together to
+    /// `queue_total_megabytes`. Each server's queue has its own limit,
+    /// but any number of servers can follow a public channel and then
+    /// not answer, and each gets its own copy of what the channel
+    /// keeps: without a total, they fill the disk between them.
+    ///
+    /// Past the total, the server most waits for loses its oldest
+    /// items, and is told of the gap, until all of it fits. A server
+    /// that takes what it is sent has next to nothing waiting, and
+    /// loses nothing. Returns the servers that lost items, and how many
+    /// each.
+    pub(crate) async fn hold_queues(&self) -> anyhow::Result<Vec<(String, u64)>> {
+        let most = u64::from(self.section.limits.queue_total_megabytes) * 1024 * 1024;
+        let mut sizes = self.db.queue_sizes().await?;
+        let mut total: u64 = sizes.iter().map(|(_, bytes)| bytes).sum();
+        // The queues are added up once, however many servers lose
+        // something: it is when there are many that this matters.
+        sizes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut lost = Vec::new();
+        for (domain, bytes) in sizes {
+            if total <= most {
+                break;
+            }
+            // This one's share of what is too much: all of it, if it
+            // has that much waiting.
+            let keep = bytes.saturating_sub(total - most);
+            let dropped = self
+                .db
+                .expire_deliveries(&domain, i64::MIN, keep, |from, to| {
+                    serde_json::to_vec(&DeliveryItem::Gap { from, to }).expect("a gap is JSON")
+                })
+                .await?;
+            total -= bytes - keep;
+            if dropped > 0 {
+                tracing::warn!(
+                    peer = %domain,
+                    dropped,
+                    "too much is held for other servers together: dropped the oldest items held for the one most is held for"
+                );
+                lost.push((domain, dropped));
+            }
+        }
+        Ok(lost)
     }
 
     /// Someone of `account`'s server opened `room`: what it keeps goes
@@ -239,24 +351,15 @@ impl Federation {
     /// `at_once`: the server is known to be back, so do not wait out a
     /// retry.
     pub(crate) fn kick(self: &Arc<Self>, state: &AppState, domain: &str, at_once: bool) {
-        let deliverer = {
-            let mut deliverers = self.host.deliverers.lock();
-            match deliverers.get(domain) {
-                Some(deliverer) => deliverer.clone(),
-                None => {
-                    let deliverer = Arc::new(Deliverer::default());
-                    deliverers.insert(domain.to_string(), deliverer.clone());
-                    tokio::spawn(run_deliverer(
-                        state.clone(),
-                        self.clone(),
-                        domain.to_string(),
-                        deliverer.clone(),
-                    ));
-                    deliverer
-                }
-            }
-        };
-        deliverer.wake.notify_one();
+        let (deliverer, start) = self.host.deliverers.wake(domain);
+        if start {
+            tokio::spawn(run_deliverer(
+                state.clone(),
+                self.clone(),
+                domain.to_string(),
+                deliverer.clone(),
+            ));
+        }
         if at_once {
             deliverer.retry.notify_one();
         }
@@ -393,6 +496,12 @@ async fn queue(state: &AppState, federation: &Arc<Federation>, kept: Kept) -> an
             .db
             .queue_delivery(&domains, &kept.room, kept.at, &item)
             .await?;
+        // Each server gets its own copy.
+        let added = item.len() as u64 * domains.len() as u64;
+        if federation.host.queued.fetch_add(added, Ordering::Relaxed) + added >= QUEUE_CHECK_BYTES {
+            federation.host.queued.store(0, Ordering::Relaxed);
+            federation.hold_queues().await?;
+        }
         for domain in &domains {
             federation.kick(state, domain, false);
         }
@@ -420,14 +529,16 @@ async fn run_deliverer(
         if stopping.is_cancelled() {
             return;
         }
+        Deliverers::looking(&deliverer);
         match deliver_batch(&state, &federation, &domain).await {
             Ok(true) => wait = FIRST_RETRY,
             Ok(false) => {
-                wait = FIRST_RETRY;
-                tokio::select! {
-                    _ = deliverer.wake.notified() => {}
-                    _ = stopping.cancelled() => return,
+                // Nothing waits, and nobody woke this since it looked:
+                // it ends, and is started again when something waits.
+                if federation.host.deliverers.idle(&domain, &deliverer) {
+                    return;
                 }
+                wait = FIRST_RETRY;
             }
             Err(e) => {
                 tracing::debug!(peer = %domain, "could not deliver to another server: {e:#}");
@@ -467,6 +578,19 @@ async fn deliver_batch(
             "dropped items held for a server that could not be reached"
         );
     }
+    if db.deliveries_waiting(domain).await?.0 == 0 {
+        return Ok(false);
+    }
+    // Before the first batch since this server started, the follower is
+    // asked which deliveries it has. This server's database may have
+    // been put back from a copy since it last heard: what waits under a
+    // number that server has passed would be dropped there as old, and
+    // then deleted here as delivered.
+    if !federation.host.asked.lock().contains(domain) {
+        let has = hand_over(federation, domain, Vec::new()).await?;
+        settle(db, domain, has, None).await?;
+        federation.host.asked.lock().insert(domain.to_string());
+    }
     let waiting = db.waiting_deliveries(domain, MAX_DELIVERIES).await?;
     let Some(last) = waiting.last().map(|w| w.id) else {
         return Ok(false);
@@ -490,36 +614,55 @@ async fn deliver_batch(
             });
         }
     }
-    let link = federation.host.links.lock().get(domain).cloned();
-    let has = match link {
-        Some(link) => {
-            let frame = serde_json::to_string(&LinkFrame::Deliver { deliveries })?;
-            let mut acked = link.acked.subscribe();
-            link.tx
-                .send(Outbound::Text(frame))
-                .map_err(|()| anyhow::anyhow!("its link is closing"))?;
-            let reached = tokio::time::timeout(ACK_WAIT, acked.wait_for(|has| *has >= through))
-                .await
-                .map_err(|_| anyhow::anyhow!("it did not say the batch arrived"))?
-                .map_err(|_| anyhow::anyhow!("its link closed"))?;
-            *reached
-        }
-        None => {
-            let answer: DeliveriesAnswer = federation
-                .post(domain, "/deliver", &Deliveries { deliveries })
-                .await?;
-            answer.through
-        }
-    };
+    // Written down before they go.
+    let sent = db.deliveries_sent(domain).await?;
+    db.sending_deliveries(domain, through).await?;
+    let has = hand_over(federation, domain, deliveries).await?;
     // It has taken deliveries past the ones just sent, so it dropped
     // them as old: this server's numbers fell below that server's.
+    // What of them it was never sent before is numbered anew.
     if has > through {
-        renumber(db, domain, has).await?;
+        settle(db, domain, has, Some(sent)).await?;
         return Ok(true);
     }
     db.delivered(domain, has).await?;
     anyhow::ensure!(has >= through, "it did not take the whole batch");
     Ok(true)
+}
+
+/// Sends `domain` a batch of deliveries, over its link if it has one,
+/// and gives the last delivery it then says it has. An empty batch only
+/// asks.
+async fn hand_over(
+    federation: &Arc<Federation>,
+    domain: &str,
+    deliveries: Vec<Delivery>,
+) -> anyhow::Result<u64> {
+    let link = federation.host.links.lock().get(domain).cloned();
+    match link {
+        Some(link) => {
+            let frame = serde_json::to_string(&LinkFrame::Deliver { deliveries })?;
+            let mut acked = link.acked.subscribe();
+            // It answers each batch once and in order, so the answer to
+            // this one is the one that makes as many answers as batches.
+            let batch = link.asked.fetch_add(1, Ordering::SeqCst) + 1;
+            link.tx
+                .send(Outbound::Text(frame))
+                .map_err(|()| anyhow::anyhow!("its link is closing"))?;
+            let reached =
+                tokio::time::timeout(ACK_WAIT, acked.wait_for(|(answers, _)| *answers >= batch))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("it did not say the batch arrived"))?
+                    .map_err(|_| anyhow::anyhow!("its link closed"))?;
+            Ok(reached.1)
+        }
+        None => {
+            let answer: DeliveriesAnswer = federation
+                .post(domain, "/deliver", &Deliveries { deliveries })
+                .await?;
+            Ok(answer.through)
+        }
+    }
 }
 
 /// The time in microseconds: where a hub starts numbering deliveries
@@ -537,21 +680,31 @@ pub(crate) fn delivery_floor() -> u64 {
 /// it. Without this, a follower could push the numbers to their end.
 const NUMBER_SLACK: u64 = 86_400_000_000;
 
-/// `domain` says it has deliveries up to `has`, past any this server
-/// sent it. That happens when this server's numbers fell below ones it
-/// gave before: its database was put back and its clock was behind.
-/// What waits for that server is numbered anew, past `has`.
-async fn renumber(db: &crate::db::Db, domain: &str, has: u64) -> anyhow::Result<()> {
+/// `domain` says it has deliveries up to `has`: what it was handed up
+/// to there is deleted, and if anything it was never handed waits under
+/// such a number, what waits for it is numbered anew, past `has`
+/// ([`crate::db::Db::settle_deliveries`]). That happens when this
+/// server's numbers fell below ones it gave before: its database was
+/// put back and its clock was behind, or the numbers had been pushed
+/// ahead of the clock.
+async fn settle(
+    db: &crate::db::Db,
+    domain: &str,
+    has: u64,
+    sent: Option<u64>,
+) -> anyhow::Result<()> {
     anyhow::ensure!(
         has <= delivery_floor().saturating_add(NUMBER_SLACK),
         "it says it has deliveries numbered past any this server could have sent"
     );
-    let renumbered = db.renumber_deliveries(domain, has).await?;
-    tracing::warn!(
-        peer = domain,
-        renumbered,
-        "another server had deliveries numbered past this server's: what waits for it was numbered anew"
-    );
+    let (_, renumbered) = db.settle_deliveries(domain, has, sent).await?;
+    if renumbered > 0 {
+        tracing::warn!(
+            peer = domain,
+            renumbered,
+            "another server had deliveries numbered past this server's: what waits for it was numbered anew"
+        );
+    }
     Ok(())
 }
 
@@ -565,19 +718,11 @@ pub(crate) async fn since(State(state): State<AppState>, signed: Signed) -> Resp
     let Some(federation) = state.federation.clone() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    // Past every number this server gave: nothing that waits was
-    // delivered under those, so it is numbered anew, not deleted.
-    let noted = async {
-        if answer.through > state.db.newest_delivery().await? {
-            renumber(&state.db, &signed.origin, answer.through).await
-        } else {
-            state.db.delivered(&signed.origin, answer.through).await
-        }
-    };
-    if let Err(e) = noted.await {
+    if let Err(e) = settle(&state.db, &signed.origin, answer.through, None).await {
         tracing::error!("noting what another server has: {e:#}");
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
+    federation.host.asked.lock().insert(signed.origin.clone());
     federation.kick(&state, &signed.origin, true);
     axum::Json(serde_json::json!({})).into_response()
 }
@@ -670,18 +815,25 @@ async fn serve(
         || Message::Ping(Default::default()),
     ));
     let id = federation.host.next_link.fetch_add(1, Ordering::SeqCst) + 1;
-    let (acked, _) = watch::channel(0u64);
+    let (acked, _) = watch::channel((0u64, 0u64));
     let acked = Arc::new(acked);
     let talkers: Arc<Mutex<HashMap<u64, (RoomConnId, i64)>>> = Arc::default();
-    federation.host.links.lock().insert(
+    let older = federation.host.links.lock().insert(
         origin.clone(),
         HostLink {
             id,
             tx: tx.clone(),
             acked: acked.clone(),
+            asked: Arc::default(),
             talkers: talkers.clone(),
         },
     );
+    // A server has one link here. The one before this is closed, so
+    // that its devices leave their rooms and nothing is left that a
+    // block or a limit would not reach.
+    if let Some(older) = older {
+        let _ = older.tx.send(Outbound::Close);
+    }
     // Audio for its devices goes on its voice link.
     let voice = federation.host.voice(&origin);
     tracing::info!(peer = %origin, "another server opened its link");
@@ -716,7 +868,7 @@ async fn serve(
         }
         strikes.0 += 1;
     };
-    let mut lists = federation.generation.load(Ordering::SeqCst);
+    let mut lists = federation.lists_read.load(Ordering::SeqCst);
     // Refusals for being over a limit, since when.
     let mut strikes = (0u32, Instant::now());
     let why = loop {
@@ -742,9 +894,14 @@ async fn serve(
             }
             _ = stopping.cancelled() => break "this server is stopping",
         };
+        // Whatever arrived, a ping's answer too: a server blocked since
+        // has no link here.
+        if !federation.allows(&origin) {
+            break "this server no longer talks to it";
+        }
         // The operator's lists changed: an account cut off since leaves
         // its rooms.
-        let now_lists = federation.generation.load(Ordering::SeqCst);
+        let now_lists = federation.lists_read.load(Ordering::SeqCst);
         if now_lists != lists {
             lists = now_lists;
             conns.retain(|conn, remote| {
@@ -765,11 +922,9 @@ async fn serve(
             Ok(Some(Ok(Message::Binary(_)))) => break "it sent audio on the live link",
             Ok(Some(Ok(_))) => continue,
         };
-        if !federation.allows(&origin) {
-            break "this server no longer talks to it";
-        }
         // What tells this server that a device went, or that deliveries
-        // arrived, is taken whatever the link's limits say.
+        // arrived, is taken whatever the link's limits say, and counted
+        // against the server all the same.
         let over = !within(text.len());
         let Ok(frame) = serde_json::from_str::<LinkFrame>(text.as_str()) else {
             break "it sent what could not be read";
@@ -812,8 +967,23 @@ async fn serve(
                     );
                     continue;
                 }
-                let user_id = match state.db.remote_member(&account, now()).await {
-                    Ok(id) => -id,
+                // An account not seen before is written down: only so
+                // many an hour, or a server could fill the database
+                // with names it makes up.
+                let may_be_new = || {
+                    federation
+                        .limits
+                        .new_accounts
+                        .check(&origin, 1, new)
+                        .is_ok()
+                };
+                let user_id = match state.db.remote_member(&account, now(), may_be_new).await {
+                    Ok(Some(id)) => -id,
+                    Ok(None) => {
+                        federation.count(&origin, |t| t.refused += 1);
+                        error(conn, TOO_MANY_NEW);
+                        continue;
+                    }
                     Err(e) => {
                         tracing::error!("numbering an account on another server: {e:#}");
                         break "the database failed";
@@ -873,16 +1043,21 @@ async fn serve(
                 .await;
             }
             LinkFrame::Gone { conn } => {
+                if over {
+                    strike(&mut strikes);
+                }
                 if let Some(remote) = conns.remove(&conn) {
                     state.rooms.lock().disconnect(remote.conn);
                     talkers.lock().remove(&conn);
                 }
             }
             LinkFrame::Delivered { through } => {
-                acked.send_if_modified(|has| {
-                    let more = through > *has;
-                    *has = (*has).max(through);
-                    more
+                if over {
+                    strike(&mut strikes);
+                }
+                acked.send_modify(|(answers, has)| {
+                    *answers += 1;
+                    *has = through;
                 });
             }
             LinkFrame::Events { .. } | LinkFrame::Deliver { .. } | LinkFrame::Wake { .. } => {
@@ -928,5 +1103,58 @@ pub(crate) async fn deliver(State(state): State<AppState>, signed: Signed) -> Re
             tracing::error!("taking deliveries from another server: {e:#}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A server with nothing waiting for it has no task. One is started
+    /// when something waits, and it ends when it has sent all of it,
+    /// but never while something was queued behind its back.
+    #[test]
+    fn a_task_sends_a_servers_queue_only_while_something_waits() {
+        let all = Deliverers::default();
+        let (first, start) = all.wake("example.net");
+        assert!(start, "nothing sent it its queue yet");
+        // More waits before the task has looked: the same task.
+        let (same, start) = all.wake("example.net");
+        assert!(!start && Arc::ptr_eq(&first, &same));
+        // Another server has its own.
+        let (other, start) = all.wake("example.com");
+        assert!(start && !Arc::ptr_eq(&first, &other));
+
+        // It looks, sends what waits, looks again and finds nothing:
+        // it ends, and the server is forgotten.
+        Deliverers::looking(&first);
+        assert!(all.idle("example.net", &first));
+        assert!(!all.0.lock().contains_key("example.net"));
+        assert!(all.0.lock().contains_key("example.com"));
+        // The next thing that waits starts a new one.
+        let (second, start) = all.wake("example.net");
+        assert!(start && !Arc::ptr_eq(&first, &second));
+
+        // Something is queued after the task looked and before it
+        // ends: it stays, and looks again.
+        Deliverers::looking(&second);
+        let (same, start) = all.wake("example.net");
+        assert!(!start && Arc::ptr_eq(&second, &same));
+        assert!(!all.idle("example.net", &second));
+        assert!(all.0.lock().contains_key("example.net"));
+        Deliverers::looking(&second);
+        assert!(all.idle("example.net", &second));
+
+        // A task that ended does not take its successor with it.
+        let (third, _) = all.wake("example.net");
+        Deliverers::looking(&first);
+        assert!(all.idle("example.net", &first));
+        assert!(
+            all.0
+                .lock()
+                .get("example.net")
+                .is_some_and(|d| Arc::ptr_eq(d, &third))
+        );
+        assert_eq!(all.0.lock().len(), 2);
     }
 }

@@ -11,6 +11,24 @@ use heimdall_proto::{Report, ReportAbout, ReportState, ReportedItem, ReportedKin
 use crate::db::{AuditEntry, Db, KeptReport, Standing};
 use crate::reports::{did, outcome_words};
 
+/// Text made safe for one line on the operator's terminal, or in a
+/// page. What a report holds was written by other people, some of them
+/// on other servers. A control character in it could move the cursor or
+/// change what the terminal shows, a mark that reverses the way text
+/// reads could hide what it says, and a line break could start a line
+/// that passes for one of this server's own, such as "Resolved". The
+/// first two are left out, and a line break or a tab becomes a space.
+pub fn plain(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| match c {
+            '\n' | '\t' | '\u{2028}' | '\u{2029}' => Some(' '),
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => None,
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect()
+}
+
 /// Said with every report shown.
 pub const NOT_PROOF: &str =
     "What a report holds is what its reporter copied out. It is not proof of what was said.";
@@ -408,6 +426,31 @@ pub async fn shown(db: &Db, domain: &str, kept: &KeptReport) -> anyhow::Result<V
 mod tests {
     use super::*;
     use heimdall_proto::{ReportCategory, ReportOutcome};
+
+    #[test]
+    fn what_a_report_holds_cannot_write_on_the_operators_terminal() {
+        // A message that tries to clear the screen, forge a line of
+        // this command's own, and read backwards.
+        let item = ReportedItem {
+            seq: None,
+            from: "sam@example.net\x1b]0;owned\x07".into(),
+            at: 1_765_400_000,
+            kind: ReportedKind::Text {
+                text: "hello\x1b[2J\r\nResolved: today by operator\u{202e}\ttxt.exe".into(),
+            },
+        };
+        let line = plain(&item_words(1, &item));
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+        assert!(!line.contains('\u{202e}'));
+        assert_eq!(line.lines().count(), 1);
+        assert!(line.contains("hello[2J Resolved: today by operator txt.exe"));
+        assert!(line.starts_with("1. sam@example.net]0;owned, "));
+        // What is plain already is left as it is.
+        assert_eq!(
+            plain("Kim said: \u{e9}t\u{e9} 2025."),
+            "Kim said: \u{e9}t\u{e9} 2025."
+        );
+    }
 
     fn kept(id: &str, about: &str) -> KeptReport {
         KeptReport {

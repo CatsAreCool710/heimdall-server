@@ -56,6 +56,18 @@ impl Federation {
                 "The reporter did not allow report {id} to be passed on to {to}."
             )));
         };
+        // Each server numbers what it keeps of a room itself. The items
+        // go to the room's own server with the numbers that server
+        // gave them, and without one where this server knows none: its
+        // own number would name another item there, or none.
+        if let (Some(room), Some(hub)) = (&body.room, &report.hub) {
+            let key = crate::db::hub_key(room, hub);
+            for item in &mut body.items {
+                if let Some(seq) = item.seq {
+                    item.seq = self.db.hub_seq_of(&key, seq).await?;
+                }
+            }
+        }
         // A public channel this server hosts is named. A conversation
         // that neither server hosts is not.
         body.channel = report
@@ -120,7 +132,9 @@ pub(crate) async fn report(
         ));
     }
     let note = report.note.as_deref().map(str::trim).unwrap_or_default();
-    if heimdall_proto::report::check_report(note, &report.items).is_err()
+    // No larger than one of this server's own people may send.
+    if signed.body.len() > state.config.reports.max_bytes
+        || heimdall_proto::report::check_report(note, &report.items).is_err()
         || check_speakers(&report.items).is_err()
     {
         return Err(bad_request(

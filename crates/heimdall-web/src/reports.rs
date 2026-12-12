@@ -22,7 +22,7 @@ use heimdall_proto::{
 use heimdall_server::AppState;
 use heimdall_server::db::{KeptReport, TokenUse};
 use heimdall_server::report_words::{
-    NOT_PROOF, about_words, audit_line, count, groups, line, shown, when,
+    NOT_PROOF, about_words, audit_line, count, groups, line, plain, shown, when,
 };
 use heimdall_server::reports::did;
 use maud::{Markup, html};
@@ -116,12 +116,12 @@ async fn list_view(state: &AppState, s: &TokenUse, all: bool, f: Flash) -> Respo
             }
             @for group in groups(&reports) {
                 section class="card" {
-                    h2 { (about_words(group.about)) }
-                    p { (group.summary) }
+                    h2 { (plain(&about_words(group.about))) }
+                    p { (plain(&group.summary)) }
                     ul class="rows" {
                         @for kept in &group.reports {
                             li {
-                                a href={ "/admin/reports/" (kept.report.id) } { (line(kept, domain)) }
+                                a href={ "/admin/reports/" (kept.report.id) } { (plain(&line(kept, domain))) }
                             }
                         }
                     }
@@ -213,7 +213,7 @@ async fn show_view(state: &AppState, s: &TokenUse, id: &str, f: Flash, opened: b
             section class="card" {
                 h2 { "The report" }
                 @for line in &lines {
-                    p { (line) }
+                    p { (plain(line)) }
                 }
                 @if !recordings.is_empty() {
                     h3 { "Recordings" }
@@ -645,7 +645,7 @@ async fn account_view(state: &AppState, s: &TokenUse, name: &str, f: Flash) -> R
                 } @else {
                     ul {
                         @for entry in &earlier {
-                            li { (audit_line(entry)) }
+                            li { (plain(&audit_line(entry))) }
                         }
                     }
                 }

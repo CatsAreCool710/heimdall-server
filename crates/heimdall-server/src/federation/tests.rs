@@ -99,7 +99,11 @@ fn config(domain: &str, base: &str, peers: &[(&str, &str)]) -> Config {
 }
 
 async fn serve(domain: &'static str, place: Place, config: Config) -> Server {
-    let db = Db::open_in_memory().await.unwrap();
+    serve_db(domain, place, config, Db::open_in_memory().await.unwrap()).await
+}
+
+/// As [`serve`], with a database that has something in it already.
+async fn serve_db(domain: &'static str, place: Place, config: Config, db: Db) -> Server {
     let task = tokio::spawn({
         let (config, db) = (config.clone(), db.clone());
         async move {
@@ -1790,8 +1794,9 @@ async fn a_follower_is_held_to_its_limits_on_the_link() {
             heimdall_proto::address_key("Sam", NET),
             heimdall_proto::address_key("Ana", NET),
         );
-        let sam = org.db.remote_member(&sam, 0).await.unwrap();
-        sam > 0 && sam != org.db.remote_member(&ana, 0).await.unwrap()
+        let sam = org.db.remote_member(&sam, 0, || false).await.unwrap();
+        sam.is_some_and(|sam| sam > 0)
+            && sam != org.db.remote_member(&ana, 0, || false).await.unwrap()
     })
     .await;
 
@@ -2130,20 +2135,118 @@ async fn deliveries_are_numbered_anew_in_order_and_only_for_one_server() {
     let db = Db::open_in_memory().await.unwrap();
     let now = crate::history::now();
     let to = |domain: &str| [domain.to_string()];
+    let waiting = |domain: &'static str| {
+        let db = &db;
+        async move { db.waiting_deliveries(domain, 10).await.unwrap() }
+    };
     db.queue_delivery(&to(NET), "a", now, b"1").await.unwrap();
     db.queue_delivery(&to(COM), "a", now, b"2").await.unwrap();
     db.queue_delivery(&to(NET), "b", now, b"3").await.unwrap();
-    let theirs = db.waiting_deliveries(COM, 10).await.unwrap()[0].id;
-    assert_eq!(db.renumber_deliveries(NET, 1_000).await.unwrap(), 2);
-    let waiting = db.waiting_deliveries(NET, 10).await.unwrap();
-    let items: Vec<&[u8]> = waiting.iter().map(|w| w.item.as_slice()).collect();
-    assert_eq!(items, [b"1", b"3"]);
-    assert!(waiting[0].id > 1_000 && waiting[1].id > waiting[0].id);
+    db.queue_delivery(&to(NET), "b", now, b"4").await.unwrap();
+    let theirs = waiting(COM).await[0].id;
+    let first = waiting(NET).await;
+    // The first was handed over, and the follower has it: deleted.
+    // Nothing else is touched while it says no more than that.
+    db.sending_deliveries(NET, first[0].id).await.unwrap();
+    assert_eq!(
+        db.settle_deliveries(NET, first[0].id, None).await.unwrap(),
+        (1, 0)
+    );
+    // It says it has deliveries past the next, which it was never
+    // handed: that one did not arrive. It and everything after it are
+    // numbered anew, in the order they came, past what it has.
+    assert_eq!(
+        db.settle_deliveries(NET, first[1].id, None).await.unwrap(),
+        (0, 2)
+    );
+    let anew = waiting(NET).await;
+    let items: Vec<&[u8]> = anew.iter().map(|w| w.item.as_slice()).collect();
+    assert_eq!(items, [b"3", b"4"]);
+    assert!(anew[0].id > first[2].id && anew[1].id > anew[0].id);
+    // Far past: numbers start there.
+    assert_eq!(
+        db.settle_deliveries(NET, 1_000_000, None).await.unwrap(),
+        (0, 2)
+    );
+    let anew = waiting(NET).await;
+    assert!(anew[0].id > 1_000_000 && anew[1].id > anew[0].id);
+    // Handed over and not answered for, then answered for as past all
+    // of it with what was handed over before: numbered anew, not
+    // deleted.
+    db.sending_deliveries(NET, anew[1].id).await.unwrap();
+    assert_eq!(
+        db.settle_deliveries(NET, 2_000_000, Some(first[0].id))
+            .await
+            .unwrap(),
+        (0, 2)
+    );
+    assert_eq!(db.deliveries_sent(NET).await.unwrap(), first[0].id);
+    assert!(waiting(NET).await[0].id > 2_000_000);
     // Another server's wait under the numbers they had.
-    assert_eq!(db.waiting_deliveries(COM, 10).await.unwrap()[0].id, theirs);
+    assert_eq!(waiting(COM).await[0].id, theirs);
     // What comes after is numbered past all of it.
-    db.queue_delivery(&to(COM), "a", now, b"4").await.unwrap();
-    assert!(db.waiting_deliveries(COM, 10).await.unwrap()[1].id > waiting[1].id);
+    db.queue_delivery(&to(COM), "a", now, b"5").await.unwrap();
+    assert!(waiting(COM).await[1].id > waiting(NET).await[1].id);
+}
+
+#[tokio::test]
+async fn a_hub_put_back_from_a_copy_loses_nothing_that_waits_for_its_followers() {
+    // The hub's database was put back, and the numbers it gave before
+    // were ahead of its clock. Two servers follow a room there; each
+    // has deliveries numbered past the hub's, one further than the
+    // other. What waited for them when the hub starts again is under
+    // numbers they have passed.
+    let (org, net, com) = (place().await, place().await, place().await);
+    let org_config = config(ORG, &org.base, &[(NET, &net.base), (COM, &com.base)]);
+    let net_config = config(NET, &net.base, &[(ORG, &org.base)]);
+    let com_config = config(COM, &com.base, &[(ORG, &org.base)]);
+    let net = serve(NET, net, net_config).await;
+    let com = serve(COM, com, com_config).await;
+    let room = RoomKey::random().id();
+    let at = crate::history::now();
+    let floor = super::host::delivery_floor();
+    let (net_has, com_has) = (floor + 20_000_000, floor + 10_000_000);
+    for (server, has) in [(&net, net_has), (&com, com_has)] {
+        server.db.opened_hub_room(&room, ORG, at).await.unwrap();
+        server.db.set_delivered_through(ORG, has).await.unwrap();
+    }
+    let message = |seq: u64, data: &[u8]| {
+        serde_json::to_vec(&DeliveryItem::Message {
+            seq,
+            data: data.to_vec(),
+        })
+        .unwrap()
+    };
+    let db = Db::open_in_memory().await.unwrap();
+    db.number_deliveries_from(floor).await.unwrap();
+    let both = [NET.to_string(), COM.to_string()];
+    db.queue_delivery(&both, &room, at, &message(1, b"one"))
+        .await
+        .unwrap();
+    // The numbers were since raised past what the first follower has,
+    // as they are when that one is found to be ahead, and more came for
+    // the second: under a number it has not passed, behind one it has.
+    db.number_deliveries_from(net_has + 1).await.unwrap();
+    db.queue_delivery(&[COM.to_string()], &room, at, &message(2, b"two"))
+        .await
+        .unwrap();
+    let org = serve_db(ORG, org, org_config, db).await;
+
+    // Each gets everything, in order, and the hub knows it.
+    let key = crate::db::hub_key(&room, ORG);
+    eventually("both followers have what waited", || async {
+        net.db.hub_items(&room, ORG).await.unwrap() == 1
+            && com.db.hub_items(&room, ORG).await.unwrap() == 2
+    })
+    .await;
+    let one = com.db.seq_of_hub_item(&key, 1).await.unwrap().unwrap();
+    let two = com.db.seq_of_hub_item(&key, 2).await.unwrap().unwrap();
+    assert!(one < two, "kept out of order: {one} and {two}");
+    eventually("the hub knows it arrived", || async {
+        org.db.deliveries_waiting(NET).await.unwrap().0 == 0
+            && org.db.deliveries_waiting(COM).await.unwrap().0 == 0
+    })
+    .await;
 }
 
 /// A server says someone talks in a room: only the server that hosts a
@@ -2730,17 +2833,27 @@ async fn a_follower_is_held_to_the_floor_and_the_frame_rate() {
     // The hub kept the turn, and sends it to the follower as a
     // delivery: it shows what the hub took. Nothing of the turn's audio
     // came back down the talker's own link (`heard` would have ended).
-    let frames = hears(&mut hostile, |frame| match frame {
-        LinkFrame::Deliver { deliveries } => deliveries.into_iter().find_map(|d| match d.item {
+    // Before its first batch the hub asks which deliveries the follower
+    // has, with an empty one, and sends nothing until it is answered.
+    let frames = loop {
+        let Some(LinkFrame::Deliver { deliveries }) = heard(&mut hostile).await else {
+            continue;
+        };
+        if deliveries.is_empty() {
+            say(&mut hostile, &LinkFrame::Delivered { through: 0 }).await;
+            continue;
+        }
+        let turn = deliveries.into_iter().find_map(|d| match d.item {
             DeliveryItem::Turn { frames, note, .. } => {
                 assert_eq!(note, b"sam's note");
                 Some(frames)
             }
             _ => None,
-        }),
-        _ => None,
-    })
-    .await;
+        });
+        if let Some(frames) = turn {
+            break frames;
+        }
+    };
     assert_eq!(frames[..5], vec![vec![1u8; 20]; 5]);
     assert!(frames.iter().all(|f| f != &vec![9u8; 20]));
     assert!(
@@ -2895,4 +3008,557 @@ async fn a_server_without_quic_gives_no_ticket_and_names_no_port() {
         dialed.err().map(|e| e.to_string()).as_deref(),
         Some("it takes no QUIC")
     );
+}
+
+#[tokio::test]
+async fn a_server_over_its_limit_leaves_no_nonces_behind() {
+    // One request a second, ten at once.
+    let (org, net) = two(|_, section| section.limits.requests_per_second = 1).await;
+    let net_fed = net.federation().await;
+    let signer = keys::load(&org.db, &org.config.federation, crate::history::now())
+        .await
+        .unwrap()
+        .signer;
+    let url = url::Url::parse(&format!("{}/s2s/1/ping", net.base)).unwrap();
+    let authority = url.authority().to_string();
+    let body = ping_body();
+    let mut taken = 0;
+    let mut refused = 0;
+    for _ in 0..40 {
+        let mut headers = sign::sign(&signer, ORG, &url, &body, &Signing::now())
+            .await
+            .unwrap();
+        headers.insert(http::header::HOST, authority.parse().unwrap());
+        let received = sign::Received {
+            method: &http::Method::POST,
+            target: "/s2s/1/ping",
+            headers: &headers,
+            body: &body,
+        };
+        match net_fed.accept(&received).await {
+            Ok(_) => taken += 1,
+            Err(refused_now) => {
+                assert_eq!(refused_now.status, StatusCode::TOO_MANY_REQUESTS);
+                refused += 1;
+            }
+        }
+    }
+    assert!(refused > 0, "the limit never held");
+    // Only what was let in is remembered.
+    assert_eq!(net_fed.nonces.lock().len(), taken);
+}
+
+/// Opens `room` at ORG for the account `account` of NET, as connection
+/// `conn` of `link`.
+async fn open_as(link: &mut Link, conn: u64, account: &str, key: &RoomKey) {
+    let challenge = vec![7u8; 32];
+    say(
+        link,
+        &LinkFrame::Conn {
+            conn,
+            account: account.into(),
+            challenge: challenge.clone(),
+            hidden: false,
+        },
+    )
+    .await;
+    let at = clock();
+    say(
+        link,
+        &LinkFrame::Request {
+            conn,
+            request: RoomRequest::Open {
+                room: key.id(),
+                hub: Some(ORG.into()),
+                at: Some(at),
+                auth_key: key.auth_key(),
+                proof: key.prove_remote(&challenge, ORG, account, at),
+                watch: None,
+            },
+        },
+    )
+    .await;
+    event_for(link, conn, |event| {
+        matches!(event, RoomEvent::Opened { .. }).then_some(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_server_has_one_link_and_a_block_reaches_it() {
+    let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
+    let key = RoomKey::random();
+    let sam = heimdall_proto::address_key("Sam", NET);
+    let kim = heimdall_proto::address_key("Kim", NET);
+    // A hostile server opens a link, puts a device in a room, and opens
+    // a second link: the first is closed, and its device is out of the
+    // room, so nothing of the room goes to a link no block would close.
+    let mut first = link(&net, ORG).await;
+    open_as(&mut first, 1, &sam, &key).await;
+    let mut second = link(&net, ORG).await;
+    while heard(&mut first).await.is_some() {}
+    open_as(&mut second, 1, &kim, &key).await;
+
+    // Blocked while its link says nothing but answers to pings: the
+    // link is closed all the same.
+    org.db.set_federation_policy(NET, true).await.unwrap();
+    while heard(&mut second).await.is_some() {}
+    let again = net.federation().await.open_link(ORG).await;
+    assert!(matches!(again, Err(SendError::Refused { status: 403, .. })));
+}
+
+#[tokio::test]
+async fn an_account_cut_off_while_connected_leaves_its_rooms() {
+    let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
+    let key = RoomKey::random();
+    let sam = heimdall_proto::address_key("Sam", NET);
+    let kim = heimdall_proto::address_key("Kim", NET);
+    let mut follower = link(&net, ORG).await;
+    open_as(&mut follower, 1, &sam, &key).await;
+    open_as(&mut follower, 2, &kim, &key).await;
+    assert!(
+        org.db
+            .set_federation_account_blocked(&sam, true)
+            .await
+            .unwrap()
+    );
+    // The link keeps talking while the lists are read again: whenever
+    // it is looked at, the account is put out once the new lists are in
+    // place, and never missed.
+    let mut told = false;
+    for _ in 0..200 {
+        say(&mut follower, &LinkFrame::Gone { conn: 99 }).await;
+        let next = tokio::time::timeout(Duration::from_millis(25), async {
+            use futures_util::StreamExt;
+            follower.next().await
+        })
+        .await;
+        if let Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text)))) = next
+            && let Ok(LinkFrame::Events {
+                to,
+                event: RoomEvent::Error { message, .. },
+            }) = serde_json::from_str::<LinkFrame>(text.as_str())
+            && to == vec![1]
+        {
+            assert_eq!(message, format!("{ORG} has blocked your account."));
+            told = true;
+            break;
+        }
+    }
+    assert!(told, "the account stayed connected");
+}
+
+#[tokio::test]
+async fn a_server_cannot_fill_the_database_with_accounts_it_makes_up() {
+    let (org, net) = two(|_, section| {
+        section.limits.new_peer_percent = 100;
+        section.limits.link_connections = super::LEAST_NEW_ACCOUNTS + 20;
+    })
+    .await;
+    let mut hostile = link(&net, ORG).await;
+    let most = org.config.federation.limits.link_connections;
+    let intro = |n: u32| LinkFrame::Conn {
+        conn: 1,
+        account: heimdall_proto::address_key(&format!("made-up-{n}"), NET),
+        challenge: vec![7u8; 32],
+        hidden: false,
+    };
+    // One name after another on one connection: as many as it may bring
+    // in an hour are written down, and no more.
+    for n in 0..most + 50 {
+        say(&mut hostile, &intro(n)).await;
+    }
+    assert_eq!(
+        error(event(&mut hostile, 1).await),
+        "Too many new people from your server joined there in the last hour. Try again later."
+    );
+    let kept = |n: u32| {
+        let db = org.db.clone();
+        async move {
+            let address = heimdall_proto::address_key(&format!("made-up-{n}"), NET);
+            db.remote_member(&address, 0, || false).await.unwrap()
+        }
+    };
+    assert!(kept(most - 1).await.is_some());
+    for n in most..most + 50 {
+        assert_eq!(kept(n).await, None, "made-up-{n} was written down");
+    }
+    // One it has seen before is still let in.
+    say(&mut hostile, &intro(0)).await;
+    say(
+        &mut hostile,
+        &LinkFrame::Request {
+            conn: 1,
+            request: RoomRequest::Fetch {
+                room: RoomKey::random().id(),
+                from_epoch: None,
+            },
+        },
+    )
+    .await;
+    let next = event_for(&mut hostile, 1, |event| match event {
+        RoomEvent::Error { message, .. } if message.starts_with("Too many new") => None,
+        other => Some(other),
+    })
+    .await;
+    assert!(
+        !matches!(&next, RoomEvent::Error { message, .. } if message == "Open the conversation again."),
+        "an account seen before was refused: {next:?}"
+    );
+}
+
+#[tokio::test]
+async fn padding_what_is_always_taken_does_not_get_past_the_links_limit() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    // One kilobyte a second, ten seconds' worth at once.
+    let (_org, net) = two(|_, section| {
+        section.limits.new_peer_percent = 100;
+        section.limits.link_kilobytes_per_second = 1;
+    })
+    .await;
+    let mut hostile = link(&net, ORG).await;
+    // A frame that says a device went is taken whatever the limit says.
+    // Padded with what is not read, it still counts, and a server that
+    // keeps at it loses its link.
+    let padded = format!(
+        r#"{{"type":"gone","conn":1,"padding":"{}"}}"#,
+        "x".repeat(8000)
+    );
+    assert!(serde_json::from_str::<LinkFrame>(&padded).is_ok());
+    for _ in 0..super::host::LINK_STRIKES + 100 {
+        if hostile
+            .send(Message::Text(padded.clone().into()))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    while heard(&mut hostile).await.is_some() {}
+    assert!(matches!(
+        net.federation().await.open_link(ORG).await,
+        Err(SendError::Busy { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_hubs_number_that_comes_round_keeps_the_new_item_and_spares_the_old() {
+    let db = Db::open_in_memory().await.unwrap();
+    let key = crate::db::hub_key("room", ORG);
+    let at = crate::history::now();
+    let old = db.store_hub_text(&key, 5, at, b"old").await.unwrap();
+    assert!(old.is_some());
+    // The same item again is the one already kept.
+    assert_eq!(db.store_hub_text(&key, 5, at, b"old").await.unwrap(), old);
+    // The hub's database was put back, and it numbers a new message as
+    // it numbered an older one. The new one is kept, under that number;
+    // the old one stays, and no longer answers to it, so that deleting
+    // the new one at the hub leaves the old one alone.
+    let new = db.store_hub_text(&key, 5, at, b"new").await.unwrap();
+    assert!(new.is_some() && new != old, "{new:?} and {old:?}");
+    assert_eq!(db.seq_of_hub_item(&key, 5).await.unwrap(), new);
+    assert_eq!(db.hub_seq_of(&key, old.unwrap()).await.unwrap(), None);
+    assert_eq!(db.hub_seq_of(&key, new.unwrap()).await.unwrap(), Some(5));
+
+    // The same for a voice message, told apart by its sealed talk note.
+    let frames = vec![vec![1u8; 20]; 3];
+    let turn = |note: &'static [u8]| crate::db::NewTurn {
+        room: &key,
+        owner: None,
+        at,
+        note,
+        frames: &frames,
+        epoch: 1,
+        millis: 60,
+    };
+    let first = db.store_hub_turn(6, turn(b"first")).await.unwrap();
+    assert!(first.is_some());
+    assert!(
+        db.store_hub_turn(6, turn(b"first"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let second = db.store_hub_turn(6, turn(b"second")).await.unwrap();
+    assert!(
+        second.is_some(),
+        "a new voice message was taken for an old one"
+    );
+    assert_eq!(
+        db.seq_of_hub_item(&key, 6).await.unwrap(),
+        second.map(|turn| turn.seq)
+    );
+}
+
+#[tokio::test]
+async fn an_account_whose_history_setting_a_room_goes_by_is_not_forgotten() {
+    let db = Db::open_in_memory().await.unwrap();
+    let kim = heimdall_proto::address_key("Kim", NET);
+    let ana = heimdall_proto::address_key("Ana", NET);
+    let long_ago = 1_000;
+    let kim_id = db
+        .remote_member(&kim, long_ago, || true)
+        .await
+        .unwrap()
+        .unwrap();
+    let ana_id = db
+        .remote_member(&ana, long_ago, || true)
+        .await
+        .unwrap()
+        .unwrap();
+    // Kim chose how long a conversation is kept; Ana only opened a
+    // channel.
+    let short = heimdall_proto::Retention {
+        text_days: 1,
+        ..heimdall_proto::Retention::default()
+    };
+    db.set_room_retention("room", -kim_id, short).await.unwrap();
+    db.note_member("channel", -ana_id).await.unwrap();
+    db.tidy_followers(long_ago + 1).await.unwrap();
+    // Ana is forgotten, with her place among the channel's members.
+    assert_eq!(db.remote_member(&ana, 0, || false).await.unwrap(), None);
+    assert_eq!(
+        db.member_status("channel", -ana_id).await.unwrap(),
+        (0, false)
+    );
+    // Kim keeps her number, so the setting is still hers to change, and
+    // the room still goes by it.
+    assert_eq!(
+        db.remote_member(&kim, 0, || false).await.unwrap(),
+        Some(kim_id)
+    );
+    assert_eq!(
+        db.room_retention("room")
+            .await
+            .unwrap()
+            .map(|r| r.text_days),
+        Some(1)
+    );
+}
+
+#[tokio::test]
+async fn a_report_passed_on_names_items_by_the_numbers_of_the_server_it_goes_to() {
+    use heimdall_proto::{ReportAbout, ReportCategory, ReportedItem, ReportedKind};
+    let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
+    account(&org, "Sam", 1).await;
+    // A conversation ORG hosts, which NET follows for its people. NET
+    // keeps what ORG numbered 41 under a number of its own.
+    let room = RoomKey::random().id();
+    let at = crate::history::now();
+    net.db.opened_hub_room(&room, ORG, at).await.unwrap();
+    let key = crate::db::hub_key(&room, ORG);
+    for filler in [b"a", b"b", b"c"] {
+        net.db.store_hub_text(&key, 0, at, filler).await.unwrap();
+    }
+    let own = net
+        .db
+        .store_hub_text(&key, 41, at, b"sealed")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(own, 41);
+    let said = |seq: u64, text: &str| ReportedItem {
+        seq: Some(seq),
+        from: format!("sam@{ORG}"),
+        at: at - 5,
+        kind: ReportedKind::Text { text: text.into() },
+    };
+    // The reporter's device names items by its own server's numbers:
+    // one NET keeps, and one it has no hub number for.
+    let items = [said(own, "the words"), said(own + 1000, "more words")];
+    let id = uuid::Uuid::now_v7().as_hyphenated().to_string();
+    let about = ReportAbout::Person {
+        address: format!("sam@{ORG}"),
+    };
+    assert!(
+        net.db
+            .add_report(&crate::db::NewReportRow {
+                id: &id,
+                reporter: None,
+                from: &format!("kim@{NET}"),
+                about: &about,
+                category: ReportCategory::Harassment,
+                note: "",
+                items: &items,
+                room: Some(&room),
+                channel: None,
+                hub: Some(ORG),
+                forward: true,
+                forward_with_name: false,
+                forward_note: false,
+                forwarded_by: None,
+                origin_id: None,
+                at,
+            })
+            .await
+            .unwrap()
+    );
+    let passed = net
+        .federation()
+        .await
+        .forward_report(&id, "operator")
+        .await
+        .unwrap();
+    assert!(passed.is_ok(), "{passed:?}");
+    // ORG's staff read ORG's own number for the item, and none for the
+    // one NET could not name: never NET's number, which names another
+    // item at ORG, or none.
+    let kept = org.db.reports(false).await.unwrap();
+    assert_eq!(kept.len(), 1);
+    let seqs: Vec<Option<u64>> = kept[0].report.items.iter().map(|i| i.seq).collect();
+    assert_eq!(seqs, [Some(41), None]);
+}
+
+#[tokio::test]
+async fn a_report_from_another_server_is_no_larger_than_one_made_here() {
+    use heimdall_proto::federation::ForwardedReport;
+    use heimdall_proto::{ReportAbout, ReportCategory, ReportedItem, ReportedKind};
+    let (org, net) = (place().await, place().await);
+    let org_config = config(ORG, &org.base, &[(NET, &net.base)]);
+    let mut net_config = config(NET, &net.base, &[(ORG, &org.base)]);
+    // The operator of NET takes reports of 20,000 bytes at most.
+    net_config.reports.max_bytes = 20_000;
+    net_config.federation.limits.new_peer_percent = 100;
+    let (org, net) = (
+        serve(ORG, org, org_config).await,
+        serve(NET, net, net_config).await,
+    );
+    account(&net, "Sam", 1).await;
+    let report = |recording: usize| {
+        let mut audio = b"OggS".to_vec();
+        audio.resize(recording, 0);
+        ForwardedReport {
+            id: uuid::Uuid::now_v7().as_hyphenated().to_string(),
+            about: ReportAbout::Person {
+                address: format!("sam@{NET}"),
+            },
+            from: None,
+            room: None,
+            channel: None,
+            category: ReportCategory::Harassment,
+            note: None,
+            items: vec![ReportedItem {
+                seq: None,
+                from: format!("sam@{NET}"),
+                at: crate::history::now() - 80,
+                kind: ReportedKind::Voice {
+                    millis: 3000,
+                    audio: Some(audio),
+                    kept_audio: 0,
+                },
+            }],
+            at: crate::history::now() - 60,
+        }
+    };
+    // Well within what the protocol allows, and more than this server
+    // takes from its own people: refused.
+    let (status, reason) = signed_post(&org, &net, "/report", &report(40_000)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reason}");
+    assert!(net.db.reports(false).await.unwrap().is_empty());
+    let (status, _) = signed_post(&org, &net, "/report", &report(4_000)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(net.db.reports(false).await.unwrap().len(), 1);
+}
+
+/// A voice link is one more way in. A server that is blocked while its
+/// voice link is open loses it, and is given no ticket for another.
+#[tokio::test]
+async fn blocking_a_server_closes_its_voice_link_and_gives_it_no_other() {
+    let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
+    let voice = voice_link(&net, ORG).await;
+    assert!(voice.conn.close_reason().is_none());
+
+    org.db.set_federation_policy(NET, true).await.unwrap();
+    assert_eq!(
+        voice_closed(&voice).await,
+        "this server no longer talks to yours"
+    );
+    let again = super::voice::dial(&*net.federation().await, ORG).await;
+    assert!(again.is_err(), "a blocked server got another voice link");
+}
+
+/// Each server's queue has its own limit. Any number of servers can
+/// follow a public channel and then not answer, and each gets a copy of
+/// what the channel keeps, so the queues are held to a total as well:
+/// past it, the server most waits for loses its oldest.
+#[tokio::test]
+async fn many_servers_together_cannot_fill_the_disk_with_what_waits_for_them() {
+    const KB: usize = 1024;
+    let (org, _net) = two(|_, section| section.limits.queue_total_megabytes = 1).await;
+    let federation = org.federation().await;
+    let now = crate::history::now();
+    let queue = |domain: &'static str, at: i64, size: usize| {
+        let db = &org.db;
+        async move {
+            db.queue_delivery(&[domain.to_string()], "room", at, &vec![b'x'; size])
+                .await
+                .unwrap()
+        }
+    };
+    let waits = |domain: &'static str| {
+        let db = &org.db;
+        async move {
+            let waiting = db.waiting_deliveries(domain, 100).await.unwrap();
+            let gaps = waiting
+                .iter()
+                .filter(|w| {
+                    matches!(
+                        serde_json::from_slice::<DeliveryItem>(&w.item),
+                        Ok(DeliveryItem::Gap { .. })
+                    )
+                })
+                .count();
+            (waiting.len() - gaps, gaps)
+        }
+    };
+
+    // Under the total, nothing is dropped, however it is shared out.
+    for n in 0..3 {
+        queue(NET, now - 30 + n, 300 * KB).await;
+    }
+    assert!(federation.hold_queues().await.unwrap().is_empty());
+    assert_eq!(waits(NET).await, (3, 0));
+
+    // Another server's queue takes the total past a megabyte. The one
+    // most waits for loses its oldest, and is left a note of the gap.
+    // The other, with little waiting, loses nothing.
+    queue(COM, now - 20, 200 * KB).await;
+    assert_eq!(
+        federation.hold_queues().await.unwrap(),
+        [(NET.to_string(), 1)]
+    );
+    assert_eq!(waits(NET).await, (2, 1));
+    assert_eq!(waits(COM).await, (1, 0));
+
+    // Whoever has the most waiting pays, not whoever was there first.
+    for n in 0..3 {
+        queue(COM, now - 10 + n, 300 * KB).await;
+    }
+    assert_eq!(
+        federation.hold_queues().await.unwrap(),
+        [(COM.to_string(), 3)]
+    );
+    assert_eq!(waits(NET).await, (2, 1));
+    assert_eq!(waits(COM).await, (1, 1));
+    let sizes = org.db.queue_sizes().await.unwrap();
+    let total: u64 = sizes.iter().map(|(_, bytes)| bytes).sum();
+    assert!(total <= 1024 * 1024, "{sizes:?}");
+
+    // A hundred servers that each hold a little are held to it too:
+    // none is under its own limit's way, and all of them lose.
+    let many: Vec<String> = (0..100)
+        .map(|n| format!("s{n}.example.heimdall.test"))
+        .collect();
+    org.db
+        .queue_delivery(&many, "room", now, &vec![b'x'; 50 * KB])
+        .await
+        .unwrap();
+    let lost = federation.hold_queues().await.unwrap();
+    assert!(!lost.is_empty());
+    let sizes = org.db.queue_sizes().await.unwrap();
+    let total: u64 = sizes.iter().map(|(_, bytes)| bytes).sum();
+    assert!(total <= 1024 * 1024, "{total}");
+    // And once it fits, nothing more goes.
+    assert!(federation.hold_queues().await.unwrap().is_empty());
 }

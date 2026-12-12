@@ -228,7 +228,8 @@ section can be left out.
   an hour and a day. An account made in the last day may send 1 a day,
   whatever these say.
 - `max_bytes` (`1000000` to start with, from 10,000 to 1,000,000): the
-  largest report the server takes, in bytes, recordings included.
+  largest report the server takes, in bytes, recordings included. It
+  holds for a report that another server passes on too.
 
 The server reads these when it starts.
 
@@ -448,7 +449,11 @@ conversations for your people may send to yours. In the file
 - `link_connections` (`2000` to start with, from 1 to 1,000,000): the
   devices of one server's people that may have conversations open on
   your server at the same time. Past that, the device is told "Too many
-  people from your server are connected there."
+  people from your server are connected there." It is also how many
+  accounts your server had not seen before one server may bring in an
+  hour, counted as 100 when it is set lower. Past that, the device is told "Too
+  many new people from your server joined there in the last hour. Try
+  again later.", and nothing is kept of the account.
 - `reports_per_hour` (`20` to start with, from 1 to 100,000): the
   reports the admins of one server may pass on to yours an hour.
   Past that, your server answers with status 429 and the seconds to
@@ -457,10 +462,20 @@ conversations for your people may send to yours. In the file
   megabytes of encrypted messages your server holds for one server that
   it cannot reach. Past that, it drops the oldest, and that server's
   people are told that messages may be missing.
+- `queue_total_megabytes` (`1024` to start with, from 1 to 1,000,000):
+  the megabytes of encrypted messages your server holds for all other
+  servers together. Each server that follows a conversation gets its
+  own copy of what the conversation keeps, and any number of servers
+  can follow a public channel and then stop answering. Past the total,
+  the server most is held for loses its oldest, and its people are told
+  that messages may be missing. A server that takes what it is sent has
+  next to nothing held, and loses nothing. The log has "too much is
+  held for other servers together: dropped the oldest items held for
+  the one most is held for", with that server's domain as `peer`.
 - `new_peer_percent` (`25` to start with, from 1 to 100): the share of
   each limit, in percent, that a server gets during the first day your
-  server has to do with it. It does not apply to `queue_megabytes`, or
-  to the three `hub_` limits below.
+  server has to do with it. It does not apply to `queue_megabytes`,
+  to `queue_total_megabytes`, or to the three `hub_` limits below.
 
 The next three limit a server that hosts conversations your people are
 in. Your server opens a link to it, and that server sends what happens

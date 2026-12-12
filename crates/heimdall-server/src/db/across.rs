@@ -29,16 +29,35 @@ impl Db {
     // --- a room this server hosts -------------------------------------------
 
     /// The number of the account `address` on another server, made the
-    /// first time it is seen. Always above zero: callers negate it.
-    pub async fn remote_member(&self, address: &str, now: i64) -> anyhow::Result<i64> {
-        Ok(sqlx::query_scalar(
-            "INSERT INTO remote_members (address, seen_at) VALUES (?1, ?2)
-             ON CONFLICT (address) DO UPDATE SET seen_at = excluded.seen_at RETURNING id",
+    /// first time it is seen. Always above zero: callers negate it. An
+    /// account not seen before is given a number only if `may_be_new`
+    /// says so, which is asked for no other; none otherwise.
+    pub async fn remote_member(
+        &self,
+        address: &str,
+        now: i64,
+        may_be_new: impl FnOnce() -> bool,
+    ) -> anyhow::Result<Option<i64>> {
+        let known: Option<i64> = sqlx::query_scalar(
+            "UPDATE remote_members SET seen_at = ?2 WHERE address = ?1 RETURNING id",
         )
         .bind(address)
         .bind(now)
-        .fetch_one(&self.pool)
-        .await?)
+        .fetch_optional(&self.pool)
+        .await?;
+        if known.is_some() || !may_be_new() {
+            return Ok(known);
+        }
+        Ok(Some(
+            sqlx::query_scalar(
+                "INSERT INTO remote_members (address, seen_at) VALUES (?1, ?2)
+                 ON CONFLICT (address) DO UPDATE SET seen_at = excluded.seen_at RETURNING id",
+            )
+            .bind(address)
+            .bind(now)
+            .fetch_one(&self.pool)
+            .await?,
+        ))
     }
 
     /// Someone on `domain` opened `room`: what it keeps goes there too.
@@ -86,7 +105,22 @@ impl Db {
             .bind(before)
             .execute(&self.pool)
             .await?;
-        sqlx::query("DELETE FROM remote_members WHERE seen_at < ?")
+        // An account whose history setting a room still goes by keeps
+        // its number: forgotten, it would get another when it is back,
+        // and the setting left under the old one would hold the room
+        // to it for good, with nobody able to change it. Dropping the
+        // setting instead would keep the room's history longer than
+        // that person chose.
+        let forgotten = "seen_at < ?1
+             AND NOT EXISTS (SELECT 1 FROM room_retention WHERE user_id = -remote_members.id)";
+        sqlx::query(&format!(
+            "DELETE FROM channel_members WHERE user_id < 0 AND -user_id IN
+             (SELECT id FROM remote_members WHERE {forgotten})"
+        ))
+        .bind(before)
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(&format!("DELETE FROM remote_members WHERE {forgotten}"))
             .bind(before)
             .execute(&self.pool)
             .await?;
@@ -315,37 +349,126 @@ impl Db {
         .unwrap_or(0) as u64)
     }
 
-    /// `domain` has taken deliveries up to `through`, which is past
-    /// what this server sent it: this server's numbers fell below that
-    /// server's, and it drops what comes under them. Numbers what waits
-    /// for it anew, past `through` and in the same order, and numbers
-    /// everything after from there. Returns how many items that was.
-    pub async fn renumber_deliveries(&self, domain: &str, through: u64) -> anyhow::Result<u64> {
-        let through = i64::try_from(through).unwrap_or(i64::MAX - 1);
-        let mut tx = self.pool.begin().await?;
+    /// The highest delivery handed to `domain`: it may have anything
+    /// up to there, and has nothing past it that this server knows of.
+    pub async fn deliveries_sent(&self, domain: &str) -> anyhow::Result<u64> {
+        Ok(
+            sqlx::query_scalar::<_, i64>("SELECT sent FROM federation_sent WHERE domain = ?")
+                .bind(domain)
+                .fetch_optional(&self.pool)
+                .await?
+                .unwrap_or(0) as u64,
+        )
+    }
+
+    /// Deliveries up to `sent` are about to be handed to `domain`.
+    /// Written down before they go, so that one that arrives and is not
+    /// answered for still counts as handed over.
+    pub async fn sending_deliveries(&self, domain: &str, sent: u64) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO federation_sent (domain, sent) VALUES (?1, ?2)
+             ON CONFLICT (domain) DO UPDATE SET sent = MAX(sent, excluded.sent)",
+        )
+        .bind(domain)
+        .bind(i64::try_from(sent).unwrap_or(i64::MAX))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// `domain` says it has deliveries up to `has`. `sent` is the
+    /// highest that was handed to it before whatever it now answers
+    /// for, or none to go by what is written down.
+    ///
+    /// What was handed to it up to `has` arrived and is deleted. What
+    /// waits under a number up to `has` and was never handed to it did
+    /// not arrive: that server passed the number under another
+    /// delivery, from before this server's database was put back, and
+    /// drops what comes under it. So everything not yet handed to it is
+    /// numbered anew, past `has` and in the same order, and numbers from
+    /// then on start there. Returns how many were deleted and how many
+    /// numbered anew.
+    pub async fn settle_deliveries(
+        &self,
+        domain: &str,
+        has: u64,
+        sent: Option<u64>,
+    ) -> anyhow::Result<(u64, u64)> {
+        let has = i64::try_from(has).unwrap_or(i64::MAX - 1);
+        let mut tx = self.begin_write().await?;
+        let sent = match sent {
+            Some(sent) => {
+                let sent = i64::try_from(sent).unwrap_or(i64::MAX - 1);
+                sqlx::query(
+                    "INSERT INTO federation_sent (domain, sent) VALUES (?1, ?2)
+                     ON CONFLICT (domain) DO UPDATE SET sent = excluded.sent",
+                )
+                .bind(domain)
+                .bind(sent)
+                .execute(&mut *tx)
+                .await?;
+                sent
+            }
+            None => {
+                sqlx::query_scalar::<_, i64>("SELECT sent FROM federation_sent WHERE domain = ?")
+                    .bind(domain)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .unwrap_or(0)
+            }
+        };
+        let deleted = sqlx::query("DELETE FROM federation_outbox WHERE domain = ? AND id <= ?")
+            .bind(domain)
+            .bind(has.min(sent))
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        let passed: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM federation_outbox
+              WHERE domain = ?1 AND id > ?2 AND id <= ?3)",
+        )
+        .bind(domain)
+        .bind(sent)
+        .bind(has)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !passed {
+            tx.commit().await?;
+            return Ok((deleted, 0));
+        }
         sqlx::query(
             "UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'federation_outbox'",
         )
-        .bind(through)
+        .bind(has)
         .execute(&mut *tx)
+        .await?;
+        // Everything not handed over, and not only what it passed: what
+        // came later stays later.
+        let last: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(id), 0) FROM federation_outbox WHERE domain = ?",
+        )
+        .bind(domain)
+        .fetch_one(&mut *tx)
         .await?;
         let moved = sqlx::query(
             "INSERT INTO federation_outbox (domain, room, at, gap, item)
              SELECT domain, room, at, gap, item FROM federation_outbox
-             WHERE domain = ?1 AND id <= ?2 ORDER BY id",
+             WHERE domain = ?1 AND id > ?2 AND id <= ?3 ORDER BY id",
         )
         .bind(domain)
-        .bind(through)
+        .bind(sent)
+        .bind(last)
         .execute(&mut *tx)
         .await?
         .rows_affected();
-        sqlx::query("DELETE FROM federation_outbox WHERE domain = ? AND id <= ?")
+        sqlx::query("DELETE FROM federation_outbox WHERE domain = ? AND id > ? AND id <= ?")
             .bind(domain)
-            .bind(through)
+            .bind(sent)
+            .bind(last)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        Ok(moved)
+        Ok((deleted, moved))
     }
 
     /// `domain` has everything up to and including delivery `through`.
@@ -367,6 +490,19 @@ impl Db {
         .fetch_one(&self.pool)
         .await?;
         Ok((row.get::<i64, _>(0) as u64, row.get::<i64, _>(1) as u64))
+    }
+
+    /// The bytes of sealed items that wait for each server, without
+    /// the notes of gaps.
+    pub async fn queue_sizes(&self) -> anyhow::Result<Vec<(String, u64)>> {
+        Ok(sqlx::query(
+            "SELECT domain, SUM(LENGTH(item)) FROM federation_outbox WHERE gap = 0 GROUP BY domain",
+        )
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(|r| (r.get(0), r.get::<i64, _>(1) as u64))
+        .collect())
     }
 
     /// The servers something waits for.
@@ -455,7 +591,7 @@ impl Db {
     /// Forgets everything about `domain` as a follower: an operator
     /// blocked it.
     pub async fn drop_follower(&self, domain: &str) -> anyhow::Result<()> {
-        for table in ["room_followers", "federation_outbox"] {
+        for table in ["room_followers", "federation_outbox", "federation_sent"] {
             sqlx::query(&format!("DELETE FROM {table} WHERE domain = ?"))
                 .bind(domain)
                 .execute(&self.pool)
@@ -586,7 +722,7 @@ impl Db {
         at: i64,
         data: &[u8],
     ) -> anyhow::Result<Option<u64>> {
-        if let Some(seq) = self.seq_of_hub_item(key, hub_seq).await? {
+        if let Some(seq) = self.kept_hub_item(key, hub_seq, data).await? {
             return Ok(Some(seq));
         }
         let Some(seq) = self.store_text(key, None, at, data).await? else {
@@ -609,7 +745,11 @@ impl Db {
         hub_seq: u64,
         turn: super::NewTurn<'_>,
     ) -> anyhow::Result<Option<heimdall_proto::TurnInfo>> {
-        if self.seq_of_hub_item(turn.room, hub_seq).await?.is_some() {
+        if self
+            .kept_hub_item(turn.room, hub_seq, turn.note)
+            .await?
+            .is_some()
+        {
             return Ok(None);
         }
         let key = turn.room;
@@ -656,6 +796,40 @@ impl Db {
         .execute(&self.pool)
         .await?;
         Ok(done.rows_affected() > 0)
+    }
+
+    /// This server's number for the item the hub numbered `hub_seq`, if
+    /// it is the one whose sealed data (a message, or a turn's talk
+    /// note) is `data`: the hub sent it before. Another item under that
+    /// number means the hub's numbers came round, as they do when its
+    /// database was put back from a copy: the hub no longer has the
+    /// older item, which loses the number here, so that the new one can
+    /// be kept under it and a deletion of the new one never reaches the
+    /// old.
+    async fn kept_hub_item(
+        &self,
+        key: &str,
+        hub_seq: u64,
+        data: &[u8],
+    ) -> anyhow::Result<Option<u64>> {
+        let kept = sqlx::query("SELECT seq, data FROM room_items WHERE room = ? AND hub_seq = ?")
+            .bind(key)
+            .bind(hub_seq as i64)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(kept) = kept else {
+            return Ok(None);
+        };
+        let seq: i64 = kept.get(0);
+        if kept.get::<Vec<u8>, _>(1) == data {
+            return Ok(Some(seq as u64));
+        }
+        sqlx::query("UPDATE room_items SET hub_seq = NULL WHERE room = ? AND seq = ?")
+            .bind(key)
+            .bind(seq)
+            .execute(&self.pool)
+            .await?;
+        Ok(None)
     }
 
     /// This server's number for the item the hub numbered `hub_seq`.
