@@ -1856,31 +1856,6 @@ async fn a_follower_is_held_to_the_floor_and_the_frame_rate() {
 
     // Audio before anyone has the floor goes nowhere.
     say_audio(&mut hostile, 2, 0, 9).await;
-    // A takeover signed as channel staff is not taken from another
-    // server.
-    say(
-        &mut hostile,
-        &LinkFrame::Request {
-            conn: 2,
-            request: RoomRequest::TalkStart {
-                room: room.clone(),
-                note: b"note".to_vec(),
-                admin: Some(vec![7; 64]),
-                owner: None,
-            },
-        },
-    )
-    .await;
-    let refused = hears(&mut hostile, |frame| match frame {
-        LinkFrame::Events {
-            to,
-            event: RoomEvent::Error { message, .. },
-        } if to == [2] => Some(message),
-        _ => None,
-    })
-    .await;
-    assert_eq!(refused, "That cannot be asked of another server.");
-
     // The first connection takes the floor. The other is told, on the
     // same link.
     say(
@@ -1905,6 +1880,30 @@ async fn a_follower_is_held_to_the_floor_and_the_frame_rate() {
             }
         )
         .then_some(())
+    })
+    .await;
+
+    // A signature that is not one of a channel's staff takes the floor
+    // from nobody.
+    say(
+        &mut hostile,
+        &LinkFrame::Request {
+            conn: 2,
+            request: RoomRequest::TalkStart {
+                room: room.clone(),
+                note: b"note".to_vec(),
+                admin: Some(vec![7; 72]),
+                owner: None,
+            },
+        },
+    )
+    .await;
+    hears(&mut hostile, |frame| match frame {
+        LinkFrame::Events {
+            to,
+            event: RoomEvent::Busy { .. },
+        } if to == [2] => Some(()),
+        _ => None,
     })
     .await;
 

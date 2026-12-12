@@ -256,10 +256,9 @@ impl Config {
     /// this server, or explains why it is not one.
     pub fn local_name(&self, raw: &str) -> Result<String, String> {
         match split_address(raw) {
-            (_, Some(domain)) if !domain.eq_ignore_ascii_case(&self.domain) => Err(format!(
-                "{} is on another server ({domain}). Talking across servers is not supported yet.",
-                raw.trim()
-            )),
+            (_, Some(domain)) if !domain.eq_ignore_ascii_case(&self.domain) => {
+                Err(format!("{} is on another server ({domain}).", raw.trim()))
+            }
             (name, _) => Ok(name.to_string()),
         }
     }

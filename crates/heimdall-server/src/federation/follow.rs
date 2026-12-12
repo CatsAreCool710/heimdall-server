@@ -64,6 +64,11 @@ const SPARE_STREAMS: usize = 16;
 /// server hosts.
 const WAKE_GAP: Duration = Duration::from_secs(3);
 
+/// How long a link with no room open on it is kept. A device that
+/// leaves one room and opens another at the same server right after,
+/// as when a channel moves, does not find the link closing.
+const IDLE_KEPT: Duration = Duration::from_secs(3);
+
 /// What this server's devices have open at other servers, and its links
 /// to them.
 #[derive(Default)]
@@ -129,6 +134,8 @@ struct Uplink {
     waiting: HashSet<(RoomConnId, String)>,
     /// The turns going on there, by the hub's number for each stream.
     streams: HashMap<u32, Stream>,
+    /// Told when no room is open on the link, or being opened.
+    idle: Arc<tokio::sync::Notify>,
 }
 
 enum LinkState {
@@ -184,7 +191,7 @@ impl Following {
         if let Some(link) = self.links.get_mut(hub) {
             link.open.remove(&(conn, room.to_string()));
             link.opening.remove(&(conn, room.to_string()));
-            link.close_if_idle();
+            link.went_idle();
         }
     }
 
@@ -230,10 +237,22 @@ impl Uplink {
         }
     }
 
+    /// Whether no device has a room open on the link, or is opening one.
+    fn is_idle(&self) -> bool {
+        self.open.is_empty() && self.opening.is_empty()
+    }
+
+    /// A room was left: a link no device has a room on is closed, unless
+    /// one is opened on it soon ([`IDLE_KEPT`]).
+    fn went_idle(&self) {
+        if self.is_idle() {
+            self.idle.notify_one();
+        }
+    }
+
     /// Closes a link no device has a room on.
     fn close_if_idle(&self) {
-        if self.open.is_empty()
-            && self.opening.is_empty()
+        if self.is_idle()
             && let LinkState::Up(tx) = &self.state
         {
             let _ = tx.send(Outbound::Close);
@@ -528,6 +547,7 @@ fn open(
             open: HashSet::new(),
             waiting: HashSet::new(),
             streams: HashMap::new(),
+            idle: Arc::default(),
         }
     });
     let problem = match &mut link.state {
@@ -756,7 +776,7 @@ impl Federation {
             if link.told.remove(&conn) {
                 link.send(&LinkFrame::Gone { conn });
             }
-            link.close_if_idle();
+            link.went_idle();
         }
     }
 
@@ -1057,7 +1077,7 @@ async fn serve_uplink<S>(
         Message::Binary,
         || Message::Ping(Default::default()),
     ));
-    {
+    let idle = {
         // What was asked while it opened goes now; whoever was told the
         // hub could not be reached opens again.
         let mut following = federation.follow.state.lock();
@@ -1085,7 +1105,8 @@ async fn serve_uplink<S>(
         for (conn, room) in waiting {
             rooms.send(conn, &RoomEvent::Reachable { room });
         }
-    }
+        link.idle.clone()
+    };
     tracing::info!(peer = %hub, "opened a link to another server");
     // Devices told the hub is back get a while to open their rooms
     // again; a link nobody uses by then is closed.
@@ -1099,6 +1120,13 @@ async fn serve_uplink<S>(
                 if let Some(link) = federation.follow.state.lock().links.get(hub) {
                     link.close_if_idle();
                 }
+                continue;
+            }
+            _ = idle.notified() => {
+                // Closed in a moment, if nothing is opened on it by then.
+                unused
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + IDLE_KEPT);
                 continue;
             }
             _ = &mut writer => {
@@ -1189,6 +1217,30 @@ async fn pass_event(
                 if !asked {
                     continue;
                 }
+                // This server holds its own people to a channel's rules
+                // too: the hub is not taken at its word that someone the
+                // signed rules ban may come in.
+                let account = state.rooms.lock().account(conn);
+                if channel
+                    .as_ref()
+                    .and_then(|c| rooms::server_rules(c, &room))
+                    .is_some_and(|rules| !rules.allows(&account))
+                {
+                    let following = follow.state.lock();
+                    if let Some(link) = following.links.get(hub) {
+                        link.send(&LinkFrame::Request {
+                            conn,
+                            request: RoomRequest::Leave { room: room.clone() },
+                        });
+                        link.went_idle();
+                    }
+                    drop(following);
+                    state
+                        .rooms
+                        .lock()
+                        .send(conn, &RoomEvent::Banned { room: room.clone() });
+                    continue;
+                }
                 db.opened_hub_room(&room, hub, now()).await?;
                 // No more is kept here than the hub keeps, and no more
                 // than this server's own settings say.
@@ -1265,6 +1317,12 @@ async fn pass_event(
                 RoomEvent::Banned { .. } | RoomEvent::Kicked { .. } | RoomEvent::Closed { .. }
             );
             let banned = matches!(event, RoomEvent::Banned { .. });
+            // New rules for a channel: this server puts out those of its
+            // own people they ban, whatever the hub does.
+            let rules = match &event {
+                RoomEvent::ChannelChanged { room, state, .. } => rooms::server_rules(state, room),
+                _ => None,
+            };
             // The watches of those banned: they are not woken about the
             // room any more.
             let mut unwatch: Vec<(String, String)> = Vec::new();
@@ -1340,6 +1398,28 @@ async fn pass_event(
                         following.drop_open(conn, room, hub);
                     }
                     state.rooms.lock().send(conn, &event);
+                    let account = state.rooms.lock().account(conn);
+                    if let (Some(rules), Some(room)) = (&rules, &room)
+                        && !rules.allows(&account)
+                    {
+                        // After the rules, so the device can check them.
+                        let key = hub_key(room, hub);
+                        if let Some(watch) = following.watching.get(&conn).and_then(|w| w.get(&key))
+                        {
+                            unwatch.push((key, watch.clone()));
+                        }
+                        if let Some(link) = following.links.get(hub) {
+                            link.send(&LinkFrame::Request {
+                                conn,
+                                request: RoomRequest::Leave { room: room.clone() },
+                            });
+                        }
+                        following.drop_open(conn, room, hub);
+                        state
+                            .rooms
+                            .lock()
+                            .send(conn, &RoomEvent::Banned { room: room.clone() });
+                    }
                 }
             }
             for (key, watch) in unwatch {
@@ -1488,17 +1568,24 @@ async fn take(
                 retention: kept,
             });
         }
-        DeliveryItem::Closed => {
-            db.forget_hub_room(&room, hub).await?;
-            tell(RoomEvent::Closed { room: room.clone() });
-            let mut following = federation.follow.state.lock();
-            let conns: Vec<RoomConnId> = following
-                .rooms
-                .get(&key)
-                .map(|conns| conns.iter().copied().collect())
-                .unwrap_or_default();
-            for conn in conns {
-                following.drop_open(conn, &room, hub);
+        DeliveryItem::Closed | DeliveryItem::Moved => {
+            // The devices that had it open heard from the hub on the
+            // link, and it is closed for them. One that has it open now
+            // opened it after that, as when a channel comes back to the
+            // room its name gives: what was kept of the room before goes,
+            // and the room stays.
+            let wanted = {
+                let following = federation.follow.state.lock();
+                following.rooms.contains_key(&key)
+                    || following
+                        .links
+                        .get(hub)
+                        .is_some_and(|link| link.opening.iter().any(|(_, r)| *r == room))
+            };
+            if wanted {
+                db.forget_hub_items(&room, hub).await?;
+            } else {
+                db.forget_hub_room(&room, hub).await?;
             }
         }
         DeliveryItem::Gap { from, to } => {

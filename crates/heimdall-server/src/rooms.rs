@@ -327,7 +327,10 @@ impl Rooms {
         let kept = kept_item(event);
         // A stored turn reaches a follower through its queue too, with
         // its frames ([`Rooms::keep_for_followers`]).
-        let queued = kept.is_some() || matches!(event, RoomEvent::TurnStored { .. });
+        // That a room closed goes both ways: its devices hear at once,
+        // and the queue has its follower delete what it kept.
+        let queued = (kept.is_some() && !matches!(event, RoomEvent::Closed { .. }))
+            || matches!(event, RoomEvent::TurnStored { .. });
         if let Some((at, item)) = kept {
             self.relay(room, at, item);
         }
@@ -625,6 +628,9 @@ impl Rooms {
         live.retention = Retention::NONE;
         live.recording = None;
         self.broadcast(room, None, event);
+        // What was kept of the room is gone here, and so on every server
+        // that follows it.
+        self.relay(room, history::now(), DeliveryItem::Moved);
     }
 
     /// Whether account `user_id` may add a copy of the room's welcome
@@ -1196,8 +1202,7 @@ pub(crate) fn checked_watch(
 
 /// Why a request another server passes on is not taken, if it is not.
 /// Lookups, notes, history and push watches are the device's own
-/// server's to answer, and a channel's staff act through their own
-/// server.
+/// server's to answer, and a channel is made on its maker's own server.
 fn not_for_remote(request: &RoomRequest) -> Option<&'static str> {
     use RoomRequest as R;
     match request {
@@ -1211,11 +1216,26 @@ fn not_for_remote(request: &RoomRequest) -> Option<&'static str> {
         | R::Post { .. }
         | R::Message { .. }
         | R::SetRetention { .. }
-        | R::Nudge { admin: None, .. }
-        | R::Remove { admin: None, .. }
-        | R::TalkStart { admin: None, .. }
-        | R::TalkEnd => None,
-        _ => Some("That cannot be asked of another server."),
+        | R::Nudge { .. }
+        | R::Remove { .. }
+        | R::TalkStart { .. }
+        | R::TalkEnd
+        | R::SetPolicy { .. }
+        | R::SetAdmins { .. }
+        | R::SetWelcome { .. }
+        | R::Kick { .. }
+        | R::CloseChannel { .. }
+        | R::MoveChannel { .. } => None,
+        R::Directory { .. }
+        | R::ChannelFind { .. }
+        | R::ChannelCreate { .. }
+        | R::PrivateChannelCreate { .. }
+        | R::Deliver { .. }
+        | R::History { .. }
+        | R::Missed { .. }
+        | R::FetchTurn { .. }
+        | R::Watch { .. }
+        | R::Unwatch { .. } => Some("That cannot be asked of another server."),
     }
 }
 
@@ -1282,6 +1302,11 @@ async fn handle_inner(
     request: RoomRequest,
 ) -> anyhow::Result<()> {
     let user_id = who.user_id;
+    let by = Signer {
+        conn,
+        challenge,
+        remote: who.remote,
+    };
     let db = &state.db;
     let send = |event: RoomEvent| state.rooms.lock().send(conn, &event);
     let open = |room: &str| state.rooms.lock().is_open(conn, room);
@@ -1611,7 +1636,7 @@ async fn handle_inner(
             // signed copy is a new message and replaces them all.
             // Setting it is for the channel's admins and owners.
             let by_admin = admin.is_some_and(|sig| {
-                signer_level(state, challenge, &room, "welcome", &sig) >= Some(Level::Admin)
+                signer_level(state, by, &room, "welcome", &sig) >= Some(Level::Admin)
             });
             if !by_admin && !state.rooms.lock().may_add_welcome(&room, epoch, user_id) {
                 // This account sent one for this epoch already.
@@ -2067,8 +2092,7 @@ async fn handle_inner(
             owner,
         } => {
             let owner = owner.filter(|o| o.len() == OWNER_LEN);
-            let takeover =
-                admin.and_then(|sig| signer_level(state, challenge, &room, "talk", &sig));
+            let takeover = admin.and_then(|sig| signer_level(state, by, &room, "talk", &sig));
             if note.len() > MAX_NOTE {
                 send(RoomEvent::Error {
                     room: None,
@@ -2118,8 +2142,7 @@ async fn handle_inner(
                 });
                 return Ok(());
             }
-            let Some(level) =
-                signer_level(state, challenge, &room, &format!("kick {sub}"), &signature)
+            let Some(level) = signer_level(state, by, &room, &format!("kick {sub}"), &signature)
             else {
                 send(RoomEvent::Error {
                     room: None,
@@ -2205,6 +2228,14 @@ async fn handle_inner(
                     room: None,
                     request: None,
                     message: "Those rules are for another channel.".into(),
+                });
+                return Ok(());
+            }
+            if !rules.bans_are_whole() {
+                send(RoomEvent::Error {
+                    room: None,
+                    request: None,
+                    message: BANS_NOT_WHOLE.into(),
                 });
                 return Ok(());
             }
@@ -2302,6 +2333,9 @@ async fn handle_inner(
             if rules.room != room || rules.private != name.is_none() {
                 return Ok(send(err("Those rules are for another channel.")));
             }
+            if !rules.bans_are_whole() {
+                return Ok(send(err(BANS_NOT_WHOLE)));
+            }
             if rules.version <= version {
                 return Ok(send(err("Those rules are older than the channel's.")));
             }
@@ -2378,7 +2412,7 @@ async fn handle_inner(
             let channel = is_channel_room(db, &room).await?;
             if channel
                 && admin
-                    .and_then(|sig| signer_level(state, challenge, &room, "nudge", &sig))
+                    .and_then(|sig| signer_level(state, by, &room, "nudge", &sig))
                     .is_none()
             {
                 return Ok(send(RoomEvent::Error {
@@ -2530,9 +2564,8 @@ async fn handle_inner(
                     message: "Too many deletions. Wait a minute.".into(),
                 }));
             }
-            let by_admin = admin.is_some_and(|sig| {
-                signer_level(state, challenge, &room, &format!("remove {seq}"), &sig).is_some()
-            });
+            let by_admin = admin
+                .is_some_and(|sig| signer_level(state, by, &room, &by.remove(seq), &sig).is_some());
             let proves = |owner: &Option<Vec<u8>>| {
                 use sha2::Digest;
                 match (owner, &token) {
@@ -2645,17 +2678,18 @@ async fn handle_inner(
             let Some(rules) = policy.open(&admins.roster.admins, admins.roster.index) else {
                 return Ok(send(err(RULES_REFUSED.into())));
             };
-            let key = policy.by.clone();
-            if admins.roster.admin(&key).map(|a| a.level) != Some(Level::Owner) {
-                return Ok(send(err("Only a channel owner can do that.".into())));
+            if !rules.bans_are_whole() {
+                return Ok(send(err(BANS_NOT_WHOLE.into())));
             }
-            if !signed_by(
-                &key,
-                challenge,
-                &room,
-                &format!("move {new_room}"),
-                &signature,
-            ) {
+            let key = policy.by.clone();
+            let owner = admins
+                .roster
+                .admin(&key)
+                .filter(|a| a.level == Level::Owner);
+            let Some(owner) = owner else {
+                return Ok(send(err("Only a channel owner can do that.".into())));
+            };
+            if !by.signed(state, owner, &room, &format!("move {new_room}"), &signature) {
                 return Ok(send(err("Only a channel owner can do that.".into())));
             }
             if rules.version != version
@@ -2735,7 +2769,7 @@ async fn handle_inner(
             if !open(&room) {
                 return Ok(send(err("Open the conversation first.")));
             }
-            if signer_level(state, challenge, &room, "close", &signature) != Some(Level::Owner) {
+            if signer_level(state, by, &room, "close", &signature) != Some(Level::Owner) {
                 return Ok(send(err("Only a channel owner can delete it.")));
             }
             if !close_channel(state, &room).await? {
@@ -2876,7 +2910,9 @@ fn first_state(
     private: bool,
 ) -> Option<ChannelState> {
     if roster.roster.len() > MAX_ROSTER
-        || rules.as_ref().is_some_and(|r| r.policy.len() > MAX_POLICY)
+        || rules
+            .as_ref()
+            .is_some_and(|r| r.policy.len() > MAX_POLICY || !bans_whole(r))
     {
         return None;
     }
@@ -2906,7 +2942,7 @@ fn effective_limit(state: &AppState, limit: Option<Duration>) -> u32 {
 /// on its staff.
 fn signer_level(
     state: &AppState,
-    challenge: &[u8],
+    by: Signer<'_>,
     room: &str,
     action: &str,
     signature: &[u8],
@@ -2914,9 +2950,84 @@ fn signer_level(
     let admins = state.rooms.lock().admins(room);
     admins
         .iter()
-        .filter(|a| signed_by(&a.key, challenge, room, action, signature))
+        .filter(|a| by.signed(state, a, room, action, signature))
         .map(|a| a.level)
         .max()
+}
+
+/// The connection a channel's staff signed something on.
+#[derive(Clone, Copy)]
+struct Signer<'a> {
+    conn: RoomConnId,
+    /// What the connection's server gave it to sign with.
+    challenge: &'a [u8],
+    /// The connection is a device's on another server.
+    remote: bool,
+}
+
+impl Signer<'_> {
+    /// Whether `signature` is `admin`'s, for `action` in `room` on this
+    /// connection. From a device on another server it is the time and
+    /// the signature ([`heimdall_proto::keys::remote_admin_field`]),
+    /// and counts only if it was made for this server, by the account
+    /// the connection is of, just now, and has not been seen before:
+    /// that server passes it on, and is not trusted to.
+    fn signed(
+        self,
+        state: &AppState,
+        admin: &Admin,
+        room: &str,
+        action: &str,
+        signature: &[u8],
+    ) -> bool {
+        use heimdall_proto::keys;
+        if !self.remote {
+            return signed_by(&admin.key, self.challenge, room, action, signature);
+        }
+        let Some(federation) = &state.federation else {
+            return false;
+        };
+        let Some((at, signed)) = keys::split_remote_admin_field(signature) else {
+            return false;
+        };
+        let now = u64::try_from(history::now()).unwrap_or(0);
+        let account = state.rooms.lock().account(self.conn);
+        let message = keys::remote_channel_admin_message(
+            self.challenge,
+            room,
+            &state.config.domain,
+            &account,
+            at,
+            action,
+        );
+        at.abs_diff(now) <= REMOTE_PROOF_SECONDS
+            && heimdall_proto::same_address(&admin.address, &account)
+            && keys::verify(&admin.key, &message, signed)
+            && federation.fresh_proof(signature, at)
+    }
+
+    /// The action that deletes the stored item `seq`. A device on
+    /// another server does not know this server's number for it: its
+    /// own server names the item.
+    fn remove(self, seq: u64) -> String {
+        if self.remote {
+            "remove".into()
+        } else {
+            format!("remove {seq}")
+        }
+    }
+}
+
+/// Said when rules ban something that is not a whole address or a whole
+/// server.
+const BANS_NOT_WHOLE: &str =
+    "A ban names a whole address, like kim@example.org, or a whole server, like @example.org.";
+
+/// Whether signed rules, checked or not, ban only whole addresses and
+/// whole servers.
+fn bans_whole(policy: &heimdall_proto::moderation::SignedPolicy) -> bool {
+    serde_json::from_slice::<heimdall_proto::moderation::Policy>(&policy.policy)
+        .is_ok_and(|p| p.bans_are_whole())
 }
 
 /// What someone is told when the rules they sent do not hold.

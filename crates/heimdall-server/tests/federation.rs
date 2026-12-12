@@ -411,10 +411,7 @@ impl Person {
                 watch: None,
             },
             Some(hub) => {
-                let at = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs();
+                let at = unix_now();
                 RoomRequest::Open {
                     room: key.id(),
                     hub: Some(hub.into()),
@@ -954,20 +951,6 @@ async fn two_people_on_two_servers_share_a_room() {
             sub: sam_sub
         }
     );
-
-    // What the hub does not take from another server is refused there,
-    // and history never reaches it.
-    sam.ask(RoomRequest::TalkStart {
-        room: room.clone(),
-        note: b"note".to_vec(),
-        admin: Some(vec![7; 64]),
-        owner: None,
-    })
-    .await;
-    assert!(matches!(
-        sam.event().await,
-        RoomEvent::Error { message, .. } if message == "That cannot be asked of another server."
-    ));
 
     // When Sam's connection closes, Kim hears he left.
     drop(sam);
@@ -1962,4 +1945,515 @@ async fn voice_latency_across_servers() {
         "frame, through the hub to a third server:        {}",
         spread(&mut two)
     );
+}
+
+/// The time to sign with: the clock's, but never the same twice, as
+/// the apps do, so nothing signed is the same as something signed
+/// before.
+fn unix_now() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    LAST.fetch_max(now, Ordering::SeqCst);
+    LAST.fetch_add(1, Ordering::SeqCst)
+}
+
+/// What one of a channel's staff puts where a request carries their
+/// signature, from a device on another server than the channel's:
+/// `action`, signed at `at` for the hub `hub`.
+fn staff_signs(
+    person: &Person,
+    secret: &AccountSecret,
+    room: &str,
+    hub: &str,
+    at: u64,
+    action: &str,
+) -> Vec<u8> {
+    secret.sign_remote_admin_action(&person.challenge, room, (hub, &person.address), at, action)
+}
+
+/// The next error about a room.
+async fn refused(person: &mut Person) -> String {
+    loop {
+        if let RoomEvent::Error { message, .. } = person.event().await {
+            return message;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_channels_staff_act_from_another_server() {
+    use heimdall_proto::moderation::{Admin, Level, NextRoster, Policy};
+    let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
+    let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
+    let (mut sam, sam_secret) = Person::with_keys(&all[1], "Sam").await;
+    let (mut ana, ana_secret) = Person::with_keys(&all[2], "Ana").await;
+    let key = RoomKey::for_channel("Lobby", ORG);
+    let room = key.id();
+    let staff = |person: &Person, secret: &AccountSecret| Admin {
+        address: person.address.clone(),
+        key: secret.identity_key(),
+        level: Level::Owner,
+    };
+    // Kim makes the channel on her server. Sam, on another, owns it too.
+    let roster = kim_secret.sign_roster(
+        &NextRoster::first(&room).roster(vec![staff(&kim, &kim_secret), staff(&sam, &sam_secret)]),
+    );
+    let rules = |room: &str, version: u64, banned: &[&str]| Policy {
+        room: room.into(),
+        version,
+        roster: 1,
+        talk_limit: 30,
+        banned: banned.iter().map(|b| b.to_string()).collect(),
+        welcome: Some(vec![7; 32]),
+        ..Policy::default()
+    };
+    kim.ask(RoomRequest::ChannelCreate {
+        name: "Lobby".into(),
+        roster: Some(roster),
+        rules: None,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::Channel { created: true, .. }).then_some(()))
+        .await;
+    kim.open(&key, None).await;
+    kim.ask(RoomRequest::Create {
+        room: room.clone(),
+        group_info: b"info 0".to_vec(),
+        closable: false,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
+        .await;
+    sam.open(&key, Some(ORG)).await;
+    let (ana_sub, _, _) = ana.open(&key, Some(ORG)).await;
+    for person in [&mut kim, &mut sam, &mut ana] {
+        while person.pull(Duration::from_millis(200)).await {}
+        person.room.clear();
+    }
+    let changed = |e: RoomEvent| match e {
+        RoomEvent::ChannelChanged { talk_limit, .. } => Some(talk_limit),
+        _ => None,
+    };
+
+    // Rules signed on another server reach everyone, through the hub.
+    sam.ask(RoomRequest::SetPolicy {
+        room: room.clone(),
+        policy: sam_secret.sign_policy(&rules(&room, 1, &[])),
+    })
+    .await;
+    for person in [&mut kim, &mut sam, &mut ana] {
+        assert_eq!(person.find(changed).await, 30);
+    }
+
+    // So does the welcome message he signs.
+    sam.ask(RoomRequest::SetWelcome {
+        room: room.clone(),
+        epoch: 0,
+        data: b"sealed welcome".to_vec(),
+        admin: Some(staff_signs(
+            &sam,
+            &sam_secret,
+            &room,
+            ORG,
+            unix_now(),
+            "welcome",
+        )),
+    })
+    .await;
+    for person in [&mut kim, &mut ana] {
+        let data = person
+            .find(|e| match e {
+                RoomEvent::Welcome { data, .. } => Some(data),
+                _ => None,
+            })
+            .await;
+        assert_eq!(data, b"sealed welcome");
+    }
+
+    // Ana talks. Sam takes the floor only with a signature made for
+    // this hub, by him, now, and not used before.
+    let take = |admin: Vec<u8>| RoomRequest::TalkStart {
+        room: room.clone(),
+        note: b"note".to_vec(),
+        admin: Some(admin),
+        owner: None,
+    };
+    ana.talk(&key, b"note", b"ana token").await;
+    sam.started().await;
+    let busy = |e: RoomEvent| matches!(e, RoomEvent::Busy { .. }).then_some(());
+    // As a device of the hub's own would sign it.
+    sam.ask(take(sam_secret.sign_admin_action(
+        &sam.challenge,
+        &room,
+        "talk",
+    )))
+    .await;
+    sam.find(busy).await;
+    // For another hub, at another time, or for something else.
+    for field in [
+        staff_signs(&sam, &sam_secret, &room, EDU, unix_now(), "talk"),
+        staff_signs(&sam, &sam_secret, &room, ORG, unix_now() - 600, "talk"),
+        staff_signs(&sam, &sam_secret, &room, ORG, unix_now(), "nudge"),
+        // By someone who is not on the staff.
+        staff_signs(&sam, &ana_secret, &room, ORG, unix_now(), "talk"),
+    ] {
+        sam.ask(take(field)).await;
+        sam.find(busy).await;
+    }
+    let field = staff_signs(&sam, &sam_secret, &room, ORG, unix_now(), "talk");
+    sam.ask(take(field.clone())).await;
+    sam.find(|e| matches!(e, RoomEvent::TalkGranted { .. }).then_some(()))
+        .await;
+    let (_, reason) = ana.ended().await;
+    assert!(reason.is_some(), "the floor was taken from her");
+    sam.ask(RoomRequest::TalkEnd).await;
+    ana.ended().await;
+    // The same signature again does nothing.
+    ana.talk(&key, b"note", b"ana token").await;
+    sam.started().await;
+    sam.ask(take(field)).await;
+    sam.find(busy).await;
+    ana.ask(RoomRequest::TalkEnd).await;
+    sam.ended().await;
+
+    // A channel nudge is for its staff.
+    let nudge = |admin: Option<Vec<u8>>| RoomRequest::Nudge {
+        room: room.clone(),
+        data: b"sealed nudge".to_vec(),
+        admin,
+    };
+    ana.ask(nudge(Some(staff_signs(
+        &ana,
+        &ana_secret,
+        &room,
+        ORG,
+        unix_now(),
+        "nudge",
+    ))))
+    .await;
+    refused(&mut ana).await;
+    sam.ask(nudge(Some(staff_signs(
+        &sam,
+        &sam_secret,
+        &room,
+        ORG,
+        unix_now(),
+        "nudge",
+    ))))
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::Nudged { .. }).then_some(()))
+        .await;
+
+    // Staff delete what someone else wrote, on every server.
+    ana.say(&key, b"rude", b"ana token").await;
+    let (kim_seq, _) = kim.hears().await;
+    let (sam_seq, _) = sam.hears().await;
+    let (ana_seq, _) = ana.hears().await;
+    let remove = |seq: u64, admin: Vec<u8>| RoomRequest::Remove {
+        room: room.clone(),
+        seq,
+        admin: Some(admin),
+        token: None,
+    };
+    // Not with a signature of someone who is not staff.
+    sam.ask(remove(
+        sam_seq,
+        staff_signs(&sam, &ana_secret, &room, ORG, unix_now(), "remove"),
+    ))
+    .await;
+    refused(&mut sam).await;
+    sam.ask(remove(
+        sam_seq,
+        staff_signs(&sam, &sam_secret, &room, ORG, unix_now(), "remove"),
+    ))
+    .await;
+    let removed = |e: RoomEvent| match e {
+        RoomEvent::Removed { seq, .. } => Some(seq),
+        _ => None,
+    };
+    assert_eq!(kim.find(removed).await, kim_seq);
+    assert_eq!(sam.find(removed).await, sam_seq);
+    assert_eq!(ana.find(removed).await, ana_seq);
+    assert!(sam.history(&key).await.is_empty());
+    assert!(ana.history(&key).await.is_empty());
+
+    // Kicked from another server, she can come back.
+    sam.ask(RoomRequest::Kick {
+        room: room.clone(),
+        sub: ana_sub,
+        signature: sam_secret.sign_admin_action(&sam.challenge, &room, &format!("kick {ana_sub}")),
+    })
+    .await;
+    refused(&mut sam).await;
+    sam.ask(RoomRequest::Kick {
+        room: room.clone(),
+        sub: ana_sub,
+        signature: staff_signs(
+            &sam,
+            &sam_secret,
+            &room,
+            ORG,
+            unix_now(),
+            &format!("kick {ana_sub}"),
+        ),
+    })
+    .await;
+    ana.find(|e| matches!(e, RoomEvent::Kicked { .. }).then_some(()))
+        .await;
+    ana.open(&key, Some(ORG)).await;
+
+    // Banned, she is put out once, after the rules that say so, and is
+    // not let back in.
+    kim.say(&key, b"kept", b"kim token").await;
+    ana.hears().await;
+    sam.ask(RoomRequest::SetPolicy {
+        room: room.clone(),
+        policy: sam_secret.sign_policy(&rules(&room, 2, &[&ana.address])),
+    })
+    .await;
+    ana.find(changed).await;
+    ana.find(|e| matches!(e, RoomEvent::Banned { .. }).then_some(()))
+        .await;
+    ana.quiet().await;
+    ana.ask_open(&key, Some(ORG)).await;
+    ana.find(|e| matches!(e, RoomEvent::Banned { .. }).then_some(()))
+        .await;
+
+    // A ban names a whole address or a whole server.
+    sam.ask(RoomRequest::SetPolicy {
+        room: room.clone(),
+        policy: sam_secret.sign_policy(&rules(&room, 3, &["ana"])),
+    })
+    .await;
+    assert!(refused(&mut sam).await.contains("whole address"));
+    // A whole server: everyone there is kept out.
+    kim.ask(RoomRequest::SetPolicy {
+        room: room.clone(),
+        policy: kim_secret.sign_policy(&rules(&room, 3, &[&format!("@{EDU}")])),
+    })
+    .await;
+    sam.find(changed).await;
+    let mut other = Person::login(&all[2], "Sam", "sam-edu-device").await;
+    for person in [&mut ana, &mut other] {
+        person.ask_open(&key, Some(ORG)).await;
+        person
+            .find(|e| matches!(e, RoomEvent::Banned { .. }).then_some(()))
+            .await;
+    }
+
+    // An owner on another server moves the channel to a new key. What
+    // each server kept of the old room goes.
+    assert_eq!(all[1].db.hub_items(&room, ORG).await.unwrap(), 1);
+    let new_key = RoomKey::random();
+    let new_room = new_key.id();
+    let moving = |signature: Vec<u8>| {
+        let mut policy = rules(&new_room, 4, &[&format!("@{EDU}")]);
+        policy.private = true;
+        RoomRequest::MoveChannel {
+            room: room.clone(),
+            new_room: new_room.clone(),
+            auth_key: new_key.auth_key(),
+            name: None,
+            policy: sam_secret.sign_policy(&policy),
+            version: 4,
+            move_signature: sam_secret.sign_move(&room, &new_room, 4),
+            epoch: 0,
+            data: b"sealed move note".to_vec(),
+            signature,
+        }
+    };
+    sam.ask(moving(sam_secret.sign_admin_action(
+        &sam.challenge,
+        &room,
+        &format!("move {new_room}"),
+    )))
+    .await;
+    assert!(refused(&mut sam).await.contains("owner"));
+    sam.ask(moving(staff_signs(
+        &sam,
+        &sam_secret,
+        &room,
+        ORG,
+        unix_now(),
+        &format!("move {new_room}"),
+    )))
+    .await;
+    for person in [&mut kim, &mut sam] {
+        let went = person
+            .find(|e| match e {
+                RoomEvent::Moved { new_room, .. } => Some(new_room),
+                _ => None,
+            })
+            .await;
+        assert_eq!(went, new_room);
+    }
+    let gone = async {
+        while all[1].db.hub_items(&room, ORG).await.unwrap() != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(WAIT, gone)
+        .await
+        .expect("the old room's history stayed on the other server");
+    kim.open(&new_key, None).await;
+    sam.open(&new_key, Some(ORG)).await;
+
+    // And deletes it for everyone.
+    sam.ask(RoomRequest::CloseChannel {
+        room: new_room.clone(),
+        signature: sam_secret.sign_admin_action(&sam.challenge, &new_room, "close"),
+    })
+    .await;
+    assert!(refused(&mut sam).await.contains("owner"));
+    sam.ask(RoomRequest::CloseChannel {
+        room: new_room.clone(),
+        signature: staff_signs(&sam, &sam_secret, &new_room, ORG, unix_now(), "close"),
+    })
+    .await;
+    for person in [&mut kim, &mut sam] {
+        person
+            .find(|e| matches!(e, RoomEvent::Closed { .. }).then_some(()))
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn a_follower_keeps_its_own_people_to_a_channels_bans() {
+    use heimdall_proto::moderation::{Admin, ChannelState, Level, NextRoster, Policy};
+    let (base, mut links) = hostile_hub().await;
+    let all = servers(&[NET], |_, federation| {
+        federation.test_peers.insert(EDU.into(), base.clone());
+    })
+    .await;
+    let key = RoomKey::random();
+    let room = key.id();
+    let owner = AccountSecret::generate();
+    let roster = owner.sign_roster(&NextRoster::first(&room).roster(vec![Admin {
+        address: at("owner", EDU),
+        key: owner.identity_key(),
+        level: Level::Owner,
+    }]));
+    // The channel as its owner signed it, with `banned` shut out.
+    let channel = |version: u64, banned: &str| {
+        let rules = owner.sign_policy(&Policy {
+            room: room.clone(),
+            version,
+            roster: 1,
+            banned: vec![banned.into()],
+            private: true,
+            ..Policy::default()
+        });
+        ChannelState::start_with(&room, roster.clone(), Some(rules), true).unwrap()
+    };
+    let opened = |conn: u64, channel: ChannelState| LinkFrame::Events {
+        to: vec![conn],
+        event: RoomEvent::Opened {
+            room: room.clone(),
+            sub: 1,
+            exists: true,
+            others: Vec::new(),
+            talk_limit: 60,
+            channel: Some(channel),
+            retention: heimdall_proto::Retention::ANY,
+            last: 0,
+        },
+    };
+    let mut sam = Person::login(&all[0], "Sam", "sam-device").await;
+    let mut ana = Person::login(&all[0], "Ana", "ana-device").await;
+
+    // The hub lets Sam in, though the rules it sends ban him: his own
+    // server does not, and leaves the room for him.
+    sam.ask_open(&key, Some(EDU)).await;
+    let mut hub = tokio::time::timeout(WAIT, links.recv())
+        .await
+        .expect("no link was opened")
+        .unwrap();
+    let Some(LinkFrame::Conn { conn: sam_conn, .. }) = hub_hears(&mut hub).await else {
+        panic!("no connection was named");
+    };
+    assert!(matches!(
+        hub_hears(&mut hub).await,
+        Some(LinkFrame::Request {
+            request: RoomRequest::Open { .. },
+            ..
+        })
+    ));
+    hub_says(&mut hub, &opened(sam_conn, channel(1, &sam.address))).await;
+    sam.find(|e| matches!(e, RoomEvent::Banned { .. }).then_some(()))
+        .await;
+    match hub_hears(&mut hub).await {
+        Some(LinkFrame::Request {
+            conn,
+            request: RoomRequest::Leave { room: left },
+        }) => assert_eq!((conn, left), (sam_conn, room.clone())),
+        other => panic!("unexpected {other:?}"),
+    }
+    // Nothing of the room is his to ask for.
+    sam.ask(RoomRequest::History {
+        room: room.clone(),
+        after: 0,
+        limit: 50,
+    })
+    .await;
+    refused(&mut sam).await;
+
+    // With no room open there any more, the link closes.
+    loop {
+        match hub_hears(&mut hub).await {
+            Some(LinkFrame::Gone { .. }) => continue,
+            None => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    // Ana is not banned, and comes in.
+    ana.ask_open(&key, Some(EDU)).await;
+    let mut hub = tokio::time::timeout(WAIT, links.recv())
+        .await
+        .expect("no link was opened")
+        .unwrap();
+    let Some(LinkFrame::Conn { conn: ana_conn, .. }) = hub_hears(&mut hub).await else {
+        panic!("no connection was named");
+    };
+    assert!(matches!(
+        hub_hears(&mut hub).await,
+        Some(LinkFrame::Request {
+            request: RoomRequest::Open { .. },
+            ..
+        })
+    ));
+    hub_says(&mut hub, &opened(ana_conn, channel(1, &sam.address))).await;
+    ana.find(|e| matches!(e, RoomEvent::Opened { .. }).then_some(()))
+        .await;
+
+    // New rules ban her whole server. The hub does not put her out:
+    // her own server does, after the rules that say so.
+    hub_says(
+        &mut hub,
+        &LinkFrame::Events {
+            to: vec![ana_conn],
+            event: RoomEvent::ChannelChanged {
+                room: room.clone(),
+                state: channel(2, &format!("@{NET}")),
+                talk_limit: 60,
+            },
+        },
+    )
+    .await;
+    ana.find(|e| matches!(e, RoomEvent::ChannelChanged { .. }).then_some(()))
+        .await;
+    ana.find(|e| matches!(e, RoomEvent::Banned { .. }).then_some(()))
+        .await;
+    match hub_hears(&mut hub).await {
+        Some(LinkFrame::Request {
+            conn,
+            request: RoomRequest::Leave { room: left },
+        }) => assert_eq!((conn, left), (ana_conn, room.clone())),
+        other => panic!("unexpected {other:?}"),
+    }
+    ana.quiet().await;
 }

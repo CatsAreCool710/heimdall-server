@@ -334,6 +334,16 @@ impl Db {
         Ok(())
     }
 
+    /// Deletes the items kept here of `room` at `hub`, and nothing else
+    /// of it.
+    pub async fn forget_hub_items(&self, room: &str, hub: &str) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM room_items WHERE room = ?")
+            .bind(hub_key(room, hub))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// How many items are kept here of `room` at `hub`.
     pub async fn hub_items(&self, room: &str, hub: &str) -> anyhow::Result<u64> {
         Ok(

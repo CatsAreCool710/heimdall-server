@@ -572,8 +572,8 @@ the server of whoever added the other first.
 When someone on your server opens a conversation that another server
 hosts, your server opens one WebSocket to that server, at `/s2s/1/ws`
 under its `[federation] endpoint`. It carries every conversation the two
-servers share, and your server closes it when none of your people has
-one open there. Other servers open the same link to yours for the
+servers share, and your server closes it 3 seconds after the last of
+your people leaves the last one open there. Other servers open the same link to yours for the
 conversations your server hosts.
 
 - **The hosting server** does what a server does for any conversation:
@@ -591,6 +591,26 @@ conversations your server hosts.
   message only when the hosting server keeps it too. When the sender
   deletes a message, the hosting server tells every other server, and
   each deletes its copy.
+- **A channel's staff** can be on any server. The rosters and rules of
+  a channel are signed by its staff's own keys, and the hosting server
+  and every member's device check them, so no server can put staff in
+  or change the rules. What staff sign for a single request (taking
+  over from whoever is talking, a kick, a channel nudge, the welcome
+  message, deleting someone's item, making the channel invite-only or
+  public, deleting it) names the hosting server, the staff member's
+  address and the time. The hosting server takes it only from that
+  account, within 2 minutes of its own clock, and once. So your server
+  cannot use what one of your people signed for anything else.
+- **Bans** name a whole address, or a whole server as `@example.net`.
+  The hosting server keeps banned accounts out, and so does the
+  server of each banned account: yours does not open a channel on
+  another server for one of your people whom its signed rules ban, and
+  puts them out when new rules ban them. Rules that ban a bare name
+  are refused.
+- **A channel that changes its key**, to become invite-only or public
+  or to shut out someone banned, stays on its hosting server. That
+  server deletes what it kept of the old room, and tells every other
+  server to delete its copy.
 - **Voice** passes through the hosting server. It gives the floor, so
   one person talks at a time whatever server they are on, and it holds
   everyone to the talk time limit. A talker's own server sends each
