@@ -37,4 +37,5 @@ What changed in each release of the Heimdall server. Each version starts with Br
 
 ### Fixed
 
+- Accounts made by a dev build older than migration 14 can log in and be found by `heimdall-server user` again: the server fills in the form their name is compared by each time it opens the database, and logs two such accounts that are now one name.
 - A Heimdall app's login through the browser becomes one of the account's devices and is used up once logged in with, as a login link is, so a first device sets up its keys and stays logged in.

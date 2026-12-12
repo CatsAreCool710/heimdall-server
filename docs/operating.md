@@ -292,6 +292,15 @@ a database a newer one has updated, with "updating the database schema
 (is the server older than the database?)". To go back to an older
 version, restore a copy made before the upgrade.
 
+Each time it opens the database, the program also gives accounts made by
+a dev build older than migration 14 the form their name is compared by.
+Those builds told names apart by case only in the letters A to Z, so two
+such accounts, such as `Émile` and `émile`, can now be one name. The
+older account keeps the name; the newer cannot be found or log in, and
+the log says, at `warn`, "two accounts made before this version have
+names that are now the same name; the newer one cannot be found or log
+in", with its database id.
+
 The apps check the protocol version in the discovery document, and refuse
 a server whose version is not theirs, saying which one needs updating.
 

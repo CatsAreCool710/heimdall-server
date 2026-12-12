@@ -638,6 +638,37 @@ impl Db {
             .run(&self.pool)
             .await
             .context("updating the database schema (is the server older than the database?)")?;
+        // Accounts made before names were compared by their key get
+        // theirs here, so the command line finds them as well as the
+        // server does, even before the server has run.
+        self.fill_name_keys().await
+    }
+
+    /// Stores each account's name key where it is missing: for accounts
+    /// made before migration 0014, which could not work it out in SQL.
+    /// Done each time the database is opened, and quick when there are
+    /// none. Two old accounts whose names are now one name keep the key
+    /// of the older; the other is logged, for the operator to delete, and
+    /// cannot be found or log in until then.
+    async fn fill_name_keys(&self) -> anyhow::Result<()> {
+        let rows = sqlx::query("SELECT id, username FROM users WHERE name_key IS NULL ORDER BY id")
+            .fetch_all(&self.pool)
+            .await?;
+        for row in rows {
+            let name: String = row.get("username");
+            let done = sqlx::query("UPDATE OR IGNORE users SET name_key = ? WHERE id = ?")
+                .bind(heimdall_proto::user_key(&name))
+                .bind(row.get::<i64, _>("id"))
+                .execute(&self.pool)
+                .await?;
+            if done.rows_affected() == 0 {
+                tracing::warn!(
+                    account = crate::who!(&name),
+                    id = row.get::<i64, _>("id"),
+                    "two accounts made before this version have names that are now the same name; the newer one cannot be found or log in"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -2802,6 +2833,42 @@ mod tests {
         db.backup_before_migrating(&path).await.unwrap();
         assert_eq!(backups(&path).len(), 3);
         db.close().await;
+    }
+
+    #[tokio::test]
+    async fn accounts_from_before_name_keys_are_found_once_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("heimdall.db");
+        let db = Db::open(&path).await.unwrap();
+        db.create_user("Kim", "a password for kim").await.unwrap();
+        db.create_user("Émile", "a password for émile")
+            .await
+            .unwrap();
+        // As accounts made before name keys were kept, when names were
+        // told apart by ASCII case only: "Émile" and "émile" were two.
+        sqlx::query("UPDATE users SET name_key = NULL")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO users (username) VALUES ('émile')")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(db.find_user("kim").await.unwrap().is_none());
+        drop(db);
+        // Opening it, as the server and the command line do, fills the
+        // keys in; of two names that are now one, the older keeps it.
+        let db = Db::open(&path).await.unwrap();
+        assert_eq!(db.find_user("KIM").await.unwrap().unwrap().username, "Kim");
+        assert_eq!(
+            db.find_user("émile").await.unwrap().unwrap().username,
+            "Émile"
+        );
+        let missing: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE name_key IS NULL")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(missing, 1);
     }
 
     #[tokio::test]
