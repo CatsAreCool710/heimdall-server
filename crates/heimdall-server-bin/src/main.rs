@@ -246,7 +246,9 @@ enum UserCommand {
     Disable { name: String },
     /// Let a disabled account log in again.
     Enable { name: String },
-    /// Delete an account, its keys, vault and inbox.
+    /// Delete an account and what the server keeps for it: its keys,
+    /// devices and logins, its encrypted contacts and settings, and
+    /// messages waiting for it. This cannot be undone.
     Delete { name: String },
     /// Log an account out of the web pages, or everyone with --everyone.
     /// Add --everywhere to log out its apps and devices too.

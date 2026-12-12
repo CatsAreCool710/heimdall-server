@@ -37,6 +37,7 @@ What changed in each release of the Heimdall server. Each version starts with Br
 
 ### Fixed
 
+- `heimdall-server user delete --help` says in plain words what is deleted, instead of "vault".
 - The sample config and the systemd unit point to "Large servers" in docs/operating.md, where it is, instead of the README.
 - `user make-admin` no longer says the role takes effect after logging in again: like the other role commands, it says a running server gives it to the person's open apps within 30 seconds.
 - A message of the day from `motd_file` is held to the same 2,000 characters as `motd`: a longer one stops the server starting, with "server.motd_file PATH is longer than 2000 characters".

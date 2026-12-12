@@ -264,8 +264,9 @@ Every `heimdall-server user` command:
 - `user disable NAME`: stops the account logging in, without deleting it,
   and logs out its devices. This works on owners too.
 - `user enable NAME`: lets a disabled account log in again.
-- `user delete NAME`: deletes the account, its keys, its saved data and
-  its inbox. This cannot be undone.
+- `user delete NAME`: deletes the account and what the server keeps for
+  it: its keys, devices and logins, its encrypted contacts and settings,
+  and messages waiting for it. This cannot be undone.
 - `user second-factor-off NAME`: turns off the account's authenticator
   app, passkeys and backup codes; see
   [two-step verification](#two-step-verification).
