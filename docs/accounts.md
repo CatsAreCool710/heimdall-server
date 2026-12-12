@@ -258,7 +258,12 @@ The reported person is not told about a report.
   [`max_bytes`](configuration.md#reports). The recordings in one report
   are at most 700 KiB together.
 - The server keeps at most 1,000 reports with what they hold. Past
-  that, the oldest is deleted.
+  that, it deletes the oldest that are resolved or withdrawn, then the
+  oldest open ones that other servers passed on, and only then the
+  oldest open ones your own people made.
+- It keeps at most 100 reports that one other server passed on. Past
+  that, the oldest from that server is deleted, so no server can push
+  out what others reported.
 
 Someone who is over a limit is told "You have sent many reports
 recently. Try again later."
@@ -435,9 +440,11 @@ reported by many. `report show` says what came of that server's
 earlier reports in place of the reporter's. Your server takes a report
 from another server only about one of your accounts, one of your
 channels or a conversation your server hosts, holds it to the same
-sizes as a report from your own people, keeps one sent twice once, and
-takes at most [`reports_per_hour`](configuration.md#federationlimits)
-from each server. A report that was passed on to your server is not
+sizes as a report from your own people,
+[`max_bytes`](configuration.md#reports) included, keeps one sent twice
+once, and takes at most
+[`reports_per_hour`](configuration.md#federationlimits) from each
+server. A report that was passed on to your server is not
 passed on again.
 
 When you do not want a report passed on, or it was not allowed, you can
