@@ -234,6 +234,30 @@ sudo -u heimdall sqlite3 /var/lib/heimdall/heimdall.db ".backup '/var/lib/heimda
 
 Then move that copy off the machine, kept as private as the server.
 
+### Putting a copy back, with federation on
+
+A server that hosts conversations numbers what it sends to the other
+servers in them. Each of those servers takes a number once, and drops
+what comes under a number it has passed.
+
+- The server numbers from the time it starts, in microseconds. A
+  database that was put back from a copy, or made anew, therefore
+  numbers past everything it sent before. You do not have to do
+  anything.
+- This relies on the clock. If the clock was also behind when the
+  server started, another server may have passed the new numbers. Your
+  server notices when that server says so, numbers what waits for it
+  anew, and sends it again. The log then has "another server had
+  deliveries numbered past this server's: what waits for it was
+  numbered anew" with that server's domain as `peer`.
+- A server that says it has numbers from more than a day in the future
+  is not believed. What waits for it stays, and the log has "noting
+  what another server has" with the reason.
+
+What was said in a conversation after the copy was made is not in the
+copy. Your server no longer has it; the other servers and the apps keep
+what they already have.
+
 ### What is in the database, and what must stay secret
 
 The database holds what the server cannot do without, including secrets

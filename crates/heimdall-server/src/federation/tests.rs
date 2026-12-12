@@ -2003,6 +2003,112 @@ async fn what_waits_too_long_for_a_follower_is_dropped_and_noted() {
 }
 
 #[tokio::test]
+async fn a_hub_whose_numbers_fell_behind_still_delivers() {
+    let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
+    let room = RoomKey::random().id();
+    let at = crate::history::now();
+    net.db.opened_hub_room(&room, ORG, at).await.unwrap();
+    let message = |seq: u64, data: &[u8]| {
+        serde_json::to_vec(&DeliveryItem::Message {
+            seq,
+            data: data.to_vec(),
+        })
+        .unwrap()
+    };
+    let queue = |seq: u64, data: &'static [u8]| {
+        let (org, room) = (&org, room.clone());
+        async move {
+            org.db
+                .queue_delivery(&[NET.to_string()], &room, at, &message(seq, data))
+                .await
+                .unwrap()
+        }
+    };
+    let since = |through: u64| {
+        let net = &net;
+        async move {
+            let federation = net.federation().await;
+            let said: Result<serde_json::Value, _> = federation
+                .post(ORG, "/since", &DeliveriesAnswer { through })
+                .await;
+            said
+        }
+    };
+    let kept = || async { net.db.hub_items(&room, ORG).await.unwrap() };
+
+    // A hub numbers from the time it started, in microseconds: a
+    // database made anew, or put back from a backup, does not count
+    // from 1 again, below what its followers have taken.
+    let started = org.db.newest_delivery().await.unwrap();
+    assert!(started > 1_700_000_000_000_000, "{started}");
+    queue(1, b"one").await;
+    assert!(org.db.waiting_deliveries(NET, 10).await.unwrap()[0].id > started);
+    // Starting again never lowers the numbers.
+    org.db.number_deliveries_from(5).await.unwrap();
+    assert!(org.db.newest_delivery().await.unwrap() > started);
+
+    // The follower took deliveries under numbers past the hub's, as it
+    // would if the hub's clock were behind when its database was put
+    // back. It says so when it is back: what waits is numbered anew,
+    // not deleted as delivered, and arrives.
+    let ahead = org.db.newest_delivery().await.unwrap() + 10_000_000;
+    net.db.set_delivered_through(ORG, ahead).await.unwrap();
+    since(ahead).await.unwrap();
+    eventually("the message arrives under a new number", || async {
+        kept().await == 1
+    })
+    .await;
+    assert!(net.db.delivered_through(ORG).await.unwrap() > ahead);
+    eventually("the hub knows it arrived", || async {
+        org.db.waiting_deliveries(NET, 10).await.unwrap().is_empty()
+    })
+    .await;
+
+    // The same when the hub only learns it from the answer to a batch:
+    // the follower dropped the batch as old, and gets it again.
+    let ahead = org.db.newest_delivery().await.unwrap() + 10_000_000;
+    net.db.set_delivered_through(ORG, ahead).await.unwrap();
+    queue(2, b"two").await;
+    queue(3, b"three").await;
+    since(0).await.unwrap();
+    eventually("the batch arrives under new numbers", || async {
+        kept().await == 3
+    })
+    .await;
+    assert!(net.db.delivered_through(ORG).await.unwrap() > ahead + 1);
+
+    // A follower cannot push the numbers to their end: one that says
+    // it has deliveries from the future is not believed, and what
+    // waits for it stays.
+    queue(4, b"four").await;
+    let before = org.db.newest_delivery().await.unwrap();
+    assert!(since(u64::MAX / 4).await.is_err());
+    assert_eq!(org.db.newest_delivery().await.unwrap(), before);
+    assert_eq!(org.db.waiting_deliveries(NET, 10).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn deliveries_are_numbered_anew_in_order_and_only_for_one_server() {
+    let db = Db::open_in_memory().await.unwrap();
+    let now = crate::history::now();
+    let to = |domain: &str| [domain.to_string()];
+    db.queue_delivery(&to(NET), "a", now, b"1").await.unwrap();
+    db.queue_delivery(&to(COM), "a", now, b"2").await.unwrap();
+    db.queue_delivery(&to(NET), "b", now, b"3").await.unwrap();
+    let theirs = db.waiting_deliveries(COM, 10).await.unwrap()[0].id;
+    assert_eq!(db.renumber_deliveries(NET, 1_000).await.unwrap(), 2);
+    let waiting = db.waiting_deliveries(NET, 10).await.unwrap();
+    let items: Vec<&[u8]> = waiting.iter().map(|w| w.item.as_slice()).collect();
+    assert_eq!(items, [b"1", b"3"]);
+    assert!(waiting[0].id > 1_000 && waiting[1].id > waiting[0].id);
+    // Another server's wait under the numbers they had.
+    assert_eq!(db.waiting_deliveries(COM, 10).await.unwrap()[0].id, theirs);
+    // What comes after is numbered past all of it.
+    db.queue_delivery(&to(COM), "a", now, b"4").await.unwrap();
+    assert!(db.waiting_deliveries(COM, 10).await.unwrap()[1].id > waiting[1].id);
+}
+
+#[tokio::test]
 async fn a_server_that_keeps_sending_past_its_limits_loses_its_link() {
     use futures_util::SinkExt;
     use tokio_tungstenite::tungstenite::Message;

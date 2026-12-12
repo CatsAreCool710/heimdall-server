@@ -511,9 +511,48 @@ async fn deliver_batch(
             answer.through
         }
     };
-    db.delivered(domain, has.min(through)).await?;
+    // It has taken deliveries past the ones just sent, so it dropped
+    // them as old: this server's numbers fell below that server's.
+    if has > through {
+        renumber(db, domain, has).await?;
+        return Ok(true);
+    }
+    db.delivered(domain, has).await?;
     anyhow::ensure!(has >= through, "it did not take the whole batch");
     Ok(true)
+}
+
+/// The time in microseconds: where a hub starts numbering deliveries
+/// when it starts, so that no number comes twice even if its database
+/// is made anew or put back from a backup.
+pub(crate) fn delivery_floor() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
+}
+
+/// How far past the time in microseconds a follower may say it has
+/// taken deliveries and still be believed: a day, for clocks that
+/// differ. Numbers start at the time and rise by one, so none is past
+/// it. Without this, a follower could push the numbers to their end.
+const NUMBER_SLACK: u64 = 86_400_000_000;
+
+/// `domain` says it has deliveries up to `has`, past any this server
+/// sent it. That happens when this server's numbers fell below ones it
+/// gave before: its database was put back and its clock was behind.
+/// What waits for that server is numbered anew, past `has`.
+async fn renumber(db: &crate::db::Db, domain: &str, has: u64) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        has <= delivery_floor().saturating_add(NUMBER_SLACK),
+        "it says it has deliveries numbered past any this server could have sent"
+    );
+    let renumbered = db.renumber_deliveries(domain, has).await?;
+    tracing::warn!(
+        peer = domain,
+        renumbered,
+        "another server had deliveries numbered past this server's: what waits for it was numbered anew"
+    );
+    Ok(())
 }
 
 /// `POST /s2s/1/since`: the sender has everything up to a delivery, and
@@ -526,7 +565,16 @@ pub(crate) async fn since(State(state): State<AppState>, signed: Signed) -> Resp
     let Some(federation) = state.federation.clone() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if let Err(e) = state.db.delivered(&signed.origin, answer.through).await {
+    // Past every number this server gave: nothing that waits was
+    // delivered under those, so it is numbered anew, not deleted.
+    let noted = async {
+        if answer.through > state.db.newest_delivery().await? {
+            renumber(&state.db, &signed.origin, answer.through).await
+        } else {
+            state.db.delivered(&signed.origin, answer.through).await
+        }
+    };
+    if let Err(e) = noted.await {
         tracing::error!("noting what another server has: {e:#}");
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }

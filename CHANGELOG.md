@@ -56,3 +56,4 @@ What changed in each release of the Heimdall server. Each version starts with Br
 ### Fixed
 
 - A Heimdall app's login through the browser becomes one of the account's devices and is used up once logged in with, as a login link is, so a first device sets up its keys and stays logged in.
+- A server that hosts conversations numbers what it sends to other servers from the time it starts, so a database that was put back from a copy, or made anew, no longer sends under numbers the other servers have passed, which they dropped. If its clock was behind too, it numbers what waits anew when another server says it has later numbers.

@@ -336,6 +336,7 @@ impl Federation {
     pub async fn open(db: &Db, config: &Config) -> anyhow::Result<Arc<Federation>> {
         let section = config.federation.clone();
         anyhow::ensure!(section.enabled, "federation is off");
+        db.number_deliveries_from(host::delivery_floor()).await?;
         let endpoint = endpoint(config);
         let mut names = vec![config.domain.clone()];
         if let Some(authority) = authority(&endpoint)

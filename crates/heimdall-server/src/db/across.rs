@@ -278,6 +278,76 @@ impl Db {
         .collect())
     }
 
+    /// Numbers deliveries from `floor` on, if they are not past it
+    /// already. A hub calls this with the time in microseconds when it
+    /// starts, so its numbers never fall below ones it gave before: not
+    /// after its database was made anew, and not after it was put back
+    /// from a backup. A follower takes no number twice, and would drop
+    /// what came under one it has passed.
+    pub async fn number_deliveries_from(&self, floor: u64) -> anyhow::Result<()> {
+        let floor = i64::try_from(floor).unwrap_or(i64::MAX - 1);
+        let mut tx = self.pool.begin().await?;
+        let raised = sqlx::query(
+            "UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'federation_outbox'",
+        )
+        .bind(floor)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if raised == 0 {
+            sqlx::query("INSERT INTO sqlite_sequence (name, seq) VALUES ('federation_outbox', ?)")
+                .bind(floor)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The highest number this server gave a delivery, or was told to
+    /// number from.
+    pub async fn newest_delivery(&self) -> anyhow::Result<u64> {
+        Ok(sqlx::query_scalar::<_, i64>(
+            "SELECT seq FROM sqlite_sequence WHERE name = 'federation_outbox'",
+        )
+        .fetch_optional(&self.pool)
+        .await?
+        .unwrap_or(0) as u64)
+    }
+
+    /// `domain` has taken deliveries up to `through`, which is past
+    /// what this server sent it: this server's numbers fell below that
+    /// server's, and it drops what comes under them. Numbers what waits
+    /// for it anew, past `through` and in the same order, and numbers
+    /// everything after from there. Returns how many items that was.
+    pub async fn renumber_deliveries(&self, domain: &str, through: u64) -> anyhow::Result<u64> {
+        let through = i64::try_from(through).unwrap_or(i64::MAX - 1);
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'federation_outbox'",
+        )
+        .bind(through)
+        .execute(&mut *tx)
+        .await?;
+        let moved = sqlx::query(
+            "INSERT INTO federation_outbox (domain, room, at, gap, item)
+             SELECT domain, room, at, gap, item FROM federation_outbox
+             WHERE domain = ?1 AND id <= ?2 ORDER BY id",
+        )
+        .bind(domain)
+        .bind(through)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        sqlx::query("DELETE FROM federation_outbox WHERE domain = ? AND id <= ?")
+            .bind(domain)
+            .bind(through)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(moved)
+    }
+
     /// `domain` has everything up to and including delivery `through`.
     pub async fn delivered(&self, domain: &str, through: u64) -> anyhow::Result<()> {
         sqlx::query("DELETE FROM federation_outbox WHERE domain = ? AND id <= ?")
