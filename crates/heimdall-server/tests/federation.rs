@@ -4873,3 +4873,262 @@ async fn staff_keep_an_account_of_another_server_out_of_one_channel() {
         "{did:?}"
     );
 }
+
+/// A server follows a channel for its people in it. When the last of
+/// them is banned, blocked from the channel or cut off, it has nobody
+/// to follow the channel for: it is sent nothing more of it, what
+/// waited for it is dropped, and it deletes what it kept.
+#[tokio::test]
+async fn a_server_with_nobody_left_in_a_channel_follows_it_no_more() {
+    use heimdall_proto::AdminRequest;
+    use heimdall_proto::moderation::{Admin, Level, NextRoster, Policy};
+    let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
+    let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
+    let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
+    let mut ana = Person::login(&all[1], "Ana", "ana-device").await;
+    let mut eve = Person::login(&all[2], "Ana", "eve-device").await;
+    all[0].db.set_moderator("Ana", true).await.unwrap();
+    let mut staff = Person::login(&all[0], "Ana", "staff-device").await;
+
+    // An invite-only channel on Kim's server.
+    let key = RoomKey::random();
+    let room = key.id();
+    let roster = kim_secret.sign_roster(&NextRoster::first(&room).roster(vec![Admin {
+        address: kim.address.clone(),
+        key: kim_secret.identity_key(),
+        level: Level::Owner,
+    }]));
+    kim.ask(RoomRequest::PrivateChannelCreate {
+        room: room.clone(),
+        roster,
+        rules: None,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::PrivateChannel { .. }).then_some(()))
+        .await;
+    kim.open(&key, None).await;
+    kim.ask(RoomRequest::Create {
+        room: room.clone(),
+        group_info: b"info 0".to_vec(),
+        closable: false,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
+        .await;
+    sam.open(&key, Some(ORG)).await;
+    ana.open(&key, Some(ORG)).await;
+    eve.open(&key, Some(ORG)).await;
+    kim.say(&key, b"one", b"t1").await;
+    for person in [&mut sam, &mut ana, &mut eve] {
+        assert_eq!(person.hears().await.1, b"one");
+    }
+    let kept = |n: usize| {
+        let db = all[n].db.clone();
+        let room = room.clone();
+        move || {
+            let (db, room) = (db.clone(), room.clone());
+            async move { db.hub_items(&room, ORG).await.unwrap() }
+        }
+    };
+    let (at_net, at_edu) = (kept(1), kept(2));
+    let followers = || async { all[0].db.room_followers(&room).await.unwrap() };
+    let both = vec![EDU.to_string(), NET.to_string()];
+    assert_eq!(followers().await, both);
+    settles("the followers did not get the message", || async {
+        at_net().await > 0 && at_edu().await > 0
+    })
+    .await;
+    let rules = |version: u64, banned: &[&str]| {
+        kim_secret.sign_policy(&Policy {
+            room: room.clone(),
+            version,
+            roster: 1,
+            banned: banned.iter().map(|b| b.to_string()).collect(),
+            private: true,
+            ..Policy::default()
+        })
+    };
+    let banned = |e: RoomEvent| matches!(e, RoomEvent::Banned { .. }).then_some(());
+    let (sam_address, ana_address) = (sam.address.clone(), ana.address.clone());
+
+    // One of the two on a server is banned: the other is still in the
+    // channel, and their server goes on following it.
+    kim.ask(RoomRequest::SetPolicy {
+        room: room.clone(),
+        policy: rules(1, &[&sam_address]),
+    })
+    .await;
+    sam.find(banned).await;
+    kim.say(&key, b"two", b"t2").await;
+    assert_eq!(ana.hears().await.1, b"two");
+    assert_eq!(eve.hears().await.1, b"two");
+    assert_eq!(followers().await, both);
+    let before = at_net().await;
+    assert!(before > 0);
+
+    // The other is banned too. Their server has nobody left in the
+    // channel: it follows it no more, and deletes what it kept.
+    kim.ask(RoomRequest::SetPolicy {
+        room: room.clone(),
+        policy: rules(2, &[&sam_address, &ana_address]),
+    })
+    .await;
+    ana.find(banned).await;
+    settles("a server with nobody in the channel follows it", || async {
+        followers().await == vec![EDU.to_string()]
+    })
+    .await;
+    settles("a server with nobody in the channel kept it", || async {
+        at_net().await == 0
+    })
+    .await;
+    // What is said from then on goes to the other server alone:
+    // nothing waits for the first, and nothing reaches it.
+    let edu_had = at_edu().await;
+    kim.say(&key, b"three", b"t3").await;
+    assert_eq!(eve.hears().await.1, b"three");
+    settles("the other server did not get the message", || async {
+        at_edu().await > edu_had
+    })
+    .await;
+    assert_eq!(all[0].db.deliveries_waiting(NET).await.unwrap().0, 0);
+    assert_eq!(at_net().await, 0);
+    assert_eq!(followers().await, vec![EDU.to_string()]);
+    // Neither gets back in, and trying does not make their server
+    // follow the channel again.
+    assert_eq!(gets_in(&mut sam, &key).await, Err("banned".into()));
+    assert_eq!(gets_in(&mut ana, &key).await, Err("banned".into()));
+    assert_eq!(followers().await, vec![EDU.to_string()]);
+
+    // One of them is let back in: their server follows it again from
+    // when they open it.
+    kim.ask(RoomRequest::SetPolicy {
+        room: room.clone(),
+        policy: rules(3, &[&sam_address]),
+    })
+    .await;
+    eve.find(|e| matches!(e, RoomEvent::ChannelChanged { .. }).then_some(()))
+        .await;
+    assert_eq!(gets_in(&mut ana, &key).await, Ok(()));
+    assert_eq!(followers().await, both);
+    kim.say(&key, b"four", b"t4").await;
+    assert_eq!(ana.hears().await.1, b"four");
+    assert_eq!(eve.hears().await.1, b"four");
+    settles("the server that follows again got nothing", || async {
+        at_net().await > 0
+    })
+    .await;
+
+    // The hub's own staff block her from the channel: with the other
+    // one banned, their server has nobody left in it again.
+    let said = staff_asks(
+        &mut staff,
+        AdminRequest::RemoveFromChannel {
+            room: room.clone(),
+            name: ana_address.clone(),
+        },
+    )
+    .await;
+    assert!(said.contains("is blocked from that channel"), "{said}");
+    ana.find(|e| matches!(e, RoomEvent::Kicked { .. }).then_some(()))
+        .await;
+    settles("a server whose people are blocked follows it", || async {
+        followers().await == vec![EDU.to_string()] && at_net().await == 0
+    })
+    .await;
+
+    // The operator cuts off the one account of the third server, from
+    // the command line: that server follows the channel no more.
+    let eve_key = heimdall_proto::address_key("ana", EDU);
+    assert!(
+        all[0]
+            .db
+            .set_federation_account_blocked(&eve_key, true)
+            .await
+            .unwrap()
+    );
+    settles("a server whose people are cut off follows it", || async {
+        followers().await.is_empty() && at_edu().await == 0
+    })
+    .await;
+    // Nothing of the channel goes anywhere but to its own server's
+    // people now.
+    kim.say(&key, b"five", b"t5").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for domain in [NET, EDU] {
+        assert_eq!(all[0].db.deliveries_waiting(domain).await.unwrap().0, 0);
+    }
+    assert!(followers().await.is_empty());
+}
+
+/// A server whose people the staff keep out of public channels follows
+/// a public channel no more, and one with someone else in it does.
+#[tokio::test]
+async fn a_server_whose_people_are_kept_out_of_public_channels_follows_none() {
+    use heimdall_proto::moderation::{Admin, Level, NextRoster};
+    let all = servers(&[ORG, NET], |_, _| {}).await;
+    let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
+    let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
+    let mut ana = Person::login(&all[1], "Ana", "ana-device").await;
+    let key = RoomKey::for_channel("Lobby", ORG);
+    let room = key.id();
+    let roster = kim_secret.sign_roster(&NextRoster::first(&room).roster(vec![Admin {
+        address: kim.address.clone(),
+        key: kim_secret.identity_key(),
+        level: Level::Owner,
+    }]));
+    kim.ask(RoomRequest::ChannelCreate {
+        name: "Lobby".into(),
+        roster: Some(roster),
+        rules: None,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::Channel { created: true, .. }).then_some(()))
+        .await;
+    kim.open(&key, None).await;
+    kim.ask(RoomRequest::Create {
+        room: room.clone(),
+        group_info: b"info 0".to_vec(),
+        closable: false,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
+        .await;
+    sam.open(&key, Some(ORG)).await;
+    ana.open(&key, Some(ORG)).await;
+    let followers = || async { all[0].db.room_followers(&room).await.unwrap() };
+    assert_eq!(followers().await, vec![NET.to_string()]);
+
+    // From the command line, which the running server acts on at its
+    // next check. One of the two is kept out: the other is still in.
+    let by = heimdall_server::actions::By::operator(ORG);
+    let restrict = |name: &'static str| {
+        let db = all[0].db.clone();
+        async move {
+            let address = at(name, NET);
+            heimdall_server::actions::restrict(&db, by, &address, "", None)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    };
+    restrict("sam").await;
+    sam.find(|e| matches!(e, RoomEvent::Restricted { .. }).then_some(()))
+        .await;
+    kim.say(&key, b"one", b"t1").await;
+    assert_eq!(ana.hears().await.1, b"one");
+    assert_eq!(followers().await, vec![NET.to_string()]);
+    // Both are: their server has nobody left in the channel.
+    restrict("ana").await;
+    ana.find(|e| matches!(e, RoomEvent::Restricted { .. }).then_some(()))
+        .await;
+    settles(
+        "a server kept out of public channels follows one",
+        || async {
+            followers().await.is_empty()
+                && all[1].db.hub_items(&room, ORG).await.unwrap() == 0
+                && all[0].db.deliveries_waiting(NET).await.unwrap().0 == 0
+        },
+    )
+    .await;
+}

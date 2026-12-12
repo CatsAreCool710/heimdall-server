@@ -70,5 +70,6 @@ What changed in each release of the Heimdall server. Each version starts with Br
 
 ### Security
 
+- With federation on, a server with nobody left in a channel is no longer sent that channel. When the last account of another server in a channel was banned, that server went on being sent the channel's encrypted messages and when each was sent, for up to 30 days. Your server now stops at once: it drops what waited for that server of the channel and tells it to delete what it kept. The same holds when your staff block the account from the channel, when you cut the account off with `federation block-account`, and, for a public channel, when your staff keep the account out of public channels.
 - With federation on, audio that another server sends past `[federation.limits] link_kilobytes_per_second` now counts against that server as refused requests do. It was dropped without counting, so a server could flood the voice link for as long as it liked. After 200 dropped pieces of audio in a minute it loses its voice link and its link, and may not open either for 5 minutes.
 - A deletion that a channel's staff ask for from another server deletes only the item they signed for. Their own server passes the request on and names the item by number; it could point the deletion at another item of the channel before, and cannot now.

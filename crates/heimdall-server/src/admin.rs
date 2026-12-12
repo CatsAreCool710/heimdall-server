@@ -122,7 +122,13 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
                         db.unwatch(&room, &watch).await.map_err(internal)?;
                     }
                 }
-                KeptOut::Remote(address) => state.rooms.lock().put_out_address(&room, &address),
+                KeptOut::Remote(address) => {
+                    state.rooms.lock().put_out_address(&room, &address);
+                    // Their server has nobody left in it, perhaps.
+                    crate::rooms::drop_emptied_alone(state, &room)
+                        .await
+                        .map_err(internal)?;
+                }
             }
             done
         }

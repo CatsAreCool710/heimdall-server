@@ -30,6 +30,38 @@ impl Db {
         Ok(())
     }
 
+    /// The addresses of the accounts of other servers that opened
+    /// channel `room` in the last [`ACTIVE_MEMBER_DAYS`] days.
+    pub async fn remote_members_of(&self, room: &str) -> anyhow::Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT r.address FROM channel_members m JOIN remote_members r ON r.id = -m.user_id
+              WHERE m.room = ?1 AND m.user_id < 0 AND m.last_open >= ?2",
+        )
+        .bind(room)
+        .bind(members_since())
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// The channels another server follows that this server's staff
+    /// keep one of that server's accounts out of: by a block from the
+    /// one channel, or, for a public channel, by keeping the account
+    /// out of public channels.
+    pub async fn followed_with_kept_out(&self) -> anyhow::Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT DISTINCT f.room FROM room_followers f
+              WHERE EXISTS (SELECT 1 FROM channel_removals_remote r
+                             WHERE r.room = f.room
+                               AND substr(r.address, instr(r.address, '@') + 1) = f.domain)
+                 OR (EXISTS (SELECT 1 FROM channels c
+                              WHERE c.room_id = f.room AND c.name IS NOT NULL)
+                     AND EXISTS (SELECT 1 FROM restricted_remote r
+                                  WHERE substr(r.address, instr(r.address, '@') + 1) = f.domain))",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     /// How many accounts opened channel `room` in the last
     /// [`ACTIVE_MEMBER_DAYS`] days, and whether `user_id` is one of them.
     pub async fn member_status(&self, room: &str, user_id: i64) -> anyhow::Result<(u32, bool)> {

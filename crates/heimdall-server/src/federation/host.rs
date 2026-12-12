@@ -435,7 +435,8 @@ impl Federation {
     /// Holds the rooms this server hosts to its operator's lists of
     /// servers for channels, after the command line changed one: people
     /// of a server a list leaves out are put out of the channel's room,
-    /// and that server follows the room no more.
+    /// and that server follows the room no more. Nor does a server
+    /// whose only people in a channel the operator cut off.
     pub(crate) async fn drop_unlisted(&self, state: &AppState) -> anyhow::Result<()> {
         for room in state.db.rooms_with_server_lists().await? {
             let listed = state.db.channel_servers(&room).await?;
@@ -446,6 +447,11 @@ impl Federation {
         }
         for (room, domain) in state.db.unlisted_followers().await? {
             state.rooms.lock().stop_following(&room, &domain);
+        }
+        // An account the operator cut off since may have been the only
+        // one of its server in a channel.
+        for room in state.db.followed_rooms().await? {
+            crate::rooms::drop_emptied_alone(state, &room).await?;
         }
         Ok(())
     }

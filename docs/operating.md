@@ -746,6 +746,20 @@ addresses or what they ask of the stored history. For a conversation
 your server hosts, your server learns the same of the people on other
 servers. See [conversations across servers](#conversations-across-servers).
 
+A server whose people opened a channel that your server hosts is sent
+what the channel keeps from then on: the encrypted messages and when
+each was sent. Your server stops sending it when that server has nobody
+left who may be in the channel. That is the case when every account of
+that server that opened the channel in the last 30 days is banned by
+the channel's rules, blocked from the channel by your staff with
+`channel block`, cut off with `federation block-account` or, for a
+public channel, kept out of public channels with `user restrict`. Your
+server then drops what waited for that server of the channel and tells
+it to delete what it kept of it. This happens within 30 seconds of the
+ban or block, and within seconds for a ban by the channel's staff. If
+one of that server's people is let back in, it is sent the channel
+again from when that person opens it.
+
 When someone on your server sends a contact request or a channel invite
 to a person on another server, that server learns the sender's address
 and whom the note is for. It needs both to keep each sender within

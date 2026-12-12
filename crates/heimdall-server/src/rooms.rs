@@ -256,6 +256,18 @@ impl Rooms {
         }
     }
 
+    /// The accounts of other servers that are in `room` right now.
+    pub fn remote_accounts_in(&self, room: &str) -> Vec<String> {
+        let Some(live) = self.rooms.get(room) else {
+            return Vec::new();
+        };
+        live.subs
+            .values()
+            .filter_map(|c| self.conns.get(c).filter(|c| c.user_id < 0))
+            .map(|c| c.account.clone())
+            .collect()
+    }
+
     /// Puts every connection from another server out of `room` whose
     /// server `takes` does not hold for, telling each it was put out.
     /// Returns the domains of the servers that had someone in it.
@@ -2543,6 +2555,7 @@ async fn handle_inner(
                 db.unwatch(&room, &watch).await?;
             }
             drop_untaken(state, &room, &rules).await?;
+            drop_emptied(state, &room).await?;
         }
         RoomRequest::SetAdmins {
             room,
@@ -2618,6 +2631,7 @@ async fn handle_inner(
                 db.unwatch(&room, &watch).await?;
             }
             drop_untaken(state, &room, &rules).await?;
+            drop_emptied(state, &room).await?;
         }
         RoomRequest::Watch {
             room,
@@ -3356,6 +3370,68 @@ async fn drop_untaken(
         }
     }
     Ok(())
+}
+
+/// Stops following the channel in `room` for each server that has
+/// nobody left who may be in it: every account of that server that
+/// opened the channel is banned by its rules, cut off by this server's
+/// operator, blocked from the channel by this server's staff or, for a
+/// public channel, kept out of public channels by them. Such a server
+/// would go on being sent what the channel keeps, encrypted, and when,
+/// for nobody. What waited for it of the room is dropped, and it is
+/// told to delete what it kept. A server whose people may still come
+/// follows the room again when one of them opens it.
+///
+/// The caller holds the room's lock, so that nobody is opening the
+/// room meanwhile.
+pub(crate) async fn drop_emptied(state: &AppState, room: &str) -> anyhow::Result<()> {
+    let Some(federation) = &state.federation else {
+        return Ok(());
+    };
+    let db = &state.db;
+    let followers = db.room_followers(room).await?;
+    if followers.is_empty() {
+        return Ok(());
+    }
+    // Only a channel has rules and members to go by.
+    let Some((name, channel)) = db.channel_by_room(room).await? else {
+        return Ok(());
+    };
+    let rules = channel.as_ref().and_then(|c| server_rules(c, room));
+    let public = name.is_some();
+    // Those who opened it lately, and those in it now: someone the
+    // operator cut off a moment ago may not have been put out yet.
+    let mut members = db.remote_members_of(room).await?;
+    members.extend(state.rooms.lock().remote_accounts_in(room));
+    let mut stays = std::collections::HashSet::new();
+    for address in members {
+        let Some(domain) = heimdall_proto::split_address(&address).1 else {
+            continue;
+        };
+        let domain = domain.to_lowercase();
+        if stays.contains(&domain) {
+            continue;
+        }
+        let out = rules.as_ref().is_some_and(|r| !r.allows(&address))
+            || federation.blocks_account(&address)
+            || db.remote_removed_from(room, &address).await?
+            || (public && db.is_restricted_remote(&address).await?);
+        if !out {
+            stays.insert(domain);
+        }
+    }
+    for domain in followers {
+        if !stays.contains(&domain) {
+            state.rooms.lock().stop_following(room, &domain);
+        }
+    }
+    Ok(())
+}
+
+/// [`drop_emptied`] for a caller that does not hold the room's lock.
+pub(crate) async fn drop_emptied_alone(state: &AppState, room: &str) -> anyhow::Result<()> {
+    let _writing = state.room_locks.lock(room).await;
+    drop_emptied(state, room).await
 }
 
 /// What someone is told when the rules they sent do not hold.

@@ -637,6 +637,13 @@ async fn put_out_removed(state: &AppState) -> anyhow::Result<()> {
     for (room, watch) in unwatch {
         state.db.unwatch(&room, &watch).await?;
     }
+    // A server whose only people in a channel are kept out of it by
+    // this server's staff follows it no more.
+    if state.federation.is_some() {
+        for room in state.db.followed_with_kept_out().await? {
+            crate::rooms::drop_emptied_alone(state, &room).await?;
+        }
+    }
     Ok(())
 }
 
