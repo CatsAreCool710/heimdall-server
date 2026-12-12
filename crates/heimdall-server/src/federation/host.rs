@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{OriginalUri, State};
@@ -27,7 +27,7 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use heimdall_proto::federation::{
     DELIVERY_SECONDS, Deliveries, DeliveriesAnswer, Delivery, DeliveryItem, LinkFrame,
-    MAX_DELIVERIES,
+    MAX_DELIVERIES, WAKE_SECONDS, Wake, split_link_audio_up,
 };
 use heimdall_proto::{MAX_FRAME, RoomEvent, split_address};
 use http::{HeaderMap, Method, StatusCode};
@@ -77,6 +77,8 @@ pub(crate) struct Host {
     links: Mutex<HashMap<String, HostLink>>,
     /// What sends each server its queue.
     deliverers: Mutex<HashMap<String, Arc<Deliverer>>>,
+    /// When each server with no link was last woken about each room.
+    woken: Mutex<HashMap<(String, String), Instant>>,
 }
 
 #[derive(Clone)]
@@ -202,11 +204,54 @@ impl Federation {
         });
     }
 
+    /// Someone started talking in `room`, which this server hosts: the
+    /// servers that follow it wake their own people's devices. One with
+    /// a link is told on it; one without, by a request, and not again
+    /// for a while.
+    pub(crate) async fn wake(self: Arc<Self>, state: AppState, room: String) {
+        let domains = match state.db.room_followers(&room).await {
+            Ok(domains) => domains,
+            Err(e) => return tracing::error!("the servers that follow a room: {e:#}"),
+        };
+        for domain in domains.into_iter().filter(|d| self.allows(d)) {
+            let link = self.host.links.lock().get(&domain).map(|l| l.tx.clone());
+            if let Some(tx) = link {
+                if let Ok(frame) = serde_json::to_string(&LinkFrame::Wake { room: room.clone() }) {
+                    let _ = tx.send(Outbound::Text(frame));
+                }
+                continue;
+            }
+            {
+                let mut woken = self.host.woken.lock();
+                let key = (domain.clone(), room.clone());
+                if woken
+                    .get(&key)
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(WAKE_SECONDS))
+                {
+                    continue;
+                }
+                woken.insert(key, Instant::now());
+            }
+            let (federation, room) = (self.clone(), room.clone());
+            tokio::spawn(async move {
+                let sent: Result<serde_json::Value, _> =
+                    federation.post(&domain, "/wake", &Wake { room }).await;
+                if let Err(e) = sent {
+                    tracing::debug!(peer = %domain, "could not wake a server about a room: {e}");
+                }
+            });
+        }
+    }
+
     /// Forgets proofs too old to be sent again, and followers that are
     /// gone.
     pub(crate) async fn tidy_hosting(&self, hourly: bool) {
         let at = u64::try_from(now()).unwrap_or(0);
         self.proofs.lock().retain(|_, forget_at| at < *forget_at);
+        self.host
+            .woken
+            .lock()
+            .retain(|_, at| at.elapsed() < Duration::from_secs(WAKE_SECONDS));
         if !hourly {
             return;
         }
@@ -417,6 +462,7 @@ pub(crate) async fn write_link<S, M>(
     mut sink: S,
     mut rx: crate::hub::OutRx,
     text: impl Fn(String) -> M,
+    binary: impl Fn(bytes::Bytes) -> M,
     ping: impl Fn() -> M,
 ) where
     S: futures_util::Sink<M> + Unpin,
@@ -427,7 +473,7 @@ pub(crate) async fn write_link<S, M>(
         let msg = tokio::select! {
             out = rx.recv() => match out {
                 Some(Outbound::Text(s)) => text(s),
-                Some(Outbound::Binary(_)) => continue,
+                Some(Outbound::Binary(b)) => binary(b),
                 Some(Outbound::Close | Outbound::GoingAway) | None => break,
             },
             _ = tick.tick() => ping(),
@@ -456,6 +502,7 @@ async fn serve(
         sink,
         rx,
         |s| Message::Text(s.into()),
+        Message::Binary,
         || Message::Ping(Default::default()),
     ));
     let id = federation.host.next_link.fetch_add(1, Ordering::SeqCst) + 1;
@@ -497,6 +544,18 @@ async fn serve(
             Err(_) => break "it went quiet",
             Ok(None | Some(Err(_)) | Some(Ok(Message::Close(_)))) => break "it closed",
             Ok(Some(Ok(Message::Text(text)))) => text,
+            Ok(Some(Ok(Message::Binary(audio)))) => {
+                // A talking device's audio: dropped unless its
+                // connection holds the floor, and held to the frame
+                // rate a device of this server's own has.
+                if let Some((conn, frame)) = split_link_audio_up(&audio)
+                    && let Some(remote) = conns.get(&conn)
+                    && state.throttle.frame(remote.user_id)
+                {
+                    state.rooms.lock().audio(remote.conn, frame);
+                }
+                continue;
+            }
             Ok(Some(Ok(_))) => continue,
         };
         if !federation.allows(&origin) {
@@ -612,7 +671,7 @@ async fn serve(
                     more
                 });
             }
-            LinkFrame::Events { .. } | LinkFrame::Deliver { .. } => {
+            LinkFrame::Events { .. } | LinkFrame::Deliver { .. } | LinkFrame::Wake { .. } => {
                 break "it sent what only a room's own server sends";
             }
         }

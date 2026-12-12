@@ -17,7 +17,7 @@ use crate::AppState;
 /// The most frames one recording keeps, a turn at the longest allowed
 /// with frames shorter than the apps send; frames past it are relayed but
 /// not kept. Bytes are capped by [`MAX_STORED_TURN`].
-const MAX_TURN_FRAMES: usize = 75 * 60 * 10;
+pub(crate) const MAX_TURN_FRAMES: usize = 75 * 60 * 10;
 
 /// Room for everything else in a `Turn` answer: the JSON around it and the
 /// room id.
@@ -234,13 +234,31 @@ async fn store_recording(state: &AppState, r: Recording) -> anyhow::Result<()> {
     {
         tracing::error!("pruning a room's history: {e:#}");
     }
-    state.rooms.lock().broadcast_all(
-        &r.room,
-        &RoomEvent::TurnStored {
-            room: r.room.clone(),
-            turn,
-        },
-    );
+    {
+        let rooms = state.rooms.lock();
+        // The servers that follow the room keep the turn for their own
+        // people: it reaches them whole, whether or not they heard it.
+        if rooms.followed(&r.room) {
+            rooms.keep_for_followers(
+                &r.room,
+                r.at,
+                heimdall_proto::federation::DeliveryItem::Turn {
+                    seq: turn.seq,
+                    epoch: r.epoch,
+                    millis: r.millis,
+                    note: r.note.clone(),
+                    frames: r.frames.clone(),
+                },
+            );
+        }
+        rooms.broadcast_all(
+            &r.room,
+            &RoomEvent::TurnStored {
+                room: r.room.clone(),
+                turn,
+            },
+        );
+    }
     Ok(())
 }
 

@@ -2699,7 +2699,10 @@ impl Db {
                 "DELETE FROM channel_members WHERE last_open < unixepoch() - {} * 86400",
                 heimdall_proto::ACTIVE_MEMBER_DAYS
             ),
-            "DELETE FROM room_watches WHERE room_id NOT IN (SELECT id FROM rooms)",
+            // A room another server hosts is filed under its name and
+            // the hub's (`across::hub_key`).
+            "DELETE FROM room_watches WHERE room_id NOT IN (SELECT id FROM rooms)
+               AND room_id NOT IN (SELECT room || '@' || hub FROM hub_rooms)",
             "DELETE FROM oauth_codes WHERE expires_at <= unixepoch()",
             // Apps registered a month ago that nobody logged in with.
             "DELETE FROM oauth_clients WHERE created_at < unixepoch() - 30 * 86400

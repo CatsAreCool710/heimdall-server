@@ -1,15 +1,16 @@
-//! Two real servers on local ports, under `.test` names, each with
-//! WebSocket clients logged in as the apps are: what people on one
-//! server can do with people on the other.
+//! Two or three real servers on local ports, under `.test` names, each
+//! with WebSocket clients logged in as the apps are: what people on one
+//! server can do with people on the others.
 
 use std::collections::VecDeque;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use heimdall_e2ee::{AccountSecret, RoomKey};
+use heimdall_proto::federation::{Delivery, DeliveryItem, LinkFrame};
 use heimdall_proto::{
-    BlockTarget, ClientMessage, LookupProblem, PROTOCOL_VERSION, RoomEvent, RoomRequest,
-    ServerMessage,
+    AudioDown, AudioUp, BlockTarget, ClientMessage, LookupProblem, PROTOCOL_VERSION, PushEvent,
+    RoomEvent, RoomRequest, ServerMessage, TurnInfo,
 };
 use heimdall_server::config::FederationSection;
 use heimdall_server::db::Db;
@@ -22,6 +23,7 @@ const ORG: &str = "example.org.heimdall.test";
 const NET: &str = "example.net.heimdall.test";
 /// A server nothing listens at.
 const COM: &str = "example.com.heimdall.test";
+const EDU: &str = "example.edu.heimdall.test";
 const PASSWORD: &str = "test password";
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -74,6 +76,7 @@ async fn servers(
         let config = Config {
             domain: domains[n].into(),
             session_check: Duration::from_millis(50),
+            push_allow_local: true,
             federation,
             ..Config::default()
         };
@@ -104,6 +107,8 @@ struct Person {
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
     account: VecDeque<ServerMessage>,
     room: VecDeque<RoomEvent>,
+    /// The audio frames that came.
+    audio: VecDeque<Vec<u8>>,
     /// What the server gave this connection to sign with.
     challenge: Vec<u8>,
     /// The account's address, as addresses are compared.
@@ -118,6 +123,7 @@ impl Person {
             ws,
             account: VecDeque::new(),
             room: VecDeque::new(),
+            audio: VecDeque::new(),
             challenge: Vec::new(),
             address: heimdall_proto::address_key(name, server.domain),
         };
@@ -188,6 +194,7 @@ impl Person {
                     ServerMessage::Room { event } => self.room.push_back(event),
                     other => self.account.push_back(other),
                 },
+                Message::Binary(frame) => self.audio.push_back(frame.to_vec()),
                 Message::Ping(_) | Message::Pong(_) => continue,
                 other => panic!("unexpected {other:?}"),
             }
@@ -286,6 +293,106 @@ impl Person {
     async fn quiet(&mut self) {
         while self.pull(Duration::from_millis(300)).await {}
         assert!(self.room.is_empty(), "room events arrived: {:?}", self.room);
+        assert!(self.audio.is_empty(), "audio arrived");
+    }
+
+    /// Asks for the floor, for a turn `token` deletes once it is
+    /// stored, and gives the stream this connection was granted.
+    async fn talk(&mut self, key: &RoomKey, note: &[u8], token: &[u8]) -> u32 {
+        use sha2::Digest;
+        self.ask(RoomRequest::TalkStart {
+            room: key.id(),
+            note: note.to_vec(),
+            admin: None,
+            owner: Some(sha2::Sha256::digest(token).to_vec()),
+        })
+        .await;
+        self.find(|e| match e {
+            RoomEvent::TalkGranted { stream, .. } => Some(stream),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Sends audio frames numbered `seqs`, each 20 bytes of `fill`.
+    async fn frames(&mut self, seqs: std::ops::Range<u32>, fill: u8) {
+        for seq in seqs {
+            let frame = AudioUp {
+                seq,
+                payload: vec![fill; 20],
+            };
+            self.ws
+                .send(Message::Binary(frame.encode().into()))
+                .await
+                .unwrap();
+        }
+    }
+
+    /// The next audio frame.
+    async fn hears_audio(&mut self) -> AudioDown {
+        loop {
+            if let Some(frame) = self.audio.pop_front() {
+                return AudioDown::decode(&frame).unwrap();
+            }
+            assert!(self.pull(WAIT).await, "timed out waiting for audio");
+        }
+    }
+
+    /// Hears frames numbered `seqs` of `fill` on `stream`, in order, and
+    /// nothing else.
+    async fn hears_frames(&mut self, stream: u32, seqs: std::ops::Range<u32>, fill: u8) {
+        for seq in seqs {
+            assert_eq!(
+                self.hears_audio().await,
+                AudioDown {
+                    stream,
+                    seq,
+                    payload: vec![fill; 20]
+                }
+            );
+        }
+    }
+
+    /// The next turn someone else starts: its stream here, and who.
+    async fn started(&mut self) -> (u32, u32) {
+        self.find(|e| match e {
+            RoomEvent::TalkStarted { stream, from, .. } => Some((stream, from)),
+            _ => None,
+        })
+        .await
+    }
+
+    /// The stream of the next turn that ends, and why the server ended
+    /// it, if it did.
+    async fn ended(&mut self) -> (u32, Option<String>) {
+        self.find(|e| match e {
+            RoomEvent::TalkEnded { stream, reason, .. } => Some((stream, reason)),
+            _ => None,
+        })
+        .await
+    }
+
+    /// The next voice message this person's server says it stored.
+    async fn stored(&mut self) -> TurnInfo {
+        self.find(|e| match e {
+            RoomEvent::TurnStored { turn, .. } => Some(turn),
+            _ => None,
+        })
+        .await
+    }
+
+    /// The voice messages this person's server keeps of the room.
+    async fn missed(&mut self, key: &RoomKey) -> Vec<TurnInfo> {
+        self.ask(RoomRequest::Missed {
+            room: key.id(),
+            after: 0,
+        })
+        .await;
+        self.find(|e| match e {
+            RoomEvent::Missed { turns, .. } => Some(turns),
+            _ => None,
+        })
+        .await
     }
 
     /// Asks to open the room of `key`: on this person's own server, or
@@ -853,11 +960,14 @@ async fn two_people_on_two_servers_share_a_room() {
     sam.ask(RoomRequest::TalkStart {
         room: room.clone(),
         note: b"note".to_vec(),
-        admin: None,
+        admin: Some(vec![7; 64]),
         owner: None,
     })
     .await;
-    assert!(matches!(sam.event().await, RoomEvent::Error { .. }));
+    assert!(matches!(
+        sam.event().await,
+        RoomEvent::Error { message, .. } if message == "That cannot be asked of another server."
+    ));
 
     // When Sam's connection closes, Kim hears he left.
     drop(sam);
@@ -1056,4 +1166,800 @@ async fn a_device_is_told_when_the_hub_goes_and_comes_back() {
     }
     assert_eq!(sam.history(&key).await, vec![(1, b"while away".to_vec())]);
     sam.quiet().await;
+}
+
+// --- voice ------------------------------------------------------------------
+
+/// Three servers, a room on the first that Kim there started, and in it
+/// Sam on the second with two devices and Ana on the third. Gives the
+/// people and their numbers in the room: Kim, Sam, Sam's tablet, Ana.
+async fn three_in_a_room(all: &[Server], key: &RoomKey) -> ([Person; 4], [u32; 4]) {
+    let mut kim = Person::login(&all[0], "Kim", "kim-device").await;
+    let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
+    let mut tablet = Person::login(&all[1], "Sam", "sam-tablet").await;
+    let mut ana = Person::login(&all[2], "Ana", "ana-device").await;
+    let kim_sub = start_room(&mut kim, key).await;
+    let (sam_sub, _, _) = sam.open(key, Some(ORG)).await;
+    let (tablet_sub, _, _) = tablet.open(key, Some(ORG)).await;
+    let (ana_sub, others, _) = ana.open(key, Some(ORG)).await;
+    assert_eq!(others.len(), 3);
+    // Everyone has heard of everyone before anyone talks.
+    for person in [&mut kim, &mut sam, &mut tablet, &mut ana] {
+        while person.pull(Duration::from_millis(200)).await {}
+        person.room.clear();
+    }
+    (
+        [kim, sam, tablet, ana],
+        [kim_sub, sam_sub, tablet_sub, ana_sub],
+    )
+}
+
+#[tokio::test]
+async fn people_on_three_servers_talk_in_one_room() {
+    let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
+    let key = RoomKey::random();
+    let room = key.id();
+    let ([mut kim, mut sam, mut tablet, mut ana], [kim_sub, sam_sub, _, ana_sub]) =
+        three_in_a_room(&all, &key).await;
+
+    // Sam, on the second server, talks. The hub gives him the floor;
+    // everyone else hears that he started, each under a stream number
+    // of their own server.
+    let sam_stream = sam.talk(&key, b"sam's note", b"sam's token").await;
+    let (kim_stream, from) = kim.started().await;
+    assert_eq!(from, sam_sub);
+    let (ana_stream, from) = ana.started().await;
+    assert_eq!(from, sam_sub);
+    // His own server knows the turn by one number, for him and for his
+    // other device.
+    assert_eq!(tablet.started().await, (sam_stream, sam_sub));
+
+    // His audio reaches the hub's people, the third server's, and his
+    // own other device; never himself.
+    sam.frames(0..5, 1).await;
+    kim.hears_frames(kim_stream, 0..5, 1).await;
+    ana.hears_frames(ana_stream, 0..5, 1).await;
+    tablet.hears_frames(sam_stream, 0..5, 1).await;
+
+    // While he has the floor, nobody else gets it, wherever they are,
+    // and what they send anyway goes nowhere.
+    ana.ask(RoomRequest::TalkStart {
+        room: room.clone(),
+        note: b"ana's note".to_vec(),
+        admin: None,
+        owner: None,
+    })
+    .await;
+    assert_eq!(
+        ana.event().await,
+        RoomEvent::Busy {
+            room: room.clone(),
+            note: b"sam's note".to_vec()
+        }
+    );
+    ana.frames(0..3, 9).await;
+    kim.frames(0..3, 9).await;
+
+    // Long enough to be kept, then he lets go.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    sam.ask(RoomRequest::TalkEnd).await;
+    assert_eq!(kim.ended().await, (kim_stream, None));
+    assert_eq!(ana.ended().await, (ana_stream, None));
+    assert_eq!(tablet.ended().await, (sam_stream, None));
+
+    // The hub stored the voice message, and so did each of the other
+    // servers, for its own people, under its own number.
+    let at_hub = kim.stored().await;
+    assert!(at_hub.millis >= 500);
+    assert_eq!(at_hub.note, b"sam's note");
+    let at_sam = sam.stored().await;
+    assert_eq!(tablet.stored().await, at_sam);
+    let at_ana = ana.stored().await;
+    for copy in [&at_sam, &at_ana] {
+        assert_eq!(
+            (copy.millis, copy.epoch, &copy.note),
+            (at_hub.millis, at_hub.epoch, &at_hub.note)
+        );
+    }
+    // Nobody heard the stray frames.
+    for person in [&mut kim, &mut sam, &mut tablet, &mut ana] {
+        person.quiet().await;
+    }
+
+    // Ana plays it from her own server; so does someone there who was
+    // not listening.
+    ana.ask(RoomRequest::FetchTurn {
+        room: room.clone(),
+        seq: at_ana.seq,
+    })
+    .await;
+    match ana.event().await {
+        RoomEvent::Turn { note, frames, .. } => {
+            assert_eq!(note, b"sam's note");
+            assert_eq!(frames, vec![vec![1u8; 20]; 5]);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    let mut late = Person::login(&all[2], "Kim", "late-device").await;
+    late.open(&key, Some(ORG)).await;
+    assert_eq!(late.missed(&key).await, vec![at_ana.clone()]);
+    drop(late);
+    for person in [&mut kim, &mut sam, &mut tablet, &mut ana] {
+        while person.pull(Duration::from_millis(200)).await {}
+        person.room.clear();
+    }
+
+    // Kim, on the hub, talks: both other servers hear her, one copy
+    // each however many listen there.
+    let kim_own = kim.talk(&key, b"kim's note", b"kim's token").await;
+    let (sam_hears, from) = sam.started().await;
+    assert_eq!(from, kim_sub);
+    assert_eq!(tablet.started().await, (sam_hears, kim_sub));
+    let (ana_hears, _) = ana.started().await;
+    kim.frames(0..4, 2).await;
+    sam.hears_frames(sam_hears, 0..4, 2).await;
+    tablet.hears_frames(sam_hears, 0..4, 2).await;
+    ana.hears_frames(ana_hears, 0..4, 2).await;
+    kim.ask(RoomRequest::TalkEnd).await;
+    assert_eq!(sam.ended().await.0, sam_hears);
+    assert_eq!(ana.ended().await.0, ana_hears);
+    assert_ne!(sam_hears, sam_stream);
+    let _ = kim_own;
+
+    // Ana, on the third server, talks: the second server hears her
+    // through the hub.
+    let ana_own = ana.talk(&key, b"ana's note", b"ana's token").await;
+    let (kim_hears, from) = kim.started().await;
+    assert_eq!(from, ana_sub);
+    let (sam_hears, from) = sam.started().await;
+    assert_eq!(from, ana_sub);
+    ana.frames(0..4, 3).await;
+    kim.hears_frames(kim_hears, 0..4, 3).await;
+    sam.hears_frames(sam_hears, 0..4, 3).await;
+    tablet.started().await;
+    tablet.hears_frames(sam_hears, 0..4, 3).await;
+
+    // Her connection closes while she talks: the turn ends for
+    // everyone.
+    drop(ana);
+    assert_eq!(kim.ended().await.0, kim_hears);
+    assert_eq!(sam.ended().await.0, sam_hears);
+    let _ = ana_own;
+
+    // Sam deletes his voice message with his token: it goes from the
+    // hub and from every server that kept it.
+    let mut ana = Person::login(&all[2], "Ana", "ana-device").await;
+    ana.open(&key, Some(ORG)).await;
+    sam.ask(RoomRequest::Remove {
+        room: room.clone(),
+        seq: at_sam.seq,
+        admin: None,
+        token: Some(b"sam's token".to_vec()),
+    })
+    .await;
+    let removed = |seq: u64| RoomEvent::Removed {
+        room: room.clone(),
+        seq,
+    };
+    assert_eq!(
+        kim.find(|e| matches!(e, RoomEvent::Removed { .. }).then_some(e))
+            .await,
+        removed(at_hub.seq)
+    );
+    assert_eq!(
+        sam.find(|e| matches!(e, RoomEvent::Removed { .. }).then_some(e))
+            .await,
+        removed(at_sam.seq)
+    );
+    assert_eq!(
+        ana.find(|e| matches!(e, RoomEvent::Removed { .. }).then_some(e))
+            .await,
+        removed(at_ana.seq)
+    );
+    assert!(ana.missed(&key).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_voice_message_waits_for_a_server_with_nobody_connected() {
+    let all = servers(&[ORG, NET], |_, _| {}).await;
+    let (org, net) = (&all[0], &all[1]);
+    let key = RoomKey::random();
+    let mut kim = Person::login(org, "Kim", "kim-device").await;
+    let mut sam = Person::login(net, "Sam", "sam-device").await;
+    start_room(&mut kim, &key).await;
+    sam.open(&key, Some(ORG)).await;
+    // Sam goes: his server has no link to the hub any more.
+    drop(sam);
+    kim.find(|e| matches!(e, RoomEvent::Left { .. }).then_some(()))
+        .await;
+
+    kim.talk(&key, b"kim's note", b"token").await;
+    kim.frames(0..3, 4).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    kim.ask(RoomRequest::TalkEnd).await;
+    let at_hub = kim.stored().await;
+
+    // It was delivered meanwhile: he finds it when he comes back.
+    for _ in 0..100 {
+        if net.db.hub_items(&key.id(), ORG).await.unwrap() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut sam = Person::login(net, "Sam", "sam-device").await;
+    sam.open(&key, Some(ORG)).await;
+    let turns = sam.missed(&key).await;
+    assert_eq!(turns.len(), 1);
+    assert_eq!(
+        (turns[0].millis, &turns[0].note),
+        (at_hub.millis, &at_hub.note)
+    );
+    sam.ask(RoomRequest::FetchTurn {
+        room: key.id(),
+        seq: turns[0].seq,
+    })
+    .await;
+    assert!(matches!(
+        sam.event().await,
+        RoomEvent::Turn { frames, .. } if frames == vec![vec![4u8; 20]; 3]
+    ));
+}
+
+type Pushed = tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>;
+
+/// A push service on a local port: gives the endpoint of one
+/// subscription there and what is posted to it.
+async fn push_service() -> (String, Pushed) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = axum::Router::new().route(
+        "/up/{id}",
+        axum::routing::post(move |body: axum::body::Bytes| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(body.to_vec());
+                axum::http::StatusCode::CREATED
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/up/sam", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (url, rx)
+}
+
+#[tokio::test]
+async fn talk_on_another_server_wakes_a_sleeping_device() {
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use web_push_native::p256;
+    use web_push_native::p256::elliptic_curve::sec1::ToSec1Point;
+
+    let all = servers(&[ORG, NET], |_, _| {}).await;
+    let (org, net) = (&all[0], &all[1]);
+    let key = RoomKey::random();
+    let room = key.id();
+    let mut kim = Person::login(org, "Kim", "kim-device").await;
+    start_room(&mut kim, &key).await;
+
+    // Sam's phone opens the room on Kim's server and sets a watch with
+    // its own server. The hub never sees the subscription.
+    let (endpoint, mut pushed) = push_service().await;
+    let secret = p256::SecretKey::from_slice(&[7u8; 32]).unwrap();
+    let p256dh = URL_SAFE_NO_PAD.encode(secret.public_key().to_sec1_point(false).as_bytes());
+    let auth = [9u8; 16];
+    let mut phone = Person::login(net, "Sam", "sam-phone").await;
+    phone.open(&key, Some(ORG)).await;
+    let watch = |id: &str| RoomRequest::Watch {
+        room: room.clone(),
+        watch: id.into(),
+        endpoint: endpoint.clone(),
+        p256dh: p256dh.clone(),
+        auth: URL_SAFE_NO_PAD.encode(auth),
+    };
+    let watches = || async {
+        net.db
+            .watches(&heimdall_server::db::hub_key(&room, ORG))
+            .await
+            .unwrap()
+            .len()
+    };
+    phone.ask(watch("watch-1")).await;
+    for _ in 0..100 {
+        if watches().await == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(watches().await, 1);
+    assert!(org.db.watches(&room).await.unwrap().is_empty());
+
+    // While the phone listens, talk wakes nobody.
+    kim.talk(&key, b"note", b"token").await;
+    phone.started().await;
+    kim.ask(RoomRequest::TalkEnd).await;
+    phone.ended().await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), pushed.recv())
+            .await
+            .is_err(),
+        "a push arrived"
+    );
+
+    // Another device on Sam's server, with a watch of its own, keeps
+    // the link up; the phone goes to sleep. Talk wakes the phone,
+    // naming only the room, and not the device that listens.
+    let mut ana = Person::login(net, "Ana", "ana-device").await;
+    ana.open(&key, Some(ORG)).await;
+    ana.ask(watch("watch-2")).await;
+    for _ in 0..100 {
+        if watches().await == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(phone);
+    kim.find(|e| matches!(e, RoomEvent::Left { .. }).then_some(()))
+        .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    kim.talk(&key, b"note", b"token").await;
+    kim.ask(RoomRequest::TalkEnd).await;
+    let body = tokio::time::timeout(WAIT, pushed.recv())
+        .await
+        .expect("no push arrived")
+        .unwrap();
+    let plain = web_push_native::decrypt(body, &secret, &auth).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<PushEvent>(&plain).unwrap(),
+        PushEvent::Talk { room: room.clone() }
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), pushed.recv())
+            .await
+            .is_err(),
+        "a device that listens was woken"
+    );
+
+    // Nobody of Sam's server is connected: there is no link, and the
+    // hub says so with a request instead. The phone was woken a moment
+    // ago and is left alone; the other device is woken now.
+    drop(ana);
+    kim.find(|e| matches!(e, RoomEvent::Left { .. }).then_some(()))
+        .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    kim.talk(&key, b"note", b"token").await;
+    kim.ask(RoomRequest::TalkEnd).await;
+    let body = tokio::time::timeout(WAIT, pushed.recv())
+        .await
+        .expect("no push arrived")
+        .unwrap();
+    let plain = web_push_native::decrypt(body, &secret, &auth).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<PushEvent>(&plain).unwrap(),
+        PushEvent::Talk { room: room.clone() }
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), pushed.recv())
+            .await
+            .is_err(),
+        "a device was woken twice in a minute"
+    );
+}
+
+// --- a hub that is not what it should be ---------------------------------------
+
+type HubLink = axum::extract::ws::WebSocket;
+
+/// A server in place of `EDU` that is not what it should be: it
+/// publishes a discovery document and takes a follower's live link, and
+/// the test says on the link whatever a faulty or hostile hub might.
+/// Gives where it is, and the links followers open.
+async fn hostile_hub() -> (String, tokio::sync::mpsc::UnboundedReceiver<HubLink>) {
+    // A real server's document, with the endpoint moved here.
+    let real = servers(&[EDU], |_, _| {}).await;
+    let at = real[0].url.replace("ws://", "http://").replace("/ws", "");
+    let text = reqwest::get(format!("{at}/.well-known/heimdall"))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let mut document: serde_json::Value = serde_json::from_slice(&text).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    document["federation"]["endpoint"] = format!("{base}/s2s/1").into();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = axum::Router::new()
+        .route(
+            "/.well-known/heimdall",
+            axum::routing::get(move || {
+                let document = document.clone();
+                async move { axum::Json(document) }
+            }),
+        )
+        .route(
+            "/s2s/1/ws",
+            axum::routing::get(move |upgrade: axum::extract::ws::WebSocketUpgrade| {
+                let tx = tx.clone();
+                async move {
+                    upgrade
+                        .max_message_size(heimdall_proto::MAX_FRAME)
+                        .on_upgrade(move |socket| async move {
+                            let _ = tx.send(socket);
+                        })
+                }
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (base, rx)
+}
+
+async fn hub_says(link: &mut HubLink, frame: &LinkFrame) {
+    let text = serde_json::to_string(frame).unwrap();
+    link.send(axum::extract::ws::Message::Text(text.into()))
+        .await
+        .unwrap();
+}
+
+async fn hub_audio(link: &mut HubLink, stream: u32, seq: u32, fill: u8) {
+    let frame = AudioDown {
+        stream,
+        seq,
+        payload: vec![fill; 20],
+    };
+    link.send(axum::extract::ws::Message::Binary(frame.encode().into()))
+        .await
+        .unwrap();
+}
+
+/// The next frame the follower sends, or `None` once it closed the
+/// link.
+async fn hub_hears(link: &mut HubLink) -> Option<LinkFrame> {
+    use axum::extract::ws::Message;
+    loop {
+        let msg = tokio::time::timeout(WAIT, link.next())
+            .await
+            .expect("the follower said nothing");
+        match msg {
+            Some(Ok(Message::Text(text))) => {
+                return Some(serde_json::from_str(text.as_str()).unwrap());
+            }
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+            _ => return None,
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_hub_that_is_not_what_it_should_be_is_not_believed() {
+    let (base, mut links) = hostile_hub().await;
+    let all = servers(&[NET], |_, federation| {
+        federation.test_peers.insert(EDU.into(), base.clone());
+    })
+    .await;
+    let key = RoomKey::random();
+    let room = key.id();
+    let other = RoomKey::random().id();
+    let mut sam = Person::login(&all[0], "Sam", "sam-device").await;
+    sam.ask_open(&key, Some(EDU)).await;
+    let mut hub = tokio::time::timeout(WAIT, links.recv())
+        .await
+        .expect("no link was opened")
+        .unwrap();
+    let conn = match hub_hears(&mut hub).await {
+        Some(LinkFrame::Conn { conn, account, .. }) => {
+            assert_eq!(account, sam.address);
+            conn
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(matches!(
+        hub_hears(&mut hub).await,
+        Some(LinkFrame::Request {
+            request: RoomRequest::Open { watch: None, .. },
+            ..
+        })
+    ));
+    let to_sam = |event: RoomEvent| LinkFrame::Events {
+        to: vec![conn],
+        event,
+    };
+    hub_says(
+        &mut hub,
+        &to_sam(RoomEvent::Opened {
+            room: room.clone(),
+            sub: 1,
+            exists: true,
+            others: vec![2],
+            talk_limit: 60,
+            channel: None,
+            retention: heimdall_proto::Retention::ANY,
+            last: 0,
+        }),
+    )
+    .await;
+    sam.find(|e| matches!(e, RoomEvent::Opened { .. }).then_some(()))
+        .await;
+    let started = |room: &str, stream: u32| RoomEvent::TalkStarted {
+        room: room.into(),
+        stream,
+        from: 2,
+        note: b"note".to_vec(),
+    };
+
+    // Audio for a turn nobody was told of goes nowhere. Neither does a
+    // turn in a room he did not open, or what the hub stored, said as
+    // an event.
+    hub_audio(&mut hub, 99, 0, 9).await;
+    hub_says(&mut hub, &to_sam(started(&other, 3))).await;
+    hub_audio(&mut hub, 3, 0, 9).await;
+    hub_says(
+        &mut hub,
+        &to_sam(RoomEvent::TurnStored {
+            room: room.clone(),
+            turn: TurnInfo {
+                seq: 1,
+                at: 0,
+                millis: 1000,
+                size: 100,
+                epoch: 0,
+                note: b"note".to_vec(),
+            },
+        }),
+    )
+    .await;
+    hub_says(
+        &mut hub,
+        &LinkFrame::Wake {
+            room: other.clone(),
+        },
+    )
+    .await;
+    sam.quiet().await;
+
+    // A turn in his room reaches him under a number of his own server,
+    // with its audio.
+    hub_says(&mut hub, &to_sam(started(&room, 5))).await;
+    let (own, from) = sam.started().await;
+    assert_eq!(from, 2);
+    assert_ne!(own, 5);
+    for seq in 0..3 {
+        hub_audio(&mut hub, 5, seq, 4).await;
+    }
+    sam.hears_frames(own, 0..3, 4).await;
+
+    // More than anyone talks is cut to what one device may send.
+    for seq in 0..600 {
+        hub_audio(&mut hub, 5, 10 + seq, 4).await;
+    }
+    while sam.pull(Duration::from_millis(300)).await {}
+    assert!(
+        sam.audio.len() >= 90 && sam.audio.len() < 400,
+        "{} frames were passed on",
+        sam.audio.len()
+    );
+    sam.audio.clear();
+
+    // Once the turn ended, its audio goes nowhere.
+    hub_says(
+        &mut hub,
+        &to_sam(RoomEvent::TalkEnded {
+            room: room.clone(),
+            stream: 5,
+            reason: None,
+        }),
+    )
+    .await;
+    assert_eq!(sam.ended().await, (own, None));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    hub_audio(&mut hub, 5, 700, 4).await;
+    sam.quiet().await;
+
+    // A hub has no more turns going than there are rooms open with it,
+    // and a few to spare.
+    for stream in 100..160 {
+        hub_says(&mut hub, &to_sam(started(&room, stream))).await;
+    }
+    while sam.pull(Duration::from_millis(300)).await {}
+    let told = sam
+        .room
+        .iter()
+        .filter(|e| matches!(e, RoomEvent::TalkStarted { .. }))
+        .count();
+    assert!((1..=17).contains(&told), "{told} turns were passed on");
+    sam.room.clear();
+
+    // What it delivers as stored voice is kept once, only for a room
+    // he opened there, and only if it is no more than a turn can be.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let turn = |id: u64, room: &str, seq: u64, frames: Vec<Vec<u8>>, note: usize| Delivery {
+        id,
+        room: room.into(),
+        at: now,
+        item: DeliveryItem::Turn {
+            seq,
+            epoch: 3,
+            millis: 1500,
+            note: vec![8; note],
+            frames,
+        },
+    };
+    let small = vec![vec![6u8; 20]; 4];
+    hub_says(
+        &mut hub,
+        &LinkFrame::Deliver {
+            deliveries: vec![
+                turn(1, &other, 7, small.clone(), 10),
+                turn(2, &room, 0, small.clone(), 10),
+                turn(3, &room, 8, small.clone(), heimdall_proto::MAX_NOTE + 1),
+                turn(4, &room, 9, Vec::new(), 10),
+                turn(5, &room, 7, small.clone(), 10),
+                turn(6, &room, 7, small.clone(), 10),
+            ],
+        },
+    )
+    .await;
+    let too_long = vec![vec![6u8; 1000]; heimdall_proto::MAX_STORED_TURN / 1000 + 1];
+    hub_says(
+        &mut hub,
+        &LinkFrame::Deliver {
+            deliveries: vec![turn(7, &room, 10, too_long, 10)],
+        },
+    )
+    .await;
+    loop {
+        match hub_hears(&mut hub).await {
+            Some(LinkFrame::Delivered { through: 7 }) => break,
+            Some(_) => continue,
+            None => panic!("the follower closed the link"),
+        }
+    }
+    let stored = sam.stored().await;
+    assert_eq!((stored.millis, stored.epoch), (1500, 3));
+    sam.quiet().await;
+    assert_eq!(sam.missed(&key).await, vec![stored.clone()]);
+    sam.ask(RoomRequest::FetchTurn {
+        room: room.clone(),
+        seq: stored.seq,
+    })
+    .await;
+    assert!(matches!(
+        sam.event().await,
+        RoomEvent::Turn { frames, .. } if frames == small
+    ));
+
+    // A hub that says what only a follower says is cut off, and he is
+    // told it cannot be reached.
+    hub_says(&mut hub, &LinkFrame::Gone { conn }).await;
+    assert!(matches!(
+        sam.find(|e| matches!(e, RoomEvent::Unreachable { .. }).then_some(e))
+            .await,
+        RoomEvent::Unreachable { hub, .. } if hub == EDU
+    ));
+}
+
+// --- how long voice takes ------------------------------------------------------
+
+/// The median, the 95th percentile and the longest of `times`, in
+/// milliseconds.
+fn spread(times: &mut [Duration]) -> String {
+    times.sort();
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    format!(
+        "median {:.2} ms, 95th percentile {:.2} ms, longest {:.2} ms",
+        ms(times[times.len() / 2]),
+        ms(times[times.len() * 95 / 100]),
+        ms(times[times.len() - 1])
+    )
+}
+
+/// Measures what a server between a talker and a listener adds, with
+/// every server on this machine: how long the floor takes to be given,
+/// and how long a frame takes from the talker's socket to a listener's.
+/// The network between real servers comes on top. Run it with
+/// `cargo test --release --test federation voice_latency -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "a measurement, not a check"]
+async fn voice_latency_across_servers() {
+    const TURNS: usize = 40;
+    const FRAMES: u32 = 250;
+    let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
+    let key = RoomKey::random();
+    let ([mut kim, mut sam, mut tablet, mut ana], _) = three_in_a_room(&all, &key).await;
+    // Someone else on the hub, to hear Kim without any other server.
+    let mut near = Person::login(&all[0], "Ana", "near-device").await;
+    near.open(&key, None).await;
+    for person in [&mut kim, &mut sam, &mut tablet, &mut ana, &mut near] {
+        while person.pull(Duration::from_millis(200)).await {}
+        person.room.clear();
+    }
+
+    // The floor: from asking to being told it is given.
+    let mut own = Vec::new();
+    let mut across = Vec::new();
+    for _ in 0..TURNS {
+        for (talker, times) in [(&mut kim, &mut own), (&mut sam, &mut across)] {
+            let asked = std::time::Instant::now();
+            talker.talk(&key, b"note", b"token").await;
+            times.push(asked.elapsed());
+            talker.ask(RoomRequest::TalkEnd).await;
+            // Past the turn, and the limit on how often one may ask.
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+    }
+    println!("floor, talker on the hub:            {}", spread(&mut own));
+    println!(
+        "floor, talker on another server:     {}",
+        spread(&mut across)
+    );
+    for person in [&mut kim, &mut sam, &mut tablet, &mut ana, &mut near] {
+        while person.pull(Duration::from_millis(300)).await {}
+        person.room.clear();
+        person.audio.clear();
+    }
+
+    // A frame: from the talker's socket to each listener's.
+    async fn heard(person: &mut Person, sent: std::time::Instant) -> Duration {
+        person.hears_audio().await;
+        sent.elapsed()
+    }
+    // Kim talks on the hub.
+    let (mut same, mut one) = (Vec::new(), Vec::new());
+    kim.talk(&key, b"note", b"token").await;
+    for seq in 0..FRAMES {
+        let sent = std::time::Instant::now();
+        kim.frames(seq..seq + 1, 1).await;
+        let (a, b, _, _) = tokio::join!(
+            heard(&mut near, sent),
+            heard(&mut sam, sent),
+            heard(&mut tablet, sent),
+            heard(&mut ana, sent)
+        );
+        same.push(a);
+        one.push(b);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    kim.ask(RoomRequest::TalkEnd).await;
+    println!(
+        "frame, hub to a listener on the hub:             {}",
+        spread(&mut same)
+    );
+    println!(
+        "frame, hub to a listener on another server:      {}",
+        spread(&mut one)
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Sam talks on the second server.
+    let (mut shortcut, mut up, mut two) = (Vec::new(), Vec::new(), Vec::new());
+    sam.talk(&key, b"note", b"token").await;
+    for seq in 0..FRAMES {
+        let sent = std::time::Instant::now();
+        sam.frames(seq..seq + 1, 1).await;
+        let (a, b, c, _) = tokio::join!(
+            heard(&mut tablet, sent),
+            heard(&mut kim, sent),
+            heard(&mut ana, sent),
+            heard(&mut near, sent)
+        );
+        shortcut.push(a);
+        up.push(b);
+        two.push(c);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    sam.ask(RoomRequest::TalkEnd).await;
+    println!(
+        "frame, to another device on the talker's server: {}",
+        spread(&mut shortcut)
+    );
+    println!(
+        "frame, another server to a listener on the hub:  {}",
+        spread(&mut up)
+    );
+    println!(
+        "frame, through the hub to a third server:        {}",
+        spread(&mut two)
+    );
 }

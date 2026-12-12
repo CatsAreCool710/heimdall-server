@@ -1381,7 +1381,7 @@ async fn a_follower_is_held_to_its_own_accounts_and_fresh_proofs() {
     assert_eq!(error(event(&mut hostile, 2).await), NO_ACCESS);
 
     // History, lookups, notes and push watches are not the hub's to
-    // answer; neither is talking yet.
+    // answer.
     for request in [
         RoomRequest::History {
             room: key.id(),
@@ -1764,4 +1764,197 @@ async fn blocking_a_server_closes_its_link_and_drops_what_waited_for_it() {
     // A new link is refused before anything is said on it.
     let again = net.federation().await.open_link(ORG).await;
     assert!(matches!(again, Err(SendError::Refused { status: 403, .. })));
+}
+
+/// Sends an audio frame up the link as connection `conn`'s.
+async fn say_audio(link: &mut Link, conn: u64, seq: u32, fill: u8) {
+    use futures_util::SinkExt;
+    let frame = heimdall_proto::AudioUp {
+        seq,
+        payload: vec![fill; 20],
+    }
+    .encode();
+    let framed = heimdall_proto::federation::link_audio_up(conn, &frame);
+    link.send(tokio_tungstenite::tungstenite::Message::Binary(
+        framed.into(),
+    ))
+    .await
+    .unwrap();
+}
+
+/// The next frame of the hub's that `pick` takes; the others are
+/// dropped.
+async fn hears<T>(link: &mut Link, mut pick: impl FnMut(LinkFrame) -> Option<T>) -> T {
+    loop {
+        let frame = heard(link).await.expect("the hub closed the link");
+        if let Some(found) = pick(frame) {
+            return found;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_follower_is_held_to_the_floor_and_the_frame_rate() {
+    use futures_util::SinkExt;
+    let (_org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
+    let key = RoomKey::random();
+    let room = key.id();
+    let challenge = vec![7u8; 32];
+    let sam = heimdall_proto::address_key("Sam", NET);
+    let ana = heimdall_proto::address_key("Ana", NET);
+    let mut hostile = link(&net, ORG).await;
+    for (conn, account) in [(1, &sam), (2, &ana)] {
+        say(
+            &mut hostile,
+            &LinkFrame::Conn {
+                conn,
+                account: account.clone(),
+                challenge: challenge.clone(),
+                hidden: false,
+            },
+        )
+        .await;
+        let at = clock();
+        let request = RoomRequest::Open {
+            room: room.clone(),
+            hub: Some(ORG.into()),
+            at: Some(at),
+            auth_key: key.auth_key(),
+            proof: key.prove_remote(&challenge, ORG, account, at),
+            watch: None,
+        };
+        say(&mut hostile, &LinkFrame::Request { conn, request }).await;
+        hears(&mut hostile, |frame| {
+            matches!(frame, LinkFrame::Events { to, event: RoomEvent::Opened { .. } } if to == [conn])
+                .then_some(())
+        })
+        .await;
+    }
+    say(
+        &mut hostile,
+        &LinkFrame::Request {
+            conn: 1,
+            request: RoomRequest::Create {
+                room: room.clone(),
+                group_info: b"info".to_vec(),
+                closable: true,
+            },
+        },
+    )
+    .await;
+    hears(&mut hostile, |frame| {
+        matches!(
+            frame,
+            LinkFrame::Events {
+                event: RoomEvent::Accepted { .. },
+                ..
+            }
+        )
+        .then_some(())
+    })
+    .await;
+
+    // Audio before anyone has the floor goes nowhere.
+    say_audio(&mut hostile, 2, 0, 9).await;
+    // A takeover signed as channel staff is not taken from another
+    // server.
+    say(
+        &mut hostile,
+        &LinkFrame::Request {
+            conn: 2,
+            request: RoomRequest::TalkStart {
+                room: room.clone(),
+                note: b"note".to_vec(),
+                admin: Some(vec![7; 64]),
+                owner: None,
+            },
+        },
+    )
+    .await;
+    let refused = hears(&mut hostile, |frame| match frame {
+        LinkFrame::Events {
+            to,
+            event: RoomEvent::Error { message, .. },
+        } if to == [2] => Some(message),
+        _ => None,
+    })
+    .await;
+    assert_eq!(refused, "That cannot be asked of another server.");
+
+    // The first connection takes the floor. The other is told, on the
+    // same link.
+    say(
+        &mut hostile,
+        &LinkFrame::Request {
+            conn: 1,
+            request: RoomRequest::TalkStart {
+                room: room.clone(),
+                note: b"sam's note".to_vec(),
+                admin: None,
+                owner: None,
+            },
+        },
+    )
+    .await;
+    hears(&mut hostile, |frame| {
+        matches!(
+            frame,
+            LinkFrame::Events {
+                event: RoomEvent::TalkGranted { .. },
+                ..
+            }
+        )
+        .then_some(())
+    })
+    .await;
+
+    // Its audio is taken. What the follower sends as the connection
+    // that does not hold the floor, as one it never named, or as no
+    // frame at all, is dropped.
+    for seq in 0..5 {
+        say_audio(&mut hostile, 1, seq, 1).await;
+    }
+    say_audio(&mut hostile, 2, 5, 9).await;
+    say_audio(&mut hostile, 77, 6, 9).await;
+    hostile
+        .send(tokio_tungstenite::tungstenite::Message::Binary(
+            vec![1, 2, 3].into(),
+        ))
+        .await
+        .unwrap();
+    // More than anyone talks is cut to what one device may send.
+    for seq in 0..600 {
+        say_audio(&mut hostile, 1, 100 + seq, 2).await;
+    }
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    say(
+        &mut hostile,
+        &LinkFrame::Request {
+            conn: 1,
+            request: RoomRequest::TalkEnd,
+        },
+    )
+    .await;
+
+    // The hub kept the turn, and sends it to the follower as a
+    // delivery: it shows what the hub took. Nothing of the turn's audio
+    // came back down the talker's own link (`heard` would have ended).
+    let frames = hears(&mut hostile, |frame| match frame {
+        LinkFrame::Deliver { deliveries } => deliveries.into_iter().find_map(|d| match d.item {
+            DeliveryItem::Turn { frames, note, .. } => {
+                assert_eq!(note, b"sam's note");
+                Some(frames)
+            }
+            _ => None,
+        }),
+        _ => None,
+    })
+    .await;
+    assert_eq!(frames[..5], vec![vec![1u8; 20]; 5]);
+    assert!(frames.iter().all(|f| f != &vec![9u8; 20]));
+    assert!(
+        frames.len() >= 100 && frames.len() < 400,
+        "{} frames were taken",
+        frames.len()
+    );
 }

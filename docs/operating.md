@@ -584,14 +584,37 @@ conversations your server hosts.
 - **The other server** passes its people's requests on and passes the
   answers back. It checks each device's proof that it holds the
   conversation's key before it passes anything on. It answers history
-  requests itself, and it keeps push subscriptions to itself: the
-  hosting server never learns a push address.
+  requests itself, and it keeps push subscriptions to itself.
 - **Stored messages** are kept by each server for its own people,
   encrypted, under its own `[history]` settings and the conversation's
   history setting. A server that does not host a conversation keeps a
   message only when the hosting server keeps it too. When the sender
   deletes a message, the hosting server tells every other server, and
   each deletes its copy.
+- **Voice** passes through the hosting server. It gives the floor, so
+  one person talks at a time whatever server they are on, and it holds
+  everyone to the talk time limit. A talker's own server sends each
+  audio frame to the hosting server and, at the same moment, to its own
+  other people in the conversation. The hosting server sends one copy
+  to each other server with people in the conversation, however many
+  listen there: about 24 kbit/s for each such server while someone
+  talks. No server keeps frames back: each is passed on as it arrives.
+  The audio stays end-to-end encrypted, and no server can hear it.
+  Voice uses the same WebSocket as everything else between two
+  servers. It needs no port of its own.
+- **Stored voice messages**: the hosting server keeps a voice message
+  as it does for a conversation of its own, and sends it whole to every
+  other server with people in the conversation once the talker has
+  finished. Each of those keeps it for its own people, under its own
+  `[history]` settings, whether or not anyone there was listening. A
+  voice message is at most 640 KiB.
+- **Push notifications** stay with each person's own server. When
+  someone starts talking, the hosting server tells every other server
+  with people in the conversation: on the link if there is one,
+  otherwise with a request to `/s2s/1/wake`, at most once a minute for
+  each conversation and server. Each server then sends its usual push
+  to its own devices that watch the conversation and do not have it
+  open. The hosting server never learns a push address.
 - **A server that cannot be reached** misses nothing for 24 hours. The
   hosting server holds what the conversation keeps for it, encrypted,
   and sends it when it is back, trying again after 2 seconds, then 4,

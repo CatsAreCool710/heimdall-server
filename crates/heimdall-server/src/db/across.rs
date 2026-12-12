@@ -318,7 +318,12 @@ impl Db {
 
     /// Forgets `room` at `hub` and everything kept of it here.
     pub async fn forget_hub_room(&self, room: &str, hub: &str) -> anyhow::Result<()> {
-        self.purge_room(&hub_key(room, hub)).await?;
+        let key = hub_key(room, hub);
+        self.purge_room(&key).await?;
+        sqlx::query("DELETE FROM room_watches WHERE room_id = ?")
+            .bind(&key)
+            .execute(&self.pool)
+            .await?;
         for table in ["hub_rooms", "hub_gaps"] {
             sqlx::query(&format!("DELETE FROM {table} WHERE room = ? AND hub = ?"))
                 .bind(room)
@@ -385,6 +390,63 @@ impl Db {
             .execute(&self.pool)
             .await?;
         Ok(Some(seq))
+    }
+
+    /// Keeps a voice turn of a room another server hosts, filed under
+    /// `turn.room`, with the hub's number for it. `None` if the hub sent
+    /// it before, or it cannot be kept.
+    pub async fn store_hub_turn(
+        &self,
+        hub_seq: u64,
+        turn: super::NewTurn<'_>,
+    ) -> anyhow::Result<Option<heimdall_proto::TurnInfo>> {
+        if self.seq_of_hub_item(turn.room, hub_seq).await?.is_some() {
+            return Ok(None);
+        }
+        let key = turn.room;
+        let Some(stored) = self.store_turn(turn).await? else {
+            return Ok(None);
+        };
+        sqlx::query("UPDATE room_items SET hub_seq = ? WHERE room = ? AND seq = ?")
+            .bind(hub_seq as i64)
+            .bind(key)
+            .bind(stored.seq as i64)
+            .execute(&self.pool)
+            .await?;
+        Ok(Some(stored))
+    }
+
+    /// Sets a push watch on `room` at `hub`, filed under the room's name
+    /// here. False if this server's people did not open the room there,
+    /// or it has as many watches as a room may.
+    pub async fn watch_hub_room(
+        &self,
+        room: &str,
+        hub: &str,
+        watch: &str,
+        endpoint: &str,
+        keys: (&[u8], &[u8]),
+    ) -> anyhow::Result<bool> {
+        let done = sqlx::query(
+            "INSERT INTO room_watches (room_id, watch, endpoint, p256dh, auth, refreshed_at)
+             SELECT ?1, ?2, ?3, ?4, ?5, unixepoch()
+             WHERE EXISTS (SELECT 1 FROM hub_rooms WHERE room = ?7 AND hub = ?8)
+               AND ((SELECT COUNT(*) FROM room_watches WHERE room_id = ?1) < ?6
+                    OR EXISTS (SELECT 1 FROM room_watches WHERE room_id = ?1 AND watch = ?2))
+             ON CONFLICT (room_id, watch) DO UPDATE SET endpoint = excluded.endpoint, p256dh = excluded.p256dh, auth = excluded.auth,
+                    refreshed_at = excluded.refreshed_at",
+        )
+        .bind(hub_key(room, hub))
+        .bind(watch)
+        .bind(endpoint)
+        .bind(keys.0)
+        .bind(keys.1)
+        .bind(super::MAX_WATCHES_PER_ROOM)
+        .bind(room)
+        .bind(hub)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
     }
 
     /// This server's number for the item the hub numbered `hub_seq`.

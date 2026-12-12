@@ -131,10 +131,11 @@ location /s2s/ {
 - Leave the location out when federation is off. The server answers
   `/s2s/` with "not found" anyway.
 
-Conversations that people on two servers share go over a WebSocket
-between the servers, at `/s2s/1/ws`. It needs a location of its own,
-before the one above, because a WebSocket needs the `Upgrade` and
-`Connection` headers that the other requests must not have:
+Conversations that people on two servers share, with their voice, go
+over a WebSocket between the servers, at `/s2s/1/ws`. It needs a
+location of its own, before the one above, because a WebSocket needs
+the `Upgrade` and `Connection` headers that the other requests must not
+have:
 
 ```nginx
 location = /s2s/1/ws {

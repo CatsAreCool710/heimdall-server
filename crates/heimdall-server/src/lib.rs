@@ -1063,7 +1063,13 @@ pub(crate) async fn run_session(
             Inbound::Binary(bytes) => {
                 // Faster than anyone talks: dropped. A burst after a
                 // stall, as the network hands over what it held, is not.
-                if state.throttle.frame(user_id) && !state.hub.lock().audio(conn, &bytes) {
+                if state.throttle.frame(user_id)
+                    && !state.hub.lock().audio(conn, &bytes)
+                    && !state
+                        .federation
+                        .as_ref()
+                        .is_some_and(|f| f.audio(&state, room_conn, &bytes))
+                {
                     state.rooms.lock().audio(room_conn, &bytes);
                 }
             }

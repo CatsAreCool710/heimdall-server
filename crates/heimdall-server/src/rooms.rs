@@ -40,7 +40,7 @@ const OWNER_LEN: usize = 32;
 const MAX_POLICY: usize = 64 * 1024;
 
 /// Longest push watch name: they are random ids.
-const MAX_WATCH: usize = 64;
+pub(crate) const MAX_WATCH: usize = 64;
 
 /// Longest push endpoint URL.
 const MAX_ENDPOINT: usize = 1024;
@@ -220,6 +220,33 @@ impl Rooms {
         }
     }
 
+    /// Queues something `room` keeps for the servers that follow it:
+    /// what does not go to them as an event.
+    pub fn keep_for_followers(&self, room: &str, at: i64, item: DeliveryItem) {
+        self.relay(room, at, item);
+    }
+
+    /// Whether a server other than this one follows `room`.
+    pub fn followed(&self, room: &str) -> bool {
+        self.relay
+            .as_ref()
+            .is_some_and(|relay| relay.followed.read().contains(room))
+    }
+
+    /// A stream number no turn here has now: for a turn in a room
+    /// another server hosts, whose own numbers mean nothing here.
+    pub fn new_stream(&mut self) -> u32 {
+        self.next_stream = self.next_stream.wrapping_add(1) & !ECHO_STREAM;
+        self.next_stream
+    }
+
+    /// Sends an audio frame to one device's connection.
+    pub fn send_audio(&self, conn: RoomConnId, frame: &bytes::Bytes) {
+        if let Some(Sink::Device(tx)) = self.conns.get(&conn).map(|c| &c.tx) {
+            let _ = tx.send(Outbound::Binary(frame.clone()));
+        }
+    }
+
     pub fn connect(&mut self, tx: Sink, account: String, user_id: i64) -> RoomConnId {
         self.next_conn += 1;
         self.conns.insert(
@@ -298,7 +325,9 @@ impl Rooms {
     /// Sends to the room's connections, but not `except`.
     fn broadcast(&self, room: &str, except: Option<RoomConnId>, event: &RoomEvent) {
         let kept = kept_item(event);
-        let queued = kept.is_some();
+        // A stored turn reaches a follower through its queue too, with
+        // its frames ([`Rooms::keep_for_followers`]).
+        let queued = kept.is_some() || matches!(event, RoomEvent::TurnStored { .. });
         if let Some((at, item)) = kept {
             self.relay(room, at, item);
         }
@@ -923,9 +952,26 @@ impl Rooms {
         }
         .encode();
         let frame = bytes::Bytes::from(frame);
+        // A talker's own server plays the turn to its other devices
+        // itself: nothing goes back down its link.
+        let from = match self.conns.get(&conn).map(|c| &c.tx) {
+            Some(Sink::Link { link, .. }) => Some(*link),
+            _ => None,
+        };
+        // One copy for each other server, however many listen there.
+        let mut sent: Vec<u64> = Vec::new();
         for target in live.subs.values().filter(|c| **c != conn) {
-            if let Some(Sink::Device(tx)) = self.conns.get(target).map(|c| &c.tx) {
-                let _ = tx.send(Outbound::Binary(frame.clone()));
+            match self.conns.get(target).map(|c| &c.tx) {
+                Some(Sink::Device(tx)) => {
+                    let _ = tx.send(Outbound::Binary(frame.clone()));
+                }
+                Some(Sink::Link { link, tx, .. })
+                    if Some(*link) != from && !sent.contains(link) =>
+                {
+                    sent.push(*link);
+                    let _ = tx.send(Outbound::Binary(frame.clone()));
+                }
+                _ => {}
             }
         }
     }
@@ -1118,6 +1164,36 @@ struct Who {
     remote: bool,
 }
 
+/// Said when a room has as many push watches as it may.
+pub(crate) const NO_MORE_WATCHES: &str =
+    "That conversation cannot take more notification subscriptions.";
+
+/// Checks the push subscription a device asks to watch a room with:
+/// that this server pushes, the subscription's size and keys, and how
+/// fast the account sets watches. Returns the subscription's keys, or
+/// what to tell the device.
+pub(crate) fn checked_watch(
+    state: &AppState,
+    user_id: i64,
+    watch: &str,
+    endpoint: &str,
+    p256dh: &str,
+    auth: &str,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let Some(push) = &state.push else {
+        return Err("This server does not send push notifications.".into());
+    };
+    if watch.len() > MAX_WATCH || endpoint.len() > MAX_ENDPOINT {
+        return Err("That notification subscription is too long.".into());
+    }
+    // Watches are stored without their account, so it is how fast one
+    // may set them that is limited, not how many it has.
+    if !state.throttle.watch(user_id) {
+        return Err("Too many notification subscriptions. Try again later.".into());
+    }
+    push.check(endpoint, p256dh, auth)
+}
+
 /// Why a request another server passes on is not taken, if it is not.
 /// Lookups, notes, history and push watches are the device's own
 /// server's to answer, and a channel's staff act through their own
@@ -1136,8 +1212,9 @@ fn not_for_remote(request: &RoomRequest) -> Option<&'static str> {
         | R::Message { .. }
         | R::SetRetention { .. }
         | R::Nudge { admin: None, .. }
-        | R::Remove { admin: None, .. } => None,
-        R::TalkStart { .. } | R::TalkEnd => Some("Talking across servers is not supported yet."),
+        | R::Remove { admin: None, .. }
+        | R::TalkStart { admin: None, .. }
+        | R::TalkEnd => None,
         _ => Some("That cannot be asked of another server."),
     }
 }
@@ -2017,6 +2094,13 @@ async fn handle_inner(
                 .lock()
                 .talk_start(conn, &room, note, takeover, epoch, owner);
             if let Some(listening) = listening {
+                // The servers that follow the room wake their own
+                // people's devices.
+                if let Some(federation) = &state.federation
+                    && state.rooms.lock().followed(&room)
+                {
+                    tokio::spawn(federation.clone().wake(state.clone(), room.clone()));
+                }
                 tokio::spawn(crate::push::talk(state.clone(), room, listening));
             }
         }
@@ -2249,33 +2333,7 @@ async fn handle_inner(
                 });
                 return Ok(());
             }
-            let Some(push) = &state.push else {
-                send(RoomEvent::Error {
-                    room: None,
-                    request: None,
-                    message: "This server does not send push notifications.".into(),
-                });
-                return Ok(());
-            };
-            if watch.len() > MAX_WATCH || endpoint.len() > MAX_ENDPOINT {
-                send(RoomEvent::Error {
-                    room: None,
-                    request: None,
-                    message: "That notification subscription is too long.".into(),
-                });
-                return Ok(());
-            }
-            // Watches are stored without their account, so it is how fast
-            // one may set them that is limited, not how many it has.
-            if !state.throttle.watch(user_id) {
-                send(RoomEvent::Error {
-                    room: None,
-                    request: None,
-                    message: "Too many notification subscriptions. Try again later.".into(),
-                });
-                return Ok(());
-            }
-            match push.check(&endpoint, &p256dh, &auth) {
+            match checked_watch(state, user_id, &watch, &endpoint, &p256dh, &auth) {
                 Ok((p256dh, auth)) => {
                     if db.watch(&room, &watch, &endpoint, &p256dh, &auth).await? {
                         // Set while listening: no pushes until it leaves.
@@ -2284,9 +2342,7 @@ async fn handle_inner(
                         send(RoomEvent::Error {
                             room: None,
                             request: None,
-                            message:
-                                "That conversation cannot take more notification subscriptions."
-                                    .into(),
+                            message: NO_MORE_WATCHES.into(),
                         });
                     }
                 }

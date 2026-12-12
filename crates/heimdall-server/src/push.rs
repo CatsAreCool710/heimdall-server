@@ -332,10 +332,21 @@ pub(crate) async fn talk(
     room: String,
     listening: std::collections::HashSet<String>,
 ) {
+    talk_in(state, room.clone(), room, listening).await;
+}
+
+/// As [`talk`], for a room whose watches are filed under `filed`: one
+/// another server hosts.
+pub(crate) async fn talk_in(
+    state: AppState,
+    filed: String,
+    room: String,
+    listening: std::collections::HashSet<String>,
+) {
     let Some(push) = state.push.clone() else {
         return;
     };
-    let targets = match state.db.watches(&room).await {
+    let targets = match state.db.watches(&filed).await {
         Ok(t) => t,
         Err(e) => return tracing::error!("push targets: {e:#}"),
     };
