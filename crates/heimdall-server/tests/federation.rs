@@ -5132,3 +5132,127 @@ async fn a_server_whose_people_are_kept_out_of_public_channels_follows_none() {
     )
     .await;
 }
+
+/// Across servers as on one: a channel's staff put out and ban only
+/// those below them, not someone of their own rank.
+#[tokio::test]
+async fn staff_on_another_server_do_not_act_on_those_of_their_own_rank() {
+    use heimdall_proto::moderation::{Admin, Level, NextRoster, Policy};
+    let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
+    let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
+    let (mut sam, sam_secret) = Person::with_keys(&all[1], "Sam").await;
+    let (mut ana, ana_secret) = Person::with_keys(&all[2], "Ana").await;
+    let key = RoomKey::for_channel("Lobby", ORG);
+    let room = key.id();
+    let staff = |person: &Person, secret: &AccountSecret, level: Level| Admin {
+        address: person.address.clone(),
+        key: secret.identity_key(),
+        level,
+    };
+    // Kim owns the channel on her server. Sam and Ana, each on another,
+    // are its admins.
+    let roster = kim_secret.sign_roster(&NextRoster::first(&room).roster(vec![
+        staff(&kim, &kim_secret, Level::Owner),
+        staff(&sam, &sam_secret, Level::Admin),
+        staff(&ana, &ana_secret, Level::Admin),
+    ]));
+    kim.ask(RoomRequest::ChannelCreate {
+        name: "Lobby".into(),
+        roster: Some(roster),
+        rules: None,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::Channel { created: true, .. }).then_some(()))
+        .await;
+    kim.open(&key, None).await;
+    kim.ask(RoomRequest::Create {
+        room: room.clone(),
+        group_info: b"info 0".to_vec(),
+        closable: false,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
+        .await;
+    sam.open(&key, Some(ORG)).await;
+    let (ana_sub, _, _) = ana.open(&key, Some(ORG)).await;
+    for person in [&mut kim, &mut sam, &mut ana] {
+        while person.pull(Duration::from_millis(200)).await {}
+        person.room.clear();
+    }
+    let rules = |version: u64, banned: &[&str]| Policy {
+        room: room.clone(),
+        version,
+        roster: 1,
+        banned: banned.iter().map(|b| b.to_string()).collect(),
+        ..Policy::default()
+    };
+
+    // One admin signs as he should, for this hub and now, and is still
+    // refused: the other admin is not below him.
+    sam.ask(RoomRequest::Kick {
+        room: room.clone(),
+        sub: ana_sub,
+        signature: staff_signs(
+            &sam,
+            &sam_secret,
+            &room,
+            ORG,
+            unix_now(),
+            &format!("kick {ana_sub}"),
+        ),
+    })
+    .await;
+    assert_eq!(
+        refused(&mut sam).await,
+        "You cannot kick someone with the same or a higher role in this channel."
+    );
+    // Nor does he ban her, by her address or by banning her server.
+    let ana_address = ana.address.clone();
+    for banned in [ana_address.clone(), format!("@{EDU}")] {
+        sam.ask(RoomRequest::SetPolicy {
+            room: room.clone(),
+            policy: sam_secret.sign_policy(&rules(1, &[&banned])),
+        })
+        .await;
+        assert_eq!(
+            refused(&mut sam).await,
+            "You cannot ban someone with the same or a higher role in this channel.",
+            "{banned}"
+        );
+    }
+    // She was not put out, and the channel's rules did not change.
+    while ana.pull(Duration::from_millis(200)).await {}
+    assert!(
+        !ana.room.iter().any(|e| matches!(
+            e,
+            RoomEvent::Kicked { .. } | RoomEvent::Banned { .. } | RoomEvent::ChannelChanged { .. }
+        )),
+        "{:?}",
+        ana.room
+    );
+    assert_eq!(
+        all[0].db.room_followers(&room).await.unwrap(),
+        vec![EDU.to_string(), NET.to_string()]
+    );
+    // The owner, above both, bans her: she is put out.
+    kim.ask(RoomRequest::SetPolicy {
+        room: room.clone(),
+        policy: kim_secret.sign_policy(&rules(1, &[&ana_address])),
+    })
+    .await;
+    ana.find(|e| matches!(e, RoomEvent::Banned { .. }).then_some(()))
+        .await;
+    // The other admin changes something else and signs again that she
+    // stays out, which is no ban of his.
+    sam.find(|e| matches!(e, RoomEvent::ChannelChanged { .. }).then_some(()))
+        .await;
+    let mut next = rules(2, &[&ana_address]);
+    next.talk_limit = 20;
+    sam.ask(RoomRequest::SetPolicy {
+        room: room.clone(),
+        policy: sam_secret.sign_policy(&next),
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::ChannelChanged { talk_limit: 20, .. }).then_some(()))
+        .await;
+}

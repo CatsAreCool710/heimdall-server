@@ -221,10 +221,23 @@ own keys; see [channel moderation](../protocol/docs/encryption.md#channel-modera
 - Its owners also choose its admins and owners, make it invite-only or
   public, which gives it a new key, and **Delete channel** for everyone.
 
-Nobody acts on someone with a higher role: the server refuses a kick, or
-an interruption, of someone higher on the staff list than the one who
-signed it, and rules that ban someone higher than their signer do not
-count. Every staff list keeps at least one owner.
+Nobody on a channel's staff kicks or bans someone with the same role or
+a higher one, only someone with a lower role or none. An admin cannot
+kick or ban another admin or an owner, and an owner cannot kick or ban
+another owner. The server refuses such a kick with "You cannot kick
+someone with the same or a higher role in this channel." It refuses
+rules that newly keep such a person out, by a ban of the person, a ban
+of their server or a list of servers, with "You cannot ban someone with
+the same or a higher role in this channel." This holds for staff on
+other servers too, when federation is on. Someone who was banned before
+they joined the staff, or before they reached that role, stays banned
+until someone lifts the ban. An owner who wants another owner out first
+takes them off the staff list or gives them a lower role, which only an
+owner can do.
+
+The server also refuses an interruption of someone higher on the staff
+list than the one who signed it. Every staff list keeps at least one
+owner.
 
 ### Reports
 

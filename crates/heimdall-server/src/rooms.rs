@@ -812,6 +812,16 @@ impl Rooms {
         self.level_of(room, conn)
     }
 
+    /// Whether the connection that is number `sub` in the room is of
+    /// the same account as connection `conn`.
+    pub fn same_account(&self, room: &str, sub: u32, conn: RoomConnId) -> bool {
+        let other = self.rooms.get(room).and_then(|l| l.subs.get(&sub));
+        match (other.and_then(|c| self.conns.get(c)), self.conns.get(&conn)) {
+            (Some(a), Some(b)) => heimdall_proto::same_address(&a.account, &b.account),
+            _ => false,
+        }
+    }
+
     /// How many connections have the room open, not counting hidden ones.
     pub fn online(&self, room: &str) -> u32 {
         self.shown_subs(room, None).len() as u32
@@ -2429,13 +2439,17 @@ async fn handle_inner(
                 return Ok(());
             };
             let mut rooms = state.rooms.lock();
-            // Nobody acts on someone above them.
-            if rooms.level_of_sub(&room, sub).is_some_and(|l| l > level) {
+            // Nobody acts on someone above them, or of their own rank:
+            // only on those below. Their own other device is theirs to
+            // put out.
+            if rooms.level_of_sub(&room, sub).is_some_and(|l| l >= level)
+                && !rooms.same_account(&room, sub, conn)
+            {
                 drop(rooms);
                 return Ok(send(RoomEvent::Error {
                     room: Some(room),
                     request: Some("kick".into()),
-                    message: "You cannot kick someone with a higher role in this channel.".into(),
+                    message: KICK_REFUSED.into(),
                 }));
             }
             rooms.kick(&room, sub);
@@ -2476,6 +2490,7 @@ async fn handle_inner(
             };
             // Signed by one of the channel's admins, under its newest
             // roster.
+            let before = server_rules(&current, &room);
             let Some(rules) = policy.open(&admins.roster.admins, admins.roster.index) else {
                 // Signed under a roster that has been replaced since:
                 // another admin changed the admins first. Send what the
@@ -2542,6 +2557,14 @@ async fn handle_inner(
                 });
                 return Ok(());
             }
+            if bans_a_peer(&admins.roster.admins, &policy.by, before.as_ref(), &rules) {
+                send(RoomEvent::Error {
+                    room: Some(room),
+                    request: Some("ban".into()),
+                    message: BAN_REFUSED.into(),
+                });
+                return Ok(());
+            }
             current.policy = Some(policy);
             db.set_channel_state(&room, &current).await?;
             // The admins took the welcome message away.
@@ -2582,6 +2605,7 @@ async fn handle_inner(
                 return Ok(send(err("This channel has no staff.")));
             };
             let version = policy_version(&current);
+            let before = server_rules(&current, &room);
             // The next roster in the channel's chain: signed by one of its
             // current admins, with the hash of the roster before.
             if let Some(problem) = roster_refused(&current, &roster) {
@@ -2617,6 +2641,14 @@ async fn handle_inner(
             }
             if rules.version <= version {
                 return Ok(send(err("Those rules are older than the channel's.")));
+            }
+            // By the new staff list: someone taken off it, or moved
+            // below the signer by it, can be banned in the same change.
+            if admins
+                .as_ref()
+                .is_some_and(|a| bans_a_peer(&a.roster.admins, &policy.by, before.as_ref(), &rules))
+            {
+                return Ok(send(err(BAN_REFUSED)));
             }
             current.policy = Some(policy);
             current.trim();
@@ -3433,6 +3465,44 @@ pub(crate) async fn drop_emptied_alone(state: &AppState, room: &str) -> anyhow::
     let _writing = state.room_locks.lock(room).await;
     drop_emptied(state, room).await
 }
+
+/// Whether rules `new`, signed with the key `by`, keep out someone on
+/// the staff `admins` whom the rules before them let in, and who is
+/// not below the signer: by a ban of the account or of its server, or
+/// by a list of servers. Nobody bans one of the staff of their own
+/// rank or above.
+///
+/// Only what the new rules change counts. Rules are signed whole, so
+/// rules that go on keeping out someone who was kept out before, when
+/// they had a lower rank or none, are signed again by whoever changes
+/// anything else. Those who verify the rules later, with no rules
+/// before them to compare, hold them only to keeping out nobody above
+/// their signer ([`heimdall_proto::moderation::SignedPolicy::open`]).
+fn bans_a_peer(
+    admins: &[Admin],
+    by: &[u8],
+    old: Option<&heimdall_proto::moderation::Policy>,
+    new: &heimdall_proto::moderation::Policy,
+) -> bool {
+    let Some(signer) = admins.iter().find(|a| a.key == by) else {
+        return false;
+    };
+    admins.iter().any(|a| {
+        a.level >= signer.level
+            && !heimdall_proto::same_address(&a.address, &signer.address)
+            && !new.allows(&a.address)
+            && old.is_none_or(|old| old.allows(&a.address))
+    })
+}
+
+/// What one of a channel's staff is told who tries to put out someone
+/// of their own rank or above.
+const KICK_REFUSED: &str =
+    "You cannot kick someone with the same or a higher role in this channel.";
+
+/// What one is told who tries to ban someone of their own rank or
+/// above.
+const BAN_REFUSED: &str = "You cannot ban someone with the same or a higher role in this channel.";
 
 /// What someone is told when the rules they sent do not hold.
 const RULES_REFUSED: &str = "Those rules are not signed by one of the channel's admins or owners, or they keep out someone with a higher role than the signer.";

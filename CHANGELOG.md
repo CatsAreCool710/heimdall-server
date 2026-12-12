@@ -62,6 +62,10 @@ What changed in each release of the Heimdall server. Each version starts with Br
 - A limit on what one server sends over its link, `federation.limits.link_kilobytes_per_second`. A server that is refused 200 times in a minute on its link loses the link for 5 minutes, and the log says so.
 - Blocking: an account can block a person or everyone on another server, and the server drops their contact requests and channel invites without telling them. Blocking a server with `federation block` also deletes its waiting notes and what was kept of its accounts.
 
+### Changed
+
+- A channel's staff kick and ban only those with a lower role than their own. The server now refuses a kick of someone with the same role as the one who asks, and rules that newly ban such a person or keep them out by a list of servers. Before, only someone with a higher role was protected. This holds for staff on other servers too. An owner who wants another owner out first changes the staff list.
+
 ### Fixed
 
 - Changing the password no longer logs out the device that changed it. The server's check of logged-in connections, every 30 seconds, could fall between the change and its own note of it, and then treated that device as one of the others.

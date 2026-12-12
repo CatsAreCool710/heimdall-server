@@ -7251,3 +7251,188 @@ async fn an_invite_only_channel_is_suspended_by_its_room() {
     ana.open(&key).await;
     sam.open(&key).await;
 }
+
+/// A channel's staff put out and ban only those below them: not
+/// someone of their own rank, and not someone above.
+#[tokio::test]
+async fn a_channels_staff_act_only_on_those_below_them() {
+    use heimdall_proto::moderation::{Level, Policy};
+    let server = start().await;
+    for name in ["Bo", "Root"] {
+        server.db.create_user(name, PASSWORD).await.unwrap();
+    }
+    let keys: Vec<ChannelAdmin> = (0..5).map(|_| ChannelAdmin::generate()).collect();
+    let (kim_key, root_key, sam_key, ana_key, bo_key) =
+        (&keys[0], &keys[1], &keys[2], &keys[3], &keys[4]);
+    let room = channel_room("Ranks");
+    let team = vec![
+        staff(kim_key, "Kim", Level::Owner),
+        staff(root_key, "Root", Level::Owner),
+        staff(sam_key, "Sam", Level::Admin),
+        staff(ana_key, "Ana", Level::Admin),
+        staff(bo_key, "Bo", Level::Moderator),
+    ];
+    let mut kim = connect(&server.url, "Kim").await;
+    send_room(
+        &mut kim.ws,
+        RoomRequest::ChannelCreate {
+            name: "Ranks".into(),
+            roster: Some(kim_key.0.sign_roster(
+                &heimdall_proto::moderation::NextRoster::first(&room).roster(team.clone()),
+            )),
+            rules: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::Channel { created: true, .. }
+    ));
+    let channel = RoomKey::for_channel("Ranks", "example.org");
+    let mut root = connect(&server.url, "Root").await;
+    let mut sam = connect(&server.url, "Sam").await;
+    let mut ana = connect(&server.url, "Ana").await;
+    let mut bo = connect(&server.url, "Bo").await;
+    let kim_sub = kim.open(&channel).await;
+    let root_sub = root.open(&channel).await;
+    let sam_sub = sam.open(&channel).await;
+    let ana_sub = ana.open(&channel).await;
+    let bo_sub = bo.open(&channel).await;
+    let kick = |by: &ChannelAdmin, challenge: &[u8], sub: u32| RoomRequest::Kick {
+        room: room.clone(),
+        sub,
+        signature: by.sign_action(challenge, &room, &format!("kick {sub}")),
+    };
+    let refused = "You cannot kick someone with the same or a higher role in this channel.";
+
+    // An admin does not put out another admin, or an owner.
+    for sub in [ana_sub, kim_sub] {
+        send_room(&mut sam.ws, kick(sam_key, &sam.challenge, sub)).await;
+        room_error(&mut sam.ws, refused).await;
+    }
+    // Nor an owner another owner, or a moderator an admin.
+    send_room(&mut kim.ws, kick(kim_key, &kim.challenge, root_sub)).await;
+    room_error(&mut kim.ws, refused).await;
+    send_room(&mut bo.ws, kick(bo_key, &bo.challenge, sam_sub)).await;
+    room_error(&mut bo.ws, refused).await;
+    // Nobody was put out by any of it.
+    for ws in [&mut kim.ws, &mut root.ws, &mut sam.ws, &mut ana.ws] {
+        drain(ws).await;
+    }
+    // Someone's own other device is theirs to put out.
+    let (mut second, _) = login_as(&server.url, "Sam", "sam-second").await;
+    let second_challenge = challenge(&mut second).await;
+    let mut second = Person {
+        ws: second,
+        challenge: second_challenge,
+    };
+    let second_sub = second.open(&channel).await;
+    send_room(&mut sam.ws, kick(sam_key, &sam.challenge, second_sub)).await;
+    assert_eq!(
+        next_room_news(&mut second.ws).await,
+        RoomEvent::Kicked { room: room.clone() }
+    );
+    // Those below: the admin puts out the moderator, the owner the
+    // admin.
+    send_room(&mut sam.ws, kick(sam_key, &sam.challenge, bo_sub)).await;
+    assert_eq!(
+        next_room_news(&mut bo.ws).await,
+        RoomEvent::Kicked { room: room.clone() }
+    );
+    send_room(&mut kim.ws, kick(kim_key, &kim.challenge, ana_sub)).await;
+    assert_eq!(
+        next_room_news(&mut ana.ws).await,
+        RoomEvent::Kicked { room: room.clone() }
+    );
+    ana.open(&channel).await;
+
+    // Bans go the same way. An admin does not ban another admin.
+    let rules = |version: u64, talk_limit: u32, banned: &[&str]| Policy {
+        room: room.clone(),
+        version,
+        talk_limit,
+        banned: banned
+            .iter()
+            .map(|name| format!("{}@example.org", name.to_lowercase()))
+            .collect(),
+        ..Default::default()
+    };
+    let set = |by: &ChannelAdmin, rules: &Policy| RoomRequest::SetPolicy {
+        room: room.clone(),
+        policy: by.sign_policy(rules),
+    };
+    let no_ban = "You cannot ban someone with the same or a higher role in this channel.";
+    send_room(&mut sam.ws, set(sam_key, &rules(1, 0, &["Ana"]))).await;
+    room_error(&mut sam.ws, no_ban).await;
+    // Nor an owner another owner. An owner above the signer is refused
+    // as before, by what everyone holds the rules to.
+    send_room(&mut kim.ws, set(kim_key, &rules(1, 0, &["Root"]))).await;
+    room_error(&mut kim.ws, no_ban).await;
+    send_room(&mut sam.ws, set(sam_key, &rules(1, 0, &["Kim"]))).await;
+    room_error(&mut sam.ws, "higher role than the signer").await;
+    assert!(
+        server
+            .db
+            .channel_by_room(&room)
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .unwrap()
+            .policy
+            .is_none(),
+        "no rules were taken"
+    );
+    // The admin bans the moderator, and the owner the other admin, who
+    // is put out.
+    let changed = |e: &RoomEvent| matches!(e, RoomEvent::ChannelChanged { .. });
+    send_room(&mut sam.ws, set(sam_key, &rules(1, 0, &["Bo"]))).await;
+    wait_room(&mut sam.ws, changed).await;
+    send_room(&mut kim.ws, set(kim_key, &rules(2, 0, &["Bo", "Ana"]))).await;
+    wait_room(&mut ana.ws, |e| matches!(e, RoomEvent::Banned { .. })).await;
+    wait_room(&mut sam.ws, changed).await;
+    // Rules are signed whole. The admin changes the talk time limit,
+    // and signs again that the other admin, whom the owner banned,
+    // stays out: that is no ban of his.
+    send_room(&mut sam.ws, set(sam_key, &rules(3, 20, &["Bo", "Ana"]))).await;
+    wait_room(&mut sam.ws, |e| {
+        matches!(e, RoomEvent::ChannelChanged { talk_limit: 20, .. })
+    })
+    .await;
+    // He lets her back in, and then cannot ban her again.
+    send_room(&mut sam.ws, set(sam_key, &rules(4, 20, &["Bo"]))).await;
+    wait_room(&mut sam.ws, changed).await;
+    send_room(&mut sam.ws, set(sam_key, &rules(5, 20, &["Bo", "Ana"]))).await;
+    room_error(&mut sam.ws, no_ban).await;
+
+    // With a new staff list it is the new one that counts. An owner
+    // does not ban another owner in the change that keeps them one.
+    let (_, stored) = server.db.channel_by_room(&room).await.unwrap().unwrap();
+    let at = stored.unwrap().admins(None).unwrap().next().unwrap();
+    let with_root = |level: Level| {
+        let mut team = team.clone();
+        team[1] = staff(root_key, "Root", level);
+        team
+    };
+    let set_staff =
+        |team: Vec<heimdall_proto::moderation::Admin>, rules: &Policy| RoomRequest::SetAdmins {
+            room: room.clone(),
+            roster: kim_key.0.sign_roster(&at.roster(team)),
+            policy: kim_key.sign_policy_under(rules, 2),
+        };
+    send_room(
+        &mut kim.ws,
+        set_staff(with_root(Level::Owner), &rules(5, 20, &["Bo", "Root"])),
+    )
+    .await;
+    room_error(&mut kim.ws, no_ban).await;
+    // Made an admin by it, the other owner is below the signer, and is
+    // banned by the same change.
+    drain(&mut root.ws).await;
+    send_room(
+        &mut kim.ws,
+        set_staff(with_root(Level::Admin), &rules(5, 20, &["Bo", "Root"])),
+    )
+    .await;
+    wait_room(&mut root.ws, |e| matches!(e, RoomEvent::Banned { .. })).await;
+}
