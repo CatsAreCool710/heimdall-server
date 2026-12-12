@@ -69,6 +69,10 @@ const CHECK_EVERY: Duration = Duration::from_secs(5);
 /// How often traffic counts are written down.
 const COUNT_EVERY: Duration = Duration::from_secs(60);
 
+/// How often a server that did not answer is told again that a report
+/// it holds a copy of was withdrawn.
+const WITHDRAWALS_EVERY: Duration = Duration::from_secs(300);
+
 /// The most nonces remembered from every server together: what a crowd
 /// of servers, each within its own limits, can make this one keep.
 const MAX_NONCES: usize = 500_000;
@@ -940,8 +944,16 @@ impl Federation {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut counted = Instant::now();
         let mut hourly = None::<Instant>;
+        let mut withdrawals = None::<Instant>;
         loop {
             tick.tick().await;
+            // At the start and every few minutes: a server that did not
+            // answer when a report it holds a copy of was withdrawn is
+            // told again.
+            if withdrawals.is_none_or(|at| at.elapsed() >= WITHDRAWALS_EVERY) {
+                withdrawals = Some(Instant::now());
+                self.send_withdrawals().await;
+            }
             let generation = match self.db.federation_generation().await {
                 Ok(generation) => generation,
                 Err(e) => {

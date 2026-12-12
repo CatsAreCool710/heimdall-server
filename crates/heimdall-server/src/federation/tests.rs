@@ -3635,3 +3635,157 @@ async fn a_server_that_floods_the_voice_link_loses_both_its_links() {
     let again = super::voice::dial(&*net.federation().await, ORG).await;
     assert!(again.is_err(), "a new voice link was not refused");
 }
+
+/// A server withdraws a report it passed on, when its reporter takes
+/// it back: only its own, only while the copy is open, and what the
+/// copy held goes.
+#[tokio::test]
+async fn a_server_withdraws_only_the_reports_it_passed_on() {
+    use heimdall_proto::federation::{ForwardedReport, WithdrawnReport};
+    use heimdall_proto::{
+        ReportAbout, ReportCategory, ReportOutcome, ReportState, ReportedItem, ReportedKind,
+    };
+    let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
+    account(&net, "Sam", 1).await;
+    let sam = format!("sam@{NET}");
+    let about = ReportAbout::Person {
+        address: sam.clone(),
+    };
+    let items = vec![
+        ReportedItem {
+            seq: None,
+            from: sam.clone(),
+            at: crate::history::now() - 90,
+            kind: ReportedKind::Text {
+                text: "the words".into(),
+            },
+        },
+        ReportedItem {
+            seq: None,
+            from: sam.clone(),
+            at: crate::history::now() - 80,
+            kind: ReportedKind::Voice {
+                millis: 3000,
+                audio: Some(b"OggS a recording".to_vec()),
+                kept_audio: 0,
+            },
+        },
+    ];
+    let report = || ForwardedReport {
+        id: uuid::Uuid::now_v7().as_hyphenated().to_string(),
+        about: about.clone(),
+        from: Some(format!("kim@{ORG}")),
+        room: None,
+        channel: None,
+        category: ReportCategory::Harassment,
+        note: Some("Every day.".into()),
+        items: items.clone(),
+        at: crate::history::now() - 60,
+    };
+    let (first, second) = (report(), report());
+    for passed in [&first, &second] {
+        assert_eq!(
+            signed_post(&org, &net, "/report", passed).await.0,
+            StatusCode::OK
+        );
+    }
+    // One that a third server passed on, under the same id as the
+    // first: a server's ids are its own.
+    let other = uuid::Uuid::now_v7().as_hyphenated().to_string();
+    net.db
+        .add_report(&crate::db::NewReportRow {
+            id: &other,
+            reporter: None,
+            from: "",
+            about: &about,
+            category: ReportCategory::Spam,
+            note: "",
+            items: &items,
+            room: None,
+            channel: None,
+            hub: None,
+            forward: false,
+            forward_with_name: false,
+            forward_note: false,
+            forwarded_by: Some("example.edu.heimdall.test"),
+            origin_id: Some(&first.id),
+            at: crate::history::now() - 60,
+        })
+        .await
+        .unwrap();
+    let kept = || async { net.db.reports(true).await.unwrap() };
+    let copy_of = |id: &str| {
+        let (net, id) = (&net, id.to_string());
+        async move {
+            let all = net.db.reports(true).await.unwrap();
+            let mut mine = all
+                .into_iter()
+                .filter(|k| k.report.forwarded_by.as_deref() == Some(ORG));
+            // In the order they were passed on.
+            if id == "first" {
+                mine.next()
+            } else {
+                mine.nth(1)
+            }
+            .unwrap()
+        }
+    };
+    assert_eq!(kept().await.len(), 3);
+    let withdraw = |id: &str| {
+        let (org, net) = (&org, &net);
+        let body = WithdrawnReport { id: id.into() };
+        async move { signed_post(org, net, "/report/withdraw", &body).await }
+    };
+
+    // What is no id is refused. One this server never got is answered
+    // like any other, and nothing changes.
+    let (status, said) = withdraw("not an id").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{said}");
+    let unknown = uuid::Uuid::now_v7().as_hyphenated().to_string();
+    assert_eq!(withdraw(&unknown).await.0, StatusCode::OK);
+    // Nor does the id this server gave its copy work: the sender knows
+    // only its own.
+    let here = copy_of("first").await.report.id;
+    assert_eq!(withdraw(&here).await.0, StatusCode::OK);
+    assert!(
+        kept()
+            .await
+            .iter()
+            .all(|k| k.report.state == ReportState::Open && k.contents)
+    );
+
+    // The staff resolved the second already: it stays as they left it.
+    let second_here = copy_of("second").await.report.id;
+    assert!(
+        net.db
+            .resolve_report(
+                &second_here,
+                ReportOutcome::Acted,
+                "root",
+                crate::history::now()
+            )
+            .await
+            .unwrap()
+    );
+    assert_eq!(withdraw(&second.id).await.0, StatusCode::OK);
+    let resolved = copy_of("second").await;
+    assert_eq!(resolved.report.state, ReportState::Resolved);
+    assert!(resolved.contents);
+
+    // The first is withdrawn: nothing it held is kept, the recording
+    // included, and only that it was withdrawn stays.
+    assert_eq!(withdraw(&first.id).await.0, StatusCode::OK);
+    let gone = net.db.report_with_audio(&here).await.unwrap().unwrap();
+    assert_eq!(gone.report.state, ReportState::Withdrawn);
+    assert!(!gone.contents);
+    assert!(gone.report.note.is_empty() && gone.report.items.is_empty());
+    assert_eq!(gone.report.about, about);
+    // Again is answered the same, and changes nothing.
+    assert_eq!(withdraw(&first.id).await.0, StatusCode::OK);
+    // The other server's report, under the same id of its own, is
+    // untouched.
+    let theirs = net.db.report_with_audio(&other).await.unwrap().unwrap();
+    assert_eq!(theirs.report.state, ReportState::Open);
+    assert!(theirs.contents);
+    assert_eq!(theirs.report.items, items);
+}

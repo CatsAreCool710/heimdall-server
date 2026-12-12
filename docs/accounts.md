@@ -375,6 +375,17 @@ reporter.
 - A reporter can take a report back from the apps while it is open.
   What it held is deleted at once. The server remembers only that the
   report was made and withdrawn.
+- With federation on, a report that was taken back after your staff
+  passed it on is withdrawn on the other server too. Your server tells
+  that server, which deletes what its copy held and keeps only that the
+  report was withdrawn. It tries again every 5 minutes until that
+  server answers, for as long as your server keeps the report's
+  summary. A copy that the other server's staff resolved already stays
+  as they left it.
+- In the same way, a report that another server passed on to yours is
+  withdrawn here when that server says its reporter took it back. Your
+  staff then see "It is withdrawn by its reporter." A server can
+  withdraw only the reports that it passed on itself.
 - `heimdall-server report delete ID` deletes a report and everything
   the server remembers of it, at once. Moderators do the same in the
   apps.

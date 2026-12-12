@@ -5256,3 +5256,92 @@ async fn staff_on_another_server_do_not_act_on_those_of_their_own_rank() {
     kim.find(|e| matches!(e, RoomEvent::ChannelChanged { talk_limit: 20, .. }).then_some(()))
         .await;
 }
+
+/// A reporter takes back a report after their server's staff passed it
+/// on: the other server's copy is withdrawn too, and what it held goes.
+#[tokio::test]
+async fn a_report_taken_back_is_withdrawn_where_it_was_passed_on() {
+    use heimdall_proto::{AdminRequest, NewReport, ReportState};
+    let all = servers(&[ORG, NET], |_, _| {}).await;
+    let (org, net) = (&all[0], &all[1]);
+    accounts_are_not_new(org).await;
+    org.db.set_moderator("Sam", true).await.unwrap();
+    let mut kim = Person::login(org, "Kim", "kim-device").await;
+    let mut staff = Person::login(org, "Sam", "sam-device").await;
+    let sam_net = at("sam", NET);
+    let report = |about: &str| NewReport {
+        note: "Every day.".into(),
+        items: vec![
+            said(&sam_net, "the words"),
+            recorded(&sam_net, b"OggS what the reporter's device played"),
+        ],
+        forward: true,
+        forward_with_name: true,
+        forward_note: true,
+        ..report_about(about)
+    };
+    // Two reports about people on the other server, both passed on.
+    let first = reported(&mut kim, report(&sam_net)).await;
+    let second = reported(&mut kim, report(&at("ana", NET))).await;
+    for id in [&first, &second] {
+        let said = staff_asks(&mut staff, AdminRequest::ForwardReport { id: id.clone() }).await;
+        assert!(
+            said.starts_with(&format!("Passed report {id} on to {NET}")),
+            "{said}"
+        );
+    }
+    let there = || async { net.db.reports(true).await.unwrap() };
+    let copies = there().await;
+    assert_eq!(copies.len(), 2);
+    assert!(
+        copies.iter().all(|k| k.contents
+            && k.report.state == ReportState::Open
+            && !k.report.note.is_empty())
+    );
+
+    // She takes the first back. Her server deletes what it held, and
+    // so does the other.
+    kim.send(ClientMessage::ReportWithdraw { id: first.clone() })
+        .await;
+    kim.wait(|m| (m == ServerMessage::ReportWithdrawn { id: first.clone() }).then_some(()))
+        .await;
+    settles("the copy that was passed on is still there", || async {
+        there().await[0].report.state == ReportState::Withdrawn
+    })
+    .await;
+    let copies = there().await;
+    let gone = net
+        .db
+        .report_with_audio(&copies[0].report.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!gone.contents);
+    assert!(gone.report.note.is_empty() && gone.report.items.is_empty());
+    assert_eq!(gone.report.forwarded_by.as_deref(), Some(ORG));
+    // The other report is as it was, on both servers.
+    assert_eq!(copies[1].report.state, ReportState::Open);
+    assert!(copies[1].contents && copies[1].report.items.len() == 2);
+    let here = org.db.report_with_audio(&second).await.unwrap().unwrap();
+    assert_eq!(here.report.state, ReportState::Open);
+    // The other server answered, so nothing is owed to it.
+    settles("the withdrawal is still to be sent", || async {
+        org.db.withdrawals_owed(10).await.unwrap().is_empty()
+    })
+    .await;
+    // The staff there see that it was withdrawn, and cannot act on it.
+    net.db.set_moderator("Ana", true).await.unwrap();
+    let mut their_staff = Person::login(net, "Ana", "ana-device").await;
+    let id = copies[0].report.id.clone();
+    assert_eq!(
+        staff_asks(
+            &mut their_staff,
+            AdminRequest::ResolveReport {
+                id: id.clone(),
+                outcome: heimdall_proto::ReportOutcome::Acted
+            }
+        )
+        .await,
+        format!("Report {id} is not open.")
+    );
+}

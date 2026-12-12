@@ -522,9 +522,11 @@ impl Db {
             Some("open") => {}
             Some(_) => return Ok(Withdrawn::NotOpen),
         }
+        // The server it was passed on to is still to be told.
         sqlx::query(
             "UPDATE reports SET state = 'withdrawn', resolved_at = ?, contents = 0, note = '',
-                                items = '[]', told = 1
+                                items = '[]', told = 1,
+                                withdraw_owed = (passed_to IS NOT NULL)
              WHERE id = ?",
         )
         .bind(now)
@@ -537,6 +539,70 @@ impl Db {
             .await?;
         tx.commit().await?;
         Ok(Withdrawn::Done)
+    }
+
+    /// The withdrawn reports whose other server is still to be told to
+    /// withdraw its copy: each one's id and that server's domain, the
+    /// oldest first, at most `most`.
+    pub async fn withdrawals_owed(&self, most: u32) -> anyhow::Result<Vec<(String, String)>> {
+        Ok(sqlx::query(
+            "SELECT id, passed_to FROM reports
+              WHERE withdraw_owed = 1 AND passed_to IS NOT NULL
+              ORDER BY resolved_at, rowid LIMIT ?",
+        )
+        .bind(most)
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(|r| (r.get("id"), r.get("passed_to")))
+        .collect())
+    }
+
+    /// The server report `id` was passed on to was told it is withdrawn.
+    pub async fn withdrawal_told(&self, id: &str) -> anyhow::Result<()> {
+        sqlx::query("UPDATE reports SET withdraw_owed = 0 WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The reporter took back the report that the server `origin`
+    /// passed on under its id `origin_id`: if this server's copy is
+    /// open, what it held is deleted at once and its summary says only
+    /// that it was withdrawn. False if there is no open copy.
+    pub async fn withdraw_passed_on(
+        &self,
+        origin: &str,
+        origin_id: &str,
+        now: i64,
+    ) -> anyhow::Result<bool> {
+        let mut tx = self.begin_write().await?;
+        let id: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM reports WHERE forwarded_by = ? AND origin_id = ? AND state = 'open'",
+        )
+        .bind(origin)
+        .bind(origin_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(id) = id else {
+            return Ok(false);
+        };
+        sqlx::query(
+            "UPDATE reports SET state = 'withdrawn', resolved_at = ?, contents = 0, note = '',
+                                items = '[]', told = 1
+             WHERE id = ?",
+        )
+        .bind(now)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM report_audio WHERE report = ?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Deletes a report, its recordings and its summary. False if there
@@ -1003,6 +1069,65 @@ mod tests {
             kept.iter().any(|k| k.report.at == 1),
             "the open one made here went"
         );
+    }
+
+    #[tokio::test]
+    async fn a_withdrawn_report_that_was_passed_on_is_owed_to_the_other_server() {
+        let db = Db::open_in_memory().await.unwrap();
+        let kim = db.create_user("Kim", "correct horse").await.unwrap().id;
+        let (about, items) = (sam(), items());
+        let (kept_here, passed, open) = (id(1), id(2), id(3));
+        for id in [&kept_here, &passed, &open] {
+            db.add_report(&row(id, Some(kim), &about, &items))
+                .await
+                .unwrap();
+        }
+        db.report_passed(&passed, "example.net").await.unwrap();
+        db.report_passed(&open, "example.net").await.unwrap();
+        assert!(db.withdrawals_owed(10).await.unwrap().is_empty());
+        // Only one that was passed on, and only once it is withdrawn.
+        for id in [&kept_here, &passed] {
+            assert_eq!(
+                db.withdraw_report(id, kim, 200).await.unwrap(),
+                Withdrawn::Done
+            );
+        }
+        assert_eq!(
+            db.withdrawals_owed(10).await.unwrap(),
+            [(passed.clone(), "example.net".to_string())]
+        );
+        // Until the other server answered.
+        db.withdrawal_told(&passed).await.unwrap();
+        assert!(db.withdrawals_owed(10).await.unwrap().is_empty());
+        // A copy from another server is withdrawn by that server and
+        // its id there, while it is open, and by nobody else.
+        let mut copy = row(ID, None, &about, &items);
+        copy.forwarded_by = Some("example.net");
+        let theirs = id(77);
+        copy.origin_id = Some(&theirs);
+        db.add_report(&copy).await.unwrap();
+        assert!(
+            !db.withdraw_passed_on("example.edu", &theirs, 300)
+                .await
+                .unwrap()
+        );
+        assert!(!db.withdraw_passed_on("example.net", ID, 300).await.unwrap());
+        assert!(db.report_with_audio(ID).await.unwrap().unwrap().contents);
+        assert!(
+            db.withdraw_passed_on("example.net", &theirs, 300)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.withdraw_passed_on("example.net", &theirs, 300)
+                .await
+                .unwrap()
+        );
+        let gone = db.report_with_audio(ID).await.unwrap().unwrap();
+        assert_eq!(gone.report.state, ReportState::Withdrawn);
+        assert!(!gone.contents && gone.report.items.is_empty());
+        // It is nothing this server owes anyone.
+        assert!(db.withdrawals_owed(10).await.unwrap().is_empty());
     }
 
     #[tokio::test]

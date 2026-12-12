@@ -243,6 +243,12 @@ pub(crate) async fn withdraw(
             Withdrawn::Done => {
                 tracing::info!("a report was withdrawn");
                 admin::broadcast_state(state).await;
+                // If the staff passed it on, the other server withdraws
+                // its copy too.
+                if let Some(federation) = &state.federation {
+                    let federation = federation.clone();
+                    tokio::spawn(async move { federation.send_withdrawals().await });
+                }
                 Ok(())
             }
             Withdrawn::NotOpen => {

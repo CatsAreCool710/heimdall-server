@@ -28,6 +28,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/s2s/1/channel", post(channel))
         .route("/s2s/1/inbox", post(inbox))
         .route("/s2s/1/report", post(super::reports::report))
+        .route("/s2s/1/report/withdraw", post(super::reports::withdraw))
         .route("/s2s/1/deliver", post(super::host::deliver))
         .route("/s2s/1/since", post(super::host::since))
         .route("/s2s/1/wake", post(super::follow::wake))

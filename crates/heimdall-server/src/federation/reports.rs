@@ -10,7 +10,7 @@
 
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
-use heimdall_proto::federation::{ForwardedReport, refusal};
+use heimdall_proto::federation::{ForwardedReport, WithdrawnReport, refusal};
 use heimdall_proto::{ReportAbout, ReportState, ServerRole, split_address};
 
 use super::Federation;
@@ -108,6 +108,67 @@ impl Federation {
             Err(e) => Ok(Err(format!("Report {id} was not passed on: {e}."))),
         }
     }
+}
+
+/// The most withdrawals sent in one go.
+const WITHDRAWALS_AT_ONCE: u32 = 100;
+
+impl Federation {
+    /// Tells each server that a report was passed on to, and that its
+    /// reporter took back since, to withdraw its copy. One that does
+    /// not answer is told the next time: this runs when a report is
+    /// withdrawn and every few minutes.
+    pub(crate) async fn send_withdrawals(&self) {
+        let owed = match self.db.withdrawals_owed(WITHDRAWALS_AT_ONCE).await {
+            Ok(owed) => owed,
+            Err(e) => return tracing::error!("reading the withdrawals still to be sent: {e:#}"),
+        };
+        for (id, to) in owed {
+            let body = WithdrawnReport { id: id.clone() };
+            match self
+                .post::<_, serde_json::Value>(&to, "/report/withdraw", &body)
+                .await
+            {
+                Ok(_) => {
+                    if let Err(e) = self.db.withdrawal_told(&id).await {
+                        tracing::error!("noting that a withdrawal was sent: {e:#}");
+                    }
+                    tracing::info!(peer = %to, "told another server that a report was withdrawn");
+                }
+                Err(e) => {
+                    tracing::debug!(peer = %to, "could not tell a server that a report was withdrawn: {e}");
+                }
+            }
+        }
+    }
+}
+
+/// `POST /s2s/1/report/withdraw`: the reporter took back a report that
+/// the sending server's staff passed on to this server's. What this
+/// server's copy held is deleted, if the copy is still open. The answer
+/// is the same whether or not there is such a report.
+pub(crate) async fn withdraw(
+    State(state): State<AppState>,
+    signed: Signed,
+) -> Result<axum::Json<serde_json::Value>, Response> {
+    let body: WithdrawnReport = signed.json()?;
+    if state.federation.is_none() {
+        return Err(http::StatusCode::NOT_FOUND.into_response());
+    }
+    if !heimdall_proto::report::valid_report_id(&body.id) {
+        return Err(bad_request("the report has no valid id"));
+    }
+    // By the server that signed: it withdraws only what it passed on.
+    let withdrawn = state
+        .db
+        .withdraw_passed_on(&signed.origin, &body.id, crate::history::now())
+        .await
+        .map_err(|e| failed("a withdrawal from another server", &e))?;
+    if withdrawn {
+        tracing::info!(peer = %signed.origin, "another server withdrew a report it passed on");
+        crate::admin::broadcast_state(&state).await;
+    }
+    Ok(axum::Json(serde_json::json!({})))
 }
 
 /// `POST /s2s/1/report`: another server's staff pass a report on to this

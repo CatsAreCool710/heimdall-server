@@ -46,7 +46,9 @@ intends, not as a guarantee.
   conversation chose to show it to you. Reports are never logged, and
   are seen only by the server's staff and whoever can read the
   database. What a report held is deleted 90 days after it is resolved
-  and at once when its reporter takes it back. A summary without what
+  and at once when its reporter takes it back. That holds for a report
+  another server passed on to yours too: that server tells yours when
+  its reporter takes it back. A summary without what
   it held stays for 365 days, and the record of what the staff did with
   reports for 730 days. See
   [how long reports are kept](accounts.md#how-long-reports-are-kept).
