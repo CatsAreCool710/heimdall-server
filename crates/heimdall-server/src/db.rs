@@ -33,7 +33,7 @@ pub use actions::WaitingWarning;
 pub use federation::{RemoteAnswer, StoredKey, StoredPeer, StoredRemote, Traffic};
 pub use messages::{Kind, NewTurn, StoredTurn, Window};
 pub use reports::{
-    AuditEntry, KeptReport, MAX_REPORTS, NewReportRow, ReportTimes, Standing, Withdrawn,
+    AuditEntry, KeptReport, MAX_REPORTS, MoreReport, NewReportRow, ReportTimes, Standing, Withdrawn,
 };
 pub use security::{
     BACKUP_CODES, Grant, GrantKind, GrantState, LoginRecord, StoredPasskey, TotpSecret,

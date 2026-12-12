@@ -267,6 +267,27 @@ The reported person is not told about a report.
 Someone who is over a limit is told "You have sent many reports
 recently. Try again later."
 
+#### A second report about the same person
+
+When someone reports the same person or channel again within a day,
+the server adds the new report to the first one. The staff then have
+one report to read, not several.
+
+- The first report must still be open, be from the same account, name
+  the same conversation, and give the same answers about passing it on
+  to another server. A report that was passed on already takes nothing
+  more.
+- The new items go after the ones the report has. An item it has
+  already is not added twice. The new note goes on a new line under
+  the first note.
+- The report keeps its first category and its first date. A day counts
+  from that date.
+- If the items, the note or the recordings would no longer fit in one
+  report, the new report is kept by itself.
+- The second report still counts toward what the account may send.
+- The reporter's app says "Added to your earlier report about Kim." The
+  reporter has one report to take back, the first.
+
 #### Reading reports
 
 Moderators read the open reports in the apps, without the recordings:

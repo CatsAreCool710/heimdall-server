@@ -85,14 +85,21 @@ pub(crate) fn with_sane_times(mut items: Vec<ReportedItem>, now: i64) -> Vec<Rep
     items
 }
 
-/// Keeps a report from account `user_id` for the server's moderators
-/// and tells those online. `Ok` is its id, `Err` what is wrong with it.
+/// How long after a report its reporter's next one about the same
+/// person or channel is added to it, in seconds: a day.
+pub const ADD_WITHIN: i64 = 86_400;
+
+/// Keeps a report from account `user_id` for the server's staff and
+/// tells those online. `Ok` is its id and, if what it held was added to
+/// an open report the account sent about the same person or channel
+/// within the last day, that report's id. `Err` is what is wrong with
+/// it.
 pub(crate) async fn make(
     state: &AppState,
     user_id: i64,
     name: &str,
     report: NewReport,
-) -> anyhow::Result<Result<String, String>> {
+) -> anyhow::Result<Result<(String, Option<String>), String>> {
     if let Err(problem) = report
         .check()
         .and_then(|()| check_about(&report.about))
@@ -140,7 +147,7 @@ pub(crate) async fn make(
     }
     // One sent twice is kept once, and counts once.
     match state.db.report_reporter(&report.id).await? {
-        Some(Some(reporter)) if reporter == user_id => return Ok(Ok(report.id)),
+        Some(Some(reporter)) if reporter == user_id => return Ok(Ok((report.id, None))),
         Some(_) => return Ok(Err(NO_VALID_ID.into())),
         None => {}
     }
@@ -156,6 +163,31 @@ pub(crate) async fn make(
     };
     let from = format!("{name}@{}", state.config.domain);
     let items = with_sane_times(report.items, now);
+    // A second report about the same person or channel within a day
+    // adds to the first: one person reporting another many times stays
+    // one report for the staff to weigh.
+    let earlier = state
+        .db
+        .add_to_open_report(
+            &crate::db::MoreReport {
+                reporter: user_id,
+                about: &report.about,
+                note: report.note.trim(),
+                items: &items,
+                room: report.room.as_deref(),
+                hub: hub.as_deref(),
+                forward: report.forward,
+                forward_with_name: report.forward && report.forward_with_name,
+                forward_note: report.forward && report.forward_note,
+            },
+            now - ADD_WITHIN,
+        )
+        .await?;
+    if let Some(first) = earlier {
+        tracing::info!("a report was added to an earlier one");
+        admin::broadcast_state(state).await;
+        return Ok(Ok((report.id, Some(first))));
+    }
     let added = state
         .db
         .add_report(&NewReportRow {
@@ -189,7 +221,7 @@ pub(crate) async fn make(
         "A new report is waiting.".into(),
     );
     admin::broadcast_state(state).await;
-    Ok(Ok(report.id))
+    Ok(Ok((report.id, None)))
 }
 
 /// Takes back a report account `user_id` made, while it is open.

@@ -3348,7 +3348,135 @@ async fn an_account_is_held_to_its_reports() {
     })
     .await;
     assert_eq!(kim.error().await, MANY);
-    assert_eq!(org.db.reports(false).await.unwrap().len(), 6);
+    // Each of Kim's later reports about Sam was added to her first, and
+    // still counted toward what she may send.
+    assert_eq!(org.db.reports(false).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_second_report_within_a_day_adds_to_the_first() {
+    use heimdall_proto::{NewReport, ReportedItem, ReportedKind};
+    let all = servers(&[ORG], |_, _| {}).await;
+    let org = &all[0];
+    accounts_are_not_new(org).await;
+    let ana = at("ana", ORG);
+    let mut kim = Person::login(org, "Kim", "kim-device").await;
+    let mut sam = Person::login(org, "Sam", "sam-device").await;
+    let room = Some(RoomKey::random().id());
+    let words = |text: &str, at: i64| ReportedItem {
+        at,
+        ..said(&ana, text)
+    };
+    let report =
+        |about: &str, note: &str, items: Vec<ReportedItem>, room: &Option<String>| NewReport {
+            note: note.into(),
+            items,
+            room: room.clone(),
+            ..report_about(about)
+        };
+    // Sends a report and returns its id and the id it was added to.
+    async fn sent(person: &mut Person, report: NewReport) -> (String, Option<String>) {
+        person.send(ClientMessage::Report { report }).await;
+        person
+            .wait(|m| match m {
+                ServerMessage::ReportSent { id, added_to } => Some((id, added_to)),
+                _ => None,
+            })
+            .await
+    }
+    let whole =
+        |id: String| async move { org.db.report_with_audio(&id).await.unwrap().unwrap().report };
+
+    let first = report(&ana, "rude", vec![words("get lost", 1_765_400_000)], &room);
+    let (first_id, added) = sent(&mut kim, first).await;
+    assert_eq!(added, None);
+
+    // The next one about Ana adds its new items and its note. The item
+    // the first had already is not added twice, and its recording goes
+    // in beside the others.
+    let second = report(
+        &ana.to_uppercase(),
+        "and again today",
+        vec![
+            words("get lost", 1_765_400_000),
+            words("you will regret it", 1_765_400_030),
+            recorded(&ana, b"OggS and more"),
+        ],
+        &room,
+    );
+    let (second_id, added) = sent(&mut kim, second.clone()).await;
+    assert_ne!(second_id, first_id);
+    assert_eq!(added.as_deref(), Some(first_id.as_str()));
+    assert_eq!(org.db.reports(true).await.unwrap().len(), 1);
+    let kept = whole(first_id.clone()).await;
+    assert_eq!(kept.note, "rude\nand again today");
+    assert_eq!(kept.items.len(), 3);
+    assert!(matches!(
+        &kept.items[2].kind,
+        ReportedKind::Voice { audio: Some(audio), .. } if audio == b"OggS and more"
+    ));
+    // Its reporter has one report to take back, the first.
+    kim.send(ClientMessage::SentReports).await;
+    let mine = kim
+        .wait(|m| match m {
+            ServerMessage::SentReports { reports } => Some(reports),
+            _ => None,
+        })
+        .await;
+    assert_eq!(mine.len(), 1);
+    assert_eq!(mine[0].id, first_id);
+
+    // Sent again, as an app does when it got no answer: nothing is
+    // added twice.
+    let (_, added) = sent(&mut kim, second).await;
+    assert_eq!(added.as_deref(), Some(first_id.as_str()));
+    let kept = whole(first_id.clone()).await;
+    assert_eq!(kept.note, "rude\nand again today");
+    assert_eq!(kept.items.len(), 3);
+
+    // Not added: a report about someone else, one from another
+    // conversation, one from another reporter, and one whose note
+    // would not fit.
+    let other = at("bo", ORG);
+    let (_, added) = sent(&mut kim, report(&other, "", Vec::new(), &room)).await;
+    assert_eq!(added, None);
+    let (_, added) = sent(&mut kim, report(&ana, "", Vec::new(), &None)).await;
+    assert_eq!(added, None);
+    let (sam_first, added) = sent(&mut sam, report(&ana, "me too", Vec::new(), &room)).await;
+    assert_eq!(added, None);
+    let long = "n".repeat(heimdall_proto::MAX_REPORT_NOTE);
+    let (sam_long, added) = sent(&mut sam, report(&ana, &long, Vec::new(), &room)).await;
+    assert_eq!(added, None, "a note that does not fit makes a new report");
+    assert_eq!(org.db.reports(true).await.unwrap().len(), 5);
+    assert_eq!(whole(sam_first.clone()).await.note, "me too");
+
+    // Nor to a report that is no longer open: the next one is new.
+    for id in [&sam_first, &sam_long] {
+        assert!(
+            org.db
+                .resolve_report(
+                    id,
+                    heimdall_proto::ReportOutcome::NoAction,
+                    "operator",
+                    heimdall_server::history::now(),
+                )
+                .await
+                .unwrap()
+        );
+    }
+    let again = report(&ana, "", vec![words("still at it", 1_765_400_500)], &room);
+    let (sam_third, added) = sent(&mut sam, again).await;
+    assert_eq!(added, None);
+
+    // Nor to one from more than a day ago.
+    org.db
+        .set_report_time(&sam_third, heimdall_server::history::now() - 86_401)
+        .await
+        .unwrap();
+    let later = report(&ana, "", vec![words("a day later", 1_765_500_000)], &room);
+    let (_, added) = sent(&mut sam, later).await;
+    assert_eq!(added, None);
+    assert_eq!(whole(sam_third).await.items.len(), 1);
 }
 
 // --- the voice link on a network that loses packets ---------------------------

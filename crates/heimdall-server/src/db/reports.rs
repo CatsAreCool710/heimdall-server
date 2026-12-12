@@ -94,6 +94,20 @@ pub struct ReportTimes {
     pub audit_days: u32,
 }
 
+/// What a reporter's next report about the same person or channel
+/// holds, to add to their open one ([`Db::add_to_open_report`]).
+pub struct MoreReport<'a> {
+    pub reporter: i64,
+    pub about: &'a ReportAbout,
+    pub note: &'a str,
+    pub items: &'a [ReportedItem],
+    pub room: Option<&'a str>,
+    pub hub: Option<&'a str>,
+    pub forward: bool,
+    pub forward_with_name: bool,
+    pub forward_note: bool,
+}
+
 /// One line of what the staff did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditEntry {
@@ -258,6 +272,110 @@ impl Db {
         .await?;
         tx.commit().await?;
         Ok(true)
+    }
+
+    /// Adds what a new report holds to the open report its reporter
+    /// sent about the same person or channel since `since`, if there is
+    /// one it fits in: the same conversation and the same leave to pass
+    /// it on, not passed on yet, and room left for the items, the note
+    /// and the recordings. Items it has already are not added twice.
+    /// Returns that report's id, or `None` if there is none: the new
+    /// report is then kept by itself.
+    pub async fn add_to_open_report(
+        &self,
+        more: &MoreReport<'_>,
+        since: i64,
+    ) -> anyhow::Result<Option<String>> {
+        let (kind, about) = about_parts(more.about);
+        let mut tx = self.begin_write().await?;
+        let row = sqlx::query(
+            "SELECT id, note, items FROM reports
+              WHERE reporter = ? AND about_kind = ? AND about = ? COLLATE NOCASE
+                AND state = 'open' AND contents = 1 AND passed_to IS NULL
+                AND forwarded_by IS NULL AND at >= ?
+                AND room IS ? AND hub IS ?
+                AND forward = ? AND forward_with_name = ? AND forward_note = ?
+              ORDER BY at DESC, rowid DESC LIMIT 1",
+        )
+        .bind(more.reporter)
+        .bind(kind)
+        .bind(about)
+        .bind(since)
+        .bind(more.room)
+        .bind(more.hub)
+        .bind(more.forward)
+        .bind(more.forward_with_name)
+        .bind(more.forward_note)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else { return Ok(None) };
+        let id: String = row.get("id");
+        let note: String = row.get("note");
+        let mut items: Vec<ReportedItem> =
+            serde_json::from_str(&row.get::<String, _>("items")).unwrap_or_default();
+        // The same words from the same person at the same time are the
+        // same item, with or without its recording.
+        let same = |a: &ReportedItem, b: &ReportedItem| {
+            a.at == b.at
+                && a.from.eq_ignore_ascii_case(&b.from)
+                && match (&a.kind, &b.kind) {
+                    (ReportedKind::Text { text: a }, ReportedKind::Text { text: b })
+                    | (ReportedKind::Welcome { text: a }, ReportedKind::Welcome { text: b }) => {
+                        a == b
+                    }
+                    (
+                        ReportedKind::Voice { millis: a, .. },
+                        ReportedKind::Voice { millis: b, .. },
+                    ) => a == b,
+                    _ => false,
+                }
+        };
+        let new: Vec<&ReportedItem> = more
+            .items
+            .iter()
+            .filter(|item| !items.iter().any(|kept| same(kept, item)))
+            .collect();
+        let note = match (note.as_str(), more.note) {
+            (_, "") => note.clone(),
+            ("", added) => added.to_string(),
+            (kept, added) if kept.contains(added) => note.clone(),
+            (kept, added) => format!("{kept}\n{added}"),
+        };
+        let kept_audio: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(LENGTH(audio)), 0) FROM report_audio WHERE report = ?",
+        )
+        .bind(&id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let new_audio: usize = new.iter().map(|i| i.audio_len()).sum();
+        if items.len() + new.len() > heimdall_proto::MAX_REPORT_ITEMS
+            || note.chars().count() > heimdall_proto::MAX_REPORT_NOTE
+            || kept_audio as usize + new_audio > heimdall_proto::report::MAX_REPORT_AUDIO
+        {
+            return Ok(None);
+        }
+        for item in new {
+            if let ReportedKind::Voice {
+                audio: Some(audio), ..
+            } = &item.kind
+            {
+                sqlx::query("INSERT INTO report_audio (report, item, audio) VALUES (?, ?, ?)")
+                    .bind(&id)
+                    .bind(items.len() as i64)
+                    .bind(audio.as_slice())
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            items.push(without_audio(item));
+        }
+        sqlx::query("UPDATE reports SET note = ?, items = ? WHERE id = ?")
+            .bind(&note)
+            .bind(serde_json::to_string(&items)?)
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(id))
     }
 
     /// The account that made the report with this id, if it is kept:
@@ -578,6 +696,17 @@ impl Db {
         sqlx::query("UPDATE users SET created_at = ? WHERE name_key = ?")
             .bind(at)
             .bind(heimdall_proto::user_key(username))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Says when a report came: Unix time. For tests, since a report
+    /// takes what its reporter sends about the same person for a day.
+    pub async fn set_report_time(&self, id: &str, at: i64) -> anyhow::Result<()> {
+        sqlx::query("UPDATE reports SET at = ? WHERE id = ?")
+            .bind(at)
+            .bind(id)
             .execute(&self.pool)
             .await?;
         Ok(())

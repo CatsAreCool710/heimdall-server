@@ -1564,7 +1564,7 @@ async fn handle_inner(
         },
         ClientMessage::Report { report } => {
             match reports::make(state, user_id, name, report).await? {
-                Ok(id) => send(ServerMessage::ReportSent { id, added_to: None }),
+                Ok((id, added_to)) => send(ServerMessage::ReportSent { id, added_to }),
                 Err(message) => send(error(&message)),
             }
         }
