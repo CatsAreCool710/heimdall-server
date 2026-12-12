@@ -111,6 +111,11 @@ impl Host {
 /// What a link's device is told when its server is over its limits.
 const TOO_FAST: &str = "Your server is sending too fast. Slow down.";
 
+/// What a link's device is told when its server has named too many
+/// accounts this server had not seen before.
+const TOO_MANY_NEW: &str =
+    "Too many new people from your server joined there in the last hour. Try again later.";
+
 /// A server refused this many times within [`LINK_STRIKE_WINDOW`] for
 /// being over its limits on its link keeps at it: the link is closed.
 pub(crate) const LINK_STRIKES: u32 = 200;
@@ -673,7 +678,7 @@ async fn serve(
     let (acked, _) = watch::channel(0u64);
     let acked = Arc::new(acked);
     let talkers: Arc<Mutex<HashMap<u64, (RoomConnId, i64)>>> = Arc::default();
-    federation.host.links.lock().insert(
+    let older = federation.host.links.lock().insert(
         origin.clone(),
         HostLink {
             id,
@@ -682,6 +687,12 @@ async fn serve(
             talkers: talkers.clone(),
         },
     );
+    // A server has one link here. The one before this is closed, so
+    // that its devices leave their rooms and nothing is left that a
+    // block or a limit would not reach.
+    if let Some(older) = older {
+        let _ = older.tx.send(Outbound::Close);
+    }
     // Audio for its devices goes on its voice link.
     let voice = federation.host.voice(&origin);
     tracing::info!(peer = %origin, "another server opened its link");
@@ -716,7 +727,7 @@ async fn serve(
         }
         strikes.0 += 1;
     };
-    let mut lists = federation.generation.load(Ordering::SeqCst);
+    let mut lists = federation.lists_read.load(Ordering::SeqCst);
     // Refusals for being over a limit, since when.
     let mut strikes = (0u32, Instant::now());
     let why = loop {
@@ -742,9 +753,14 @@ async fn serve(
             }
             _ = stopping.cancelled() => break "this server is stopping",
         };
+        // Whatever arrived, a ping's answer too: a server blocked since
+        // has no link here.
+        if !federation.allows(&origin) {
+            break "this server no longer talks to it";
+        }
         // The operator's lists changed: an account cut off since leaves
         // its rooms.
-        let now_lists = federation.generation.load(Ordering::SeqCst);
+        let now_lists = federation.lists_read.load(Ordering::SeqCst);
         if now_lists != lists {
             lists = now_lists;
             conns.retain(|conn, remote| {
@@ -765,11 +781,9 @@ async fn serve(
             Ok(Some(Ok(Message::Binary(_)))) => break "it sent audio on the live link",
             Ok(Some(Ok(_))) => continue,
         };
-        if !federation.allows(&origin) {
-            break "this server no longer talks to it";
-        }
         // What tells this server that a device went, or that deliveries
-        // arrived, is taken whatever the link's limits say.
+        // arrived, is taken whatever the link's limits say, and counted
+        // against the server all the same.
         let over = !within(text.len());
         let Ok(frame) = serde_json::from_str::<LinkFrame>(text.as_str()) else {
             break "it sent what could not be read";
@@ -812,8 +826,23 @@ async fn serve(
                     );
                     continue;
                 }
-                let user_id = match state.db.remote_member(&account, now()).await {
-                    Ok(id) => -id,
+                // An account not seen before is written down: only so
+                // many an hour, or a server could fill the database
+                // with names it makes up.
+                let may_be_new = || {
+                    federation
+                        .limits
+                        .new_accounts
+                        .check(&origin, 1, new)
+                        .is_ok()
+                };
+                let user_id = match state.db.remote_member(&account, now(), may_be_new).await {
+                    Ok(Some(id)) => -id,
+                    Ok(None) => {
+                        federation.count(&origin, |t| t.refused += 1);
+                        error(conn, TOO_MANY_NEW);
+                        continue;
+                    }
                     Err(e) => {
                         tracing::error!("numbering an account on another server: {e:#}");
                         break "the database failed";
@@ -873,12 +902,18 @@ async fn serve(
                 .await;
             }
             LinkFrame::Gone { conn } => {
+                if over {
+                    strike(&mut strikes);
+                }
                 if let Some(remote) = conns.remove(&conn) {
                     state.rooms.lock().disconnect(remote.conn);
                     talkers.lock().remove(&conn);
                 }
             }
             LinkFrame::Delivered { through } => {
+                if over {
+                    strike(&mut strikes);
+                }
                 acked.send_if_modified(|has| {
                     let more = through > *has;
                     *has = (*has).max(through);

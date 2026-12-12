@@ -29,16 +29,35 @@ impl Db {
     // --- a room this server hosts -------------------------------------------
 
     /// The number of the account `address` on another server, made the
-    /// first time it is seen. Always above zero: callers negate it.
-    pub async fn remote_member(&self, address: &str, now: i64) -> anyhow::Result<i64> {
-        Ok(sqlx::query_scalar(
-            "INSERT INTO remote_members (address, seen_at) VALUES (?1, ?2)
-             ON CONFLICT (address) DO UPDATE SET seen_at = excluded.seen_at RETURNING id",
+    /// first time it is seen. Always above zero: callers negate it. An
+    /// account not seen before is given a number only if `may_be_new`
+    /// says so, which is asked for no other; none otherwise.
+    pub async fn remote_member(
+        &self,
+        address: &str,
+        now: i64,
+        may_be_new: impl FnOnce() -> bool,
+    ) -> anyhow::Result<Option<i64>> {
+        let known: Option<i64> = sqlx::query_scalar(
+            "UPDATE remote_members SET seen_at = ?2 WHERE address = ?1 RETURNING id",
         )
         .bind(address)
         .bind(now)
-        .fetch_one(&self.pool)
-        .await?)
+        .fetch_optional(&self.pool)
+        .await?;
+        if known.is_some() || !may_be_new() {
+            return Ok(known);
+        }
+        Ok(Some(
+            sqlx::query_scalar(
+                "INSERT INTO remote_members (address, seen_at) VALUES (?1, ?2)
+                 ON CONFLICT (address) DO UPDATE SET seen_at = excluded.seen_at RETURNING id",
+            )
+            .bind(address)
+            .bind(now)
+            .fetch_one(&self.pool)
+            .await?,
+        ))
     }
 
     /// Someone on `domain` opened `room`: what it keeps goes there too.

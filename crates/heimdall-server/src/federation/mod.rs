@@ -68,6 +68,14 @@ const CHECK_EVERY: Duration = Duration::from_secs(5);
 /// How often traffic counts are written down.
 const COUNT_EVERY: Duration = Duration::from_secs(60);
 
+/// The most nonces remembered from every server together: what a crowd
+/// of servers, each within its own limits, can make this one keep.
+const MAX_NONCES: usize = 500_000;
+
+/// The fewest accounts not seen before that a server may name on its
+/// link in an hour, however few it may have connected at once.
+pub(crate) const LEAST_NEW_ACCOUNTS: u32 = 100;
+
 /// How long a request to another server may take.
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -215,6 +223,9 @@ struct Limits {
     link_bytes: Limit<String>,
     /// Reports passed on by its staff, by domain.
     reports: Limit<String>,
+    /// Accounts it names on its link that this server has not seen
+    /// before, by domain: each is written down.
+    new_accounts: Limit<String>,
     /// Conversations started here by one account on another server, by
     /// its address: as many a day as this server's own accounts may.
     rooms_made: DefaultKeyedRateLimiter<String>,
@@ -244,6 +255,14 @@ impl Limits {
                 1,
                 percent,
             ),
+            // As many an hour as it may have connected at once, and
+            // never fewer than a small server brings.
+            new_accounts: Limit::new(
+                limits.link_connections.max(LEAST_NEW_ACCOUNTS),
+                Duration::from_secs(3600),
+                1,
+                percent,
+            ),
             rooms_made: {
                 let a_day = u32::try_from(crate::db::MAX_ROOMS_PER_DAY).unwrap_or(u32::MAX);
                 let a_day = NonZeroU32::new(a_day).unwrap_or(NonZeroU32::MIN);
@@ -263,6 +282,7 @@ impl Limits {
         self.senders.tidy();
         self.link_requests.tidy();
         self.reports.tidy();
+        self.new_accounts.tidy();
         self.link_bytes.tidy();
     }
 }
@@ -290,6 +310,10 @@ pub struct Federation {
     /// The database's generation as last read
     /// ([`Db::federation_generation`]).
     generation: AtomicU64,
+    /// How many times the lists were read again ([`Federation::reload`]):
+    /// counted once the new ones are in place, so whoever sees it change
+    /// reads the new lists and never the ones before.
+    lists_read: AtomicU64,
     /// How often [`Federation::watch`] looks at the database.
     check_every: Duration,
     /// The rooms this server hosts that another server follows.
@@ -354,6 +378,7 @@ impl Federation {
             lookups: remote::Lookups::default(),
             counts: Mutex::default(),
             generation: AtomicU64::new(db.federation_generation().await?),
+            lists_read: AtomicU64::new(0),
             check_every: config.session_check.min(CHECK_EVERY),
             followed: Arc::default(),
             proofs: Mutex::default(),
@@ -434,7 +459,12 @@ impl Federation {
             Err(reason) => return Err(self.refuse(origin, Refused::unsigned(reason))),
         };
         let new = now() < peer.first_seen + NEW_PEER_SECONDS;
+        // The limit before the nonce is kept: a server over its limit
+        // must not grow what this one remembers.
         self.limited(origin, self.limits.requests.check(&claim.origin, 1, new))?;
+        if let Err(reason) = self.take_nonce(&claim) {
+            return Err(self.refuse(origin, reason));
+        }
         self.count(origin, |t| t.requests_in += 1);
         Ok(Accepted {
             origin: claim.origin,
@@ -521,18 +551,33 @@ impl Federation {
         sign::verify(received, claim, &key.key, &self.names)?;
         sign::check_age(claim.created, at)?;
         sign::check_digest(received).await?;
-        // Last, so that only a request good in every other way uses its
-        // nonce up.
-        let forget_at = claim.created + MAX_SIGNATURE_AGE + MAX_SIGNATURE_AHEAD;
-        if self
-            .nonces
-            .lock()
-            .insert((claim.origin.clone(), claim.nonce.clone()), forget_at)
-            .is_some()
-        {
-            return Err(refusal::REPLAYED);
-        }
         Ok(peer)
+    }
+
+    /// Uses up a request's nonce: last, so that only a request good in
+    /// every other way, and within its server's limits, uses it up. With
+    /// as many remembered as there is room for, nothing new is taken
+    /// until the oldest may be forgotten.
+    fn take_nonce(&self, claim: &sign::Claim) -> Result<(), Refused> {
+        let forget_at = claim.created + MAX_SIGNATURE_AGE + MAX_SIGNATURE_AHEAD;
+        let mut nonces = self.nonces.lock();
+        let key = (claim.origin.clone(), claim.nonce.clone());
+        if nonces.contains_key(&key) {
+            return Err(Refused::unsigned(refusal::REPLAYED));
+        }
+        if nonces.len() >= MAX_NONCES {
+            let at = now();
+            nonces.retain(|_, forget_at| at < *forget_at);
+            if nonces.len() >= MAX_NONCES {
+                return Err(Refused {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    reason: OVER_LIMIT,
+                    retry_after: Some(60),
+                });
+            }
+        }
+        nonces.insert(key, forget_at);
+        Ok(())
     }
 
     /// The sender of an accepted request said its keys changed: fetch its
@@ -825,6 +870,7 @@ impl Federation {
         let policy = policy::load(&self.db, &self.section).await?;
         *self.keys.write() = keys;
         *self.policy.write() = policy;
+        self.lists_read.fetch_add(1, Ordering::SeqCst);
         // `federation forget` took a server's cached document away.
         self.peers.clear();
         // Nothing is kept from a server just blocked.

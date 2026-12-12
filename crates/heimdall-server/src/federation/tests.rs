@@ -1790,8 +1790,9 @@ async fn a_follower_is_held_to_its_limits_on_the_link() {
             heimdall_proto::address_key("Sam", NET),
             heimdall_proto::address_key("Ana", NET),
         );
-        let sam = org.db.remote_member(&sam, 0).await.unwrap();
-        sam > 0 && sam != org.db.remote_member(&ana, 0).await.unwrap()
+        let sam = org.db.remote_member(&sam, 0, || false).await.unwrap();
+        sam.is_some_and(|sam| sam > 0)
+            && sam != org.db.remote_member(&ana, 0, || false).await.unwrap()
     })
     .await;
 
@@ -2857,4 +2858,236 @@ async fn a_server_without_quic_gives_no_ticket_and_names_no_port() {
         dialed.err().map(|e| e.to_string()).as_deref(),
         Some("it takes no QUIC")
     );
+}
+
+#[tokio::test]
+async fn a_server_over_its_limit_leaves_no_nonces_behind() {
+    // One request a second, ten at once.
+    let (org, net) = two(|_, section| section.limits.requests_per_second = 1).await;
+    let net_fed = net.federation().await;
+    let signer = keys::load(&org.db, &org.config.federation, crate::history::now())
+        .await
+        .unwrap()
+        .signer;
+    let url = url::Url::parse(&format!("{}/s2s/1/ping", net.base)).unwrap();
+    let authority = url.authority().to_string();
+    let body = ping_body();
+    let mut taken = 0;
+    let mut refused = 0;
+    for _ in 0..40 {
+        let mut headers = sign::sign(&signer, ORG, &url, &body, &Signing::now())
+            .await
+            .unwrap();
+        headers.insert(http::header::HOST, authority.parse().unwrap());
+        let received = sign::Received {
+            method: &http::Method::POST,
+            target: "/s2s/1/ping",
+            headers: &headers,
+            body: &body,
+        };
+        match net_fed.accept(&received).await {
+            Ok(_) => taken += 1,
+            Err(refused_now) => {
+                assert_eq!(refused_now.status, StatusCode::TOO_MANY_REQUESTS);
+                refused += 1;
+            }
+        }
+    }
+    assert!(refused > 0, "the limit never held");
+    // Only what was let in is remembered.
+    assert_eq!(net_fed.nonces.lock().len(), taken);
+}
+
+/// Opens `room` at ORG for the account `account` of NET, as connection
+/// `conn` of `link`.
+async fn open_as(link: &mut Link, conn: u64, account: &str, key: &RoomKey) {
+    let challenge = vec![7u8; 32];
+    say(
+        link,
+        &LinkFrame::Conn {
+            conn,
+            account: account.into(),
+            challenge: challenge.clone(),
+            hidden: false,
+        },
+    )
+    .await;
+    let at = clock();
+    say(
+        link,
+        &LinkFrame::Request {
+            conn,
+            request: RoomRequest::Open {
+                room: key.id(),
+                hub: Some(ORG.into()),
+                at: Some(at),
+                auth_key: key.auth_key(),
+                proof: key.prove_remote(&challenge, ORG, account, at),
+                watch: None,
+            },
+        },
+    )
+    .await;
+    event_for(link, conn, |event| {
+        matches!(event, RoomEvent::Opened { .. }).then_some(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_server_has_one_link_and_a_block_reaches_it() {
+    let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
+    let key = RoomKey::random();
+    let sam = heimdall_proto::address_key("Sam", NET);
+    let kim = heimdall_proto::address_key("Kim", NET);
+    // A hostile server opens a link, puts a device in a room, and opens
+    // a second link: the first is closed, and its device is out of the
+    // room, so nothing of the room goes to a link no block would close.
+    let mut first = link(&net, ORG).await;
+    open_as(&mut first, 1, &sam, &key).await;
+    let mut second = link(&net, ORG).await;
+    while heard(&mut first).await.is_some() {}
+    open_as(&mut second, 1, &kim, &key).await;
+
+    // Blocked while its link says nothing but answers to pings: the
+    // link is closed all the same.
+    org.db.set_federation_policy(NET, true).await.unwrap();
+    while heard(&mut second).await.is_some() {}
+    let again = net.federation().await.open_link(ORG).await;
+    assert!(matches!(again, Err(SendError::Refused { status: 403, .. })));
+}
+
+#[tokio::test]
+async fn an_account_cut_off_while_connected_leaves_its_rooms() {
+    let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
+    let key = RoomKey::random();
+    let sam = heimdall_proto::address_key("Sam", NET);
+    let kim = heimdall_proto::address_key("Kim", NET);
+    let mut follower = link(&net, ORG).await;
+    open_as(&mut follower, 1, &sam, &key).await;
+    open_as(&mut follower, 2, &kim, &key).await;
+    assert!(
+        org.db
+            .set_federation_account_blocked(&sam, true)
+            .await
+            .unwrap()
+    );
+    // The link keeps talking while the lists are read again: whenever
+    // it is looked at, the account is put out once the new lists are in
+    // place, and never missed.
+    let mut told = false;
+    for _ in 0..200 {
+        say(&mut follower, &LinkFrame::Gone { conn: 99 }).await;
+        let next = tokio::time::timeout(Duration::from_millis(25), async {
+            use futures_util::StreamExt;
+            follower.next().await
+        })
+        .await;
+        if let Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text)))) = next
+            && let Ok(LinkFrame::Events {
+                to,
+                event: RoomEvent::Error { message, .. },
+            }) = serde_json::from_str::<LinkFrame>(text.as_str())
+            && to == vec![1]
+        {
+            assert_eq!(message, format!("{ORG} has blocked your account."));
+            told = true;
+            break;
+        }
+    }
+    assert!(told, "the account stayed connected");
+}
+
+#[tokio::test]
+async fn a_server_cannot_fill_the_database_with_accounts_it_makes_up() {
+    let (org, net) = two(|_, section| {
+        section.limits.new_peer_percent = 100;
+        section.limits.link_connections = super::LEAST_NEW_ACCOUNTS + 20;
+    })
+    .await;
+    let mut hostile = link(&net, ORG).await;
+    let most = org.config.federation.limits.link_connections;
+    let intro = |n: u32| LinkFrame::Conn {
+        conn: 1,
+        account: heimdall_proto::address_key(&format!("made-up-{n}"), NET),
+        challenge: vec![7u8; 32],
+        hidden: false,
+    };
+    // One name after another on one connection: as many as it may bring
+    // in an hour are written down, and no more.
+    for n in 0..most + 50 {
+        say(&mut hostile, &intro(n)).await;
+    }
+    assert_eq!(
+        error(event(&mut hostile, 1).await),
+        "Too many new people from your server joined there in the last hour. Try again later."
+    );
+    let kept = |n: u32| {
+        let db = org.db.clone();
+        async move {
+            let address = heimdall_proto::address_key(&format!("made-up-{n}"), NET);
+            db.remote_member(&address, 0, || false).await.unwrap()
+        }
+    };
+    assert!(kept(most - 1).await.is_some());
+    for n in most..most + 50 {
+        assert_eq!(kept(n).await, None, "made-up-{n} was written down");
+    }
+    // One it has seen before is still let in.
+    say(&mut hostile, &intro(0)).await;
+    say(
+        &mut hostile,
+        &LinkFrame::Request {
+            conn: 1,
+            request: RoomRequest::Fetch {
+                room: RoomKey::random().id(),
+                from_epoch: None,
+            },
+        },
+    )
+    .await;
+    let next = event_for(&mut hostile, 1, |event| match event {
+        RoomEvent::Error { message, .. } if message.starts_with("Too many new") => None,
+        other => Some(other),
+    })
+    .await;
+    assert!(
+        !matches!(&next, RoomEvent::Error { message, .. } if message == "Open the conversation again."),
+        "an account seen before was refused: {next:?}"
+    );
+}
+
+#[tokio::test]
+async fn padding_what_is_always_taken_does_not_get_past_the_links_limit() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    // One kilobyte a second, ten seconds' worth at once.
+    let (_org, net) = two(|_, section| {
+        section.limits.new_peer_percent = 100;
+        section.limits.link_kilobytes_per_second = 1;
+    })
+    .await;
+    let mut hostile = link(&net, ORG).await;
+    // A frame that says a device went is taken whatever the limit says.
+    // Padded with what is not read, it still counts, and a server that
+    // keeps at it loses its link.
+    let padded = format!(
+        r#"{{"type":"gone","conn":1,"padding":"{}"}}"#,
+        "x".repeat(8000)
+    );
+    assert!(serde_json::from_str::<LinkFrame>(&padded).is_ok());
+    for _ in 0..super::host::LINK_STRIKES + 100 {
+        if hostile
+            .send(Message::Text(padded.clone().into()))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    while heard(&mut hostile).await.is_some() {}
+    assert!(matches!(
+        net.federation().await.open_link(ORG).await,
+        Err(SendError::Busy { .. })
+    ));
 }
