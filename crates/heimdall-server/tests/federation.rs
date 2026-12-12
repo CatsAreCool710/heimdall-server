@@ -1993,6 +1993,183 @@ async fn a_hub_that_is_not_what_it_should_be_is_not_believed() {
     ));
 }
 
+/// Sam of `server` opens a room at the hostile hub: the hub's end of
+/// the link, the number of Sam's connection on it, and the room.
+async fn opens_at_the_hub(
+    server: &Server,
+    links: &mut tokio::sync::mpsc::UnboundedReceiver<HubLink>,
+) -> (Person, HubLink, u64, String) {
+    let mut sam = Person::login(server, "Sam", "sam-device").await;
+    let key = RoomKey::random();
+    sam.ask_open(&key, Some(EDU)).await;
+    let mut hub = tokio::time::timeout(WAIT, links.recv())
+        .await
+        .expect("no link was opened")
+        .unwrap();
+    let Some(LinkFrame::Conn { conn, .. }) = hub_hears(&mut hub).await else {
+        panic!("no connection was named");
+    };
+    assert!(matches!(
+        hub_hears(&mut hub).await,
+        Some(LinkFrame::Request {
+            request: RoomRequest::Open { .. },
+            ..
+        })
+    ));
+    let room = key.id();
+    hub_says(
+        &mut hub,
+        &LinkFrame::Events {
+            to: vec![conn],
+            event: RoomEvent::Opened {
+                room: room.clone(),
+                sub: 1,
+                exists: true,
+                others: Vec::new(),
+                talk_limit: 60,
+                channel: None,
+                retention: heimdall_proto::Retention::ANY,
+                last: 0,
+            },
+        },
+    )
+    .await;
+    sam.find(|e| matches!(e, RoomEvent::Opened { room: r, .. } if *r == room).then_some(()))
+        .await;
+    (sam, hub, conn, room)
+}
+
+/// How far the follower says it took what the hostile hub delivered.
+async fn taken_through(hub: &mut HubLink) -> u64 {
+    loop {
+        match hub_hears(hub).await {
+            Some(LinkFrame::Delivered { through }) => return through,
+            Some(_) => continue,
+            None => panic!("the follower closed the link"),
+        }
+    }
+}
+
+/// Whether the follower closed its link to the hostile hub.
+async fn hub_is_cut_off(hub: &mut HubLink) -> bool {
+    for _ in 0..50 {
+        if hub_hears(hub).await.is_none() {
+            return true;
+        }
+    }
+    false
+}
+
+#[tokio::test]
+async fn a_hub_that_sends_more_room_events_than_it_may_loses_the_link() {
+    let (base, mut links, _voices) = hostile_hub().await;
+    let all = servers(&[NET], |_, federation| {
+        federation.test_peers.insert(EDU.into(), base.clone());
+        // Ten at once, and one more each second.
+        federation.limits.hub_events_per_second = 1;
+    })
+    .await;
+    let (mut sam, mut hub, conn, room) = opens_at_the_hub(&all[0], &mut links).await;
+    // The hub sends events for the room as fast as it can. The link is
+    // closed: leaving some out would give Sam another conversation than
+    // everyone else has.
+    for n in 0..20u32 {
+        let text = serde_json::to_string(&LinkFrame::Events {
+            to: vec![conn],
+            event: RoomEvent::Nudged {
+                room: room.clone(),
+                from: 100 + n,
+                data: vec![1; 8],
+            },
+        })
+        .unwrap();
+        // The link may be closed by now.
+        let _ = hub
+            .send(axum::extract::ws::Message::Text(text.into()))
+            .await;
+    }
+    assert!(hub_is_cut_off(&mut hub).await, "the link stayed open");
+    assert!(matches!(
+        sam.find(|e| matches!(e, RoomEvent::Unreachable { .. }).then_some(e))
+            .await,
+        RoomEvent::Unreachable { hub, .. } if hub == EDU
+    ));
+    // Not all of them reached Sam.
+    while sam.pull(Duration::from_millis(300)).await {}
+    let nudges = sam
+        .room
+        .iter()
+        .filter(|e| matches!(e, RoomEvent::Nudged { .. }))
+        .count();
+    assert!(nudges <= 10, "{nudges} events were passed on");
+    // It is not dialed again at once, as a link that broke is.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(4), links.recv())
+            .await
+            .is_err(),
+        "the hub was dialed again at once"
+    );
+}
+
+#[tokio::test]
+async fn a_hub_that_sends_more_bytes_than_it_may_waits_and_then_loses_the_link() {
+    let (base, mut links, _voices) = hostile_hub().await;
+    let all = servers(&[NET], |_, federation| {
+        federation.test_peers.insert(EDU.into(), base.clone());
+        // 40 kilobytes at once, and 4 more each second.
+        federation.limits.hub_kilobytes_per_second = 4;
+    })
+    .await;
+    let (mut sam, mut hub, conn, room) = opens_at_the_hub(&all[0], &mut links).await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    // Five messages as long as a message may be: more than the link
+    // lets through at once.
+    let batch = |first: u64| LinkFrame::Deliver {
+        deliveries: (first..first + 5)
+            .map(|id| Delivery {
+                id,
+                room: room.clone(),
+                at: now,
+                item: DeliveryItem::Message {
+                    seq: id,
+                    data: vec![9; heimdall_proto::MAX_MESSAGE],
+                },
+            })
+            .collect(),
+    };
+    // Something was just sent, so the batch does not fit: it is not
+    // taken, the hub is told so, and nothing of it is kept.
+    hub_says(&mut hub, &batch(1)).await;
+    assert_eq!(taken_through(&mut hub).await, 0);
+    assert_eq!(all[0].db.hub_items(&room, EDU).await.unwrap(), 0);
+    // A hub that waits, as a hub does, gets it through.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    hub_says(&mut hub, &batch(1)).await;
+    assert_eq!(taken_through(&mut hub).await, 5);
+    // A room event cannot wait. One that does not fit closes the link.
+    hub_says(
+        &mut hub,
+        &LinkFrame::Events {
+            to: vec![conn],
+            event: RoomEvent::Nudged {
+                room: room.clone(),
+                from: 1,
+                data: vec![1; 8],
+            },
+        },
+    )
+    .await;
+    assert!(hub_is_cut_off(&mut hub).await, "the link stayed open");
+    assert!(matches!(
+        sam.find(|e| matches!(e, RoomEvent::Unreachable { .. }).then_some(e))
+            .await,
+        RoomEvent::Unreachable { hub, .. } if hub == EDU
+    ));
+}
+
 // --- how long voice takes ------------------------------------------------------
 
 /// The median, the 95th percentile and the longest of `times`, in

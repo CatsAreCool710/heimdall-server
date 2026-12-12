@@ -416,8 +416,9 @@ The lists you change with `heimdall-server federation block`, `allow` and
 
 ## `[federation.limits]`
 
-What one other server may ask of yours. In the file `config init`
-writes, these lines are commented out.
+What one other server may ask of yours, and what a server that hosts
+conversations for your people may send to yours. In the file
+`config init` writes, these lines are commented out.
 
 - `requests_per_second` (`20` to start with, from 1 to 100,000): signed
   requests one server may send a second, after a burst of ten seconds'
@@ -458,7 +459,35 @@ writes, these lines are commented out.
   people are told that messages may be missing.
 - `new_peer_percent` (`25` to start with, from 1 to 100): the share of
   each limit, in percent, that a server gets during the first day your
-  server has to do with it. It does not apply to `queue_megabytes`.
+  server has to do with it. It does not apply to `queue_megabytes`, or
+  to the three `hub_` limits below.
+
+The next three limit a server that hosts conversations your people are
+in. Your server opens a link to it, and that server sends what happens
+in those conversations over the link. Audio does not count toward
+these: it comes on the voice link, where each person talking is held to
+the rate of one voice.
+
+- `hub_events_per_second` (`500` to start with, from 1 to 100,000): the
+  room events that server may send a second for your people, after a
+  burst of ten seconds' worth. A room event is someone joining, starting
+  to talk or sending a message. One event counts once, however many of
+  your people it is for. Past that, your server closes the link and
+  opens it again after a minute. Your people are told the server cannot
+  be reached, and their conversations there open again by themselves.
+  Your server does not leave events out instead: your people would then
+  see a different conversation from everyone else.
+- `hub_kilobytes_per_second` (`1024` to start with, from 1 to 100,000):
+  the kilobytes that server may send a second over the link, after a
+  burst of ten seconds' worth. Stored messages that do not fit are not
+  taken: that server keeps them and sends them again after a wait. If
+  it sends stored messages that do not fit more than 20 times in a
+  minute, or a room event that does not fit, your server closes the
+  link and opens it again after a minute.
+- `hub_deliveries_per_minute` (`6000` to start with, from 1 to
+  1,000,000): the stored messages, voice messages and deletions that
+  server may deliver a minute. Past that, the rest is not taken: that
+  server keeps it for up to 24 hours and sends it again after a wait.
 
 ## Environment variables
 

@@ -1942,6 +1942,44 @@ async fn a_hub_delivers_only_into_rooms_this_servers_people_opened_there() {
 }
 
 #[tokio::test]
+async fn a_hub_delivers_no_more_in_a_minute_than_it_may() {
+    let (org, net) = two(|_, section| section.limits.hub_deliveries_per_minute = 3).await;
+    let room = RoomKey::random().id();
+    let at = crate::history::now();
+    net.db.opened_hub_room(&room, ORG, at).await.unwrap();
+    let deliver = |ids: std::ops::Range<u64>| {
+        let (org, room) = (&org, room.clone());
+        async move {
+            let deliveries = ids
+                .map(|id| Delivery {
+                    id,
+                    room: room.clone(),
+                    at,
+                    item: DeliveryItem::Message {
+                        seq: id,
+                        data: b"hello".to_vec(),
+                    },
+                })
+                .collect();
+            let federation = org.federation().await;
+            let answer: DeliveriesAnswer = federation
+                .post(NET, "/deliver", &Deliveries { deliveries })
+                .await
+                .unwrap();
+            answer.through
+        }
+    };
+    // Three are taken. The answer says so, and the rest stays with the
+    // hub, which sends it again later.
+    assert_eq!(deliver(1..6).await, 3);
+    assert_eq!(net.db.hub_items(&room, ORG).await.unwrap(), 3);
+    assert_eq!(net.db.delivered_through(ORG).await.unwrap(), 3);
+    // Sending the rest again at once changes nothing.
+    assert_eq!(deliver(4..6).await, 3);
+    assert_eq!(net.db.hub_items(&room, ORG).await.unwrap(), 3);
+}
+
+#[tokio::test]
 async fn what_waits_too_long_for_a_follower_is_dropped_and_noted() {
     let db = Db::open_in_memory().await.unwrap();
     let now = crate::history::now();

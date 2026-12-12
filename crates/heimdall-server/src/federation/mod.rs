@@ -216,6 +216,13 @@ struct Limits {
     link_bytes: Limit<String>,
     /// Reports passed on by its staff, by domain.
     reports: Limit<String>,
+    /// Room events a server that hosts conversations sends for this
+    /// server's people over its link, by domain.
+    hub_events: Limit<String>,
+    /// Bytes it sends over that link, by domain.
+    hub_bytes: Limit<String>,
+    /// Stored items it delivers, by domain.
+    hub_deliveries: Limit<String>,
     /// Conversations started here by one account on another server, by
     /// its address: as many a day as this server's own accounts may.
     rooms_made: DefaultKeyedRateLimiter<String>,
@@ -245,6 +252,16 @@ impl Limits {
                 1,
                 percent,
             ),
+            // A server this one's people chose to open conversations on:
+            // its first day counts as any other.
+            hub_events: Limit::new(limits.hub_events_per_second, second, 10, 100),
+            hub_bytes: Limit::new(
+                limits.hub_kilobytes_per_second.saturating_mul(1024),
+                second,
+                10,
+                100,
+            ),
+            hub_deliveries: Limit::new(limits.hub_deliveries_per_minute, minute, 1, 100),
             rooms_made: {
                 let a_day = u32::try_from(crate::db::MAX_ROOMS_PER_DAY).unwrap_or(u32::MAX);
                 let a_day = NonZeroU32::new(a_day).unwrap_or(NonZeroU32::MIN);
@@ -265,6 +282,9 @@ impl Limits {
         self.link_requests.tidy();
         self.reports.tidy();
         self.link_bytes.tidy();
+        self.hub_events.tidy();
+        self.hub_bytes.tidy();
+        self.hub_deliveries.tidy();
     }
 }
 

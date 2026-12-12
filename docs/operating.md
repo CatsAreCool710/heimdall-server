@@ -932,7 +932,12 @@ conversation or an account for any of this.
 A server that keeps sending past its limits on its link is logged at
 the `warn` level: "closed the link of a server that kept sending past
 its limits; it may open another after that long", with the domain and
-the seconds. "a report was passed on to another server" and "another
+the seconds. A server that hosts conversations for your people and
+sends more than `hub_events_per_second` or `hub_kilobytes_per_second`
+allow is logged at the `warn` level too: "closed the link to a server
+that hosts conversations; trying again in a minute", with the domain
+and which limit it was. See
+[configuration](configuration.md#federationlimits). "a report was passed on to another server" and "another
 server passed on a report" are logged at the `info` level with the
 other server's domain, and never with what the report says or whom it
 names.

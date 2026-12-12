@@ -1020,7 +1020,10 @@ async fn run_uplink(state: AppState, federation: Arc<Federation>, hub: Arc<str>)
                     .max_frame_size(Some(MAX_FRAME));
                 let socket =
                     WebSocketStream::from_raw_socket(upgraded, Role::Client, Some(config)).await;
-                serve_uplink(&state, &federation, &hub, socket).await;
+                if serve_uplink(&state, &federation, &hub, socket).await {
+                    // Over a limit: not at once again.
+                    wait = MAX_REDIAL;
+                }
                 LookupProblem::Unreachable
             }
             Err(e) => {
@@ -1091,13 +1094,26 @@ async fn run_uplink(state: AppState, federation: Arc<Federation>, hub: Arc<str>)
     }
 }
 
-/// Serves an open link to `hub` until it closes.
+/// A hub whose deliveries were not taken this often in
+/// [`HUB_STRIKE_WINDOW`], for being over the byte limit, loses the link.
+/// One that waits as it should before sending again comes nowhere near.
+const HUB_STRIKES: u32 = 20;
+const HUB_STRIKE_WINDOW: Duration = Duration::from_secs(60);
+
+/// Why a link to a hub is closed when the hub sends more over it than
+/// this server takes from one server.
+const OVER_EVENTS: &str = "it sent more room events than hub_events_per_second allows";
+const OVER_BYTES: &str = "it sent more than hub_kilobytes_per_second allows";
+
+/// Serves an open link to `hub` until it closes. True if this server
+/// closed it because the hub sent more than its limits allow.
 async fn serve_uplink<S>(
     state: &AppState,
     federation: &Arc<Federation>,
     hub: &Arc<str>,
     socket: WebSocketStream<S>,
-) where
+) -> bool
+where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let stopping = state.stop.stopping.clone();
@@ -1115,7 +1131,7 @@ async fn serve_uplink<S>(
         // hub could not be reached opens again.
         let mut following = federation.follow.state.lock();
         let Some(link) = following.links.get_mut(hub) else {
-            return;
+            return false;
         };
         // Being opened from now, so a device that opens a room or asks
         // to talk at once waits for it.
@@ -1157,6 +1173,9 @@ async fn serve_uplink<S>(
     let unused = tokio::time::sleep(REOPEN_WAIT);
     tokio::pin!(unused);
     let mut writer_done = false;
+    let hub_name = hub.to_string();
+    // Deliveries not taken for being over the byte limit, since when.
+    let mut strikes = (0u32, Instant::now());
     let why = loop {
         let msg = tokio::select! {
             msg = tokio::time::timeout(LINK_IDLE, stream.next()) => msg,
@@ -1190,11 +1209,47 @@ async fn serve_uplink<S>(
         if !federation.allows(hub) {
             break "this server no longer talks to it";
         }
+        // What one hub may send, whatever it is.
+        let bytes = u32::try_from(text.len()).unwrap_or(u32::MAX);
+        let over = federation
+            .limits
+            .hub_bytes
+            .check(&hub_name, bytes, false)
+            .is_err();
         let Ok(frame_) = serde_json::from_str::<LinkFrame>(text.as_str()) else {
             break "it sent what could not be read";
         };
         let taken = match frame_ {
-            LinkFrame::Events { to, event } => pass_event(state, federation, hub, to, event).await,
+            // What a room keeps waits at the hub, which sends it again:
+            // nothing is lost by not taking it now. A hub that goes on
+            // sending regardless loses the link.
+            LinkFrame::Deliver { .. } if over => {
+                federation.count(hub, |t| t.refused += 1);
+                if strikes.1.elapsed() > HUB_STRIKE_WINDOW {
+                    strikes = (0, Instant::now());
+                }
+                strikes.0 += 1;
+                if strikes.0 > HUB_STRIKES {
+                    break OVER_BYTES;
+                }
+                state.db.delivered_through(hub).await.map(|through| {
+                    let _ = tx.send(frame(&LinkFrame::Delivered { through }));
+                })
+            }
+            // A room event cannot be left out: this server's people
+            // would see another conversation than everyone else.
+            _ if over => break OVER_BYTES,
+            LinkFrame::Events { to, event } => {
+                if federation
+                    .limits
+                    .hub_events
+                    .check(&hub_name, 1, false)
+                    .is_err()
+                {
+                    break OVER_EVENTS;
+                }
+                pass_event(state, federation, hub, to, event).await
+            }
             LinkFrame::Deliver { deliveries: sent } => {
                 if sent.len() > MAX_DELIVERIES {
                     break "it sent too much at once";
@@ -1211,7 +1266,20 @@ async fn serve_uplink<S>(
             break "the database failed";
         }
     };
-    tracing::info!(peer = %hub, why, "the link to another server closed");
+    let over = why == OVER_EVENTS || why == OVER_BYTES;
+    if over {
+        // Dropping part of what a room sends would leave this server's
+        // people with another conversation than everyone else: the
+        // link is closed, and opened again after a wait.
+        federation.count(hub, |t| t.refused += 1);
+        tracing::warn!(
+            peer = %hub,
+            why,
+            "closed the link to a server that hosts conversations; trying again in a minute"
+        );
+    } else {
+        tracing::info!(peer = %hub, why, "the link to another server closed");
+    }
     voice_task.abort();
     voice.close(b"bye");
     if !writer_done {
@@ -1220,6 +1288,7 @@ async fn serve_uplink<S>(
         let _ = tokio::time::timeout(Duration::from_secs(5), &mut writer).await;
         writer.abort();
     }
+    over
 }
 
 /// Passes an event from `hub` to those of the connections it names that
@@ -1605,9 +1674,25 @@ pub(crate) async fn deliveries(
     let _one = one.lock().await;
     let had = state.db.delivered_through(hub).await?;
     let mut through = had;
+    let hub_name = hub.to_string();
     for delivery in deliveries {
         if delivery.id <= through {
             continue;
+        }
+        // Over what one hub may deliver a minute: the rest is not
+        // taken. The hub keeps it and sends it again after a wait.
+        if federation
+            .limits
+            .hub_deliveries
+            .check(&hub_name, 1, false)
+            .is_err()
+        {
+            federation.count(hub, |t| t.refused += 1);
+            tracing::debug!(
+                peer = hub,
+                "a server delivers more than hub_deliveries_per_minute allows; the rest waits there"
+            );
+            break;
         }
         through = delivery.id;
         take(state, &federation, hub, delivery).await?;

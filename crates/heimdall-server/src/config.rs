@@ -134,6 +134,17 @@ pub struct FederationLimits {
     /// The share of each limit, in percent, a server gets on its first
     /// day.
     pub new_peer_percent: u32,
+    /// Room events a second a server that hosts conversations may send
+    /// for this server's people over its link, after a burst of ten
+    /// seconds' worth.
+    pub hub_events_per_second: u32,
+    /// Kilobytes a second it may send over that link, after a burst of
+    /// ten seconds' worth. Audio does not count: it comes on the voice
+    /// link, where each talker has a limit.
+    pub hub_kilobytes_per_second: u32,
+    /// Stored messages, voice messages and deletions it may deliver a
+    /// minute.
+    pub hub_deliveries_per_minute: u32,
 }
 
 impl Default for FederationLimits {
@@ -149,6 +160,9 @@ impl Default for FederationLimits {
             reports_per_hour: 20,
             queue_megabytes: 64,
             new_peer_percent: 25,
+            hub_events_per_second: 500,
+            hub_kilobytes_per_second: 1024,
+            hub_deliveries_per_minute: 6000,
         }
     }
 }
@@ -182,6 +196,17 @@ impl FederationLimits {
         within("link_connections", self.link_connections, 1_000_000)?;
         within("reports_per_hour", self.reports_per_hour, 100_000)?;
         within("queue_megabytes", self.queue_megabytes, 100_000)?;
+        within("hub_events_per_second", self.hub_events_per_second, 100_000)?;
+        within(
+            "hub_kilobytes_per_second",
+            self.hub_kilobytes_per_second,
+            100_000,
+        )?;
+        within(
+            "hub_deliveries_per_minute",
+            self.hub_deliveries_per_minute,
+            1_000_000,
+        )?;
         within("new_peer_percent", self.new_peer_percent, 100)
     }
 }
@@ -1182,6 +1207,13 @@ mode = "open"
 # Megabytes of encrypted messages held for it while it cannot be reached.
 # queue_megabytes = {fed_queue}
 # new_peer_percent = {fed_new}
+# What a server that hosts conversations for this server's people may
+# send here: room events a second and kilobytes a second over its link,
+# each after a burst of ten seconds' worth, and stored messages it may
+# deliver a minute.
+# hub_events_per_second = {fed_hub_events}
+# hub_kilobytes_per_second = {fed_hub_kilobytes}
+# hub_deliveries_per_minute = {fed_hub_deliveries}
 "#,
         port = heimdall_proto::DEFAULT_PORT,
         restart = crate::RESTART_SECONDS,
@@ -1216,6 +1248,9 @@ mode = "open"
         report_day = ReportsSection::default().per_day,
         report_bytes = ReportsSection::default().max_bytes,
         fed_queue = FederationLimits::default().queue_megabytes,
+        fed_hub_events = FederationLimits::default().hub_events_per_second,
+        fed_hub_kilobytes = FederationLimits::default().hub_kilobytes_per_second,
+        fed_hub_deliveries = FederationLimits::default().hub_deliveries_per_minute,
     )
 }
 
@@ -1327,6 +1362,9 @@ domain = \"example.org\"
             "[federation.limits]\nlookups_per_minute = 0",
             "[federation.limits]\nnotes_per_minute = 0",
             "[federation.limits]\nnotes_per_sender_per_minute = 0",
+            "[federation.limits]\nhub_events_per_second = 0",
+            "[federation.limits]\nhub_kilobytes_per_second = 100001",
+            "[federation.limits]\nhub_deliveries_per_minute = 0",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
