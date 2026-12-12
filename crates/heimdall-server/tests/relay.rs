@@ -6636,7 +6636,7 @@ async fn reports_reach_moderators_and_stay_out_of_logs() {
     let kept = &reports[0];
     assert_eq!(kept.from, "Kim@example.org");
     assert_eq!(kept.about.name(), "ana@example.org");
-    assert_eq!(kept.channel.as_deref(), Some("Club"));
+    assert_eq!(kept.channel.as_deref(), Some("#Club@example.org"));
     assert_eq!(kept.note, "a secret reason");
     assert_eq!(kept.items, [words("the very secret words")]);
 
@@ -7181,13 +7181,13 @@ async fn a_suspended_channel_opens_for_nobody_until_it_is_lifted() {
             (
                 "Kim@example.org",
                 "suspended the channel",
-                "Club@example.org",
+                "#Club@example.org",
                 "Reports about it."
             ),
             (
                 "Kim@example.org",
                 "lifted the suspension of the channel",
-                "Club@example.org",
+                "#Club@example.org",
                 ""
             ),
         ]
@@ -7435,4 +7435,111 @@ async fn a_channels_staff_act_only_on_those_below_them() {
     )
     .await;
     wait_room(&mut root.ws, |e| matches!(e, RoomEvent::Banned { .. })).await;
+}
+
+/// A channel is typed with `#` in front, a person without, and one
+/// typed where the other is asked for is told what to type.
+#[tokio::test]
+async fn channels_and_people_are_told_apart_by_how_they_are_written() {
+    let server = start().await;
+    let (mut kim, _) = login_as(&server.url, "Kim", "kim-device-1").await;
+    let _sam = login(&server.url, "Sam").await;
+    let create = |name: &str| RoomRequest::ChannelCreate {
+        name: name.into(),
+        roster: None,
+        rules: None,
+    };
+    // Its name alone, with the sign, or its whole address on this
+    // server: one channel, made once, and kept without the sign.
+    send_room(&mut kim, create("#Hiking@EXAMPLE.org")).await;
+    assert_eq!(
+        recv_room(&mut kim).await,
+        RoomEvent::Channel {
+            query: "#Hiking@EXAMPLE.org".into(),
+            name: Some("Hiking".into()),
+            created: true,
+            problem: None,
+        }
+    );
+    for typed in ["Hiking", "#hiking", "#HIKING@example.org"] {
+        send_room(&mut kim, RoomRequest::ChannelFind { name: typed.into() }).await;
+        assert_eq!(
+            recv_room(&mut kim).await,
+            RoomEvent::Channel {
+                query: typed.into(),
+                name: Some("Hiking".into()),
+                created: false,
+                problem: None,
+            },
+            "{typed}"
+        );
+        send_room(&mut kim, create(typed)).await;
+        assert!(
+            matches!(
+                recv_room(&mut kim).await,
+                RoomEvent::Channel { created: false, .. }
+            ),
+            "{typed}"
+        );
+    }
+    assert_eq!(server.db.list_channels().await.unwrap(), ["Hiking"]);
+
+    // Without the sign that is how a person is written.
+    let add_sign =
+        "A channel's address starts with #. If you mean the channel, type #Hiking@example.org.";
+    send_room(
+        &mut kim,
+        RoomRequest::ChannelFind {
+            name: "Hiking@example.org".into(),
+        },
+    )
+    .await;
+    error_saying(&mut kim, add_sign).await;
+    send_room(&mut kim, create("Hiking@example.org")).await;
+    error_saying(&mut kim, add_sign).await;
+    // A person, or a whole server, where a channel is asked for.
+    for typed in ["@sam@example.org", "@example.org"] {
+        send_room(&mut kim, RoomRequest::ChannelFind { name: typed.into() }).await;
+        error_saying(
+            &mut kim,
+            &format!(
+                "{typed} is not a channel. A channel's address looks like #General@example.org."
+            ),
+        )
+        .await;
+    }
+    // The sign is not part of a name.
+    send_room(&mut kim, create("##Hiking")).await;
+    error_saying(&mut kim, "Invalid channel name: name cannot start with #.").await;
+
+    // A channel where a person is asked for.
+    send_room(
+        &mut kim,
+        RoomRequest::Directory {
+            name: "#Hiking@example.org".into(),
+        },
+    )
+    .await;
+    error_saying(
+        &mut kim,
+        "#Hiking@example.org is a channel, not a person. A person's address looks like kim@example.org.",
+    )
+    .await;
+    // A person's whole address may have @ in front. It is never given
+    // back that way.
+    for typed in ["sam", "sam@example.org", "@sam@example.org"] {
+        send_room(&mut kim, RoomRequest::Directory { name: typed.into() }).await;
+        let RoomEvent::DirectoryEntry { name, .. } = recv_room(&mut kim).await else {
+            panic!("{typed}")
+        };
+        assert!(name.eq_ignore_ascii_case("sam"), "{typed}: {name}");
+    }
+    // An account's name does not start with the sign either.
+    assert!(
+        server
+            .db
+            .create_user("#Hiking", "correct horse")
+            .await
+            .is_err()
+    );
 }

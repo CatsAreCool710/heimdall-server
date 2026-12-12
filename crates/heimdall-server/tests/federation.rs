@@ -510,6 +510,11 @@ fn at(name: &str, domain: &str) -> String {
     format!("{name}@{domain}")
 }
 
+/// A channel's address: `#Name@domain`.
+fn channel_at(name: &str, domain: &str) -> String {
+    heimdall_proto::channel_address(name, domain)
+}
+
 #[tokio::test]
 async fn people_look_each_other_up_across_servers() {
     let both = servers(&[ORG, NET], |_, _| {}).await;
@@ -581,26 +586,68 @@ async fn people_look_each_other_up_across_servers() {
         .unwrap()
         .unwrap();
     sam.ask(RoomRequest::ChannelFind {
-        name: at("book club", NET),
+        name: channel_at("book club", NET),
     })
     .await;
     assert_eq!(
         sam.event().await,
         RoomEvent::Channel {
-            query: at("book club", NET),
-            name: Some(at("Book Club", NET)),
+            query: channel_at("book club", NET),
+            name: Some(channel_at("Book Club", NET)),
             created: false,
             problem: None,
         }
     );
+    // Without its sign that is a person's address, and the answer says
+    // what to type. A person's address is no channel either.
     sam.ask(RoomRequest::ChannelFind {
-        name: at("Nothing", COM),
+        name: at("book club", NET),
+    })
+    .await;
+    assert_eq!(
+        refused(&mut sam).await,
+        format!(
+            "A channel's address starts with #. If you mean the channel, type #book club@{NET}."
+        )
+    );
+    sam.ask(RoomRequest::ChannelFind {
+        name: format!("@kim@{NET}"),
+    })
+    .await;
+    assert_eq!(
+        refused(&mut sam).await,
+        format!(
+            "@kim@{NET} is not a channel. A channel's address looks like #General@example.org."
+        )
+    );
+    // A channel is no person, and a person may have @ in front.
+    sam.ask(RoomRequest::Directory {
+        name: channel_at("Book Club", NET),
+    })
+    .await;
+    assert_eq!(
+        refused(&mut sam).await,
+        format!(
+            "#Book Club@{NET} is a channel, not a person. A person's address looks like kim@example.org."
+        )
+    );
+    sam.ask(RoomRequest::Directory {
+        name: format!("@kim@{NET}"),
+    })
+    .await;
+    assert!(matches!(
+        sam.event().await,
+        RoomEvent::DirectoryEntry { name, identity: Some(_), problem: None, .. }
+            if name == at("Kim", NET)
+    ));
+    sam.ask(RoomRequest::ChannelFind {
+        name: channel_at("Nothing", COM),
     })
     .await;
     assert_eq!(
         sam.event().await,
         RoomEvent::Channel {
-            query: at("Nothing", COM),
+            query: channel_at("Nothing", COM),
             name: None,
             created: false,
             problem: Some(LookupProblem::Unreachable),
@@ -4265,7 +4312,7 @@ async fn a_channel_takes_people_only_from_the_servers_on_its_list() {
     assert_eq!(at_edu().await, 0);
     // Nor does her server find the channel by its name.
     eve.ask(RoomRequest::ChannelFind {
-        name: at("lobby", ORG),
+        name: channel_at("lobby", ORG),
     })
     .await;
     assert_eq!(

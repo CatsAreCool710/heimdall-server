@@ -58,11 +58,20 @@ pub fn count(n: usize, one: &str, many: &str) -> String {
 /// this server.
 pub fn is_about(about: &str, wanted: &str, domain: &str) -> bool {
     let wanted = wanted.trim();
-    let full = match split_address(wanted).1 {
-        Some(_) => wanted.to_string(),
-        None => format!("{wanted}@{domain}"),
-    };
-    heimdall_proto::same_address(about, &full) || about.eq_ignore_ascii_case(wanted)
+    if about.eq_ignore_ascii_case(wanted) {
+        return true;
+    }
+    // A channel, as `#Name@domain`, `#Name` or its bare name.
+    if let Some((name, on)) = heimdall_proto::split_channel(about) {
+        return heimdall_proto::typed_channel(wanted).is_ok_and(|(typed, typed_on)| {
+            heimdall_proto::channel_key(typed) == heimdall_proto::channel_key(name)
+                && typed_on.unwrap_or(domain).eq_ignore_ascii_case(on)
+        });
+    }
+    // A person, with or without `@` in front.
+    heimdall_proto::typed_person(wanted).is_ok_and(|(name, on)| {
+        heimdall_proto::same_address(about, &format!("{name}@{}", on.unwrap_or(domain)))
+    })
 }
 
 /// Whom or what a report is about, in words.
@@ -510,10 +519,10 @@ mod tests {
             },
         ];
         here.report.note = "every day".into();
-        here.report.channel = Some("Lobby".into());
+        here.report.channel = Some("#Lobby@example.org".into());
         assert_eq!(
             line(&here, "example.org"),
-            "Report a1, 2025-12-10 20:53 UTC: from kim@example.org, Spam, in Lobby, 2 items, 1 recording, with a note."
+            "Report a1, 2025-12-10 20:53 UTC: from kim@example.org, Spam, in #Lobby@example.org, 2 items, 1 recording, with a note."
         );
         assert_eq!(
             item_words(1, &here.report.items[0]),
@@ -631,5 +640,26 @@ mod tests {
         ));
         assert!(!is_about("sam@example.net", "sam", "example.org"));
         assert!(is_about("operator", "operator", "example.org"));
+        // A person may be typed with @ in front.
+        assert!(is_about(
+            "sam@example.net",
+            "@sam@example.net",
+            "example.org"
+        ));
+        // A channel by its address, or by its name on this server.
+        for typed in ["#Lobby@example.org", "#lobby", "Lobby"] {
+            assert!(
+                is_about("#Lobby@example.org", typed, "example.org"),
+                "{typed}"
+            );
+        }
+        assert!(!is_about("#Lobby@example.net", "Lobby", "example.org"));
+        assert!(!is_about(
+            "#Lobby@example.org",
+            "Lobby@example.org",
+            "example.org"
+        ));
+        // A person and a channel of one name are not each other.
+        assert!(!is_about("lobby@example.org", "#Lobby", "example.org"));
     }
 }

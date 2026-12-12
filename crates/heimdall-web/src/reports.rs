@@ -771,7 +771,7 @@ mod tests {
         assert_eq!(
             account_of(
                 &ReportAbout::Channel {
-                    address: "lobby@example.org".into()
+                    address: "#lobby@example.org".into()
                 },
                 "example.org"
             ),

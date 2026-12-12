@@ -138,6 +138,37 @@ fn admin_commands() {
             .unwrap()
             .unwrap();
     });
+    // A channel is named by its name, with # in front, or by its whole
+    // address.
+    let whole = format!("#Hiking@{}", file.server.domain);
+    assert_eq!(ok(&config, &["channel", "list"], None).trim(), whole);
+    for typed in ["#hiking", whole.as_str()] {
+        assert!(
+            ok(&config, &["channel", "servers", typed], None)
+                .contains("Hiking takes people from any server"),
+            "{typed}"
+        );
+    }
+    assert!(
+        fails(&config, &["channel", "servers", "#Hiking@example.net"]).contains(
+            "#Hiking@example.net is on another server. This command is for the channels of"
+        )
+    );
+    assert!(
+        fails(
+            &config,
+            &[
+                "channel",
+                "servers",
+                &format!("Hiking@{}", file.server.domain)
+            ]
+        )
+        .contains("A channel's address starts with #. If you mean the channel, type #Hiking@")
+    );
+    assert!(
+        fails(&config, &["channel", "servers", "@sam@example.net"])
+            .contains("@sam@example.net is not a channel.")
+    );
     let servers = ok(&config, &["channel", "servers", "hiking"], None);
     assert!(
         servers.contains("Hiking takes people from any server: no list is set here."),
@@ -224,10 +255,10 @@ fn admin_commands() {
     let room = heimdall_proto::channel_room_id("Hiking", &file.server.domain);
     assert_eq!(
         rooms.trim(),
-        format!("Hiking: room {room}, 0 members, suspended")
+        format!("{whole}: room {room}, 0 members, suspended")
     );
     assert!(ok(&config, &["audit", "list"], None).contains(&format!(
-        "operator suspended the channel Hiking@{}: Reports about it.",
+        "operator suspended the channel #Hiking@{}: Reports about it.",
         file.server.domain
     )));
     // By its room id, as for an invite-only channel.
@@ -255,6 +286,12 @@ fn admin_commands() {
         ("Sam", "Sam is already blocked from that channel."),
         ("ana@example.net", "ana@example.net is already blocked"),
         ("Nobody", "No account named Nobody."),
+        // An account may be typed with @ in front. A channel is not one.
+        ("@ana@example.net", "ana@example.net is already blocked"),
+        (
+            "#Hiking",
+            "#Hiking is a channel, not a person. A person's address looks like kim@example.org.",
+        ),
         (
             "ana@not a server",
             "ana@not a server is not an address. Write it as name@server.",
@@ -269,10 +306,10 @@ fn admin_commands() {
     );
     assert_eq!(
         ok(&config, &["channel", "list", "--rooms"], None).trim(),
-        format!("Hiking: room {room}, 0 members, blocked: Sam, ana@example.net")
+        format!("{whole}: room {room}, 0 members, blocked: Sam, ana@example.net")
     );
     assert!(ok(&config, &["audit", "list"], None).contains(&format!(
-        "operator blocked from a channel ana@example.net: Hiking@{}.",
+        "operator blocked from a channel ana@example.net: #Hiking@{}.",
         file.server.domain
     )));
     // By the channel's room id too.

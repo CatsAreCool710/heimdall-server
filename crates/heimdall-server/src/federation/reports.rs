@@ -70,11 +70,11 @@ impl Federation {
         }
         // A public channel this server hosts is named. A conversation
         // that neither server hosts is not.
-        body.channel = report
-            .channel
-            .as_ref()
-            .filter(|_| report.hub.is_none())
-            .map(|name| format!("{name}@{}", self.domain));
+        body.channel = report.channel.clone().filter(|channel| {
+            report.hub.is_none()
+                && heimdall_proto::split_channel(channel)
+                    .is_some_and(|(_, domain)| domain.eq_ignore_ascii_case(&self.domain))
+        });
         match self
             .post::<_, serde_json::Value>(&to, "/report", &body)
             .await
@@ -212,7 +212,16 @@ pub(crate) async fn report(
     if report.from.as_deref().is_some_and(|from| !of_sender(from)) {
         return Err(bad_request("the reporter is not an account of yours"));
     }
-    if report.channel.as_deref().is_some_and(|c| !of_sender(c)) {
+    let channel_of_sender = |address: &str| {
+        address.len() <= MAX_ADDRESS
+            && heimdall_proto::split_channel(address)
+                .is_some_and(|(_, domain)| domain.eq_ignore_ascii_case(&signed.origin))
+    };
+    if report
+        .channel
+        .as_deref()
+        .is_some_and(|c| !channel_of_sender(c))
+    {
         return Err(bad_request("the channel is not one of yours"));
     }
     if report
@@ -257,12 +266,15 @@ pub(crate) async fn report(
             .await
             .map_err(failed)?
             .is_some(),
-        ReportAbout::Channel { address } if ours(address) => state
-            .db
-            .find_channel(split_address(address).0, &state.config.domain)
-            .await
-            .map_err(failed)?
-            .is_some(),
+        ReportAbout::Channel { address } if ours(address) => {
+            let name = heimdall_proto::split_channel(address).map_or("", |(name, _)| name);
+            state
+                .db
+                .find_channel(name, &state.config.domain)
+                .await
+                .map_err(failed)?
+                .is_some()
+        }
         ReportAbout::PrivateChannel { room } => {
             if !hosts(room).await? {
                 return Err(bad_request(refusal::NOT_ABOUT_HERE));

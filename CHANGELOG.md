@@ -6,11 +6,13 @@ What changed in each release of the Heimdall server. Each version starts with Br
 
 ### Breaking changes
 
+- A channel's address is now written `#Name@domain`, as in `#General@example.org`. `channel list`, `channel list --rooms`, reports and the record of what the staff did show public channels that way. An app that asks for a channel on another server as `General@example.net`, without the `#`, is refused with "A channel's address starts with #. If you mean the channel, type #General@example.net." Account names and channel names can no longer start with `#`.
 - The server needs apps of the same release. Before version 1.0, the protocol changes between releases while its version on the wire stays 1, so older apps may be refused, or work only in part.
 - A channel's staff on another server sign the deletion of someone's item for that item, by its hash. A server from before this refuses such a deletion from a newer app, and this server refuses one from an older app.
 
 ### Upgrading
 
+- Scripts that read the output of `channel list` now get `#Name@domain` on each line where they got the bare name. The `channel` commands still take the bare name. They also take `'#Name'` and `'#Name@domain'`; put those in quotes, because most shells read `#` as the start of a comment. Reports made before this change keep the channel as it was written then.
 - From a dev build: the server updates its database when it starts, after copying it beside itself (`backup_before_migrate` in `[database]`, on by default). Stop the server before restoring a copy.
 - The `[channels]` section is new; every setting in it has a default, so a configuration without it keeps working.
 - The `[reports]` section is new; every setting in it has a default, so a configuration without it keeps working.
@@ -21,6 +23,7 @@ What changed in each release of the Heimdall server. Each version starts with Br
 
 ### Added
 
+- Where a command, the apps or the web pages take an account, a whole address may have `@` in front, as in `@kim@example.net`. A channel's address where an account is asked for, and an account's where a channel is asked for, are refused with a message that says what to type.
 - Withdrawing a report across servers, with federation on: when a reporter takes back a report that your staff passed on to another server, your server tells that server, which deletes what its copy held. Your server tries again every 5 minutes until that server answers. A report that another server passed on to yours is withdrawn here in the same way, unless your staff resolved it already. Before, the copy stayed on the other server.
 - Blocking an account on another server from one channel, with federation on: server staff can keep an account of another server out of one channel their server hosts, as they could already keep out one of their own. From the apps, staff type the full address, such as `kim@example.net`. From the command line, `channel block NAME ACCOUNT` and `channel unblock NAME ACCOUNT` do it for an account here or on another server, and `channel list --rooms` shows who is blocked. Blocking and unblocking are now written to the record of what the staff did.
 - Suspending a channel: `heimdall-server channel suspend NAME` closes a channel for everyone until `channel unsuspend NAME` lifts that. The server opens it for nobody, puts out those who have it open and tells them whose staff did it, and deletes nothing. It works for public channels by name and for invite-only channels by room id, which the new `channel list --rooms` shows, and the server's Moderators, Admins and Owners can do it from the apps. With federation on, people on other servers are put out and refused in the same way. Both steps are written to the record of what the staff did.

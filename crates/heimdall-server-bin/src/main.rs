@@ -1354,7 +1354,11 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
             }
             for channel in channels {
                 let mut line = match &channel.name {
-                    Some(name) => format!("{name}: room {}", channel.room),
+                    Some(name) => format!(
+                        "{}: room {}",
+                        heimdall_proto::channel_address(name, domain),
+                        channel.room
+                    ),
                     None => format!("Invite-only: room {}", channel.room),
                 };
                 if !channel.owners.is_empty() {
@@ -1419,7 +1423,7 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
                 println!("No channels yet.");
             }
             for name in channels {
-                println!("{name}");
+                println!("{}", heimdall_proto::channel_address(&name, domain));
             }
             // A count only: the server knows nothing else to show of them.
             if private > 0 {
@@ -1427,6 +1431,7 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
             }
         }
         ChannelCommand::Reset { name } => {
+            let name = own_channel(&name, domain)?;
             let room = heimdall_proto::channel_room_id(&name, domain);
             if db.reset_room(&room).await? {
                 println!(
@@ -1451,6 +1456,7 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
             }
         }
         ChannelCommand::Purge { name } => {
+            let name = own_channel(&name, domain)?;
             let room = heimdall_proto::channel_room_id(&name, domain);
             let gone = db.purge_room(&room).await?;
             println!("Deleted {gone} stored items from {}.", name.trim());
@@ -1531,6 +1537,7 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
             }
         }
         ChannelCommand::Delete { name } => {
+            let name = own_channel(&name, domain)?;
             if db.delete_channel(&name, domain).await? {
                 println!(
                     "Took {} out of the directory and deleted its conversation and stored history.",
@@ -1544,9 +1551,23 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
     Ok(())
 }
 
+/// The name of one of this server's channels as it is typed: `General`,
+/// `#General`, or its whole address, `#General@example.org`. Anything
+/// else that has no `@` in it is given back as it is, for a room id.
+fn own_channel(raw: &str, domain: &str) -> anyhow::Result<String> {
+    match heimdall_proto::typed_channel(raw).map_err(anyhow::Error::msg)? {
+        (_, Some(other)) if !other.eq_ignore_ascii_case(domain) => anyhow::bail!(
+            "{} is on another server. This command is for the channels of {domain}.",
+            raw.trim()
+        ),
+        (name, _) => Ok(name.to_string()),
+    }
+}
+
 /// The room of the public channel called `name` and the name as the
 /// channel spells it.
 async fn public_channel(db: &Db, name: &str, domain: &str) -> anyhow::Result<(String, String)> {
+    let name = &own_channel(name, domain)?;
     match db.find_channel(name, domain).await? {
         Some(found) => Ok((heimdall_proto::channel_room_id(name, domain), found)),
         None => anyhow::bail!(
@@ -1560,7 +1581,7 @@ async fn public_channel(db: &Db, name: &str, domain: &str) -> anyhow::Result<(St
 /// or an invite-only one by its room id, which is all the server knows
 /// of it.
 async fn any_channel(db: &Db, name: &str, domain: &str) -> anyhow::Result<String> {
-    let name = name.trim();
+    let name = &own_channel(name, domain)?;
     if db.find_channel(name, domain).await?.is_some() {
         return Ok(heimdall_proto::channel_room_id(name, domain));
     }

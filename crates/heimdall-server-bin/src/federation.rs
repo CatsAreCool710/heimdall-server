@@ -88,7 +88,8 @@ fn when(at: i64) -> String {
 /// The address of an account on another server, as addresses are
 /// compared, or what is wrong with what was typed.
 fn account_of(raw: &str, own: &str) -> anyhow::Result<String> {
-    let (name, domain) = heimdall_proto::split_address(raw.trim());
+    let raw = heimdall_proto::typed_address(raw).map_err(anyhow::Error::msg)?;
+    let (name, domain) = heimdall_proto::split_address(raw);
     let Some(domain) = domain.filter(|_| !name.is_empty() && !name.contains(char::is_whitespace))
     else {
         bail!("Give the account's full address, such as kim@example.net.");

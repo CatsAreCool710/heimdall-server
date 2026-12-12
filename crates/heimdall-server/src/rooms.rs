@@ -1555,7 +1555,16 @@ async fn handle_inner(
     }
     match request {
         RoomRequest::Directory { name } => {
-            let (name, domain) = state.config.place(&name);
+            let (name, domain) = match state.config.place(&name) {
+                Ok(placed) => placed,
+                Err(message) => {
+                    return Ok(send(RoomEvent::Error {
+                        room: None,
+                        request: None,
+                        message,
+                    }));
+                }
+            };
             let unknown = |name: String, problem| RoomEvent::DirectoryEntry {
                 name,
                 identity: None,
@@ -1610,7 +1619,16 @@ async fn handle_inner(
         }
         RoomRequest::ChannelFind { name } => {
             let query = name.clone();
-            let (name, domain) = state.config.place(&name);
+            let (name, domain) = match state.config.place_channel(&name) {
+                Ok(placed) => placed,
+                Err(message) => {
+                    return Ok(send(RoomEvent::Error {
+                        room: None,
+                        request: None,
+                        message,
+                    }));
+                }
+            };
             if let Some(domain) = domain {
                 let state = state.clone();
                 tokio::spawn(async move {
@@ -1622,7 +1640,10 @@ async fn handle_inner(
                         }
                     };
                     let (name, problem) = match found {
-                        Ok(found) => (found.map(|name| format!("{name}@{domain}")), None),
+                        Ok(found) => (
+                            found.map(|name| heimdall_proto::channel_address(&name, &domain)),
+                            None,
+                        ),
                         Err(problem) => (None, Some(problem)),
                     };
                     state.rooms.lock().send(
@@ -1657,7 +1678,7 @@ async fn handle_inner(
                 }));
             }
             let query = name.clone();
-            let name = match state.config.local_name(&name) {
+            let name = match state.config.local_channel(&name) {
                 Ok(name) => name,
                 Err(message) => {
                     return Ok(send(RoomEvent::Error {
@@ -1895,11 +1916,14 @@ async fn handle_inner(
                 });
                 return Ok(());
             }
-            let (name, domain) = state.config.place(&to);
             let error = |message: String| RoomEvent::Error {
                 room: None,
                 request: None,
                 message,
+            };
+            let (name, domain) = match state.config.place(&to) {
+                Ok(placed) => placed,
+                Err(message) => return Ok(send(error(message))),
             };
             // Anyone may leave a note for anyone, so how fast is limited,
             // for each recipient and in all (in memory, nothing stored).
@@ -2975,7 +2999,7 @@ async fn handle_inner(
                 Some(name) => {
                     let name = match state
                         .config
-                        .local_name(&name)
+                        .local_channel(&name)
                         .and_then(|n| heimdall_proto::validate_channel_name(&n))
                     {
                         Ok(name) => name,

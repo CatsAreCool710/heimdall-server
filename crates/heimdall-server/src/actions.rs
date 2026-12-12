@@ -115,7 +115,11 @@ fn written(text: &str, most: usize, what: &str) -> Result<String, String> {
 /// The account of this server that `name` names: a name, or a full
 /// address on this server.
 async fn local(db: &Db, by: By<'_>, name: &str) -> anyhow::Result<Result<Account, String>> {
-    let (local, domain) = split_address(name.trim());
+    let name = match heimdall_proto::typed_address(name) {
+        Ok(name) => name,
+        Err(problem) => return Ok(Err(problem)),
+    };
+    let (local, domain) = split_address(name);
     if domain.is_some_and(|d| !d.eq_ignore_ascii_case(by.domain)) {
         return Ok(Err(format!(
             "{} is on another server. Only an account of {} can be warned or suspended here.",
@@ -251,7 +255,10 @@ enum Whom {
 }
 
 async fn whom(db: &Db, by: By<'_>, name: &str) -> anyhow::Result<Result<Whom, String>> {
-    let name = name.trim();
+    let name = match heimdall_proto::typed_address(name) {
+        Ok(name) => name,
+        Err(problem) => return Ok(Err(problem)),
+    };
     let (local, domain) = split_address(name);
     match domain.filter(|d| !d.eq_ignore_ascii_case(by.domain)) {
         Some(_) if !crate::reports::full_address(name) => Ok(Err(format!(
@@ -379,7 +386,7 @@ async fn channel_named(
     domain: &str,
 ) -> anyhow::Result<Option<(String, String)>> {
     Ok(db.channel_by_room(room).await?.map(|(name, _)| match name {
-        Some(name) => (name.clone(), format!("{name}@{domain}")),
+        Some(name) => (name.clone(), heimdall_proto::channel_address(&name, domain)),
         None => ("That invite-only channel".to_string(), room.to_string()),
     }))
 }

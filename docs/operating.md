@@ -515,12 +515,36 @@ from the apps.
 The server knows public channels by name. Invite-only channels have no
 name on the server, only a room id.
 
-- `channel list`: lists the public channels' names, then "N invite-only,
-  not listed." With none, "No channels yet."
+A channel's address is its name with `#` in front and the server after
+it: `#General@example.org`. A person's address has no `#`:
+`kim@example.org`. Where a command takes a public channel as NAME, you
+can type any of these:
+
+- The bare name: `General`.
+- The name with `#` in front: `'#General'`.
+- The whole address: `'#General@example.org'`. The domain must be your
+  server's own. For another server's the command says
+  "#General@example.net is on another server. This command is for the
+  channels of example.org."
+
+Most shells read `#` as the start of a comment. Put a name or address
+that starts with `#` in quotes, as above, or type the bare name.
+
+`General@example.org` without the `#` is refused, because that is how a
+person's address is written: "A channel's address starts with #. If you
+mean the channel, type #General@example.org." Where a command takes an
+account, a whole address may have `@` in front, as in
+`@kim@example.net`, and a channel's address is refused:
+"#General@example.org is a channel, not a person. A person's address
+looks like kim@example.org."
+
+- `channel list`: lists the public channels' addresses, one on each
+  line, then "N invite-only, not listed." With none, "No channels yet."
 - `channel list --rooms`: lists every channel on one line each, with its
   room id, its owners, how many members it has and, if it is suspended,
-  "suspended". A public channel starts with its name, such as "General:
-  room ROOM, owned by kim@example.org, 12 members". An invite-only
+  "suspended". A public channel starts with its address, such as
+  "#General@example.org: room ROOM, owned by kim@example.org, 12
+  members". An invite-only
   channel starts with "Invite-only: room ROOM". Members are the accounts
   that opened the channel in the last 30 days.
 - `channel delete NAME`: takes a public channel out of the directory,
@@ -579,7 +603,7 @@ While a channel is suspended:
 
 Suspending and lifting are written to the record of what the staff did
 (`audit list`), with the reason. A public channel is recorded by its
-address, such as `General@example.org`, and an invite-only channel by
+address, such as `#General@example.org`, and an invite-only channel by
 its room id.
 
 Your server's Moderators, Admins and Owners can suspend a channel from

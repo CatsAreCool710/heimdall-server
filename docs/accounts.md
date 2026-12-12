@@ -247,7 +247,7 @@ they are its Owners, Admins and Moderators, and each of them can read a
 report. A report holds:
 
 - Whom or what it is about: a person's full address, a public channel
-  as `Name@domain`, or an invite-only channel, which the server knows
+  as `#Name@domain`, or an invite-only channel, which the server knows
   only by its room id.
 - What happened, one of: Spam, Harassment or threats, Hate, Sexual
   content, Pretending to be someone else, Illegal, Something else.

@@ -48,14 +48,21 @@ pub(crate) fn full_address(address: &str) -> bool {
         && domain.is_some_and(|d| heimdall_proto::validate_domain(d).is_ok())
 }
 
+/// Whether `address` is a channel's whole address, `#Name@domain`.
+pub(crate) fn channel_address(address: &str) -> bool {
+    address.len() <= MAX_ADDRESS
+        && heimdall_proto::split_channel(address)
+            .is_some_and(|(_, domain)| heimdall_proto::validate_domain(domain).is_ok())
+}
+
 /// What is wrong with whom or what a report is about, if anything.
 pub(crate) fn check_about(about: &ReportAbout) -> Result<(), &'static str> {
     match about {
         ReportAbout::Person { address } if !full_address(address) => {
             Err("Give the full address of the person you are reporting, as name@domain.")
         }
-        ReportAbout::Channel { address } if !full_address(address) => {
-            Err("Give the channel you are reporting with its server, as Name@domain.")
+        ReportAbout::Channel { address } if !channel_address(address) => {
+            Err("Give the channel you are reporting with its server, as #Name@domain.")
         }
         ReportAbout::PrivateChannel { room } if !heimdall_proto::valid_room(room) => {
             Err("Invalid conversation ID.")
@@ -161,7 +168,8 @@ pub(crate) async fn make(
     let channel = match &report.room {
         Some(room) if hub.is_none() => state.db.channel_by_room(room).await?.and_then(|(n, _)| n),
         _ => None,
-    };
+    }
+    .map(|name| heimdall_proto::channel_address(&name, &state.config.domain));
     let from = format!("{name}@{}", state.config.domain);
     let items = with_sane_times(report.items, now);
     // A second report about the same person or channel within a day

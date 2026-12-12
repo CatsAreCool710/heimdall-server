@@ -1337,7 +1337,15 @@ async fn reports_from_another_server_are_checked_before_they_are_kept() {
         ),
         (
             ForwardedReport {
-                channel: Some(format!("General@{COM}")),
+                channel: Some(format!("#General@{COM}")),
+                ..report(person(&sam))
+            },
+            "the channel is not one of yours",
+        ),
+        // A channel is named with its sign.
+        (
+            ForwardedReport {
+                channel: Some(format!("General@{ORG}")),
                 ..report(person(&sam))
             },
             "the channel is not one of yours",
@@ -1364,7 +1372,7 @@ async fn reports_from_another_server_are_checked_before_they_are_kept() {
         ),
         (
             report(ReportAbout::Channel {
-                address: format!("General@{COM}"),
+                address: format!("#General@{COM}"),
             }),
             refusal::NOT_ABOUT_HERE,
         ),
@@ -1434,7 +1442,7 @@ async fn reports_from_another_server_are_checked_before_they_are_kept() {
     );
     assert_eq!(
         pass(report(ReportAbout::Channel {
-            address: format!("Nowhere@{NET}"),
+            address: format!("#Nowhere@{NET}"),
         }))
         .await
         .0,
@@ -1445,7 +1453,7 @@ async fn reports_from_another_server_are_checked_before_they_are_kept() {
     // in, and a time from the future is not believed.
     let mut named = ForwardedReport {
         from: Some(format!("Kim@{ORG}")),
-        channel: Some(format!("General@{ORG}")),
+        channel: Some(format!("#General@{ORG}")),
         note: Some("  a week of this ".into()),
         at: crate::history::now() + 86_400,
         ..report(person(&sam))
@@ -1456,7 +1464,7 @@ async fn reports_from_another_server_are_checked_before_they_are_kept() {
     assert_eq!(reports.len(), 2);
     let got = &reports[1].report;
     assert_eq!(got.from, format!("Kim@{ORG}"));
-    assert_eq!(got.channel, Some(format!("General@{ORG}")));
+    assert_eq!(got.channel, Some(format!("#General@{ORG}")));
     assert_eq!(got.note, "a week of this");
     assert!(got.at <= crate::history::now());
     assert!(got.items[0].at <= crate::history::now());

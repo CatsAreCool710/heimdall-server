@@ -246,26 +246,44 @@ impl Config {
         }
     }
 
-    /// Splits a name or `name@domain` address typed by a user into the
-    /// name and, if it is on another server, that server's domain as
-    /// typed, in lower case.
-    pub fn place(&self, raw: &str) -> (String, Option<String>) {
-        match split_address(raw) {
-            (name, Some(domain)) if !domain.eq_ignore_ascii_case(&self.domain) => {
+    /// Splits a person's name or `name@domain` address typed by a user
+    /// into the name and, if it is on another server, that server's
+    /// domain as typed, in lower case. A channel's address is refused.
+    pub fn place(&self, raw: &str) -> Result<(String, Option<String>), String> {
+        let (name, domain) = heimdall_proto::typed_person(raw)?;
+        Ok(self.placed(name, domain))
+    }
+
+    /// As [`Config::place`], for a channel: `#Name@domain`, or `#Name` or
+    /// `Name` for one on this server. A person's address is refused.
+    pub fn place_channel(&self, raw: &str) -> Result<(String, Option<String>), String> {
+        let (name, domain) = heimdall_proto::typed_channel(raw)?;
+        Ok(self.placed(name, domain))
+    }
+
+    fn placed(&self, name: &str, domain: Option<&str>) -> (String, Option<String>) {
+        match domain {
+            Some(domain) if !domain.eq_ignore_ascii_case(&self.domain) => {
                 (name.to_string(), Some(domain.to_ascii_lowercase()))
             }
-            (name, _) => (name.to_string(), None),
+            _ => (name.to_string(), None),
         }
     }
 
-    /// Turns a name or `name@domain` address typed by a user into a name on
-    /// this server, or explains why it is not one.
+    /// Turns a person's name or `name@domain` address typed by a user
+    /// into a name on this server, or explains why it is not one.
     pub fn local_name(&self, raw: &str) -> Result<String, String> {
-        match split_address(raw) {
-            (_, Some(domain)) if !domain.eq_ignore_ascii_case(&self.domain) => {
-                Err(format!("{} is on another server ({domain}).", raw.trim()))
-            }
-            (name, _) => Ok(name.to_string()),
+        match self.place(raw)? {
+            (_, Some(domain)) => Err(format!("{} is on another server ({domain}).", raw.trim())),
+            (name, None) => Ok(name),
+        }
+    }
+
+    /// As [`Config::local_name`], for a channel.
+    pub fn local_channel(&self, raw: &str) -> Result<String, String> {
+        match self.place_channel(raw)? {
+            (_, Some(domain)) => Err(format!("{} is on another server ({domain}).", raw.trim())),
+            (name, None) => Ok(name),
         }
     }
 }
