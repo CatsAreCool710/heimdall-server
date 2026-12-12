@@ -230,6 +230,11 @@ pub struct Account {
     pub suspended_reason: String,
     /// Kept out of public channels.
     pub restricted: bool,
+    /// Local to this server: other servers are told nothing of it, and
+    /// it reaches none.
+    pub local: bool,
+    /// The server's admins made it local: the person cannot change it.
+    pub local_locked: bool,
 }
 
 /// What the directory says of an account ([`Db::directory`]).
@@ -249,7 +254,7 @@ pub struct DirectoryEntry {
 pub const BLOCKED_NAME: &str = "That name cannot be used on this server.";
 
 /// The columns an `Account` is read from.
-const ACCOUNT_COLUMNS: &str = "id, username, disabled, admin, owner, moderator, auth_generation, suspended_until, suspended_reason, restricted";
+const ACCOUNT_COLUMNS: &str = "id, username, disabled, admin, owner, moderator, auth_generation, suspended_until, suspended_reason, restricted, local_only, local_locked";
 
 impl Account {
     /// The time its suspension ends and what the staff said, if it is
@@ -552,6 +557,8 @@ fn account_from(r: &sqlx::sqlite::SqliteRow) -> Account {
         suspended_until: r.get("suspended_until"),
         suspended_reason: r.get("suspended_reason"),
         restricted: r.get::<i64, _>("restricted") != 0,
+        local: r.get::<i64, _>("local_only") != 0,
+        local_locked: r.get::<i64, _>("local_locked") != 0,
     }
 }
 
@@ -810,25 +817,32 @@ impl Db {
     /// Creates an ordinary, active account with a password, for the
     /// command line and tests (see [`Db::create_account`]).
     pub async fn create_user(&self, username: &str, password: &str) -> Result<Account, AuthError> {
-        self.create_account(username, password, NewAccount::Active { admin: false })
-            .await
+        self.create_account(
+            username,
+            password,
+            NewAccount::Active { admin: false },
+            false,
+        )
+        .await
     }
 
     /// Creates an account with a password, for the server's own command
     /// line (and tests): it plays both sides of OPAQUE here, with the
     /// server's key, and keeps only the record; the password goes no
     /// further. Apps and web pages never send passwords: they make the
-    /// record themselves ([`crate::accounts::signup_start`]).
+    /// record themselves ([`crate::accounts::signup_start`]). `local`
+    /// makes it local to this server from the start.
     pub async fn create_account(
         &self,
         username: &str,
         password: &str,
         kind: NewAccount,
+        local: bool,
     ) -> Result<Account, AuthError> {
         let username = check_username(username)?;
         heimdall_opaque::check_new_password(password).map_err(AuthError::Invalid)?;
         let record = self.local_record(&username, password).await?;
-        self.create_account_with_record(&username, &record, kind, None)
+        self.create_account_with_record(&username, &record, kind, None, local)
             .await
     }
 
@@ -855,6 +869,7 @@ impl Db {
         record: &[u8],
         kind: NewAccount,
         invite: Option<&str>,
+        local: bool,
     ) -> Result<Account, AuthError> {
         let username = check_username(username)?;
         let (admin, pending, note) = match kind {
@@ -875,13 +890,14 @@ impl Db {
                 return Err(AuthError::BadInvite);
             }
         }
-        let result = sqlx::query("INSERT INTO users (username, name_key, opaque_record, admin, pending, signup_note) VALUES (?, ?, ?, ?, ?, ?)")
+        let result = sqlx::query("INSERT INTO users (username, name_key, opaque_record, admin, pending, signup_note, local_only) VALUES (?, ?, ?, ?, ?, ?, ?)")
             .bind(&username)
             .bind(heimdall_proto::user_key(&username))
             .bind(record)
             .bind(admin as i64)
             .bind(pending as i64)
             .bind(note)
+            .bind(local as i64)
             .execute(&mut *tx)
             .await;
         let result = match result {
@@ -898,6 +914,8 @@ impl Db {
                 suspended_until: 0,
                 suspended_reason: String::new(),
                 restricted: false,
+                local,
+                local_locked: false,
             }),
             Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
                 Err(AuthError::Taken(username))
@@ -1152,7 +1170,7 @@ impl Db {
     /// Active accounts, as admins see them: names and standing only.
     pub async fn account_list(&self) -> anyhow::Result<Vec<heimdall_proto::AccountInfo>> {
         let rows = sqlx::query(
-            "SELECT username, admin, owner, moderator, disabled, bot, suspended_until, restricted FROM users WHERE pending = 0 ORDER BY username",
+            "SELECT username, admin, owner, moderator, disabled, bot, suspended_until, restricted, local_only, local_locked FROM users WHERE pending = 0 ORDER BY username",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -1166,6 +1184,8 @@ impl Db {
                 suspended_until: Some(r.get::<i64, _>("suspended_until"))
                     .filter(|until| *until > crate::history::now()),
                 restricted: r.get("restricted"),
+                local: r.get("local_only"),
+                local_locked: r.get("local_locked"),
             })
             .collect())
     }
@@ -2018,6 +2038,33 @@ impl Db {
             .deliver_to(user_id, data, None)
             .await?
             .map(|item| (user_id, item)))
+    }
+
+    /// What another server is told of an account: as
+    /// [`Db::directory`], but nothing of an account that is local to
+    /// this server, with the same work done as for a name no account
+    /// has.
+    pub async fn directory_for_remote(&self, name: &str) -> anyhow::Result<Option<DirectoryEntry>> {
+        let local: Option<i64> =
+            sqlx::query_scalar("SELECT local_only FROM users WHERE name_key = ?")
+                .bind(heimdall_proto::user_key(name))
+                .fetch_optional(&self.pool)
+                .await?;
+        if local.is_some_and(|l| l != 0) {
+            // A name nobody can have: the lookup runs and finds nothing.
+            return self.directory("").await;
+        }
+        self.directory(name).await
+    }
+
+    /// The account whose inbox takes notes for `name` from another
+    /// server: as [`Db::inbox_owner`], but none for an account that is
+    /// local to this server.
+    pub async fn remote_inbox_owner(&self, name: &str) -> anyhow::Result<Option<i64>> {
+        let Some(owner) = self.inbox_owner(name).await? else {
+            return Ok(None);
+        };
+        Ok((!self.is_local_account(owner).await?).then_some(owner))
     }
 
     /// The account in use called `name`, whose inbox notes for that name
@@ -3756,6 +3803,7 @@ mod tests {
             NewAccount::Pending {
                 note: "Hi, I am Kim's sister".into(),
             },
+            false,
         )
         .await
         .unwrap();
@@ -3790,6 +3838,7 @@ mod tests {
             NewAccount::Pending {
                 note: String::new(),
             },
+            false,
         )
         .await
         .unwrap();
@@ -3803,7 +3852,12 @@ mod tests {
     async fn admins() {
         let db = Db::open_in_memory().await.unwrap();
         let root = db
-            .create_account("Root", "root password", NewAccount::Active { admin: true })
+            .create_account(
+                "Root",
+                "root password",
+                NewAccount::Active { admin: true },
+                false,
+            )
             .await
             .unwrap();
         assert!(root.is_admin());

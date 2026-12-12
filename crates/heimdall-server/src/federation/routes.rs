@@ -168,7 +168,8 @@ async fn directory(
     let mut entries = Vec::with_capacity(query.names.len());
     for name in query.names {
         let found = if name.len() <= MAX_ASKED_NAME {
-            state.db.directory(&name).await
+            // Nothing of an account that is local to this server.
+            state.db.directory_for_remote(&name).await
         } else {
             Ok(None)
         }
@@ -366,7 +367,14 @@ async fn inbox(
     if note.to.len() > MAX_ASKED_NAME {
         return Err(no_inbox());
     }
-    let Some(user_id) = state.db.inbox_owner(&note.to).await.map_err(failed)? else {
+    // An account that is local to this server has no inbox here for
+    // another server, as a name no account has.
+    let Some(user_id) = state
+        .db
+        .remote_inbox_owner(&note.to)
+        .await
+        .map_err(failed)?
+    else {
         return Err(no_inbox());
     };
     let done = axum::Json(serde_json::json!({}));

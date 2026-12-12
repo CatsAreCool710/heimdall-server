@@ -314,6 +314,17 @@ enum UserCommand {
     },
     /// Let an account into public channels again.
     Unrestrict { name: String },
+    /// Make an account local to this server. Other servers get the
+    /// answer for an account that does not exist when they ask about it
+    /// or leave it a note. The account cannot add contacts on other
+    /// servers, accept their invitations, join channels they host, or be
+    /// in a channel that other servers can reach. It keeps its contacts
+    /// on this server and its channels on this server only. The person
+    /// cannot change this themself.
+    Local { name: String },
+    /// Let an account reach other servers again, and let them find it.
+    /// The person can then make it local, or not, in their app.
+    Federated { name: String },
     /// Give one account its own number of invite-only channels it may
     /// have made and still have, in place of `[channels]
     /// private_per_account`. N is a number, with 0 for no limit, or
@@ -469,7 +480,7 @@ async fn main() -> anyhow::Result<()> {
         Command::User(cmd) => {
             logging::init_for_commands();
             let domain = FileConfig::load(&args.config)?.server.domain;
-            user_command(cmd, &open_db(&args.config).await?, &domain).await
+            user_command(cmd, &open_db(&args.config).await?, &domain, &args.config).await
         }
         Command::Channel(cmd) => {
             logging::init_for_commands();
@@ -1065,7 +1076,12 @@ async fn federation_key_state(path: &Path) -> Option<(String, String)> {
     })
 }
 
-async fn user_command(cmd: UserCommand, db: &Db, domain: &str) -> anyhow::Result<()> {
+async fn user_command(
+    cmd: UserCommand,
+    db: &Db,
+    domain: &str,
+    config: &Path,
+) -> anyhow::Result<()> {
     match cmd {
         UserCommand::Add {
             name,
@@ -1082,6 +1098,8 @@ async fn user_command(cmd: UserCommand, db: &Db, domain: &str) -> anyhow::Result
                     NewAccount::Active {
                         admin: admin || owner,
                     },
+                    // How the operator starts new accounts.
+                    FileConfig::load(config)?.federation.new_accounts == config::NewAccounts::Local,
                 )
                 .await
                 .map_err(auth_error)?;
@@ -1240,6 +1258,22 @@ async fn user_command(cmd: UserCommand, db: &Db, domain: &str) -> anyhow::Result
                 .map_err(anyhow::Error::msg)?;
             println!("{done}");
         }
+        UserCommand::Local { name } => {
+            let by = heimdall_server::actions::By::operator(domain);
+            let done = heimdall_server::actions::set_local(db, by, &name, true)
+                .await?
+                .map_err(anyhow::Error::msg)?;
+            println!(
+                "{done} If the server is running, its devices are told and its channels that other servers can reach are closed within 30 seconds."
+            );
+        }
+        UserCommand::Federated { name } => {
+            let by = heimdall_server::actions::By::operator(domain);
+            let done = heimdall_server::actions::set_local(db, by, &name, false)
+                .await?
+                .map_err(anyhow::Error::msg)?;
+            println!("{done}");
+        }
         UserCommand::Channels { name, most } => {
             let by = heimdall_server::actions::By::operator(domain);
             let done = heimdall_server::actions::set_private_channels(db, by, &name, most.0)
@@ -1384,6 +1418,11 @@ async fn user_command(cmd: UserCommand, db: &Db, domain: &str) -> anyhow::Result
                 }
                 if u.restricted {
                     notes.push("kept out of public channels".to_string());
+                }
+                if u.local_locked {
+                    notes.push("local to this server, set by the admins".to_string());
+                } else if u.local {
+                    notes.push("local to this server".to_string());
                 }
                 if notes.is_empty() {
                     println!("{}", u.username);

@@ -88,6 +88,10 @@ intends, not as a guarantee.
   they chose that, names nobody else but the reported person, and
   names the conversation only to the server that hosts it. The other
   server learns which server passed it on.
+- **Local accounts**: the server keeps, for each account, whether it is
+  local to this server and whether the admins set that. Other servers
+  are told nothing about a local account, not even that it exists. See
+  [local accounts](accounts.md#local-accounts).
 - **Warnings, suspensions and accounts kept out of public channels**:
   what the staff write and decide, never anything a person said. A
   warning's text is kept until one of the person's own apps has it. A

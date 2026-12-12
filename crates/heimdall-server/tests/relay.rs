@@ -816,6 +816,7 @@ async fn sign_ups_waiting_for_approval_cannot_log_in() {
             NewAccount::Pending {
                 note: String::new(),
             },
+            false,
         )
         .await
         .unwrap();
@@ -1296,6 +1297,7 @@ async fn admins_approve_sign_ups_and_disable_accounts() {
             NewAccount::Pending {
                 note: "hello".into(),
             },
+            false,
         )
         .await
         .unwrap();
@@ -9505,4 +9507,91 @@ async fn a_name_that_looks_like_a_public_one_is_refused() {
         "That name looks too much like Garden, which already exists.",
     )
     .await;
+}
+
+/// What the server says of the account being local to it, next.
+async fn told_local(ws: &mut Ws) -> (bool, bool) {
+    wait_for(ws, |m| match m {
+        ServerMessage::LocalAccount { on, locked } => Some((on, locked)),
+        _ => None,
+    })
+    .await
+}
+
+#[tokio::test]
+async fn new_accounts_start_local_where_the_operator_says_so() {
+    use heimdall_server::config::{FederationSection, NewAccounts};
+    // As shipped, a new account can reach other servers.
+    let server = start().await;
+    set_signups(&server, SignupMode::Open).await;
+    let (_lee, reply) = first_reply(&server.url, signup("Lee", PASSWORD, None)).await;
+    assert!(matches!(reply, ServerMessage::Welcome { .. }), "{reply:?}");
+    let account = server.db.find_user("Lee").await.unwrap().unwrap();
+    assert!(!account.local && !account.local_locked);
+
+    // Where the operator starts accounts local, they are, each login is
+    // told so, and the person can change it: the admins did not set it.
+    let server = start_with(Config {
+        domain: "example.org".into(),
+        // What the command line changes is seen soon.
+        session_check: Duration::from_millis(100),
+        federation: FederationSection {
+            new_accounts: NewAccounts::Local,
+            ..FederationSection::default()
+        },
+        ..Config::default()
+    })
+    .await;
+    set_signups(&server, SignupMode::Open).await;
+    let (mut lee, reply) = first_reply(&server.url, signup("Lee", PASSWORD, None)).await;
+    assert!(matches!(reply, ServerMessage::Welcome { .. }), "{reply:?}");
+    assert_eq!(told_local(&mut lee).await, (true, false));
+    let account = server.db.find_user("Lee").await.unwrap().unwrap();
+    assert!(account.local && !account.local_locked);
+    // The accounts that were there before are as they were.
+    let kim = server.db.find_user("Kim").await.unwrap().unwrap();
+    assert!(!kim.local);
+
+    // Turned off by the person, on every device of theirs, and on again.
+    let (mut phone, reply) = login_as(&server.url, "Lee", "lee-phone").await;
+    assert!(matches!(reply, ServerMessage::Welcome { .. }), "{reply:?}");
+    assert_eq!(told_local(&mut phone).await, (true, false));
+    send(&mut lee, ClientMessage::SetLocalAccount { on: false }).await;
+    assert_eq!(told_local(&mut lee).await, (false, false));
+    assert_eq!(told_local(&mut phone).await, (false, false));
+    assert_eq!(
+        server.db.local_account(account.id).await.unwrap(),
+        (false, false)
+    );
+    // Asked for what it is already, the device is still answered.
+    send(&mut lee, ClientMessage::SetLocalAccount { on: false }).await;
+    assert_eq!(told_local(&mut lee).await, (false, false));
+    send(&mut phone, ClientMessage::SetLocalAccount { on: true }).await;
+    assert_eq!(told_local(&mut phone).await, (true, false));
+    assert_eq!(told_local(&mut lee).await, (true, false));
+
+    // Set by an admin, the person cannot change it, and is told why.
+    assert!(
+        server
+            .db
+            .set_local_account(account.id, true, true)
+            .await
+            .unwrap()
+    );
+    assert_eq!(told_local(&mut lee).await, (true, true));
+    send(&mut lee, ClientMessage::SetLocalAccount { on: false }).await;
+    let refused = loop {
+        match recv(&mut lee).await {
+            ServerMessage::Error { message } => break message,
+            _ => continue,
+        }
+    };
+    assert_eq!(
+        refused,
+        "The admins of example.org made this account local to the server. Only they can change that."
+    );
+    assert_eq!(
+        server.db.local_account(account.id).await.unwrap(),
+        (true, true)
+    );
 }

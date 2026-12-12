@@ -1229,6 +1229,7 @@ fn app_may(msg: &ClientMessage) -> bool {
         | ClientMessage::LinkFetch
         | ClientMessage::LinkAnswer { .. }
         | ClientMessage::SetKeep { .. }
+        | ClientMessage::SetLocalAccount { .. }
         | ClientMessage::SetProfile { .. }
         | ClientMessage::Block { .. }
         | ClientMessage::BotRequest { .. }
@@ -1375,6 +1376,30 @@ async fn handle_inner(
                 .hub
                 .lock()
                 .send_account(user_id, None, &ServerMessage::Keep { keep });
+        }
+        ClientMessage::SetLocalAccount { on } => {
+            let (was, locked) = db.local_account(user_id).await?;
+            if locked {
+                // Only they change it back.
+                send(ServerMessage::Error {
+                    message: format!(
+                        "The admins of {} made this account local to the server. Only they can change that.",
+                        state.config.domain
+                    ),
+                });
+                return Ok(());
+            }
+            if was != on {
+                db.set_local_account(user_id, on, false).await?;
+            }
+            // Every device of the account is told, and the rooms it has
+            // open that another server reaches are closed.
+            actions::tell_local(state).await?;
+            // Said again to the device that asked if nothing changed, so
+            // it always gets an answer.
+            if was == on {
+                send(ServerMessage::LocalAccount { on, locked: false });
+            }
         }
         ClientMessage::EchoEnd => {
             if let Some(playback) = state.hub.lock().echo_end(conn, None) {
@@ -2194,6 +2219,20 @@ async fn login(
         });
     }
     welcome.extend(restart::at_login(state));
+    // An account that is local to this server is told so at each login;
+    // one that is not hears of it only when that changes.
+    let (local, local_locked) = state
+        .db
+        .local_account(account.id)
+        .await
+        .unwrap_or((true, false));
+    if local {
+        welcome.push(ServerMessage::LocalAccount {
+            on: true,
+            locked: local_locked,
+        });
+    }
+    state.hub.lock().told_local(conn, local, local_locked);
     // That the staff looked at a report it made, for the person's own
     // apps.
     let reviewed = if first_party {

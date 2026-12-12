@@ -393,6 +393,16 @@ pub(crate) async fn route(
             watch,
             ticket,
         } if !hub.eq_ignore_ascii_case(&state.config.domain) => {
+            // An account that is local to this server opens nothing at
+            // another. A failed lookup refuses too.
+            if state.db.is_local_account(user_id).await.unwrap_or(true) {
+                send(RoomEvent::Unreachable {
+                    room,
+                    hub,
+                    problem: LookupProblem::LocalAccount,
+                });
+                return None;
+            }
             let Some(federation) = federation else {
                 send(RoomEvent::Unreachable {
                     room,
@@ -1640,9 +1650,46 @@ pub(crate) async fn put_out_restricted(
     federation: &Arc<Federation>,
     local: &[i64],
 ) -> anyhow::Result<()> {
+    put_out(state, federation, local, true, |room, _| {
+        RoomEvent::Restricted {
+            room,
+            server: state.config.domain.clone(),
+        }
+    })
+    .await
+}
+
+/// Puts this server's accounts `local`, which became local to it, out of
+/// every room they have open at other servers: each is left at its hub,
+/// and the device told.
+pub(crate) async fn put_out_local(
+    state: &AppState,
+    federation: &Arc<Federation>,
+    local: &[i64],
+) -> anyhow::Result<()> {
+    put_out(state, federation, local, false, |room, hub| {
+        RoomEvent::Unreachable {
+            room,
+            hub: hub.to_string(),
+            problem: LookupProblem::LocalAccount,
+        }
+    })
+    .await
+}
+
+/// Leaves, for this server's accounts `local`, the rooms they have open
+/// at other servers (the public channels only, if `public_only`), and
+/// tells each device with `event`, made from the room and its hub.
+async fn put_out(
+    state: &AppState,
+    federation: &Arc<Federation>,
+    local: &[i64],
+    public_only: bool,
+    event: impl Fn(String, &str) -> RoomEvent,
+) -> anyhow::Result<()> {
     let conns = state.rooms.lock().conns_of_users(local);
     let mut unwatch: Vec<(String, String)> = Vec::new();
-    let mut told: Vec<(RoomConnId, String)> = Vec::new();
+    let mut told: Vec<(RoomConnId, String, Arc<str>)> = Vec::new();
     {
         let mut following = federation.follow.state.lock();
         for conn in conns {
@@ -1653,7 +1700,7 @@ pub(crate) async fn put_out_restricted(
                 .unwrap_or_default();
             for (room, hub) in open {
                 let key = hub_key(&room, &hub);
-                if !following.public.contains(&key) {
+                if public_only && !following.public.contains(&key) {
                     continue;
                 }
                 if let Some(watch) = following.watching.get(&conn).and_then(|w| w.get(&key)) {
@@ -1666,18 +1713,12 @@ pub(crate) async fn put_out_restricted(
                     });
                 }
                 following.drop_open(conn, &room, &hub);
-                told.push((conn, room));
+                told.push((conn, room, hub));
             }
         }
     }
-    for (conn, room) in told {
-        state.rooms.lock().send(
-            conn,
-            &RoomEvent::Restricted {
-                room,
-                server: state.config.domain.clone(),
-            },
-        );
+    for (conn, room, hub) in told {
+        state.rooms.lock().send(conn, &event(room, &hub));
     }
     for (key, watch) in unwatch {
         state.db.unwatch(&key, &watch).await?;

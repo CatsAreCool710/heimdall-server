@@ -3820,3 +3820,104 @@ async fn a_server_withdraws_only_the_reports_it_passed_on() {
     assert!(theirs.contents);
     assert_eq!(theirs.report.items, items);
 }
+
+/// Sends a signed request from `from` to `to`'s server and gives the
+/// status and the whole answer as it came.
+async fn signed_answer(
+    from: &Server,
+    to: &Server,
+    path: &str,
+    body: &impl serde::Serialize,
+) -> (StatusCode, String) {
+    let body: Bytes = serde_json::to_vec(body).unwrap().into();
+    let signer = keys::load(&from.db, &from.config.federation, crate::history::now())
+        .await
+        .unwrap()
+        .signer;
+    let url = url::Url::parse(&format!("{}/s2s/1{path}", to.base)).unwrap();
+    let headers = sign::sign(&signer, &from.config.domain, &url, &body, &Signing::now())
+        .await
+        .unwrap();
+    let response = reqwest::Client::new()
+        .post(format!("{}/s2s/1{path}", to.base))
+        .headers(headers)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    (response.status(), response.text().await.unwrap())
+}
+
+#[tokio::test]
+async fn an_account_local_to_its_server_is_answered_like_one_that_is_not_there() {
+    let (org, net) = two(|_, section| {
+        section.limits.new_peer_percent = 100;
+    })
+    .await;
+    let (kim, _) = account(&net, "Kim", 1).await;
+    net.db.set_profile(kim, b"sealed profile").await.unwrap();
+    let ask = |name: &str| {
+        let (org, net) = (&org, &net);
+        let names = vec![name.to_string()];
+        async move { signed_answer(org, net, "/directory", &DirectoryQuery { names }).await }
+    };
+    let leave = |to: &str| {
+        let (org, net) = (&org, &net);
+        let note = Note {
+            to: to.into(),
+            from: format!("Sam@{ORG}"),
+            data: b"sealed".to_vec(),
+        };
+        async move { signed_post(org, net, "/inbox", &note).await }
+    };
+    let waiting = || async { net.db.inbox(kim).await.unwrap().len() };
+    let nobody = (StatusCode::NOT_FOUND, refusal::NO_SUCH_INBOX.to_string());
+
+    // As any account, it is found and takes notes.
+    let (status, found) = ask("Kim").await;
+    assert_eq!(status, StatusCode::OK);
+    let found: DirectoryAnswer = serde_json::from_str(&found).unwrap();
+    assert!(found.entries[0].identity.is_some());
+    assert_eq!(leave("Kim").await.0, StatusCode::OK);
+    assert_eq!(waiting().await, 1);
+
+    // Local to its server, whoever set it: the answer about it is the
+    // answer about a name no account has, to the letter, and a note for
+    // it is refused as one for nobody is. Nothing is kept.
+    for locked in [false, true] {
+        assert!(net.db.set_local_account(kim, true, locked).await.unwrap());
+        assert_eq!(
+            net.db.local_account(kim).await.unwrap(),
+            (true, locked),
+            "{locked}"
+        );
+        for spelled in ["Kim", "kim", " KIM "] {
+            let (status, local) = ask(spelled).await;
+            assert_eq!(status, StatusCode::OK);
+            let (_, missing) = ask(&spelled.to_lowercase().replace("kim", "bob")).await;
+            assert_eq!(
+                local.to_lowercase().replace("kim", "bob"),
+                missing,
+                "{spelled}"
+            );
+            assert!(!local.contains("identity") || local.contains("\"identity\":null"));
+        }
+        assert_eq!(leave("Kim").await, nobody);
+        assert_eq!(leave("Nobody").await, nobody);
+        assert_eq!(waiting().await, 1);
+    }
+    // The other server's own lookup finds nobody, and says no more.
+    let asked = org.federation().await.lookup("Kim", NET).await.unwrap();
+    assert_eq!((asked.name.as_str(), asked.identity), ("Kim", None));
+    assert!(asked.devices.is_empty() && asked.device_list.is_none() && asked.profile.is_none());
+
+    // Let reach other servers again, it is found and takes notes again.
+    // Only an admin's setting is locked.
+    assert!(net.db.set_local_account(kim, false, true).await.unwrap());
+    assert_eq!(net.db.local_account(kim).await.unwrap(), (false, false));
+    let (_, found) = ask("Kim").await;
+    let found: DirectoryAnswer = serde_json::from_str(&found).unwrap();
+    assert!(found.entries[0].identity.is_some());
+    assert_eq!(leave("Kim").await.0, StatusCode::OK);
+    assert_eq!(waiting().await, 2);
+}

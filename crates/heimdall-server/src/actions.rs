@@ -32,6 +32,8 @@ pub mod did {
     pub const UNSUSPENDED: &str = "lifted the suspension of";
     pub const RESTRICTED: &str = "closed public channels to";
     pub const UNRESTRICTED: &str = "opened public channels to";
+    pub const MADE_LOCAL: &str = "made local to this server";
+    pub const MADE_FEDERATED: &str = "let reach other servers";
     pub const CHANNEL_MEMBERS: &str = "set how many members there can be in";
     pub const LINKS_REVOKED: &str = "revoked invite links to";
     pub const UNLISTED: &str = "took off the public list";
@@ -733,8 +735,140 @@ pub(crate) async fn enforce(state: &AppState) -> anyhow::Result<()> {
     put_out_restricted(state).await?;
     empty_suspended(state).await?;
     put_out_removed(state).await?;
+    tell_local(state).await?;
     tell_warnings(state).await;
     Ok(())
+}
+
+/// Tells each logged-in connection whether its account is local to this
+/// server, where that changed since it was last told: set by an admin,
+/// from the command line, or by the person on another device.
+pub(crate) async fn tell_local(state: &AppState) -> anyhow::Result<()> {
+    let sessions = state.hub.lock().sessions();
+    let mut ids: Vec<i64> = sessions.iter().map(|s| s.user_id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let local = state.db.local_accounts_among(&ids).await?;
+    let mut became: Vec<i64> = Vec::new();
+    {
+        let mut hub = state.hub.lock();
+        for session in sessions {
+            let (on, locked) = match local.get(&session.user_id) {
+                Some(locked) => (true, *locked),
+                None => (false, false),
+            };
+            if hub.tell_local(session.conn, on, locked) {
+                became.push(session.user_id);
+            }
+        }
+    }
+    became.sort_unstable();
+    became.dedup();
+    if became.is_empty() {
+        return Ok(());
+    }
+    put_out_local(state, &became).await
+}
+
+/// Closes, for the accounts `local` that became local to this server,
+/// every room they have open that another server can reach: a channel
+/// here that is not on this server only, a room here that another
+/// server follows, and every room at another server. Each device is told
+/// why, as when it asks to open one.
+async fn put_out_local(state: &AppState, local: &[i64]) -> anyhow::Result<()> {
+    let db = &state.db;
+    let open = state.rooms.lock().open_rooms_of(local, &[]);
+    let mut unwatch = Vec::new();
+    for room in open {
+        let reached = (db.channel_by_room(&room).await?.is_some()
+            && !db.room_is_local(&room).await?)
+            || !db.room_followers(&room).await?.is_empty();
+        if !reached {
+            continue;
+        }
+        let event = RoomEvent::Unreachable {
+            room: room.clone(),
+            hub: state.config.domain.clone(),
+            problem: heimdall_proto::LookupProblem::LocalAccount,
+        };
+        let watches = state
+            .rooms
+            .lock()
+            .put_out_restricted(&room, local, &[], &event);
+        unwatch.extend(watches.into_iter().map(|w| (room.clone(), w)));
+    }
+    for (room, watch) in unwatch {
+        db.unwatch(&room, &watch).await?;
+    }
+    if let Some(federation) = &state.federation {
+        crate::federation::put_out_local(state, federation, local).await?;
+    }
+    Ok(())
+}
+
+/// Makes one of this server's accounts local to it, or lets it reach
+/// other servers again, for the server's admins and the command line.
+/// Set this way, the person cannot change it themself.
+pub async fn set_local(
+    db: &Db,
+    by: By<'_>,
+    name: &str,
+    local: bool,
+) -> anyhow::Result<Result<String, String>> {
+    if split_address(name.trim())
+        .1
+        .is_some_and(|d| !d.eq_ignore_ascii_case(by.domain))
+    {
+        return Ok(Err(format!(
+            "{} is on another server. Only an account of {} can be made local to it.",
+            name.trim(),
+            by.domain
+        )));
+    }
+    let account = match self::local(db, by, name).await? {
+        Ok(account) => account,
+        Err(problem) => return Ok(Err(problem)),
+    };
+    if by.actor.is_some_and(|actor| actor.id == account.id) {
+        return Ok(Err(
+            "Change this for your own account in your app, with Local to this server.".into(),
+        ));
+    }
+    if let Err(problem) = by.may(&account, "change") {
+        return Ok(Err(problem));
+    }
+    let (was, locked) = db.local_account(account.id).await?;
+    if was == local && (locked || !local) {
+        return Ok(Err(if local {
+            format!(
+                "{} is already local to {}, set by the admins.",
+                account.username, by.domain
+            )
+        } else {
+            format!("{} can reach other servers already.", account.username)
+        }));
+    }
+    db.set_local_account(account.id, local, true).await?;
+    let about = format!("{}@{}", account.username, by.domain);
+    let (did, said) = if local {
+        (
+            did::MADE_LOCAL,
+            format!(
+                "{} is local to {} now. Other servers get the answer for an account that does not exist, and the account cannot reach other servers or be in a channel they can reach. Its contacts on other servers stay in its list as not reachable. The person cannot change this themself.",
+                account.username, by.domain
+            ),
+        )
+    } else {
+        (
+            did::MADE_FEDERATED,
+            format!(
+                "{} can reach other servers again, and they can find the account. Channels it left have to be joined again.",
+                account.username
+            ),
+        )
+    };
+    db.audit(&by.name(), did, &about, None, "").await?;
+    Ok(Ok(said))
 }
 
 /// Ends the sessions of the accounts that are suspended, telling each

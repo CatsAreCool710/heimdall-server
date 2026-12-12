@@ -14,7 +14,7 @@
 //! server runs; [`Federation::watch`] sees that and reads them again.
 
 mod follow;
-pub(crate) use follow::put_out_restricted;
+pub(crate) use follow::{put_out_local, put_out_restricted};
 mod host;
 mod keys;
 mod peers;

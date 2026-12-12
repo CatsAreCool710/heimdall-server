@@ -161,7 +161,14 @@ pub async fn signup_finish(
     let pending = matches!(kind, NewAccount::Pending { .. });
     let account = match state
         .db
-        .create_account_with_record(&name, &record, kind, invite.as_deref())
+        .create_account_with_record(
+            &name,
+            &record,
+            kind,
+            invite.as_deref(),
+            // How the operator starts new accounts.
+            state.config.federation.new_accounts == crate::config::NewAccounts::Local,
+        )
         .await
     {
         Ok(account) => account,

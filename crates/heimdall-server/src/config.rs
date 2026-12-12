@@ -69,11 +69,26 @@ pub struct FederationSection {
     /// Days a replaced key stays published, so what it signed just before
     /// still checks out.
     pub key_overlap_days: u32,
+    /// How a new account starts: able to reach other servers, or local
+    /// to this one.
+    pub new_accounts: NewAccounts,
     pub limits: FederationLimits,
     /// For tests only: where test servers are, by domain, as base URLs
     /// such as `http://127.0.0.1:7474`. Only names under `.test` or
     /// `.localhost` are taken, and only they may be plain HTTP or local.
     pub test_peers: std::collections::BTreeMap<String, String>,
+}
+
+/// How an account starts ([`FederationSection::new_accounts`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NewAccounts {
+    /// It can reach other servers, and they can find it.
+    #[default]
+    Federated,
+    /// It is local to this server until its owner or an admin says
+    /// otherwise.
+    Local,
 }
 
 /// Which servers a federating server talks to.
@@ -99,6 +114,7 @@ impl Default for FederationSection {
             contact: None,
             key_days: 365,
             key_overlap_days: 7,
+            new_accounts: NewAccounts::Federated,
             limits: FederationLimits::default(),
             test_peers: Default::default(),
         }
@@ -1243,6 +1259,12 @@ mode = "open"
 # old one stays published after.
 # key_days = {key_days}
 # key_overlap_days = {key_overlap}
+# How a new account starts: "federated" (other servers can find it and
+# it can reach them) or "local" (local to this server: other servers get
+# the answer for an account that does not exist, and it reaches none).
+# The person can change it in their app unless an admin set it with
+# `heimdall-server user local NAME`.
+# new_accounts = "federated"
 
 [federation.limits]
 # What one other server may ask of this one. A server this one has not
@@ -1462,6 +1484,24 @@ domain = \"example.org\"
         .unwrap();
         assert_eq!(c.federation.mode, FederationMode::Allowlist);
         assert_eq!(c.federation.allow, ["example.net"]);
+        // New accounts can reach other servers unless the file says they
+        // start local, with federation on or off.
+        assert_eq!(c.federation.new_accounts, NewAccounts::Federated);
+        assert_eq!(
+            parse("new_accounts = \"local\"")
+                .unwrap()
+                .runtime()
+                .federation
+                .new_accounts,
+            NewAccounts::Local
+        );
+        assert_eq!(
+            parse("enabled = true\nnew_accounts = \"federated\"")
+                .unwrap()
+                .federation
+                .new_accounts,
+            NewAccounts::Federated
+        );
         assert_eq!(c.runtime().federation.block, ["bad.example"]);
         for bad in [
             "mode = \"closed\"",
@@ -1473,6 +1513,8 @@ domain = \"example.org\"
             "contact = \"admin@example.org\"",
             "key_days = 0",
             "key_overlap_days = 90",
+            "new_accounts = \"private\"",
+            "new_accounts = true",
             "test_peers = { \"example.net\" = \"http://127.0.0.1:7474\" }",
             "peers = []",
             "[federation.limits]\nrequests_per_second = 0",

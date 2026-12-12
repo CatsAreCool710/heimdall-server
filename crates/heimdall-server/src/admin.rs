@@ -235,6 +235,15 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
         AdminRequest::Unrestrict { name } => crate::actions::unrestrict(db, by(), &name)
             .await
             .map_err(internal)??,
+        AdminRequest::SetLocalAccount { name, local } => {
+            let done = crate::actions::set_local(db, by(), &name, local)
+                .await
+                .map_err(internal)??;
+            // Its devices are told, and its rooms that other servers
+            // reach are closed.
+            crate::actions::enforce(state).await.map_err(internal)?;
+            done
+        }
         AdminRequest::SetChannelMembers { room, most } => {
             crate::actions::set_channel_members(db, by(), &room, most)
                 .await

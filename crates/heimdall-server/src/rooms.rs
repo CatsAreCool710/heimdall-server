@@ -1317,10 +1317,13 @@ pub(crate) async fn handle(
     challenge: &[u8],
     request: RoomRequest,
 ) {
+    // Asked only for what could reach another server.
+    let local = reaches_out(&request) && state.db.is_local_account(user_id).await.unwrap_or(true);
     let who = Who {
         user_id,
         may_admin,
         remote: false,
+        local,
     };
     answer(state, conn, who, challenge, request).await
 }
@@ -1340,6 +1343,7 @@ pub(crate) async fn handle_remote(
         user_id,
         may_admin: false,
         remote: true,
+        local: false,
     };
     answer(state, conn, who, challenge, request).await
 }
@@ -1399,6 +1403,37 @@ struct Who {
     may_admin: bool,
     /// The account is on another server, which passes its requests on.
     remote: bool,
+    /// The account is local to this server, and the request is one that
+    /// could reach another server or a room other servers reach
+    /// ([`reaches_out`]): it is refused where it would.
+    local: bool,
+}
+
+/// Whether a request could reach another server, or a room that other
+/// servers can reach: what an account that is local to this server is
+/// checked for.
+fn reaches_out(request: &RoomRequest) -> bool {
+    use RoomRequest as R;
+    matches!(
+        request,
+        R::Directory { .. }
+            | R::ChannelFind { .. }
+            | R::ChannelList { .. }
+            | R::AskToJoin { .. }
+            | R::ChannelCreate { .. }
+            | R::PrivateChannelCreate { .. }
+            | R::Deliver { .. }
+            | R::Open { .. }
+            | R::MoveChannel { .. }
+    )
+}
+
+/// Said to an account that is local to this server when it asks for a
+/// channel that other servers can reach.
+fn local_account_refusal(domain: &str) -> String {
+    format!(
+        "Your account is local to {domain}, so it cannot be in a channel that other servers can reach."
+    )
 }
 
 /// Said when a room has as many push watches as it may.
@@ -1604,6 +1639,7 @@ async fn handle_inner(
                 tokio::spawn(async move {
                     let address = format!("{name}@{domain}");
                     let found = match (&state.federation, federation_domain(&domain)) {
+                        _ if who.local => Err(LookupProblem::LocalAccount),
                         (None, _) => Err(LookupProblem::NotFederating),
                         (Some(_), Err(_)) => Err(LookupProblem::Unreachable),
                         (Some(federation), Ok(domain)) => federation.lookup(&name, &domain).await,
@@ -1661,6 +1697,7 @@ async fn handle_inner(
                 let state = state.clone();
                 tokio::spawn(async move {
                     let found = match (&state.federation, federation_domain(&domain)) {
+                        _ if who.local => Err(LookupProblem::LocalAccount),
                         (None, _) => Err(LookupProblem::NotFederating),
                         (Some(_), Err(_)) => Err(LookupProblem::Unreachable),
                         (Some(federation), Ok(domain)) => {
@@ -1732,6 +1769,7 @@ async fn handle_inner(
             let state = state.clone();
             tokio::spawn(async move {
                 let listed = match (&state.federation, federation_domain(&domain)) {
+                    _ if who.local => Err(LookupProblem::LocalAccount),
                     (None, _) => Err(LookupProblem::NotFederating),
                     (Some(_), Err(_)) => Err(LookupProblem::Unreachable),
                     (Some(federation), Ok(domain)) => federation.list_channels(&domain).await,
@@ -1899,6 +1937,7 @@ async fn handle_inner(
             let state = state.clone();
             tokio::spawn(async move {
                 let answer = match (&state.federation, federation_domain(&domain)) {
+                    _ if who.local => Err(LookupProblem::LocalAccount),
                     (None, _) => Err(LookupProblem::NotFederating),
                     (Some(_), Err(_)) => Err(LookupProblem::Unreachable),
                     (Some(federation), Ok(domain)) => {
@@ -1985,6 +2024,13 @@ async fn handle_inner(
                     room: None,
                     request: None,
                     message: NO_OTHER_SERVERS.into(),
+                }));
+            }
+            if reach == Reach::Federated && who.local {
+                return Ok(send(RoomEvent::Error {
+                    room: None,
+                    request: None,
+                    message: local_account_refusal(&state.config.domain),
                 }));
             }
             // The same lock as Open, so nobody opens the room under what
@@ -2085,6 +2131,13 @@ async fn handle_inner(
                     room: None,
                     request: None,
                     message: NO_OTHER_SERVERS.into(),
+                }));
+            }
+            if federated && who.local {
+                return Ok(send(RoomEvent::Error {
+                    room: None,
+                    request: None,
+                    message: local_account_refusal(&state.config.domain),
                 }));
             }
             let Some(first) = first_state(&room, roster, rules, true, &state.config.domain, reach)
@@ -2257,6 +2310,14 @@ async fn handle_inner(
             };
             let from = format!("{}@{}", sender.username, state.config.domain);
             if let Some(domain) = domain {
+                // An account that is local to this server leaves no note
+                // at another.
+                if who.local {
+                    return Ok(send(error(format!(
+                        "Your account is local to {}, so it cannot reach {name}@{domain}.",
+                        state.config.domain
+                    ))));
+                }
                 let (Some(federation), Ok(domain)) =
                     (state.federation.clone(), federation_domain(&domain))
                 else {
@@ -2377,6 +2438,22 @@ async fn handle_inner(
             // between checking them and opening.
             let _writing = state.room_locks.lock(&room).await;
             let found = db.channel_by_room(&room).await?;
+            // An account that is local to this server opens no room that
+            // other servers can reach: a channel that is not on this
+            // server only, or a room a server follows.
+            if who.local
+                && ((found.is_some() && !db.room_is_local(&room).await?)
+                    || !db.room_followers(&room).await?.is_empty())
+            {
+                if let Some(watch) = &watch {
+                    db.unwatch(&room, watch).await?;
+                }
+                return Ok(send(RoomEvent::Unreachable {
+                    room,
+                    hub: state.config.domain.clone(),
+                    problem: LookupProblem::LocalAccount,
+                }));
+            }
             // A channel that lives on this server only is not there for
             // an account of another, nor is a room it moved away from:
             // the answer is the one for a room it holds no key to,
@@ -3502,6 +3579,9 @@ async fn handle_inner(
             }
             if opens && state.federation.is_none() {
                 return Ok(send(err(NO_OTHER_SERVERS.into())));
+            }
+            if opens && who.local {
+                return Ok(send(err(local_account_refusal(&state.config.domain))));
             }
             let reach = crate::db::reach_of(was_local && !opens);
             // Made public, its room must be the one its name gives.

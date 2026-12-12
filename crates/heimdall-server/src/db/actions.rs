@@ -58,6 +58,67 @@ impl Db {
         Ok(done.rows_affected() > 0)
     }
 
+    /// Whether an account is local to this server, and whether the
+    /// server's admins set that. Neither for an account that is gone.
+    pub async fn local_account(&self, user_id: i64) -> anyhow::Result<(bool, bool)> {
+        let row: Option<(i64, i64)> =
+            sqlx::query_as("SELECT local_only, local_locked FROM users WHERE id = ?")
+                .bind(user_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.map_or((false, false), |(on, locked)| (on != 0, locked != 0)))
+    }
+
+    /// Whether an account is local to this server.
+    pub async fn is_local_account(&self, user_id: i64) -> anyhow::Result<bool> {
+        Ok(self.local_account(user_id).await?.0)
+    }
+
+    /// Makes an account local to this server, or lets it reach other
+    /// servers again. `locked` says the admins set it: the person cannot
+    /// change it then. Says whether anything changed.
+    pub async fn set_local_account(
+        &self,
+        user_id: i64,
+        on: bool,
+        locked: bool,
+    ) -> anyhow::Result<bool> {
+        let locked = on && locked;
+        let done = sqlx::query(
+            "UPDATE users SET local_only = ?1, local_locked = ?2
+              WHERE id = ?3 AND (local_only != ?1 OR local_locked != ?2)",
+        )
+        .bind(on as i64)
+        .bind(locked as i64)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// The local accounts among `ids`, each with whether the admins set
+    /// it.
+    pub async fn local_accounts_among(
+        &self,
+        ids: &[i64],
+    ) -> anyhow::Result<std::collections::HashMap<i64, bool>> {
+        let mut found = std::collections::HashMap::new();
+        // Well under what one statement may bind.
+        for some in ids.chunks(500) {
+            let mut query = sqlx::QueryBuilder::new(
+                "SELECT id, local_locked FROM users WHERE local_only != 0 AND id IN (",
+            );
+            let mut list = query.separated(", ");
+            for id in some {
+                list.push_bind(*id);
+            }
+            query.push(")");
+            let rows: Vec<(i64, i64)> = query.build_query_as().fetch_all(&self.pool).await?;
+            found.extend(rows.into_iter().map(|(id, locked)| (id, locked != 0)));
+        }
+        Ok(found)
+    }
+
     /// Whether an account of this server is kept out of public channels.
     pub async fn is_restricted(&self, user_id: i64) -> anyhow::Result<bool> {
         Ok(

@@ -1419,6 +1419,7 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
                                 @if a.disabled { ", disabled" }
                                 @if let Some(until) = a.suspended_until { ", suspended until " (when(until)) }
                                 @if a.restricted { ", kept out of public channels" }
+                                @if a.local_locked { ", local to this server, set by the admins" } @else if a.local { ", local to this server" }
                                 ". "
                             }
                             a href={ "/admin/accounts/" (a.name) } { "Warn, suspend or restrict " (a.name) }

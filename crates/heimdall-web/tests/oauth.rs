@@ -31,7 +31,7 @@ struct Site {
 /// A server with Root, an admin, and Kim, who is not.
 async fn start() -> Site {
     let db = Db::open_in_memory().await.unwrap();
-    db.create_account("Root", PASSWORD, NewAccount::Active { admin: true })
+    db.create_account("Root", PASSWORD, NewAccount::Active { admin: true }, false)
         .await
         .unwrap();
     db.create_user("Kim", PASSWORD).await.unwrap();

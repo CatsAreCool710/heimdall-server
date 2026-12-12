@@ -360,6 +360,15 @@ fn account_forms(s: &TokenUse, action: &str, name: &str, here: bool) -> Markup {
         }
         @if here && admin {
             form method="post" action=(action) {
+                (hidden("local"))
+                p class="hint" id="local-hint" { "A local account is not found from other servers and takes nothing from them. It cannot add contacts on other servers, accept their invitations, or be in a channel that other servers can reach. The person cannot change this once an admin sets it." }
+                button type="submit" class="danger" aria-describedby="local-hint" { "Make " (name) " local to this server" }
+            }
+            form class="inline" method="post" action=(action) {
+                (hidden("federated"))
+                button type="submit" { "Let " (name) " reach other servers again" }
+            }
+            form method="post" action=(action) {
                 (hidden("private-channels"))
                 div class="field" {
                     label for="pool-amount" { "Invite-only channels " (name) " can have" }
@@ -436,6 +445,8 @@ fn account_request(
             report,
         },
         "unrestrict" => AdminRequest::Unrestrict { name },
+        "local" => AdminRequest::SetLocalAccount { name, local: true },
+        "federated" => AdminRequest::SetLocalAccount { name, local: false },
         "private-channels" => {
             let typed = form.amount.trim();
             let most = match typed.parse::<u32>() {
@@ -690,6 +701,15 @@ async fn account_view(state: &AppState, s: &TokenUse, name: &str, f: Flash) -> R
                     li {
                         @if restricted { "It is kept out of public channels." } @else { "It is not kept out of public channels." }
                     }
+                    li {
+                        @if account.local_locked {
+                            "It is local to this server, set by the admins. Other servers are told nothing of it, and it reaches none. The person cannot change this."
+                        } @else if account.local {
+                            "It is local to this server, set by the person. Other servers are told nothing of it, and it reaches none."
+                        } @else {
+                            "It is not local to this server: other servers can find it, and it can reach them, if this server talks to other servers."
+                        }
+                    }
                     li { (pool) }
                 }
             }
@@ -841,6 +861,16 @@ mod tests {
             account_request(&form("unrestrict", "", ""), "kim", None).unwrap(),
             Ok(AdminRequest::Unrestrict { name: "kim".into() })
         );
+        // Local to this server, and able to reach other servers again.
+        for (action, local) in [("local", true), ("federated", false)] {
+            assert_eq!(
+                account_request(&form(action, "", ""), "kim", None).unwrap(),
+                Ok(AdminRequest::SetLocalAccount {
+                    name: "kim".into(),
+                    local
+                })
+            );
+        }
     }
 
     #[test]

@@ -127,8 +127,9 @@ admins and owners) or **Log in** and **Sign up**.
   - **Delete**: tick **Delete this report**, then **Delete the report**.
 - `/admin/accounts/NAME`, **Account NAME**, for the same staff. It says
   how an account of this server stands (its role, whether it is
-  disabled, suspended or kept out of public channels, and how many
-  invite-only channels it has created and may have), lists what the
+  disabled, suspended or kept out of public channels, whether it is
+  local to this server and who set that, and how many invite-only
+  channels it has created and may have), lists what the
   staff did about it before, and has these forms:
   - **Warning for NAME**, then **Send the warning**.
   - **Suspend NAME**, for admins and owners: **For how long**, **Unit**
@@ -138,6 +139,11 @@ admins and owners) or **Log in** and **Sign up**.
   - **Reason for keeping NAME out of public channels, for the record
     (optional)**, then **Keep NAME out of public channels**. **Let NAME
     into public channels again** undoes it.
+  - **Make NAME local to this server**, for admins and owners: other
+    servers get the answer for an account that does not exist, the
+    account reaches no other server, and the person cannot undo it.
+    **Let NAME reach other servers again** undoes it. See
+    [local accounts](accounts.md#local-accounts).
   - **Invite-only channels NAME can have**, for admins and owners: a
     number, with 0 for no limit, then **Set the number of invite-only
     channels**. Leave the field empty to put the account back on the

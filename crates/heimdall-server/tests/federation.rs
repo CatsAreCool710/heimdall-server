@@ -6550,3 +6550,358 @@ async fn a_server_that_does_not_federate_makes_channels_for_itself_only() {
             .contains("does not talk to other servers")
     );
 }
+
+/// What the server says next of the account being local to it.
+async fn told_local(person: &mut Person) -> (bool, bool) {
+    person
+        .wait(|m| match m {
+            ServerMessage::LocalAccount { on, locked } => Some((on, locked)),
+            _ => None,
+        })
+        .await
+}
+
+/// The next room this person is told cannot be reached, with the server
+/// it is on and why.
+async fn out_of_reach(person: &mut Person) -> (String, String, LookupProblem) {
+    person
+        .find(|e| match e {
+            RoomEvent::Unreachable { room, hub, problem } => Some((room, hub, problem)),
+            _ => None,
+        })
+        .await
+}
+
+#[tokio::test]
+async fn an_account_local_to_its_server_reaches_no_other_server() {
+    use heimdall_proto::moderation::{Admin, Level, NextRoster};
+    use heimdall_proto::{AdminRequest, Reach};
+    let both = servers(&[ORG, NET], |_, _| {}).await;
+    let (org, net) = (&both[0], &both[1]);
+    let (mut kim, kim_secret) = Person::with_keys(org, "Kim").await;
+    let mut ana = Person::login(org, "Ana", "ana-device").await;
+    let mut sam = Person::login(net, "Sam", "sam-device").await;
+    let mut phone = Person::login(org, "Kim", "kim-phone").await;
+    let local = LookupProblem::LocalAccount;
+    let owner = |room: &str| {
+        kim_secret.sign_roster(&NextRoster::first(room).roster(vec![Admin {
+            address: heimdall_proto::address_key("Kim", ORG),
+            key: kim_secret.identity_key(),
+            level: Level::Owner,
+        }]))
+    };
+
+    // A conversation on Sam's server, one on Kim's that Sam's server
+    // follows, and one on Kim's with nobody from elsewhere.
+    let (far, near, home) = (RoomKey::random(), RoomKey::random(), RoomKey::random());
+    start_room(&mut sam, &far).await;
+    kim.open(&far, Some(NET)).await;
+    start_room(&mut kim, &near).await;
+    sam.open(&near, Some(ORG)).await;
+    start_room(&mut kim, &home).await;
+    ana.open(&home, None).await;
+    // A public channel other servers can reach, and one on this server
+    // only.
+    let lobby = RoomKey::for_channel("Lobby", ORG, Reach::Federated);
+    let den = RoomKey::for_channel("Den", ORG, Reach::Local);
+    for (name, key, federated) in [("Lobby", &lobby, true), ("Den", &den, false)] {
+        kim.ask(RoomRequest::ChannelCreate {
+            federated,
+            name: name.into(),
+            roster: Some(owner(&key.id())),
+            rules: None,
+        })
+        .await;
+        kim.find(|e| matches!(e, RoomEvent::Channel { created: true, .. }).then_some(()))
+            .await;
+        kim.open(key, None).await;
+        kim.ask(RoomRequest::Create {
+            room: key.id(),
+            group_info: b"info 0".to_vec(),
+            closable: false,
+        })
+        .await;
+        kim.find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
+            .await;
+    }
+
+    // Kim makes the account local. Every device of hers is told, and
+    // what other servers can reach is closed for her: the conversation
+    // at Sam's server, the one Sam's server follows, and the channel.
+    kim.send(ClientMessage::SetLocalAccount { on: true }).await;
+    assert_eq!(told_local(&mut kim).await, (true, false));
+    assert_eq!(told_local(&mut phone).await, (true, false));
+    let mut closed = Vec::new();
+    for _ in 0..3 {
+        closed.push(out_of_reach(&mut kim).await);
+    }
+    closed.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut expected = vec![
+        (far.id(), NET.to_string(), local),
+        (near.id(), ORG.to_string(), local),
+        (lobby.id(), ORG.to_string(), local),
+    ];
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(closed, expected);
+    // What stays on her server goes on: the conversation with Ana, and
+    // the channel on this server only.
+    ana.say(&home, b"still here", b"t1").await;
+    assert_eq!(kim.hears().await.1, b"still here");
+    kim.say(&den, b"in the den", b"t2").await;
+    assert_eq!(kim.history(&den).await.len(), 1);
+
+    // Nothing of hers goes to another server: a lookup, a note, a
+    // channel looked for, a public list, a request to join.
+    kim.ask(RoomRequest::Directory {
+        name: at("Sam", NET),
+    })
+    .await;
+    assert!(matches!(
+        kim.event().await,
+        RoomEvent::DirectoryEntry {
+            identity: None,
+            problem: Some(LookupProblem::LocalAccount),
+            ..
+        }
+    ));
+    match kim.deliver(&at("Sam", NET), b"sealed").await {
+        RoomEvent::Error { message, .. } => assert_eq!(
+            message,
+            format!("Your account is local to {ORG}, so it cannot reach Sam@{NET}.")
+        ),
+        other => panic!("{other:?}"),
+    }
+    sam.no_note().await;
+    kim.ask(RoomRequest::ChannelFind {
+        name: channel_at("Lobby", NET),
+        reach: None,
+    })
+    .await;
+    assert!(matches!(
+        kim.event().await,
+        RoomEvent::Channel {
+            name: None,
+            problem: Some(LookupProblem::LocalAccount),
+            ..
+        }
+    ));
+    kim.ask(RoomRequest::ChannelList {
+        domain: Some(NET.into()),
+    })
+    .await;
+    assert!(matches!(
+        kim.event().await,
+        RoomEvent::ChannelList { problem: Some(LookupProblem::LocalAccount), channels, .. } if channels.is_empty()
+    ));
+    kim.ask(RoomRequest::AskToJoin {
+        name: channel_at("Lobby", NET),
+    })
+    .await;
+    assert!(matches!(
+        kim.event().await,
+        RoomEvent::Asked {
+            result: None,
+            problem: Some(LookupProblem::LocalAccount),
+            ..
+        }
+    ));
+    // No room that another server can reach opens for her, on her own
+    // server or elsewhere, and she makes no channel that one can reach.
+    for (key, hub) in [(&far, Some(NET)), (&near, None), (&lobby, None)] {
+        kim.ask_open(key, hub).await;
+        assert_eq!(
+            out_of_reach(&mut kim).await,
+            (key.id(), hub.unwrap_or(ORG).to_string(), local)
+        );
+    }
+    let no_reach = format!(
+        "Your account is local to {ORG}, so it cannot be in a channel that other servers can reach."
+    );
+    kim.ask(RoomRequest::ChannelCreate {
+        federated: true,
+        name: "Plaza".into(),
+        roster: Some(owner(
+            &RoomKey::for_channel("Plaza", ORG, Reach::Federated).id(),
+        )),
+        rules: None,
+    })
+    .await;
+    assert_eq!(refused(&mut kim).await, no_reach);
+    let private = RoomKey::random();
+    kim.ask(RoomRequest::PrivateChannelCreate {
+        federated: true,
+        room: private.id(),
+        roster: owner(&private.id()),
+        rules: None,
+    })
+    .await;
+    assert_eq!(refused(&mut kim).await, no_reach);
+    // An invite-only channel for this server's people is hers to make.
+    kim.ask(RoomRequest::PrivateChannelCreate {
+        federated: false,
+        room: private.id(),
+        roster: owner(&private.id()),
+        rules: None,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::PrivateChannel { .. }).then_some(()))
+        .await;
+
+    // From Sam's server she is an account that is not there: a lookup
+    // finds nobody and names no problem, and a note is refused as one
+    // for nobody is.
+    sam.ask(RoomRequest::Directory {
+        name: at("Kim", ORG),
+    })
+    .await;
+    // What Sam heard of his rooms before is dropped on the way.
+    let found = sam
+        .find(|e| match e {
+            RoomEvent::DirectoryEntry {
+                name,
+                identity,
+                problem,
+                ..
+            } => Some((name, identity, problem)),
+            _ => None,
+        })
+        .await;
+    assert_eq!(found, (at("Kim", ORG), None, None));
+    let (to_kim, to_nobody) = (
+        sam.deliver(&at("Kim", ORG), b"x").await,
+        sam.deliver(&at("Bob", ORG), b"x").await,
+    );
+    match (to_kim, to_nobody) {
+        (
+            RoomEvent::Error { message: kim, .. },
+            RoomEvent::Error {
+                message: nobody, ..
+            },
+        ) => {
+            assert_eq!(kim, format!("Could not send that to Kim@{ORG}."));
+            assert_eq!(kim.replace("Kim", "Bob"), nobody);
+        }
+        other => panic!("{other:?}"),
+    }
+    kim.no_note().await;
+
+    // She lets the account reach other servers again: she looks Sam up
+    // and opens the conversation at his server.
+    kim.send(ClientMessage::SetLocalAccount { on: false }).await;
+    assert_eq!(told_local(&mut kim).await, (false, false));
+    assert_eq!(told_local(&mut phone).await, (false, false));
+    kim.ask(RoomRequest::Directory {
+        name: at("Sam", NET),
+    })
+    .await;
+    assert!(matches!(
+        kim.event().await,
+        RoomEvent::DirectoryEntry { problem: None, .. }
+    ));
+    kim.open(&far, Some(NET)).await;
+    kim.open(&lobby, None).await;
+
+    // Only admins and owners set it for someone else, not for
+    // themselves, and it is on the staff's record.
+    org.db.set_admin("Ana", true).await.unwrap();
+    org.db.set_moderator("Sam", true).await.unwrap();
+    let mut admin = Person::login(org, "Ana", "staff-device").await;
+    let mut moderator = Person::login(org, "Sam", "staff-device").await;
+    let set = |name: &str, local| AdminRequest::SetLocalAccount {
+        name: name.into(),
+        local,
+    };
+    assert_eq!(
+        staff_asks(&mut moderator, set("Kim", true)).await,
+        "Only server admins and owners can do that."
+    );
+    assert_eq!(
+        staff_asks(&mut admin, set("Ana", true)).await,
+        "Change this for your own account in your app, with Local to this server."
+    );
+    assert_eq!(
+        staff_asks(&mut admin, set("Nobody", true)).await,
+        "No account named Nobody."
+    );
+    let done = staff_asks(&mut admin, set("kim", true)).await;
+    assert!(
+        done.starts_with(&format!("Kim is local to {ORG} now.")),
+        "{done}"
+    );
+    assert_eq!(told_local(&mut kim).await, (true, true));
+    assert_eq!(told_local(&mut phone).await, (true, true));
+    let mut closed = vec![out_of_reach(&mut kim).await, out_of_reach(&mut kim).await];
+    closed.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut expected = vec![
+        (far.id(), NET.to_string(), local),
+        (lobby.id(), ORG.to_string(), local),
+    ];
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(closed, expected);
+    let record = org.db.audit_about(&at("Kim", ORG), 10).await.unwrap();
+    assert!(
+        record
+            .iter()
+            .any(|e| e.admin == at("Ana", ORG)
+                && e.action == heimdall_server::actions::did::MADE_LOCAL),
+        "{record:?}"
+    );
+    // Kim cannot undo what the admins set, and is told why.
+    kim.send(ClientMessage::SetLocalAccount { on: false }).await;
+    assert_eq!(
+        kim.error().await,
+        format!(
+            "The admins of {ORG} made this account local to the server. Only they can change that."
+        )
+    );
+    assert_eq!(
+        staff_asks(&mut admin, set("Kim", true)).await,
+        format!("Kim is already local to {ORG}, set by the admins.")
+    );
+    kim.ask_open(&far, Some(NET)).await;
+    assert_eq!(out_of_reach(&mut kim).await.2, local);
+
+    // The admin lets her reach other servers again; after that the
+    // setting is hers once more.
+    let done = staff_asks(&mut admin, set("Kim", false)).await;
+    assert!(
+        done.starts_with("Kim can reach other servers again"),
+        "{done}"
+    );
+    assert_eq!(told_local(&mut kim).await, (false, false));
+    assert_eq!(told_local(&mut phone).await, (false, false));
+    assert_eq!(
+        staff_asks(&mut admin, set("Kim", false)).await,
+        "Kim can reach other servers already."
+    );
+    kim.send(ClientMessage::SetLocalAccount { on: true }).await;
+    assert_eq!(told_local(&mut kim).await, (true, false));
+    assert_eq!(told_local(&mut phone).await, (true, false));
+
+    // A device that logs in while the account is local is told so.
+    let mut tablet = Person::login(org, "Kim", "kim-tablet").await;
+    assert_eq!(told_local(&mut tablet).await, (true, false));
+
+    // From the command line, an account the person made local is locked
+    // by the admins, and her devices hear of it while the server runs.
+    let operator = heimdall_server::actions::By::operator(ORG);
+    let done = heimdall_server::actions::set_local(&org.db, operator, "Kim", true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(done.starts_with(&format!("Kim is local to {ORG} now.")));
+    assert_eq!(told_local(&mut kim).await, (true, true));
+    assert_eq!(told_local(&mut phone).await, (true, true));
+    heimdall_server::actions::set_local(&org.db, operator, "Kim", false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(told_local(&mut kim).await, (false, false));
+    let record = org.db.audit_about(&at("Kim", ORG), 10).await.unwrap();
+    assert!(
+        record
+            .iter()
+            .any(|e| e.action == heimdall_server::actions::did::MADE_FEDERATED),
+        "{record:?}"
+    );
+}

@@ -655,6 +655,87 @@ The commands:
   public channels again.", or "sam@example.net can open the public
   channels of example.org again."
 
+## Local accounts
+
+An account can be local to this server. A local account is for someone
+who uses this server only and wants no other server to learn that the
+account exists.
+
+What a local account is to other servers:
+
+- Another server that looks the account up gets the answer for a name
+  that no account has. The answer is the same in every byte but the
+  name, and the server does the same work to give it.
+- A contact request, invitation or any other note from another server
+  for the account is refused with the answer for a name that no account
+  has. Nothing is kept.
+- Nothing the account does goes to another server.
+
+What a local account cannot do:
+
+- It cannot look up or add a contact on another server, or leave a note
+  there. The app says: "Your account is local to example.org, so it
+  cannot reach kim@example.net."
+- It cannot find, list, ask to join or open a channel that another
+  server hosts.
+- It cannot open or create a channel that other servers can reach, on
+  this server either: a channel written `#Name@example.org`, or an
+  invite-only channel that takes people from other servers. The server
+  says: "Your account is local to example.org, so it cannot be in a
+  channel that other servers can reach."
+
+What a local account keeps: its contacts on this server, the channels on
+this server only (`&Name`), and the invite-only channels that take
+people from this server only. Its contacts on other servers stay in its
+list and are shown as not reachable.
+
+Who sets it:
+
+- The person, in their app, with **Local to this server**. In the
+  desktop app it is under File > Account > Privacy. In the terminal apps
+  it is `settings set local-account on`. They can turn it off again the
+  same way.
+- An admin or owner, on the account's web page with **Make NAME local
+  to this server**, or with `heimdall-server user local NAME`. Set this
+  way, the person cannot turn it off. Their app says that the server's
+  admins set it. **Let NAME reach other servers again**, or
+  `heimdall-server user federated NAME`, undoes it and gives the choice
+  back to the person. Staff act on nobody at their own role or above,
+  and not on themselves: an admin changes their own account in their
+  app. Moderators cannot set it.
+- The server, for new accounts, with `[federation] new_accounts =
+  "local"` in the configuration file. See
+  [Configuration](configuration.md). An account that starts local this
+  way is not locked: the person can turn it off.
+
+When an account becomes local while it is logged in, the server tells
+its devices and closes the rooms it has open that another server can
+reach. From the command line this takes up to 30 seconds while the
+server runs. When the account can reach other servers again, its
+contacts on other servers work again. It has to join again the channels
+it left.
+
+Each change by an admin or from the command line is in `audit list`, as
+"made local to this server" or "let reach other servers". A change the
+person makes is not recorded there.
+
+What this does not hide: a server that talked to the account before it
+became local still has what it learned then, such as the account's name
+and keys. From then on it gets no answer that shows the account still
+exists. Push notifications that a device registered for a room on
+another server stay registered there until the device next connects.
+
+The commands:
+
+- `heimdall-server user local NAME` makes the account local: "Kim is
+  local to example.org now. Other servers get the answer for an account
+  that does not exist, and the account cannot reach other servers or be
+  in a channel they can reach. Its contacts on other servers stay in its
+  list as not reachable. The person cannot change this themself."
+- `heimdall-server user federated NAME` undoes it: "Kim can reach other
+  servers again, and they can find the account. Channels it left have to
+  be joined again."
+
 ## Account commands
 
 Every `heimdall-server user` command:
@@ -671,7 +752,8 @@ Every `heimdall-server user` command:
   password; logins kept on their devices go on working.
 - `user list`: lists the accounts, one a line, with what applies to it
   in brackets: its role, "disabled", "suspended until 19 December 2026,
-  14:00 UTC" and "kept out of public channels", such as "Kim (owner)".
+  14:00 UTC", "kept out of public channels" and "local to this server"
+  or "local to this server, set by the admins", such as "Kim (owner)".
   After them come the accounts of other servers that are kept out of
   this server's public channels, such as "sam@example.net (on another
   server, kept out of this server's public channels)". With none: "No
@@ -699,6 +781,10 @@ Every `heimdall-server user` command:
   on another server; see
   [keeping an account out of public channels](#keeping-an-account-out-of-public-channels).
 - `user unrestrict NAME`: lets the account into public channels again.
+- `user local NAME`: makes the account local to this server, which the
+  person cannot undo; see [local accounts](#local-accounts).
+- `user federated NAME`: lets the account reach other servers again, and
+  gives the choice back to the person.
 - `user channels NAME N`: gives the account its own number of invite-only
   channels it may have created and still have, in place of
   `[channels] private_per_account`: "Kim can have 40 invite-only

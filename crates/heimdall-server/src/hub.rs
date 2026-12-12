@@ -347,6 +347,9 @@ pub struct Hub {
     ids: HashMap<i64, BTreeSet<ConnId>>,
     /// Per account id.
     waiting: HashMap<i64, Waiting>,
+    /// What each connection was last told of its account being local to
+    /// this server: whether it is, and whether the admins set it.
+    told_local: HashMap<ConnId, (bool, bool)>,
 }
 
 /// A playback the caller should start with [`crate::play_echo`].
@@ -500,6 +503,30 @@ impl Hub {
         self.disconnect(conn);
     }
 
+    /// Notes what a connection was told at login of its account being
+    /// local to this server.
+    pub fn told_local(&mut self, conn: ConnId, on: bool, locked: bool) {
+        if self.users.contains_key(&conn) {
+            self.told_local.insert(conn, (on, locked));
+        }
+    }
+
+    /// Tells a connection whether its account is local to this server,
+    /// if that is not what it was last told. Says whether the account
+    /// became local since: its rooms that other servers reach are then
+    /// to be closed.
+    pub fn tell_local(&mut self, conn: ConnId, on: bool, locked: bool) -> bool {
+        if !self.users.contains_key(&conn) {
+            return false;
+        }
+        let told = self.told_local.insert(conn, (on, locked));
+        if told == Some((on, locked)) {
+            return false;
+        }
+        self.send(conn, &ServerMessage::LocalAccount { on, locked });
+        on && !told.is_some_and(|(was, _)| was)
+    }
+
     /// Sends to every connection of an account but `except`.
     pub fn send_account(&mut self, user_id: i64, except: Option<ConnId>, msg: &ServerMessage) {
         for conn in self.conns_of_id(user_id) {
@@ -563,6 +590,7 @@ impl Hub {
 
     /// Removes a connection. Safe to call twice.
     pub fn disconnect(&mut self, conn: ConnId) {
+        self.told_local.remove(&conn);
         let Some(mut user) = self.users.remove(&conn) else {
             return;
         };

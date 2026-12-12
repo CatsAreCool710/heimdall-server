@@ -450,6 +450,15 @@ turn it on: it says what other servers learn, and what to add to nginx.
   key is used before the server replaces it.
 - `key_overlap_days` (`7` to start with, from 1 to 30): the days a
   replaced key stays published, so that what it signed still checks out.
+- `new_accounts` (`"federated"` to start with): how an account starts
+  when it is created, by sign-up or with `user add`. `"federated"`:
+  other servers can find the account and it can reach them, once
+  federation is on. `"local"`: the account is local to this server. Other
+  servers get the answer for an account that does not exist, and the
+  account reaches no other server. The person can change this in their
+  app, with **Local to this server**, unless an admin set it. The setting changes new accounts only: the accounts that
+  exist stay as they are. See
+  [local accounts](accounts.md#local-accounts).
 - `test_peers` (empty to start with): for tests only. It maps a test
   server's domain to the address it runs at, such as
   `{ "example.net.heimdall.test" = "http://127.0.0.1:7474" }`. Only

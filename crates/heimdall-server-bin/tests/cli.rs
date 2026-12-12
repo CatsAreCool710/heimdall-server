@@ -912,6 +912,59 @@ fn accounts_are_warned_suspended_and_kept_out_from_the_command_line() {
     );
     assert!(fails(&config, &["user", "unrestrict", "Sam"]).contains("is not kept out"));
 
+    // Local to this server, set by the admins, and able to reach other
+    // servers again. Only an account of this server.
+    let done = ok(&config, &["user", "local", "sam"], None);
+    assert!(
+        done.starts_with("Sam is local to example.org now."),
+        "{done}"
+    );
+    assert!(done.contains("The person cannot change this themself."));
+    assert!(
+        fails(&config, &["user", "local", "Sam"])
+            .contains("Sam is already local to example.org, set by the admins.")
+    );
+    assert!(
+        fails(&config, &["user", "local", "ana@example.net"]).contains(
+            "ana@example.net is on another server. Only an account of example.org can be made local to it."
+        )
+    );
+    assert!(fails(&config, &["user", "local", "Nobody"]).contains("No account named Nobody."));
+    let list = ok(&config, &["user", "list"], None);
+    assert!(
+        list.contains("Sam (local to this server, set by the admins)"),
+        "{list}"
+    );
+    assert!(
+        ok(&config, &["user", "federated", "Sam"], None)
+            .starts_with("Sam can reach other servers again")
+    );
+    assert!(
+        fails(&config, &["user", "federated", "Sam"])
+            .contains("Sam can reach other servers already.")
+    );
+    let record = ok(&config, &["audit", "list"], None);
+    assert!(
+        record.contains("made local to this server") && record.contains("let reach other servers"),
+        "{record}"
+    );
+
+    // Where the configuration starts accounts local, a new one is, and
+    // the person can change it: the admins did not set it.
+    let file = std::fs::read_to_string(&config).unwrap();
+    assert!(file.contains("# new_accounts = \"federated\""), "{file}");
+    let file = file.replace("# new_accounts = \"federated\"", "new_accounts = \"local\"");
+    let local = dir.path().join("local.toml");
+    std::fs::write(&local, file).unwrap();
+    ok(
+        &local,
+        &["user", "add", "Lee", "--password-stdin"],
+        Some("a long password\n"),
+    );
+    let list = ok(&local, &["user", "list"], None);
+    assert!(list.contains("Lee (local to this server)"), "{list}");
+    assert!(!list.contains("Sam ("), "{list}");
+
     // Each is in the record, the warning with its text and the
     // suspension with its end and reason; the reason for keeping
     // someone out is there too, and nowhere else.

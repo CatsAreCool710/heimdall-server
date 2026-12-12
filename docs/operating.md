@@ -31,7 +31,8 @@ the server's own user, `sudo -u heimdall heimdall-server ...`; see
   `user remove-owner`, `user make-admin`, `user remove-admin`,
   `user make-moderator`, `user remove-moderator`, `user disable`,
   `user enable`, `user warn`, `user suspend`, `user unsuspend`,
-  `user restrict`, `user unrestrict`, `user channels`, `user delete`,
+  `user restrict`, `user unrestrict`, `user local`, `user federated`,
+  `user channels`, `user delete`,
   `user second-factor-off` and `user logout`: accounts and server
   roles. See [account commands](accounts.md#account-commands).
 - `signups list`, `signups close`, `signups require-approval`,
