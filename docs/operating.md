@@ -848,11 +848,29 @@ not talk to that server.
   leaves for your people, and answers its server as if they were left.
   The account opens no conversation your server hosts, and leaves the
   ones it has open: its app is told "DOMAIN has blocked your account.",
-  with your server's domain. The rest of its server is not affected. It
-  can still be in conversations that other servers host with your
-  people. The command says "Blocked ADDRESS. Its notes to this server's
-  people are dropped, and it opens no conversation this server hosts.
-  The rest of its server is not affected."
+  with your server's domain. Your own people cannot send that account
+  a contact request or a channel invite either: their app is told "Your
+  server does not talk to ADDRESS." The rest of its server is not
+  affected. The command says "Blocked ADDRESS. Its notes to this
+  server's people are dropped, theirs to it are refused, and it opens
+  no conversation this server hosts. The rest of its server is not
+  affected."
+
+  Two things the block does not do, and why:
+
+  - The account can still be in conversations that other servers host
+    with your people. A server is not told who else is in a
+    conversation that another server hosts: only the hosting server
+    knows. Your server therefore cannot pick that account's messages
+    out. The channel's staff can ban the account there, each of your
+    people can leave or mute it, and `federation block DOMAIN` cuts off
+    its whole server, conversations hosted there included.
+  - The account's server can still look up your people's public keys
+    and profiles. A lookup does not say who asks, so that servers do
+    not learn who looks up whom, and your server cannot tell that
+    account's lookups from anyone else's on its server. What a lookup
+    gives lets nobody reach your people: the account's requests and
+    invites are dropped all the same.
 - `heimdall-server federation unblock-account ADDRESS` undoes that. It
   says "Unblocked ADDRESS."
 

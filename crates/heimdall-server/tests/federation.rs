@@ -710,6 +710,87 @@ async fn notes_cross_servers_and_blocked_people_are_not_told() {
 }
 
 #[tokio::test]
+async fn an_account_the_operator_cut_off_is_cut_off_both_ways() {
+    let both = servers(&[ORG, NET], |_, _| {}).await;
+    let (org, net) = (&both[0], &both[1]);
+    let mut kim = Person::login(net, "Kim", "kim-device").await;
+    let mut ana = Person::login(net, "Ana", "ana-device").await;
+    let mut sam = Person::login(org, "Sam", "sam-device").await;
+    let (kim_at, ana_at, sam_at) = (at("Kim", NET), at("Ana", NET), at("Sam", ORG));
+    let delivered = |to: &str| RoomEvent::Delivered { to: to.into() };
+    assert_eq!(sam.deliver(&kim_at, b"before").await, delivered(&kim_at));
+    assert_eq!(kim.notes().await, [b"before".to_vec()]);
+
+    // The first server's operator cuts Kim off, however her address is
+    // spelled.
+    let kim_key = heimdall_proto::address_key("kim", NET);
+    assert!(
+        org.db
+            .set_federation_account_blocked(&kim_key, true)
+            .await
+            .unwrap()
+    );
+    // From then on nothing goes to her from this server: its people are
+    // told so, since it is their own server's doing. Her server never
+    // hears of it. The server reads its lists within a moment.
+    let mut refused = None;
+    for _ in 0..100 {
+        match sam.deliver(&kim_at, b"meanwhile").await {
+            RoomEvent::Error { message, .. } => {
+                refused = Some(message);
+                break;
+            }
+            RoomEvent::Delivered { .. } => {
+                kim.notes().await;
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(
+        refused,
+        Some(format!("Your server does not talk to {kim_at}."))
+    );
+    let shouted = kim_at.to_uppercase();
+    match sam.deliver(&shouted, b"to kim").await {
+        RoomEvent::Error { message, .. } => {
+            assert_eq!(message, format!("Your server does not talk to {shouted}."));
+        }
+        other => panic!("{other:?}"),
+    }
+    kim.no_note().await;
+    // Her notes are answered as left, and dropped.
+    assert_eq!(kim.deliver(&sam_at, b"from kim").await, delivered(&sam_at));
+    sam.no_note().await;
+    // Everyone else on her server is reached as before, and reaches
+    // this one.
+    assert_eq!(sam.deliver(&ana_at, b"to ana").await, delivered(&ana_at));
+    assert_eq!(ana.notes().await, [b"to ana".to_vec()]);
+    assert_eq!(ana.deliver(&sam_at, b"from ana").await, delivered(&sam_at));
+    assert_eq!(sam.notes().await, [b"from ana".to_vec()]);
+
+    // Let back, notes go both ways again.
+    assert!(
+        org.db
+            .set_federation_account_blocked(&kim_key, false)
+            .await
+            .unwrap()
+    );
+    let mut reached = false;
+    for _ in 0..100 {
+        if sam.deliver(&kim_at, b"again").await == delivered(&kim_at) {
+            reached = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(reached, "notes reach her again");
+    assert_eq!(kim.notes().await, [b"again".to_vec()]);
+    assert_eq!(kim.deliver(&sam_at, b"hello").await, delivered(&sam_at));
+    assert_eq!(sam.notes().await, [b"hello".to_vec()]);
+}
+
+#[tokio::test]
 async fn servers_that_do_not_federate_say_so() {
     // example.org blocks example.net; a third server has federation off.
     let all = servers(

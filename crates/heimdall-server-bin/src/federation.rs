@@ -212,7 +212,7 @@ pub async fn command(
             let address = account_of(&address, &config.server.domain)?;
             if db.set_federation_account_blocked(&address, true).await? {
                 println!(
-                    "Blocked {address}. Its notes to this server's people are dropped, and it opens no conversation this server hosts. The rest of its server is not affected."
+                    "Blocked {address}. Its notes to this server's people are dropped, theirs to it are refused, and it opens no conversation this server hosts. The rest of its server is not affected."
                 );
             } else {
                 println!("{address} is blocked already.");

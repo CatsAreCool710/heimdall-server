@@ -1765,6 +1765,15 @@ async fn handle_inner(
                         "Your server does not talk to {domain}."
                     ))));
                 };
+                // An account the operator cut off: nothing from it is
+                // taken, and nothing goes to it either. Said plainly,
+                // since it is this server's own doing.
+                if federation.blocks_account(&format!("{name}@{domain}")) {
+                    return Ok(send(error(format!(
+                        "Your server does not talk to {}.",
+                        to.trim()
+                    ))));
+                }
                 // The other server may take its time: the connection goes
                 // on with its other requests meanwhile.
                 let state = state.clone();
