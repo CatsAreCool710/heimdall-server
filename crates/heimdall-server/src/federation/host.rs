@@ -129,7 +129,7 @@ const TOO_MANY_NEW: &str =
 /// A server refused this many times within [`LINK_STRIKE_WINDOW`] for
 /// being over its limits on its link keeps at it: the link is closed.
 pub(crate) const LINK_STRIKES: u32 = 200;
-const LINK_STRIKE_WINDOW: Duration = Duration::from_secs(60);
+pub(super) const LINK_STRIKE_WINDOW: Duration = Duration::from_secs(60);
 
 /// How long a server whose link was closed for that may not open
 /// another.
@@ -334,6 +334,17 @@ impl Federation {
             .rooms_made
             .check_key(&account.to_string())
             .is_ok()
+    }
+
+    /// Keeps `origin` from opening a link for a while: it kept sending
+    /// past its limits, on its live link or its voice link. How many
+    /// seconds that is.
+    pub(super) fn bar(&self, origin: &str) -> u64 {
+        self.host
+            .barred
+            .lock()
+            .insert(origin.to_string(), Instant::now() + LINK_BARRED);
+        LINK_BARRED.as_secs()
     }
 
     /// How many seconds `origin` must wait before it may open a link
@@ -873,15 +884,11 @@ async fn serve(
     let mut strikes = (0u32, Instant::now());
     let why = loop {
         if strikes.0 >= LINK_STRIKES {
-            federation
-                .host
-                .barred
-                .lock()
-                .insert(origin.clone(), Instant::now() + LINK_BARRED);
+            let seconds = federation.bar(&origin);
             voice.close(b"your server kept sending past its limits");
             tracing::warn!(
                 peer = %origin,
-                seconds = LINK_BARRED.as_secs(),
+                seconds,
                 "closed the link of a server that kept sending past its limits; it may open another after that long"
             );
             break "it kept sending past its limits";
@@ -898,6 +905,11 @@ async fn serve(
         // has no link here.
         if !federation.allows(&origin) {
             break "this server no longer talks to it";
+        }
+        // Its voice link was closed for sending audio past its limits:
+        // this link goes with it.
+        if federation.barred(&origin).is_some() {
+            break "it kept sending past its limits";
         }
         // The operator's lists changed: an account cut off since leaves
         // its rooms.

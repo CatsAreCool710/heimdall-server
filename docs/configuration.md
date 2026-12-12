@@ -445,7 +445,11 @@ conversations for your people may send to yours. In the file
   after a burst of ten seconds' worth. Past that, audio is dropped and
   a request is refused with "Your server is sending too fast. Slow
   down." A server that is refused 200 times in a minute on its link
-  loses the link and may not open another for 5 minutes.
+  loses the link and may not open another for 5 minutes. Audio that is
+  dropped for being past this limit counts in the same way, on the
+  voice link: after 200 dropped pieces of audio in a minute, your
+  server closes that server's voice link and its link, and it may not
+  open either for 5 minutes.
 - `link_connections` (`2000` to start with, from 1 to 1,000,000): the
   devices of one server's people that may have conversations open on
   your server at the same time. Past that, the device is told "Too many

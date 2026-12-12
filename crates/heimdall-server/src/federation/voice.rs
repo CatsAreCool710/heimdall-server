@@ -311,6 +311,7 @@ pub(crate) async fn accept(
     voice.set(conn.clone(), big_tx);
     tracing::info!(peer = %origin, "another server opened its voice link");
     let stopping = state.stop.stopping.clone();
+    // Whether the link's byte limit let the audio through.
     let heard = |audio: &[u8]| {
         let bytes = u32::try_from(audio.len()).unwrap_or(u32::MAX);
         if federation
@@ -320,7 +321,7 @@ pub(crate) async fn accept(
             .is_err()
         {
             federation.count(&origin, |t| t.refused += 1);
-            return;
+            return false;
         }
         // A talking device's audio: dropped unless its connection holds
         // the floor, and held to the frame rate a device of this
@@ -331,9 +332,14 @@ pub(crate) async fn accept(
         {
             state.rooms.lock().audio(room_conn, frame);
         }
+        true
     };
+    // Audio dropped for being over the limit, since when. It counts
+    // against the server as requests past the limit do on its live
+    // link: a server that keeps at it loses both links for a while.
+    let mut strikes = (0u32, Instant::now());
     let why = loop {
-        tokio::select! {
+        let within = tokio::select! {
             datagram = conn.read_datagram() => match datagram {
                 Ok(audio) => heard(&audio),
                 Err(_) => break "it closed",
@@ -347,8 +353,24 @@ pub(crate) async fn accept(
                 if !sent.is_ok_and(|sent| sent.is_ok()) {
                     break "it stopped reading";
                 }
+                true
             }
             _ = stopping.cancelled() => break "this server is stopping",
+        };
+        if !within {
+            if strikes.1.elapsed() > super::host::LINK_STRIKE_WINDOW {
+                strikes = (0, Instant::now());
+            }
+            strikes.0 += 1;
+            if strikes.0 >= super::host::LINK_STRIKES {
+                let seconds = federation.bar(&origin);
+                tracing::warn!(
+                    peer = %origin,
+                    seconds,
+                    "closed the voice link of a server that kept sending audio past its limits; it may open a link again after that long"
+                );
+                break "your server kept sending past its limits";
+            }
         }
         if !federation.allows(&origin) {
             break "this server no longer talks to it";

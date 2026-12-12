@@ -3562,3 +3562,76 @@ async fn many_servers_together_cannot_fill_the_disk_with_what_waits_for_them() {
     // And once it fits, nothing more goes.
     assert!(federation.hold_queues().await.unwrap().is_empty());
 }
+
+/// Audio over the link's byte limit is dropped without a word, as audio
+/// is. A server that keeps sending it is treated as one that keeps
+/// sending requests past the limit: it loses both links for a while.
+#[tokio::test]
+async fn a_server_that_floods_the_voice_link_loses_both_its_links() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    // One kilobyte a second, ten seconds' worth at once.
+    let (_org, net) = two(|_, section| {
+        section.limits.new_peer_percent = 100;
+        section.limits.link_kilobytes_per_second = 1;
+    })
+    .await;
+    let mut live = link(&net, ORG).await;
+    say(
+        &mut live,
+        &LinkFrame::Conn {
+            conn: 1,
+            account: heimdall_proto::address_key("Sam", NET),
+            challenge: vec![7u8; 32],
+            hidden: false,
+        },
+    )
+    .await;
+    let voice = voice_link(&net, ORG).await;
+    // A few frames over the limit are dropped, and nothing else
+    // happens: a burst is not abuse.
+    for _ in 0..40 {
+        let framed = heimdall_proto::federation::link_audio_up(1, &[0u8; 500]);
+        voice.conn.send_datagram(framed.into()).unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(voice.conn.close_reason().is_none());
+    assert!(net.federation().await.barred(ORG).is_none());
+    // It keeps at it, in small batches so that none is lost on the
+    // way, and the voice link is closed with the reason.
+    'flood: for _ in 0..(super::host::LINK_STRIKES + 100) / 20 {
+        for _ in 0..20 {
+            let framed = heimdall_proto::federation::link_audio_up(1, &[0u8; 500]);
+            if voice.conn.send_datagram(framed.into()).is_err() {
+                break 'flood;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        voice_closed(&voice).await,
+        "your server kept sending past its limits"
+    );
+    // The live link goes with it, at the next thing it says.
+    let leave = serde_json::to_string(&LinkFrame::Request {
+        conn: 1,
+        request: RoomRequest::Fetch {
+            room: RoomKey::random().id(),
+            from_epoch: None,
+        },
+    })
+    .unwrap();
+    let _ = live.send(Message::Text(leave.into())).await;
+    while heard(&mut live).await.is_some() {}
+    // It may not open another of either for a while, and is told for
+    // how long.
+    match net.federation().await.open_link(ORG).await {
+        Err(SendError::Busy { domain, seconds }) => {
+            assert_eq!(domain, ORG);
+            assert!((1..=300).contains(&seconds), "{seconds}");
+        }
+        other => panic!("a new link was not refused: {:?}", other.map(|_| ())),
+    }
+    let again = super::voice::dial(&*net.federation().await, ORG).await;
+    assert!(again.is_err(), "a new voice link was not refused");
+}
