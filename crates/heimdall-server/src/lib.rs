@@ -1563,9 +1563,16 @@ async fn handle_inner(
             Err(message) => send(error(&message)),
         },
         ClientMessage::Report { report } => {
+            // A refusal names the report, so that the app knows which
+            // one to keep as a draft. An id that is none is not echoed.
+            let named =
+                heimdall_proto::report::valid_report_id(&report.id).then(|| report.id.clone());
             match reports::make(state, user_id, name, report).await? {
                 Ok((id, added_to)) => send(ServerMessage::ReportSent { id, added_to }),
-                Err(message) => send(error(&message)),
+                Err(reason) => match named {
+                    Some(id) => send(ServerMessage::ReportRefused { id, reason }),
+                    None => send(error(&reason)),
+                },
             }
         }
         ClientMessage::ReportWithdraw { id } => {

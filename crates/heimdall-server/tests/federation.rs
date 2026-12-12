@@ -251,6 +251,19 @@ impl Person {
         }
     }
 
+    /// Why the server did not take the report with this id.
+    async fn not_taken(&mut self, report: &str) -> String {
+        self.wait(|m| match m {
+            ServerMessage::ReportRefused { id, reason } => {
+                assert_eq!(id, report);
+                Some(reason)
+            }
+            ServerMessage::Error { message } => panic!("a plain error: {message}"),
+            _ => None,
+        })
+        .await
+    }
+
     /// The sealed notes in the next inbox message.
     async fn notes(&mut self) -> Vec<Vec<u8>> {
         self.wait(|m| match m {
@@ -3020,15 +3033,14 @@ async fn a_report_is_passed_on_only_as_its_reporter_allows() {
     );
     ids.push(reported(&mut kim, report(&at("ana", ORG), true, false, false)).await);
     // A room on a server where nobody here opened it is not believed.
-    kim.send(ClientMessage::Report {
-        report: NewReport {
-            room: Some(RoomKey::random().id()),
-            hub: Some(NET.into()),
-            ..report(&sam_net, true, false, false)
-        },
-    })
-    .await;
-    assert_eq!(kim.error().await, "Invalid conversation ID.");
+    let unknown = NewReport {
+        room: Some(RoomKey::random().id()),
+        hub: Some(NET.into()),
+        ..report(&sam_net, true, false, false)
+    };
+    let unknown_id = unknown.id.clone();
+    kim.send(ClientMessage::Report { report: unknown }).await;
+    assert_eq!(kim.not_taken(&unknown_id).await, "Invalid conversation ID.");
 
     let kept = org.db.reports(false).await.unwrap();
     assert_eq!(
@@ -3283,8 +3295,14 @@ async fn a_report_is_kept_for_the_staff_withdrawn_and_resolved() {
             "An item in the report does not say who it is from.",
         ),
     ] {
+        // A refusal names the report, unless its id is none.
+        let id = bad.id.clone();
         kim.send(ClientMessage::Report { report: bad }).await;
-        assert_eq!(kim.error().await, says);
+        if heimdall_proto::report::valid_report_id(&id) {
+            assert_eq!(kim.not_taken(&id).await, says);
+        } else {
+            assert_eq!(kim.error().await, says);
+        }
     }
     assert!(org.db.reports(true).await.unwrap().is_empty());
 
@@ -3297,7 +3315,7 @@ async fn a_report_is_kept_for_the_staff_withdrawn_and_resolved() {
         report: first.clone(),
     })
     .await;
-    assert_eq!(ana.error().await, "That report has no valid id.");
+    assert_eq!(ana.not_taken(&id).await, "That report has no valid id.");
     let kept = org.db.reports(false).await.unwrap();
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].report.from, format!("Kim@{ORG}"));
@@ -3476,9 +3494,11 @@ async fn a_report_is_kept_for_the_staff_withdrawn_and_resolved() {
 
     // An account whose reports the server no longer takes is told so.
     org.db.set_no_reports("Kim", true).await.unwrap();
-    kim.send(ClientMessage::Report { report: report() }).await;
+    let unwanted = report();
+    let unwanted_id = unwanted.id.clone();
+    kim.send(ClientMessage::Report { report: unwanted }).await;
     assert_eq!(
-        kim.error().await,
+        kim.not_taken(&unwanted_id).await,
         "Your server does not take reports from your account."
     );
 }
@@ -3493,11 +3513,10 @@ async fn an_account_is_held_to_its_reports() {
     // An account made in the last day sends one report a day.
     let mut ana = Person::login(org, "Ana", "ana-device").await;
     reported(&mut ana, report_about(&sam_net)).await;
-    ana.send(ClientMessage::Report {
-        report: report_about(&sam_net),
-    })
-    .await;
-    assert_eq!(ana.error().await, MANY);
+    let second = report_about(&sam_net);
+    let second_id = second.id.clone();
+    ana.send(ClientMessage::Report { report: second }).await;
+    assert_eq!(ana.not_taken(&second_id).await, MANY);
 
     // An older one sends five an hour. One sent twice counts once, and
     // one that is refused for what it is does not count.
@@ -3520,11 +3539,10 @@ async fn an_account_is_held_to_its_reports() {
     for _ in 0..4 {
         reported(&mut kim, report_about(&sam_net)).await;
     }
-    kim.send(ClientMessage::Report {
-        report: report_about(&sam_net),
-    })
-    .await;
-    assert_eq!(kim.error().await, MANY);
+    let sixth = report_about(&sam_net);
+    let sixth_id = sixth.id.clone();
+    kim.send(ClientMessage::Report { report: sixth }).await;
+    assert_eq!(kim.not_taken(&sixth_id).await, MANY);
     // Each of Kim's later reports about Sam was added to her first, and
     // still counted toward what she may send.
     assert_eq!(org.db.reports(false).await.unwrap().len(), 2);

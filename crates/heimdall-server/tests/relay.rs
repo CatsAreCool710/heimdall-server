@@ -6598,8 +6598,23 @@ async fn reports_reach_moderators_and_stay_out_of_logs() {
             "An item in the report is too long.",
         ),
     ] {
+        // The refusal names the report it is about.
+        let ClientMessage::Report { report: ref sent } = bad else {
+            unreachable!()
+        };
+        let sent = sent.id.clone();
         send(&mut kim.ws, bad).await;
-        admin_refused(&mut kim.ws, says).await;
+        loop {
+            match recv_event(&mut kim.ws).await {
+                ServerMessage::ReportRefused { id, reason } => {
+                    assert_eq!(id, sent);
+                    assert!(reason.contains(says), "{reason}");
+                    break;
+                }
+                ServerMessage::Error { message } => panic!("a plain error: {message}"),
+                _ => {}
+            }
+        }
     }
     send(
         &mut kim.ws,
