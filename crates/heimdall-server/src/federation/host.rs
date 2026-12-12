@@ -274,16 +274,18 @@ impl Federation {
     /// each.
     pub(crate) async fn hold_queues(&self) -> anyhow::Result<Vec<(String, u64)>> {
         let most = u64::from(self.section.limits.queue_total_megabytes) * 1024 * 1024;
+        let mut sizes = self.db.queue_sizes().await?;
+        let mut total: u64 = sizes.iter().map(|(_, bytes)| bytes).sum();
+        // The queues are added up once, however many servers lose
+        // something: it is when there are many that this matters.
+        sizes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let mut lost = Vec::new();
-        loop {
-            let sizes = self.db.queue_sizes().await?;
-            let total: u64 = sizes.iter().map(|(_, bytes)| bytes).sum();
-            let Some((domain, bytes)) = sizes.into_iter().max_by_key(|(_, bytes)| *bytes) else {
-                return Ok(lost);
-            };
+        for (domain, bytes) in sizes {
             if total <= most {
-                return Ok(lost);
+                break;
             }
+            // This one's share of what is too much: all of it, if it
+            // has that much waiting.
             let keep = bytes.saturating_sub(total - most);
             let dropped = self
                 .db
@@ -291,16 +293,17 @@ impl Federation {
                     serde_json::to_vec(&DeliveryItem::Gap { from, to }).expect("a gap is JSON")
                 })
                 .await?;
-            if dropped == 0 {
-                return Ok(lost);
+            total -= bytes - keep;
+            if dropped > 0 {
+                tracing::warn!(
+                    peer = %domain,
+                    dropped,
+                    "too much is held for other servers together: dropped the oldest items held for the one most is held for"
+                );
+                lost.push((domain, dropped));
             }
-            tracing::warn!(
-                peer = %domain,
-                dropped,
-                "too much is held for other servers together: dropped the oldest items held for the one most is held for"
-            );
-            lost.push((domain, dropped));
         }
+        Ok(lost)
     }
 
     /// Someone of `account`'s server opened `room`: what it keeps goes
