@@ -78,3 +78,11 @@ If you share a changed version, or let people use a changed server over a
 network, you must offer them its source code under the same license. The
 protocol crates, in `protocol/`, are under the Apache License, version
 2.0.
+
+The documentation, in `docs/`, is under the Creative Commons Attribution
+4.0 International license ([LICENSE](LICENSE)): anyone may share and adapt it,
+crediting Jeremiah Ticket and the Heimdall contributors. Code examples in
+it, such as configuration and commands, may also be used under the
+server's license.
+
+Copyright 2026 Jeremiah Ticket and the Heimdall contributors.

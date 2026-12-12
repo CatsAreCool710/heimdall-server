@@ -36,10 +36,12 @@ runs any operator command against it, for example `user list`. On
 Windows, stop the test server before building: a running program's file
 is locked.
 
-## Licence
+## License
 
-Contributions are under the GNU Affero General Public License, version 3
-only, as the server is. See the README.
+Contributions to `docs/` are under the Creative Commons Attribution 4.0
+International license, as the documentation is. Everything else is under
+the GNU Affero General Public License, version 3 only, as the server is.
+See the README.
 
 ## Branches
 
