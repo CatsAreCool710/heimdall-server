@@ -15,8 +15,15 @@ use sqlx::Row;
 
 use super::Db;
 
-/// Most reports kept with their contents: past it, the oldest go.
+/// Most reports kept with their contents. Past it, the oldest that are
+/// no longer open go, then the oldest open ones that other servers
+/// passed on, and only then the oldest that were made here.
 pub const MAX_REPORTS: i64 = 1000;
+
+/// Most reports kept with their contents that one other server passed
+/// on. Past it, the oldest that server passed on go, so that no one
+/// server can push out what others reported.
+pub const MAX_REPORTS_PASSED_ON: i64 = 100;
 
 /// Most of an account's own reports listed for it.
 const MAX_SENT_LISTED: i64 = 200;
@@ -249,9 +256,33 @@ impl Db {
                     .await?;
             }
         }
+        if let Some(server) = report.forwarded_by {
+            sqlx::query(
+                "DELETE FROM reports WHERE contents = 1 AND forwarded_by = ?1 AND id NOT IN
+                     (SELECT id FROM reports WHERE contents = 1 AND forwarded_by = ?1
+                       ORDER BY rowid DESC LIMIT ?2)",
+            )
+            .bind(server)
+            .bind(MAX_REPORTS_PASSED_ON)
+            .execute(&mut *tx)
+            .await?;
+        }
+        // Those the staff are done with before any they have not seen.
         sqlx::query(
-            "DELETE FROM reports WHERE contents = 1 AND id NOT IN
-                 (SELECT id FROM reports WHERE contents = 1 ORDER BY rowid DESC LIMIT ?)",
+            "DELETE FROM reports WHERE id IN
+                 (SELECT id FROM reports WHERE contents = 1 AND state != 'open' ORDER BY rowid
+                   LIMIT MAX(0, (SELECT COUNT(*) FROM reports WHERE contents = 1) - ?))",
+        )
+        .bind(MAX_REPORTS)
+        .execute(&mut *tx)
+        .await?;
+        // Then open ones: what other servers passed on before what
+        // this server's own people reported.
+        sqlx::query(
+            "DELETE FROM reports WHERE id IN
+                 (SELECT id FROM reports WHERE contents = 1
+                   ORDER BY forwarded_by IS NULL, rowid
+                   LIMIT MAX(0, (SELECT COUNT(*) FROM reports WHERE contents = 1) - ?))",
         )
         .bind(MAX_REPORTS)
         .execute(&mut *tx)
@@ -781,6 +812,68 @@ mod tests {
         let kept = db.reports(false).await.unwrap();
         assert_eq!(kept.len() as i64, MAX_REPORTS);
         assert_eq!(kept[0].report.at, 2, "the oldest went");
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_reports_pushes_out_its_own_and_those_done_with_first() {
+        let db = Db::open_in_memory().await.unwrap();
+        let about = sam();
+        let add = |n: i64, server: Option<&'static str>| {
+            let (db, about) = (&db, &about);
+            async move {
+                let (id, origin) = (id(n), id(1_000_000 + n));
+                let mut report = row(&id, None, about, &[]);
+                report.at = n;
+                report.forwarded_by = server;
+                report.origin_id = server.map(|_| origin.as_str());
+                assert!(db.add_report(&report).await.unwrap());
+            }
+        };
+        // Two reports made here: one the staff are done with, one open.
+        add(0, None).await;
+        add(1, None).await;
+        assert!(
+            db.resolve_report(&id(0), ReportOutcome::NoAction, "operator", 50)
+                .await
+                .unwrap()
+        );
+        // Another server passes on far more than it may have kept: its
+        // own oldest go, and nothing anyone else reported.
+        for n in 0..MAX_REPORTS_PASSED_ON + 20 {
+            add(100 + n, Some("example.net")).await;
+        }
+        let kept = db.reports(true).await.unwrap();
+        let passed_on = |server: &str| {
+            kept.iter()
+                .filter(|k| k.report.forwarded_by.as_deref() == Some(server))
+                .count() as i64
+        };
+        assert_eq!(passed_on("example.net"), MAX_REPORTS_PASSED_ON);
+        assert_eq!(kept[0].report.at, 0);
+        assert_eq!(kept[1].report.at, 1);
+        assert_eq!(kept[2].report.at, 120, "its own oldest went");
+        // Many servers together fill the whole: the one the staff are
+        // done with goes before the open one.
+        let servers: Vec<&'static str> = (0..MAX_REPORTS / MAX_REPORTS_PASSED_ON)
+            .map(|n| &*Box::leak(format!("example{n}.test").into_boxed_str()))
+            .collect();
+        let mut n = 10_000;
+        for server in &servers {
+            for _ in 0..MAX_REPORTS_PASSED_ON {
+                add(n, Some(server)).await;
+                n += 1;
+            }
+        }
+        let kept = db.reports(true).await.unwrap();
+        assert_eq!(kept.len() as i64, MAX_REPORTS);
+        assert!(
+            kept.iter().all(|k| k.report.at != 0),
+            "the resolved one stayed"
+        );
+        assert!(
+            kept.iter().any(|k| k.report.at == 1),
+            "the open one made here went"
+        );
     }
 
     #[tokio::test]

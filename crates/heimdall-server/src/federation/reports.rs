@@ -132,7 +132,9 @@ pub(crate) async fn report(
         ));
     }
     let note = report.note.as_deref().map(str::trim).unwrap_or_default();
-    if heimdall_proto::report::check_report(note, &report.items).is_err()
+    // No larger than one of this server's own people may send.
+    if signed.body.len() > state.config.reports.max_bytes
+        || heimdall_proto::report::check_report(note, &report.items).is_err()
         || check_speakers(&report.items).is_err()
     {
         return Err(bad_request(

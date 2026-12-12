@@ -3371,3 +3371,54 @@ async fn a_report_passed_on_names_items_by_the_numbers_of_the_server_it_goes_to(
     let seqs: Vec<Option<u64>> = kept[0].report.items.iter().map(|i| i.seq).collect();
     assert_eq!(seqs, [Some(41), None]);
 }
+
+#[tokio::test]
+async fn a_report_from_another_server_is_no_larger_than_one_made_here() {
+    use heimdall_proto::federation::ForwardedReport;
+    use heimdall_proto::{ReportAbout, ReportCategory, ReportedItem, ReportedKind};
+    let (org, net) = (place().await, place().await);
+    let org_config = config(ORG, &org.base, &[(NET, &net.base)]);
+    let mut net_config = config(NET, &net.base, &[(ORG, &org.base)]);
+    // The operator of NET takes reports of 20,000 bytes at most.
+    net_config.reports.max_bytes = 20_000;
+    net_config.federation.limits.new_peer_percent = 100;
+    let (org, net) = (
+        serve(ORG, org, org_config).await,
+        serve(NET, net, net_config).await,
+    );
+    account(&net, "Sam", 1).await;
+    let report = |recording: usize| {
+        let mut audio = b"OggS".to_vec();
+        audio.resize(recording, 0);
+        ForwardedReport {
+            id: uuid::Uuid::now_v7().as_hyphenated().to_string(),
+            about: ReportAbout::Person {
+                address: format!("sam@{NET}"),
+            },
+            from: None,
+            room: None,
+            channel: None,
+            category: ReportCategory::Harassment,
+            note: None,
+            items: vec![ReportedItem {
+                seq: None,
+                from: format!("sam@{NET}"),
+                at: crate::history::now() - 80,
+                kind: ReportedKind::Voice {
+                    millis: 3000,
+                    audio: Some(audio),
+                    kept_audio: 0,
+                },
+            }],
+            at: crate::history::now() - 60,
+        }
+    };
+    // Well within what the protocol allows, and more than this server
+    // takes from its own people: refused.
+    let (status, reason) = signed_post(&org, &net, "/report", &report(40_000)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reason}");
+    assert!(net.db.reports(false).await.unwrap().is_empty());
+    let (status, _) = signed_post(&org, &net, "/report", &report(4_000)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(net.db.reports(false).await.unwrap().len(), 1);
+}
