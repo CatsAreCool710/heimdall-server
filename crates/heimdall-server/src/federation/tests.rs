@@ -3298,3 +3298,76 @@ async fn an_account_whose_history_setting_a_room_goes_by_is_not_forgotten() {
         Some(1)
     );
 }
+
+#[tokio::test]
+async fn a_report_passed_on_names_items_by_the_numbers_of_the_server_it_goes_to() {
+    use heimdall_proto::{ReportAbout, ReportCategory, ReportedItem, ReportedKind};
+    let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
+    account(&org, "Sam", 1).await;
+    // A conversation ORG hosts, which NET follows for its people. NET
+    // keeps what ORG numbered 41 under a number of its own.
+    let room = RoomKey::random().id();
+    let at = crate::history::now();
+    net.db.opened_hub_room(&room, ORG, at).await.unwrap();
+    let key = crate::db::hub_key(&room, ORG);
+    for filler in [b"a", b"b", b"c"] {
+        net.db.store_hub_text(&key, 0, at, filler).await.unwrap();
+    }
+    let own = net
+        .db
+        .store_hub_text(&key, 41, at, b"sealed")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(own, 41);
+    let said = |seq: u64, text: &str| ReportedItem {
+        seq: Some(seq),
+        from: format!("sam@{ORG}"),
+        at: at - 5,
+        kind: ReportedKind::Text { text: text.into() },
+    };
+    // The reporter's device names items by its own server's numbers:
+    // one NET keeps, and one it has no hub number for.
+    let items = [said(own, "the words"), said(own + 1000, "more words")];
+    let id = uuid::Uuid::now_v7().as_hyphenated().to_string();
+    let about = ReportAbout::Person {
+        address: format!("sam@{ORG}"),
+    };
+    assert!(
+        net.db
+            .add_report(&crate::db::NewReportRow {
+                id: &id,
+                reporter: None,
+                from: &format!("kim@{NET}"),
+                about: &about,
+                category: ReportCategory::Harassment,
+                note: "",
+                items: &items,
+                room: Some(&room),
+                channel: None,
+                hub: Some(ORG),
+                forward: true,
+                forward_with_name: false,
+                forward_note: false,
+                forwarded_by: None,
+                origin_id: None,
+                at,
+            })
+            .await
+            .unwrap()
+    );
+    let passed = net
+        .federation()
+        .await
+        .forward_report(&id, "operator")
+        .await
+        .unwrap();
+    assert!(passed.is_ok(), "{passed:?}");
+    // ORG's staff read ORG's own number for the item, and none for the
+    // one NET could not name: never NET's number, which names another
+    // item at ORG, or none.
+    let kept = org.db.reports(false).await.unwrap();
+    assert_eq!(kept.len(), 1);
+    let seqs: Vec<Option<u64>> = kept[0].report.items.iter().map(|i| i.seq).collect();
+    assert_eq!(seqs, [Some(41), None]);
+}

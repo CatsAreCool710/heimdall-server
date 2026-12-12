@@ -56,6 +56,18 @@ impl Federation {
                 "The reporter did not allow report {id} to be passed on to {to}."
             )));
         };
+        // Each server numbers what it keeps of a room itself. The items
+        // go to the room's own server with the numbers that server
+        // gave them, and without one where this server knows none: its
+        // own number would name another item there, or none.
+        if let (Some(room), Some(hub)) = (&body.room, &report.hub) {
+            let key = crate::db::hub_key(room, hub);
+            for item in &mut body.items {
+                if let Some(seq) = item.seq {
+                    item.seq = self.db.hub_seq_of(&key, seq).await?;
+                }
+            }
+        }
         // A public channel this server hosts is named. A conversation
         // that neither server hosts is not.
         body.channel = report
