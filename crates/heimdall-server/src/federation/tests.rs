@@ -3422,3 +3422,20 @@ async fn a_report_from_another_server_is_no_larger_than_one_made_here() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(net.db.reports(false).await.unwrap().len(), 1);
 }
+
+/// A voice link is one more way in. A server that is blocked while its
+/// voice link is open loses it, and is given no ticket for another.
+#[tokio::test]
+async fn blocking_a_server_closes_its_voice_link_and_gives_it_no_other() {
+    let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
+    let voice = voice_link(&net, ORG).await;
+    assert!(voice.conn.close_reason().is_none());
+
+    org.db.set_federation_policy(NET, true).await.unwrap();
+    assert_eq!(
+        voice_closed(&voice).await,
+        "this server no longer talks to yours"
+    );
+    let again = super::voice::dial(&*net.federation().await, ORG).await;
+    assert!(again.is_err(), "a blocked server got another voice link");
+}

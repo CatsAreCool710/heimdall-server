@@ -2519,6 +2519,130 @@ async fn a_channels_staff_act_from_another_server() {
     }
 }
 
+/// A channel's staff on other servers are held to their level by the
+/// server that hosts the channel, whatever their own server passes on:
+/// a moderator there does not act on an admin or an owner, and does not
+/// change the rules.
+#[tokio::test]
+async fn staff_on_another_server_do_not_act_on_those_above_them() {
+    use heimdall_proto::moderation::{Admin, Level, NextRoster, Policy};
+    let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
+    let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
+    let (mut sam, sam_secret) = Person::with_keys(&all[1], "Sam").await;
+    let (mut ana, ana_secret) = Person::with_keys(&all[2], "Ana").await;
+    let key = RoomKey::for_channel("Lobby", ORG);
+    let room = key.id();
+    let staff = |person: &Person, secret: &AccountSecret, level: Level| Admin {
+        address: person.address.clone(),
+        key: secret.identity_key(),
+        level,
+    };
+    // Kim owns the channel on her server. Ana, on another, is an admin,
+    // and Sam, on a third, a moderator.
+    let roster = kim_secret.sign_roster(&NextRoster::first(&room).roster(vec![
+        staff(&kim, &kim_secret, Level::Owner),
+        staff(&ana, &ana_secret, Level::Admin),
+        staff(&sam, &sam_secret, Level::Moderator),
+    ]));
+    kim.ask(RoomRequest::ChannelCreate {
+        name: "Lobby".into(),
+        roster: Some(roster),
+        rules: None,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::Channel { created: true, .. }).then_some(()))
+        .await;
+    let (kim_sub, _, _) = kim.open(&key, None).await;
+    kim.ask(RoomRequest::Create {
+        room: room.clone(),
+        group_info: b"info 0".to_vec(),
+        closable: false,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
+        .await;
+    let (sam_sub, _, _) = sam.open(&key, Some(ORG)).await;
+    let (ana_sub, _, _) = ana.open(&key, Some(ORG)).await;
+    for person in [&mut kim, &mut sam, &mut ana] {
+        while person.pull(Duration::from_millis(200)).await {}
+        person.room.clear();
+    }
+
+    // The moderator signs as he should, for this hub and now, and is
+    // still refused: the owner and the admin are above him.
+    for above in [kim_sub, ana_sub] {
+        sam.ask(RoomRequest::Kick {
+            room: room.clone(),
+            sub: above,
+            signature: staff_signs(
+                &sam,
+                &sam_secret,
+                &room,
+                ORG,
+                unix_now(),
+                &format!("kick {above}"),
+            ),
+        })
+        .await;
+        assert!(refused(&mut sam).await.contains("higher role"));
+    }
+    // He does not change the rules, to ban the admin or anyone else.
+    for banned in [ana.address.clone(), format!("bo@{EDU}")] {
+        sam.ask(RoomRequest::SetPolicy {
+            room: room.clone(),
+            policy: sam_secret.sign_policy(&Policy {
+                room: room.clone(),
+                version: 1,
+                roster: 1,
+                talk_limit: 30,
+                banned: vec![banned],
+                ..Policy::default()
+            }),
+        })
+        .await;
+        assert!(refused(&mut sam).await.contains("admins or owners"));
+    }
+    // Nor does he delete the channel.
+    sam.ask(RoomRequest::CloseChannel {
+        room: room.clone(),
+        signature: staff_signs(&sam, &sam_secret, &room, ORG, unix_now(), "close"),
+    })
+    .await;
+    assert!(refused(&mut sam).await.contains("owner"));
+    // Nobody was put out by any of it, and the channel is still there.
+    for person in [&mut kim, &mut ana] {
+        while person.pull(Duration::from_millis(200)).await {}
+        assert!(
+            !person.room.iter().any(|e| matches!(
+                e,
+                RoomEvent::Kicked { .. }
+                    | RoomEvent::Closed { .. }
+                    | RoomEvent::ChannelChanged { .. }
+            )),
+            "{:?}",
+            person.room
+        );
+        person.room.clear();
+    }
+
+    // The admin, on her server, does act on the moderator below her.
+    ana.ask(RoomRequest::Kick {
+        room: room.clone(),
+        sub: sam_sub,
+        signature: staff_signs(
+            &ana,
+            &ana_secret,
+            &room,
+            ORG,
+            unix_now(),
+            &format!("kick {sam_sub}"),
+        ),
+    })
+    .await;
+    sam.find(|e| matches!(e, RoomEvent::Kicked { .. }).then_some(()))
+        .await;
+}
+
 #[tokio::test]
 async fn a_follower_keeps_its_own_people_to_a_channels_bans() {
     use heimdall_proto::moderation::{Admin, ChannelState, Level, NextRoster, Policy};
