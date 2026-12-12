@@ -311,3 +311,271 @@ fn sigterm_stops_the_server_cleanly() {
     assert!(seen.contains("asked to stop"), "{seen}");
     assert!(seen.contains("stopped"), "{seen}");
 }
+
+/// A running server, stopped when the test ends.
+struct Running(std::process::Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A port nothing listens on, for a server to take.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// Writes a federating test server's config and starts it.
+fn start_federating(config: &Path, domain: &str, port: u16, peer: (&str, u16)) -> Running {
+    std::fs::write(
+        config,
+        format!(
+            "[server]\ndomain = \"{domain}\"\nbind = \"127.0.0.1:{port}\"\n\
+             [quic]\nenabled = false\n[push]\nenabled = false\n[web]\nenabled = false\n\
+             [federation]\nenabled = true\nendpoint = \"http://127.0.0.1:{port}/s2s/1\"\n\
+             test_peers = {{ \"{}\" = \"http://127.0.0.1:{}\" }}\n",
+            peer.0, peer.1
+        ),
+    )
+    .unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_heimdall-server"))
+        .env("HEIMDALL_ALLOW_ROOT", "1")
+        .env_remove("RUST_LOG")
+        .env_remove("HEIMDALL_CONFIG")
+        .arg("--config")
+        .arg(config)
+        .arg("serve")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let running = Running(child);
+    for _ in 0..300 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return running;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("{domain} did not start");
+}
+
+/// The first word after `marker` in `text`, without punctuation after it.
+fn word_after<'a>(text: &'a str, marker: &str) -> &'a str {
+    let rest = &text[text
+        .find(marker)
+        .unwrap_or_else(|| panic!("{marker} in {text}"))..];
+    rest[marker.len()..]
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .trim_end_matches([',', '.', ':'])
+}
+
+#[test]
+fn federation_is_off_until_turned_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("heimdall.toml");
+    // Nobody to ask, and no flag: off.
+    let made = ok(
+        &config,
+        &["config", "init", "--domain", "example.org"],
+        None,
+    );
+    assert!(made.contains("Federation is off."), "{made}");
+    let check = ok(&config, &["config", "check"], None);
+    assert!(check.contains("Federation: off"), "{check}");
+    let list = ok(&config, &["federation", "list"], None);
+    assert!(list.starts_with("Federation is off."), "{list}");
+    assert!(list.contains("enabled = true under [federation]"), "{list}");
+    assert!(list.contains("No other server"), "{list}");
+    for needs_it in [
+        vec!["federation", "ping", "example.net"],
+        vec!["federation", "rotate-key"],
+        vec!["federation", "revoke-key", "abc"],
+    ] {
+        let error = fails(&config, &needs_it);
+        assert!(error.contains("Federation is off."), "{error}");
+    }
+    // No key was made for a server that does not federate.
+    assert!(!ok(&config, &["federation", "list"], None).contains("Signing key"));
+
+    // Asked for: on, with no key until the server first starts.
+    let made = ok(
+        &config,
+        &[
+            "config",
+            "init",
+            "--domain",
+            "example.org",
+            "--force",
+            "--federation",
+        ],
+        None,
+    );
+    assert!(made.contains("Federation is on."), "{made}");
+    let check = ok(&config, &["config", "check"], None);
+    assert!(
+        check.contains("Federation: on, with every server that is not blocked"),
+        "{check}"
+    );
+    assert!(
+        check.contains("Other servers reach this one at: https://example.org/s2s/1"),
+        "{check}"
+    );
+    assert!(
+        check.contains("Federation signing key: not made yet"),
+        "{check}"
+    );
+    // A domain that cannot federate is refused when asked to.
+    let error = fails(
+        &config,
+        &[
+            "config",
+            "init",
+            "--domain",
+            "example.org:8443",
+            "--force",
+            "--federation",
+        ],
+    );
+    assert!(error.contains("cannot federate"), "{error}");
+
+    // The lists are kept whether or not a server runs.
+    let blocked = ok(&config, &["federation", "block", "Bad.Example"], None);
+    assert!(blocked.starts_with("Blocked bad.example."), "{blocked}");
+    let list = ok(&config, &["federation", "list"], None);
+    assert!(
+        list.contains("bad.example: blocked with the command line. Never talked to."),
+        "{list}"
+    );
+    assert!(
+        fails(&config, &["federation", "ping", "bad.example"])
+            .contains("this server does not talk to bad.example"),
+    );
+    ok(&config, &["federation", "unblock", "bad.example"], None);
+    assert!(fails(&config, &["federation", "unblock", "bad.example"]).contains("neither blocked"));
+    assert!(fails(&config, &["federation", "block", "example.org"]).contains("is this server"));
+    assert!(fails(&config, &["federation", "block", "192.0.2.1"]).contains("not a domain"));
+    assert!(fails(&config, &["federation", "forget", "example.net"]).contains("Nothing is kept"));
+    let allowed = ok(&config, &["federation", "allow", "example.net"], None);
+    assert!(allowed.contains("mode is \"open\""), "{allowed}");
+}
+
+#[test]
+fn two_servers_federate_from_the_command_line() {
+    const ORG: &str = "example.org.heimdall.test";
+    const NET: &str = "example.net.heimdall.test";
+    let dir = tempfile::tempdir().unwrap();
+    let (org_dir, net_dir) = (dir.path().join("org"), dir.path().join("net"));
+    std::fs::create_dir_all(&org_dir).unwrap();
+    std::fs::create_dir_all(&net_dir).unwrap();
+    let (org, net) = (org_dir.join("heimdall.toml"), net_dir.join("heimdall.toml"));
+    let (org_port, net_port) = (free_port(), free_port());
+    let _org = start_federating(&org, ORG, org_port, (NET, net_port));
+    let _net = start_federating(&net, NET, net_port, (ORG, org_port));
+
+    let check = ok(&org, &["config", "check"], None);
+    let key = word_after(&check, "Federation signing key: ").to_string();
+    assert_eq!(key.len(), 22, "{check}");
+    assert!(
+        check.contains(&format!(
+            "Other servers reach this one at: http://127.0.0.1:{org_port}/s2s/1"
+        )),
+        "{check}"
+    );
+
+    let pong = ok(&org, &["federation", "ping", NET], None);
+    assert!(pong.starts_with(&format!("{NET} answered in ")), "{pong}");
+    assert!(
+        pong.contains(&format!("accepted this server's key {key}.")),
+        "{pong}"
+    );
+    let list = ok(&org, &["federation", "list"], None);
+    assert!(
+        list.contains(&format!("Signing key {key}: signs now")),
+        "{list}"
+    );
+    assert!(
+        list.contains(&format!("{NET}: allowed. First seen ")),
+        "{list}"
+    );
+    assert!(
+        list.contains("This hour: 0 requests from it, 1 to it"),
+        "{list}"
+    );
+    assert!(list.contains("Its keys: "), "{list}");
+
+    // Blocked: nothing is sent, at once.
+    ok(&org, &["federation", "block", NET], None);
+    let error = fails(&org, &["federation", "ping", NET]);
+    assert!(
+        error.contains(&format!("this server does not talk to {NET}")),
+        "{error}"
+    );
+    ok(&org, &["federation", "unblock", NET], None);
+
+    // A new key is published, and the old one keeps signing for now.
+    let rotated = ok(&org, &["federation", "rotate-key"], None);
+    let new_key = word_after(&rotated, "Made key ").to_string();
+    assert_ne!(new_key, key);
+    assert!(
+        rotated.contains(&format!("Key {key} signs until then")),
+        "{rotated}"
+    );
+    let list = ok(&org, &["federation", "list"], None);
+    assert!(
+        list.contains(&format!("Signing key {key}: signs now")),
+        "{list}"
+    );
+    assert!(
+        list.contains(&format!("Signing key {new_key}: signs from ")),
+        "{list}"
+    );
+    ok(&org, &["federation", "ping", NET], None);
+
+    // The old key is revoked: the new one signs at once, and the running
+    // server tells example.net, which then takes the new key.
+    let revoked = ok(&org, &["federation", "revoke-key", &key], None);
+    assert!(
+        revoked.contains(&format!(
+            "Revoked key {key}. This server signs with key {new_key}."
+        )),
+        "{revoked}"
+    );
+    assert!(fails(&org, &["federation", "revoke-key", &key]).contains("revoked already"));
+    let list = ok(&org, &["federation", "list"], None);
+    assert!(
+        list.contains(&format!("Signing key {key}: revoked ")),
+        "{list}"
+    );
+    let mut pong = String::new();
+    for _ in 0..40 {
+        let out = run(&org, &["federation", "ping", NET], None);
+        if out.status.success() {
+            pong = String::from_utf8(out.stdout).unwrap();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    assert!(
+        pong.contains(&format!("accepted this server's key {new_key}.")),
+        "{pong}"
+    );
+
+    // And the other way, with what example.net keeps of example.org.
+    ok(&net, &["federation", "ping", ORG], None);
+    let list = ok(&net, &["federation", "list"], None);
+    assert!(
+        list.contains(&format!("{ORG}: allowed. First seen ")),
+        "{list}"
+    );
+    let forgot = ok(&net, &["federation", "forget", ORG], None);
+    assert!(forgot.starts_with(&format!("Forgot {ORG}")), "{forgot}");
+}

@@ -36,6 +36,170 @@ pub struct FileConfig {
     pub channels: ChannelsSection,
     #[serde(default)]
     pub web: WebSection,
+    #[serde(default)]
+    pub federation: FederationSection,
+}
+
+/// Talking to the servers of other domains. Off unless turned on.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FederationSection {
+    /// Whether this server talks to other servers at all.
+    pub enabled: bool,
+    /// Which servers it talks to.
+    pub mode: FederationMode,
+    /// The domains it talks to, when `mode` is `allowlist`.
+    pub allow: Vec<String>,
+    /// Domains it never talks to, whatever `mode` is.
+    pub block: Vec<String>,
+    /// A file of more domains to block, one on each line; lines starting
+    /// with `#` are comments. Read again when it changes.
+    pub block_file: Option<PathBuf>,
+    /// The base URL of the server-to-server API, as other servers reach
+    /// it. `None`: `/s2s/1` on the host of `server.websocket_url`, or on
+    /// the domain.
+    pub endpoint: Option<String>,
+    /// Where other servers' operators can write: a `mailto:` or
+    /// `https://` URL.
+    pub contact: Option<String>,
+    /// Days a signing key signs before a new one replaces it.
+    pub key_days: u32,
+    /// Days a replaced key stays published, so what it signed just before
+    /// still checks out.
+    pub key_overlap_days: u32,
+    pub limits: FederationLimits,
+    /// For tests only: where test servers are, by domain, as base URLs
+    /// such as `http://127.0.0.1:7474`. Only names under `.test` or
+    /// `.localhost` are taken, and only they may be plain HTTP or local.
+    pub test_peers: std::collections::BTreeMap<String, String>,
+}
+
+/// Which servers a federating server talks to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FederationMode {
+    /// Every server that is not blocked.
+    #[default]
+    Open,
+    /// Only the servers in `allow`.
+    Allowlist,
+}
+
+impl Default for FederationSection {
+    fn default() -> Self {
+        FederationSection {
+            enabled: false,
+            mode: FederationMode::Open,
+            allow: Vec::new(),
+            block: Vec::new(),
+            block_file: None,
+            endpoint: None,
+            contact: None,
+            key_days: 365,
+            key_overlap_days: 7,
+            limits: FederationLimits::default(),
+            test_peers: Default::default(),
+        }
+    }
+}
+
+/// What one other server may ask of this one. A server this one has not
+/// talked to before gets `new_peer_percent` of each for its first day.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FederationLimits {
+    /// Requests a second over HTTPS, after a burst of ten seconds' worth.
+    pub requests_per_second: u32,
+    /// The share of each limit, in percent, a server gets on its first
+    /// day.
+    pub new_peer_percent: u32,
+}
+
+impl Default for FederationLimits {
+    fn default() -> Self {
+        FederationLimits {
+            requests_per_second: 20,
+            new_peer_percent: 25,
+        }
+    }
+}
+
+impl FederationLimits {
+    fn check(&self) -> anyhow::Result<()> {
+        let within = |name: &str, value: u32, max: u32| {
+            if value == 0 || value > max {
+                bail!("federation.limits.{name} must be between 1 and {max}");
+            }
+            Ok(())
+        };
+        within("requests_per_second", self.requests_per_second, 100_000)?;
+        within("new_peer_percent", self.new_peer_percent, 100)
+    }
+}
+
+impl FederationSection {
+    /// Checks the section, and puts its domains in the form they are
+    /// compared in.
+    fn check(&mut self, domain: &str) -> anyhow::Result<()> {
+        use heimdall_proto::federation::{federation_domain, is_test_domain};
+        for (name, list) in [("allow", &mut self.allow), ("block", &mut self.block)] {
+            for entry in list.iter_mut() {
+                *entry = federation_domain(entry)
+                    .map_err(|e| anyhow::anyhow!("federation.{name}: {e}"))?;
+            }
+        }
+        if let Some(endpoint) = &self.endpoint {
+            let url = url::Url::parse(endpoint)
+                .map_err(|_| anyhow::anyhow!("federation.endpoint is not a URL"))?;
+            let plain_test = url.scheme() == "http" && is_test_domain(domain);
+            if url.scheme() != "https" && !plain_test {
+                bail!(
+                    "federation.endpoint must start with https://, like https://heimdall.example.org/s2s/1"
+                );
+            }
+            if url.host_str().is_none()
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || url.path().trim_end_matches('/') != heimdall_proto::federation::S2S_PATH
+            {
+                bail!(
+                    "federation.endpoint must end in /s2s/1 and have nothing after it, like https://heimdall.example.org/s2s/1"
+                );
+            }
+        }
+        if let Some(contact) = &self.contact
+            && !(contact.starts_with("mailto:") || contact.starts_with("https://"))
+        {
+            bail!("federation.contact must be a mailto: or https:// URL");
+        }
+        if self.key_days == 0 || self.key_days > 3650 {
+            bail!("federation.key_days must be between 1 and 3650");
+        }
+        if self.key_overlap_days == 0 || self.key_overlap_days > 30 {
+            bail!("federation.key_overlap_days must be between 1 and 30");
+        }
+        self.limits.check()?;
+        let peers = std::mem::take(&mut self.test_peers);
+        for (peer, base) in peers {
+            let peer = federation_domain(&peer)
+                .map_err(|e| anyhow::anyhow!("federation.test_peers: {e}"))?;
+            if !is_test_domain(&peer) {
+                bail!(
+                    "federation.test_peers: {peer} is not a test name (under .test or .localhost)"
+                );
+            }
+            if url::Url::parse(&base).is_err() {
+                bail!("federation.test_peers: {base} is not a URL");
+            }
+            self.test_peers.insert(peer, base);
+        }
+        if self.enabled {
+            federation_domain(domain).map_err(|e| {
+                anyhow::anyhow!("federation.enabled: this server's domain cannot federate: {e}")
+            })?;
+        }
+        Ok(())
+    }
 }
 
 /// How much of conversations' history the server keeps, at most: sealed
@@ -533,6 +697,9 @@ impl FileConfig {
         if config.database.path.is_relative() {
             config.database.path = base.join(&config.database.path);
         }
+        if let Some(file) = &config.federation.block_file {
+            config.federation.block_file = Some(placed(file));
+        }
         if let Some(dir) = &config.logging.directory
             && dir.is_relative()
         {
@@ -579,6 +746,8 @@ impl FileConfig {
         tracing_subscriber::EnvFilter::try_new(&config.logging.level)
             .map_err(|e| anyhow::anyhow!("logging.level: {e}"))?;
         config.limits.check()?;
+        let domain = config.server.domain.clone();
+        config.federation.check(&domain)?;
         if config.server.motd.is_some() && config.server.motd_file.is_some() {
             bail!("server.motd and server.motd_file: set one or the other");
         }
@@ -649,12 +818,15 @@ impl FileConfig {
                 .filter_map(|p| parse_net(p))
                 .collect(),
             proxy_header: self.server.proxy_header,
+            federation: self.federation.clone(),
         }
     }
 }
 
 /// A commented starting config.
-pub fn sample(domain: &str) -> String {
+///
+/// `federation`: whether it talks to other servers.
+pub fn sample(domain: &str, federation: bool) -> String {
     format!(
         r#"# Heimdall server configuration.
 
@@ -816,6 +988,38 @@ bind = "[::]:{port}"
 # pushes_at_once = {pushes}
 # pushes_per_second_per_service = {push_rate}
 # push_burst = {push_burst}
+
+[federation]
+# Talking to the servers of other domains, so that people here can add
+# contacts and join channels there, and people there here. Off unless
+# you turn it on. On, the other servers learn which of your accounts are
+# in conversations with theirs, and when they talk and write, never what
+# they say. See "Federation" in the docs before turning it on.
+enabled = {federation}
+# "open": talk to every server that is not blocked. "allowlist": only to
+# those in allow.
+mode = "open"
+# allow = ["example.net"]
+# block = ["bad.example"]
+# A file of more domains to block, one on each line. Read again when it
+# changes.
+# block_file = "blocked-servers.txt"
+# Where other servers reach this one, if not /s2s/1 on the host of
+# websocket_url (or on the domain).
+# endpoint = "https://heimdall.{domain}/s2s/1"
+# Where other servers' operators can write to you, such as about abuse.
+# contact = "mailto:admin@{domain}"
+# Days a signing key signs before a new one replaces it, and days the
+# old one stays published after.
+# key_days = {key_days}
+# key_overlap_days = {key_overlap}
+
+[federation.limits]
+# What one other server may ask of this one. A server this one has not
+# talked to before gets new_peer_percent of each for its first day.
+# Requests a second, after a burst of ten seconds' worth.
+# requests_per_second = {fed_requests}
+# new_peer_percent = {fed_new}
 "#,
         port = heimdall_proto::DEFAULT_PORT,
         restart = crate::RESTART_SECONDS,
@@ -831,6 +1035,10 @@ bind = "[::]:{port}"
         pushes = crate::push::CONCURRENT,
         push_rate = crate::push::PER_HOST_PER_SECOND,
         push_burst = crate::push::PER_HOST_BURST,
+        key_days = FederationSection::default().key_days,
+        key_overlap = FederationSection::default().key_overlap_days,
+        fed_requests = FederationLimits::default().requests_per_second,
+        fed_new = FederationLimits::default().new_peer_percent,
     )
 }
 
@@ -840,7 +1048,7 @@ mod tests {
 
     #[test]
     fn restarts_and_database_copies_have_defaults_and_can_be_set() {
-        let c = FileConfig::parse(&sample("example.org")).unwrap();
+        let c = FileConfig::parse(&sample("example.org", false)).unwrap();
         assert_eq!(c.server.restart_seconds, crate::RESTART_SECONDS);
         assert_eq!(c.runtime().restart_seconds, 10);
         assert!(c.database.backup_before_migrate);
@@ -858,7 +1066,7 @@ mod tests {
 
     #[test]
     fn limits_can_be_raised_and_are_checked() {
-        let c = FileConfig::parse(&sample("example.org")).unwrap();
+        let c = FileConfig::parse(&sample("example.org", false)).unwrap();
         assert_eq!(c.limits, LimitsSection::default());
         assert_eq!(c.runtime().send_budget, crate::SEND_BUDGET);
         let c = FileConfig::parse(
@@ -891,8 +1099,79 @@ domain = \"example.org\"
     }
 
     #[test]
+    fn federation_is_off_unless_turned_on_and_its_lists_are_checked() {
+        let c = FileConfig::parse("[server]\ndomain = \"example.org\"\n").unwrap();
+        assert!(!c.federation.enabled);
+        assert_eq!(c.federation, FederationSection::default());
+        // The sample says what was asked for, and nothing else is set.
+        assert!(
+            !FileConfig::parse(&sample("example.org", false))
+                .unwrap()
+                .federation
+                .enabled
+        );
+        let on = FileConfig::parse(&sample("example.org", true))
+            .unwrap()
+            .federation;
+        assert!(on.enabled);
+        assert_eq!(
+            FederationSection {
+                enabled: false,
+                ..on
+            },
+            FederationSection::default()
+        );
+        let parse = |section: &str| {
+            FileConfig::parse(&format!(
+                "[server]\ndomain = \"example.org\"\n[federation]\n{section}\n"
+            ))
+        };
+        let c = parse(
+            "enabled = true\nmode = \"allowlist\"\nallow = [\"Example.NET\"]\nblock = [\"bad.example\"]",
+        )
+        .unwrap();
+        assert_eq!(c.federation.mode, FederationMode::Allowlist);
+        assert_eq!(c.federation.allow, ["example.net"]);
+        assert_eq!(c.runtime().federation.block, ["bad.example"]);
+        for bad in [
+            "mode = \"closed\"",
+            "allow = [\"not a domain\"]",
+            "block = [\"192.0.2.1\"]",
+            "endpoint = \"http://heimdall.example.org/s2s/1\"",
+            "endpoint = \"heimdall.example.org\"",
+            "endpoint = \"https://heimdall.example.org/federation\"",
+            "contact = \"admin@example.org\"",
+            "key_days = 0",
+            "key_overlap_days = 90",
+            "test_peers = { \"example.net\" = \"http://127.0.0.1:7474\" }",
+            "peers = []",
+            "[federation.limits]\nrequests_per_second = 0",
+            "[federation.limits]\nnew_peer_percent = 101",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        // Test names may be given a place, and a test server plain HTTP.
+        let c = parse("test_peers = { \"example.net.heimdall.test\" = \"http://127.0.0.1:7474\" }")
+            .unwrap();
+        assert_eq!(c.federation.test_peers.len(), 1);
+        assert!(
+            FileConfig::parse(
+                "[server]\ndomain = \"example.org.heimdall.test\"\n[federation]\nendpoint = \"http://127.0.0.1:7373/s2s/1\"\n"
+            )
+            .is_ok()
+        );
+        // A domain with a port only federates as a test server.
+        assert!(
+            FileConfig::parse(
+                "[server]\ndomain = \"example.org:8443\"\n[federation]\nenabled = true\n"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn sample_parses() {
-        let c = FileConfig::parse(&sample("PTT.example.org")).unwrap();
+        let c = FileConfig::parse(&sample("PTT.example.org", false)).unwrap();
         assert_eq!(c.server.domain, "ptt.example.org");
         assert_eq!(c.server.bind, default_bind());
         assert_eq!(c.talk.max_seconds, 60);
@@ -957,7 +1236,7 @@ websocket_url = \"https://a.example/ws\"
 
     #[test]
     fn web_pages_are_on_unless_turned_off() {
-        let c = FileConfig::parse(&sample("example.org")).unwrap();
+        let c = FileConfig::parse(&sample("example.org", false)).unwrap();
         assert!(c.web.enabled());
         assert_eq!(c.web.bind, None);
         let c = FileConfig::parse("[server]\ndomain = \"example.org\"\n").unwrap();

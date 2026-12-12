@@ -35,6 +35,10 @@ says where to connect. Its fields:
 - `quic`: `port`, `host` (when not the WebSocket's host) and `cert_sha256`
   (when the server made its own certificate), or null when QUIC is off.
 - `oauth`: the OAuth metadata address, or null when the web pages are off.
+- `federation`: null when federation is off. Otherwise where other
+  servers reach this one (`endpoint`), its signing keys (`keys`, each
+  with `id`, `key` and `expires`), keys it revoked (`revoked`), `contact`
+  and the largest message it takes (`max_frame`).
 
 The server serves this document itself at `/.well-known/heimdall`. When
 the server runs on another host than the domain, the domain must pass that
@@ -99,6 +103,38 @@ shows. `/ws` and `/.well-known/heimdall` stay on the main address. If the
 web pages are off, the page locations can go; the server answers them
 with "not found" anyway.
 
+### The server-to-server address
+
+With [federation](operating.md#federation) on, other servers send
+requests to `/s2s/1/` on the host in `[federation] endpoint`. The sample
+site passes `/s2s/` to Heimdall:
+
+```nginx
+location /s2s/ {
+    client_max_body_size 2m;
+    proxy_pass http://heimdall;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    access_log off;
+}
+```
+
+- A request is at most 1 MiB, so the location raises the sample's 16k
+  body limit.
+- It has no nginx rate limit. Heimdall limits each server by its domain,
+  after it has checked the signature; a limit by address in nginx would
+  also count against a server that is behaving.
+- Do not add or change headers on these requests, and do not rewrite the
+  path. Every request is signed over its method, host, path and body.
+- Leave the location out when federation is off. The server answers
+  `/s2s/` with "not found" anyway.
+
+With federation on, the discovery document carries `Cache-Control:
+max-age=3600`. Other servers keep it for that long. Do not let nginx or
+a CDN keep it longer.
+
 ### The people's domain
 
 When `example.org` already has a website on the same machine, add this one
@@ -125,6 +161,20 @@ updated by hand whenever the server's answer changes: a new protocol
 version, the QUIC settings, the server's own certificate, the server's
 name or who can sign up. The proxied document never needs this, so use it
 where you can.
+
+A server with federation on cannot use a copy. Its document lists its
+signing keys, which change, and other servers refuse requests signed
+with a key the document does not list. Pass the address on to the server
+instead:
+
+```nginx
+location = /.well-known/heimdall {
+    proxy_pass https://heimdall.example.org;
+    proxy_set_header Host heimdall.example.org;
+    proxy_ssl_server_name on;
+    add_header Access-Control-Allow-Origin "*";
+}
+```
 
 ## QUIC and its certificate
 

@@ -12,6 +12,7 @@ What changed in each release of the Heimdall server. Each version starts with Br
 
 - From a dev build: the server updates its database when it starts, after copying it beside itself (`backup_before_migrate` in `[database]`, on by default). Stop the server before restoring a copy.
 - The `[channels]` section is new; every setting in it has a default, so a configuration without it keeps working.
+- The `[federation]` section is new and off by default. To turn federation on, also pass `/s2s/` through nginx, and pass `/.well-known/heimdall` on from the people's domain instead of serving a copy.
 - Update the server first, then the apps.
 
 ### Added
@@ -34,6 +35,7 @@ What changed in each release of the Heimdall server. Each version starts with Br
 - Runs as its own system user and refuses to run as root, with a locked down systemd unit, an Arch package, an install script and a Linux download.
 - Each build's version, commit and protocol, in `heimdall-server --version`.
 - Documentation for operators, in docs/.
+- Federation, off by default: the server's signing keys, published in the discovery document, replaced every year and revocable; signed requests between servers under `/s2s/1`; allow and block lists with a block file, and limits for each server; and `federation list`, `block`, `allow`, `unblock`, `forget`, `rotate-key`, `revoke-key` and `ping`.
 
 ### Fixed
 

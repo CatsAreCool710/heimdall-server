@@ -1,4 +1,6 @@
-use std::io::BufRead;
+mod federation;
+
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
@@ -89,6 +91,10 @@ enum Command {
     /// Stored conversations, which the server keeps sealed and cannot read.
     #[command(subcommand)]
     Room(RoomCommand),
+    /// Federation: the servers of other domains this one talks to, and
+    /// the keys it signs with. Off unless the config file turns it on.
+    #[command(subcommand)]
+    Federation(federation::FederationCommand),
 }
 
 #[derive(Subcommand)]
@@ -184,6 +190,11 @@ enum ConfigCommand {
         /// Overwrite an existing file.
         #[arg(long)]
         force: bool,
+        /// Turn federation on: talk to the servers of other domains.
+        /// Without this, `config init` asks when run in a terminal, and
+        /// leaves it off otherwise.
+        #[arg(long)]
+        federation: bool,
     },
     /// Read the config file, report mistakes, and show the settings in use.
     Check,
@@ -364,6 +375,12 @@ async fn main() -> anyhow::Result<()> {
                 None => println!("There is no message of the day."),
             }
             Ok(())
+        }
+        Command::Federation(cmd) => {
+            logging::init_for_commands();
+            let config = FileConfig::load(&args.config)?;
+            let db = open_db(&args.config).await?;
+            federation::command(cmd, &db, &config, &args.config).await
         }
         Command::Room(RoomCommand::Purge { room }) => {
             logging::init_for_commands();
@@ -696,7 +713,11 @@ async fn web_pages(section: &config::WebSection) -> anyhow::Result<Option<WebPag
 
 async fn config_command(cmd: ConfigCommand, path: &Path) -> anyhow::Result<()> {
     match cmd {
-        ConfigCommand::Init { domain, force } => {
+        ConfigCommand::Init {
+            domain,
+            force,
+            federation,
+        } => {
             let domain = heimdall_proto::validate_domain(&domain).map_err(anyhow::Error::msg)?;
             if path.exists() && !force {
                 bail!(
@@ -707,10 +728,20 @@ async fn config_command(cmd: ConfigCommand, path: &Path) -> anyhow::Result<()> {
             if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
                 std::fs::create_dir_all(dir)?;
             }
-            std::fs::write(path, config::sample(&domain))?;
+            let federation = federation || ask_federation()?;
+            if federation {
+                heimdall_proto::federation::federation_domain(&domain).map_err(|e| {
+                    anyhow::anyhow!("a server for this domain cannot federate: {e}")
+                })?;
+            }
+            std::fs::write(path, config::sample(&domain, federation))?;
             println!(
                 "Wrote {}. Edit it, then add an account with: heimdall-server user add NAME",
                 path.display()
+            );
+            println!(
+                "Federation is {}. To change that, set enabled under [federation] in the file.",
+                if federation { "on" } else { "off" }
             );
         }
         ConfigCommand::Check => {
@@ -757,6 +788,31 @@ async fn config_command(cmd: ConfigCommand, path: &Path) -> anyhow::Result<()> {
                 ),
                 Err(e) => println!("OPAQUE server key: could not check ({e:#})"),
             }
+            if c.federation.enabled {
+                match c.federation.mode {
+                    config::FederationMode::Open => {
+                        println!("Federation: on, with every server that is not blocked")
+                    }
+                    config::FederationMode::Allowlist => println!(
+                        "Federation: on, with the {} servers on the allow list only",
+                        c.federation.allow.len()
+                    ),
+                }
+                println!(
+                    "Other servers reach this one at: {}",
+                    heimdall_server::federation::endpoint(&c.runtime())
+                );
+                match federation_key_state(&c.database.path).await {
+                    Some((id, fingerprint)) => println!(
+                        "Federation signing key: {id}, fingerprint {fingerprint}. It is in the database."
+                    ),
+                    None => println!(
+                        "Federation signing key: not made yet; the server makes it the first time it starts with federation on."
+                    ),
+                }
+            } else {
+                println!("Federation: off");
+            }
             println!("Talk time limit: {} seconds", c.talk.max_seconds);
             println!("Log level: {}", c.logging.level);
             match &c.logging.directory {
@@ -778,6 +834,44 @@ async fn opaque_key_state(path: &Path) -> anyhow::Result<Option<String>> {
         .await?
         .opaque_key_fingerprint()
         .await
+}
+
+/// Asks whether to turn federation on, when someone is there to answer.
+/// No is the answer to anything but yes, and to nobody.
+fn ask_federation() -> anyhow::Result<bool> {
+    if !std::io::stdin().is_terminal() {
+        return Ok(false);
+    }
+    print!(
+        "Talk to the servers of other domains (federation)? People here can then add contacts \
+         and join channels on other servers. Those servers learn which of your accounts are in \
+         conversations with theirs and when, never what is said. [y/N] "
+    );
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().lock().read_line(&mut answer)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+/// The id and fingerprint of the key the server signs requests to other
+/// servers with, if the database exists and has one: read without
+/// changing the database.
+async fn federation_key_state(path: &Path) -> Option<(String, String)> {
+    if !path.exists() {
+        return None;
+    }
+    let db = Db::open_read_only(path).await.ok()?;
+    // A database from before federation has no table for them.
+    let keys = db.federation_keys().await.ok()?;
+    heimdall_server::federation::signing_key(&keys, history::now()).map(|k| {
+        (
+            k.id.clone(),
+            heimdall_proto::federation::key_fingerprint(&k.public),
+        )
+    })
 }
 
 async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {

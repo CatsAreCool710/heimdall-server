@@ -45,6 +45,12 @@ intends, not as a guarantee.
 - **Sign-up notes and bot descriptions**: the note someone writes with a
   sign-up request, and what a bot says it does, which admins read.
 
+- **Other servers**, with [federation](operating.md#federation) on: the
+  domain of each server yours has talked to, its discovery document, when
+  it was first and last seen, and how many requests went each way this
+  hour. Those servers see the same of yours, and the IP address its
+  requests come from. Federation is off to start with.
+
 ## What it cannot see
 
 - **What is said.** Audio, text messages and channels' welcome messages

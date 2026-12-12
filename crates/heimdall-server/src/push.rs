@@ -304,8 +304,8 @@ fn is_public(ip: IpAddr) -> bool {
 
 /// Resolves names, keeping only public addresses, so a push endpoint whose
 /// name points inside the network is never reached.
-struct PublicOnly {
-    allow_local: bool,
+pub(crate) struct PublicOnly {
+    pub(crate) allow_local: bool,
 }
 
 impl reqwest::dns::Resolve for PublicOnly {

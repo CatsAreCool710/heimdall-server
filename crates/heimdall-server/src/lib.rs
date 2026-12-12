@@ -14,6 +14,7 @@ pub mod clock;
 pub mod config;
 pub mod crash;
 pub mod db;
+pub mod federation;
 pub mod history;
 pub mod hub;
 pub mod logging;
@@ -178,6 +179,9 @@ pub struct Config {
     pub trusted_proxies: Vec<ipnet::IpNet>,
     /// The header they name it in (`server.proxy_header`).
     pub proxy_header: config::ProxyHeader,
+    /// Talking to other servers ([`config::FederationSection`]); off
+    /// unless turned on.
+    pub federation: config::FederationSection,
 }
 
 /// Where and how to take QUIC connections.
@@ -219,6 +223,7 @@ impl Default for Config {
             restart_seconds: RESTART_SECONDS,
             trusted_proxies: Vec::new(),
             proxy_header: config::ProxyHeader::default(),
+            federation: config::FederationSection::default(),
         }
     }
 }
@@ -285,6 +290,8 @@ pub struct AppState {
     restart: Arc<Mutex<Option<restart::Planned>>>,
     /// Wakes [`restart::watch`] to tell everyone of a plan made here.
     restart_now: Arc<tokio::sync::Notify>,
+    /// Talking to other servers, where it is turned on.
+    federation: Option<Arc<federation::Federation>>,
 }
 
 /// The server stopping: nothing new is let in once `stopping` is
@@ -355,7 +362,14 @@ pub async fn serve_until(
     // Made the first time the server starts, and kept in the database.
     let auth = Arc::new(auth::Auth::new(db.opaque_key().await?));
     let settings = settings::load(&db, &config).await?;
+    // Its first signing key is made the first time federation is on.
+    let federation = if config.federation.enabled {
+        Some(federation::Federation::open(&db, &config).await?)
+    } else {
+        None
+    };
     let state = AppState {
+        federation,
         settings: Arc::new(parking_lot::RwLock::new(settings)),
         auth,
         push,
@@ -380,6 +394,9 @@ pub async fn serve_until(
     clock::load(&state.db).await?;
     background.spawn(history::sweeper(state.clone()));
     background.spawn(restart::watch(state.clone()));
+    if let Some(federation) = state.federation.clone() {
+        background.spawn(federation.watch());
+    }
     if let Some(q) = state.config.quic.clone() {
         // Without QUIC, clients still get in over the WebSocket.
         match quic::start(state.clone(), &q).await {
@@ -445,8 +462,11 @@ pub async fn serve_until(
 
     let mut app = Router::new()
         .route("/ws", get(ws_handler))
-        .route("/.well-known/heimdall", get(well_known))
-        .with_state(state.clone());
+        .route("/.well-known/heimdall", get(well_known));
+    if state.federation.is_some() {
+        app = app.merge(federation::routes());
+    }
+    let mut app = app.with_state(state.clone());
     // The web pages go beside /ws, or on a listener of their own. Where
     // they are not, their addresses are simply not found.
     let mut own_listener = None;
@@ -510,6 +530,9 @@ pub async fn serve_until(
         tracing::warn!("stopping: some connections did not close in time");
     }
     background.shutdown().await;
+    if let Some(federation) = &state.federation {
+        federation.flush_counts().await;
+    }
     state.db.close().await;
     tracing::info!("stopped");
     Ok(why)
@@ -565,7 +588,15 @@ async fn check_sessions(state: &AppState) -> anyhow::Result<()> {
 async fn well_known(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     let websocket = websocket_url(&state.config, &headers);
     let web = state.web_login.then(|| web_base(&state.config, &headers));
-    axum::Json(serde_json::json!({
+    // Other servers keep the document for as long as this says: an hour,
+    // so a key taken out of use is not trusted for long anywhere.
+    let cache = state.federation.as_ref().map(|_| {
+        [(
+            axum::http::header::CACHE_CONTROL,
+            format!("max-age={}", federation::DOCUMENT_MAX_AGE),
+        )]
+    });
+    let document = axum::Json(serde_json::json!({
         "domain": state.config.domain,
         "websocket": websocket,
         "protocol": PROTOCOL_VERSION,
@@ -581,7 +612,9 @@ async fn well_known(State(state): State<AppState>, headers: HeaderMap) -> impl I
             "cert_sha256": q.cert_sha256,
         })),
         "oauth": web.as_ref().map(|base| format!("{base}/.well-known/oauth-authorization-server")),
-    }))
+        "federation": state.federation.as_ref().map(|f| f.info()),
+    }));
+    (cache, document)
 }
 
 /// Where the web pages and the API are: the WebSocket's host, over HTTP(S).

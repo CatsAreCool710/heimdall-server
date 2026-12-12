@@ -15,8 +15,8 @@ current folder for any other build. Builders choose that file with the
 `HEIMDALL_DEFAULT_CONFIG` environment variable at build time.
 
 Relative paths in the file (the database, the log folder, the QUIC
-certificate and key, and the message-of-the-day file) are relative to the
-folder the config file is in.
+certificate and key, the message-of-the-day file and the federation block
+file) are relative to the folder the config file is in.
 
 ## Making and checking it
 
@@ -30,6 +30,13 @@ It refuses to replace a file that exists, with "PATH already exists; add
 --force to overwrite it". Add `--force` to overwrite it. It then says
 "Wrote PATH. Edit it, then add an account with: heimdall-server user add
 NAME".
+
+Run in a terminal, `config init` first asks "Talk to the servers of other
+domains (federation)?". The answer is no unless you type `y` or `yes`.
+Run from a script, it does not ask, and federation is off. Add
+`--federation` to turn federation on without the question. It then says
+"Federation is on. To change that, set enabled under [federation] in the
+file.", or the same with "off". See [`[federation]`](#federation).
 
 After every edit, run:
 
@@ -53,6 +60,13 @@ caught here instead of when the server starts. The error names the key.
 - **Password logins**: how passwords are checked.
 - **OPAQUE server key**: its fingerprint once it exists. See
   [what must stay secret](operating.md#what-is-in-the-database-and-what-must-stay-secret).
+- **Federation**: "off", "on, with every server that is not blocked" or
+  "on, with the N servers on the allow list only". When it is on, two
+  more lines follow. **Other servers reach this one at** shows the
+  address from `[federation] endpoint`, or the one the server works out.
+  **Federation signing key** shows the id and fingerprint of the key the
+  server signs with, or "not made yet; the server makes it the first time
+  it starts with federation on."
 - **Talk time limit**, **Log level** and **Log files**.
 
 The talk time limit shown is the config file's. An owner may have set
@@ -323,6 +337,66 @@ writes, these lines are commented out.
   a burst of `push_burst`.
 - `push_burst` (`100` to start with, at most 1,000,000): the burst allowed
   before that rate applies.
+
+## `[federation]`
+
+Federation lets this server talk to the servers of other domains. It is
+off to start with. Read [federation](operating.md#federation) before you
+turn it on: it says what other servers learn, and what to add to nginx.
+
+- `enabled` (`false` to start with): talk to other servers. The server
+  must be restarted after you change it.
+- `mode` (`"open"` to start with): `"open"` talks to every server that is
+  not blocked. `"allowlist"` talks only to the servers in `allow`, and to
+  those you allow with `heimdall-server federation allow`.
+- `allow` (empty to start with): the domains the server talks to when
+  `mode` is `"allowlist"`. In `"open"` mode it changes nothing.
+- `block` (empty to start with): domains the server never talks to. A
+  block wins over `allow`.
+- `block_file` (not set to start with): a file of more domains to block,
+  one on each line. Empty lines and lines that start with `#` are
+  skipped. A line that is not a domain is skipped, and the log says so.
+  The server reads the file again within 5 seconds of a change. If the
+  file cannot be read, nothing in it is blocked, and the log says "the
+  block file could not be read, so nothing in it is blocked".
+- `endpoint` (not set to start with): the address other servers reach
+  this one at. It must start with `https://` and end in `/s2s/1`. Not
+  set, it is `/s2s/1` on the host of `[server] websocket_url`, or on the
+  domain when that is not set either.
+- `contact` (not set to start with): a `mailto:` or `https://` address
+  where the operators of other servers can write to you. It is published
+  in the discovery document.
+- `key_days` (`365` to start with, from 1 to 3,650): the days a signing
+  key is used before the server replaces it.
+- `key_overlap_days` (`7` to start with, from 1 to 30): the days a
+  replaced key stays published, so that what it signed still checks out.
+- `test_peers` (empty to start with): for tests only. It maps a test
+  server's domain to the address it runs at, such as
+  `{ "example.net.heimdall.test" = "http://127.0.0.1:7474" }`. Only
+  domains under `.test` or `.localhost` are taken. Only they are reached
+  over plain HTTP or on a local address.
+
+A domain in `allow`, `block` and the block file is a name such as
+`example.net`. It is not an IP address, and it has no port. A server
+whose own `[server] domain` has a port cannot federate, unless it is a
+test server under `.test` or `.localhost`.
+
+The lists you change with `heimdall-server federation block`, `allow` and
+`unblock` are kept in the database, beside the ones in this file. See
+[which servers yours talks to](operating.md#which-servers-yours-talks-to).
+
+## `[federation.limits]`
+
+What one other server may ask of yours. In the file `config init`
+writes, these lines are commented out.
+
+- `requests_per_second` (`20` to start with, from 1 to 100,000): signed
+  requests one server may send a second, after a burst of ten seconds'
+  worth. Past that, your server answers with status 429 and the seconds
+  to wait.
+- `new_peer_percent` (`25` to start with, from 1 to 100): the share of
+  each limit, in percent, that a server gets during the first day your
+  server has to do with it.
 
 ## Environment variables
 

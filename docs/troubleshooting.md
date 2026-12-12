@@ -153,7 +153,53 @@ Only owners can change who can sign up. Make the account an owner with
 A running server checks its connections every 30 seconds, picks up a new
 announcement or message of the day within a minute, and a scheduled
 restart within 15 seconds. A server role given or taken reaches the
-person's open apps within 30 seconds.
+person's open apps within 30 seconds. `heimdall-server federation`
+commands and the block file take effect within 5 seconds.
+
+## Another server refuses yours
+
+`heimdall-server federation ping DOMAIN` says why. So does the other
+server's log, and yours when it is your server that refuses.
+
+- "the server is not running: nothing answers on ADDRESS": start your
+  server. The other server checks requests against your discovery
+  document.
+- "the running server has federation off; restart it to turn it on": the
+  config file says `enabled = true`, but the server was started before.
+- "this server does not talk to DOMAIN": your own lists block it, or
+  your mode is `"allowlist"` and it is not allowed. See
+  [which servers yours talks to](operating.md#which-servers-yours-talks-to).
+- "DOMAIN could not be reached: its discovery document could not be
+  fetched", with the cause: check the domain, its DNS and its
+  certificate.
+- "DOMAIN could not be reached: it does not federate": federation is off
+  there.
+- "DOMAIN could not be reached: its discovery document is for another
+  domain": `https://DOMAIN/.well-known/heimdall` answers with another
+  server's document.
+- "DOMAIN refused: this server does not talk to yours": it blocks your
+  server, or only talks to servers on its allow list.
+- "DOMAIN refused: could not fetch your discovery document": it cannot
+  reach `https://YOUR.DOMAIN/.well-known/heimdall`. Check that the
+  address is served over HTTPS with a certificate for your domain, and
+  that its `domain` is yours.
+- "DOMAIN refused: unknown key": your discovery document, as that server
+  sees it, does not list the key your server signs with. A static copy of
+  the document is the usual cause; see
+  [the people's domain](tls-and-nginx.md#the-peoples-domain).
+- "DOMAIN refused: bad signature": something between the two servers
+  changes the request. Check that nginx passes `/s2s/` on unchanged.
+- "DOMAIN refused: signed for another host": that server's
+  `[federation] endpoint` does not match the host it is reached at.
+- "DOMAIN refused: too old" or "from the future": one of the two clocks
+  is wrong by more than five minutes, or one minute ahead. Set the clock
+  with NTP.
+- "DOMAIN refused: content-digest does not match the body": something
+  between the two servers changes the request's body.
+- "DOMAIN refused: status 404": `/s2s/` is not passed on to that server.
+  See [the server-to-server address](tls-and-nginx.md#the-server-to-server-address).
+- "DOMAIN is taking no more requests from this server for N seconds":
+  your server is over that server's limit.
 
 ## Old history, logins or invites are not deleted
 

@@ -20,10 +20,12 @@ use sqlx::sqlite::{
 pub use heimdall_opaque::{MAX_PASSWORD_CHARS, MIN_PASSWORD_CHARS};
 
 mod accounts;
+mod federation;
 mod messages;
 mod security;
 mod staff;
 pub use accounts::NewInvite;
+pub use federation::{StoredKey, StoredPeer, Traffic};
 pub use messages::{Kind, NewTurn, StoredTurn, Window};
 pub use security::{
     BACKUP_CODES, Grant, GrantKind, GrantState, LoginRecord, StoredPasskey, TotpSecret,

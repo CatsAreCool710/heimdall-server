@@ -2,7 +2,7 @@
 
 The day-to-day running of a Heimdall server: its commands, logs,
 crashes, stopping and restarting, backups, upgrades, stored history,
-announcements, channels, limits and what a server needs.
+announcements, channels, federation, limits and what a server needs.
 
 ## Every command
 
@@ -24,8 +24,9 @@ the server's own user, `sudo -u heimdall heimdall-server ...`; see
 - `server restart --in WAIT [--reason TEXT]`, `server restart --cancel`
   and `server restart`: schedule a restart, cancel it, or say what is
   scheduled. See [restarting with a warning](#restarting-with-a-warning).
-- `config init --domain DOMAIN [--force]` and `config check`: write and
-  check the config file. See [Configuration](configuration.md#making-and-checking-it).
+- `config init --domain DOMAIN [--force] [--federation]` and
+  `config check`: write and check the config file. See
+  [Configuration](configuration.md#making-and-checking-it).
 - `user add`, `user passwd`, `user list`, `user make-owner`,
   `user remove-owner`, `user make-admin`, `user remove-admin`,
   `user make-moderator`, `user remove-moderator`, `user disable`,
@@ -47,6 +48,10 @@ the server's own user, `sudo -u heimdall heimdall-server ...`; see
   `channel reset-room ROOM` and `channel purge NAME`: see
   [channels and rooms](#channels-and-rooms).
 - `room purge ROOM`: delete a room's stored history.
+- `federation list`, `federation block DOMAIN`, `federation allow DOMAIN`,
+  `federation unblock DOMAIN`, `federation forget DOMAIN`,
+  `federation rotate-key`, `federation revoke-key ID` and
+  `federation ping DOMAIN`: see [federation](#federation).
 
 Apart from `serve`, the commands print only warnings and their own
 results.
@@ -233,6 +238,10 @@ of its own:
   accounts' records could try to guess passwords offline, so keep backups
   as private as the server.
 - **The VAPID key** that signs push notifications.
+- **The federation signing keys**, when federation is on. Someone with
+  one could send other servers requests in your server's name. If a copy
+  of the database may have leaked, revoke the key in use; see
+  [signing keys](#signing-keys).
 - **The server's own QUIC certificate and key**, if you did not give it a
   Let's Encrypt certificate.
 - Accounts, their OPAQUE records, hashes of device tokens, web logins and
@@ -249,6 +258,10 @@ of its own:
   admins set it, and announcements waiting to be delivered.
 - Blocked channel names, and the reports people sent the moderators until
   one dismisses them.
+- With federation on: the servers yours has talked to, each with its
+  discovery document, when it was first and last seen and this hour's
+  request counts, and the domains you allowed or blocked from the command
+  line.
 
 Treat the database, its backups and the Let's Encrypt private key as
 secrets: readable by root and the `heimdall` user only, and encrypted if
@@ -455,6 +468,157 @@ name on the server, only a room id.
 channel; the server's moderators can, from the apps. `channel reset-room`
 and `room purge` work on one by room id.
 
+## Federation
+
+Federation lets your server talk to the servers of other domains. It is
+off unless you turn it on, and a server with federation off has no
+server-to-server address at all: `/s2s/` answers "not found", and its
+discovery document says `"federation": null`.
+
+Federation is as experimental as the rest of Heimdall, and has not had an
+independent audit.
+
+In this version servers prove who they are to each other, and you choose
+which servers yours talks to. Contacts and channels across servers build
+on that.
+
+### Turning it on
+
+1. Set `enabled = true` under `[federation]` in the config file. See
+   [`[federation]`](configuration.md#federation) for every key.
+2. Pass `/s2s/` through nginx. See
+   [the server-to-server address](tls-and-nginx.md#the-server-to-server-address).
+3. If the people's domain is on another machine, pass
+   `/.well-known/heimdall` on from there instead of serving a copy. See
+   [the people's domain](tls-and-nginx.md#the-peoples-domain).
+4. Restart the server. It makes its signing key the first time it starts
+   with federation on.
+5. Run `heimdall-server config check`. It shows "Federation: on", the
+   address other servers reach yours at, and the signing key.
+6. Run `heimdall-server federation ping DOMAIN` against a server you
+   know. See [checking that two servers accept each other](#checking-that-two-servers-accept-each-other).
+
+To turn it off, set `enabled = false` and restart the server. The keys
+and lists stay in the database.
+
+### What other servers learn
+
+A server yours sends a request to, or that fetches your discovery
+document, learns:
+
+- Your server's domain and the IP address its requests come from.
+- Your server's signing keys, the address in `[federation] endpoint` and
+  `[federation] contact`, which are public in the discovery document.
+- When your server sends it a request.
+
+Your server learns the same of every server that sends it a request. It
+keeps what [the database holds](#what-is-in-the-database-and-what-must-stay-secret)
+of each. Nothing said in a conversation is in any of this: what people
+say is end-to-end encrypted on their devices.
+
+### Signing keys
+
+Every request from your server to another is signed with an Ed25519 key.
+Other servers check the signature against the keys in your discovery
+document. The server makes the key the first time it starts with
+federation on and keeps it in the database. `heimdall-server config
+check` and `heimdall-server federation list` show its id and its
+fingerprint.
+
+The server replaces the key by itself every `[federation] key_days` days,
+365 to start with. To replace it yourself:
+
+```sh
+heimdall-server federation rotate-key
+```
+
+It says "Made key ID, fingerprint FINGERPRINT. It is published at once
+and signs from TIME." and "Key OLD signs until then and stays published
+until TIME, so what it signed still checks out." The new key signs two
+hours after it is made. Other servers keep your discovery document for an
+hour, so by then each of them has the new key. The old key stays
+published for `[federation] key_overlap_days` days, 7 to start with.
+
+If a key may have leaked, for example with a copy of the database, revoke
+it:
+
+```sh
+heimdall-server federation revoke-key ID
+```
+
+It says "Revoked key ID. This server signs with key NEW." The revoked key
+is listed as revoked in the discovery document for 30 days. If it was the
+key in use, a new key signs at once. The server then tells every server
+it talked to in the last 30 days to fetch the discovery document again:
+within seconds if it is running, when it starts if it is not. A server
+that misses that stops accepting the key within 24 hours. A key that is
+revoked cannot be brought back.
+
+`federation rotate-key` and `federation revoke-key` answer "Federation is
+off." when federation is off.
+
+### Which servers yours talks to
+
+With `[federation] mode = "open"`, the mode to start with, your server
+talks to every server that is not blocked. With `mode = "allowlist"` it
+talks only to the servers you allow.
+
+A server is blocked when it is in `[federation] block`, in the block
+file, or blocked from the command line. A block wins over every allow.
+Your server refuses a blocked server's requests with "this server does
+not talk to yours", before it fetches anything from it, and sends it
+nothing.
+
+- `heimdall-server federation block DOMAIN` blocks a server. It says
+  "Blocked DOMAIN. Its requests are refused and none are sent to it. A
+  running server follows within seconds."
+- `heimdall-server federation allow DOMAIN` allows a server when the mode
+  is `"allowlist"`. If the server is blocked in the config file or the
+  block file, it says so: take it out there too.
+- `heimdall-server federation unblock DOMAIN` undoes `block` or `allow`
+  for a server. It cannot undo a block in the config file or the block
+  file, and says where the block is.
+- `heimdall-server federation forget DOMAIN` deletes what is kept of a
+  server: its discovery document, when it was seen and its request
+  counts. Its place on the lists stays. The next time the two servers
+  talk, it counts as a new server.
+
+A running server follows each of these within 5 seconds, without a
+restart. Changes to `mode`, `allow` and `block` in the config file need
+a restart. The block file does not: the server reads it again within 5
+seconds of a change.
+
+`heimdall-server federation list` shows, one on each line:
+
+- Whether federation is on, and with which servers.
+- Each signing key: "signs now", "signs from TIME", "replaced",
+  "expired" or "revoked", until when it is published, when it was made
+  and its fingerprint.
+- Each server yours has talked to: allowed or blocked and where, when it
+  was first and last seen, its key ids, and this hour's requests from it,
+  to it and refused for being over the limit.
+- Each server on a list that yours has never talked to.
+
+### Checking that two servers accept each other
+
+```sh
+heimdall-server federation ping example.net
+```
+
+Your server must be running: the other server checks the request against
+your discovery document. The command sends one signed request and checks
+the answer. It says "example.net answered in N ms. It runs SERVER and
+accepted this server's key ID." When it fails, it says "The ping failed:"
+and why. [Troubleshooting](troubleshooting.md#another-server-refuses-yours)
+lists the reasons.
+
+### What the log says
+
+A request from another server that your server refuses is logged at the
+`info` level as "refused a request from another server", with the
+server's domain and the reason. The log never holds what a request
+carried.
+
 ## Limits
 
 So that one account, or a flood of connections, cannot take the server
@@ -497,6 +661,14 @@ restarts. The ones that depend on the server's size are in
 - **Reports**: 10 an hour per account.
 - **Channels**: besides `[channels] per_account`, at most 100 channels
   created in all per account, staff aside.
+- **Other servers**, with federation on: 20 signed requests a second from
+  one server, after a burst of 200, and a quarter of that during the
+  first day your server has to do with it; see
+  [`[federation.limits]`](configuration.md#federationlimits). A request is
+  at most 1 MiB. Your server fetches the discovery documents of at most 5
+  servers it has never seen a second, after a burst of 50, and fetches a
+  server's document again for a key it does not know at most once a
+  minute.
 - **Push**: a device's request for push in a conversation lasts 30 days
   unless renewed, and one account may make 600 an hour. 32 pushes at
   once, and 10 a second to one push host after a burst of 100. Push

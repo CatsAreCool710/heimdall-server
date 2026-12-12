@@ -1,0 +1,716 @@
+//! Federation: talking to the servers of other domains, so that people
+//! on different servers can be contacts and share channels. Off unless
+//! `federation.enabled` is set.
+//!
+//! This is the server's identity to other servers and the signed
+//! requests between them: its signing keys ([`keys`]), the `federation`
+//! object of its discovery document ([`Federation::info`]), signing and
+//! checking requests ([`sign`]), what is known of other servers
+//! ([`peers`]), which of them it talks to ([`policy`]), and the
+//! server-to-server API itself ([`routes`]). The rules are in
+//! `docs/federation.md` of the protocol repository.
+//!
+//! The command line changes keys and lists in the database while the
+//! server runs; [`Federation::watch`] sees that and reads them again.
+
+mod keys;
+mod peers;
+mod policy;
+mod routes;
+mod sign;
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+use std::num::NonZeroU32;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use governor::clock::{Clock, DefaultClock};
+use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
+use heimdall_proto::federation::{
+    FederationInfo, MAX_SIGNATURE_AGE, MAX_SIGNATURE_AHEAD, Ping, Pong, REVOKED_LISTED, Refusal,
+    S2S_PATH, refusal,
+};
+use http::StatusCode;
+use parking_lot::{Mutex, RwLock};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::Config;
+use crate::config::FederationSection;
+use crate::db::{Db, Traffic};
+use crate::history::now;
+
+pub use keys::{DOCUMENT_MAX_AGE, NEW_KEY_WAIT, rotate as rotate_key, signing as signing_key};
+pub use policy::read_block_file;
+pub(crate) use routes::routes;
+
+/// How long the first-day limits last for a server not talked to before,
+/// in seconds.
+const NEW_PEER_SECONDS: i64 = 86_400;
+
+/// How often the database is read for what the command line changed, at
+/// most this far apart.
+const CHECK_EVERY: Duration = Duration::from_secs(5);
+
+/// How often traffic counts are written down.
+const COUNT_EVERY: Duration = Duration::from_secs(60);
+
+/// How long a request to another server may take.
+const SEND_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// A request from another server that checked out.
+#[derive(Debug)]
+pub(crate) struct Accepted {
+    /// The domain it is from.
+    pub(crate) origin: String,
+    /// The id of the key it was signed with.
+    pub(crate) key: String,
+}
+
+/// A request from another server that is refused: the status, one of
+/// [`refusal`]'s reasons, and for a server over its limits, how many
+/// seconds until it may try again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Refused {
+    pub(crate) status: StatusCode,
+    pub(crate) reason: &'static str,
+    pub(crate) retry_after: Option<u64>,
+}
+
+/// What a server over its limits is told.
+pub(crate) const OVER_LIMIT: &str = "too many requests";
+
+impl Refused {
+    fn unsigned(reason: &'static str) -> Refused {
+        Refused {
+            status: StatusCode::UNAUTHORIZED,
+            reason,
+            retry_after: None,
+        }
+    }
+
+    fn not_federating() -> Refused {
+        Refused {
+            status: StatusCode::FORBIDDEN,
+            reason: refusal::NOT_FEDERATING,
+            retry_after: None,
+        }
+    }
+}
+
+/// Why a request to another server came to nothing.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SendError {
+    /// This server's own lists keep it from talking to that one.
+    #[error("this server does not talk to {0}")]
+    NotAllowed(String),
+    /// Nothing is known of the server, or it did not answer.
+    #[error("{domain} could not be reached: {why}")]
+    Unreachable { domain: String, why: String },
+    /// The server refused the request, and said why.
+    #[error("{domain} refused: {reason}")]
+    Refused {
+        domain: String,
+        status: u16,
+        reason: String,
+    },
+    /// The server takes no more from this one for now.
+    #[error("{domain} is taking no more requests from this server for {seconds} seconds")]
+    Busy { domain: String, seconds: u64 },
+    /// The server answered something that makes no sense.
+    #[error("{domain} gave an answer that could not be read")]
+    BadAnswer { domain: String },
+}
+
+/// Requests each server may make, in all and as a server new to this
+/// one.
+struct Limits {
+    full: DefaultKeyedRateLimiter<String>,
+    new: DefaultKeyedRateLimiter<String>,
+}
+
+impl Limits {
+    fn new(section: &FederationSection) -> Limits {
+        let quota = |per_second: u32| {
+            let per_second = NonZeroU32::new(per_second).unwrap_or(NonZeroU32::MIN);
+            // Ten seconds' worth at once.
+            Quota::per_second(per_second)
+                .allow_burst(per_second.saturating_mul(NonZeroU32::new(10).expect("not zero")))
+        };
+        let full = section.limits.requests_per_second;
+        let new = (u64::from(full) * u64::from(section.limits.new_peer_percent) / 100).max(1);
+        Limits {
+            full: RateLimiter::keyed(quota(full)),
+            new: RateLimiter::keyed(quota(u32::try_from(new).unwrap_or(full))),
+        }
+    }
+
+    /// Counts one request from `domain`. Over the limit, gives the
+    /// seconds until it may try again.
+    fn check(&self, domain: &str, new: bool) -> Result<(), u64> {
+        let limiter = if new { &self.new } else { &self.full };
+        limiter.check_key(&domain.to_string()).map_err(|not_until| {
+            not_until
+                .wait_time_from(DefaultClock::default().now())
+                .as_secs()
+                .max(1)
+        })
+    }
+}
+
+/// This server as other servers see it, and what it knows of them.
+pub struct Federation {
+    /// This server's domain.
+    domain: String,
+    section: FederationSection,
+    db: Db,
+    /// Where other servers reach this one.
+    endpoint: String,
+    /// The authorities requests to this server may be signed for: its
+    /// endpoint's and its domain.
+    names: Vec<String>,
+    keys: RwLock<keys::Keys>,
+    policy: RwLock<policy::Policy>,
+    peers: peers::Peers,
+    /// Nonces seen, by domain, and when each may be forgotten.
+    nonces: Mutex<HashMap<(String, String), i64>>,
+    limits: Limits,
+    /// Traffic not yet written down, by domain.
+    counts: Mutex<HashMap<String, Traffic>>,
+    /// The database's generation as last read
+    /// ([`Db::federation_generation`]).
+    generation: AtomicU64,
+    /// How often [`Federation::watch`] looks at the database.
+    check_every: Duration,
+}
+
+/// The host of a URL, with its port if it names one.
+fn authority(url: &str) -> Option<String> {
+    let url = url::Url::parse(url).ok()?;
+    let host = url.host_str()?.to_string();
+    Some(match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
+    })
+}
+
+/// Where other servers reach a server with this config: what
+/// `federation.endpoint` says, or `/s2s/1` on the host the apps connect
+/// to, or on the domain.
+pub fn endpoint(config: &Config) -> String {
+    if let Some(endpoint) = &config.federation.endpoint {
+        return endpoint.trim_end_matches('/').to_string();
+    }
+    let host = config
+        .websocket_url
+        .as_deref()
+        .and_then(authority)
+        .unwrap_or_else(|| config.domain.clone());
+    format!("https://{host}{S2S_PATH}")
+}
+
+impl Federation {
+    /// Reads this server's keys and lists, making its first signing key
+    /// if it has none. For a server whose config turns federation on.
+    pub async fn open(db: &Db, config: &Config) -> anyhow::Result<Arc<Federation>> {
+        let section = config.federation.clone();
+        anyhow::ensure!(section.enabled, "federation is off");
+        let endpoint = endpoint(config);
+        let mut names = vec![config.domain.clone()];
+        if let Some(authority) = authority(&endpoint)
+            && !names.contains(&authority)
+        {
+            names.insert(0, authority);
+        }
+        Ok(Arc::new(Federation {
+            domain: config.domain.clone(),
+            keys: RwLock::new(keys::load(db, &section, now()).await?),
+            policy: RwLock::new(policy::load(db, &section).await?),
+            peers: peers::Peers::new(&config.domain, db.clone(), section.test_peers.clone())?,
+            nonces: Mutex::default(),
+            limits: Limits::new(&section),
+            counts: Mutex::default(),
+            generation: AtomicU64::new(db.federation_generation().await?),
+            check_every: config.session_check.min(CHECK_EVERY),
+            db: db.clone(),
+            endpoint,
+            names,
+            section,
+        }))
+    }
+
+    /// This server's domain.
+    pub fn domain(&self) -> &str {
+        &self.domain
+    }
+
+    /// The `federation` object of this server's discovery document.
+    pub fn info(&self) -> FederationInfo {
+        let keys = self.keys.read();
+        FederationInfo {
+            endpoint: self.endpoint.clone(),
+            keys: keys.published.clone(),
+            revoked: keys.revoked.clone(),
+            quic: None,
+            contact: self.section.contact.clone(),
+            max_frame: heimdall_proto::MAX_FRAME,
+        }
+    }
+
+    /// The id of the key this server signs with now.
+    pub fn signing_key(&self) -> String {
+        self.keys.read().signer.id.clone()
+    }
+
+    /// Whether this server talks to `domain`.
+    pub fn allows(&self, domain: &str) -> bool {
+        domain != self.domain && self.policy.read().allows(domain)
+    }
+
+    /// The largest body a request from another server may have.
+    pub(crate) fn max_body(&self) -> usize {
+        heimdall_proto::MAX_FRAME
+    }
+
+    // --- requests from other servers ----------------------------------------
+
+    /// Checks a request from another server: who it says it is from,
+    /// whether this server talks to them, its signature, age, nonce and
+    /// digest, and that server's limits.
+    pub(crate) async fn accept(&self, received: &sign::Received<'_>) -> Result<Accepted, Refused> {
+        let claim = sign::claim(received).map_err(Refused::unsigned)?;
+        let origin = claim.origin.as_str();
+        // Before anything is fetched: a blocked server costs nothing.
+        if !self.allows(origin) {
+            return Err(self.refuse(origin, Refused::not_federating()));
+        }
+        let peer = match self.check(received, &claim).await {
+            Ok(peer) => peer,
+            Err(reason) => return Err(self.refuse(origin, Refused::unsigned(reason))),
+        };
+        let new = now() < peer.first_seen + NEW_PEER_SECONDS;
+        if let Err(seconds) = self.limits.check(origin, new) {
+            self.count(origin, |t| t.refused += 1);
+            return Err(Refused {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                reason: OVER_LIMIT,
+                retry_after: Some(seconds),
+            });
+        }
+        self.count(origin, |t| t.requests_in += 1);
+        Ok(Accepted {
+            origin: claim.origin,
+            key: claim.key_id,
+        })
+    }
+
+    /// Notes a refusal for the operator, who is the one to act on it.
+    fn refuse(&self, origin: &str, refused: Refused) -> Refused {
+        tracing::info!(
+            peer = origin,
+            reason = refused.reason,
+            "refused a request from another server"
+        );
+        refused
+    }
+
+    /// The signature, age, nonce and digest of a request from a server
+    /// this one talks to. Gives what is known of that server.
+    async fn check(
+        &self,
+        received: &sign::Received<'_>,
+        claim: &sign::Claim,
+    ) -> Result<Arc<peers::Peer>, &'static str> {
+        let origin = claim.origin.as_str();
+        let at = now();
+        let mut peer = self
+            .peers
+            .get(origin)
+            .await
+            .map_err(|_| refusal::UNREACHABLE)?;
+        if peer.info.key(&claim.key_id, at).is_none() {
+            // A key made since the document was fetched, perhaps.
+            peer = self.peers.again(origin).await.ok_or(refusal::UNKNOWN_KEY)?;
+        }
+        let key = peer
+            .info
+            .key(&claim.key_id, at)
+            .ok_or(refusal::UNKNOWN_KEY)?;
+        sign::verify(received, claim, &key.key, &self.names)?;
+        sign::check_age(claim.created, at)?;
+        sign::check_digest(received).await?;
+        // Last, so that only a request good in every other way uses its
+        // nonce up.
+        let forget_at = claim.created + MAX_SIGNATURE_AGE + MAX_SIGNATURE_AHEAD;
+        if self
+            .nonces
+            .lock()
+            .insert((claim.origin.clone(), claim.nonce.clone()), forget_at)
+            .is_some()
+        {
+            return Err(refusal::REPLAYED);
+        }
+        Ok(peer)
+    }
+
+    /// The sender of an accepted request said its keys changed: fetch its
+    /// discovery document again.
+    pub(crate) async fn keys_changed(&self, origin: &str) {
+        if self.peers.refetch(origin).await.is_none() {
+            tracing::info!(
+                peer = origin,
+                "a server said its keys changed, but its discovery document could not be fetched"
+            );
+        }
+    }
+
+    fn count(&self, domain: &str, add: impl FnOnce(&mut Traffic)) {
+        add(self.counts.lock().entry(domain.to_string()).or_default());
+    }
+
+    // --- requests to other servers ------------------------------------------
+
+    /// Sends a signed request to `domain`: a `POST` of `body` to `path`
+    /// under its endpoint (`/ping`). Gives the answer's body.
+    pub async fn post_bytes(
+        &self,
+        domain: &str,
+        path: &str,
+        body: Bytes,
+    ) -> Result<Bytes, SendError> {
+        self.post_signed(domain, path, body, &sign::Signing::now())
+            .await
+    }
+
+    pub(crate) async fn post_signed(
+        &self,
+        domain: &str,
+        path: &str,
+        body: Bytes,
+        how: &sign::Signing,
+    ) -> Result<Bytes, SendError> {
+        if !self.allows(domain) {
+            return Err(SendError::NotAllowed(domain.to_string()));
+        }
+        let unreachable = |why: String| SendError::Unreachable {
+            domain: domain.to_string(),
+            why,
+        };
+        let peer = self.peers.get(domain).await.map_err(unreachable)?;
+        let url = url::Url::parse(&format!(
+            "{}{path}",
+            peer.info.endpoint.trim_end_matches('/')
+        ))
+        .map_err(|_| unreachable("its endpoint is not a URL".into()))?;
+        let signer = self.keys.read().signer.clone();
+        let headers = sign::sign(&signer, &self.domain, &url, &body, how)
+            .await
+            .map_err(|e| unreachable(format!("{e:#}")))?;
+        self.count(domain, |t| t.requests_out += 1);
+        let response = self
+            .peers
+            .http(domain)
+            .post(url)
+            .headers(headers)
+            .body(body)
+            .timeout(SEND_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| {
+                unreachable(if e.is_timeout() {
+                    "it took too long to answer".into()
+                } else {
+                    "it did not answer".into()
+                })
+            })?;
+        let status = response.status();
+        let retry_after = response
+            .headers()
+            .get(http::header::RETRY_AFTER)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|h| h.parse::<u64>().ok());
+        let most = peer.info.max_frame.min(heimdall_proto::MAX_FRAME);
+        let answer = read_capped(response, most)
+            .await
+            .ok_or_else(|| SendError::BadAnswer {
+                domain: domain.to_string(),
+            })?;
+        if status.is_success() {
+            return Ok(answer);
+        }
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            return Err(SendError::Busy {
+                domain: domain.to_string(),
+                seconds: retry_after.unwrap_or(60),
+            });
+        }
+        let reason = serde_json::from_slice::<Refusal>(&answer)
+            .map(|r| r.reason)
+            // What a proxy in front of it says, or a server that is not
+            // Heimdall: only the status means anything.
+            .unwrap_or_else(|_| format!("status {}", status.as_u16()));
+        Err(SendError::Refused {
+            domain: domain.to_string(),
+            status: status.as_u16(),
+            reason: reason.chars().take(200).collect(),
+        })
+    }
+
+    /// Sends `body` as JSON to `path` at `domain` and reads the answer as
+    /// JSON.
+    pub async fn post<B: Serialize, R: DeserializeOwned>(
+        &self,
+        domain: &str,
+        path: &str,
+        body: &B,
+    ) -> Result<R, SendError> {
+        let bad = || SendError::BadAnswer {
+            domain: domain.to_string(),
+        };
+        let body = serde_json::to_vec(body).map_err(|_| bad())?;
+        let answer = self.post_bytes(domain, path, body.into()).await?;
+        serde_json::from_slice(&answer).map_err(|_| bad())
+    }
+
+    /// Proves that this server and `domain` accept each other's
+    /// signatures. Gives the answer and how long it took.
+    pub async fn ping(&self, domain: &str) -> Result<(Pong, Duration), SendError> {
+        let nonce = rand::random::<[u8; 16]>().to_vec();
+        let started = Instant::now();
+        let ping = Ping {
+            nonce: nonce.clone(),
+        };
+        let pong: Pong = self.post(domain, "/ping", &ping).await?;
+        if pong.nonce != nonce || pong.domain != domain || pong.key != self.signing_key() {
+            return Err(SendError::BadAnswer {
+                domain: domain.to_string(),
+            });
+        }
+        Ok((pong, started.elapsed()))
+    }
+
+    /// Waits until the server running on this machine, listening on
+    /// `bind`, publishes the key this process signs with: the command
+    /// line reads a new key from the database a few seconds before the
+    /// running server does, and a request signed with a key the
+    /// discovery document does not list yet is refused. An error says
+    /// what is wrong.
+    pub async fn wait_until_published(
+        &self,
+        bind: std::net::SocketAddr,
+        wait: Duration,
+    ) -> Result<(), String> {
+        let mut local = bind;
+        if local.ip().is_unspecified() {
+            local.set_ip(match local {
+                std::net::SocketAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
+                std::net::SocketAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+            });
+        }
+        let http = peers::client(true).map_err(|e| format!("{e:#}"))?;
+        let key = self.signing_key();
+        let started = Instant::now();
+        loop {
+            let response = http
+                .get(format!("http://{local}/.well-known/heimdall"))
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+                .map_err(|_| {
+                    format!(
+                        "the server is not running: nothing answers on {local}. Other servers check this one's requests against its discovery document, so it must be running"
+                    )
+                })?;
+            let published = read_capped(response, 1 << 20)
+                .await
+                .and_then(|body| serde_json::from_slice::<serde_json::Value>(&body).ok())
+                .and_then(|document| {
+                    serde_json::from_value::<Option<FederationInfo>>(document["federation"].clone())
+                        .ok()?
+                });
+            match published {
+                None => {
+                    return Err(
+                        "the running server has federation off; restart it to turn it on".into(),
+                    );
+                }
+                Some(info) if info.keys.iter().any(|k| k.id == key) => return Ok(()),
+                Some(_) if started.elapsed() >= wait => {
+                    return Err(format!(
+                        "the running server does not publish this server's signing key {key}"
+                    ));
+                }
+                Some(_) => tokio::time::sleep(Duration::from_millis(500)).await,
+            }
+        }
+    }
+
+    /// Tells every server talked to in the last 30 days that this
+    /// server's keys changed, so they fetch its discovery document
+    /// again: after a key is revoked. Gives each server and how it went.
+    pub(crate) async fn announce_keys(
+        &self,
+    ) -> anyhow::Result<Vec<(String, Result<(), SendError>)>> {
+        let peers = self
+            .db
+            .federation_peers_since(now() - REVOKED_LISTED)
+            .await?;
+        let mut told = Vec::new();
+        for domain in peers {
+            if !self.allows(&domain) {
+                continue;
+            }
+            let result = self
+                .post_bytes(&domain, "/keys-changed", Bytes::new())
+                .await
+                .map(|_| ());
+            told.push((domain, result));
+        }
+        Ok(told)
+    }
+
+    /// [`Federation::announce_keys`], with how it went in the log.
+    async fn announce_keys_logged(&self) {
+        match self.announce_keys().await {
+            Ok(told) => {
+                for (domain, result) in told {
+                    match result {
+                        Ok(()) => {
+                            tracing::info!(peer = %domain, "told a server that this one's keys changed")
+                        }
+                        Err(e) => tracing::warn!(
+                            peer = %domain,
+                            "could not tell a server that this one's keys changed; it finds out within a day: {e}"
+                        ),
+                    }
+                }
+            }
+            Err(e) => tracing::error!("telling other servers that the keys changed: {e:#}"),
+        }
+    }
+
+    // --- keeping up -----------------------------------------------------------
+
+    /// Reads the keys and lists again.
+    pub async fn reload(&self) -> anyhow::Result<()> {
+        let keys = keys::load(&self.db, &self.section, now()).await?;
+        let policy = policy::load(&self.db, &self.section).await?;
+        *self.keys.write() = keys;
+        *self.policy.write() = policy;
+        // `federation forget` took a server's cached document away.
+        self.peers.clear();
+        Ok(())
+    }
+
+    /// Replaces the signing key when it is old enough, and drops keys
+    /// long gone. True if a new key signs now.
+    pub(crate) async fn rotate_if_due(&self) -> anyhow::Result<bool> {
+        let at = now();
+        keys::sweep(&self.db, at).await?;
+        let made = self.keys.read().newest_made;
+        if !keys::due(&self.section, made, at) {
+            return Ok(false);
+        }
+        let (key, _) = keys::rotate(&self.db, &self.section, at).await?;
+        tracing::info!(
+            key = %key.id,
+            "federation has a new signing key; the old one signs for two hours more and stays published for the overlap"
+        );
+        Ok(true)
+    }
+
+    /// Writes down the traffic counted since last time.
+    pub async fn flush_counts(&self) {
+        let counts = std::mem::take(&mut *self.counts.lock());
+        let at = now();
+        for (domain, traffic) in counts {
+            if let Err(e) = self
+                .db
+                .federation_count(&domain, at / 3600, traffic, at)
+                .await
+            {
+                tracing::warn!("counting traffic with another server: {e:#}");
+            }
+        }
+    }
+
+    /// Runs beside the server: reads the keys and lists again when the
+    /// command line or the block file changed them, replaces the signing
+    /// key when it is due, writes traffic counts down and forgets nonces
+    /// too old to be replayed.
+    pub(crate) async fn watch(self: Arc<Self>) {
+        let mut tick = tokio::time::interval(self.check_every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut counted = Instant::now();
+        let mut hourly = None::<Instant>;
+        loop {
+            tick.tick().await;
+            let generation = match self.db.federation_generation().await {
+                Ok(generation) => generation,
+                Err(e) => {
+                    tracing::warn!("reading federation's settings: {e:#}");
+                    continue;
+                }
+            };
+            let mut changed = self.generation.swap(generation, Ordering::SeqCst) != generation;
+            changed |= policy::file_changed(&self.section) != self.policy.read().file_changed;
+            // Once an hour, and at the start.
+            if hourly.is_none_or(|at| at.elapsed() >= Duration::from_secs(3600)) {
+                hourly = Some(Instant::now());
+                if let Err(e) = self.rotate_if_due().await {
+                    tracing::error!("replacing federation's signing key: {e:#}");
+                }
+                // A key that ran out since is no longer published.
+                changed = true;
+                self.peers.tidy();
+                self.limits.full.retain_recent();
+                self.limits.new.retain_recent();
+            }
+            if changed {
+                if let Err(e) = self.reload().await {
+                    tracing::error!("reading federation's keys and lists again: {e:#}");
+                }
+            } else {
+                // A key that replaced another starts to sign some time
+                // after it was made.
+                match keys::load(&self.db, &self.section, now()).await {
+                    Ok(keys) => *self.keys.write() = keys,
+                    Err(e) => tracing::error!("reading federation's keys again: {e:#}"),
+                }
+            }
+            // A key was revoked: the discovery document says so now, and
+            // the servers that may hold the old one are told to look.
+            match self.db.take_federation_announce().await {
+                Ok(true) => {
+                    let federation = self.clone();
+                    tokio::spawn(async move { federation.announce_keys_logged().await });
+                }
+                Ok(false) => {}
+                Err(e) => tracing::warn!("reading federation's settings: {e:#}"),
+            }
+            let at = now();
+            self.nonces.lock().retain(|_, forget_at| at < *forget_at);
+            if counted.elapsed() >= COUNT_EVERY {
+                counted = Instant::now();
+                self.flush_counts().await;
+            }
+        }
+    }
+}
+
+/// Reads a response's body, up to `max` bytes; none if it is longer or
+/// breaks off.
+async fn read_capped(mut response: reqwest::Response, max: usize) -> Option<Bytes> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if body.len() + chunk.len() > max {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Some(body.into())
+}

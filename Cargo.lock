@@ -2191,6 +2191,10 @@ dependencies = [
  "heimdall-opaque",
  "heimdall-proto",
  "hex",
+ "http",
+ "http-body-util",
+ "httpsig",
+ "httpsig-hyper",
  "ipnet",
  "parking_lot",
  "quinn",
@@ -2475,6 +2479,50 @@ name = "httpdate"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
+
+[[package]]
+name = "httpsig"
+version = "0.0.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "016c8e5c8112b30d3d344656854fd8b0fd9e78f1fae3cf7701b96cd9c9bb66dd"
+dependencies = [
+ "base64 0.23.1",
+ "ecdsa 0.17.1",
+ "ed25519-compact",
+ "hmac 0.13.0",
+ "indexmap 2.14.2",
+ "p256 0.14.0",
+ "p384 0.14.0",
+ "pkcs8 0.11.0",
+ "rand 0.10.5",
+ "rustc-hash",
+ "sec1 0.8.1",
+ "sfv",
+ "sha2 0.11.3",
+ "spki 0.8.1",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "httpsig-hyper"
+version = "0.0.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5362935f4569ec05a9192324e9e9bca17a2ea7400f6ef9bb99186f7cd6611f87"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "http",
+ "http-body",
+ "http-body-util",
+ "httpsig",
+ "indexmap 2.14.2",
+ "sfv",
+ "sha2 0.11.3",
+ "subtle",
+ "thiserror 2.0.21",
+ "tracing",
+]
 
 [[package]]
 name = "hybrid-array"
@@ -5127,6 +5175,17 @@ dependencies = [
  "sha2 0.11.3",
  "thiserror 2.0.21",
  "zeroize",
+]
+
+[[package]]
+name = "sfv"
+version = "0.16.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ad2f82c45c83ee1bf0628f2d677a4fd6b08d755c25fad27a9f5600fb2e470b2"
+dependencies = [
+ "base64 0.23.1",
+ "indexmap 2.14.2",
+ "ref-cast",
 ]
 
 [[package]]

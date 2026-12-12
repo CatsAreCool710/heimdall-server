@@ -31,7 +31,7 @@ before relying on it.
   and cannot see, and what is on its disk.
 - [Operating a server](operating.md): every command, logs, crashes,
   restarts, backups, upgrading, stored history, announcements, channels,
-  limits and what a server needs.
+  federation with other servers, limits and what a server needs.
 - [Troubleshooting](troubleshooting.md): when the server will not start,
   the apps cannot reach it, logging in fails, and how to report a problem.
 
