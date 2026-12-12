@@ -110,7 +110,8 @@ SystemCallErrorNumber=EPERM
 # Limits: one open file per connection, so allow plenty; cap memory and
 # tasks so a flood cannot take the machine down with it. For a large
 # server, raise these with "systemctl edit heimdall" together with the
-# [limits] section of the config: see "Large servers" in the README.
+# [limits] section of the config: see "Large servers", under "What a
+# server needs", in docs/operating.md.
 LimitNOFILE=65536
 TasksMax=512
 MemoryMax=1G
