@@ -105,7 +105,22 @@ impl Db {
             .bind(before)
             .execute(&self.pool)
             .await?;
-        sqlx::query("DELETE FROM remote_members WHERE seen_at < ?")
+        // An account whose history setting a room still goes by keeps
+        // its number: forgotten, it would get another when it is back,
+        // and the setting left under the old one would hold the room
+        // to it for good, with nobody able to change it. Dropping the
+        // setting instead would keep the room's history longer than
+        // that person chose.
+        let forgotten = "seen_at < ?1
+             AND NOT EXISTS (SELECT 1 FROM room_retention WHERE user_id = -remote_members.id)";
+        sqlx::query(&format!(
+            "DELETE FROM channel_members WHERE user_id < 0 AND -user_id IN
+             (SELECT id FROM remote_members WHERE {forgotten})"
+        ))
+        .bind(before)
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(&format!("DELETE FROM remote_members WHERE {forgotten}"))
             .bind(before)
             .execute(&self.pool)
             .await?;

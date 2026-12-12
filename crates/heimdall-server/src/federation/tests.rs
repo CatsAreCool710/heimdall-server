@@ -3252,3 +3252,49 @@ async fn a_hubs_number_that_comes_round_keeps_the_new_item_and_spares_the_old() 
         second.map(|turn| turn.seq)
     );
 }
+
+#[tokio::test]
+async fn an_account_whose_history_setting_a_room_goes_by_is_not_forgotten() {
+    let db = Db::open_in_memory().await.unwrap();
+    let kim = heimdall_proto::address_key("Kim", NET);
+    let ana = heimdall_proto::address_key("Ana", NET);
+    let long_ago = 1_000;
+    let kim_id = db
+        .remote_member(&kim, long_ago, || true)
+        .await
+        .unwrap()
+        .unwrap();
+    let ana_id = db
+        .remote_member(&ana, long_ago, || true)
+        .await
+        .unwrap()
+        .unwrap();
+    // Kim chose how long a conversation is kept; Ana only opened a
+    // channel.
+    let short = heimdall_proto::Retention {
+        text_days: 1,
+        ..heimdall_proto::Retention::default()
+    };
+    db.set_room_retention("room", -kim_id, short).await.unwrap();
+    db.note_member("channel", -ana_id).await.unwrap();
+    db.tidy_followers(long_ago + 1).await.unwrap();
+    // Ana is forgotten, with her place among the channel's members.
+    assert_eq!(db.remote_member(&ana, 0, || false).await.unwrap(), None);
+    assert_eq!(
+        db.member_status("channel", -ana_id).await.unwrap(),
+        (0, false)
+    );
+    // Kim keeps her number, so the setting is still hers to change, and
+    // the room still goes by it.
+    assert_eq!(
+        db.remote_member(&kim, 0, || false).await.unwrap(),
+        Some(kim_id)
+    );
+    assert_eq!(
+        db.room_retention("room")
+            .await
+            .unwrap()
+            .map(|r| r.text_days),
+        Some(1)
+    );
+}
