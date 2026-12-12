@@ -527,20 +527,57 @@ The server knows public channels by name. An invite-only channel has no
 name on the server, only a room id, unless its owner puts it on
 [the public list](#the-public-list).
 
-A channel's address is its name with `#` in front and the server after
-it: `#General@example.org`. A person's address has no `#`:
-`kim@example.org`. Where a command takes a public channel as NAME, you
-can type any of these:
+A channel is on this server only, or open to other servers.
+
+- A channel on this server only is written with `&` in front and no
+  server after it: `&General`. Other servers are told nothing of it. A
+  lookup from another server, that server's copy of the public list and
+  a request to join from one of its accounts are answered exactly as
+  for a name that no channel has. An account of another server that
+  tries to open it is answered "You do not have access to that
+  conversation.", as for a room it has no key to. Nothing about the
+  channel crosses a link to another server.
+- A channel that is open to other servers is written with `#` in front
+  and the server after it: `#General@example.org`. Accounts of the
+  servers yours talks to can find it and join it.
+
+New channels are on this server only. That is the default, and it holds
+for public and for invite-only channels. The person who creates a
+channel can open it to other servers as they create it, and one of the
+channel's Owners can open it later, from an app. Opening a channel moves
+it to a new room and changes its address from `&General` to
+`#General@example.org`. Links to it that were made before stop working.
+There is no command for opening a channel on the server, and nothing
+makes an open channel local again.
+
+A server with federation off has no channels that are open to other
+servers. A request to create one, or to open one, is refused: "This
+server does not talk to other servers, so its channels live on it
+only."
+
+A server has one public channel of a name. `&General` and
+`#General@example.org` cannot both exist, however the name is
+capitalized, and neither can exist beside an invite-only channel that
+is on the public list as General.
+
+A person's address has no sign in front: `kim@example.org`. Where a
+command takes a public channel as NAME, you can type any of these, for
+a channel of either kind:
 
 - The bare name: `General`.
-- The name with `#` in front: `'#General'`.
+- The name with `&` or `#` in front: `'&General'`, `'#General'`.
 - The whole address: `'#General@example.org'`. The domain must be your
   server's own. For another server's the command says
   "#General@example.net is on another server. This command is for the
   channels of example.org."
 
-Most shells read `#` as the start of a comment. Put a name or address
-that starts with `#` in quotes, as above, or type the bare name.
+`&General@example.org` is refused: "A channel written with & is on one
+server only, and has no server in its address. Type &General, or
+#General@example.org for a channel that other servers can reach."
+
+Most shells read `#` as the start of a comment and `&` as the end of a
+command. Put a name or address that starts with either in quotes, as
+above, or type the bare name.
 
 `General@example.org` without the `#` is refused, because that is how a
 person's address is written: "A channel's address starts with #. If you
@@ -551,19 +588,21 @@ account, a whole address may have `@` in front, as in
 looks like kim@example.org."
 
 - `channel list`: lists the public channels' addresses, one on each
-  line. An invite-only channel that is on the public list has a line
-  too, such as "#Choir@example.org: invite only, on the public list. For
-  the choir". The last line counts the rest: "N invite-only, not
-  listed." With none, "No channels yet."
+  line: `&General` for a channel on this server only,
+  `#General@example.org` for one that is open to other servers. An
+  invite-only channel that is on the public list has a line too, such
+  as "&Choir: invite only, on the public list. For the choir". The last
+  line counts the rest: "N invite-only, not listed." With none, "No
+  channels yet."
 - `channel list --rooms`: lists every channel on one line each, with its
   room id, its owners, how many members it has and, if it is suspended,
   "suspended". A public channel starts with its address, such as
-  "#General@example.org: room ROOM, owned by kim@example.org, 12
-  members". An invite-only
-  channel starts with "Invite-only: room ROOM", or, when it is on the
-  public list, with "Invite-only, on the public list as
-  #Choir@example.org: room ROOM". Members are the accounts
-  that opened the channel in the last 30 days.
+  "&General: room ROOM, owned by kim@example.org, 12 members". An
+  invite-only channel starts with "Invite-only, this server only: room
+  ROOM" or, when it is open to other servers, "Invite-only: room ROOM".
+  When it is on the public list it starts with "Invite-only, on the
+  public list as &Choir: room ROOM". Members are the accounts that
+  opened the channel in the last 30 days.
 - `channel delete NAME`: takes a public channel out of the directory,
   deletes its conversation, stored history and members, and forgets the
   rooms it moved away from. Those in it are removed from the conversation;

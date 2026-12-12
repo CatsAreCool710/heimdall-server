@@ -181,12 +181,14 @@ impl Db {
         )
     }
 
-    /// Whether the operator takes people from `domain` in the channel of
-    /// `room`: it is on the channel's list, or the channel has none.
+    /// Whether the channel of `room` takes people from `domain`, another
+    /// server: other servers can reach it, and `domain` is on the
+    /// operator's list for it, or it has none.
     pub async fn channel_takes(&self, room: &str, domain: &str) -> anyhow::Result<bool> {
         Ok(sqlx::query_scalar(
-            "SELECT NOT EXISTS (SELECT 1 FROM channel_servers WHERE room = ?1)
-                 OR EXISTS (SELECT 1 FROM channel_servers WHERE room = ?1 AND domain = ?2)",
+            "SELECT NOT EXISTS (SELECT 1 FROM channels WHERE room_id = ?1 AND local != 0)
+                AND (NOT EXISTS (SELECT 1 FROM channel_servers WHERE room = ?1)
+                     OR EXISTS (SELECT 1 FROM channel_servers WHERE room = ?1 AND domain = ?2))",
         )
         .bind(room)
         .bind(domain.trim().to_ascii_lowercase())

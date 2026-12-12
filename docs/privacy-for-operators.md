@@ -23,6 +23,15 @@ intends, not as a guarantee.
   only and does not log it, and uses it to pass conversations on and to
   keep banned people out of channels.
 - **Public channels**: their names, rules and staff, and who is in them.
+- **Whether each channel is on this server only or open to other
+  servers.** New channels are on this server only. Other servers are
+  told nothing of such a channel: not its name, not that it exists, and
+  nothing that happens in it. One limit: the room of a public channel
+  comes from its name, so another server that guesses the name of a
+  public channel on this server only, and runs changed software, can
+  learn from the refusal that a channel of that name exists. It learns
+  nothing else, and it cannot do this for an invite-only channel, whose
+  room comes from a random key.
 - **Invite-only channels**: that they exist, their staff, rules and bans,
   and who is in them while connected, but not their names.
 - **Invite-only channels on the public list**: an owner can put an

@@ -1071,7 +1071,13 @@ async fn lookups_from_another_server_are_bounded() {
 async fn public_channels_are_found_on_another_server() {
     let (org, net) = two(|_, _| {}).await;
     net.db
-        .create_channel("Book Club", NET, None, None)
+        .create_channel(
+            "Book Club",
+            NET,
+            None,
+            None,
+            heimdall_proto::Reach::Federated,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -1083,7 +1089,7 @@ async fn public_channels_are_found_on_another_server() {
     assert_eq!(fed.find_channel("Nothing", NET).await, Ok(None));
     // Used again for a while, like an account.
     net.db
-        .create_channel("Nothing", NET, None, None)
+        .create_channel("Nothing", NET, None, None, heimdall_proto::Reach::Federated)
         .await
         .unwrap()
         .unwrap();
@@ -1092,11 +1098,17 @@ async fn public_channels_are_found_on_another_server() {
     // A channel whose operator takes people only from other servers
     // than the asking one is answered as no channel.
     net.db
-        .create_channel("Staff Room", NET, None, None)
+        .create_channel(
+            "Staff Room",
+            NET,
+            None,
+            None,
+            heimdall_proto::Reach::Federated,
+        )
         .await
         .unwrap()
         .unwrap();
-    let room = heimdall_proto::channel_room_id("Staff Room", NET);
+    let room = heimdall_proto::channel_room_id("Staff Room", NET, heimdall_proto::Reach::Federated);
     assert!(
         net.db
             .allow_channel_server(&room, "Example.EDU.heimdall.test")
@@ -1111,11 +1123,11 @@ async fn public_channels_are_found_on_another_server() {
     // On the list, it is found. Each name is asked once here, as
     // answers are kept for a while.
     net.db
-        .create_channel("Garden", NET, None, None)
+        .create_channel("Garden", NET, None, None, heimdall_proto::Reach::Federated)
         .await
         .unwrap()
         .unwrap();
-    let garden = heimdall_proto::channel_room_id("Garden", NET);
+    let garden = heimdall_proto::channel_room_id("Garden", NET, heimdall_proto::Reach::Federated);
     assert!(net.db.allow_channel_server(&garden, ORG).await.unwrap());
     assert!(!net.db.allow_channel_server(&garden, ORG).await.unwrap());
     assert_eq!(

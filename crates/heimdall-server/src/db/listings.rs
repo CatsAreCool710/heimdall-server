@@ -8,6 +8,7 @@ use heimdall_proto::{
 use sqlx::Row;
 
 use super::Db;
+use heimdall_proto::Reach;
 use heimdall_proto::moderation::ChannelState;
 
 /// A channel on the public list, with what the server holds of its
@@ -17,6 +18,8 @@ pub struct Listed {
     pub name: String,
     pub description: Option<String>,
     pub invite_only: bool,
+    /// It lives on this server only.
+    pub local: bool,
     pub state: Option<ChannelState>,
 }
 
@@ -55,7 +58,7 @@ impl Db {
     ) -> anyhow::Result<Option<(String, String)>> {
         Ok(
             sqlx::query_as("SELECT room, name FROM channel_listings WHERE name_room = ?")
-                .bind(heimdall_proto::channel_room_id(name, domain))
+                .bind(heimdall_proto::channel_room_id(name, domain, Reach::Local))
                 .fetch_optional(&self.pool)
                 .await?,
         )
@@ -77,7 +80,10 @@ impl Db {
             Ok(name) => name,
             Err(e) => return Ok(Err(format!("Invalid channel name: {e}."))),
         };
-        let name_room = heimdall_proto::channel_room_id(&name, domain);
+        // A name on the list is kept by the room it gives a channel
+        // that lives on this server only, whatever the reach of the
+        // channel that is listed.
+        let [name_room, open_room] = super::name_rooms(&name, domain);
         let mut tx = self.begin_write().await?;
         let invite_only: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM channels WHERE room_id = ? AND name IS NULL)",
@@ -98,11 +104,12 @@ impl Db {
         }
         // A public channel of the name, or another channel listed by it.
         let taken: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM channels WHERE room_id = ?1)
+            "SELECT EXISTS (SELECT 1 FROM channels WHERE room_id IN (?1, ?3))
                  OR EXISTS (SELECT 1 FROM channel_listings WHERE name_room = ?1 AND room != ?2)",
         )
         .bind(&name_room)
         .bind(room)
+        .bind(&open_room)
         .fetch_one(&mut *tx)
         .await?;
         if taken {
@@ -162,10 +169,10 @@ impl Db {
     /// invite-only channel that is not suspended, by name.
     pub async fn public_list(&self) -> anyhow::Result<Vec<Listed>> {
         let rows = sqlx::query(
-            "SELECT room_id AS room, name, NULL AS description, 0 AS invite_only, state
+            "SELECT room_id AS room, name, NULL AS description, 0 AS invite_only, state, local
                FROM channels WHERE name IS NOT NULL AND suspended_at = 0
              UNION ALL
-             SELECT l.room, l.name, l.description, 1, c.state
+             SELECT l.room, l.name, l.description, 1, c.state, c.local
                FROM channel_listings l JOIN channels c ON c.room_id = l.room
               WHERE c.suspended_at = 0
              ORDER BY 2 COLLATE NOCASE, 2",
@@ -179,6 +186,7 @@ impl Db {
                 name: row.get("name"),
                 description: row.get("description"),
                 invite_only: row.get::<i64, _>("invite_only") != 0,
+                local: row.get::<i64, _>("local") != 0,
                 // One kept in a form this version does not read counts
                 // as having no rules, as when the channel is opened.
                 state: row
@@ -336,7 +344,7 @@ mod tests {
     #[tokio::test]
     async fn a_listed_name_is_one_name_however_it_is_written() {
         let db = with_private("den").await;
-        db.create_channel("Lobby", ORG, None, None)
+        db.create_channel("Lobby", ORG, None, None, heimdall_proto::Reach::Local)
             .await
             .unwrap()
             .unwrap();
@@ -360,7 +368,9 @@ mod tests {
             Err(NAME_LISTED.into())
         );
         assert_eq!(
-            db.create_channel("general", ORG, None, None).await.unwrap(),
+            db.create_channel("general", ORG, None, None, heimdall_proto::Reach::Local)
+                .await
+                .unwrap(),
             Ok(None)
         );
         sqlx::query("INSERT INTO channels (name, room_id) VALUES (NULL, 'cave')")
@@ -383,7 +393,7 @@ mod tests {
         assert_eq!(db.listed_room("General", ORG).await.unwrap(), None);
         // Only an invite-only channel is listed this way, and no name
         // the operator blocked.
-        let lobby = heimdall_proto::channel_room_id("Lobby", ORG);
+        let lobby = heimdall_proto::channel_room_id("Lobby", ORG, heimdall_proto::Reach::Local);
         assert!(
             db.list_channel(&lobby, "Other", ORG, None, "kim@example.org")
                 .await

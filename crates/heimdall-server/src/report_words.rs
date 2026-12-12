@@ -63,9 +63,9 @@ pub fn is_about(about: &str, wanted: &str, domain: &str) -> bool {
     }
     // A channel, as `#Name@domain`, `#Name` or its bare name.
     if let Some((name, on)) = heimdall_proto::split_channel(about) {
-        return heimdall_proto::typed_channel(wanted).is_ok_and(|(typed, typed_on)| {
-            heimdall_proto::channel_key(typed) == heimdall_proto::channel_key(name)
-                && typed_on.unwrap_or(domain).eq_ignore_ascii_case(on)
+        return heimdall_proto::typed_channel(wanted).is_ok_and(|typed| {
+            heimdall_proto::channel_key(typed.name) == heimdall_proto::channel_key(name)
+                && typed.domain.unwrap_or(domain).eq_ignore_ascii_case(on)
         });
     }
     // A person, with or without `@` in front.

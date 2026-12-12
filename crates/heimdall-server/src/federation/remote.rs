@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use heimdall_proto::Reach;
 use heimdall_proto::federation::{
     AskAnswer, AskQuery, ChannelAnswer, ChannelListAnswer, ChannelListQuery, ChannelQuery,
     DirectoryAnswer, DirectoryQuery, MAX_DIRECTORY_BATCH, Note, RemoteAccount,
@@ -406,7 +407,8 @@ impl Federation {
         if name.trim().is_empty() || name.len() > MAX_ASKED_NAME {
             return Ok(None);
         }
-        let room = heimdall_proto::channel_room_id(name, domain);
+        // Another server's channel is one that other servers can reach.
+        let room = heimdall_proto::channel_room_id(name, domain, Reach::Federated);
         let key = (domain.to_string(), room.clone());
         if let Some((asked, found)) = self.lookups.channels.lock().get(&key)
             && now() < *asked + LOOKUP_FRESH
@@ -423,7 +425,7 @@ impl Federation {
         // The channel asked about, however it is spelled, or nothing.
         if let Some(found) = &answer.name
             && (found.len() > MAX_ASKED_NAME
-                || heimdall_proto::channel_room_id(found, domain) != room)
+                || heimdall_proto::channel_room_id(found, domain, Reach::Federated) != room)
         {
             tracing::warn!(peer = domain, "an answer about another channel than asked");
             return Err(LookupProblem::Unreachable);

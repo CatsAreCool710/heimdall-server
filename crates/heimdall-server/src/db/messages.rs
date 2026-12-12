@@ -877,12 +877,19 @@ mod tests {
     async fn deleting_a_channel_deletes_its_history() {
         let db = Db::open_in_memory().await.unwrap();
         let kim = db.create_user("kim", "password1").await.unwrap().id;
-        db.create_channel("news", "example.org", None, None)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let room = heimdall_proto::channel_room_id("news", "example.org");
+        db.create_channel(
+            "news",
+            "example.org",
+            None,
+            None,
+            heimdall_proto::Reach::Local,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        let room =
+            heimdall_proto::channel_room_id("news", "example.org", heimdall_proto::Reach::Local);
         db.store_text(&room, None, 1, b"sealed").await.unwrap();
         db.set_room_retention(&room, kim, keep(1, 1, 1, 1))
             .await

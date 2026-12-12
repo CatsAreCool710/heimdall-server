@@ -436,10 +436,14 @@ async fn channel_named(
     room: &str,
     domain: &str,
 ) -> anyhow::Result<Option<(String, String)>> {
-    Ok(db.channel_by_room(room).await?.map(|(name, _)| match name {
-        Some(name) => (name.clone(), heimdall_proto::channel_address(&name, domain)),
-        None => ("That invite-only channel".to_string(), room.to_string()),
-    }))
+    Ok(match db.channel_by_room(room).await? {
+        Some((Some(name), _)) => {
+            let address = db.shown_address(room, &name, domain).await?;
+            Some((name, address))
+        }
+        Some((None, _)) => Some(("That invite-only channel".to_string(), room.to_string())),
+        None => None,
+    })
 }
 
 /// Whom the staff keep out of a channel, for putting them out of its
@@ -646,7 +650,7 @@ async fn invite_only(db: &Db, room: &str, domain: &str) -> anyhow::Result<Result
         None => Err("That channel no longer exists.".into()),
         Some((Some(name), _)) => Err(format!(
             "{} is a public channel: anyone can join it, and it has no invite links.",
-            heimdall_proto::channel_address(&name, domain)
+            db.shown_address(room, &name, domain).await?
         )),
         Some((None, _)) => Ok(room.to_string()),
     })
@@ -709,8 +713,9 @@ pub async fn unlist_channel(
     let Some(listing) = db.listing(room).await? else {
         return Ok(Err("That channel is not on the public list.".into()));
     };
+    // Read before it is unlisted: the listing does not outlive it.
+    let name = db.shown_address(room, &listing.name, by.domain).await?;
     db.unlist_channel(room).await?;
-    let name = heimdall_proto::channel_address(&listing.name, by.domain);
     db.audit(&by.name(), did::UNLISTED, room, None, &name)
         .await?;
     Ok(Ok(format!(

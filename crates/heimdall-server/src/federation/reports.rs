@@ -268,9 +268,15 @@ pub(crate) async fn report(
             .is_some(),
         ReportAbout::Channel { address } if ours(address) => {
             let name = heimdall_proto::split_channel(address).map_or("", |(name, _)| name);
+            // One that other servers can reach: a channel that lives
+            // on this server only is, to another, not there.
             state
                 .db
-                .find_channel(name, &state.config.domain)
+                .find_channel(
+                    name,
+                    &state.config.domain,
+                    Some(heimdall_proto::Reach::Federated),
+                )
                 .await
                 .map_err(failed)?
                 .is_some()

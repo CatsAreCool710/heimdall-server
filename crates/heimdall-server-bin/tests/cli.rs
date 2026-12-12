@@ -133,10 +133,16 @@ fn admin_commands() {
         )
         .await
         .unwrap();
-        db.create_channel("Hiking", &file.server.domain, None, None)
-            .await
-            .unwrap()
-            .unwrap();
+        db.create_channel(
+            "Hiking",
+            &file.server.domain,
+            None,
+            None,
+            heimdall_proto::Reach::Federated,
+        )
+        .await
+        .unwrap()
+        .unwrap();
     });
     // A channel is named by its name, with # in front, or by its whole
     // address.
@@ -252,7 +258,11 @@ fn admin_commands() {
     assert!(done.contains("within 30 seconds"), "{done}");
     assert!(fails(&config, &["channel", "suspend", "Hiking"]).contains("already suspended"));
     let rooms = ok(&config, &["channel", "list", "--rooms"], None);
-    let room = heimdall_proto::channel_room_id("Hiking", &file.server.domain);
+    let room = heimdall_proto::channel_room_id(
+        "Hiking",
+        &file.server.domain,
+        heimdall_proto::Reach::Federated,
+    );
     assert_eq!(
         rooms.trim(),
         format!("{whole}: room {room}, 0 members, suspended")
@@ -323,7 +333,7 @@ fn admin_commands() {
         };
         let state = heimdall_proto::moderation::ChannelState::default();
         assert_eq!(
-            db.create_private_channel(&den, &state, maker)
+            db.create_private_channel(&den, &state, maker, heimdall_proto::Reach::Federated)
                 .await
                 .unwrap(),
             Ok(true)
@@ -959,6 +969,76 @@ fn accounts_are_warned_suspended_and_kept_out_from_the_command_line() {
     ] {
         assert!(record.contains(line), "{line}: {record}");
     }
+}
+
+/// A channel on this server only is shown with `&` in front and no
+/// server after it, and takes nobody from another server.
+#[test]
+fn channels_on_this_server_only_from_the_command_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("heimdall.toml");
+    ok(
+        &config,
+        &["config", "init", "--domain", "example.org"],
+        None,
+    );
+    let file = heimdall_server::config::FileConfig::load(&config).unwrap();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let db = heimdall_server::db::Db::open_with_backup(
+            &file.database.path,
+            heimdall_server::db::DATABASE_CONNECTIONS,
+            false,
+        )
+        .await
+        .unwrap();
+        for (name, reach) in [
+            ("Camping", heimdall_proto::Reach::Local),
+            ("Hiking", heimdall_proto::Reach::Federated),
+        ] {
+            db.create_channel(name, "example.org", None, None, reach)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    });
+    assert_eq!(
+        ok(&config, &["channel", "list"], None).trim(),
+        "&Camping\n#Hiking@example.org"
+    );
+    let rooms = ok(&config, &["channel", "list", "--rooms"], None);
+    assert!(rooms.contains("&Camping: room "), "{rooms}");
+    assert!(rooms.contains("#Hiking@example.org: room "), "{rooms}");
+    // Named with either sign or none: a server has one of a name.
+    let only = "Camping is on this server only: it takes nobody from another server. One of its owners opens it to other servers from an app.";
+    for typed in ["Camping", "&camping", "#camping", "#Camping@example.org"] {
+        assert_eq!(
+            ok(&config, &["channel", "servers", typed], None).trim(),
+            only,
+            "{typed}"
+        );
+    }
+    assert!(
+        fails(
+            &config,
+            &["channel", "allow-server", "Camping", "example.net"]
+        )
+        .contains(only)
+    );
+    assert!(
+        fails(&config, &["channel", "servers", "&Camping@example.org"])
+            .contains("A channel written with & is on one server only")
+    );
+    assert!(
+        ok(&config, &["channel", "servers", "&hiking"], None)
+            .contains("Hiking takes people from any server")
+    );
+    // What the staff did names it as it is written.
+    ok(&config, &["channel", "suspend", "Camping"], None);
+    let record = ok(&config, &["audit", "list"], None);
+    assert!(
+        record.contains("operator suspended the channel &Camping"),
+        "{record}"
+    );
 }
 
 #[test]

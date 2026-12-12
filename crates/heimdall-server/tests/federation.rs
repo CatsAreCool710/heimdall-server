@@ -617,17 +617,25 @@ async fn people_look_each_other_up_across_servers() {
 
     // Public channels are found the same way.
     net.db
-        .create_channel("Book Club", NET, None, None)
+        .create_channel(
+            "Book Club",
+            NET,
+            None,
+            None,
+            heimdall_proto::Reach::Federated,
+        )
         .await
         .unwrap()
         .unwrap();
     sam.ask(RoomRequest::ChannelFind {
+        reach: None,
         name: channel_at("book club", NET),
     })
     .await;
     assert_eq!(
         sam.event().await,
         RoomEvent::Channel {
+            local: false,
             query: channel_at("book club", NET),
             name: Some(channel_at("Book Club", NET)),
             created: false,
@@ -638,6 +646,7 @@ async fn people_look_each_other_up_across_servers() {
     // Without its sign that is a person's address, and the answer says
     // what to type. A person's address is no channel either.
     sam.ask(RoomRequest::ChannelFind {
+        reach: None,
         name: at("book club", NET),
     })
     .await;
@@ -648,6 +657,7 @@ async fn people_look_each_other_up_across_servers() {
         )
     );
     sam.ask(RoomRequest::ChannelFind {
+        reach: None,
         name: format!("@kim@{NET}"),
     })
     .await;
@@ -678,12 +688,14 @@ async fn people_look_each_other_up_across_servers() {
             if name == at("Kim", NET)
     ));
     sam.ask(RoomRequest::ChannelFind {
+        reach: None,
         name: channel_at("Nothing", COM),
     })
     .await;
     assert_eq!(
         sam.event().await,
         RoomEvent::Channel {
+            local: false,
             query: channel_at("Nothing", COM),
             name: None,
             created: false,
@@ -2437,7 +2449,7 @@ async fn a_channels_staff_act_from_another_server() {
     let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
     let (mut sam, sam_secret) = Person::with_keys(&all[1], "Sam").await;
     let (mut ana, ana_secret) = Person::with_keys(&all[2], "Ana").await;
-    let key = RoomKey::for_channel("Lobby", ORG);
+    let key = RoomKey::for_channel("Lobby", ORG, heimdall_proto::Reach::Federated);
     let room = key.id();
     let staff = |person: &Person, secret: &AccountSecret| Admin {
         address: person.address.clone(),
@@ -2458,6 +2470,7 @@ async fn a_channels_staff_act_from_another_server() {
         ..Policy::default()
     };
     kim.ask(RoomRequest::ChannelCreate {
+        federated: true,
         name: "Lobby".into(),
         roster: Some(roster),
         rules: None,
@@ -2728,6 +2741,7 @@ async fn a_channels_staff_act_from_another_server() {
         let mut policy = rules(&new_room, 4, &[&format!("@{EDU}")]);
         policy.private = true;
         RoomRequest::MoveChannel {
+            open: false,
             room: room.clone(),
             new_room: new_room.clone(),
             auth_key: new_key.auth_key(),
@@ -2806,7 +2820,7 @@ async fn staff_on_another_server_do_not_act_on_those_above_them() {
     let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
     let (mut sam, sam_secret) = Person::with_keys(&all[1], "Sam").await;
     let (mut ana, ana_secret) = Person::with_keys(&all[2], "Ana").await;
-    let key = RoomKey::for_channel("Lobby", ORG);
+    let key = RoomKey::for_channel("Lobby", ORG, heimdall_proto::Reach::Federated);
     let room = key.id();
     let staff = |person: &Person, secret: &AccountSecret, level: Level| Admin {
         address: person.address.clone(),
@@ -2821,6 +2835,7 @@ async fn staff_on_another_server_do_not_act_on_those_above_them() {
         staff(&sam, &sam_secret, Level::Moderator),
     ]));
     kim.ask(RoomRequest::ChannelCreate {
+        federated: true,
         name: "Lobby".into(),
         roster: Some(roster),
         rules: None,
@@ -4240,7 +4255,7 @@ async fn a_channel_takes_people_only_from_the_servers_on_its_list() {
     let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
     let (mut sam, sam_secret) = Person::with_keys(&all[1], "Sam").await;
     let mut eve = Person::login(&all[2], "Ana", "ana-device").await;
-    let key = RoomKey::for_channel("Lobby", ORG);
+    let key = RoomKey::for_channel("Lobby", ORG, heimdall_proto::Reach::Federated);
     let room = key.id();
     // Kim owns the channel on her server. Sam, on another, is an admin.
     let roster = kim_secret.sign_roster(&NextRoster::first(&room).roster(vec![
@@ -4263,6 +4278,7 @@ async fn a_channel_takes_people_only_from_the_servers_on_its_list() {
         ..Policy::default()
     };
     kim.ask(RoomRequest::ChannelCreate {
+        federated: true,
         name: "Lobby".into(),
         roster: Some(roster),
         rules: None,
@@ -4356,6 +4372,7 @@ async fn a_channel_takes_people_only_from_the_servers_on_its_list() {
     assert_eq!(at_edu().await, 0);
     // Nor does her server find the channel by its name.
     eve.ask(RoomRequest::ChannelFind {
+        reach: None,
         name: channel_at("lobby", ORG),
     })
     .await;
@@ -4447,7 +4464,7 @@ async fn an_account_kept_out_of_public_channels_is_kept_out_across_servers() {
     all[1].db.set_moderator("Kim", true).await.unwrap();
     let mut net_staff = Person::login(&all[1], "Kim", "staff-device").await;
 
-    let key = RoomKey::for_channel("Lobby", ORG);
+    let key = RoomKey::for_channel("Lobby", ORG, heimdall_proto::Reach::Federated);
     let room = key.id();
     let roster = kim_secret.sign_roster(&NextRoster::first(&room).roster(vec![Admin {
         address: kim.address.clone(),
@@ -4455,6 +4472,7 @@ async fn an_account_kept_out_of_public_channels_is_kept_out_across_servers() {
         level: Level::Owner,
     }]));
     kim.ask(RoomRequest::ChannelCreate {
+        federated: true,
         name: "Lobby".into(),
         roster: Some(roster),
         rules: None,
@@ -4743,6 +4761,7 @@ async fn a_suspended_channel_opens_for_nobody_on_any_server() {
         level: Level::Owner,
     }]));
     kim.ask(RoomRequest::PrivateChannelCreate {
+        federated: true,
         room: room.clone(),
         roster,
         rules: None,
@@ -4844,6 +4863,7 @@ async fn staff_keep_an_account_of_another_server_out_of_one_channel() {
         level: Level::Owner,
     }]));
     kim.ask(RoomRequest::PrivateChannelCreate {
+        federated: true,
         room: room.clone(),
         roster,
         rules: None,
@@ -4992,6 +5012,7 @@ async fn a_server_with_nobody_left_in_a_channel_follows_it_no_more() {
         level: Level::Owner,
     }]));
     kim.ask(RoomRequest::PrivateChannelCreate {
+        federated: true,
         room: room.clone(),
         roster,
         rules: None,
@@ -5164,7 +5185,7 @@ async fn a_server_whose_people_are_kept_out_of_public_channels_follows_none() {
     let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
     let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
     let mut ana = Person::login(&all[1], "Ana", "ana-device").await;
-    let key = RoomKey::for_channel("Lobby", ORG);
+    let key = RoomKey::for_channel("Lobby", ORG, heimdall_proto::Reach::Federated);
     let room = key.id();
     let roster = kim_secret.sign_roster(&NextRoster::first(&room).roster(vec![Admin {
         address: kim.address.clone(),
@@ -5172,6 +5193,7 @@ async fn a_server_whose_people_are_kept_out_of_public_channels_follows_none() {
         level: Level::Owner,
     }]));
     kim.ask(RoomRequest::ChannelCreate {
+        federated: true,
         name: "Lobby".into(),
         roster: Some(roster),
         rules: None,
@@ -5236,7 +5258,7 @@ async fn staff_on_another_server_do_not_act_on_those_of_their_own_rank() {
     let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
     let (mut sam, sam_secret) = Person::with_keys(&all[1], "Sam").await;
     let (mut ana, ana_secret) = Person::with_keys(&all[2], "Ana").await;
-    let key = RoomKey::for_channel("Lobby", ORG);
+    let key = RoomKey::for_channel("Lobby", ORG, heimdall_proto::Reach::Federated);
     let room = key.id();
     let staff = |person: &Person, secret: &AccountSecret, level: Level| Admin {
         address: person.address.clone(),
@@ -5251,6 +5273,7 @@ async fn staff_on_another_server_do_not_act_on_those_of_their_own_rank() {
         staff(&ana, &ana_secret, Level::Admin),
     ]));
     kim.ask(RoomRequest::ChannelCreate {
+        federated: true,
         name: "Lobby".into(),
         roster: Some(roster),
         rules: None,
@@ -5488,6 +5511,7 @@ async fn an_account_of_another_server_uses_none_of_this_servers_channels() {
         let room = key.id();
         person
             .ask(RoomRequest::PrivateChannelCreate {
+                federated: true,
                 room: room.clone(),
                 roster,
                 rules: None,
@@ -5531,6 +5555,7 @@ async fn an_account_of_another_server_uses_none_of_this_servers_channels() {
     let second = RoomKey::random();
     let roster = first(&kim_secret, &kim.address, &second.id());
     kim.ask(RoomRequest::PrivateChannelCreate {
+        federated: true,
         room: second.id(),
         roster,
         rules: None,
@@ -5557,6 +5582,7 @@ async fn an_account_of_another_server_uses_none_of_this_servers_channels() {
     let third = RoomKey::random();
     let roster = first(&sam_secret, &sam.address, &third.id());
     sam.ask(RoomRequest::PrivateChannelCreate {
+        federated: true,
         room: third.id(),
         roster,
         rules: None,
@@ -5594,9 +5620,10 @@ async fn the_hosting_server_counts_members_of_every_server() {
     }
     let mut kim = Person::login(&all[0], "Kim", "kim-device").await;
     let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
-    let key = RoomKey::for_channel("Lobby", ORG);
+    let key = RoomKey::for_channel("Lobby", ORG, heimdall_proto::Reach::Federated);
     let room = key.id();
     kim.ask(RoomRequest::ChannelCreate {
+        federated: true,
         name: "Lobby".into(),
         roster: None,
         rules: None,
@@ -5674,6 +5701,7 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
         level: Level::Owner,
     }]));
     kim.ask(RoomRequest::PrivateChannelCreate {
+        federated: true,
         room: room.clone(),
         roster,
         rules: None,
@@ -5812,6 +5840,7 @@ async fn the_public_list_and_requests_to_join_cross_servers() {
         },
     ]));
     kim.ask(RoomRequest::PrivateChannelCreate {
+        federated: true,
         room: room.clone(),
         roster,
         rules: None,
@@ -5845,6 +5874,7 @@ async fn the_public_list_and_requests_to_join_cross_servers() {
         level: Level::Owner,
     }]));
     kim.ask(RoomRequest::PrivateChannelCreate {
+        federated: true,
         room: members.id(),
         roster,
         rules: None,
@@ -5859,16 +5889,20 @@ async fn the_public_list_and_requests_to_join_cross_servers() {
         .await;
     let db = &all[0].db;
     for name in ["Lobby", "Locals"] {
-        db.create_channel(name, ORG, None, None)
+        db.create_channel(name, ORG, None, None, heimdall_proto::Reach::Federated)
             .await
             .unwrap()
             .unwrap();
     }
-    for closed in [members.id(), RoomKey::for_channel("Locals", ORG).id()] {
+    for closed in [
+        members.id(),
+        RoomKey::for_channel("Locals", ORG, heimdall_proto::Reach::Federated).id(),
+    ] {
         assert!(db.allow_channel_server(&closed, COM).await.unwrap());
     }
 
     let entry = |name: &str, about: Option<&str>| ListedChannel {
+        local: false,
         name: name.into(),
         description: about.map(str::to_string),
         invite_only: about.is_some(),
@@ -5923,12 +5957,14 @@ async fn the_public_list_and_requests_to_join_cross_servers() {
     // invite only; the closed one is not found.
     for (name, found) in [("general", Some("General")), ("members", None)] {
         sam.ask(RoomRequest::ChannelFind {
+            reach: None,
             name: channel_at(name, ORG),
         })
         .await;
         assert_eq!(
             sam.event().await,
             RoomEvent::Channel {
+                local: false,
                 query: channel_at(name, ORG),
                 name: found.map(|n| channel_at(n, ORG)),
                 created: false,
@@ -6034,4 +6070,483 @@ async fn the_public_list_and_requests_to_join_cross_servers() {
     assert_eq!(waiting(&mut ana).await, [] as [&str; 0]);
     assert_eq!(waiting(&mut kim).await, [] as [&str; 0]);
     assert_eq!(db.join_requests(&room, i64::MAX / 2).await.unwrap(), []);
+}
+
+/// A channel lives on its own server only until an owner opens it to
+/// other servers. Until then another server is told nothing of it: a
+/// lookup, the public list and a request to join answer as for a name
+/// nobody has, and its accounts do not get into its room.
+#[tokio::test]
+async fn a_channel_on_one_server_only_is_not_there_for_another_server() {
+    use heimdall_proto::moderation::{Admin, Level, NextRoster, Policy};
+    use heimdall_proto::{AskResult, ListedChannel, Reach};
+    let all = servers(&[ORG, NET], |_, _| {}).await;
+    let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
+    let (mut ana, ana_secret) = Person::with_keys(&all[0], "Ana").await;
+    let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
+    let (kims, anas) = (kim.address.clone(), ana.address.clone());
+    let staff = |room: &str| {
+        kim_secret.sign_roster(&NextRoster::first(room).roster(vec![
+            Admin {
+                address: kims.clone(),
+                key: kim_secret.identity_key(),
+                level: Level::Owner,
+            },
+            Admin {
+                address: anas.clone(),
+                key: ana_secret.identity_key(),
+                level: Level::Admin,
+            },
+        ]))
+    };
+    async fn made(person: &mut Person) -> (Option<String>, bool, bool) {
+        person
+            .find(|e| match e {
+                RoomEvent::Channel {
+                    name,
+                    created,
+                    local,
+                    ..
+                } => Some((name, created, local)),
+                _ => None,
+            })
+            .await
+    }
+    async fn found(person: &mut Person, name: &str, reach: Option<Reach>) -> RoomEvent {
+        person
+            .ask(RoomRequest::ChannelFind {
+                name: name.into(),
+                reach,
+            })
+            .await;
+        person
+            .find(|e| matches!(e, RoomEvent::Channel { .. }).then_some(e))
+            .await
+    }
+    async fn ask(person: &mut Person, name: &str) -> Result<AskResult, LookupProblem> {
+        person
+            .ask(RoomRequest::AskToJoin { name: name.into() })
+            .await;
+        person
+            .find(|e| match e {
+                RoomEvent::Asked {
+                    name: asked,
+                    result,
+                    problem,
+                } if asked == name => Some(result.ok_or_else(|| problem.unwrap())),
+                _ => None,
+            })
+            .await
+    }
+
+    // A channel made without saying more is for its own server.
+    let key = RoomKey::for_channel("Den", ORG, Reach::Local);
+    let room = key.id();
+    kim.ask(RoomRequest::ChannelCreate {
+        name: "Den".into(),
+        roster: Some(staff(&room)),
+        rules: None,
+        federated: false,
+    })
+    .await;
+    assert_eq!(made(&mut kim).await, (Some("Den".into()), true, true));
+    kim.open(&key, None).await;
+    kim.ask(RoomRequest::Create {
+        room: room.clone(),
+        group_info: b"info 0".to_vec(),
+        closable: false,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
+        .await;
+    assert!(all[0].db.channel_is_local(&room).await.unwrap());
+
+    // The sign in front of a name says which is meant, and wins over
+    // what the request says besides. A channel written with & has no
+    // server in its address.
+    let cellar = RoomKey::for_channel("Cellar", ORG, Reach::Local);
+    kim.ask(RoomRequest::ChannelCreate {
+        name: "&Cellar".into(),
+        roster: Some(staff(&cellar.id())),
+        rules: None,
+        federated: true,
+    })
+    .await;
+    assert_eq!(made(&mut kim).await, (Some("Cellar".into()), true, true));
+    kim.ask(RoomRequest::ChannelCreate {
+        name: format!("&Attic@{ORG}"),
+        roster: None,
+        rules: None,
+        federated: false,
+    })
+    .await;
+    assert!(
+        refused(&mut kim)
+            .await
+            .contains("has no server in its address")
+    );
+    // Rules that say a channel is on one server only are not ones a
+    // channel for other servers starts with, and the server they name
+    // is this one.
+    let rules = |room: &str, version: u64, local_to: Option<&str>| Policy {
+        room: room.into(),
+        version,
+        roster: 1,
+        local_to: local_to.map(str::to_string),
+        ..Policy::default()
+    };
+    let attic = RoomKey::for_channel("Attic", ORG, Reach::Federated);
+    kim.ask(RoomRequest::ChannelCreate {
+        name: "#Attic".into(),
+        roster: Some(staff(&attic.id())),
+        rules: Some(kim_secret.sign_policy(&rules(&attic.id(), 1, Some(ORG)))),
+        federated: false,
+    })
+    .await;
+    assert!(
+        refused(&mut kim)
+            .await
+            .contains("first staff list or rules")
+    );
+    let shed = RoomKey::for_channel("Shed", ORG, Reach::Local);
+    kim.ask(RoomRequest::ChannelCreate {
+        name: "Shed".into(),
+        roster: Some(staff(&shed.id())),
+        rules: Some(kim_secret.sign_policy(&rules(&shed.id(), 1, Some(NET)))),
+        federated: false,
+    })
+    .await;
+    assert!(
+        refused(&mut kim)
+            .await
+            .contains("first staff list or rules")
+    );
+
+    // A server has one public channel of a name, whichever it is.
+    let open_den = RoomKey::for_channel("Den", ORG, Reach::Federated);
+    for name in ["#den", "#DEN", "&Den", "den"] {
+        let reach = if name.starts_with('#') {
+            Reach::Federated
+        } else {
+            Reach::Local
+        };
+        kim.ask(RoomRequest::ChannelCreate {
+            name: name.into(),
+            roster: Some(staff(&RoomKey::for_channel("Den", ORG, reach).id())),
+            rules: None,
+            federated: false,
+        })
+        .await;
+        assert_eq!(made(&mut kim).await, (None, false, false), "{name}");
+    }
+    assert!(
+        all[0]
+            .db
+            .channel_by_room(&open_den.id())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Its own server's accounts find it, by its name or with & in front,
+    // and not as a channel other servers can reach.
+    for (name, reach, there) in [
+        ("den", None, true),
+        ("&den", None, true),
+        ("den", Some(Reach::Local), true),
+        ("#den", None, false),
+        ("den", Some(Reach::Federated), false),
+    ] {
+        let RoomEvent::Channel {
+            name: got, local, ..
+        } = found(&mut ana, name, reach).await
+        else {
+            unreachable!()
+        };
+        assert_eq!(got.is_some(), there, "{name} {reach:?}");
+        assert_eq!(local, there, "{name} {reach:?}");
+    }
+
+    // Kim's invite-only channel, also for example.org only, is on its
+    // public list as Cabin.
+    let cabin = RoomKey::random();
+    let roster = kim_secret.sign_roster(&NextRoster::first(&cabin.id()).roster(vec![Admin {
+        address: kim.address.clone(),
+        key: kim_secret.identity_key(),
+        level: Level::Owner,
+    }]));
+    kim.ask(RoomRequest::PrivateChannelCreate {
+        room: cabin.id(),
+        roster,
+        rules: None,
+        federated: false,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::PrivateChannel { .. }).then_some(()))
+        .await;
+    kim.open(&cabin, None).await;
+    kim.ask(RoomRequest::ListChannel {
+        room: cabin.id(),
+        name: "Cabin".into(),
+        description: None,
+        signature: kim_secret.sign_admin_action(
+            &kim.challenge,
+            &cabin.id(),
+            &heimdall_proto::list_channel_action("Cabin", ""),
+        ),
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::ChannelListed { .. }).then_some(()))
+        .await;
+    // And one channel that other servers can reach.
+    all[0]
+        .db
+        .create_channel("Lobby", ORG, None, None, Reach::Federated)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Ana, on example.org, is given all of its list, with what is for
+    // example.org only marked.
+    let entry = |name: &str, invite_only: bool, local: bool| ListedChannel {
+        name: name.into(),
+        description: None,
+        invite_only,
+        requests: invite_only,
+        local,
+    };
+    ana.ask(RoomRequest::ChannelList { domain: None }).await;
+    assert_eq!(
+        ana.find(|e| match e {
+            RoomEvent::ChannelList { channels, .. } => Some(channels),
+            _ => None,
+        })
+        .await,
+        [
+            entry("Cabin", true, true),
+            entry("Cellar", false, true),
+            entry("Den", false, true),
+            entry("Lobby", false, false),
+        ]
+    );
+    // Sam, on example.net, is given the one channel that reaches it.
+    sam.ask(RoomRequest::ChannelList {
+        domain: Some(ORG.into()),
+    })
+    .await;
+    assert_eq!(
+        sam.event().await,
+        RoomEvent::ChannelList {
+            domain: Some(ORG.into()),
+            channels: vec![entry("Lobby", false, false)],
+            more: false,
+            problem: None,
+        }
+    );
+    // What Sam's server is told of a channel for example.org only is
+    // what it is told of a name nobody has, to the letter: looked up,
+    // and asked to join.
+    let nowhere = found(&mut sam, &channel_at("Nowhere", ORG), None).await;
+    for name in ["Cellar", "cellar", "Cabin"] {
+        let mut answer = found(&mut sam, &channel_at(name, ORG), None).await;
+        if let RoomEvent::Channel { query, .. } = &mut answer {
+            *query = channel_at("Nowhere", ORG);
+        }
+        assert_eq!(answer, nowhere, "{name}");
+    }
+    assert!(matches!(
+        nowhere,
+        RoomEvent::Channel {
+            name: None,
+            problem: None,
+            ..
+        }
+    ));
+    for name in ["Cabin", "Den", "Nowhere"] {
+        assert_eq!(
+            ask(&mut sam, &channel_at(name, ORG)).await,
+            Ok(AskResult::NotListed),
+            "{name}"
+        );
+    }
+    // & names a channel on the asker's own server, never another's.
+    sam.ask(RoomRequest::ChannelFind {
+        name: format!("&Den@{ORG}"),
+        reach: None,
+    })
+    .await;
+    assert!(
+        refused(&mut sam)
+            .await
+            .contains("has no server in its address")
+    );
+
+    // Sam does not get into either room with its key in hand, and is
+    // answered as one who holds no key. A request to follow the public
+    // list's ticket changes nothing.
+    for held in [&key, &cabin] {
+        assert_eq!(
+            let_in(&mut sam, held, Some(ORG)).await,
+            Err("You do not have access to that conversation.".into())
+        );
+    }
+    // Ana, on example.org, gets in.
+    ana.open(&key, None).await;
+    // Neither is told that other servers can reach the channel.
+    for person in [&mut kim, &mut ana] {
+        while person.pull(Duration::from_millis(200)).await {}
+        assert!(
+            !person
+                .room
+                .iter()
+                .any(|e| matches!(e, RoomEvent::ChannelOpen { .. }))
+        );
+        person.room.clear();
+    }
+
+    // Opening it to other servers moves it to the room its name gives
+    // such a channel, under rules that no longer say it is for one
+    // server only. Only an owner does that.
+    let new_room = open_den.id();
+    let moving = |by: &AccountSecret, challenge: &[u8], local_to: Option<&str>, open: bool| {
+        RoomRequest::MoveChannel {
+            room: room.clone(),
+            new_room: new_room.clone(),
+            auth_key: open_den.auth_key(),
+            name: Some("Den".into()),
+            policy: by.sign_policy(&rules(&new_room, 2, local_to)),
+            version: 2,
+            move_signature: by.sign_move(&room, &new_room, 2),
+            epoch: 0,
+            data: b"sealed move note".to_vec(),
+            signature: by.sign_admin_action(challenge, &room, &format!("move {new_room}")),
+            open,
+        }
+    };
+    let request = moving(&ana_secret, &ana.challenge, None, true);
+    ana.ask(request).await;
+    assert!(refused(&mut ana).await.contains("owner"));
+    // Without saying that it opens, the room is not the channel's.
+    let request = moving(&kim_secret, &kim.challenge, None, false);
+    kim.ask(request).await;
+    assert!(refused(&mut kim).await.contains("the one its name gives"));
+    // Nor under rules that still keep it to one server.
+    let request = moving(&kim_secret, &kim.challenge, Some(ORG), true);
+    kim.ask(request).await;
+    assert!(refused(&mut kim).await.contains("one server only"));
+    assert!(all[0].db.channel_is_local(&room).await.unwrap());
+    let request = moving(&kim_secret, &kim.challenge, None, true);
+    kim.ask(request).await;
+    for person in [&mut kim, &mut ana] {
+        let went = person
+            .find(|e| match e {
+                RoomEvent::Moved { new_room, .. } => Some(new_room),
+                _ => None,
+            })
+            .await;
+        assert_eq!(went, new_room);
+    }
+    assert!(!all[0].db.channel_is_local(&new_room).await.unwrap());
+    assert_eq!(
+        all[0].db.find_channel("den", ORG, None).await.unwrap(),
+        Some(("Den".into(), Reach::Federated))
+    );
+    // Its own accounts are told so when they open it.
+    kim.open(&open_den, None).await;
+    kim.find(|e| matches!(e, RoomEvent::ChannelOpen { .. }).then_some(()))
+        .await;
+    kim.ask(RoomRequest::Create {
+        room: new_room.clone(),
+        group_info: b"info 0".to_vec(),
+        closable: false,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
+        .await;
+    // Opened, it is not opened again, and stays open when it moves.
+    let again = RoomKey::random();
+    let mut policy = rules(&again.id(), 3, None);
+    policy.private = true;
+    kim.ask(RoomRequest::MoveChannel {
+        room: new_room.clone(),
+        new_room: again.id(),
+        auth_key: again.auth_key(),
+        name: None,
+        policy: kim_secret.sign_policy(&policy),
+        version: 3,
+        move_signature: kim_secret.sign_move(&new_room, &again.id(), 3),
+        epoch: 0,
+        data: b"sealed move note".to_vec(),
+        signature: kim_secret.sign_admin_action(
+            &kim.challenge,
+            &new_room,
+            &format!("move {}", again.id()),
+        ),
+        open: true,
+    })
+    .await;
+    assert!(refused(&mut kim).await.contains("already"));
+
+    // Now Sam's server finds it, lists it, and Sam gets in.
+    let RoomEvent::Channel { name, local, .. } =
+        found(&mut sam, &channel_at("den", ORG), None).await
+    else {
+        unreachable!()
+    };
+    assert_eq!((name, local), (Some(channel_at("Den", ORG)), false));
+    assert_eq!(let_in(&mut sam, &open_den, Some(ORG)).await, Ok(()));
+    // A link to the room it left opens nothing for an account of
+    // another server.
+    assert_eq!(
+        let_in(&mut sam, &key, Some(ORG)).await,
+        Err("You do not have access to that conversation.".into())
+    );
+}
+
+/// A server that talks to no other makes no channel for other servers.
+#[tokio::test]
+async fn a_server_that_does_not_federate_makes_channels_for_itself_only() {
+    use heimdall_proto::Reach;
+    use heimdall_proto::moderation::{Admin, Level, NextRoster};
+    let all = servers(&[ORG], |_, federation| federation.enabled = false).await;
+    let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
+    for (name, federated) in [("#Lobby", false), ("Lobby", true)] {
+        let room = RoomKey::for_channel("Lobby", ORG, Reach::Federated).id();
+        let roster = kim_secret.sign_roster(&NextRoster::first(&room).roster(vec![Admin {
+            address: kim.address.clone(),
+            key: kim_secret.identity_key(),
+            level: Level::Owner,
+        }]));
+        kim.ask(RoomRequest::ChannelCreate {
+            name: name.into(),
+            roster: Some(roster),
+            rules: None,
+            federated,
+        })
+        .await;
+        assert!(
+            refused(&mut kim)
+                .await
+                .contains("does not talk to other servers"),
+            "{name}"
+        );
+    }
+    let key = RoomKey::random();
+    let roster = kim_secret.sign_roster(&NextRoster::first(&key.id()).roster(vec![Admin {
+        address: kim.address.clone(),
+        key: kim_secret.identity_key(),
+        level: Level::Owner,
+    }]));
+    kim.ask(RoomRequest::PrivateChannelCreate {
+        room: key.id(),
+        roster,
+        rules: None,
+        federated: true,
+    })
+    .await;
+    assert!(
+        refused(&mut kim)
+            .await
+            .contains("does not talk to other servers")
+    );
 }

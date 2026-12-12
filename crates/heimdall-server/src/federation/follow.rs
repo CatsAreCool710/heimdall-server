@@ -356,6 +356,7 @@ fn event_room(event: &RoomEvent) -> Result<Option<&str>, ()> {
         E::Ready { .. }
         | E::DirectoryEntry { .. }
         | E::Channel { .. }
+        | E::ChannelOpen { .. }
         | E::ChannelList { .. }
         | E::Asked { .. }
         | E::Delivered { .. }

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use anyhow::Context;
+use heimdall_proto::Reach;
 use heimdall_proto::moderation::ChannelState;
 use heimdall_proto::{DeviceCert, IdentityInfo, InboxItem, ServerRole, SignedDeviceList};
 use sqlx::Row;
@@ -316,6 +317,29 @@ pub struct ChannelMove<'a> {
     /// of the new kind, where there must be room for it.
     pub per_account: u32,
     pub private_per_account: u32,
+    /// The move opens the channel to other servers.
+    pub open: bool,
+    /// This server's domain: with a name, it says which rooms the name
+    /// gives.
+    pub domain: &'a str,
+}
+
+/// How far a channel reaches, from what is kept of it.
+pub(crate) fn reach_of(local: bool) -> Reach {
+    if local {
+        Reach::Local
+    } else {
+        Reach::Federated
+    }
+}
+
+/// The two rooms a public channel's name gives on the server of
+/// `domain`: the one for a channel that lives on it only, which is also
+/// the key a name on the public list is kept by, and the one for a
+/// channel that other servers can reach.
+pub(crate) fn name_rooms(name: &str, domain: &str) -> [String; 2] {
+    [Reach::Local, Reach::Federated]
+        .map(|reach| heimdall_proto::channel_room_id(name, domain, reach))
 }
 
 /// The rooms the channel now in `room` moved away from, following the
@@ -2035,13 +2059,72 @@ impl Db {
     /// A channel's name as stored, if it is in the directory.
     /// Names are compared as [`heimdall_proto::channel_key`] does: the
     /// room a name gives says which channel it is.
-    pub async fn find_channel(&self, name: &str, domain: &str) -> anyhow::Result<Option<String>> {
-        Ok(
-            sqlx::query_scalar("SELECT name FROM channels WHERE name IS NOT NULL AND room_id = ?")
-                .bind(heimdall_proto::channel_room_id(name, domain))
-                .fetch_optional(&self.pool)
-                .await?,
+    ///
+    /// `reach` asks for a channel that lives on this server only, or
+    /// for one that other servers can reach; without it either is
+    /// found, and there is at most one, since a server has one public
+    /// channel of a name.
+    pub async fn find_channel(
+        &self,
+        name: &str,
+        domain: &str,
+        reach: Option<Reach>,
+    ) -> anyhow::Result<Option<(String, Reach)>> {
+        for kind in [Reach::Local, Reach::Federated] {
+            if reach.is_some_and(|asked| asked != kind) {
+                continue;
+            }
+            let found: Option<String> = sqlx::query_scalar(
+                "SELECT name FROM channels WHERE name IS NOT NULL AND room_id = ?",
+            )
+            .bind(heimdall_proto::channel_room_id(name, domain, kind))
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some(found) = found {
+                return Ok(Some((found, kind)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether `room` is closed to the accounts of other servers: the
+    /// room of a channel that lives on this server only, or one such a
+    /// channel moved away from.
+    pub async fn room_is_local(&self, room: &str) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM channels WHERE room_id = ?1 AND local != 0)
+                 OR EXISTS (SELECT 1 FROM moved_rooms WHERE room = ?1 AND local != 0)",
         )
+        .bind(room)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// The address of the channel in `room`, called `name`, as it is
+    /// shown: `&General` for one that lives on this server only,
+    /// `#General@example.org` for one that other servers can reach.
+    pub async fn shown_address(
+        &self,
+        room: &str,
+        name: &str,
+        domain: &str,
+    ) -> anyhow::Result<String> {
+        Ok(if self.channel_is_local(room).await? {
+            heimdall_proto::local_channel_address(name)
+        } else {
+            heimdall_proto::channel_address(name, domain)
+        })
+    }
+
+    /// Whether the channel in `room` lives on this server only. False
+    /// for a room that is no channel's.
+    pub async fn channel_is_local(&self, room: &str) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM channels WHERE room_id = ? AND local != 0)",
+        )
+        .bind(room)
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     /// Stores each channel's room id where it is missing or out of date:
@@ -2051,11 +2134,16 @@ impl Db {
     /// as it starts.
     pub async fn fill_channel_rooms(&self, domain: &str) -> anyhow::Result<()> {
         // Invite-only channels have no name: their room is all there is.
-        let rows = sqlx::query("SELECT id, name, room_id FROM channels WHERE name IS NOT NULL")
-            .fetch_all(&self.pool)
-            .await?;
+        let rows =
+            sqlx::query("SELECT id, name, room_id, local FROM channels WHERE name IS NOT NULL")
+                .fetch_all(&self.pool)
+                .await?;
         for row in rows {
-            let room = heimdall_proto::channel_room_id(&row.get::<String, _>("name"), domain);
+            let room = heimdall_proto::channel_room_id(
+                &row.get::<String, _>("name"),
+                domain,
+                reach_of(row.get::<i64, _>("local") != 0),
+            );
             if row.get::<Option<String>, _>("room_id").as_deref() != Some(room.as_str()) {
                 sqlx::query("UPDATE channels SET room_id = ? WHERE id = ?")
                     .bind(room)
@@ -2071,18 +2159,23 @@ impl Db {
     /// `Ok(None)` if the name was taken, `Err` if it is no good, blocked
     /// ([`Db::block_name`]), or `by` has made as many as it may. `by` is
     /// None for the server's own commands, which have no limit.
+    ///
+    /// `reach` says whether it lives on this server only. The name is
+    /// taken by a public channel of either reach, however it is spelled.
     pub async fn create_channel(
         &self,
         name: &str,
         domain: &str,
         state: Option<&ChannelState>,
         by: Option<Maker>,
+        reach: Reach,
     ) -> anyhow::Result<Result<Option<NewChannel>, String>> {
         let name = match heimdall_proto::validate_channel_name(name) {
             Ok(name) => name,
             Err(e) => return Ok(Err(format!("Invalid channel name: {e}."))),
         };
-        let room = heimdall_proto::channel_room_id(&name, domain);
+        let room = heimdall_proto::channel_room_id(&name, domain, reach);
+        let [local_room, open_room] = name_rooms(&name, domain);
         let mut tx = self.begin_write().await?;
         let blocked: bool =
             sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM blocked_names WHERE name_key = ?)")
@@ -2121,11 +2214,14 @@ impl Db {
         took_over |= take_back_name_room(&mut tx, &room).await?;
         // Another spelling of a name that is taken gives the same room.
         // So does the name of an invite-only channel on the public list.
+        // And a channel of the name with the other reach: a server has
+        // one public channel of a name.
         let taken: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM channels WHERE room_id = ?1)
+            "SELECT EXISTS (SELECT 1 FROM channels WHERE room_id IN (?1, ?2))
                  OR EXISTS (SELECT 1 FROM channel_listings WHERE name_room = ?1)",
         )
-        .bind(&room)
+        .bind(&local_room)
+        .bind(&open_room)
         .fetch_one(&mut *tx)
         .await?;
         if taken {
@@ -2137,12 +2233,14 @@ impl Db {
             return Ok(Err(e));
         }
         let done = sqlx::query(
-            "INSERT OR IGNORE INTO channels (name, state, room_id, created_by) VALUES (?, ?, ?, ?)",
+            "INSERT OR IGNORE INTO channels (name, state, room_id, created_by, local)
+             VALUES (?, ?, ?, ?, ?)",
         )
         .bind(&name)
         .bind(state.map(|s| serde_json::to_string(&s)).transpose()?)
         .bind(&room)
         .bind(by.map(|m| m.user_id))
+        .bind(reach == Reach::Local)
         .execute(&mut *tx)
         .await?;
         if done.rows_affected() == 0 {
@@ -2168,6 +2266,7 @@ impl Db {
         room: &str,
         state: &ChannelState,
         by: Maker,
+        reach: Reach,
     ) -> anyhow::Result<Result<bool, String>> {
         let state = serde_json::to_string(state)?;
         let mut tx = self.begin_write().await?;
@@ -2177,7 +2276,8 @@ impl Db {
         // One statement, so a room made meanwhile cannot slip in between
         // checking and adding.
         let done = sqlx::query(
-            "INSERT INTO channels (name, state, room_id, created_by) SELECT NULL, ?1, ?2, ?3
+            "INSERT INTO channels (name, state, room_id, created_by, local)
+             SELECT NULL, ?1, ?2, ?3, ?4
               WHERE NOT EXISTS (SELECT 1 FROM rooms WHERE id = ?2)
                 AND NOT EXISTS (SELECT 1 FROM channels WHERE room_id = ?2)
                 AND NOT EXISTS (SELECT 1 FROM moved_rooms WHERE room = ?2)",
@@ -2185,6 +2285,7 @@ impl Db {
         .bind(state)
         .bind(room)
         .bind(by.user_id)
+        .bind(reach == Reach::Local)
         .execute(&mut *tx)
         .await?;
         if done.rows_affected() == 0 {
@@ -2256,16 +2357,19 @@ impl Db {
     /// room's group is reset). `domain` finds the room of a channel whose
     /// room id was not stored yet.
     pub async fn delete_channel(&self, name: &str, domain: &str) -> anyhow::Result<bool> {
+        let [local_room, open_room] = name_rooms(name, domain);
         let deleted: Option<(Option<String>, String)> =
-            sqlx::query_as("DELETE FROM channels WHERE name IS NOT NULL AND (name = ? OR room_id = ?) RETURNING room_id, name")
+            sqlx::query_as("DELETE FROM channels WHERE name IS NOT NULL AND (name = ? OR room_id IN (?, ?)) RETURNING room_id, name")
                 .bind(name.trim())
-                .bind(heimdall_proto::channel_room_id(name, domain))
+                .bind(&local_room)
+                .bind(&open_room)
                 .fetch_optional(&self.pool)
                 .await?;
         let Some((room, name)) = deleted else {
             return Ok(false);
         };
-        let room = room.unwrap_or_else(|| heimdall_proto::channel_room_id(&name, domain));
+        let room =
+            room.unwrap_or_else(|| heimdall_proto::channel_room_id(&name, domain, Reach::Local));
         // The rooms it moved away from go too: they only said where it went.
         let mut conn = self.pool.acquire().await?;
         for old in moved_from(&mut conn, &room).await? {
@@ -2639,14 +2743,19 @@ impl Db {
         if let Some(name) = m.name {
             // A public channel of the name, or another channel that is
             // on the public list by it.
+            // The name is taken whatever the reach of the channel that
+            // has it, and however it is spelled.
+            let [local_room, open_room] = name_rooms(name, m.domain);
             let taken: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM channels WHERE name = ?1 AND room_id IS NOT ?2)
+                "SELECT EXISTS (SELECT 1 FROM channels
+                                 WHERE (name = ?1 OR room_id IN (?3, ?4)) AND room_id IS NOT ?2)
                      OR EXISTS (SELECT 1 FROM channel_listings
                                  WHERE name_room = ?3 AND room != ?2)",
             )
             .bind(name)
             .bind(m.room)
-            .bind(m.new_room)
+            .bind(&local_room)
+            .bind(&open_room)
             .fetch_one(&mut *tx)
             .await?;
             if taken {
@@ -2703,8 +2812,9 @@ impl Db {
         // One statement, so a commit cannot slip in between checking the
         // epoch and keeping the note sealed in it.
         let kept = sqlx::query(
-            "INSERT INTO moved_rooms (room, new_room, epoch, data, moved_at, holds_name, version, signature)
-             SELECT ?1, ?2, ?3, ?4, unixepoch(), ?5, ?6, ?7
+            "INSERT INTO moved_rooms (room, new_room, epoch, data, moved_at, holds_name, version, signature, local)
+             SELECT ?1, ?2, ?3, ?4, unixepoch(), ?5, ?6, ?7,
+                    (SELECT local FROM channels WHERE room_id = ?1)
               WHERE EXISTS (SELECT 1 FROM rooms WHERE id = ?1 AND epoch = ?3)",
         )
         .bind(m.room)
@@ -2721,13 +2831,19 @@ impl Db {
                 "This conversation changed while you were sending. Try again.".into(),
             ));
         }
-        sqlx::query("UPDATE channels SET room_id = ?, name = ?, state = ? WHERE room_id = ?")
-            .bind(m.new_room)
-            .bind(m.name)
-            .bind(serde_json::to_string(m.state)?)
-            .bind(m.room)
-            .execute(&mut *tx)
-            .await?;
+        // Opened to other servers, it stays open.
+        sqlx::query(
+            "UPDATE channels SET room_id = ?, name = ?, state = ?,
+                    local = CASE WHEN ? THEN 0 ELSE local END
+              WHERE room_id = ?",
+        )
+        .bind(m.new_room)
+        .bind(m.name)
+        .bind(serde_json::to_string(m.state)?)
+        .bind(m.open)
+        .bind(m.room)
+        .execute(&mut *tx)
+        .await?;
         // The join tickets of the room it leaves let nobody into the
         // new one.
         sqlx::query("DELETE FROM join_tickets WHERE room = ?")
@@ -3240,17 +3356,24 @@ mod tests {
     #[tokio::test]
     async fn a_channel_room_made_early_cannot_be_closed() {
         let db = Db::open_in_memory().await.unwrap();
-        let room = heimdall_proto::channel_room_id("Hiking", "example.org");
+        let room =
+            heimdall_proto::channel_room_id("Hiking", "example.org", heimdall_proto::Reach::Local);
         assert_eq!(
             db.create_room(&room, &[1; 32], &[1], true, None)
                 .await
                 .unwrap(),
             Ok(true)
         );
-        db.create_channel("Hiking", "example.org", None, None)
-            .await
-            .unwrap()
-            .unwrap();
+        db.create_channel(
+            "Hiking",
+            "example.org",
+            None,
+            None,
+            heimdall_proto::Reach::Local,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert!(!db.delete_room(&room).await.unwrap());
     }
 
@@ -3273,36 +3396,66 @@ mod tests {
     async fn channel_directory_names_nobody() {
         let db = Db::open_in_memory().await.unwrap();
         assert_eq!(
-            db.create_channel(" Hiking ", "example.org", None, None)
-                .await
-                .unwrap(),
+            db.create_channel(
+                " Hiking ",
+                "example.org",
+                None,
+                None,
+                heimdall_proto::Reach::Local
+            )
+            .await
+            .unwrap(),
             Ok(Some(NewChannel {
                 name: "Hiking".into(),
                 took_over: false
             }))
         );
         assert_eq!(
-            db.create_channel("hiking", "example.org", None, None)
-                .await
-                .unwrap(),
+            db.create_channel(
+                "hiking",
+                "example.org",
+                None,
+                None,
+                heimdall_proto::Reach::Local
+            )
+            .await
+            .unwrap(),
             Ok(None),
             "taken"
         );
         assert!(
-            db.create_channel("a@b", "example.org", None, None)
-                .await
-                .unwrap()
-                .is_err()
+            db.create_channel(
+                "a@b",
+                "example.org",
+                None,
+                None,
+                heimdall_proto::Reach::Local
+            )
+            .await
+            .unwrap()
+            .is_err()
         );
         assert_eq!(
-            db.find_channel("HIKING", "example.org")
+            db.find_channel("HIKING", "example.org", None)
                 .await
-                .unwrap()
-                .as_deref(),
-            Some("Hiking")
+                .unwrap(),
+            Some(("Hiking".to_string(), heimdall_proto::Reach::Local))
+        );
+        // Asked for as one that other servers can reach, it is not found.
+        assert_eq!(
+            db.find_channel(
+                "Hiking",
+                "example.org",
+                Some(heimdall_proto::Reach::Federated)
+            )
+            .await
+            .unwrap(),
+            None
         );
         assert_eq!(
-            db.find_channel("nowhere", "example.org").await.unwrap(),
+            db.find_channel("nowhere", "example.org", None)
+                .await
+                .unwrap(),
             None
         );
         assert_eq!(db.list_channels().await.unwrap(), ["Hiking"]);
@@ -3359,17 +3512,24 @@ mod tests {
     #[tokio::test]
     async fn an_unreadable_channel_state_counts_as_none() {
         let db = Db::open_in_memory().await.unwrap();
-        db.create_channel("hiking", "example.org", Some(&new_channel_state(1)), None)
-            .await
-            .unwrap()
-            .unwrap();
+        db.create_channel(
+            "hiking",
+            "example.org",
+            Some(&new_channel_state(1)),
+            None,
+            heimdall_proto::Reach::Local,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         // A state that does not read.
         sqlx::query("UPDATE channels SET state = ? WHERE name = 'hiking'")
             .bind(r#"{"rosters":[{"roster":5}]}"#)
             .execute(&db.pool)
             .await
             .unwrap();
-        let room = heimdall_proto::channel_room_id("hiking", "example.org");
+        let room =
+            heimdall_proto::channel_room_id("hiking", "example.org", heimdall_proto::Reach::Local);
         let (name, state) = db.channel_by_room(&room).await.unwrap().unwrap();
         assert_eq!(name.as_deref(), Some("hiking"));
         assert_eq!(state, None);
@@ -3634,7 +3794,7 @@ mod tests {
         let make = |room: &str, by: Maker| {
             let (db, room) = (db.clone(), room.to_string());
             async move {
-                db.create_private_channel(&room, &state(), by)
+                db.create_private_channel(&room, &state(), by, heimdall_proto::Reach::Local)
                     .await
                     .unwrap()
             }
@@ -3643,21 +3803,33 @@ mod tests {
         // Two, and no third. A public channel is not one of them, and
         // has its own count.
         assert_eq!(make(&rooms[0], pool(kim.id)).await, Ok(true));
-        db.create_channel("A", "example.org", None, Some(pool(kim.id)))
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        db.create_channel(
+            "A",
+            "example.org",
+            None,
+            Some(pool(kim.id)),
+            heimdall_proto::Reach::Local,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
         assert_eq!(make(&rooms[1], pool(kim.id)).await, Ok(true));
         assert_eq!(
             make(&rooms[2], pool(kim.id)).await.unwrap_err(),
             "You have 2 invite-only channels, the most this server allows one account. Deleting one frees a slot."
         );
         assert_eq!(
-            db.create_channel("B", "example.org", None, Some(pool(kim.id)))
-                .await
-                .unwrap()
-                .unwrap_err(),
+            db.create_channel(
+                "B",
+                "example.org",
+                None,
+                Some(pool(kim.id)),
+                heimdall_proto::Reach::Local
+            )
+            .await
+            .unwrap()
+            .unwrap_err(),
             "You have 1 public channels, the most this server allows one account. Deleting one frees a slot."
         );
         assert_eq!(db.channels_made(kim.id).await.unwrap(), (1, 2));
@@ -3708,38 +3880,63 @@ mod tests {
             per_account: 1,
             ..maker(kim.id)
         };
-        let room = heimdall_proto::channel_room_id("A", "example.org");
-        db.create_channel("A", "example.org", None, Some(limited))
+        let room =
+            heimdall_proto::channel_room_id("A", "example.org", heimdall_proto::Reach::Local);
+        db.create_channel(
+            "A",
+            "example.org",
+            None,
+            Some(limited),
+            heimdall_proto::Reach::Local,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert!(
+            db.create_channel(
+                "B",
+                "example.org",
+                None,
+                Some(limited),
+                heimdall_proto::Reach::Local
+            )
             .await
             .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(
-            db.create_channel("B", "example.org", None, Some(limited))
-                .await
-                .unwrap()
-                .is_err()
+            .is_err()
         );
         let staff = Maker {
             staff: true,
             ..limited
         };
         assert!(
-            db.create_channel("B", "example.org", None, Some(staff))
-                .await
-                .unwrap()
-                .unwrap()
-                .is_some()
-        );
-        // Closed, they no longer count.
-        db.close_channel(&room).await.unwrap().unwrap();
-        let b = heimdall_proto::channel_room_id("B", "example.org");
-        db.close_channel(&b).await.unwrap().unwrap();
-        db.create_channel("C", "example.org", None, Some(limited))
+            db.create_channel(
+                "B",
+                "example.org",
+                None,
+                Some(staff),
+                heimdall_proto::Reach::Local
+            )
             .await
             .unwrap()
             .unwrap()
-            .unwrap();
+            .is_some()
+        );
+        // Closed, they no longer count.
+        db.close_channel(&room).await.unwrap().unwrap();
+        let b = heimdall_proto::channel_room_id("B", "example.org", heimdall_proto::Reach::Local);
+        db.close_channel(&b).await.unwrap().unwrap();
+        db.create_channel(
+            "C",
+            "example.org",
+            None,
+            Some(limited),
+            heimdall_proto::Reach::Local,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     }
 
     #[tokio::test]
@@ -3858,20 +4055,44 @@ mod tests {
         let kim = db.create_user("Kim", "kim password").await.unwrap();
         for i in 0..MAX_CHANNELS_PER_ACCOUNT {
             let name = format!("Channel{i}");
-            let made = db.create_channel(&name, "example.org", None, Some(maker(kim.id)));
+            let made = db.create_channel(
+                &name,
+                "example.org",
+                None,
+                Some(maker(kim.id)),
+                heimdall_proto::Reach::Local,
+            );
             let made = made.await.unwrap().unwrap().unwrap();
             assert_eq!(made.name, name);
         }
-        let one_more = db.create_channel("OneMore", "example.org", None, Some(maker(kim.id)));
+        let one_more = db.create_channel(
+            "OneMore",
+            "example.org",
+            None,
+            Some(maker(kim.id)),
+            heimdall_proto::Reach::Local,
+        );
         assert!(one_more.await.unwrap().is_err());
         assert_eq!(
-            db.find_channel("OneMore", "example.org").await.unwrap(),
+            db.find_channel("OneMore", "example.org", None)
+                .await
+                .unwrap(),
             None
         );
         // A name already taken costs nothing and says so.
-        let taken = db.create_channel("Channel0", "example.org", None, Some(maker(kim.id)));
+        let taken = db.create_channel(
+            "Channel0",
+            "example.org",
+            None,
+            Some(maker(kim.id)),
+            heimdall_proto::Reach::Local,
+        );
         assert_eq!(taken.await.unwrap(), Ok(None));
-        let room = heimdall_proto::channel_room_id("Channel7", "example.org");
+        let room = heimdall_proto::channel_room_id(
+            "Channel7",
+            "example.org",
+            heimdall_proto::Reach::Local,
+        );
         assert_eq!(
             db.channel_by_room(&room).await.unwrap().map(|(n, _)| n),
             Some(Some("Channel7".into()))
@@ -3890,10 +4111,16 @@ mod tests {
     #[tokio::test]
     async fn channel_rooms_are_filled_in_for_the_domain() {
         let db = Db::open_in_memory().await.unwrap();
-        db.create_channel("Hiking", "example.org", None, None)
-            .await
-            .unwrap()
-            .unwrap();
+        db.create_channel(
+            "Hiking",
+            "example.org",
+            None,
+            None,
+            heimdall_proto::Reach::Local,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         // As a channel made before room ids were stored, or under another
         // domain, would have it.
         sqlx::query("UPDATE channels SET room_id = NULL")
@@ -3901,7 +4128,8 @@ mod tests {
             .await
             .unwrap();
         db.fill_channel_rooms("example.net").await.unwrap();
-        let room = heimdall_proto::channel_room_id("Hiking", "example.net");
+        let room =
+            heimdall_proto::channel_room_id("Hiking", "example.net", heimdall_proto::Reach::Local);
         assert!(db.channel_by_room(&room).await.unwrap().is_some());
     }
 
@@ -3941,6 +4169,8 @@ mod tests {
         state: &ChannelState,
     ) -> Result<bool, String> {
         db.move_channel(&ChannelMove {
+            domain: "example.org",
+            open: false,
             per_account: 0,
             private_per_account: 0,
             room: from,
@@ -3966,13 +4196,21 @@ mod tests {
             ..maker(kim.id)
         };
         for name in ["A", "B"] {
-            db.create_channel(name, "example.org", Some(&state), Some(pool))
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
+            db.create_channel(
+                name,
+                "example.org",
+                Some(&state),
+                Some(pool),
+                heimdall_proto::Reach::Local,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         }
-        let room = |name: &str| heimdall_proto::channel_room_id(name, "example.org");
+        let room = |name: &str| {
+            heimdall_proto::channel_room_id(name, "example.org", heimdall_proto::Reach::Local)
+        };
         // Each room has its conversation, as a channel in use does.
         let group = |id: String| {
             let db = db.clone();
@@ -3989,6 +4227,8 @@ mod tests {
             let (db, state) = (db.clone(), state.clone());
             async move {
                 db.move_channel(&ChannelMove {
+                    domain: "example.org",
+                    open: false,
                     per_account: 1,
                     private_per_account: most,
                     room: &from,
@@ -4016,6 +4256,8 @@ mod tests {
         group("private-a".into()).await;
         let again = db
             .move_channel(&ChannelMove {
+                domain: "example.org",
+                open: false,
                 per_account: 1,
                 private_per_account: 1,
                 room: "private-a",
@@ -4043,10 +4285,16 @@ mod tests {
             let (db, state) = (db.clone(), state.clone());
             async move {
                 db.move_channel(&ChannelMove {
+                    domain: "example.org",
+                    open: false,
                     per_account: 1,
                     private_per_account: 1,
                     room: from,
-                    new_room: &heimdall_proto::channel_room_id(name, "example.org"),
+                    new_room: &heimdall_proto::channel_room_id(
+                        name,
+                        "example.org",
+                        heimdall_proto::Reach::Local,
+                    ),
                     name: Some(name),
                     state: &state,
                     epoch: 0,
@@ -4070,7 +4318,9 @@ mod tests {
     async fn moves_hold_a_name_only_when_made_invite_only_and_are_counted() {
         let db = Db::open_in_memory().await.unwrap();
         let state = new_channel_state(1);
-        let room = |name: &str| heimdall_proto::channel_room_id(name, "example.org");
+        let room = |name: &str| {
+            heimdall_proto::channel_room_id(name, "example.org", heimdall_proto::Reach::Local)
+        };
         let group = |id: String| {
             let db = db.clone();
             async move {
@@ -4081,7 +4331,13 @@ mod tests {
             }
         };
         let made = db
-            .create_channel("A", "example.org", Some(&new_channel_state(1)), None)
+            .create_channel(
+                "A",
+                "example.org",
+                Some(&new_channel_state(1)),
+                None,
+                heimdall_proto::Reach::Local,
+            )
             .await
             .unwrap()
             .unwrap()
@@ -4097,7 +4353,7 @@ mod tests {
         assert_eq!(db.store_text(&a, None, 1, b"late").await.unwrap(), None);
         assert!(db.rooms_with_items().await.unwrap().is_empty());
         let made = db
-            .create_channel("a", "example.org", None, None)
+            .create_channel("a", "example.org", None, None, heimdall_proto::Reach::Local)
             .await
             .unwrap()
             .unwrap()
@@ -4110,7 +4366,9 @@ mod tests {
         // away to find where it went.
         group(b.clone()).await;
         assert_eq!(try_move(&db, &b, "p0", None, &state).await, Ok(false));
-        let refused = db.create_channel("B", "example.org", None, None).await;
+        let refused = db
+            .create_channel("B", "example.org", None, None, heimdall_proto::Reach::Local)
+            .await;
         assert!(
             refused
                 .unwrap()
@@ -4162,12 +4420,19 @@ mod tests {
         let db = Db::open_in_memory().await.unwrap();
         let kim = db.create_user("Kim", "kim password").await.unwrap();
         let state = new_channel_state(1);
-        let room = |name: &str| heimdall_proto::channel_room_id(name, "example.org");
+        let room = |name: &str| {
+            heimdall_proto::channel_room_id(name, "example.org", heimdall_proto::Reach::Local)
+        };
         for private in ["p0", "p1"] {
-            db.create_private_channel(private, &new_channel_state(1), maker(kim.id))
-                .await
-                .unwrap()
-                .unwrap();
+            db.create_private_channel(
+                private,
+                &new_channel_state(1),
+                maker(kim.id),
+                heimdall_proto::Reach::Local,
+            )
+            .await
+            .unwrap()
+            .unwrap();
             db.create_room(private, &[1], &[1], false, None)
                 .await
                 .unwrap()
@@ -4177,9 +4442,14 @@ mod tests {
         // group, history and a welcome message.
         let e = room("E");
         assert_eq!(
-            db.create_private_channel(&e, &new_channel_state(2), maker(kim.id))
-                .await
-                .unwrap(),
+            db.create_private_channel(
+                &e,
+                &new_channel_state(2),
+                maker(kim.id),
+                heimdall_proto::Reach::Local
+            )
+            .await
+            .unwrap(),
             Ok(true)
         );
         db.create_room(&e, &[1], &[1], false, None)
@@ -4212,7 +4482,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        db.create_channel("G", "example.org", None, None)
+        db.create_channel("G", "example.org", None, None, heimdall_proto::Reach::Local)
             .await
             .unwrap()
             .unwrap()
@@ -4237,8 +4507,14 @@ mod tests {
         let made = futures_util::future::join_all((0..64).map(|i| {
             let db = db.clone();
             async move {
-                db.create_channel(&format!("C{i}"), "example.org", None, None)
-                    .await
+                db.create_channel(
+                    &format!("C{i}"),
+                    "example.org",
+                    None,
+                    None,
+                    heimdall_proto::Reach::Local,
+                )
+                .await
             }
         }))
         .await;

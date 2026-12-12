@@ -423,19 +423,31 @@ mod tests {
         assert_eq!(db.block_name(" LOBBY ").await.unwrap(), Ok(false));
         assert!(db.block_name("").await.unwrap().is_err());
         assert_eq!(
-            db.create_channel("lobby", "example.org", None, None)
-                .await
-                .unwrap(),
+            db.create_channel(
+                "lobby",
+                "example.org",
+                None,
+                None,
+                heimdall_proto::Reach::Local
+            )
+            .await
+            .unwrap(),
             Err(super::super::BLOCKED_NAME.to_string())
         );
         assert_eq!(db.blocked_names().await.unwrap(), ["Lobby"]);
         assert!(db.unblock_name("lObBy").await.unwrap());
         assert!(
-            db.create_channel("lobby", "example.org", None, None)
-                .await
-                .unwrap()
-                .unwrap()
-                .is_some()
+            db.create_channel(
+                "lobby",
+                "example.org",
+                None,
+                None,
+                heimdall_proto::Reach::Local
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .is_some()
         );
     }
 }

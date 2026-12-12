@@ -6,6 +6,7 @@ use axum::extract::{FromRequest, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use bytes::Bytes;
+use heimdall_proto::Reach;
 use heimdall_proto::federation::{
     AskAnswer, AskQuery, ChannelAnswer, ChannelListAnswer, ChannelListQuery, ChannelQuery,
     DirectoryAnswer, DirectoryQuery, MAX_DIRECTORY_BATCH, Note, Ping, Pong, Refusal, RemoteAccount,
@@ -215,9 +216,10 @@ async fn channel(
     let mut name = if query.name.len() <= MAX_ASKED_NAME {
         state
             .db
-            .find_channel(&query.name, &state.config.domain)
+            .find_channel(&query.name, &state.config.domain, Some(Reach::Federated))
             .await
             .map_err(failed)?
+            .map(|(name, _)| name)
     } else {
         None
     };
@@ -239,10 +241,11 @@ async fn channel(
     let invite_only = listed.is_some();
     // A channel that does not take people from the asking server is
     // answered as no channel: by its staff's signed rules, or by the
-    // operator's list.
+    // operator's list. So is one that lives on this server only.
     if name.is_some() {
-        let room = listed
-            .unwrap_or_else(|| heimdall_proto::channel_room_id(&query.name, &state.config.domain));
+        let room = listed.unwrap_or_else(|| {
+            heimdall_proto::channel_room_id(&query.name, &state.config.domain, Reach::Federated)
+        });
         let ruled_out = state
             .db
             .channel_by_room(&room)

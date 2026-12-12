@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use heimdall_proto::{
     AudioDown, AudioUp, ECHO_STREAM, LookupProblem, MAX_GROUP_MESSAGE, MAX_HISTORY_BATCH,
-    MAX_MESSAGE, MAX_MOVE_NOTE, MAX_NOTE, MAX_SEALED_WELCOME, REMOTE_PROOF_SECONDS, Retention,
-    RoomCommit, RoomEvent, RoomRequest, ServerMessage, ServerRole, room_id, valid_room,
+    MAX_MESSAGE, MAX_MOVE_NOTE, MAX_NOTE, MAX_SEALED_WELCOME, REMOTE_PROOF_SECONDS, Reach,
+    Retention, RoomCommit, RoomEvent, RoomRequest, ServerMessage, ServerRole, room_id, valid_room,
     verify_remote_room_proof, verify_room_proof,
 };
 
@@ -1640,9 +1640,14 @@ async fn handle_inner(
             };
             send(event);
         }
-        RoomRequest::ChannelFind { name } => {
+        RoomRequest::ChannelFind { name, reach } => {
             let query = name.clone();
-            let (name, domain) = match state.config.place_channel(&name) {
+            // A sign typed in front of the name says which is meant.
+            let (name, domain, reach) = match state
+                .config
+                .place_channel_reach(&name)
+                .map(|(name, domain, typed)| (name, domain, typed.or(reach)))
+            {
                 Ok(placed) => placed,
                 Err(message) => {
                     return Ok(send(RoomEvent::Error {
@@ -1678,25 +1683,36 @@ async fn handle_inner(
                             name,
                             created: false,
                             invite_only,
+                            local: false,
                             problem,
                         },
                     );
                 });
                 return Ok(());
             }
-            // A public channel, or an invite-only one on the public list.
-            let (name, invite_only) = match db.find_channel(&name, &state.config.domain).await? {
-                Some(name) => (Some(name), false),
-                None => match db.listed_room(&name, &state.config.domain).await? {
-                    Some((room, name)) if !db.channel_suspended(&room).await? => (Some(name), true),
-                    _ => (None, false),
-                },
-            };
+            // A public channel, or an invite-only one on the public list:
+            // of the reach asked for, if one was.
+            let (name, invite_only, local) =
+                match db.find_channel(&name, &state.config.domain, reach).await? {
+                    Some((name, found)) => (Some(name), false, found == Reach::Local),
+                    None => match db.listed_room(&name, &state.config.domain).await? {
+                        Some((room, name)) if !db.channel_suspended(&room).await? => {
+                            let local = db.channel_is_local(&room).await?;
+                            if reach.is_some_and(|asked| asked != crate::db::reach_of(local)) {
+                                (None, false, false)
+                            } else {
+                                (Some(name), true, local)
+                            }
+                        }
+                        _ => (None, false, false),
+                    },
+                };
             send(RoomEvent::Channel {
                 query,
                 name,
                 created: false,
                 invite_only,
+                local,
                 problem: None,
             });
         }
@@ -1922,6 +1938,7 @@ async fn handle_inner(
             name,
             roster,
             rules,
+            federated,
         } => {
             if db.is_restricted(user_id).await? {
                 return Ok(send(RoomEvent::Error {
@@ -1931,8 +1948,17 @@ async fn handle_inner(
                 }));
             }
             let query = name.clone();
-            let name = match state.config.local_channel(&name) {
-                Ok(name) => name,
+            // New channels live on this server only. A sign typed in
+            // front of the name says otherwise, as `federated` does.
+            let (name, reach) = match state.config.place_channel_reach(&name) {
+                Ok((_, Some(domain), _)) => {
+                    return Ok(send(RoomEvent::Error {
+                        room: None,
+                        request: None,
+                        message: format!("{} is on another server ({domain}).", query.trim()),
+                    }));
+                }
+                Ok((name, None, typed)) => (name, typed.unwrap_or(crate::db::reach_of(!federated))),
                 Err(message) => {
                     return Ok(send(RoomEvent::Error {
                         room: None,
@@ -1951,9 +1977,16 @@ async fn handle_inner(
                     }));
                 }
             };
+            if reach == Reach::Federated && state.federation.is_none() {
+                return Ok(send(RoomEvent::Error {
+                    room: None,
+                    request: None,
+                    message: NO_OTHER_SERVERS.into(),
+                }));
+            }
             // The same lock as Open, so nobody opens the room under what
             // was there before while the channel takes it.
-            let room = heimdall_proto::channel_room_id(&name, &state.config.domain);
+            let room = heimdall_proto::channel_room_id(&name, &state.config.domain, reach);
             // Its first roster of admins: for this room, signed by the
             // creator, who is on it.
             let first = match roster {
@@ -1966,7 +1999,7 @@ async fn handle_inner(
                 }
                 None => None,
                 Some(roster) => {
-                    match first_state(&room, roster, rules, false, &state.config.domain) {
+                    match first_state(&room, roster, rules, false, &state.config.domain, reach) {
                         Some(first) => Some(first),
                         None => {
                             return Ok(send(RoomEvent::Error {
@@ -1994,6 +2027,7 @@ async fn handle_inner(
                     &state.config.domain,
                     first.as_ref(),
                     Some(who.maker(state, role)),
+                    reach,
                 )
                 .await?
             {
@@ -2011,6 +2045,7 @@ async fn handle_inner(
                         name: Some(made.name),
                         created: true,
                         invite_only: false,
+                        local: reach == Reach::Local,
                         problem: None,
                     })
                 }
@@ -2024,6 +2059,7 @@ async fn handle_inner(
                         invite_only: listed.is_some(),
                         name: listed.map(|(_, name)| name),
                         created: false,
+                        local: false,
                         problem: None,
                     })
                 }
@@ -2038,8 +2074,18 @@ async fn handle_inner(
             room,
             roster,
             rules,
+            federated,
         } => {
-            let Some(first) = first_state(&room, roster, rules, true, &state.config.domain) else {
+            let reach = crate::db::reach_of(!federated);
+            if federated && state.federation.is_none() {
+                return Ok(send(RoomEvent::Error {
+                    room: None,
+                    request: None,
+                    message: NO_OTHER_SERVERS.into(),
+                }));
+            }
+            let Some(first) = first_state(&room, roster, rules, true, &state.config.domain, reach)
+            else {
                 return Ok(send(RoomEvent::Error {
                     room: None,
                     request: None,
@@ -2065,7 +2111,7 @@ async fn handle_inner(
             // contact conversation's id could make it a channel they rule.
             let _writing = state.room_locks.lock(&room).await;
             match db
-                .create_private_channel(&room, &first, who.maker(state, role))
+                .create_private_channel(&room, &first, who.maker(state, role), reach)
                 .await?
             {
                 Ok(true) => {
@@ -2328,6 +2374,18 @@ async fn handle_inner(
             // between checking them and opening.
             let _writing = state.room_locks.lock(&room).await;
             let found = db.channel_by_room(&room).await?;
+            // A channel that lives on this server only is not there for
+            // an account of another, nor is a room it moved away from:
+            // the answer is the one for a room it holds no key to,
+            // whatever it holds.
+            if who.remote && db.room_is_local(&room).await? {
+                send(RoomEvent::Error {
+                    room: None,
+                    request: None,
+                    message: "You do not have access to that conversation.".into(),
+                });
+                return Ok(());
+            }
             // A channel the staff suspended opens for nobody, of this
             // server or another, whatever its rules say.
             if found.is_some() && db.channel_suspended(&room).await? {
@@ -2500,6 +2558,11 @@ async fn handle_inner(
                         epoch,
                         data,
                     });
+                }
+                // This server's own accounts are told of a channel that
+                // other servers can reach.
+                if !who.remote && !db.channel_is_local(&room).await? {
+                    send(RoomEvent::ChannelOpen { room: room.clone() });
                 }
                 // An invite-only channel on the public list: its members
                 // are told it is, and its admins who waits to be let in.
@@ -2977,7 +3040,8 @@ async fn handle_inner(
                 });
                 return Ok(());
             }
-            if let Some(message) = unfit(&rules, &state.config.domain) {
+            let reach = crate::db::reach_of(db.channel_is_local(&room).await?);
+            if let Some(message) = unfit(&rules, &state.config.domain, reach) {
                 send(RoomEvent::Error {
                     room: None,
                     request: None,
@@ -3090,7 +3154,8 @@ async fn handle_inner(
             if rules.room != room || rules.private != name.is_none() {
                 return Ok(send(err("Those rules are for another channel.")));
             }
-            if let Some(message) = unfit(&rules, &state.config.domain) {
+            let reach = crate::db::reach_of(db.channel_is_local(&room).await?);
+            if let Some(message) = unfit(&rules, &state.config.domain, reach) {
                 return Ok(send(err(message)));
             }
             if rules.version <= version {
@@ -3392,6 +3457,7 @@ async fn handle_inner(
             epoch,
             data,
             signature,
+            open: opens,
         } => {
             let err = |message: String| RoomEvent::Error {
                 room: Some(room.clone()),
@@ -3423,6 +3489,18 @@ async fn handle_inner(
             if !state.throttle.edit(user_id) {
                 return Ok(send(err("Too many channel changes. Wait a minute.".into())));
             }
+            // Opened to other servers, it stays open. Nothing else changes
+            // how far a channel reaches.
+            let was_local = db.channel_is_local(&room).await?;
+            if opens && !was_local {
+                return Ok(send(err(
+                    "Other servers can reach this channel already.".into()
+                )));
+            }
+            if opens && state.federation.is_none() {
+                return Ok(send(err(NO_OTHER_SERVERS.into())));
+            }
+            let reach = crate::db::reach_of(was_local && !opens);
             // Made public, its room must be the one its name gives.
             let name = match name {
                 None => None,
@@ -3437,7 +3515,9 @@ async fn handle_inner(
                             return Ok(send(err(format!("Invalid channel name: {e}."))));
                         }
                     };
-                    if heimdall_proto::channel_room_id(&name, &state.config.domain) != new_room {
+                    if heimdall_proto::channel_room_id(&name, &state.config.domain, reach)
+                        != new_room
+                    {
                         return Ok(send(err("Something went wrong (a public channel's room must be the one its name gives). Try again.".into())));
                     }
                     Some(name)
@@ -3477,7 +3557,7 @@ async fn handle_inner(
             let Some(rules) = policy.open(&admins.roster.admins, admins.roster.index) else {
                 return Ok(send(err(RULES_REFUSED.into())));
             };
-            if let Some(message) = unfit(&rules, &state.config.domain) {
+            if let Some(message) = unfit(&rules, &state.config.domain, reach) {
                 return Ok(send(err(message.into())));
             }
             let key = policy.by.clone();
@@ -3527,6 +3607,8 @@ async fn handle_inner(
                     new_room: &new_room,
                     name: name.as_deref(),
                     state: &moved,
+                    open: opens,
+                    domain: &state.config.domain,
                     epoch,
                     data: &data,
                     version,
@@ -3716,6 +3798,11 @@ pub(crate) async fn public_list_for(
             .state
             .as_ref()
             .and_then(|c| server_rules(c, &listed.room));
+        // Another server is told nothing of a channel that lives on
+        // this one only.
+        if origin.is_some() && listed.local {
+            continue;
+        }
         if let Some(origin) = origin {
             let mut own = lists
                 .iter()
@@ -3736,6 +3823,7 @@ pub(crate) async fn public_list_for(
             name: listed.name,
             description: listed.description,
             invite_only: listed.invite_only,
+            local: listed.local,
         });
     }
     Ok((channels, false))
@@ -3855,11 +3943,12 @@ fn first_state(
     rules: Option<heimdall_proto::moderation::SignedPolicy>,
     private: bool,
     domain: &str,
+    reach: Reach,
 ) -> Option<ChannelState> {
     if roster.roster.len() > MAX_ROSTER
         || rules
             .as_ref()
-            .is_some_and(|r| r.policy.len() > MAX_POLICY || !fit(r, domain))
+            .is_some_and(|r| r.policy.len() > MAX_POLICY || !fit(r, domain, reach))
     {
         return None;
     }
@@ -3976,7 +4065,25 @@ pub(crate) const NOT_FROM_YOUR_SERVER: &str = "This channel does not take people
 /// `domain`, whoever signed them: a ban that is not a whole address or a
 /// whole server, or a list of servers that is not domains or leaves this
 /// server out.
-fn unfit(rules: &heimdall_proto::moderation::Policy, domain: &str) -> Option<&'static str> {
+///
+/// Rules that name one server as the only one the channel lives on are
+/// for a channel that does, on this server. Such a channel may still
+/// have rules that do not say it: those signed before channels had a
+/// reach.
+fn unfit(
+    rules: &heimdall_proto::moderation::Policy,
+    domain: &str,
+    reach: Reach,
+) -> Option<&'static str> {
+    if let Some(own) = &rules.local_to
+        && (reach == Reach::Federated || !own.trim().eq_ignore_ascii_case(domain))
+    {
+        return Some(if reach == Reach::Federated {
+            RULES_FOR_ONE_SERVER
+        } else {
+            RULES_FOR_ANOTHER_SERVER
+        });
+    }
     if !rules.bans_are_whole() {
         Some(BANS_NOT_WHOLE)
     } else if !rules.servers_are_domains() {
@@ -3995,10 +4102,19 @@ fn unfit(rules: &heimdall_proto::moderation::Policy, domain: &str) -> Option<&'s
 
 /// Whether signed rules, checked or not, are ones a channel on this
 /// server can have ([`unfit`]).
-fn fit(policy: &heimdall_proto::moderation::SignedPolicy, domain: &str) -> bool {
+fn fit(policy: &heimdall_proto::moderation::SignedPolicy, domain: &str, reach: Reach) -> bool {
     serde_json::from_slice::<heimdall_proto::moderation::Policy>(&policy.policy)
-        .is_ok_and(|p| unfit(&p, domain).is_none())
+        .is_ok_and(|p| unfit(&p, domain, reach).is_none())
 }
+
+/// Said when a channel for other servers is asked of a server that
+/// talks to none.
+const NO_OTHER_SERVERS: &str =
+    "This server does not talk to other servers, so its channels live on it only.";
+const RULES_FOR_ONE_SERVER: &str =
+    "Those rules are for a channel on one server only, and other servers can reach this one.";
+const RULES_FOR_ANOTHER_SERVER: &str =
+    "Those rules name another server as the only one the channel lives on.";
 
 /// Stops following `room` for each server its new rules no longer take
 /// people from, by their list of servers or by a ban of the whole

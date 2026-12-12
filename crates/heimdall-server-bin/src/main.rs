@@ -1409,18 +1409,24 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
                 println!("No channels yet.");
             }
             for channel in channels {
+                let local = db.channel_is_local(&channel.room).await?;
                 let mut line = match &channel.name {
                     Some(name) => format!(
                         "{}: room {}",
-                        heimdall_proto::channel_address(name, domain),
+                        db.shown_address(&channel.room, name, domain).await?,
                         channel.room
                     ),
                     None => match db.listing(&channel.room).await? {
                         Some(listing) => format!(
                             "Invite-only, on the public list as {}: room {}",
-                            heimdall_proto::channel_address(&listing.name, domain),
+                            db.shown_address(&channel.room, &listing.name, domain)
+                                .await?,
                             channel.room
                         ),
+                        // It has no address to say it with.
+                        None if local => {
+                            format!("Invite-only, this server only: room {}", channel.room)
+                        }
                         None => format!("Invite-only: room {}", channel.room),
                     },
                 };
@@ -1536,7 +1542,13 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
             }
             let mut on_the_list = 0;
             for channel in listed {
-                let address = heimdall_proto::channel_address(&channel.name, domain);
+                // `&General` lives on this server only; other servers can
+                // reach `#General@example.org`.
+                let address = if channel.local {
+                    heimdall_proto::local_channel_address(&channel.name)
+                } else {
+                    heimdall_proto::channel_address(&channel.name, domain)
+                };
                 if !channel.invite_only {
                     println!("{address}");
                     continue;
@@ -1559,7 +1571,7 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
         }
         ChannelCommand::Reset { name } => {
             let name = own_channel(&name, domain)?;
-            let room = heimdall_proto::channel_room_id(&name, domain);
+            let room = name_room(db, &name, domain).await?;
             if db.reset_room(&room).await? {
                 println!(
                     "Started {} over. Members join the new conversation the next time they connect.",
@@ -1584,12 +1596,16 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
         }
         ChannelCommand::Purge { name } => {
             let name = own_channel(&name, domain)?;
-            let room = heimdall_proto::channel_room_id(&name, domain);
+            let room = name_room(db, &name, domain).await?;
             let gone = db.purge_room(&room).await?;
             println!("Deleted {gone} stored items from {}.", name.trim());
         }
         ChannelCommand::Servers { name } => {
             let (room, name) = public_channel(db, &name, domain).await?;
+            if db.channel_is_local(&room).await? {
+                println!("{}", local_only(&name));
+                return Ok(());
+            }
             let listed = db.channel_servers(&room).await?;
             if listed.is_empty() {
                 println!("{name} takes people from any server: no list is set here.");
@@ -1620,6 +1636,9 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
             domain: server,
         } => {
             let (room, name) = public_channel(db, &name, domain).await?;
+            if db.channel_is_local(&room).await? {
+                anyhow::bail!("{}", local_only(&name));
+            }
             let server = other_server(&server, domain)?;
             let first = db.channel_servers(&room).await?.is_empty();
             if !db.allow_channel_server(&room, &server).await? {
@@ -1695,24 +1714,46 @@ fn pool_size(typed: &str) -> Result<PoolSize, String> {
 }
 
 /// The name of one of this server's channels as it is typed: `General`,
-/// `#General`, or its whole address, `#General@example.org`. Anything
-/// else that has no `@` in it is given back as it is, for a room id.
+/// `&General`, `#General`, or its whole address, `#General@example.org`.
+/// Anything else that has no `@` in it is given back as it is, for a
+/// room id. A server has one public channel of a name, so the sign in
+/// front does not choose between two.
 fn own_channel(raw: &str, domain: &str) -> anyhow::Result<String> {
-    match heimdall_proto::typed_channel(raw).map_err(anyhow::Error::msg)? {
-        (_, Some(other)) if !other.eq_ignore_ascii_case(domain) => anyhow::bail!(
+    let typed = heimdall_proto::typed_channel(raw).map_err(anyhow::Error::msg)?;
+    match typed.domain {
+        Some(other) if !other.eq_ignore_ascii_case(domain) => anyhow::bail!(
             "{} is on another server. This command is for the channels of {domain}.",
             raw.trim()
         ),
-        (name, _) => Ok(name.to_string()),
+        _ => Ok(typed.name.to_string()),
     }
+}
+
+/// Said of a channel that lives on this server only, where a command is
+/// about the servers a channel takes people from.
+fn local_only(name: &str) -> String {
+    format!(
+        "{name} is on this server only: it takes nobody from another server. One of its owners opens it to other servers from an app."
+    )
+}
+
+/// The room the public channel called `name` is in: the one its name
+/// gives a channel of its reach. With no such channel, the one the name
+/// gives a channel that lives on this server only.
+async fn name_room(db: &Db, name: &str, domain: &str) -> anyhow::Result<String> {
+    let reach = db
+        .find_channel(name, domain, None)
+        .await?
+        .map_or(heimdall_proto::Reach::Local, |(_, reach)| reach);
+    Ok(heimdall_proto::channel_room_id(name, domain, reach))
 }
 
 /// The room of the public channel called `name` and the name as the
 /// channel spells it.
 async fn public_channel(db: &Db, name: &str, domain: &str) -> anyhow::Result<(String, String)> {
     let name = &own_channel(name, domain)?;
-    match db.find_channel(name, domain).await? {
-        Some(found) => Ok((heimdall_proto::channel_room_id(name, domain), found)),
+    match db.find_channel(name, domain, None).await? {
+        Some((found, reach)) => Ok((heimdall_proto::channel_room_id(name, domain, reach), found)),
         None => anyhow::bail!(
             "No public channel named {}. An invite-only channel's staff set its servers from the app.",
             name.trim()
@@ -1758,8 +1799,8 @@ fn invite_link_line(link: &heimdall_proto::TicketInfo) -> String {
 
 async fn any_channel(db: &Db, name: &str, domain: &str) -> anyhow::Result<String> {
     let name = &own_channel(name, domain)?;
-    if db.find_channel(name, domain).await?.is_some() {
-        return Ok(heimdall_proto::channel_room_id(name, domain));
+    if let Some((_, reach)) = db.find_channel(name, domain, None).await? {
+        return Ok(heimdall_proto::channel_room_id(name, domain, reach));
     }
     if db.channel_by_room(name).await?.is_some() {
         return Ok(name.to_string());

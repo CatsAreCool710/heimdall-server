@@ -140,7 +140,7 @@ fn admins_of(state: &heimdall_proto::moderation::ChannelState) -> Vec<Vec<u8>> {
 
 /// The room of public channel `name` on the test server.
 fn channel_room(name: &str) -> String {
-    RoomKey::for_channel(name, "example.org").id()
+    RoomKey::for_channel(name, "example.org", heimdall_proto::Reach::Local).id()
 }
 
 /// A server whose owners opened public channels to everyone, unless
@@ -1145,6 +1145,7 @@ async fn owners_run_the_server_and_choose_its_admins() {
     send_room(
         &mut kim.ws,
         RoomRequest::ChannelCreate {
+            federated: false,
             name: "Hiking".into(),
             roster: Some(admin.first(&room)),
             rules: Some(admin.sign_policy(&Policy {
@@ -1160,7 +1161,7 @@ async fn owners_run_the_server_and_choose_its_admins() {
         recv_room(&mut kim.ws).await,
         RoomEvent::Channel { created: true, .. }
     ));
-    let channel = RoomKey::for_channel("Hiking", "example.org");
+    let channel = RoomKey::for_channel("Hiking", "example.org", heimdall_proto::Reach::Local);
     let open = kim.open_request(&channel, None);
     send_room(&mut kim.ws, open).await;
     match recv_room(&mut kim.ws).await {
@@ -1223,6 +1224,7 @@ async fn a_channel_starts_with_first_rules_only_its_admin_signed() {
         send_room(
             &mut kim.ws,
             RoomRequest::ChannelCreate {
+                federated: false,
                 name: "Hiking".into(),
                 roster: Some(admin.first(&room)),
                 rules: Some(policy),
@@ -1236,6 +1238,7 @@ async fn a_channel_starts_with_first_rules_only_its_admin_signed() {
     send_room(
         &mut kim.ws,
         RoomRequest::ChannelCreate {
+            federated: false,
             name: "Hiking".into(),
             roster: Some(admin.first(&room)),
             rules: Some(admin.sign_policy(&rules(false))),
@@ -1246,7 +1249,7 @@ async fn a_channel_starts_with_first_rules_only_its_admin_signed() {
         recv_room(&mut kim.ws).await,
         RoomEvent::Channel { created: true, .. }
     ));
-    let channel = RoomKey::for_channel("Hiking", "example.org");
+    let channel = RoomKey::for_channel("Hiking", "example.org", heimdall_proto::Reach::Local);
     let open = kim.open_request(&channel, None);
     send_room(&mut kim.ws, open).await;
     match recv_room(&mut kim.ws).await {
@@ -1793,6 +1796,7 @@ async fn names_are_the_same_however_they_are_written() {
     send_room(
         &mut kim.ws,
         RoomRequest::ChannelCreate {
+            federated: false,
             name: "Caf\u{e9}  Lounge".into(),
             roster: None,
             rules: None,
@@ -1806,13 +1810,14 @@ async fn names_are_the_same_however_they_are_written() {
     let name = name.unwrap();
     for spelling in ["CAF\u{c9} LOUNGE", " cafe\u{301} lounge "] {
         assert_eq!(
-            RoomKey::for_channel(spelling, "example.org").id(),
-            RoomKey::for_channel(&name, "example.org").id(),
+            RoomKey::for_channel(spelling, "example.org", heimdall_proto::Reach::Local).id(),
+            RoomKey::for_channel(&name, "example.org", heimdall_proto::Reach::Local).id(),
             "{spelling}"
         );
         send_room(
             &mut kim.ws,
             RoomRequest::ChannelFind {
+                reach: None,
                 name: spelling.into(),
             },
         )
@@ -1820,6 +1825,7 @@ async fn names_are_the_same_however_they_are_written() {
         assert_eq!(
             recv_room(&mut kim.ws).await,
             RoomEvent::Channel {
+                local: true,
                 query: spelling.into(),
                 name: Some(name.clone()),
                 created: false,
@@ -1830,6 +1836,7 @@ async fn names_are_the_same_however_they_are_written() {
         send_room(
             &mut kim.ws,
             RoomRequest::ChannelCreate {
+                federated: false,
                 name: spelling.into(),
                 roster: None,
                 rules: None,
@@ -3031,6 +3038,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
     send_room(
         &mut kim.ws,
         RoomRequest::ChannelCreate {
+            federated: false,
             name: "Hiking".into(),
             roster: None,
             rules: None,
@@ -3040,6 +3048,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
     assert_eq!(
         recv_room(&mut kim.ws).await,
         RoomEvent::Channel {
+            local: true,
             query: "Hiking".into(),
             name: Some("Hiking".into()),
             created: true,
@@ -3050,6 +3059,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
     send_room(
         &mut sam.ws,
         RoomRequest::ChannelCreate {
+            federated: false,
             name: "hiking".into(),
             roster: None,
             rules: None,
@@ -3059,6 +3069,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
     assert_eq!(
         recv_room(&mut sam.ws).await,
         RoomEvent::Channel {
+            local: false,
             query: "hiking".into(),
             name: None,
             created: false,
@@ -3069,6 +3080,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
     send_room(
         &mut sam.ws,
         RoomRequest::ChannelFind {
+            reach: None,
             name: "HIKING".into(),
         },
     )
@@ -3076,6 +3088,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
     assert_eq!(
         recv_room(&mut sam.ws).await,
         RoomEvent::Channel {
+            local: true,
             query: "HIKING".into(),
             name: Some("Hiking".into()),
             created: false,
@@ -3083,7 +3096,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
             problem: None,
         }
     );
-    let channel = RoomKey::for_channel("Hiking", "example.org");
+    let channel = RoomKey::for_channel("Hiking", "example.org", heimdall_proto::Reach::Local);
     kim.open(&channel).await;
     // Made closable, a channel's room could be wiped by whoever made it.
     send_room(
@@ -3141,6 +3154,7 @@ async fn only_the_channel_admins_moderate() {
     send_room(
         &mut kim.ws,
         RoomRequest::ChannelCreate {
+            federated: false,
             name: "Hiking".into(),
             roster: Some(admin.first(&channel_room("Hiking"))),
             rules: None,
@@ -3148,7 +3162,7 @@ async fn only_the_channel_admins_moderate() {
     )
     .await;
     recv_room(&mut kim.ws).await;
-    let channel = RoomKey::for_channel("Hiking", "example.org");
+    let channel = RoomKey::for_channel("Hiking", "example.org", heimdall_proto::Reach::Local);
     let room = channel.id();
     kim.open(&channel).await;
     let sam_sub = sam.open(&channel).await;
@@ -3268,6 +3282,7 @@ async fn channels_keep_banned_accounts_out() {
     send_room(
         &mut kim.ws,
         RoomRequest::ChannelCreate {
+            federated: false,
             name: "Hiking".into(),
             roster: Some(admin.first(&channel_room("Hiking"))),
             rules: None,
@@ -3275,7 +3290,7 @@ async fn channels_keep_banned_accounts_out() {
     )
     .await;
     recv_room(&mut kim.ws).await;
-    let channel = RoomKey::for_channel("Hiking", "example.org");
+    let channel = RoomKey::for_channel("Hiking", "example.org", heimdall_proto::Reach::Local);
     let room = channel.id();
 
     kim.open(&channel).await;
@@ -3985,6 +4000,7 @@ async fn nudges_reach_contacts_and_channels_only_from_admins() {
     send_room(
         &mut kim.ws,
         RoomRequest::ChannelCreate {
+            federated: false,
             name: "Hiking".into(),
             roster: Some(admin.first(&channel_room("Hiking"))),
             rules: None,
@@ -3992,7 +4008,7 @@ async fn nudges_reach_contacts_and_channels_only_from_admins() {
     )
     .await;
     recv_room(&mut kim.ws).await;
-    let channel = RoomKey::for_channel("Hiking", "example.org");
+    let channel = RoomKey::for_channel("Hiking", "example.org", heimdall_proto::Reach::Local);
     let room = channel.id();
     let mut ana = connect(&server.url, "Ana").await;
     ana.open(&channel).await;
@@ -4357,6 +4373,7 @@ async fn private_channel(kim: &mut Person, key: &RoomKey, admin: &ChannelAdmin) 
     send_room(
         &mut kim.ws,
         RoomRequest::PrivateChannelCreate {
+            federated: false,
             room: key.id(),
             roster: admin.first(&key.id()),
             rules: None,
@@ -4433,6 +4450,7 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
         send_room(
             &mut kim.ws,
             RoomRequest::PrivateChannelCreate {
+                federated: false,
                 room,
                 roster,
                 rules: None,
@@ -4447,6 +4465,7 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
     send_room(
         &mut sam.ws,
         RoomRequest::PrivateChannelCreate {
+            federated: false,
             roster: ChannelAdmin::generate().first(&room),
             rules: None,
             room: room.clone(),
@@ -4461,7 +4480,14 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
     assert_eq!(admins_of(&state.unwrap()), [admin.public()]);
     assert!(server.db.list_channels().await.unwrap().is_empty());
     assert_eq!(server.db.count_private_channels().await.unwrap(), 1);
-    send_room(&mut sam.ws, RoomRequest::ChannelFind { name: "".into() }).await;
+    send_room(
+        &mut sam.ws,
+        RoomRequest::ChannelFind {
+            reach: None,
+            name: "".into(),
+        },
+    )
+    .await;
     assert!(matches!(
         recv_room(&mut sam.ws).await,
         RoomEvent::Channel { name: None, .. }
@@ -4549,6 +4575,7 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
     send_room(
         &mut kim.ws,
         RoomRequest::ChannelCreate {
+            federated: false,
             name: "Hiking".into(),
             roster: Some(named.first(&channel_room("Hiking"))),
             rules: None,
@@ -4556,7 +4583,7 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
     )
     .await;
     wait_room(&mut kim.ws, |e| matches!(e, RoomEvent::Channel { .. })).await;
-    let hiking = RoomKey::for_channel("Hiking", "example.org");
+    let hiking = RoomKey::for_channel("Hiking", "example.org", heimdall_proto::Reach::Local);
     kim.open(&hiking).await;
     send_room(
         &mut kim.ws,
@@ -4575,11 +4602,12 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
 
     // Anyone can work out a named channel's room, and make it an
     // invite-only one first: the named channel takes it back.
-    let lobby = RoomKey::for_channel("Lobby", "example.org");
+    let lobby = RoomKey::for_channel("Lobby", "example.org", heimdall_proto::Reach::Local);
     private_channel(&mut sam, &lobby, &ChannelAdmin::generate()).await;
     send_room(
         &mut kim.ws,
         RoomRequest::ChannelCreate {
+            federated: false,
             name: "Lobby".into(),
             roster: Some(named.first(&channel_room("Lobby"))),
             rules: None,
@@ -4611,7 +4639,7 @@ async fn a_name_taken_back_starts_its_room_over() {
     let mut kim = connect(&server.url, "Kim").await;
     let mut sam = connect(&server.url, "Sam").await;
     // Sam makes the name's room an invite-only channel first, and uses it.
-    let lobby = RoomKey::for_channel("Lobby", "example.org");
+    let lobby = RoomKey::for_channel("Lobby", "example.org", heimdall_proto::Reach::Local);
     let squatter = ChannelAdmin::generate();
     private_channel(&mut sam, &lobby, &squatter).await;
     sam.open(&lobby).await;
@@ -4629,6 +4657,7 @@ async fn a_name_taken_back_starts_its_room_over() {
     send_room(
         &mut kim.ws,
         RoomRequest::ChannelCreate {
+            federated: false,
             name: "Lobby".into(),
             roster: Some(admin.first(&channel_room("Lobby"))),
             rules: None,
@@ -4867,6 +4896,7 @@ fn move_request(
 ) -> RoomRequest {
     use heimdall_proto::moderation::Policy;
     RoomRequest::MoveChannel {
+        open: false,
         room: from.into(),
         new_room: to.id(),
         auth_key: to.auth_key(),
@@ -5181,17 +5211,21 @@ async fn channels_move_between_public_and_invite_only() {
     let mut sam = connect(&server.url, "Sam").await;
     let admin = ChannelAdmin::generate();
     let create = |name: &str, admin: &ChannelAdmin| RoomRequest::ChannelCreate {
+        federated: false,
         name: name.into(),
         roster: Some(admin.first(&channel_room(name))),
         rules: None,
     };
-    let find = |name: &str| RoomRequest::ChannelFind { name: name.into() };
+    let find = |name: &str| RoomRequest::ChannelFind {
+        reach: None,
+        name: name.into(),
+    };
     send_room(&mut kim.ws, create("Hiking", &admin)).await;
     assert!(matches!(
         recv_room(&mut kim.ws).await,
         RoomEvent::Channel { created: true, .. }
     ));
-    let hiking = RoomKey::for_channel("Hiking", "example.org");
+    let hiking = RoomKey::for_channel("Hiking", "example.org", heimdall_proto::Reach::Local);
     kim.open(&hiking).await;
     start_group(&mut kim, &hiking).await;
 
@@ -5241,7 +5275,7 @@ async fn channels_move_between_public_and_invite_only() {
     let lobby_admin = ChannelAdmin::generate();
     send_room(&mut sam.ws, create("Lobby", &lobby_admin)).await;
     recv_room(&mut sam.ws).await;
-    let lobby = RoomKey::for_channel("Lobby", "example.org");
+    let lobby = RoomKey::for_channel("Lobby", "example.org", heimdall_proto::Reach::Local);
     for (request, says) in [
         (
             move_request(
@@ -5290,7 +5324,7 @@ async fn channels_move_between_public_and_invite_only() {
     let books_admin = ChannelAdmin::generate();
     send_room(&mut sam.ws, create("Books", &books_admin)).await;
     recv_room(&mut sam.ws).await;
-    let books = RoomKey::for_channel("Books", "example.org");
+    let books = RoomKey::for_channel("Books", "example.org", heimdall_proto::Reach::Local);
     sam.open(&books).await;
     start_group(&mut sam, &books).await;
     let request = move_request(
@@ -6050,6 +6084,7 @@ async fn plain_channel(person: &mut Person, name: &str) -> RoomKey {
     send_room(
         &mut person.ws,
         RoomRequest::ChannelCreate {
+            federated: false,
             name: name.into(),
             roster: None,
             rules: None,
@@ -6060,7 +6095,7 @@ async fn plain_channel(person: &mut Person, name: &str) -> RoomKey {
         recv_room(&mut person.ws).await,
         RoomEvent::Channel { created: true, .. }
     ));
-    let key = RoomKey::for_channel(name, "example.org");
+    let key = RoomKey::for_channel(name, "example.org", heimdall_proto::Reach::Local);
     person.open(&key).await;
     key
 }
@@ -6286,6 +6321,7 @@ async fn nobody_on_a_channels_staff_acts_on_someone_above_them() {
     send_room(
         &mut kim.ws,
         RoomRequest::ChannelCreate {
+            federated: false,
             name: "Levels".into(),
             roster: Some(kim_key.0.sign_roster(
                 &heimdall_proto::moderation::NextRoster::first(&room).roster(team.clone()),
@@ -6298,7 +6334,7 @@ async fn nobody_on_a_channels_staff_acts_on_someone_above_them() {
         recv_room(&mut kim.ws).await,
         RoomEvent::Channel { created: true, .. }
     ));
-    let channel = RoomKey::for_channel("Levels", "example.org");
+    let channel = RoomKey::for_channel("Levels", "example.org", heimdall_proto::Reach::Local);
     let mut sam = connect(&server.url, "Sam").await;
     let mut ana = connect(&server.url, "Ana").await;
     let mut bo = connect(&server.url, "Bo").await;
@@ -6467,6 +6503,7 @@ async fn blocked_names_cannot_be_made_until_unblocked() {
     send_room(
         &mut sam.ws,
         RoomRequest::ChannelCreate {
+            federated: false,
             name: "SPAM".into(),
             roster: None,
             rules: None,
@@ -6601,11 +6638,7 @@ async fn a_full_channel_takes_no_new_members_not_even_staff() {
         "A channel can have at most 100000 members, or 0 for no limit.",
     )
     .await;
-    let record = server
-        .db
-        .audit_about("#Club@example.org", 10)
-        .await
-        .unwrap();
+    let record = server.db.audit_about("&Club", 10).await.unwrap();
     assert!(
         record
             .iter()
@@ -6651,6 +6684,7 @@ async fn owners_say_who_makes_channels_and_how_many() {
     )
     .await;
     let create = |name: &str| RoomRequest::ChannelCreate {
+        federated: false,
         name: name.into(),
         roster: None,
         rules: None,
@@ -6672,6 +6706,7 @@ async fn owners_say_who_makes_channels_and_how_many() {
     send_room(
         &mut sam.ws,
         RoomRequest::PrivateChannelCreate {
+            federated: false,
             room: key.id(),
             roster: admin.first(&key.id()),
             rules: None,
@@ -7156,6 +7191,7 @@ async fn an_account_kept_out_of_public_channels_opens_and_creates_none() {
     send_room(
         &mut sam.ws,
         RoomRequest::ChannelCreate {
+            federated: false,
             name: "Mine".into(),
             roster: None,
             rules: None,
@@ -7170,7 +7206,7 @@ async fn an_account_kept_out_of_public_channels_opens_and_creates_none() {
     assert!(
         server
             .db
-            .find_channel("Mine", "example.org")
+            .find_channel("Mine", "example.org", None)
             .await
             .unwrap()
             .is_none()
@@ -7298,6 +7334,7 @@ async fn a_suspended_channel_opens_for_nobody_until_it_is_lifted() {
     send_room(
         &mut sam.ws,
         RoomRequest::ChannelCreate {
+            federated: false,
             name: "Club".into(),
             roster: None,
             rules: None,
@@ -7358,13 +7395,13 @@ async fn a_suspended_channel_opens_for_nobody_until_it_is_lifted() {
             (
                 "Kim@example.org",
                 "suspended the channel",
-                "#Club@example.org",
+                "&Club",
                 "Reports about it."
             ),
             (
                 "Kim@example.org",
                 "lifted the suspension of the channel",
-                "#Club@example.org",
+                "&Club",
                 ""
             ),
         ]
@@ -7454,6 +7491,7 @@ async fn a_channels_staff_act_only_on_those_below_them() {
     send_room(
         &mut kim.ws,
         RoomRequest::ChannelCreate {
+            federated: false,
             name: "Ranks".into(),
             roster: Some(kim_key.0.sign_roster(
                 &heimdall_proto::moderation::NextRoster::first(&room).roster(team.clone()),
@@ -7466,7 +7504,7 @@ async fn a_channels_staff_act_only_on_those_below_them() {
         recv_room(&mut kim.ws).await,
         RoomEvent::Channel { created: true, .. }
     ));
-    let channel = RoomKey::for_channel("Ranks", "example.org");
+    let channel = RoomKey::for_channel("Ranks", "example.org", heimdall_proto::Reach::Local);
     let mut root = connect(&server.url, "Root").await;
     let mut sam = connect(&server.url, "Sam").await;
     let mut ana = connect(&server.url, "Ana").await;
@@ -7623,28 +7661,94 @@ async fn channels_and_people_are_told_apart_by_how_they_are_written() {
     let (mut kim, _) = login_as(&server.url, "Kim", "kim-device-1").await;
     let _sam = login(&server.url, "Sam").await;
     let create = |name: &str| RoomRequest::ChannelCreate {
+        federated: false,
         name: name.into(),
         roster: None,
         rules: None,
     };
-    // Its name alone, with the sign, or its whole address on this
-    // server: one channel, made once, and kept without the sign.
-    send_room(&mut kim, create("#Hiking@EXAMPLE.org")).await;
+    // Its name alone, or with & in front for a channel on this server
+    // only: one channel, made once, and kept without the sign.
+    send_room(&mut kim, create("&Hiking")).await;
     assert_eq!(
         recv_room(&mut kim).await,
         RoomEvent::Channel {
-            query: "#Hiking@EXAMPLE.org".into(),
+            local: true,
+            query: "&Hiking".into(),
             name: Some("Hiking".into()),
             created: true,
             invite_only: false,
             problem: None,
         }
     );
-    for typed in ["Hiking", "#hiking", "#HIKING@example.org"] {
-        send_room(&mut kim, RoomRequest::ChannelFind { name: typed.into() }).await;
+    // With # in front a channel that other servers can reach is meant.
+    // There is none, and this server, which talks to no other, makes
+    // none.
+    for typed in ["#hiking", "#HIKING@example.org"] {
+        for reach in [None, Some(heimdall_proto::Reach::Local)] {
+            send_room(
+                &mut kim,
+                RoomRequest::ChannelFind {
+                    reach,
+                    name: typed.into(),
+                },
+            )
+            .await;
+            assert_eq!(
+                recv_room(&mut kim).await,
+                RoomEvent::Channel {
+                    local: false,
+                    query: typed.into(),
+                    name: None,
+                    created: false,
+                    invite_only: false,
+                    problem: None,
+                },
+                "{typed}"
+            );
+        }
+        send_room(&mut kim, create(typed)).await;
+        error_saying(
+            &mut kim,
+            "This server does not talk to other servers, so its channels live on it only.",
+        )
+        .await;
+    }
+    // Asked for as one that other servers can reach, it is not found.
+    send_room(
+        &mut kim,
+        RoomRequest::ChannelFind {
+            reach: Some(heimdall_proto::Reach::Federated),
+            name: "Hiking".into(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_room(&mut kim).await,
+        RoomEvent::Channel { name: None, .. }
+    ));
+    // A channel written with & has no server in its address, and the
+    // sign is not part of a name.
+    send_room(&mut kim, create("&Hiking@example.org")).await;
+    error_saying(
+        &mut kim,
+        "A channel written with & is on one server only, and has no server in its address. Type &Hiking, or #Hiking@example.org for a channel that other servers can reach.",
+    )
+    .await;
+    send_room(&mut kim, create("&&Hiking")).await;
+    error_saying(&mut kim, "Invalid channel name: name cannot start with &.").await;
+    for typed in ["Hiking", "&hiking", " &HIKING "] {
+        send_room(
+            &mut kim,
+            RoomRequest::ChannelFind {
+                reach: None,
+                name: typed.into(),
+            },
+        )
+        .await;
         assert_eq!(
             recv_room(&mut kim).await,
             RoomEvent::Channel {
+                local: true,
                 query: typed.into(),
                 name: Some("Hiking".into()),
                 created: false,
@@ -7670,6 +7774,7 @@ async fn channels_and_people_are_told_apart_by_how_they_are_written() {
     send_room(
         &mut kim,
         RoomRequest::ChannelFind {
+            reach: None,
             name: "Hiking@example.org".into(),
         },
     )
@@ -7679,7 +7784,14 @@ async fn channels_and_people_are_told_apart_by_how_they_are_written() {
     error_saying(&mut kim, add_sign).await;
     // A person, or a whole server, where a channel is asked for.
     for typed in ["@sam@example.org", "@example.org"] {
-        send_room(&mut kim, RoomRequest::ChannelFind { name: typed.into() }).await;
+        send_room(
+            &mut kim,
+            RoomRequest::ChannelFind {
+                reach: None,
+                name: typed.into(),
+            },
+        )
+        .await;
         error_saying(
             &mut kim,
             &format!(
@@ -7745,6 +7857,7 @@ async fn a_new_server_keeps_public_channels_for_its_staff() {
     })
     .await;
     let create = |name: &str| RoomRequest::ChannelCreate {
+        federated: false,
         name: name.into(),
         roster: None,
         rules: None,
@@ -7778,7 +7891,7 @@ async fn a_new_server_keeps_public_channels_for_its_staff() {
     private_channel(&mut sam, &key, &admin).await;
     sam.open(&key).await;
     let_in(&mut sam, &key).await;
-    let public = RoomKey::for_channel("Lobby", "example.org");
+    let public = RoomKey::for_channel("Lobby", "example.org", heimdall_proto::Reach::Local);
     let made_public = move_request(
         &sam.challenge,
         &admin,
@@ -7847,6 +7960,7 @@ async fn invite_only_channels_come_from_each_accounts_pool() {
         send_room(
             &mut person.ws,
             RoomRequest::PrivateChannelCreate {
+                federated: false,
                 room: key.id(),
                 roster: admin.first(&key.id()),
                 rules: None,
@@ -8405,6 +8519,7 @@ async fn kims_channel(kim: &mut Person, key: &RoomKey) -> AccountSecret {
     send_room(
         &mut kim.ws,
         RoomRequest::PrivateChannelCreate {
+            federated: false,
             room: key.id(),
             roster,
             rules: None,
@@ -8484,6 +8599,7 @@ async fn requests_told(person: &mut Person, room: &str) -> Vec<String> {
 
 fn listed(name: &str, description: Option<&str>, requests: bool) -> heimdall_proto::ListedChannel {
     heimdall_proto::ListedChannel {
+        local: true,
         name: name.into(),
         description: description.map(str::to_string),
         invite_only: true,
@@ -8493,6 +8609,7 @@ fn listed(name: &str, description: Option<&str>, requests: bool) -> heimdall_pro
 
 fn public(name: &str) -> heimdall_proto::ListedChannel {
     heimdall_proto::ListedChannel {
+        local: true,
         name: name.into(),
         description: None,
         invite_only: false,
@@ -8504,6 +8621,7 @@ async fn make_public(person: &mut Person, name: &str) {
     send_room(
         &mut person.ws,
         RoomRequest::ChannelCreate {
+            federated: false,
             name: name.into(),
             roster: None,
             rules: None,
@@ -8555,7 +8673,7 @@ async fn an_owner_puts_an_invite_only_channel_on_the_public_list_and_takes_it_of
     turned_down(&mut kim, &room, "list_channel", "Only the channel's owners").await;
     // A channel that is not open here, or is no invite-only channel, is
     // not listed.
-    let lobby = RoomKey::for_channel("Lobby", "example.org");
+    let lobby = RoomKey::for_channel("Lobby", "example.org", heimdall_proto::Reach::Local);
     ana.open(&lobby).await;
     list_as(&mut ana, &nobody, &lobby, "Lobby", None).await;
     turned_down(
@@ -8630,6 +8748,7 @@ async fn an_owner_puts_an_invite_only_channel_on_the_public_list_and_takes_it_of
     send_room(
         &mut ana.ws,
         RoomRequest::ChannelFind {
+            reach: None,
             name: "GENERAL".into(),
         },
     )
@@ -8637,6 +8756,7 @@ async fn an_owner_puts_an_invite_only_channel_on_the_public_list_and_takes_it_of
     assert_eq!(
         answer(&mut ana).await,
         RoomEvent::Channel {
+            local: true,
             query: "GENERAL".into(),
             name: Some("General".into()),
             created: false,
@@ -8657,6 +8777,7 @@ async fn an_owner_puts_an_invite_only_channel_on_the_public_list_and_takes_it_of
     send_room(
         &mut ana.ws,
         RoomRequest::ChannelCreate {
+            federated: false,
             name: "general".into(),
             roster: None,
             rules: None,
@@ -8666,6 +8787,7 @@ async fn an_owner_puts_an_invite_only_channel_on_the_public_list_and_takes_it_of
     assert_eq!(
         answer(&mut ana).await,
         RoomEvent::Channel {
+            local: false,
             query: "general".into(),
             name: Some("General".into()),
             created: false,
@@ -8745,6 +8867,7 @@ async fn an_owner_puts_an_invite_only_channel_on_the_public_list_and_takes_it_of
     send_room(
         &mut ana.ws,
         RoomRequest::ChannelFind {
+            reach: None,
             name: "General".into(),
         },
     )
@@ -8752,6 +8875,7 @@ async fn an_owner_puts_an_invite_only_channel_on_the_public_list_and_takes_it_of
     assert_eq!(
         answer(&mut ana).await,
         RoomEvent::Channel {
+            local: false,
             query: "General".into(),
             name: None,
             created: false,
@@ -8797,6 +8921,7 @@ async fn listing_a_channel_follows_who_may_make_public_channels() {
     send_room(
         &mut sam.ws,
         RoomRequest::PrivateChannelCreate {
+            federated: false,
             room: sams.id(),
             roster,
             rules: None,
@@ -9160,7 +9285,7 @@ async fn a_listing_follows_its_channel_to_a_new_key_and_ends_when_it_goes_public
     // It becomes a public channel, by the name it was listed under: the
     // listing ends, nobody waits to be let in, and the name is the
     // public channel's.
-    let public_key = RoomKey::for_channel("General", "example.org");
+    let public_key = RoomKey::for_channel("General", "example.org", heimdall_proto::Reach::Local);
     let request = move_request(
         &kim.challenge,
         &admin,

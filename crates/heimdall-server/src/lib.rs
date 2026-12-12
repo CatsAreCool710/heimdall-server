@@ -257,8 +257,20 @@ impl Config {
     /// As [`Config::place`], for a channel: `#Name@domain`, or `#Name` or
     /// `Name` for one on this server. A person's address is refused.
     pub fn place_channel(&self, raw: &str) -> Result<(String, Option<String>), String> {
-        let (name, domain) = heimdall_proto::typed_channel(raw)?;
-        Ok(self.placed(name, domain))
+        let typed = heimdall_proto::typed_channel(raw)?;
+        Ok(self.placed(typed.name, typed.domain))
+    }
+
+    /// As [`Config::place_channel`], with what the sign in front says of
+    /// a channel on this server: `&Name` lives on it only, `#Name` can
+    /// be reached by other servers, and a bare `Name` is either.
+    pub fn place_channel_reach(
+        &self,
+        raw: &str,
+    ) -> Result<(String, Option<String>, Option<heimdall_proto::Reach>), String> {
+        let typed = heimdall_proto::typed_channel(raw)?;
+        let (name, domain) = self.placed(typed.name, typed.domain);
+        Ok((name, domain, typed.reach))
     }
 
     fn placed(&self, name: &str, domain: Option<&str>) -> (String, Option<String>) {
