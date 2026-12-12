@@ -748,7 +748,8 @@ conversations your server hosts.
   and sends it when it is back, trying again after 2 seconds, then 4,
   and so on up to every 5 minutes. A server that starts again asks
   every hosting server for what waits. After 24 hours, or past
-  `queue_megabytes` under
+  `queue_megabytes` for that server or `queue_total_megabytes` for all
+  servers together, under
   [`[federation.limits]`](configuration.md#federationlimits), the
   hosting server drops the oldest, and that server's people are told
   "Some messages ... may be missing". What was delivered is deleted

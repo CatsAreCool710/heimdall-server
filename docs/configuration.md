@@ -460,11 +460,21 @@ writes, these lines are commented out.
 - `queue_megabytes` (`64` to start with, from 1 to 100,000): the
   megabytes of encrypted messages your server holds for one server that
   it cannot reach. Past that, it drops the oldest, and that server's
-  people are told that messages may be missing. It is for each server,
-  with no limit for all of them together.
+  people are told that messages may be missing.
+- `queue_total_megabytes` (`1024` to start with, from 1 to 1,000,000):
+  the megabytes of encrypted messages your server holds for all other
+  servers together. Each server that follows a conversation gets its
+  own copy of what the conversation keeps, and any number of servers
+  can follow a public channel and then stop answering. Past the total,
+  the server most is held for loses its oldest, and its people are told
+  that messages may be missing. A server that takes what it is sent has
+  next to nothing held, and loses nothing. The log has "too much is
+  held for other servers together: dropped the oldest items held for
+  the one most is held for", with that server's domain as `peer`.
 - `new_peer_percent` (`25` to start with, from 1 to 100): the share of
   each limit, in percent, that a server gets during the first day your
-  server has to do with it. It does not apply to `queue_megabytes`.
+  server has to do with it. It does not apply to `queue_megabytes` or
+  `queue_total_megabytes`.
 
 ## Environment variables
 

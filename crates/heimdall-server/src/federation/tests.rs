@@ -3439,3 +3439,88 @@ async fn blocking_a_server_closes_its_voice_link_and_gives_it_no_other() {
     let again = super::voice::dial(&*net.federation().await, ORG).await;
     assert!(again.is_err(), "a blocked server got another voice link");
 }
+
+/// Each server's queue has its own limit. Any number of servers can
+/// follow a public channel and then not answer, and each gets a copy of
+/// what the channel keeps, so the queues are held to a total as well:
+/// past it, the server most waits for loses its oldest.
+#[tokio::test]
+async fn many_servers_together_cannot_fill_the_disk_with_what_waits_for_them() {
+    const KB: usize = 1024;
+    let (org, _net) = two(|_, section| section.limits.queue_total_megabytes = 1).await;
+    let federation = org.federation().await;
+    let now = crate::history::now();
+    let queue = |domain: &'static str, at: i64, size: usize| {
+        let db = &org.db;
+        async move {
+            db.queue_delivery(&[domain.to_string()], "room", at, &vec![b'x'; size])
+                .await
+                .unwrap()
+        }
+    };
+    let waits = |domain: &'static str| {
+        let db = &org.db;
+        async move {
+            let waiting = db.waiting_deliveries(domain, 100).await.unwrap();
+            let gaps = waiting
+                .iter()
+                .filter(|w| {
+                    matches!(
+                        serde_json::from_slice::<DeliveryItem>(&w.item),
+                        Ok(DeliveryItem::Gap { .. })
+                    )
+                })
+                .count();
+            (waiting.len() - gaps, gaps)
+        }
+    };
+
+    // Under the total, nothing is dropped, however it is shared out.
+    for n in 0..3 {
+        queue(NET, now - 30 + n, 300 * KB).await;
+    }
+    assert!(federation.hold_queues().await.unwrap().is_empty());
+    assert_eq!(waits(NET).await, (3, 0));
+
+    // Another server's queue takes the total past a megabyte. The one
+    // most waits for loses its oldest, and is left a note of the gap.
+    // The other, with little waiting, loses nothing.
+    queue(COM, now - 20, 200 * KB).await;
+    assert_eq!(
+        federation.hold_queues().await.unwrap(),
+        [(NET.to_string(), 1)]
+    );
+    assert_eq!(waits(NET).await, (2, 1));
+    assert_eq!(waits(COM).await, (1, 0));
+
+    // Whoever has the most waiting pays, not whoever was there first.
+    for n in 0..3 {
+        queue(COM, now - 10 + n, 300 * KB).await;
+    }
+    assert_eq!(
+        federation.hold_queues().await.unwrap(),
+        [(COM.to_string(), 3)]
+    );
+    assert_eq!(waits(NET).await, (2, 1));
+    assert_eq!(waits(COM).await, (1, 1));
+    let sizes = org.db.queue_sizes().await.unwrap();
+    let total: u64 = sizes.iter().map(|(_, bytes)| bytes).sum();
+    assert!(total <= 1024 * 1024, "{sizes:?}");
+
+    // A hundred servers that each hold a little are held to it too:
+    // none is under its own limit's way, and all of them lose.
+    let many: Vec<String> = (0..100)
+        .map(|n| format!("s{n}.example.heimdall.test"))
+        .collect();
+    org.db
+        .queue_delivery(&many, "room", now, &vec![b'x'; 50 * KB])
+        .await
+        .unwrap();
+    let lost = federation.hold_queues().await.unwrap();
+    assert!(!lost.is_empty());
+    let sizes = org.db.queue_sizes().await.unwrap();
+    let total: u64 = sizes.iter().map(|(_, bytes)| bytes).sum();
+    assert!(total <= 1024 * 1024, "{total}");
+    // And once it fits, nothing more goes.
+    assert!(federation.hold_queues().await.unwrap().is_empty());
+}

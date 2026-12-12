@@ -492,6 +492,19 @@ impl Db {
         Ok((row.get::<i64, _>(0) as u64, row.get::<i64, _>(1) as u64))
     }
 
+    /// The bytes of sealed items that wait for each server, without
+    /// the notes of gaps.
+    pub async fn queue_sizes(&self) -> anyhow::Result<Vec<(String, u64)>> {
+        Ok(sqlx::query(
+            "SELECT domain, SUM(LENGTH(item)) FROM federation_outbox WHERE gap = 0 GROUP BY domain",
+        )
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(|r| (r.get(0), r.get::<i64, _>(1) as u64))
+        .collect())
+    }
+
     /// The servers something waits for.
     pub async fn delivery_domains(&self) -> anyhow::Result<Vec<String>> {
         Ok(

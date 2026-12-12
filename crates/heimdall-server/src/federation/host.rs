@@ -90,7 +90,14 @@ pub(crate) struct Host {
     asked: Mutex<std::collections::HashSet<String>>,
     /// The tickets for voice links given out and not yet spent.
     pub(super) tickets: super::voice::Tickets,
+    /// The bytes queued since the queues were last held to their total
+    /// ([`Federation::hold_queues`]).
+    queued: AtomicU64,
 }
+
+/// The queues are held to their total each time this many bytes were
+/// queued: adding them all up reads every queue.
+const QUEUE_CHECK_BYTES: u64 = 4 * 1024 * 1024;
 
 impl Host {
     /// Where audio for `origin` goes: its voice link, while it has one.
@@ -237,6 +244,8 @@ impl Federation {
             tx,
             followed: federation.followed.clone(),
         });
+        // The total may have been set lower since.
+        federation.hold_queues().await?;
         // What waited when the server stopped goes out now.
         for domain in state.db.delivery_domains().await? {
             federation.kick(state, &domain, false);
@@ -250,6 +259,48 @@ impl Federation {
             }
         });
         Ok(())
+    }
+
+    /// Holds what waits for all servers together to
+    /// `queue_total_megabytes`. Each server's queue has its own limit,
+    /// but any number of servers can follow a public channel and then
+    /// not answer, and each gets its own copy of what the channel
+    /// keeps: without a total, they fill the disk between them.
+    ///
+    /// Past the total, the server most waits for loses its oldest
+    /// items, and is told of the gap, until all of it fits. A server
+    /// that takes what it is sent has next to nothing waiting, and
+    /// loses nothing. Returns the servers that lost items, and how many
+    /// each.
+    pub(crate) async fn hold_queues(&self) -> anyhow::Result<Vec<(String, u64)>> {
+        let most = u64::from(self.section.limits.queue_total_megabytes) * 1024 * 1024;
+        let mut lost = Vec::new();
+        loop {
+            let sizes = self.db.queue_sizes().await?;
+            let total: u64 = sizes.iter().map(|(_, bytes)| bytes).sum();
+            let Some((domain, bytes)) = sizes.into_iter().max_by_key(|(_, bytes)| *bytes) else {
+                return Ok(lost);
+            };
+            if total <= most {
+                return Ok(lost);
+            }
+            let keep = bytes.saturating_sub(total - most);
+            let dropped = self
+                .db
+                .expire_deliveries(&domain, i64::MIN, keep, |from, to| {
+                    serde_json::to_vec(&DeliveryItem::Gap { from, to }).expect("a gap is JSON")
+                })
+                .await?;
+            if dropped == 0 {
+                return Ok(lost);
+            }
+            tracing::warn!(
+                peer = %domain,
+                dropped,
+                "too much is held for other servers together: dropped the oldest items held for the one most is held for"
+            );
+            lost.push((domain, dropped));
+        }
     }
 
     /// Someone of `account`'s server opened `room`: what it keeps goes
@@ -442,6 +493,12 @@ async fn queue(state: &AppState, federation: &Arc<Federation>, kept: Kept) -> an
             .db
             .queue_delivery(&domains, &kept.room, kept.at, &item)
             .await?;
+        // Each server gets its own copy.
+        let added = item.len() as u64 * domains.len() as u64;
+        if federation.host.queued.fetch_add(added, Ordering::Relaxed) + added >= QUEUE_CHECK_BYTES {
+            federation.host.queued.store(0, Ordering::Relaxed);
+            federation.hold_queues().await?;
+        }
         for domain in &domains {
             federation.kick(state, domain, false);
         }

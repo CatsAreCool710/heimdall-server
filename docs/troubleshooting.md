@@ -240,7 +240,8 @@ The app names the server and says why.
   [which servers yours talks to](operating.md#which-servers-yours-talks-to).
 - The app says some messages may be missing: the hosting server could
   not reach yours for more than 24 hours, or held more for it than its
-  `queue_megabytes`. Messages from that time are on the devices that
+  `queue_megabytes`, or more for all servers than its
+  `queue_total_megabytes`. Messages from that time are on the devices that
   were connected then, and not on your server.
 - Messages arrive late after your server was down: the hosting server
   tries again at most every 5 minutes. Your server asks for what waits
