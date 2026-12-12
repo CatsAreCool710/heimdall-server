@@ -378,6 +378,17 @@ fn check(info: &FederationInfo, test: bool) -> Result<(), String> {
     {
         return Err(invalid());
     }
+    // A name is looked up through a resolver that keeps only public
+    // addresses; an address written out never is, so one inside the
+    // network is refused here.
+    let inside = match endpoint.host() {
+        Some(url::Host::Ipv4(ip)) => !crate::push::is_public(ip.into()),
+        Some(url::Host::Ipv6(ip)) => !crate::push::is_public(ip.into()),
+        _ => false,
+    };
+    if inside && !test {
+        return Err(invalid());
+    }
     if info.keys.is_empty()
         || info.keys.len() > MAX_SERVER_KEYS
         || info.revoked.len() > MAX_SERVER_KEYS
@@ -429,6 +440,11 @@ mod tests {
             with(|i| i.endpoint = "heimdall.example.net".into()),
             with(|i| i.endpoint = "https://kim:pw@heimdall.example.net/s2s/1".into()),
             with(|i| i.endpoint = "https://heimdall.example.net/s2s/1?x=1".into()),
+            // An address inside the network, written out.
+            with(|i| i.endpoint = "https://10.0.0.5/s2s/1".into()),
+            with(|i| i.endpoint = "https://127.0.0.1:8443/s2s/1".into()),
+            with(|i| i.endpoint = "https://[::1]/s2s/1".into()),
+            with(|i| i.endpoint = "https://169.254.169.254/s2s/1".into()),
             with(|i| i.keys.clear()),
             with(|i| i.keys[0].id = "another".into()),
             with(|i| i.keys[0].key = vec![7; 31]),
