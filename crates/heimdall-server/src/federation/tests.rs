@@ -2108,6 +2108,107 @@ async fn deliveries_are_numbered_anew_in_order_and_only_for_one_server() {
     assert!(db.waiting_deliveries(COM, 10).await.unwrap()[1].id > waiting[1].id);
 }
 
+/// A server says someone talks in a room: only the server that hosts a
+/// room wakes the devices that watch it, and whatever it names, it is
+/// answered the same.
+#[tokio::test]
+async fn a_wake_is_taken_only_from_the_server_that_hosts_the_room() {
+    use heimdall_proto::federation::Wake;
+    use web_push_native::p256;
+    use web_push_native::p256::elliptic_curve::sec1::ToSec1Point;
+
+    let (org_place, net_place) = (place().await, place().await);
+    let mut org_config = config(ORG, &org_place.base, &[(NET, &net_place.base)]);
+    let mut net_config = config(NET, &net_place.base, &[(ORG, &org_place.base)]);
+    for config in [&mut org_config, &mut net_config] {
+        config.federation.limits.new_peer_percent = 100;
+        config.push_allow_local = true;
+    }
+    let org = serve(ORG, org_place, org_config).await;
+    let net = serve(NET, net_place, net_config).await;
+
+    // A push service, and a device on the second server that watches
+    // two rooms through it: one the first server hosts, and one a third
+    // server hosts.
+    let (tx, mut pushed) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let app = axum::Router::new().route(
+        "/up/{id}",
+        axum::routing::post(move |body: Bytes| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(body.to_vec());
+                StatusCode::CREATED
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/up/sam", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let secret = p256::SecretKey::from_slice(&[7u8; 32]).unwrap();
+    let p256dh = secret.public_key().to_sec1_point(false);
+    let auth = [9u8; 16];
+    let theirs = RoomKey::random().id();
+    let elsewhere = RoomKey::random().id();
+    let never = RoomKey::random().id();
+    let at = crate::history::now();
+    for (room, hub) in [(&theirs, ORG), (&elsewhere, COM)] {
+        net.db.opened_hub_room(room, hub, at).await.unwrap();
+        assert!(
+            net.db
+                .watch_hub_room(room, hub, "watch-1", &endpoint, (p256dh.as_bytes(), &auth))
+                .await
+                .unwrap()
+        );
+    }
+
+    let federation = org.federation().await;
+    let wake = |room: &str| {
+        let (federation, room) = (federation.clone(), room.to_string());
+        async move {
+            federation
+                .post::<_, serde_json::Value>(NET, "/wake", &Wake { room })
+                .await
+                .unwrap()
+        }
+    };
+    let quiet = |pushed: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>| {
+        let got = pushed.try_recv();
+        assert!(got.is_err(), "a device was woken");
+    };
+
+    // For a room another server hosts, one nobody here opened, and
+    // what is no room at all, it is answered as for any room, and
+    // nobody is woken.
+    for room in [elsewhere.as_str(), never.as_str(), "../../etc/passwd", ""] {
+        assert_eq!(wake(room).await, serde_json::json!({}));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    quiet(&mut pushed);
+
+    // For its own room the device is woken, and told the room and
+    // nothing else.
+    assert_eq!(wake(&theirs).await, serde_json::json!({}));
+    let body = tokio::time::timeout(Duration::from_secs(10), pushed.recv())
+        .await
+        .expect("no push arrived")
+        .unwrap();
+    let plain = web_push_native::decrypt(body, &secret, &auth).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<heimdall_proto::PushEvent>(&plain).unwrap(),
+        heimdall_proto::PushEvent::Talk {
+            room: theirs.clone()
+        }
+    );
+
+    // Said again at once, it wakes nobody: a hub cannot make a server
+    // push as often as it likes.
+    for _ in 0..5 {
+        assert_eq!(wake(&theirs).await, serde_json::json!({}));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    quiet(&mut pushed);
+}
+
 #[tokio::test]
 async fn a_server_that_keeps_sending_past_its_limits_loses_its_link() {
     use futures_util::SinkExt;
