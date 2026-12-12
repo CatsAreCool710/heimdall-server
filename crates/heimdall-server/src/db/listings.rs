@@ -115,6 +115,10 @@ impl Db {
         if taken {
             return Ok(Err(NAME_LISTED.into()));
         }
+        // Or one whose name looks like it.
+        if let Some(other) = super::looks_like(&mut tx, &name, room).await? {
+            return Ok(Err(super::looks_too_much_like(&other)));
+        }
         // A name another channel left lately is held for it. The
         // channel's own, from when it was public, is its to list.
         let held: Option<bool> =
@@ -129,17 +133,20 @@ impl Db {
             )));
         }
         sqlx::query(
-            "INSERT INTO channel_listings (room, name, name_room, description, listed_by, listed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, unixepoch())
+            "INSERT INTO channel_listings
+                 (room, name, name_room, description, listed_by, listed_at, skeleton)
+             VALUES (?1, ?2, ?3, ?4, ?5, unixepoch(), ?6)
              ON CONFLICT (room) DO UPDATE SET name = excluded.name,
                  name_room = excluded.name_room, description = excluded.description,
-                 listed_by = excluded.listed_by, listed_at = excluded.listed_at",
+                 listed_by = excluded.listed_by, listed_at = excluded.listed_at,
+                 skeleton = excluded.skeleton",
         )
         .bind(room)
         .bind(&name)
         .bind(&name_room)
         .bind(description)
         .bind(by)
+        .bind(heimdall_proto::channel_skeleton(&name))
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;

@@ -9310,3 +9310,57 @@ async fn a_listing_follows_its_channel_to_a_new_key_and_ends_when_it_goes_public
     );
     assert_eq!(ask_to_join(&mut ana, "General").await, AskResult::NotListed);
 }
+
+/// A public name, or a name for the public list, that looks like one
+/// the server has is refused, and the refusal says which: another
+/// script's letters, a capital I or a digit one for a small l.
+#[tokio::test]
+async fn a_name_that_looks_like_a_public_one_is_refused() {
+    let server = start().await;
+    let mut kim = connect(&server.url, "Kim").await;
+    let mut ana = connect(&server.url, "Ana").await;
+    make_public(&mut ana, "Help").await;
+    let says = "That name looks too much like Help, which already exists.";
+    // Cyrillic En, Ie and Er; one Cyrillic letter among Latin ones; a
+    // capital I; and a digit one, with the sign of a local channel.
+    for name in ["\u{41d}\u{435}l\u{440}", "H\u{435}lp", "HeIp", "&He1p"] {
+        send_room(
+            &mut kim.ws,
+            RoomRequest::ChannelCreate {
+                federated: false,
+                name: name.into(),
+                roster: None,
+                rules: None,
+            },
+        )
+        .await;
+        error_saying(&mut kim.ws, says).await;
+    }
+    // An invite-only channel is not put on the list by such a name.
+    let key = RoomKey::random();
+    let secret = kims_channel(&mut kim, &key).await;
+    list_as(&mut kim, &secret, &key, "He\u{4cf}p", None).await;
+    turned_down(&mut kim, &key.id(), "list_channel", says).await;
+    assert_eq!(public_list(&mut ana).await, [public("Help")]);
+    // Another name is fine, and then counts the same way.
+    list_as(&mut kim, &secret, &key, "Garden", None).await;
+    assert!(matches!(
+        answer(&mut kim).await,
+        RoomEvent::ChannelListed { .. }
+    ));
+    send_room(
+        &mut ana.ws,
+        RoomRequest::ChannelCreate {
+            federated: false,
+            name: "G\u{430}rden".into(),
+            roster: None,
+            rules: None,
+        },
+    )
+    .await;
+    error_saying(
+        &mut ana.ws,
+        "That name looks too much like Garden, which already exists.",
+    )
+    .await;
+}

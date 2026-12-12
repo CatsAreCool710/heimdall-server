@@ -333,6 +333,37 @@ pub(crate) fn reach_of(local: bool) -> Reach {
     }
 }
 
+/// The name of a public channel, or of a channel on the public list,
+/// that `name` looks like without being it: one with the same skeleton
+/// ([`heimdall_proto::channel_skeleton`]), such as a Cyrillic letter in
+/// place of a Latin one or a capital I for a small l. `own` is the room
+/// of the channel the name is for, which does not count against itself,
+/// or empty for a channel that is not made yet. The caller has already
+/// found that the name itself is free.
+pub(crate) async fn looks_like(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    name: &str,
+    own: &str,
+) -> anyhow::Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT name FROM channels
+          WHERE skeleton = ?1 AND name IS NOT NULL AND room_id IS NOT ?2
+          UNION ALL
+         SELECT name FROM channel_listings WHERE skeleton = ?1 AND room != ?2
+          LIMIT 1",
+    )
+    .bind(heimdall_proto::channel_skeleton(name))
+    .bind(own)
+    .fetch_optional(&mut **tx)
+    .await?)
+}
+
+/// What someone is told whose channel name looks like `other`, which a
+/// public or listed channel has.
+pub(crate) fn looks_too_much_like(other: &str) -> String {
+    format!("That name looks too much like {other}, which already exists.")
+}
+
 /// The two rooms a public channel's name gives on the server of
 /// `domain`: the one for a channel that lives on it only, which is also
 /// the key a name on the public list is kept by, and the one for a
@@ -2152,10 +2183,35 @@ impl Db {
                     .await?;
             }
         }
+        self.fill_name_skeletons().await
+    }
+
+    /// Fills in what each public and listed name looks like
+    /// ([`heimdall_proto::channel_skeleton`]) where it is missing: for
+    /// the names that were there before skeletons were kept.
+    async fn fill_name_skeletons(&self) -> anyhow::Result<()> {
+        for (table, key) in [("channels", "id"), ("channel_listings", "rowid")] {
+            let rows = sqlx::query(&format!(
+                "SELECT {key} AS k, name FROM {table} WHERE name IS NOT NULL AND skeleton IS NULL"
+            ))
+            .fetch_all(&self.pool)
+            .await?;
+            for row in rows {
+                sqlx::query(&format!("UPDATE {table} SET skeleton = ? WHERE {key} = ?"))
+                    .bind(heimdall_proto::channel_skeleton(
+                        &row.get::<String, _>("name"),
+                    ))
+                    .bind(row.get::<i64, _>("k"))
+                    .execute(&self.pool)
+                    .await?;
+            }
+        }
         Ok(())
     }
 
-    /// Puts a channel in the directory. `Ok(Some(..))` if it is new,
+    /// Puts a channel in the directory. A name that looks like another
+    /// public or listed channel's is refused ([`looks_like`]).
+    /// `Ok(Some(..))` if it is new,
     /// `Ok(None)` if the name was taken, `Err` if it is no good, blocked
     /// ([`Db::block_name`]), or `by` has made as many as it may. `by` is
     /// None for the server's own commands, which have no limit.
@@ -2227,20 +2283,24 @@ impl Db {
         if taken {
             return Ok(Ok(None));
         }
+        if let Some(other) = looks_like(&mut tx, &name, "").await? {
+            return Ok(Err(looks_too_much_like(&other)));
+        }
         if let Some(maker) = by
             && let Err(e) = count_channel(&mut tx, maker, false).await?
         {
             return Ok(Err(e));
         }
         let done = sqlx::query(
-            "INSERT OR IGNORE INTO channels (name, state, room_id, created_by, local)
-             VALUES (?, ?, ?, ?, ?)",
+            "INSERT OR IGNORE INTO channels (name, state, room_id, created_by, local, skeleton)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )
         .bind(&name)
         .bind(state.map(|s| serde_json::to_string(&s)).transpose()?)
         .bind(&room)
         .bind(by.map(|m| m.user_id))
         .bind(reach == Reach::Local)
+        .bind(heimdall_proto::channel_skeleton(&name))
         .execute(&mut *tx)
         .await?;
         if done.rows_affected() == 0 {
@@ -2761,6 +2821,11 @@ impl Db {
             if taken {
                 return Ok(Err("A channel with that name already exists.".into()));
             }
+            // Or one whose name looks like it. The channel's own name,
+            // and its own place on the public list, do not count.
+            if let Some(other) = looks_like(&mut tx, name, m.room).await? {
+                return Ok(Err(looks_too_much_like(&other)));
+            }
         }
         if old_name.is_some() != m.name.is_some() {
             // Made invite-only or made public, it counts with its maker's
@@ -2833,12 +2898,13 @@ impl Db {
         }
         // Opened to other servers, it stays open.
         sqlx::query(
-            "UPDATE channels SET room_id = ?, name = ?, state = ?,
+            "UPDATE channels SET room_id = ?, name = ?, skeleton = ?, state = ?,
                     local = CASE WHEN ? THEN 0 ELSE local END
               WHERE room_id = ?",
         )
         .bind(m.new_room)
         .bind(m.name)
+        .bind(m.name.map(heimdall_proto::channel_skeleton))
         .bind(serde_json::to_string(m.state)?)
         .bind(m.open)
         .bind(m.room)
@@ -4312,6 +4378,165 @@ mod tests {
             "The account that made this channel has 1 public channels, the most this server allows one account. Deleting one frees a slot."
         );
         assert_eq!(db.channels_made(kim.id).await.unwrap(), (1, 1));
+    }
+
+    /// A server has one public channel of a name, whatever its reach,
+    /// and none whose name looks like one it has: another script's
+    /// letters, or a capital I for a small l.
+    #[tokio::test]
+    async fn a_name_that_looks_like_another_is_refused() {
+        use heimdall_proto::Reach::{Federated, Local};
+        const ORG: &str = "example.org";
+        let db = Db::open_in_memory().await.unwrap();
+        let state = new_channel_state(1);
+        let make = |name: &'static str, reach| {
+            let db = db.clone();
+            async move {
+                db.create_channel(name, ORG, None, None, reach)
+                    .await
+                    .unwrap()
+                    .map(|made| made.is_some())
+            }
+        };
+        let like = |name: &str| {
+            Err(format!(
+                "That name looks too much like {name}, which already exists."
+            ))
+        };
+        assert_eq!(make("Help", Local).await, Ok(true));
+        // The name itself is taken, however it is written, by a channel
+        // of either reach.
+        for (name, reach) in [("help", Local), ("HELP", Federated), ("Help", Federated)] {
+            assert_eq!(make(name, reach).await, Ok(false), "{name} {reach:?}");
+        }
+        // Cyrillic En, Ie and Er; one Cyrillic letter among Latin ones;
+        // a Greek capital; a capital I and a digit one for the small l;
+        // and in another letter case.
+        for name in [
+            "\u{41d}\u{435}l\u{440}",
+            "H\u{435}lp",
+            "\u{397}elp",
+            "HeIp",
+            "He1p",
+            "h\u{415}LP",
+        ] {
+            for reach in [Local, Federated] {
+                assert_eq!(make(name, reach).await, like("Help"), "{name} {reach:?}");
+            }
+        }
+        // Names that only share letters are other names.
+        assert_eq!(make("Helper", Local).await, Ok(true));
+        assert_eq!(
+            make("\u{41f}\u{43e}\u{43c}\u{43e}\u{449}\u{44c}", Federated).await,
+            Ok(true)
+        );
+        let kept: Option<String> =
+            sqlx::query_scalar("SELECT skeleton FROM channels WHERE name = 'Help'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(kept, Some(heimdall_proto::channel_skeleton("Help")));
+
+        // A name on the public list counts, and is held to the same.
+        for room in ["den", "cave"] {
+            sqlx::query("INSERT INTO channels (name, room_id) VALUES (NULL, ?)")
+                .bind(room)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+        let list = |room: &'static str, name: &'static str| {
+            let db = db.clone();
+            async move {
+                db.list_channel(room, name, ORG, None, "kim@example.org")
+                    .await
+                    .unwrap()
+                    .map(|l| l.name)
+            }
+        };
+        assert_eq!(list("den", "He\u{4cf}p").await.map(|_| true), like("Help"));
+        assert_eq!(list("den", "Garden").await, Ok("Garden".into()));
+        // Cyrillic a.
+        assert_eq!(make("G\u{430}rden", Local).await, like("Garden"));
+        assert_eq!(
+            list("cave", "G\u{430}rden").await.map(|_| true),
+            like("Garden")
+        );
+        // Its own listing does not count against it.
+        assert_eq!(list("den", "GARDEN").await, Ok("GARDEN".into()));
+        assert_eq!(list("den", "G\u{430}rden").await, Ok("G\u{430}rden".into()));
+        assert_eq!(make("Garden", Local).await, like("G\u{430}rden"));
+
+        // An invite-only channel made public takes no such name either,
+        // nor one that a channel of the other reach has.
+        let room = |name: &str, reach| heimdall_proto::channel_room_id(name, ORG, reach);
+        let go = |from: String, to: String, name: &'static str, open| {
+            let (db, state) = (db.clone(), state.clone());
+            async move {
+                db.move_channel(&ChannelMove {
+                    domain: ORG,
+                    open,
+                    per_account: 0,
+                    private_per_account: 0,
+                    room: &from,
+                    new_room: &to,
+                    name: Some(name),
+                    state: &state,
+                    epoch: 0,
+                    data: b"note",
+                    version: 1,
+                    signature: b"signature",
+                })
+                .await
+                .unwrap()
+            }
+        };
+        assert_eq!(
+            go("cave".into(), room("HeIp", Local), "HeIp", false).await,
+            like("Help")
+        );
+        // The room its name gives a channel on this server only is the
+        // one Helper is in. The room it gives one that other servers
+        // can reach is free, and the name is still taken.
+        assert_eq!(
+            go("cave".into(), room("helper", Local), "helper", false).await,
+            Err("That conversation already exists.".into())
+        );
+        assert_eq!(
+            go("cave".into(), room("helper", Federated), "helper", true).await,
+            Err("A channel with that name already exists.".into())
+        );
+        // A channel opened to other servers keeps its own name: neither
+        // it nor its skeleton counts against it.
+        let help = room("Help", Local);
+        assert_eq!(
+            db.create_room(&help, &[1], &[1], false, None)
+                .await
+                .unwrap(),
+            Ok(true)
+        );
+        assert_eq!(
+            go(help, room("Help", Federated), "Help", true).await,
+            Ok(false)
+        );
+        assert_eq!(
+            db.find_channel("help", ORG, None).await.unwrap(),
+            Some(("Help".into(), Federated))
+        );
+        assert_eq!(make("He1p", Local).await, like("Help"));
+
+        // Names from before skeletons were kept get theirs as the
+        // server starts.
+        for table in ["channels", "channel_listings"] {
+            sqlx::query(&format!("UPDATE {table} SET skeleton = NULL"))
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+        assert_eq!(make("He1p", Local).await, Ok(true));
+        db.fill_channel_rooms(ORG).await.unwrap();
+        assert_eq!(make("HeIp", Local).await, like("Help"));
+        assert_eq!(make("Gard\u{435}n", Local).await, like("G\u{430}rden"));
     }
 
     #[tokio::test]

@@ -560,6 +560,20 @@ A server has one public channel of a name. `&General` and
 capitalized, and neither can exist beside an invite-only channel that
 is on the public list as General.
 
+A server also takes no public name, and no name for the public list,
+that looks like one it has. It compares the skeletons of the names, as
+Unicode Technical Standard #39 defines them: a Cyrillic or Greek letter
+in place of a Latin one, a capital I or a digit one for a small l, a
+zero for the letter O, and r and n for m, give the same skeleton. Letter
+case does not matter. The person is told "That name looks too much like
+Help, which already exists." The server keeps the skeleton beside each
+name and fills it in, as it starts, for the names it had before. Names
+that look alike and were both there before this change are both kept.
+Invite-only channels that are not on the public list are not compared:
+the server does not know their names. To keep one name from being
+used at all, a server admin blocks it from an app: `server block NAME`
+in the terminal clients.
+
 A person's address has no sign in front: `kim@example.org`. Where a
 command takes a public channel as NAME, you can type any of these, for
 a channel of either kind:
