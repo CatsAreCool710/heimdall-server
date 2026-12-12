@@ -1142,6 +1142,10 @@ fn not_for_remote(request: &RoomRequest) -> Option<&'static str> {
     }
 }
 
+/// Said to a device on another server whose proof was made at a time
+/// too far from this server's.
+pub const WRONG_CLOCK: &str = "The clock on your device, or on one of the two servers, is more than 2 minutes off, so the conversation did not open.";
+
 /// Whether `proof` opens `room` for the account of `conn`, a device on
 /// another server: made for this server, for that account, just now,
 /// and not seen before.
@@ -1656,6 +1660,17 @@ async fn handle_inner(
             // The id is a hash of the auth key, so a key that fits the id
             // is the room's own, whether or not the room exists yet.
             let stored = db.room(&room).await?;
+            // Said as it is: a wrong clock is the device's to set, and
+            // "no access" would send its owner looking elsewhere.
+            let now = u64::try_from(history::now()).unwrap_or(0);
+            if who.remote && at.is_some_and(|at| at.abs_diff(now) > REMOTE_PROOF_SECONDS) {
+                send(RoomEvent::Error {
+                    room: Some(room),
+                    request: Some("open".into()),
+                    message: WRONG_CLOCK.into(),
+                });
+                return Ok(());
+            }
             let proved = if who.remote {
                 remote_proof(
                     state,

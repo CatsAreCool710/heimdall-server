@@ -22,6 +22,9 @@ pub fn hub_key(room: &str, hub: &str) -> String {
     format!("{room}@{hub}")
 }
 
+/// The most gaps kept for one room at another server.
+const MAX_HUB_GAPS: i64 = 32;
+
 impl Db {
     // --- a room this server hosts -------------------------------------------
 
@@ -431,6 +434,17 @@ impl Db {
         .bind(hub)
         .bind(from)
         .bind(to)
+        .execute(&self.pool)
+        .await?;
+        // A hub says how many there are: only the newest are kept.
+        sqlx::query(
+            "DELETE FROM hub_gaps WHERE room = ?1 AND hub = ?2 AND from_at NOT IN
+               (SELECT from_at FROM hub_gaps WHERE room = ?1 AND hub = ?2
+                 ORDER BY to_at DESC, from_at DESC LIMIT ?3)",
+        )
+        .bind(room)
+        .bind(hub)
+        .bind(MAX_HUB_GAPS)
         .execute(&self.pool)
         .await?;
         Ok(())

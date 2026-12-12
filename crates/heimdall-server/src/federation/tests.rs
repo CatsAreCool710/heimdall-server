@@ -1352,9 +1352,12 @@ async fn a_follower_is_held_to_its_own_accounts_and_fresh_proofs() {
     say(&mut hostile, &intro(2, &sam)).await;
     say(&mut hostile, &open(2, &sam, at)).await;
     assert_eq!(error(event(&mut hostile, 2).await), NO_ACCESS);
-    // One made too long ago is refused.
+    // One made too long ago is refused, and the device is told why.
     say(&mut hostile, &open(2, &sam, at - 600)).await;
-    assert_eq!(error(event(&mut hostile, 2).await), NO_ACCESS);
+    assert_eq!(
+        error(event(&mut hostile, 2).await),
+        crate::rooms::WRONG_CLOCK
+    );
     // One a device made for another account opens nothing for this one.
     let kim = heimdall_proto::address_key("Kim", NET);
     say(&mut hostile, &open(2, &kim, at + 1)).await;
@@ -1590,6 +1593,16 @@ async fn a_hub_delivers_only_into_rooms_this_servers_people_opened_there() {
     let gaps = net.db.hub_gaps(&opened, ORG, 0).await.unwrap();
     assert_eq!(gaps.len(), 1);
     assert!(gaps[0].0 == at - 100 && gaps[0].1 <= crate::history::now());
+    // However many a hub notes, only the newest are kept.
+    let many = (0..40).map(|n| {
+        gap(
+            1000 + n,
+            at - 5000 + n as i64 * 10,
+            at - 4995 + n as i64 * 10,
+        )
+    });
+    deliver(many.collect()).await.unwrap();
+    assert_eq!(net.db.hub_gaps(&opened, ORG, 0).await.unwrap().len(), 32);
 
     // More at once than a batch holds is refused.
     let many = (10..10 + MAX_DELIVERIES as u64 + 1)
@@ -1603,7 +1616,7 @@ async fn a_hub_delivers_only_into_rooms_this_servers_people_opened_there() {
     // The hub deletes an item by its own number for it, and closes the
     // room: nothing of it is kept here then.
     deliver(vec![Delivery {
-        id: 100,
+        id: 2000,
         room: opened.clone(),
         at,
         item: DeliveryItem::Removed { seq: 2 },
@@ -1612,14 +1625,14 @@ async fn a_hub_delivers_only_into_rooms_this_servers_people_opened_there() {
     .unwrap();
     assert_eq!(kept(&opened, ORG).await, 0);
     deliver(vec![
-        message(101, &opened, 3, b"again"),
+        message(2001, &opened, 3, b"again"),
         Delivery {
-            id: 102,
+            id: 2002,
             room: opened.clone(),
             at,
             item: DeliveryItem::Closed,
         },
-        message(103, &opened, 4, b"after it closed"),
+        message(2003, &opened, 4, b"after it closed"),
     ])
     .await
     .unwrap();
