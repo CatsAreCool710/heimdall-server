@@ -258,7 +258,17 @@ fn admin_commands() {
     );
     assert!(fails(&config, &["report", "show", "7"]).contains("There is no report 7."));
     assert!(fails(&config, &["report", "forward", "7"]).contains("Federation is off"));
-    assert!(ok(&config, &["audit", "list"], None).contains("Nothing is recorded."));
+    // So far the record holds that Sam was disabled, and nothing about
+    // reports.
+    let record = ok(&config, &["audit", "list"], None);
+    assert!(record.contains("1 entry."), "{record}");
+    assert!(
+        record.contains("operator disabled Sam@ptt.example.org."),
+        "{record}"
+    );
+    assert!(
+        ok(&config, &["audit", "list", "--about", "kim"], None).contains("Nothing is recorded.")
+    );
 
     // One that Kim made, about someone on another server.
     let id = "019b0f5e-7c3a-7abc-8def-0123456789ab";
@@ -409,7 +419,7 @@ fn admin_commands() {
     // What was done with it is recorded, reading it too.
     let record = ok(&config, &["audit", "list"], None);
     for line in [
-        "4 entries.",
+        "5 entries.",
         &format!("operator read a report about sam@example.net (report {id})."),
         &format!("operator saved the recordings of a report about sam@example.net (report {id})."),
         &format!("operator resolved a report about sam@example.net (report {id}): acted."),
