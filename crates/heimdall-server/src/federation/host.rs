@@ -85,6 +85,9 @@ pub(crate) struct Host {
     barred: Mutex<HashMap<String, Instant>>,
     /// Each server's voice link, where audio for it goes.
     voices: Mutex<HashMap<String, Voice>>,
+    /// The servers that were asked, since this server started, which
+    /// deliveries they have: what waits for one is sent only after.
+    asked: Mutex<std::collections::HashSet<String>>,
     /// The tickets for voice links given out and not yet spent.
     pub(super) tickets: super::voice::Tickets,
 }
@@ -129,8 +132,12 @@ const LINK_BARRED: Duration = Duration::from_secs(300);
 struct HostLink {
     id: u64,
     tx: OutTx,
-    /// The last delivery the follower said it has, over this link.
-    acked: Arc<watch::Sender<u64>>,
+    /// How many batches of deliveries the follower answered for over
+    /// this link, and the last delivery it said it has. It answers
+    /// each batch once, in order.
+    acked: Arc<watch::Sender<(u64, u64)>>,
+    /// How many batches were sent over this link.
+    asked: Arc<AtomicU64>,
     /// The devices it has told of, by its number for each: whose audio
     /// its voice link may carry.
     talkers: Arc<Mutex<HashMap<u64, (RoomConnId, i64)>>>,
@@ -472,6 +479,19 @@ async fn deliver_batch(
             "dropped items held for a server that could not be reached"
         );
     }
+    if db.deliveries_waiting(domain).await?.0 == 0 {
+        return Ok(false);
+    }
+    // Before the first batch since this server started, the follower is
+    // asked which deliveries it has. This server's database may have
+    // been put back from a copy since it last heard: what waits under a
+    // number that server has passed would be dropped there as old, and
+    // then deleted here as delivered.
+    if !federation.host.asked.lock().contains(domain) {
+        let has = hand_over(federation, domain, Vec::new()).await?;
+        settle(db, domain, has, None).await?;
+        federation.host.asked.lock().insert(domain.to_string());
+    }
     let waiting = db.waiting_deliveries(domain, MAX_DELIVERIES).await?;
     let Some(last) = waiting.last().map(|w| w.id) else {
         return Ok(false);
@@ -495,36 +515,55 @@ async fn deliver_batch(
             });
         }
     }
-    let link = federation.host.links.lock().get(domain).cloned();
-    let has = match link {
-        Some(link) => {
-            let frame = serde_json::to_string(&LinkFrame::Deliver { deliveries })?;
-            let mut acked = link.acked.subscribe();
-            link.tx
-                .send(Outbound::Text(frame))
-                .map_err(|()| anyhow::anyhow!("its link is closing"))?;
-            let reached = tokio::time::timeout(ACK_WAIT, acked.wait_for(|has| *has >= through))
-                .await
-                .map_err(|_| anyhow::anyhow!("it did not say the batch arrived"))?
-                .map_err(|_| anyhow::anyhow!("its link closed"))?;
-            *reached
-        }
-        None => {
-            let answer: DeliveriesAnswer = federation
-                .post(domain, "/deliver", &Deliveries { deliveries })
-                .await?;
-            answer.through
-        }
-    };
+    // Written down before they go.
+    let sent = db.deliveries_sent(domain).await?;
+    db.sending_deliveries(domain, through).await?;
+    let has = hand_over(federation, domain, deliveries).await?;
     // It has taken deliveries past the ones just sent, so it dropped
     // them as old: this server's numbers fell below that server's.
+    // What of them it was never sent before is numbered anew.
     if has > through {
-        renumber(db, domain, has).await?;
+        settle(db, domain, has, Some(sent)).await?;
         return Ok(true);
     }
     db.delivered(domain, has).await?;
     anyhow::ensure!(has >= through, "it did not take the whole batch");
     Ok(true)
+}
+
+/// Sends `domain` a batch of deliveries, over its link if it has one,
+/// and gives the last delivery it then says it has. An empty batch only
+/// asks.
+async fn hand_over(
+    federation: &Arc<Federation>,
+    domain: &str,
+    deliveries: Vec<Delivery>,
+) -> anyhow::Result<u64> {
+    let link = federation.host.links.lock().get(domain).cloned();
+    match link {
+        Some(link) => {
+            let frame = serde_json::to_string(&LinkFrame::Deliver { deliveries })?;
+            let mut acked = link.acked.subscribe();
+            // It answers each batch once and in order, so the answer to
+            // this one is the one that makes as many answers as batches.
+            let batch = link.asked.fetch_add(1, Ordering::SeqCst) + 1;
+            link.tx
+                .send(Outbound::Text(frame))
+                .map_err(|()| anyhow::anyhow!("its link is closing"))?;
+            let reached =
+                tokio::time::timeout(ACK_WAIT, acked.wait_for(|(answers, _)| *answers >= batch))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("it did not say the batch arrived"))?
+                    .map_err(|_| anyhow::anyhow!("its link closed"))?;
+            Ok(reached.1)
+        }
+        None => {
+            let answer: DeliveriesAnswer = federation
+                .post(domain, "/deliver", &Deliveries { deliveries })
+                .await?;
+            Ok(answer.through)
+        }
+    }
 }
 
 /// The time in microseconds: where a hub starts numbering deliveries
@@ -542,21 +581,31 @@ pub(crate) fn delivery_floor() -> u64 {
 /// it. Without this, a follower could push the numbers to their end.
 const NUMBER_SLACK: u64 = 86_400_000_000;
 
-/// `domain` says it has deliveries up to `has`, past any this server
-/// sent it. That happens when this server's numbers fell below ones it
-/// gave before: its database was put back and its clock was behind.
-/// What waits for that server is numbered anew, past `has`.
-async fn renumber(db: &crate::db::Db, domain: &str, has: u64) -> anyhow::Result<()> {
+/// `domain` says it has deliveries up to `has`: what it was handed up
+/// to there is deleted, and if anything it was never handed waits under
+/// such a number, what waits for it is numbered anew, past `has`
+/// ([`crate::db::Db::settle_deliveries`]). That happens when this
+/// server's numbers fell below ones it gave before: its database was
+/// put back and its clock was behind, or the numbers had been pushed
+/// ahead of the clock.
+async fn settle(
+    db: &crate::db::Db,
+    domain: &str,
+    has: u64,
+    sent: Option<u64>,
+) -> anyhow::Result<()> {
     anyhow::ensure!(
         has <= delivery_floor().saturating_add(NUMBER_SLACK),
         "it says it has deliveries numbered past any this server could have sent"
     );
-    let renumbered = db.renumber_deliveries(domain, has).await?;
-    tracing::warn!(
-        peer = domain,
-        renumbered,
-        "another server had deliveries numbered past this server's: what waits for it was numbered anew"
-    );
+    let (_, renumbered) = db.settle_deliveries(domain, has, sent).await?;
+    if renumbered > 0 {
+        tracing::warn!(
+            peer = domain,
+            renumbered,
+            "another server had deliveries numbered past this server's: what waits for it was numbered anew"
+        );
+    }
     Ok(())
 }
 
@@ -570,19 +619,11 @@ pub(crate) async fn since(State(state): State<AppState>, signed: Signed) -> Resp
     let Some(federation) = state.federation.clone() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    // Past every number this server gave: nothing that waits was
-    // delivered under those, so it is numbered anew, not deleted.
-    let noted = async {
-        if answer.through > state.db.newest_delivery().await? {
-            renumber(&state.db, &signed.origin, answer.through).await
-        } else {
-            state.db.delivered(&signed.origin, answer.through).await
-        }
-    };
-    if let Err(e) = noted.await {
+    if let Err(e) = settle(&state.db, &signed.origin, answer.through, None).await {
         tracing::error!("noting what another server has: {e:#}");
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
+    federation.host.asked.lock().insert(signed.origin.clone());
     federation.kick(&state, &signed.origin, true);
     axum::Json(serde_json::json!({})).into_response()
 }
@@ -675,7 +716,7 @@ async fn serve(
         || Message::Ping(Default::default()),
     ));
     let id = federation.host.next_link.fetch_add(1, Ordering::SeqCst) + 1;
-    let (acked, _) = watch::channel(0u64);
+    let (acked, _) = watch::channel((0u64, 0u64));
     let acked = Arc::new(acked);
     let talkers: Arc<Mutex<HashMap<u64, (RoomConnId, i64)>>> = Arc::default();
     let older = federation.host.links.lock().insert(
@@ -684,6 +725,7 @@ async fn serve(
             id,
             tx: tx.clone(),
             acked: acked.clone(),
+            asked: Arc::default(),
             talkers: talkers.clone(),
         },
     );
@@ -914,10 +956,9 @@ async fn serve(
                 if over {
                     strike(&mut strikes);
                 }
-                acked.send_if_modified(|has| {
-                    let more = through > *has;
-                    *has = (*has).max(through);
-                    more
+                acked.send_modify(|(answers, has)| {
+                    *answers += 1;
+                    *has = through;
                 });
             }
             LinkFrame::Events { .. } | LinkFrame::Deliver { .. } | LinkFrame::Wake { .. } => {

@@ -99,7 +99,11 @@ fn config(domain: &str, base: &str, peers: &[(&str, &str)]) -> Config {
 }
 
 async fn serve(domain: &'static str, place: Place, config: Config) -> Server {
-    let db = Db::open_in_memory().await.unwrap();
+    serve_db(domain, place, config, Db::open_in_memory().await.unwrap()).await
+}
+
+/// As [`serve`], with a database that has something in it already.
+async fn serve_db(domain: &'static str, place: Place, config: Config, db: Db) -> Server {
     let task = tokio::spawn({
         let (config, db) = (config.clone(), db.clone());
         async move {
@@ -2093,20 +2097,118 @@ async fn deliveries_are_numbered_anew_in_order_and_only_for_one_server() {
     let db = Db::open_in_memory().await.unwrap();
     let now = crate::history::now();
     let to = |domain: &str| [domain.to_string()];
+    let waiting = |domain: &'static str| {
+        let db = &db;
+        async move { db.waiting_deliveries(domain, 10).await.unwrap() }
+    };
     db.queue_delivery(&to(NET), "a", now, b"1").await.unwrap();
     db.queue_delivery(&to(COM), "a", now, b"2").await.unwrap();
     db.queue_delivery(&to(NET), "b", now, b"3").await.unwrap();
-    let theirs = db.waiting_deliveries(COM, 10).await.unwrap()[0].id;
-    assert_eq!(db.renumber_deliveries(NET, 1_000).await.unwrap(), 2);
-    let waiting = db.waiting_deliveries(NET, 10).await.unwrap();
-    let items: Vec<&[u8]> = waiting.iter().map(|w| w.item.as_slice()).collect();
-    assert_eq!(items, [b"1", b"3"]);
-    assert!(waiting[0].id > 1_000 && waiting[1].id > waiting[0].id);
+    db.queue_delivery(&to(NET), "b", now, b"4").await.unwrap();
+    let theirs = waiting(COM).await[0].id;
+    let first = waiting(NET).await;
+    // The first was handed over, and the follower has it: deleted.
+    // Nothing else is touched while it says no more than that.
+    db.sending_deliveries(NET, first[0].id).await.unwrap();
+    assert_eq!(
+        db.settle_deliveries(NET, first[0].id, None).await.unwrap(),
+        (1, 0)
+    );
+    // It says it has deliveries past the next, which it was never
+    // handed: that one did not arrive. It and everything after it are
+    // numbered anew, in the order they came, past what it has.
+    assert_eq!(
+        db.settle_deliveries(NET, first[1].id, None).await.unwrap(),
+        (0, 2)
+    );
+    let anew = waiting(NET).await;
+    let items: Vec<&[u8]> = anew.iter().map(|w| w.item.as_slice()).collect();
+    assert_eq!(items, [b"3", b"4"]);
+    assert!(anew[0].id > first[2].id && anew[1].id > anew[0].id);
+    // Far past: numbers start there.
+    assert_eq!(
+        db.settle_deliveries(NET, 1_000_000, None).await.unwrap(),
+        (0, 2)
+    );
+    let anew = waiting(NET).await;
+    assert!(anew[0].id > 1_000_000 && anew[1].id > anew[0].id);
+    // Handed over and not answered for, then answered for as past all
+    // of it with what was handed over before: numbered anew, not
+    // deleted.
+    db.sending_deliveries(NET, anew[1].id).await.unwrap();
+    assert_eq!(
+        db.settle_deliveries(NET, 2_000_000, Some(first[0].id))
+            .await
+            .unwrap(),
+        (0, 2)
+    );
+    assert_eq!(db.deliveries_sent(NET).await.unwrap(), first[0].id);
+    assert!(waiting(NET).await[0].id > 2_000_000);
     // Another server's wait under the numbers they had.
-    assert_eq!(db.waiting_deliveries(COM, 10).await.unwrap()[0].id, theirs);
+    assert_eq!(waiting(COM).await[0].id, theirs);
     // What comes after is numbered past all of it.
-    db.queue_delivery(&to(COM), "a", now, b"4").await.unwrap();
-    assert!(db.waiting_deliveries(COM, 10).await.unwrap()[1].id > waiting[1].id);
+    db.queue_delivery(&to(COM), "a", now, b"5").await.unwrap();
+    assert!(waiting(COM).await[1].id > waiting(NET).await[1].id);
+}
+
+#[tokio::test]
+async fn a_hub_put_back_from_a_copy_loses_nothing_that_waits_for_its_followers() {
+    // The hub's database was put back, and the numbers it gave before
+    // were ahead of its clock. Two servers follow a room there; each
+    // has deliveries numbered past the hub's, one further than the
+    // other. What waited for them when the hub starts again is under
+    // numbers they have passed.
+    let (org, net, com) = (place().await, place().await, place().await);
+    let org_config = config(ORG, &org.base, &[(NET, &net.base), (COM, &com.base)]);
+    let net_config = config(NET, &net.base, &[(ORG, &org.base)]);
+    let com_config = config(COM, &com.base, &[(ORG, &org.base)]);
+    let net = serve(NET, net, net_config).await;
+    let com = serve(COM, com, com_config).await;
+    let room = RoomKey::random().id();
+    let at = crate::history::now();
+    let floor = super::host::delivery_floor();
+    let (net_has, com_has) = (floor + 20_000_000, floor + 10_000_000);
+    for (server, has) in [(&net, net_has), (&com, com_has)] {
+        server.db.opened_hub_room(&room, ORG, at).await.unwrap();
+        server.db.set_delivered_through(ORG, has).await.unwrap();
+    }
+    let message = |seq: u64, data: &[u8]| {
+        serde_json::to_vec(&DeliveryItem::Message {
+            seq,
+            data: data.to_vec(),
+        })
+        .unwrap()
+    };
+    let db = Db::open_in_memory().await.unwrap();
+    db.number_deliveries_from(floor).await.unwrap();
+    let both = [NET.to_string(), COM.to_string()];
+    db.queue_delivery(&both, &room, at, &message(1, b"one"))
+        .await
+        .unwrap();
+    // The numbers were since raised past what the first follower has,
+    // as they are when that one is found to be ahead, and more came for
+    // the second: under a number it has not passed, behind one it has.
+    db.number_deliveries_from(net_has + 1).await.unwrap();
+    db.queue_delivery(&[COM.to_string()], &room, at, &message(2, b"two"))
+        .await
+        .unwrap();
+    let org = serve_db(ORG, org, org_config, db).await;
+
+    // Each gets everything, in order, and the hub knows it.
+    let key = crate::db::hub_key(&room, ORG);
+    eventually("both followers have what waited", || async {
+        net.db.hub_items(&room, ORG).await.unwrap() == 1
+            && com.db.hub_items(&room, ORG).await.unwrap() == 2
+    })
+    .await;
+    let one = com.db.seq_of_hub_item(&key, 1).await.unwrap().unwrap();
+    let two = com.db.seq_of_hub_item(&key, 2).await.unwrap().unwrap();
+    assert!(one < two, "kept out of order: {one} and {two}");
+    eventually("the hub knows it arrived", || async {
+        org.db.deliveries_waiting(NET).await.unwrap().0 == 0
+            && org.db.deliveries_waiting(COM).await.unwrap().0 == 0
+    })
+    .await;
 }
 
 /// A server says someone talks in a room: only the server that hosts a
@@ -2693,17 +2795,27 @@ async fn a_follower_is_held_to_the_floor_and_the_frame_rate() {
     // The hub kept the turn, and sends it to the follower as a
     // delivery: it shows what the hub took. Nothing of the turn's audio
     // came back down the talker's own link (`heard` would have ended).
-    let frames = hears(&mut hostile, |frame| match frame {
-        LinkFrame::Deliver { deliveries } => deliveries.into_iter().find_map(|d| match d.item {
+    // Before its first batch the hub asks which deliveries the follower
+    // has, with an empty one, and sends nothing until it is answered.
+    let frames = loop {
+        let Some(LinkFrame::Deliver { deliveries }) = heard(&mut hostile).await else {
+            continue;
+        };
+        if deliveries.is_empty() {
+            say(&mut hostile, &LinkFrame::Delivered { through: 0 }).await;
+            continue;
+        }
+        let turn = deliveries.into_iter().find_map(|d| match d.item {
             DeliveryItem::Turn { frames, note, .. } => {
                 assert_eq!(note, b"sam's note");
                 Some(frames)
             }
             _ => None,
-        }),
-        _ => None,
-    })
-    .await;
+        });
+        if let Some(frames) = turn {
+            break frames;
+        }
+    };
     assert_eq!(frames[..5], vec![vec![1u8; 20]; 5]);
     assert!(frames.iter().all(|f| f != &vec![9u8; 20]));
     assert!(

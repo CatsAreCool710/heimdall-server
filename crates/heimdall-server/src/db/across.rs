@@ -334,37 +334,126 @@ impl Db {
         .unwrap_or(0) as u64)
     }
 
-    /// `domain` has taken deliveries up to `through`, which is past
-    /// what this server sent it: this server's numbers fell below that
-    /// server's, and it drops what comes under them. Numbers what waits
-    /// for it anew, past `through` and in the same order, and numbers
-    /// everything after from there. Returns how many items that was.
-    pub async fn renumber_deliveries(&self, domain: &str, through: u64) -> anyhow::Result<u64> {
-        let through = i64::try_from(through).unwrap_or(i64::MAX - 1);
-        let mut tx = self.pool.begin().await?;
+    /// The highest delivery handed to `domain`: it may have anything
+    /// up to there, and has nothing past it that this server knows of.
+    pub async fn deliveries_sent(&self, domain: &str) -> anyhow::Result<u64> {
+        Ok(
+            sqlx::query_scalar::<_, i64>("SELECT sent FROM federation_sent WHERE domain = ?")
+                .bind(domain)
+                .fetch_optional(&self.pool)
+                .await?
+                .unwrap_or(0) as u64,
+        )
+    }
+
+    /// Deliveries up to `sent` are about to be handed to `domain`.
+    /// Written down before they go, so that one that arrives and is not
+    /// answered for still counts as handed over.
+    pub async fn sending_deliveries(&self, domain: &str, sent: u64) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO federation_sent (domain, sent) VALUES (?1, ?2)
+             ON CONFLICT (domain) DO UPDATE SET sent = MAX(sent, excluded.sent)",
+        )
+        .bind(domain)
+        .bind(i64::try_from(sent).unwrap_or(i64::MAX))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// `domain` says it has deliveries up to `has`. `sent` is the
+    /// highest that was handed to it before whatever it now answers
+    /// for, or none to go by what is written down.
+    ///
+    /// What was handed to it up to `has` arrived and is deleted. What
+    /// waits under a number up to `has` and was never handed to it did
+    /// not arrive: that server passed the number under another
+    /// delivery, from before this server's database was put back, and
+    /// drops what comes under it. So everything not yet handed to it is
+    /// numbered anew, past `has` and in the same order, and numbers from
+    /// then on start there. Returns how many were deleted and how many
+    /// numbered anew.
+    pub async fn settle_deliveries(
+        &self,
+        domain: &str,
+        has: u64,
+        sent: Option<u64>,
+    ) -> anyhow::Result<(u64, u64)> {
+        let has = i64::try_from(has).unwrap_or(i64::MAX - 1);
+        let mut tx = self.begin_write().await?;
+        let sent = match sent {
+            Some(sent) => {
+                let sent = i64::try_from(sent).unwrap_or(i64::MAX - 1);
+                sqlx::query(
+                    "INSERT INTO federation_sent (domain, sent) VALUES (?1, ?2)
+                     ON CONFLICT (domain) DO UPDATE SET sent = excluded.sent",
+                )
+                .bind(domain)
+                .bind(sent)
+                .execute(&mut *tx)
+                .await?;
+                sent
+            }
+            None => {
+                sqlx::query_scalar::<_, i64>("SELECT sent FROM federation_sent WHERE domain = ?")
+                    .bind(domain)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .unwrap_or(0)
+            }
+        };
+        let deleted = sqlx::query("DELETE FROM federation_outbox WHERE domain = ? AND id <= ?")
+            .bind(domain)
+            .bind(has.min(sent))
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        let passed: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM federation_outbox
+              WHERE domain = ?1 AND id > ?2 AND id <= ?3)",
+        )
+        .bind(domain)
+        .bind(sent)
+        .bind(has)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !passed {
+            tx.commit().await?;
+            return Ok((deleted, 0));
+        }
         sqlx::query(
             "UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'federation_outbox'",
         )
-        .bind(through)
+        .bind(has)
         .execute(&mut *tx)
+        .await?;
+        // Everything not handed over, and not only what it passed: what
+        // came later stays later.
+        let last: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(id), 0) FROM federation_outbox WHERE domain = ?",
+        )
+        .bind(domain)
+        .fetch_one(&mut *tx)
         .await?;
         let moved = sqlx::query(
             "INSERT INTO federation_outbox (domain, room, at, gap, item)
              SELECT domain, room, at, gap, item FROM federation_outbox
-             WHERE domain = ?1 AND id <= ?2 ORDER BY id",
+             WHERE domain = ?1 AND id > ?2 AND id <= ?3 ORDER BY id",
         )
         .bind(domain)
-        .bind(through)
+        .bind(sent)
+        .bind(last)
         .execute(&mut *tx)
         .await?
         .rows_affected();
-        sqlx::query("DELETE FROM federation_outbox WHERE domain = ? AND id <= ?")
+        sqlx::query("DELETE FROM federation_outbox WHERE domain = ? AND id > ? AND id <= ?")
             .bind(domain)
-            .bind(through)
+            .bind(sent)
+            .bind(last)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        Ok(moved)
+        Ok((deleted, moved))
     }
 
     /// `domain` has everything up to and including delivery `through`.
@@ -474,7 +563,7 @@ impl Db {
     /// Forgets everything about `domain` as a follower: an operator
     /// blocked it.
     pub async fn drop_follower(&self, domain: &str) -> anyhow::Result<()> {
-        for table in ["room_followers", "federation_outbox"] {
+        for table in ["room_followers", "federation_outbox", "federation_sent"] {
             sqlx::query(&format!("DELETE FROM {table} WHERE domain = ?"))
                 .bind(domain)
                 .execute(&self.pool)
