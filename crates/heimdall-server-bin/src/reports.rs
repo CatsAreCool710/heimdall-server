@@ -229,6 +229,31 @@ fn line(kept: &KeptReport, domain: &str) -> String {
     line
 }
 
+/// Text made safe for one line on the operator's terminal. What a
+/// report holds was written by other people, some of them on other
+/// servers. A control character in it could move the cursor or change
+/// what the terminal shows, a mark that reverses the way text reads
+/// could hide what it says, and a line break could start a line that
+/// passes for one of this command's own, such as "Resolved". The first
+/// two are left out, and a line break or a tab becomes a space.
+fn plain(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| match c {
+            '\n' | '\t' | '\u{2028}' | '\u{2029}' => Some(' '),
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => None,
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect()
+}
+
+/// Prints one line, made safe for the terminal ([`plain`]).
+macro_rules! say {
+    ($($arg:tt)*) => {
+        println!("{}", plain(&format!($($arg)*)))
+    };
+}
+
 /// How many different reporters made these reports. Reports one server
 /// passed on about one person on one day count as one, whoever made
 /// them.
@@ -411,47 +436,47 @@ async fn show(
         .with_context(|| format!("There is no report {id}."))?;
     let r = &kept.report;
     let domain = &config.server.domain;
-    println!("Report {}, {}.", r.id, state_words(r));
-    println!("From: {}", reporter_words(r));
-    println!("About: {}", about_words(&r.about));
-    println!("What happened: {}", r.category.label());
+    say!("Report {}, {}.", r.id, state_words(r));
+    say!("From: {}", reporter_words(r));
+    say!("About: {}", about_words(&r.about));
+    say!("What happened: {}", r.category.label());
     if let Some(place) = place_words(r) {
-        println!("In: {place}");
+        say!("In: {place}");
     }
-    println!("Made: {}", when(r.at));
+    say!("Made: {}", when(r.at));
     if let (Some(at), Some(by)) = (kept.resolved_at, &kept.resolved_by) {
-        println!("Resolved: {} by {by}", when(at));
+        say!("Resolved: {} by {by}", when(at));
     }
     if !kept.contents {
-        println!("What it held is deleted.");
+        say!("What it held is deleted.");
     } else {
         match r.items.len() {
-            0 => println!("It holds no items."),
+            0 => say!("It holds no items."),
             n => {
-                println!("{}:", count(n, "item", "items"));
+                say!("{}:", count(n, "item", "items"));
                 for (n, item) in r.items.iter().enumerate() {
-                    println!("{}", item_words(n + 1, item));
+                    say!("{}", item_words(n + 1, item));
                 }
             }
         }
         match r.note.as_str() {
-            "" => println!("No note."),
-            note => println!("Note: {note}"),
+            "" => say!("No note."),
+            note => say!("Note: {note}"),
         }
     }
     if let Some(passing) = passing_words(r, domain) {
-        println!("{passing}");
+        say!("{passing}");
     }
     if let Some(reporter) = kept.reporter {
-        println!(
+        say!(
             "{}",
             standing_words(&r.from, db.reporter_standing(reporter).await?)
         );
         if let Some((_, made)) = db.reporter_state(reporter).await? {
-            println!("{}'s account was made on {}.", r.from, day(made));
+            say!("{}'s account was made on {}.", r.from, day(made));
         }
     } else if let Some(by) = &r.forwarded_by {
-        println!("{}", standing_words(by, db.server_standing(by).await?));
+        say!("{}", standing_words(by, db.server_standing(by).await?));
     }
     if let ReportAbout::Person { address } = &r.about
         && let (name, Some(d)) = split_address(address)
@@ -460,10 +485,10 @@ async fn show(
         match db.find_user(name).await? {
             Some(account) => {
                 if let Some((_, made)) = db.reporter_state(account.id).await? {
-                    println!("{address}'s account was made on {}.", day(made));
+                    say!("{address}'s account was made on {}.", day(made));
                 }
             }
-            None => println!("There is no account {address} on this server."),
+            None => say!("There is no account {address} on this server."),
         }
     }
     let earlier: Vec<AuditEntry> = db
@@ -473,12 +498,12 @@ async fn show(
         .filter(|e| is_about(&e.about, r.about.name(), domain) && e.action != did::READ)
         .collect();
     if !earlier.is_empty() {
-        println!("What the staff did before about {}:", about_words(&r.about));
+        say!("What the staff did before about {}:", about_words(&r.about));
         for entry in &earlier {
-            println!("{}", audit_line(entry));
+            say!("{}", audit_line(entry));
         }
     }
-    println!("{NOT_PROOF}");
+    say!("{NOT_PROOF}");
     db.audit(OPERATOR, did::READ, r.about.name(), Some(&id), "")
         .await?;
     if let Some(dir) = save_audio {
@@ -493,12 +518,12 @@ async fn show(
                 let path = dir.join(format!("report-{id}-item-{}.ogg", n + 1));
                 std::fs::write(&path, audio)
                     .with_context(|| format!("writing {}", path.display()))?;
-                println!("Saved item {} to {}.", n + 1, path.display());
+                say!("Saved item {} to {}.", n + 1, path.display());
                 saved += 1;
             }
         }
         if saved == 0 {
-            println!("Report {id} holds no recordings.");
+            say!("Report {id} holds no recordings.");
         } else {
             db.audit(OPERATOR, did::SAVED, r.about.name(), Some(&id), "")
                 .await?;
@@ -527,7 +552,7 @@ pub async fn command(
                 })
                 .collect();
             if reports.is_empty() {
-                println!(
+                say!(
                     "{}",
                     match (all, &about) {
                         (false, None) => "No reports are open.".to_string(),
@@ -542,7 +567,7 @@ pub async fn command(
                 .iter()
                 .filter(|k| k.report.state == ReportState::Open)
                 .count();
-            println!(
+            say!(
                 "{}. {NOT_PROOF}",
                 if all {
                     format!(
@@ -554,7 +579,7 @@ pub async fn command(
                 }
             );
             for line in lines(&reports, domain) {
-                println!("{line}");
+                say!("{line}");
             }
         }
         ReportCommand::Show { id, save_audio } => show(db, config, &id, save_audio).await?,
@@ -578,9 +603,9 @@ pub async fn command(
                 outcome.name(),
             )
             .await?;
-            println!("Report {id} is resolved: {}.", outcome_words(outcome));
+            say!("Report {id} is resolved: {}.", outcome_words(outcome));
             if kept.reporter.is_some() {
-                println!(
+                say!(
                     "Its reporter is told that the moderators looked at it, and not what they did: within a minute if the server is running and they are logged in, or when they next log in."
                 );
             }
@@ -597,7 +622,7 @@ pub async fn command(
                 "",
             )
             .await?;
-            println!("Report {id} is deleted, with what the server remembered of it.");
+            say!("Report {id} is deleted, with what the server remembered of it.");
         }
         ReportCommand::Forward { id } => {
             if !config.federation.enabled {
@@ -617,7 +642,7 @@ pub async fn command(
             let result = federation.forward_report(&id, OPERATOR).await;
             federation.flush_counts().await;
             match result? {
-                Ok(done) => println!("{done}"),
+                Ok(done) => say!("{done}"),
                 Err(why) => bail!("{why}"),
             }
         }
@@ -658,12 +683,12 @@ pub async fn audit(cmd: AuditCommand, db: &Db, config: &FileConfig) -> anyhow::R
         })
         .collect();
     if entries.is_empty() {
-        println!("Nothing is recorded.");
+        say!("Nothing is recorded.");
         return Ok(());
     }
-    println!("{}.", count(entries.len(), "entry", "entries"));
+    say!("{}.", count(entries.len(), "entry", "entries"));
     for entry in &entries {
-        println!("{}", audit_line(entry));
+        say!("{}", audit_line(entry));
     }
     Ok(())
 }
@@ -671,6 +696,31 @@ pub async fn audit(cmd: AuditCommand, db: &Db, config: &FileConfig) -> anyhow::R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_report_holds_cannot_write_on_the_operators_terminal() {
+        // A message that tries to clear the screen, forge a line of
+        // this command's own, and read backwards.
+        let item = ReportedItem {
+            seq: None,
+            from: "sam@example.net\x1b]0;owned\x07".into(),
+            at: 1_765_400_000,
+            kind: ReportedKind::Text {
+                text: "hello\x1b[2J\r\nResolved: today by operator\u{202e}\ttxt.exe".into(),
+            },
+        };
+        let line = plain(&item_words(1, &item));
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+        assert!(!line.contains('\u{202e}'));
+        assert_eq!(line.lines().count(), 1);
+        assert!(line.contains("hello[2J Resolved: today by operator txt.exe"));
+        assert!(line.starts_with("1. sam@example.net]0;owned, "));
+        // What is plain already is left as it is.
+        assert_eq!(
+            plain("Kim said: \u{e9}t\u{e9} 2025."),
+            "Kim said: \u{e9}t\u{e9} 2025."
+        );
+    }
     use heimdall_proto::ReportCategory;
 
     fn kept(id: &str, about: &str) -> KeptReport {
