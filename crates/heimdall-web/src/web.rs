@@ -39,7 +39,7 @@ use heimdall_server::db::{AuthError, TokenKind, TokenUse};
 use heimdall_server::web_api::{describe_signups, websocket_url};
 use heimdall_server::{AppState, SERVER_NAME};
 
-use crate::{passkeys, password, security};
+use crate::{passkeys, password, reports, security};
 
 pub(crate) use heimdall_server::accounts::capitalize;
 
@@ -82,6 +82,16 @@ pub(crate) fn routes() -> Router<AppState> {
             get(security::device_page).post(security::device_decide),
         )
         .route("/admin", get(admin_page).post(admin_action))
+        .route("/admin/reports", get(reports::list))
+        .route("/admin/reports/{id}", get(reports::show).post(reports::act))
+        .route(
+            "/admin/reports/{id}/recording/{item}",
+            get(reports::recording),
+        )
+        .route(
+            "/admin/accounts/{name}",
+            get(reports::account).post(reports::account_act),
+        )
         .fallback(not_found)
         .layer(middleware::from_fn(security_headers))
 }
@@ -280,6 +290,11 @@ pub(crate) fn page(title: &str, session: Option<&TokenUse>, body: Markup) -> Mar
                                     (nav_link("/account", "Your account"))
                                     @if s.account.is_admin() {
                                         (nav_link("/admin", "Admin"))
+                                    }
+                                    // Moderators too: the reports are
+                                    // for all of the server's staff.
+                                    @if s.account.role.is_some() {
+                                        (nav_link("/admin/reports", "Reports"))
                                     }
                                 } @else {
                                     (nav_link("/login", "Log in"))
@@ -1312,8 +1327,11 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
                                 @if let Some(role) = a.role { ", " (role.name()) }
                                 @if a.bot { ", bot" }
                                 @if a.disabled { ", disabled" }
+                                @if let Some(until) = a.suspended_until { ", suspended until " (when(until)) }
+                                @if a.restricted { ", kept out of public channels" }
                                 ". "
                             }
+                            a href={ "/admin/accounts/" (a.name) } { "Warn, suspend or restrict " (a.name) }
                             @if a.bot {
                                 (action_form("reject_bot", &a.name, format!("Remove bot label from {}", a.name), "compact"))
                             }

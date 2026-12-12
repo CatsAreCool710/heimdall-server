@@ -77,7 +77,7 @@ admins and owners) or **Log in** and **Sign up**.
 - `/device`, **Allow an app**: allowing an app that shows a code; see
   [the device grant](#the-device-grant).
 - `/admin`, **Server admin**, for the server's admins and owners only;
-  moderators use the apps. Its sections:
+  moderators use the apps and the reports pages. Its sections:
   - **Sign-ups**: the mode, and for owners, **Who can sign up**: **Admins
     only (invites still work)**, **Anyone, with admin approval** or
     **Anyone**, then **Save**.
@@ -87,9 +87,62 @@ admins and owners) or **Log in** and **Sign up**.
     and **Reject**, each followed by the name.
   - **Bot requests**: each request, with what the bot does and who runs
     it, and **Approve NAME as a bot** and **Reject NAME as a bot**.
-  - **Accounts**: each account with its role, **Disable** or **Enable**
-    followed by the name (not for your own account), and **Remove bot
-    label from NAME** for bots.
+  - **Accounts**: each account with its role, whether it is disabled,
+    suspended and until when, or kept out of public channels, then
+    **Disable** or **Enable** followed by the name (not for your own
+    account), **Remove bot label from NAME** for bots, and the link
+    **Warn, suspend or restrict NAME** to the account's page.
+- `/admin/reports`, **Reports**, for the server's owners, admins and
+  moderators. The site header shows **Reports** to them. It lists the
+  open reports, grouped by whom or what they are about, as
+  `heimdall-server report list` does: a line that sums up each group,
+  then a link for each report that says who sent it, what kind of thing
+  happened and how much it holds. **Also show the reports that are
+  resolved or withdrawn** shows all of them. The list shows nothing that
+  a report holds.
+- `/admin/reports/ID`, **Report about NAME**: one report in full, as
+  `heimdall-server report show ID` prints it. Its sections:
+  - **The report**: who sent it, about whom, what happened, its items
+    and its note, the reporter's earlier reports, how old both accounts
+    are, and what the staff did before about the same person or
+    channel. Under **Recordings**, **Download the recording of item N**
+    saves a voice message's recording as an Ogg Opus file. The page
+    plays nothing.
+  - **Resolve**, for an open report: **The staff acted on it**, **No
+    action is needed** or **The report is false: this counts against
+    its reporter**, then **Resolve the report**.
+  - **Pass on**, when the reporter allowed it and the report concerns
+    another server: **Pass the report on to DOMAIN**.
+  - **Act on ADDRESS**, when the report is about a person: the forms of
+    the account's page, below. What they do is recorded with the
+    report's id.
+  - **Delete**: tick **Delete this report**, then **Delete the report**.
+- `/admin/accounts/NAME`, **Account NAME**, for the same staff. It says
+  how an account of this server stands (its role, and whether it is
+  disabled, suspended or kept out of public channels), lists what the
+  staff did about it before, and has these forms:
+  - **Warning for NAME**, then **Send the warning**.
+  - **Suspend NAME**, for admins and owners: **For how long**, **Unit**
+    (**Minutes**, **Hours** or **Days**, 7 days to start with) and
+    **Reason, told to them (optional)**, then **Suspend NAME**. **Lift
+    the suspension of NAME** ends it early.
+  - **Reason for keeping NAME out of public channels, for the record
+    (optional)**, then **Keep NAME out of public channels**. **Let NAME
+    into public channels again** undoes it.
+
+The reports pages and the account page run no script. They do what the
+apps' Admin menu and the `report` and `user` commands do, through the
+same checks: a moderator who sends the form to suspend an account is
+told "Only server admins and owners can do that." Staff act on nobody
+at their own role or above, and not on themselves. See
+[reports](accounts.md#reports) and
+[warnings, suspensions and public channels](accounts.md#warnings-suspensions-and-public-channels).
+
+The pages show what each reporter chose to send and nothing else of any
+conversation. The server cannot read conversations, so there is nothing
+else to show. Opening a report's page and downloading a recording are
+written to the record of what the staff did, with the staff member's
+address.
 
 A login link from the account page works once, within ten minutes, and
 logs the app in as a password would; the apps ask before using one.

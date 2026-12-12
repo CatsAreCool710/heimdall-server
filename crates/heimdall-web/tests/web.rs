@@ -553,3 +553,502 @@ async fn pages_share_a_layout_and_point_to_field_errors() {
     assert!(page.contains("role=\"alert\""), "{page}");
     assert!(page.contains("Wrong address or password"), "{page}");
 }
+
+/// A report from Sam about `about`, with a message, a voice message
+/// with its recording, and `note`. Returns its id.
+async fn report_about(site: &Site, id: &str, about: &str, note: &str) -> String {
+    use heimdall_proto::{ReportAbout, ReportCategory, ReportedItem, ReportedKind};
+    let sam = match site.db.find_user("Sam").await.unwrap() {
+        Some(sam) => sam,
+        None => site.db.create_user("Sam", PASSWORD).await.unwrap(),
+    };
+    let items = [
+        ReportedItem {
+            seq: None,
+            from: about.into(),
+            at: 1_765_400_000,
+            kind: ReportedKind::Text {
+                text: "get lost".into(),
+            },
+        },
+        ReportedItem {
+            seq: None,
+            from: about.into(),
+            at: 1_765_400_060,
+            kind: ReportedKind::Voice {
+                millis: 8000,
+                audio: Some(RECORDING.to_vec()),
+                kept_audio: 0,
+            },
+        },
+    ];
+    let added = site
+        .db
+        .add_report(&heimdall_server::db::NewReportRow {
+            id,
+            reporter: Some(sam.id),
+            from: "sam@example.org",
+            about: &ReportAbout::Person {
+                address: about.into(),
+            },
+            category: ReportCategory::Harassment,
+            note,
+            items: &items,
+            room: None,
+            channel: None,
+            hub: None,
+            forward: false,
+            forward_with_name: false,
+            forward_note: false,
+            forwarded_by: None,
+            origin_id: None,
+            at: 1_765_400_100,
+        })
+        .await
+        .unwrap();
+    assert!(added);
+    id.to_string()
+}
+
+/// What stands in for a recording: the pages pass it on untouched.
+const RECORDING: &[u8] = b"OggS a recording, as its reporter sent it";
+
+/// What the record of staff actions says was done, oldest first: who,
+/// what, and the detail.
+async fn record(site: &Site) -> Vec<(String, String, String)> {
+    site.db
+        .audit_list(0)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.admin, e.action, e.detail))
+        .collect()
+}
+
+#[tokio::test]
+async fn the_reports_pages_are_for_staff_and_show_what_a_report_holds() {
+    let site = start().await;
+    site.db.create_user("Mod", PASSWORD).await.unwrap();
+    site.db.set_moderator("Mod", true).await.unwrap();
+    let id = report_about(
+        &site,
+        "019b0f5e-7c3a-7abc-8def-0123456789ab",
+        "kim@example.org",
+        "<script>alert(1)</script> a note",
+    )
+    .await;
+    let one = format!("/admin/reports/{id}");
+    let recording = format!("{one}/recording/2");
+
+    // Nobody but the staff: not someone who is not logged in, and not
+    // an account without a role, whatever it asks for.
+    for path in [
+        "/admin/reports",
+        one.as_str(),
+        recording.as_str(),
+        "/admin/accounts/Kim",
+    ] {
+        let res = site
+            .http
+            .get(format!("{}{path}", site.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::SEE_OTHER, "{path}");
+        assert_eq!(res.headers()["location"], "/login");
+    }
+    let kim = site.log_in("Kim").await;
+    for path in [
+        "/admin/reports",
+        one.as_str(),
+        recording.as_str(),
+        "/admin/accounts/Kim",
+    ] {
+        let (status, page) = site.get(path, Some(&kim)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+        assert!(
+            !page.contains("get lost") && !page.contains("OggS"),
+            "{page}"
+        );
+    }
+    for (path, action) in [(one.as_str(), "delete"), ("/admin/accounts/Root", "warn")] {
+        let res = site
+            .post(
+                path,
+                Some(&kim),
+                &[
+                    ("csrf", &kim.csrf),
+                    ("action", action),
+                    ("sure", "yes"),
+                    ("text", "hello"),
+                ],
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{path}");
+    }
+    assert!(site.db.report(&id).await.unwrap().is_some());
+    assert!(record(&site).await.is_empty());
+
+    // A moderator sees the list, and the header offers it.
+    let moderator = site.log_in("Mod").await;
+    let (status, page) = site.get("/admin/reports", Some(&moderator)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        page.contains("<a href=\"/admin/reports\" aria-current=\"page\">Reports</a>"),
+        "{page}"
+    );
+    // Moderators do not get the page that decides who has an account.
+    assert!(!page.contains("href=\"/admin\""), "{page}");
+    assert!(page.contains("1 open report."), "{page}");
+    assert!(
+        page.contains("kim@example.org: 1 open report from 1 reporter since"),
+        "{page}"
+    );
+    assert!(
+        page.contains(&format!("<a href=\"{one}\">Report {id}, ")),
+        "{page}"
+    );
+    // The list says how much a report holds, not what.
+    assert!(page.contains("2 items, 1 recording, with a note"), "{page}");
+    assert!(
+        !page.contains("get lost") && !page.contains("alert(1)"),
+        "{page}"
+    );
+    // Listing reads no report.
+    assert!(record(&site).await.is_empty());
+
+    // The report: what its reporter chose, as text, and where the
+    // recording is. What they wrote is shown, never run.
+    let (status, page) = site.get(&one, Some(&moderator)).await;
+    assert_eq!(status, StatusCode::OK);
+    for part in [
+        "From: sam@example.org",
+        "About: kim@example.org",
+        "What happened: Harassment or threats",
+        "get lost",
+        "a voice message, 8 seconds, with a recording of 1 kilobyte",
+        "Note: &lt;script&gt;alert(1)&lt;/script&gt; a note",
+        "It is not proof of what was said.",
+        "Download the recording of item 2, 1 kilobyte",
+        "Only admins and owners can suspend an account.",
+    ] {
+        assert!(page.contains(part), "{part}: {page}");
+    }
+    assert!(!page.contains("<script"), "{page}");
+    assert!(!page.contains("OggS"), "{page}");
+    assert!(
+        page.contains(&format!("<a href=\"{recording}\" download>")),
+        "{page}"
+    );
+    assert_eq!(
+        record(&site).await,
+        [(
+            "Mod@example.org".to_string(),
+            "read a report about".to_string(),
+            String::new()
+        )]
+    );
+
+    // The recording, as it was sent, to save: never played or shown in
+    // the page. Taking it is on the record.
+    let res = site
+        .http
+        .get(format!("{}{recording}", site.base))
+        .header("cookie", &moderator.cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["content-type"], "audio/ogg");
+    assert_eq!(
+        res.headers()["content-disposition"],
+        format!("attachment; filename=\"report-{id}-item-2.ogg\"").as_str()
+    );
+    assert_eq!(res.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(res.bytes().await.unwrap().as_ref(), RECORDING);
+    assert_eq!(
+        record(&site).await.last().unwrap(),
+        &(
+            "Mod@example.org".to_string(),
+            "downloaded a recording of a report about".to_string(),
+            "item 2".to_string()
+        )
+    );
+    // An item without one, an item that is not there, a report that is
+    // not there: nothing, and nothing on the record.
+    let before = record(&site).await.len();
+    for path in [
+        format!("{one}/recording/1"),
+        format!("{one}/recording/0"),
+        format!("{one}/recording/3"),
+        format!("{one}/recording/-1"),
+        format!("{one}/recording/x"),
+        "/admin/reports/nothing/recording/2".to_string(),
+        "/admin/reports/nothing".to_string(),
+        "/admin/reports/%3Cscript%3Ealert(2)%3C%2Fscript%3E".to_string(),
+        format!("/admin/reports/{}", "a".repeat(400)),
+        "/admin/accounts/nobody".to_string(),
+    ] {
+        let (status, page) = site.get(&path, Some(&moderator)).await;
+        assert!(
+            status == StatusCode::NOT_FOUND || status == StatusCode::BAD_REQUEST,
+            "{path}: {status}"
+        );
+        assert!(!page.contains("alert(2)"), "{page}");
+    }
+    assert_eq!(record(&site).await.len(), before);
+}
+
+#[tokio::test]
+async fn staff_act_on_a_report_and_an_account_from_the_web_pages() {
+    let site = start().await;
+    site.db.create_user("Mod", PASSWORD).await.unwrap();
+    site.db.set_moderator("Mod", true).await.unwrap();
+    let id = report_about(
+        &site,
+        "019b0f5e-7c3a-7abc-8def-0123456789ab",
+        "kim@example.org",
+        "",
+    )
+    .await;
+    let one = format!("/admin/reports/{id}");
+    let moderator = site.log_in("Mod").await;
+    let root = site.log_in("Root").await;
+    let kim_id = site.db.find_user("Kim").await.unwrap().unwrap().id;
+    let post = |who: &'static str, path: String, form: Vec<(&'static str, String)>| {
+        let site = &site;
+        let browser = if who == "Mod" { &moderator } else { &root };
+        async move {
+            let mut all: Vec<(&str, &str)> = vec![("csrf", &browser.csrf)];
+            all.extend(form.iter().map(|(k, v)| (*k, v.as_str())));
+            let res = site.post(&path, Some(browser), &all).await;
+            (res.status(), res.text().await.unwrap())
+        }
+    };
+    let form = |pairs: &[(&'static str, &str)]| -> Vec<(&'static str, String)> {
+        pairs.iter().map(|(k, v)| (*k, v.to_string())).collect()
+    };
+
+    // Without the page's own value, or from another site: refused.
+    let res = site
+        .post(
+            &one,
+            Some(&moderator),
+            &[("csrf", "guess"), ("action", "delete"), ("sure", "yes")],
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    let res = site
+        .http
+        .post(format!("{}{one}", site.base))
+        .header("cookie", &moderator.cookie)
+        .header("sec-fetch-site", "cross-site")
+        .form(&[
+            ("csrf", moderator.csrf.as_str()),
+            ("action", "delete"),
+            ("sure", "yes"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert!(site.db.report(&id).await.unwrap().is_some());
+
+    // A moderator warns the account the report is about. The warning
+    // waits for Kim, and the record names the report.
+    let (status, page) = post(
+        "Mod",
+        one.clone(),
+        form(&[("action", "warn"), ("text", "Stop that.")]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("role=\"status\""), "{page}");
+    let waiting = site.db.waiting_warnings(Some(kim_id)).await.unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].text, "Stop that.");
+    let entry = site.db.audit_list(0).await.unwrap().pop().unwrap();
+    assert_eq!(
+        (entry.admin.as_str(), entry.report.as_deref()),
+        ("Mod@example.org", Some(id.as_str()))
+    );
+    // An empty warning is none.
+    let (_, page) = post(
+        "Mod",
+        one.clone(),
+        form(&[("action", "warn"), ("text", " ")]),
+    )
+    .await;
+    assert!(page.contains("role=\"alert\""), "{page}");
+    assert_eq!(
+        site.db.waiting_warnings(Some(kim_id)).await.unwrap().len(),
+        1
+    );
+
+    // Suspending is not a moderator's to do: the server says so, as it
+    // does in the apps, whatever form is sent.
+    let (_, page) = post(
+        "Mod",
+        one.clone(),
+        form(&[("action", "suspend"), ("amount", "2"), ("unit", "hours")]),
+    )
+    .await;
+    assert!(
+        page.contains("Only server admins and owners can do that."),
+        "{page}"
+    );
+    let suspended = || async {
+        site.db
+            .find_user("Kim")
+            .await
+            .unwrap()
+            .unwrap()
+            .suspended_until
+    };
+    assert_eq!(suspended().await, 0);
+    // Nor is acting on someone above them, or on themselves.
+    for name in ["Root", "Mod"] {
+        let (_, page) = post(
+            "Mod",
+            format!("/admin/accounts/{name}"),
+            form(&[("action", "warn"), ("text", "hello")]),
+        )
+        .await;
+        assert!(page.contains("role=\"alert\""), "{name}: {page}");
+    }
+    assert!(site.db.waiting_warnings(None).await.unwrap().len() == 1);
+
+    // An owner suspends, for a time that is a number within the limits.
+    for (amount, unit) in [
+        ("0", "hours"),
+        ("many", "hours"),
+        ("2", "years"),
+        ("99999", "days"),
+    ] {
+        let (_, page) = post(
+            "Root",
+            one.clone(),
+            form(&[("action", "suspend"), ("amount", amount), ("unit", unit)]),
+        )
+        .await;
+        assert!(page.contains("role=\"alert\""), "{amount} {unit}: {page}");
+        assert_eq!(suspended().await, 0, "{amount} {unit}");
+    }
+    let (_, page) = post(
+        "Root",
+        one.clone(),
+        form(&[
+            ("action", "suspend"),
+            ("amount", "2"),
+            ("unit", "hours"),
+            ("text", "Cool off."),
+        ]),
+    )
+    .await;
+    assert!(page.contains("role=\"status\""), "{page}");
+    let now = heimdall_server::history::now();
+    let until = suspended().await;
+    assert!((now + 7100..=now + 7300).contains(&until), "{until}");
+
+    // The account's own page says how it stands and what was done, and
+    // acts the same way.
+    let (status, page) = site.get("/admin/accounts/kim", Some(&moderator)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("It is suspended until "), "{page}");
+    assert!(
+        page.contains("It is not kept out of public channels."),
+        "{page}"
+    );
+    assert!(page.contains("Mod@example.org"), "{page}");
+    let (_, page) = post(
+        "Mod",
+        "/admin/accounts/Kim".into(),
+        form(&[("action", "restrict"), ("text", "spam in Lobby")]),
+    )
+    .await;
+    assert!(
+        page.contains("It is kept out of public channels."),
+        "{page}"
+    );
+    assert!(site.db.is_restricted(kim_id).await.unwrap());
+    let (_, page) = post(
+        "Root",
+        "/admin/accounts/Kim".into(),
+        form(&[("action", "unsuspend")]),
+    )
+    .await;
+    assert!(page.contains("It is not suspended."), "{page}");
+    let (_, page) = post(
+        "Mod",
+        "/admin/accounts/Kim".into(),
+        form(&[("action", "unrestrict")]),
+    )
+    .await;
+    assert!(
+        page.contains("It is not kept out of public channels."),
+        "{page}"
+    );
+    // The admin page's list of accounts leads there.
+    let (_, page) = site.get("/admin", Some(&root)).await;
+    assert!(
+        page.contains("<a href=\"/admin/accounts/Kim\">Warn, suspend or restrict Kim</a>"),
+        "{page}"
+    );
+
+    // Resolving needs an outcome the form offers. Once resolved, the
+    // page no longer offers it.
+    let (_, page) = post(
+        "Mod",
+        one.clone(),
+        form(&[("action", "resolve"), ("outcome", "maybe")]),
+    )
+    .await;
+    assert!(page.contains("Choose what came of it."), "{page}");
+    let (_, page) = post(
+        "Mod",
+        one.clone(),
+        form(&[("action", "resolve"), ("outcome", "acted")]),
+    )
+    .await;
+    assert!(page.contains("role=\"status\""), "{page}");
+    assert!(!page.contains("Resolve the report"), "{page}");
+    let kept = site.db.report(&id).await.unwrap().unwrap();
+    assert_eq!(kept.report.state, heimdall_proto::ReportState::Resolved);
+    assert_eq!(kept.resolved_by.as_deref(), Some("Mod@example.org"));
+    // It is no longer among the open ones, and is with all of them.
+    let (_, page) = site.get("/admin/reports", Some(&moderator)).await;
+    assert!(page.contains("0 open reports."), "{page}");
+    assert!(!page.contains(&one), "{page}");
+    let (_, page) = site.get("/admin/reports?all=1", Some(&moderator)).await;
+    assert!(page.contains(&one), "{page}");
+
+    // The reporter did not allow passing it on, and it concerns no
+    // other server: not offered, and refused if asked anyway.
+    assert!(!page.contains("Pass the report on"), "{page}");
+    let (_, page) = post("Mod", one.clone(), form(&[("action", "forward")])).await;
+    assert!(page.contains("role=\"alert\""), "{page}");
+    // An action no form has does nothing.
+    let (_, page) = post("Mod", one.clone(), form(&[("action", "purge")])).await;
+    assert!(page.contains("Something went wrong."), "{page}");
+
+    // Deleting asks for the box to be ticked, then leaves nothing.
+    let (_, page) = post("Mod", one.clone(), form(&[("action", "delete")])).await;
+    assert!(
+        page.contains("Tick the box to delete the report."),
+        "{page}"
+    );
+    assert!(site.db.report(&id).await.unwrap().is_some());
+    let (status, page) = post(
+        "Mod",
+        one.clone(),
+        form(&[("action", "delete"), ("sure", "yes")]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains(&format!("Report {id} is deleted.")), "{page}");
+    assert!(site.db.report(&id).await.unwrap().is_none());
+    let (status, _) = site.get(&one, Some(&moderator)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = post("Mod", one, form(&[("action", "delete"), ("sure", "yes")])).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

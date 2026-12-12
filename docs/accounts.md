@@ -295,6 +295,11 @@ the apps show how large each recording is. An operator reads them from
 the command line, and saves the recordings there. The commands work
 whether or not the server is running.
 
+When the web pages are on, the `/admin/reports` web page shows the
+same list and the same reports, and has forms for the same actions. It
+is for owners, admins and moderators, who can also download each
+recording there. See [the pages](web-pages-and-oauth.md#the-pages).
+
 - `heimdall-server report list` shows the open reports. For each person
   or channel there is one line that sums up the reports about them,
   then one line for each report:
@@ -372,8 +377,10 @@ The [`[reports]`](configuration.md#reports) section sets these.
 #### The record of what the staff did
 
 The server records what the staff do with reports: reading one from
-the command line, saving its recordings, resolving, deleting and
-passing one on, and `user no-reports` and `user reports-ok`. It also
+the command line or on the `/admin/reports` web page, saving its
+recordings, downloading one recording from the web page, resolving,
+deleting and passing one on, and `user no-reports` and `user
+reports-ok`. It also
 records what the staff do to accounts: warning, suspending and ending
 a suspension, keeping an account out of public channels and letting it
 back in, and disabling and enabling. Each entry says when, who, what,

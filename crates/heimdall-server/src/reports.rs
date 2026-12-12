@@ -30,6 +30,7 @@ pub const OPERATOR: &str = "operator";
 pub mod did {
     pub const READ: &str = "read a report about";
     pub const SAVED: &str = "saved the recordings of a report about";
+    pub const DOWNLOADED: &str = "downloaded a recording of a report about";
     pub const RESOLVED: &str = "resolved a report about";
     pub const DELETED: &str = "deleted a report about";
     pub const PASSED_ON: &str = "passed on a report about";

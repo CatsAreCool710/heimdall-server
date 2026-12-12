@@ -9,6 +9,7 @@
 mod oauth;
 mod passkeys;
 mod password;
+mod reports;
 mod security;
 mod web;
 
