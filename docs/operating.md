@@ -291,7 +291,7 @@ of its own:
 - The server's settings as owners set them, the message of the day as
   admins set it, and announcements waiting to be delivered.
 - Blocked channel names.
-- The reports people sent the moderators, readable: whom or what each is
+- The reports people sent the admins, readable: whom or what each is
   about, what happened, the note, the items the reporter chose as plain
   text, and their recordings as plain audio. Then, for longer, a summary
   of each without what it held, and the record of what the staff did

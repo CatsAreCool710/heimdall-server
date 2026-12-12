@@ -1,4 +1,4 @@
-//! Reports: what people chose to show the server's moderators, where
+//! Reports: what people chose to show the server's admins, where
 //! each stands, and what the staff did with them.
 //!
 //! A report's contents are its note, its items and its recordings:

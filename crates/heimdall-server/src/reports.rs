@@ -1,4 +1,4 @@
-//! Reports from this server's own people to its moderators.
+//! Reports from this server's own people to its admins.
 //!
 //! A report holds what its reporter chose to copy out of a
 //! conversation, as plain text and plain audio. The server keeps it as

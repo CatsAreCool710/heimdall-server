@@ -229,7 +229,9 @@ count. Every staff list keeps at least one owner.
 ### Reports
 
 Anyone with an account can report a person or a channel to the server's
-moderators from the apps. A report holds:
+admins from the apps. The apps call the server's staff its admins:
+they are its Owners, Admins and Moderators, and each of them can read a
+report. A report holds:
 
 - Whom or what it is about: a person's full address, a public channel
   as `Name@domain`, or an invite-only channel, which the server knows
@@ -247,7 +249,7 @@ moderators from the apps. A report holds:
 
 A report is a claim. It never holds a signed message, a signature or a
 key, so nothing in it can be checked against anyone's keys, and it
-proves nothing outside your server. The moderators see the items the
+proves nothing outside your server. The admins see the items the
 reporter chose and nothing else of the conversation. The server cannot
 read the conversation, so it cannot check the items against it.
 
@@ -290,7 +292,7 @@ one report to read, not several.
 
 #### Reading reports
 
-Moderators read the open reports in the apps, without the recordings:
+The staff read the open reports in the apps, without the recordings:
 the apps show how large each recording is. An operator reads them from
 the command line, and saves the recordings there. The commands work
 whether or not the server is running.
@@ -343,7 +345,7 @@ reporter.
   ID is resolved: acted on.", "no action." or "found false." A report
   that is not open is refused with "Report ID is not open." Moderators
   do the same in the apps.
-- The reporter is told once that the moderators looked at the report,
+- The reporter is told once that the admins looked at the report,
   and never what they did. The apps say "example.org's admins have
   looked at your report about Sam." The reporter is told within a
   minute if they are logged in, and otherwise when they next log in.
@@ -413,10 +415,10 @@ straight.
 With [federation](operating.md#federation) on, a report can be about
 someone or a channel on another server, or about something that
 happened in a conversation another server hosts. The report still goes
-to your server's moderators only. The reporter chooses three things in
+to your server's admins only. The reporter chooses three things in
 the app:
 
-- Whether your moderators may pass the report on to the moderators of
+- Whether your admins may pass the report on to the admins of
   that server. This is allowed to start with.
 - Whether the reporter's address goes with it. It does not, to start
   with.

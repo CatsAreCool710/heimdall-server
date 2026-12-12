@@ -34,7 +34,7 @@ intends, not as a guarantee.
 - **The servers a channel takes people from**: the domains its staff
   list in its signed rules, and the domains you list for it with
   `channel allow-server`. Neither names a person.
-- **Reports** people send the moderators: who sent each, whom or what
+- **Reports** people send the admins: who sent each, whom or what
   it is about, the conversation, what kind of thing happened, the
   reporter's note, and the items the reporter chose to include. Text is
   kept as plain text and voice messages as plain audio recordings, not
@@ -50,7 +50,7 @@ intends, not as a guarantee.
   reports for 730 days. See
   [how long reports are kept](accounts.md#how-long-reports-are-kept).
   With federation on, a report also keeps whether the reporter allows
-  your moderators to pass it on to another server's moderators, and
+  your admins to pass it on to another server's admins, and
   whether with their address and their note. A report that is passed
   on carries whom or what it is about, what happened, the chosen items
   and the time. It carries the reporter's address and note only if

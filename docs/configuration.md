@@ -208,7 +208,7 @@ from the apps.
 
 ## `[reports]`
 
-Reports are what people choose to show your moderators. See
+Reports are what people choose to show your admins. See
 [reports](accounts.md#reports). Every setting has a default, so the
 section can be left out.
 
@@ -450,7 +450,7 @@ conversations for your people may send to yours. In the file
   your server at the same time. Past that, the device is told "Too many
   people from your server are connected there."
 - `reports_per_hour` (`20` to start with, from 1 to 100,000): the
-  reports the moderators of one server may pass on to yours an hour.
+  reports the admins of one server may pass on to yours an hour.
   Past that, your server answers with status 429 and the seconds to
   wait.
 - `queue_megabytes` (`64` to start with, from 1 to 100,000): the

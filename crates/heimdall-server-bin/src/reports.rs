@@ -1,5 +1,5 @@
 //! `heimdall-server report ...` and `heimdall-server audit ...`: what
-//! people chose to show the server's moderators, for an operator who is
+//! people chose to show the server's admins, for an operator who is
 //! one, and what the staff did with it.
 //!
 //! A report is a claim. It holds what its reporter copied out of a
@@ -45,7 +45,7 @@ pub enum ReportCommand {
         save_audio: Option<PathBuf>,
     },
     /// Say what came of a report: acted, no-action or false. Its
-    /// reporter is told that the moderators looked at it, and not what
+    /// reporter is told that the admins looked at it, and not what
     /// they did.
     Resolve {
         /// The report's id, or the start of it.
@@ -53,7 +53,7 @@ pub enum ReportCommand {
         /// acted, no-action or false.
         outcome: String,
     },
-    /// Pass a report on to the moderators of the server the person or
+    /// Pass a report on to the admins of the server the person or
     /// channel it is about is on or, if that is this one, of the server
     /// that hosts the conversation. Only if the reporter allowed it,
     /// and once. The reporter's address and note go with it only if
@@ -224,7 +224,7 @@ pub async fn command(
             println!("Report {id} is resolved: {}.", outcome_words(outcome));
             if kept.reporter.is_some() {
                 println!(
-                    "Its reporter is told that the moderators looked at it, and not what they did: within a minute if the server is running and they are logged in, or when they next log in."
+                    "Its reporter is told that the admins looked at it, and not what they did: within a minute if the server is running and they are logged in, or when they next log in."
                 );
             }
         }

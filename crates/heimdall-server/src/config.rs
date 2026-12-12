@@ -355,7 +355,7 @@ impl Default for InvitesSection {
     }
 }
 
-/// Reports to the server's moderators: how long they are kept, and how
+/// Reports to the server's admins: how long they are kept, and how
 /// many one account may send.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -1054,9 +1054,9 @@ voice_total_mb = 1024
 text_total_mb = 1024
 
 [reports]
-# Reports are what people choose to show your moderators: plain text and
+# Reports are what people choose to show your admins: plain text and
 # plain recordings that they copied out of a conversation. The server
-# keeps them readable, for the moderators.
+# keeps them readable, for the admins.
 # Days a resolved report's note, items and recordings are kept.
 # keep_days = {report_keep}
 # Days an open report waits before it ends as no action.
@@ -1202,7 +1202,7 @@ mode = "open"
 # link_requests_per_second = {fed_link_requests}
 # link_kilobytes_per_second = {fed_link_kilobytes}
 # link_connections = {fed_link_connections}
-# Reports its moderators may pass on to this server's an hour.
+# Reports its admins may pass on to this server's an hour.
 # reports_per_hour = {fed_reports}
 # Megabytes of encrypted messages held for it while it cannot be reached.
 # queue_megabytes = {fed_queue}

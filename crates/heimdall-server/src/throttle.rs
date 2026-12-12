@@ -72,7 +72,7 @@ const STORED_KIB_PER_HOUR: u32 = 64 * 1024;
 const STORED_KIB_BURST: u32 = 16 * 1024;
 
 /// How long an account that is younger than this waits between its
-/// reports to the server's moderators.
+/// reports to the server's admins.
 const NEW_ACCOUNT: Duration = Duration::from_secs(86_400);
 
 /// Failed logins one username may have from one address (an IPv6 /64
@@ -116,7 +116,7 @@ pub(crate) struct Throttle {
     history: DefaultKeyedRateLimiter<i64>,
     edits: DefaultKeyedRateLimiter<i64>,
     stored: DefaultKeyedRateLimiter<i64>,
-    /// Reports to the server's moderators, per account: an hour, a day,
+    /// Reports to the server's admins, per account: an hour, a day,
     /// and for an account made in the last day.
     reports: DefaultKeyedRateLimiter<i64>,
     reports_a_day: DefaultKeyedRateLimiter<i64>,

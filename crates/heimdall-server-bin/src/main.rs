@@ -96,8 +96,8 @@ enum Command {
     /// the keys it signs with. Off unless the config file turns it on.
     #[command(subcommand)]
     Federation(federation::FederationCommand),
-    /// Reports people sent the server's moderators: read them, say
-    /// what came of one, pass one on to another server's moderators,
+    /// Reports people sent the server's admins: read them, say
+    /// what came of one, pass one on to another server's admins,
     /// or delete one.
     #[command(subcommand)]
     Report(reports::ReportCommand),
