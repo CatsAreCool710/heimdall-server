@@ -1929,6 +1929,15 @@ async fn handle_inner(
                 history::retention(state, &room, is_channel.then_some(&channel)).await?;
             let last = db.last_seq(&room).await?;
             let moved = db.moved_room(&room).await?;
+            if who.remote
+                && let Some(federation) = &state.federation
+            {
+                // What the room keeps goes to this account's server too:
+                // from before the device is in the room, so that nothing
+                // kept between the two is missed there.
+                let account = state.rooms.lock().account(conn);
+                federation.follow(&room, &account).await?;
+            }
             let opened = {
                 let mut rooms = state.rooms.lock();
                 let most = state.config.limits.rooms_per_connection;
@@ -1949,13 +1958,6 @@ async fn handle_inner(
             };
             if is_channel {
                 db.note_member(&room, user_id).await?;
-            }
-            if who.remote
-                && let Some(federation) = &state.federation
-            {
-                // What the room keeps goes to this account's server too.
-                let account = state.rooms.lock().account(conn);
-                federation.follow(&room, &account).await?;
             }
             send(RoomEvent::Opened {
                 room: room.clone(),
