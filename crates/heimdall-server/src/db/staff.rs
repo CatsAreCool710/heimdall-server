@@ -73,6 +73,69 @@ impl Db {
         Ok(done.rows_affected() > 0)
     }
 
+    /// Keeps the account of another server with the address `address`
+    /// out of channel `room`. False if it was already.
+    pub async fn remove_remote_from_channel(
+        &self,
+        room: &str,
+        address: &str,
+    ) -> anyhow::Result<bool> {
+        let done = sqlx::query(
+            "INSERT OR IGNORE INTO channel_removals_remote (room, address) VALUES (?, ?)",
+        )
+        .bind(room)
+        .bind(address.to_lowercase())
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Lets that account into channel `room` again. False if it was
+    /// not kept out.
+    pub async fn allow_remote_in_channel(&self, room: &str, address: &str) -> anyhow::Result<bool> {
+        let done =
+            sqlx::query("DELETE FROM channel_removals_remote WHERE room = ? AND address = ?")
+                .bind(room)
+                .bind(address.to_lowercase())
+                .execute(&self.pool)
+                .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Whether the account of another server with the address
+    /// `address` is kept out of `room`.
+    pub async fn remote_removed_from(&self, room: &str, address: &str) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM channel_removals_remote WHERE room = ? AND address = ?)",
+        )
+        .bind(room)
+        .bind(address.to_lowercase())
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// Everyone the staff keep out of a channel: the room with the id
+    /// of an account of this server, and the room with the address of
+    /// an account of another.
+    #[allow(clippy::type_complexity)]
+    pub async fn channel_removals(
+        &self,
+    ) -> anyhow::Result<(Vec<(String, i64)>, Vec<(String, String)>)> {
+        let local = sqlx::query("SELECT room, user_id FROM channel_removals")
+            .fetch_all(&self.pool)
+            .await?
+            .into_iter()
+            .map(|r| (r.get("room"), r.get("user_id")))
+            .collect();
+        let remote = sqlx::query("SELECT room, address FROM channel_removals_remote")
+            .fetch_all(&self.pool)
+            .await?
+            .into_iter()
+            .map(|r| (r.get("room"), r.get("address")))
+            .collect();
+        Ok((local, remote))
+    }
+
     // --- suspended channels ----------------------------------------------
 
     /// Suspends the channel in `room`, or lifts that. False if it was
@@ -136,9 +199,15 @@ impl Db {
         .bind(members_since())
         .fetch_all(&self.pool)
         .await?;
+        // Accounts of this server by name, then those of other servers
+        // by address.
         let removals = sqlx::query(
-            "SELECT r.room, u.username FROM channel_removals r JOIN users u ON u.id = r.user_id
-              ORDER BY u.username",
+            "SELECT room, username FROM
+               (SELECT r.room AS room, u.username AS username, 0 AS remote
+                  FROM channel_removals r JOIN users u ON u.id = r.user_id
+                UNION ALL
+                SELECT room, address, 1 FROM channel_removals_remote)
+              ORDER BY remote, username",
         )
         .fetch_all(&self.pool)
         .await?;

@@ -48,6 +48,8 @@ the server's own user, `sudo -u heimdall heimdall-server ...`; see
 - `channel list`, `channel delete NAME`, `channel reset NAME`,
   `channel reset-room ROOM` and `channel purge NAME`: see
   [channels and rooms](#channels-and-rooms).
+- `channel block NAME ACCOUNT` and `channel unblock NAME ACCOUNT`: see
+  [blocking an account from one channel](#blocking-an-account-from-one-channel).
 - `channel suspend NAME` and `channel unsuspend NAME`: see
   [suspending a channel](#suspending-a-channel).
 - `channel servers NAME`, `channel allow-server NAME DOMAIN`,
@@ -585,6 +587,43 @@ the apps too, in the staff's list of channels.
 
 Suspending a channel does not let anyone read it. The server cannot
 read what is said in a channel, suspended or not.
+
+### Blocking an account from one channel
+
+Your staff can keep one account out of one channel that your server
+hosts. The account is put out of the channel and cannot open it until
+it is unblocked. Nothing else about the account changes: it keeps its
+contacts, its other channels and its login.
+
+- `channel block NAME ACCOUNT` blocks the account: "Kim is blocked from
+  that channel until you let them back in. A running server puts them
+  out within 30 seconds, if they have it open."
+- `channel unblock NAME ACCOUNT` lets the account in again: "Kim can
+  open that channel again."
+
+`NAME` is a public channel's name, or an invite-only channel's room id.
+`ACCOUNT` is the name of an account on your server, or the full address
+of an account on another server, such as `kim@example.net`. With
+[federation](#federation) on, people on other servers can join the
+channels your server hosts, and this is how you keep one of them out of
+one channel. To keep an account of another server out of all your
+public channels, use `user restrict` with its full address. To stop
+hearing from an account or a whole server everywhere, use the
+[federation blocks](#federation).
+
+Someone who is blocked from a channel and tries to open it is told
+"Server staff have blocked you from this channel." This is separate
+from a ban by the channel's own Owners, Admins and Moderators, which is
+part of the channel's signed rules. A block here is kept only by your
+server, and only your server's staff can lift it.
+
+`channel list --rooms` shows who is blocked from each channel, after
+"blocked:". Blocking and unblocking are written to the record of what
+the staff did (`audit list`), with the account and the channel.
+
+Your server's Moderators, Admins and Owners can do the same from the
+apps, in the staff's list of channels. There they type an account's
+name, or its full address for an account on another server.
 
 ### Which servers a channel takes people from
 

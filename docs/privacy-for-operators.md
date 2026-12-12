@@ -30,7 +30,8 @@ intends, not as a guarantee.
   days**, with the last time only, for the limit on members per channel
   and for the staff's list of channels. Older ones are forgotten.
 - **Accounts blocked from a channel** by the server's moderators, and
-  **blocked channel names**.
+  **blocked channel names**. An account of another server that is
+  blocked from a channel is kept by its full address.
 - **The servers a channel takes people from**: the domains its staff
   list in its signed rules, and the domains you list for it with
   `channel allow-server`. Neither names a person.

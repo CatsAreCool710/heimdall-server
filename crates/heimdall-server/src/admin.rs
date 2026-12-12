@@ -92,12 +92,6 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
         actor: Some(actor),
         domain: &state.config.domain,
     };
-    let channel = |room: String| async move {
-        match db.channel_by_room(&room).await.map_err(internal)? {
-            Some(_) => Ok(room),
-            None => Err("That channel no longer exists.".to_string()),
-        }
-    };
     Ok(Answer::Done(match request {
         AdminRequest::State => return Ok(Answer::State),
         AdminRequest::Channels => {
@@ -117,43 +111,25 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
             "Channel deleted, with its history and rules.".to_string()
         }
         AdminRequest::RemoveFromChannel { room, name } => {
-            let room = channel(room).await?;
-            let account = find(name).await?;
-            if account.id == actor.id {
-                return Err("You cannot block yourself from a channel.".into());
-            }
-            if !db
-                .remove_from_channel(&room, account.id)
+            use crate::actions::KeptOut;
+            let (done, out) = crate::actions::remove_from_channel(db, by(), &room, &name)
                 .await
-                .map_err(internal)?
-            {
-                return Err(format!(
-                    "{} is already blocked from that channel.",
-                    account.username
-                ));
+                .map_err(internal)??;
+            match out {
+                KeptOut::Local(id) => {
+                    let watches = state.rooms.lock().put_out(&room, id);
+                    for watch in watches {
+                        db.unwatch(&room, &watch).await.map_err(internal)?;
+                    }
+                }
+                KeptOut::Remote(address) => state.rooms.lock().put_out_address(&room, &address),
             }
-            let watches = state.rooms.lock().put_out(&room, account.id);
-            for watch in watches {
-                db.unwatch(&room, &watch).await.map_err(internal)?;
-            }
-            format!(
-                "{} is blocked from that channel until you let them back in.",
-                account.username
-            )
+            done
         }
         AdminRequest::AllowInChannel { room, name } => {
-            let account = find(name).await?;
-            if !db
-                .allow_in_channel(&room, account.id)
+            crate::actions::allow_in_channel(db, by(), &room, &name)
                 .await
-                .map_err(internal)?
-            {
-                return Err(format!(
-                    "{} is not blocked from that channel.",
-                    account.username
-                ));
-            }
-            format!("{} can open that channel again.", account.username)
+                .map_err(internal)??
         }
         AdminRequest::SuspendChannel { room, reason } => {
             // Held as for opening, so nobody opens it between the

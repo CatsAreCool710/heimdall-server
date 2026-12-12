@@ -4726,3 +4726,150 @@ async fn a_suspended_channel_opens_for_nobody_on_any_server() {
     told_suspended(&mut sam, &room, ORG).await;
     assert_eq!(let_in(&mut sam, &key, Some(ORG)).await, suspended);
 }
+
+/// The staff of the server that hosts a channel keep one account of
+/// another server out of that channel alone, as they can one of their
+/// own.
+#[tokio::test]
+async fn staff_keep_an_account_of_another_server_out_of_one_channel() {
+    use heimdall_proto::AdminRequest;
+    use heimdall_proto::moderation::{Admin, Level, NextRoster};
+    let all = servers(&[ORG, NET], |_, _| {}).await;
+    let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
+    let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
+    let mut ana = Person::login(&all[1], "Ana", "ana-device").await;
+    let mut own_sam = Person::login(&all[0], "Sam", "own-device").await;
+    all[0].db.set_moderator("Ana", true).await.unwrap();
+    let mut staff = Person::login(&all[0], "Ana", "staff-device").await;
+
+    // An invite-only channel, and a conversation the same server hosts
+    // beside it.
+    let key = RoomKey::random();
+    let room = key.id();
+    let roster = kim_secret.sign_roster(&NextRoster::first(&room).roster(vec![Admin {
+        address: kim.address.clone(),
+        key: kim_secret.identity_key(),
+        level: Level::Owner,
+    }]));
+    kim.ask(RoomRequest::PrivateChannelCreate {
+        room: room.clone(),
+        roster,
+        rules: None,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::PrivateChannel { .. }).then_some(()))
+        .await;
+    kim.open(&key, None).await;
+    kim.ask(RoomRequest::Create {
+        room: room.clone(),
+        group_info: b"info 0".to_vec(),
+        closable: false,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
+        .await;
+    sam.open(&key, Some(ORG)).await;
+    ana.open(&key, Some(ORG)).await;
+    own_sam.open(&key, None).await;
+    let other = RoomKey::random();
+    start_room(&mut kim, &other).await;
+    sam.open(&other, Some(ORG)).await;
+
+    let block = |name: &str| AdminRequest::RemoveFromChannel {
+        room: room.clone(),
+        name: name.into(),
+    };
+    let unblock = |name: &str| AdminRequest::AllowInChannel {
+        room: room.clone(),
+        name: name.into(),
+    };
+    let sam_address = format!("sam@{NET}");
+    // What is no address is refused, and nobody is kept out by it.
+    for bad in ["sam@", "sam@not a server", "@example.net"] {
+        let said = staff_asks(&mut staff, block(bad)).await;
+        assert!(
+            said.contains("is not an address") || said.starts_with("No account named"),
+            "{bad}: {said}"
+        );
+    }
+    // He is put out, and cannot open it again.
+    assert_eq!(
+        staff_asks(&mut staff, block(&format!("Sam@{}", NET.to_uppercase()))).await,
+        format!("{sam_address} is blocked from that channel until you let them back in.")
+    );
+    sam.find(|e| matches!(e, RoomEvent::Kicked { room: out } if *out == room).then_some(()))
+        .await;
+    let blocked = Err("Server staff have blocked you from this channel.".to_string());
+    assert_eq!(let_in(&mut sam, &key, Some(ORG)).await, blocked);
+    assert_eq!(
+        staff_asks(&mut staff, block(&sam_address)).await,
+        format!("{sam_address} is already blocked from that channel.")
+    );
+    // The staff see whom they keep out of it.
+    staff
+        .send(ClientMessage::Admin(AdminRequest::Channels))
+        .await;
+    let listed = loop {
+        if let ServerMessage::ServerChannels { channels } = staff.next().await {
+            break channels;
+        }
+    };
+    let row = listed.iter().find(|c| c.room == room).unwrap();
+    assert_eq!(row.removed, std::slice::from_ref(&sam_address));
+    // Nobody else is kept out: someone else of his server, the account
+    // of the hub's own with his name, and he himself in the other
+    // conversation the server hosts.
+    kim.say(&key, b"one", b"t1").await;
+    assert_eq!(ana.hears().await.1, b"one");
+    assert_eq!(own_sam.hears().await.1, b"one");
+    kim.say(&other, b"two", b"t2").await;
+    assert_eq!(sam.hears().await.1, b"two");
+    // The staff of his own server cannot let him back in: the channel
+    // is not theirs.
+    all[1].db.set_moderator("Kim", true).await.unwrap();
+    let mut net_staff = Person::login(&all[1], "Kim", "staff-device").await;
+    let said = staff_asks(&mut net_staff, unblock("Sam")).await;
+    assert_eq!(said, "Sam is not blocked from that channel.");
+    assert_eq!(let_in(&mut sam, &key, Some(ORG)).await, blocked);
+
+    // Let back in, he opens it again.
+    assert_eq!(
+        staff_asks(&mut staff, unblock(&sam_address)).await,
+        format!("{sam_address} can open that channel again.")
+    );
+    assert_eq!(
+        staff_asks(&mut staff, unblock(&sam_address)).await,
+        format!("{sam_address} is not blocked from that channel.")
+    );
+    assert_eq!(let_in(&mut sam, &key, Some(ORG)).await, Ok(()));
+
+    // From the command line, which writes to the database alone: the
+    // running server puts him out at its next check.
+    let by = heimdall_server::actions::By::operator(ORG);
+    let done = heimdall_server::actions::remove_from_channel(&all[0].db, by, &room, &sam_address)
+        .await
+        .unwrap();
+    assert!(done.is_ok(), "{done:?}");
+    sam.find(|e| matches!(e, RoomEvent::Kicked { room: out } if *out == room).then_some(()))
+        .await;
+    assert_eq!(let_in(&mut sam, &key, Some(ORG)).await, blocked);
+    // The record of what the staff did names him and the channel by
+    // its room, and nothing of what was said.
+    let audit = all[0].db.audit_about(&sam_address, 10).await.unwrap();
+    let did: Vec<(&str, &str, &str)> = audit
+        .iter()
+        .map(|a| (a.admin.as_str(), a.action.as_str(), a.detail.as_str()))
+        .collect();
+    assert!(
+        did.contains(&("operator", "blocked from a channel", room.as_str())),
+        "{did:?}"
+    );
+    assert!(
+        did.contains(&(
+            format!("Ana@{ORG}").as_str(),
+            "let back into a channel",
+            room.as_str()
+        )),
+        "{did:?}"
+    );
+}

@@ -894,6 +894,33 @@ impl Rooms {
         watches
     }
 
+    /// Puts every connection of the account of another server with the
+    /// address `address` out of `room`, telling each it was put out.
+    pub fn put_out_address(&mut self, room: &str, address: &str) {
+        let Some(live) = self.rooms.get(room) else {
+            return;
+        };
+        let out: Vec<RoomConnId> = live
+            .subs
+            .values()
+            .copied()
+            .filter(|c| {
+                self.conns
+                    .get(c)
+                    .is_some_and(|c| c.user_id < 0 && c.account.eq_ignore_ascii_case(address))
+            })
+            .collect();
+        for conn in out {
+            self.leave(conn, room);
+            self.send(
+                conn,
+                &RoomEvent::Kicked {
+                    room: room.to_string(),
+                },
+            );
+        }
+    }
+
     /// How much of an open room's history is kept.
     pub fn retention(&self, room: &str) -> Option<Retention> {
         Some(self.rooms.get(room)?.retention)
@@ -2015,7 +2042,15 @@ async fn handle_inner(
                     request: Some("open".into()),
                     message: message.into(),
                 };
-                if db.removed_from(&room, user_id).await? {
+                // Someone the staff keep out of this channel: one of
+                // this server's accounts, or one of another server's.
+                let kept_out = if user_id > 0 {
+                    db.removed_from(&room, user_id).await?
+                } else {
+                    let account = state.rooms.lock().account(conn);
+                    db.remote_removed_from(&room, &account).await?
+                };
+                if kept_out {
                     return Ok(send(refuse(
                         "Server staff have blocked you from this channel.",
                     )));

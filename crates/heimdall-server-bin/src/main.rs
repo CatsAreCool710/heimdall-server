@@ -359,6 +359,14 @@ enum ChannelCommand {
     },
     /// Lift a channel's suspension.
     Unsuspend { name: String },
+    /// Block an account from one channel: it is put out and cannot open
+    /// the channel until you unblock it. NAME is a public channel's
+    /// name, or an invite-only channel's room id. ACCOUNT is the name of
+    /// an account here, or a full address on another server, such as
+    /// kim@example.net.
+    Block { name: String, account: String },
+    /// Let an account you blocked from a channel open it again.
+    Unblock { name: String, account: String },
     /// Take a channel out of the directory, and delete its conversation
     /// and stored history. Those in it are removed from the conversation;
     /// a channel created later with the name starts a new one.
@@ -1357,6 +1365,9 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
                 if channel.suspended {
                     line.push_str(", suspended");
                 }
+                if !channel.removed.is_empty() {
+                    line.push_str(&format!(", blocked: {}", channel.removed.join(", ")));
+                }
                 // The owners' addresses are what their apps wrote.
                 println!("{}", plain(&line));
             }
@@ -1373,6 +1384,25 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
             .await?
             .map_err(anyhow::Error::msg)?;
             println!("{done} A running server puts out those who have it open within 30 seconds.");
+        }
+        ChannelCommand::Block { name, account } => {
+            let room = any_channel(db, &name, domain).await?;
+            let by = heimdall_server::actions::By::operator(domain);
+            let (done, _) = heimdall_server::actions::remove_from_channel(db, by, &room, &account)
+                .await?
+                .map_err(anyhow::Error::msg)?;
+            println!(
+                "{} A running server puts them out within 30 seconds, if they have it open.",
+                plain(&done)
+            );
+        }
+        ChannelCommand::Unblock { name, account } => {
+            let room = any_channel(db, &name, domain).await?;
+            let by = heimdall_server::actions::By::operator(domain);
+            let done = heimdall_server::actions::allow_in_channel(db, by, &room, &account)
+                .await?
+                .map_err(anyhow::Error::msg)?;
+            println!("{}", plain(&done));
         }
         ChannelCommand::Unsuspend { name } => {
             let room = any_channel(db, &name, domain).await?;

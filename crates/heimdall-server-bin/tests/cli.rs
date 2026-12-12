@@ -236,6 +236,63 @@ fn admin_commands() {
         fails(&config, &["channel", "unsuspend", "Hiking"]).contains("Hiking is not suspended.")
     );
     assert!(!ok(&config, &["channel", "list", "--rooms"], None).contains("suspended"));
+
+    // Blocking an account from one channel: one of this server's by
+    // name, one of another server's by its full address.
+    let block = |account: &str| ok(&config, &["channel", "block", "Hiking", account], None);
+    let done = block("sam");
+    assert!(
+        done.starts_with("Sam is blocked from that channel until you let them back in."),
+        "{done}"
+    );
+    assert!(done.contains("within 30 seconds"), "{done}");
+    assert!(
+        block("Ana@Example.NET").starts_with(
+            "ana@example.net is blocked from that channel until you let them back in."
+        )
+    );
+    for (account, said) in [
+        ("Sam", "Sam is already blocked from that channel."),
+        ("ana@example.net", "ana@example.net is already blocked"),
+        ("Nobody", "No account named Nobody."),
+        (
+            "ana@not a server",
+            "ana@not a server is not an address. Write it as name@server.",
+        ),
+    ] {
+        let refused = fails(&config, &["channel", "block", "Hiking", account]);
+        assert!(refused.contains(said), "{account}: {refused}");
+    }
+    assert!(
+        fails(&config, &["channel", "block", "Climbing", "Sam"])
+            .contains("No channel named Climbing.")
+    );
+    assert_eq!(
+        ok(&config, &["channel", "list", "--rooms"], None).trim(),
+        format!("Hiking: room {room}, 0 members, blocked: Sam, ana@example.net")
+    );
+    assert!(ok(&config, &["audit", "list"], None).contains(&format!(
+        "operator blocked from a channel ana@example.net: Hiking@{}.",
+        file.server.domain
+    )));
+    // By the channel's room id too.
+    assert!(
+        ok(
+            &config,
+            &["channel", "unblock", &room, "ana@example.net"],
+            None
+        )
+        .contains("ana@example.net can open that channel again.")
+    );
+    assert!(
+        ok(&config, &["channel", "unblock", "Hiking", "SAM"], None)
+            .contains("Sam can open that channel again.")
+    );
+    assert!(
+        fails(&config, &["channel", "unblock", "Hiking", "Sam"])
+            .contains("Sam is not blocked from that channel.")
+    );
+    assert!(!ok(&config, &["channel", "list", "--rooms"], None).contains("blocked"));
     ok(&config, &["channel", "delete", "Hiking"], None);
 
     // Sign-ups.
@@ -298,9 +355,10 @@ fn admin_commands() {
     assert!(fails(&config, &["report", "show", "7"]).contains("There is no report 7."));
     assert!(fails(&config, &["report", "forward", "7"]).contains("Federation is off"));
     // So far the record holds that a channel was suspended and let
-    // open again and that Sam was disabled, and nothing about reports.
+    // open again, that two accounts were blocked from it and let back
+    // in, and that Sam was disabled, and nothing about reports.
     let record = ok(&config, &["audit", "list"], None);
-    assert!(record.contains("3 entries."), "{record}");
+    assert!(record.contains("7 entries."), "{record}");
     assert!(
         record.contains("operator disabled Sam@ptt.example.org."),
         "{record}"
@@ -458,7 +516,7 @@ fn admin_commands() {
     // What was done with it is recorded, reading it too.
     let record = ok(&config, &["audit", "list"], None);
     for line in [
-        "7 entries.",
+        "11 entries.",
         &format!("operator read a report about sam@example.net (report {id})."),
         &format!("operator saved the recordings of a report about sam@example.net (report {id})."),
         &format!("operator resolved a report about sam@example.net (report {id}): acted."),

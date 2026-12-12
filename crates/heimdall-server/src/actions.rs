@@ -32,6 +32,8 @@ pub mod did {
     pub const UNSUSPENDED: &str = "lifted the suspension of";
     pub const RESTRICTED: &str = "closed public channels to";
     pub const UNRESTRICTED: &str = "opened public channels to";
+    pub const CHANNEL_BLOCKED: &str = "blocked from a channel";
+    pub const CHANNEL_UNBLOCKED: &str = "let back into a channel";
     pub const CHANNEL_SUSPENDED: &str = "suspended the channel";
     pub const CHANNEL_UNSUSPENDED: &str = "lifted the suspension of the channel";
     pub const DISABLED: &str = "disabled";
@@ -382,6 +384,107 @@ async fn channel_named(
     }))
 }
 
+/// Whom the staff keep out of a channel, for putting them out of its
+/// room: an account of this server by id, or one of another server by
+/// its address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeptOut {
+    Local(i64),
+    Remote(String),
+}
+
+/// Keeps an account out of the channel in `room`: one of this server's
+/// by name, or one of another server's by its full address. It cannot
+/// open the channel until [`allow_in_channel`]. Says what was done, and
+/// whom to put out of the room.
+pub async fn remove_from_channel(
+    db: &Db,
+    by: By<'_>,
+    room: &str,
+    name: &str,
+) -> anyhow::Result<Result<(String, KeptOut), String>> {
+    let Some((_, channel)) = channel_named(db, room, by.domain).await? else {
+        return Ok(Err("That channel no longer exists.".into()));
+    };
+    let whom = match whom(db, by, name).await? {
+        Ok(whom) => whom,
+        Err(problem) => return Ok(Err(problem)),
+    };
+    let (about, said, out) = match whom {
+        Whom::Local(account) => {
+            if by.actor.is_some_and(|actor| actor.id == account.id) {
+                return Ok(Err("You cannot block yourself from a channel.".into()));
+            }
+            if !db.remove_from_channel(room, account.id).await? {
+                return Ok(Err(format!(
+                    "{} is already blocked from that channel.",
+                    account.username
+                )));
+            }
+            (
+                format!("{}@{}", account.username, by.domain),
+                account.username,
+                KeptOut::Local(account.id),
+            )
+        }
+        Whom::Remote(address) => {
+            if !db.remove_remote_from_channel(room, &address).await? {
+                return Ok(Err(format!(
+                    "{address} is already blocked from that channel."
+                )));
+            }
+            (address.clone(), address.clone(), KeptOut::Remote(address))
+        }
+    };
+    db.audit(&by.name(), did::CHANNEL_BLOCKED, &about, None, &channel)
+        .await?;
+    Ok(Ok((
+        format!("{said} is blocked from that channel until you let them back in."),
+        out,
+    )))
+}
+
+/// Lets an account the staff kept out of the channel in `room` open it
+/// again.
+pub async fn allow_in_channel(
+    db: &Db,
+    by: By<'_>,
+    room: &str,
+    name: &str,
+) -> anyhow::Result<Result<String, String>> {
+    let channel = channel_named(db, room, by.domain)
+        .await?
+        .map(|(_, channel)| channel)
+        .unwrap_or_else(|| room.to_string());
+    let whom = match whom(db, by, name).await? {
+        Ok(whom) => whom,
+        Err(problem) => return Ok(Err(problem)),
+    };
+    let (about, said) = match whom {
+        Whom::Local(account) => {
+            if !db.allow_in_channel(room, account.id).await? {
+                return Ok(Err(format!(
+                    "{} is not blocked from that channel.",
+                    account.username
+                )));
+            }
+            (
+                format!("{}@{}", account.username, by.domain),
+                account.username,
+            )
+        }
+        Whom::Remote(address) => {
+            if !db.allow_remote_in_channel(room, &address).await? {
+                return Ok(Err(format!("{address} is not blocked from that channel.")));
+            }
+            (address.clone(), address)
+        }
+    };
+    db.audit(&by.name(), did::CHANNEL_UNBLOCKED, &about, None, &channel)
+        .await?;
+    Ok(Ok(format!("{said} can open that channel again.")))
+}
+
 /// Suspends the channel in `room`, public or invite-only: nobody opens
 /// it until [`unsuspend_channel`]. Nothing of it is deleted. A running
 /// server puts out those who have it open ([`enforce`]).
@@ -428,11 +531,13 @@ pub async fn unsuspend_channel(
 /// Makes what the database says so for those logged in: ends the
 /// sessions of suspended accounts, puts accounts kept out of public
 /// channels out of those they have open, empties suspended channels,
-/// and gives waiting warnings to the accounts that are logged in.
+/// puts those the staff keep out of a channel out of it, and gives
+/// waiting warnings to the accounts that are logged in.
 pub(crate) async fn enforce(state: &AppState) -> anyhow::Result<()> {
     end_suspended(state).await?;
     put_out_restricted(state).await?;
     empty_suspended(state).await?;
+    put_out_removed(state).await?;
     tell_warnings(state).await;
     Ok(())
 }
@@ -510,6 +615,27 @@ pub(crate) async fn empty_suspended(state: &AppState) -> anyhow::Result<()> {
     let mut rooms = state.rooms.lock();
     for room in &suspended {
         rooms.suspended(room, &state.config.domain);
+    }
+    Ok(())
+}
+
+/// Puts the accounts the staff keep out of a channel out of its room,
+/// for those kept out from the command line while they had it open.
+async fn put_out_removed(state: &AppState) -> anyhow::Result<()> {
+    let (local, remote) = state.db.channel_removals().await?;
+    let mut unwatch = Vec::new();
+    {
+        let mut rooms = state.rooms.lock();
+        for (room, user_id) in &local {
+            let watches = rooms.put_out(room, *user_id);
+            unwatch.extend(watches.into_iter().map(|w| (room.clone(), w)));
+        }
+        for (room, address) in &remote {
+            rooms.put_out_address(room, address);
+        }
+    }
+    for (room, watch) in unwatch {
+        state.db.unwatch(&room, &watch).await?;
     }
     Ok(())
 }
