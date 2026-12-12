@@ -1809,7 +1809,8 @@ async fn names_are_the_same_however_they_are_written() {
             RoomEvent::Channel {
                 query: spelling.into(),
                 name: Some(name.clone()),
-                created: false
+                created: false,
+                problem: None,
             }
         );
         send_room(
@@ -3024,7 +3025,8 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
         RoomEvent::Channel {
             query: "Hiking".into(),
             name: Some("Hiking".into()),
-            created: true
+            created: true,
+            problem: None,
         }
     );
     send_room(
@@ -3041,7 +3043,8 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
         RoomEvent::Channel {
             query: "hiking".into(),
             name: None,
-            created: false
+            created: false,
+            problem: None,
         }
     );
     send_room(
@@ -3056,7 +3059,8 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
         RoomEvent::Channel {
             query: "HIKING".into(),
             name: Some("Hiking".into()),
-            created: false
+            created: false,
+            problem: None,
         }
     );
     let channel = RoomKey::for_channel("Hiking", "example.org");

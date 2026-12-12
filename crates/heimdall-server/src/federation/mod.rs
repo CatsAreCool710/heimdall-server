@@ -16,6 +16,7 @@
 mod keys;
 mod peers;
 mod policy;
+mod remote;
 mod routes;
 mod sign;
 #[cfg(test)]
@@ -46,6 +47,7 @@ use crate::history::now;
 
 pub use keys::{DOCUMENT_MAX_AGE, NEW_KEY_WAIT, rotate as rotate_key, signing as signing_key};
 pub use policy::read_block_file;
+pub(crate) use remote::problem as lookup_problem;
 pub(crate) use routes::routes;
 
 /// How long the first-day limits last for a server not talked to before,
@@ -69,6 +71,9 @@ pub(crate) struct Accepted {
     pub(crate) origin: String,
     /// The id of the key it was signed with.
     pub(crate) key: String,
+    /// The server is on its first day with this one, and its lower
+    /// limits.
+    pub(crate) new: bool,
 }
 
 /// A request from another server that is refused: the status, one of
@@ -126,39 +131,98 @@ pub enum SendError {
     BadAnswer { domain: String },
 }
 
-/// Requests each server may make, in all and as a server new to this
-/// one.
+/// One limit, for a server that has been talked to for a while and for
+/// one on its first day.
+struct Limit<K: std::hash::Hash + Eq + Clone> {
+    full: DefaultKeyedRateLimiter<K>,
+    new: DefaultKeyedRateLimiter<K>,
+    /// The most each lets through at once.
+    full_burst: u32,
+    new_burst: u32,
+}
+
+impl<K: std::hash::Hash + Eq + Clone> Limit<K> {
+    /// `amount` each `per`, with `burst` times that at once; a server on
+    /// its first day gets `percent` of it.
+    fn new(amount: u32, per: Duration, burst: u32, percent: u32) -> Limit<K> {
+        let share =
+            u32::try_from((u64::from(amount) * u64::from(percent) / 100).max(1)).unwrap_or(amount);
+        let quota = |amount: u32| {
+            let amount = NonZeroU32::new(amount).unwrap_or(NonZeroU32::MIN);
+            let at_once = amount.saturating_mul(NonZeroU32::new(burst).unwrap_or(NonZeroU32::MIN));
+            let quota = Quota::with_period(per / amount.get())
+                .expect("a period longer than nothing")
+                .allow_burst(at_once);
+            (RateLimiter::keyed(quota), at_once.get())
+        };
+        let (full, full_burst) = quota(amount);
+        let (new, new_burst) = quota(share);
+        Limit {
+            full,
+            new,
+            full_burst,
+            new_burst,
+        }
+    }
+
+    /// Counts `count` of what is limited for `key`. Over the limit, gives
+    /// the seconds until it may try again.
+    fn check(&self, key: &K, count: u32, new: bool) -> Result<(), u64> {
+        let (limiter, burst) = if new {
+            (&self.new, self.new_burst)
+        } else {
+            (&self.full, self.full_burst)
+        };
+        // More at once than the limit ever lets through counts as all of
+        // it, so that it is let through when nothing else was.
+        let count = NonZeroU32::new(count.min(burst)).unwrap_or(NonZeroU32::MIN);
+        match limiter.check_key_n(key, count) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(not_until)) => Err(not_until
+                .wait_time_from(DefaultClock::default().now())
+                .as_secs()
+                .max(1)),
+            Err(_) => Err(60),
+        }
+    }
+
+    fn tidy(&self) {
+        self.full.retain_recent();
+        self.new.retain_recent();
+    }
+}
+
+/// What each server may ask of this one.
 struct Limits {
-    full: DefaultKeyedRateLimiter<String>,
-    new: DefaultKeyedRateLimiter<String>,
+    /// Requests, by domain.
+    requests: Limit<String>,
+    /// Accounts and channels looked up, by domain.
+    lookups: Limit<String>,
+    /// Notes left in inboxes, by domain.
+    notes: Limit<String>,
+    /// Notes left by one account, by domain and the account's address.
+    senders: Limit<(String, String)>,
 }
 
 impl Limits {
     fn new(section: &FederationSection) -> Limits {
-        let quota = |per_second: u32| {
-            let per_second = NonZeroU32::new(per_second).unwrap_or(NonZeroU32::MIN);
-            // Ten seconds' worth at once.
-            Quota::per_second(per_second)
-                .allow_burst(per_second.saturating_mul(NonZeroU32::new(10).expect("not zero")))
-        };
-        let full = section.limits.requests_per_second;
-        let new = (u64::from(full) * u64::from(section.limits.new_peer_percent) / 100).max(1);
+        let limits = &section.limits;
+        let (second, minute) = (Duration::from_secs(1), Duration::from_secs(60));
+        let percent = limits.new_peer_percent;
         Limits {
-            full: RateLimiter::keyed(quota(full)),
-            new: RateLimiter::keyed(quota(u32::try_from(new).unwrap_or(full))),
+            // Ten seconds' worth at once.
+            requests: Limit::new(limits.requests_per_second, second, 10, percent),
+            lookups: Limit::new(limits.lookups_per_minute, minute, 1, percent),
+            notes: Limit::new(limits.notes_per_minute, minute, 1, percent),
+            senders: Limit::new(limits.notes_per_sender_per_minute, minute, 1, percent),
         }
     }
 
-    /// Counts one request from `domain`. Over the limit, gives the
-    /// seconds until it may try again.
-    fn check(&self, domain: &str, new: bool) -> Result<(), u64> {
-        let limiter = if new { &self.new } else { &self.full };
-        limiter.check_key(&domain.to_string()).map_err(|not_until| {
-            not_until
-                .wait_time_from(DefaultClock::default().now())
-                .as_secs()
-                .max(1)
-        })
+    fn tidy(&self) {
+        self.requests.tidy();
+        self.lookups.tidy();
+        self.notes.tidy();
+        self.senders.tidy();
     }
 }
 
@@ -179,6 +243,7 @@ pub struct Federation {
     /// Nonces seen, by domain, and when each may be forgotten.
     nonces: Mutex<HashMap<(String, String), i64>>,
     limits: Limits,
+    lookups: remote::Lookups,
     /// Traffic not yet written down, by domain.
     counts: Mutex<HashMap<String, Traffic>>,
     /// The database's generation as last read
@@ -233,6 +298,7 @@ impl Federation {
             peers: peers::Peers::new(&config.domain, db.clone(), section.test_peers.clone())?,
             nonces: Mutex::default(),
             limits: Limits::new(&section),
+            lookups: remote::Lookups::default(),
             counts: Mutex::default(),
             generation: AtomicU64::new(db.federation_generation().await?),
             check_every: config.session_check.min(CHECK_EVERY),
@@ -293,19 +359,47 @@ impl Federation {
             Err(reason) => return Err(self.refuse(origin, Refused::unsigned(reason))),
         };
         let new = now() < peer.first_seen + NEW_PEER_SECONDS;
-        if let Err(seconds) = self.limits.check(origin, new) {
-            self.count(origin, |t| t.refused += 1);
-            return Err(Refused {
-                status: StatusCode::TOO_MANY_REQUESTS,
-                reason: OVER_LIMIT,
-                retry_after: Some(seconds),
-            });
-        }
+        self.limited(origin, self.limits.requests.check(&claim.origin, 1, new))?;
         self.count(origin, |t| t.requests_in += 1);
         Ok(Accepted {
             origin: claim.origin,
             key: claim.key_id,
+            new,
         })
+    }
+
+    /// Turns a limit's answer into what the server over it is told.
+    fn limited(&self, origin: &str, checked: Result<(), u64>) -> Result<(), Refused> {
+        checked.map_err(|seconds| {
+            self.count(origin, |t| t.refused += 1);
+            Refused {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                reason: OVER_LIMIT,
+                retry_after: Some(seconds),
+            }
+        })
+    }
+
+    /// Counts `names` accounts or channels that `origin` looks up.
+    pub(crate) fn may_look_up(&self, origin: &str, new: bool, names: usize) -> Result<(), Refused> {
+        let names = u32::try_from(names).unwrap_or(u32::MAX);
+        self.limited(
+            origin,
+            self.limits.lookups.check(&origin.to_string(), names, new),
+        )
+    }
+
+    /// Counts a note that `sender`, an account of `origin`, leaves here.
+    pub(crate) fn may_leave_note(
+        &self,
+        origin: &str,
+        new: bool,
+        sender: &str,
+    ) -> Result<(), Refused> {
+        // The account first: a refusal there must not use up the server's.
+        let pair = (origin.to_string(), sender.to_string());
+        self.limited(origin, self.limits.senders.check(&pair, 1, new))?;
+        self.limited(origin, self.limits.notes.check(&origin.to_string(), 1, new))
     }
 
     /// Notes a refusal for the operator, who is the one to act on it.
@@ -603,6 +697,8 @@ impl Federation {
         *self.policy.write() = policy;
         // `federation forget` took a server's cached document away.
         self.peers.clear();
+        // Nothing is kept from a server just blocked.
+        self.drop_unwelcome().await?;
         Ok(())
     }
 
@@ -667,8 +763,8 @@ impl Federation {
                 // A key that ran out since is no longer published.
                 changed = true;
                 self.peers.tidy();
-                self.limits.full.retain_recent();
-                self.limits.new.retain_recent();
+                self.limits.tidy();
+                self.tidy_remote().await;
             }
             if changed {
                 if let Err(e) = self.reload().await {

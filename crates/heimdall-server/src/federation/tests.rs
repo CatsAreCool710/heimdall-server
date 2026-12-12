@@ -614,3 +614,635 @@ async fn a_new_key_is_found_and_a_revoked_one_is_refused() {
     new.ping(NET).await.unwrap();
     drop(net);
 }
+
+// --- accounts, channels and notes across servers ----------------------------
+
+use heimdall_e2ee::AccountSecret;
+use heimdall_proto::LookupProblem;
+use heimdall_proto::federation::{DirectoryAnswer, DirectoryQuery, Note, RemoteAccount};
+use heimdall_proto::keys::DeviceEntry;
+
+use super::remote::LOOKUP_FRESH;
+
+/// An account on `server` with keys, one certified device and a signed
+/// device list of `version`.
+async fn account(server: &Server, name: &str, version: u64) -> (i64, AccountSecret) {
+    let secret = AccountSecret::generate();
+    let id = server
+        .db
+        .create_user(name, "test password")
+        .await
+        .unwrap()
+        .id;
+    server
+        .db
+        .set_identity(id, &secret.identity_info())
+        .await
+        .unwrap();
+    publish_list(server, id, name, &secret, version).await;
+    (id, secret)
+}
+
+fn device_list(
+    secret: &AccountSecret,
+    address: &str,
+    version: u64,
+) -> heimdall_proto::SignedDeviceList {
+    secret.sign_device_list(
+        address,
+        version,
+        vec![DeviceEntry {
+            device: "device-1".into(),
+            key: vec![7; 32],
+        }],
+    )
+}
+
+async fn publish_list(server: &Server, id: i64, name: &str, secret: &AccountSecret, version: u64) {
+    let address = heimdall_proto::address_key(name, &server.config.domain);
+    assert!(
+        server
+            .db
+            .set_device_list(id, version, &device_list(secret, &address, version))
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn accounts_are_looked_up_on_another_server_and_answers_are_kept() {
+    let (org, net) = two(|_, _| {}).await;
+    let (kim, secret) = account(&net, "Kim", 1).await;
+    net.db.set_profile(kim, b"sealed profile").await.unwrap();
+    let org_fed = org.federation().await;
+
+    // However the name is written, the account as it spells itself.
+    let found = org_fed.lookup("kim", NET).await.unwrap();
+    assert_eq!(found.name, "Kim");
+    assert_eq!(found.identity, Some(secret.identity_info()));
+    assert_eq!(found.profile.as_deref(), Some(&b"sealed profile"[..]));
+    let list = found.device_list.unwrap();
+    assert_eq!(list.open(&secret.identity_key()).unwrap().version, 1);
+
+    // Nobody by that name: the name as asked, and nothing else.
+    let nobody = org_fed.lookup("Nobody", NET).await.unwrap();
+    assert_eq!((nobody.name.as_str(), nobody.identity), ("Nobody", None));
+
+    // An answer is used again for five minutes: the other server is not
+    // asked, so it does not show what changed since.
+    publish_list(&net, kim, "Kim", &secret, 2).await;
+    let again = org_fed.lookup("KIM", NET).await.unwrap();
+    let version = |entry: &RemoteAccount| {
+        entry
+            .device_list
+            .as_ref()
+            .unwrap()
+            .open(&secret.identity_key())
+            .unwrap()
+            .version
+    };
+    assert_eq!(version(&again), 1);
+    org.db.age_remote_accounts(LOOKUP_FRESH).await;
+    assert_eq!(version(&org_fed.lookup("Kim", NET).await.unwrap()), 2);
+
+    // An account made since is found once the old answer is stale.
+    assert!(
+        org_fed
+            .lookup("nobody", NET)
+            .await
+            .unwrap()
+            .identity
+            .is_none()
+    );
+    account(&net, "Nobody", 1).await;
+    assert!(
+        org_fed
+            .lookup("nobody", NET)
+            .await
+            .unwrap()
+            .identity
+            .is_none()
+    );
+    org.db.age_remote_accounts(LOOKUP_FRESH).await;
+    assert!(
+        org_fed
+            .lookup("nobody", NET)
+            .await
+            .unwrap()
+            .identity
+            .is_some()
+    );
+
+    // Many at once go in few requests, and each gets its own answer.
+    org.db.age_remote_accounts(LOOKUP_FRESH).await;
+    let mut asking = Vec::new();
+    for n in 0..40 {
+        let fed = org_fed.clone();
+        let name = if n % 2 == 0 {
+            "Kim".to_string()
+        } else {
+            format!("stranger{n}")
+        };
+        asking.push(tokio::spawn(
+            async move { (n, fed.lookup(&name, NET).await) },
+        ));
+    }
+    for asked in asking {
+        let (n, found) = asked.await.unwrap();
+        assert_eq!(found.unwrap().identity.is_some(), n % 2 == 0, "{n}");
+    }
+
+    // A name that is no name is nobody, without asking anyone.
+    assert!(org_fed.lookup("", NET).await.unwrap().identity.is_none());
+    assert!(
+        org_fed
+            .lookup("kim@elsewhere", NET)
+            .await
+            .unwrap()
+            .identity
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_lookup_says_why_a_server_could_not_be_asked() {
+    // example.com is where nothing listens; example.net blocks nobody;
+    // a fourth server has federation off.
+    let (org, net, off) = (place().await, place().await, place().await);
+    const OFF: &str = "quiet.heimdall.test";
+    let mut org_config = config(
+        ORG,
+        &org.base,
+        &[
+            (NET, &net.base),
+            (COM, "http://127.0.0.1:9"),
+            (OFF, &off.base),
+        ],
+    );
+    org_config.federation.block = vec!["blocked.heimdall.test".into()];
+    let mut net_config = config(NET, &net.base, &[(ORG, &org.base)]);
+    net_config.federation.block = vec![ORG.into()];
+    let org = serve(ORG, org, org_config).await;
+    let _net = serve(NET, net, net_config).await;
+    let _off = serve(
+        OFF,
+        off,
+        Config {
+            domain: OFF.into(),
+            ..Config::default()
+        },
+    )
+    .await;
+    let fed = org.federation().await;
+    for (domain, problem) in [
+        ("blocked.heimdall.test", LookupProblem::NotFederating),
+        (ORG, LookupProblem::NotFederating),
+        (NET, LookupProblem::Refused),
+        (OFF, LookupProblem::Refused),
+        (COM, LookupProblem::Unreachable),
+    ] {
+        assert_eq!(fed.lookup("Kim", domain).await, Err(problem), "{domain}");
+        assert_eq!(
+            fed.find_channel("General", domain).await,
+            Err(problem),
+            "{domain}"
+        );
+    }
+    // Nothing is kept of a failure: the next lookup asks again.
+    assert!(
+        org.db
+            .remote_account(&heimdall_proto::address_key("Kim", COM))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// A server that is not what it should be: it publishes a discovery
+/// document for `domain`, and answers `/directory` with whatever
+/// `answer` makes of the names asked.
+async fn hostile(
+    domain: &'static str,
+    place: Place,
+    answer: impl Fn(Vec<String>) -> serde_json::Value + Clone + Send + Sync + 'static,
+) -> tokio::task::JoinHandle<()> {
+    let db = Db::open_in_memory().await.unwrap();
+    let info = Federation::open(&db, &config(domain, &place.base, &[]))
+        .await
+        .unwrap()
+        .info();
+    let document = serde_json::json!({ "domain": domain, "federation": info });
+    let app = axum::Router::new()
+        .route(
+            "/.well-known/heimdall",
+            axum::routing::get(move || {
+                let document = document.clone();
+                async move { axum::Json(document) }
+            }),
+        )
+        .route(
+            "/s2s/1/directory",
+            axum::routing::post(move |body: Bytes| {
+                let answer = answer.clone();
+                async move {
+                    let query: DirectoryQuery = serde_json::from_slice(&body).unwrap();
+                    axum::Json(answer(query.names))
+                }
+            }),
+        );
+    tokio::spawn(async move {
+        axum::serve(place.listener, app).await.unwrap();
+    })
+}
+
+#[tokio::test]
+async fn a_server_that_answers_wrongly_is_not_believed() {
+    let secret = AccountSecret::generate();
+    let other = AccountSecret::generate();
+    fn entry(name: &str, secret: &AccountSecret, version: u64) -> RemoteAccount {
+        let address = heimdall_proto::address_key("Kim", COM);
+        RemoteAccount {
+            name: name.into(),
+            identity: Some(secret.identity_info()),
+            devices: Vec::new(),
+            device_list: Some(device_list(secret, &address, version)),
+            profile: None,
+            bot: false,
+        }
+    }
+    // What it answers depends on the name asked.
+    let answers = {
+        let (secret, other) = (secret.clone(), other.clone());
+        move |names: Vec<String>| {
+            let entries: Vec<RemoteAccount> = names
+                .iter()
+                .flat_map(|name| match name.as_str() {
+                    // Someone else's account under the name asked.
+                    "swapped" => vec![entry("Sam", &secret, 1)],
+                    // More entries than names, and none.
+                    "extra" => vec![entry("extra", &secret, 1), entry("more", &secret, 1)],
+                    "missing" => vec![],
+                    // A name with a domain in it.
+                    "elsewhere" => vec![entry("elsewhere@example.org", &secret, 1)],
+                    // More than an account can have.
+                    "huge" => vec![RemoteAccount {
+                        profile: Some(vec![0; heimdall_proto::MAX_PROFILE + 1]),
+                        ..entry("huge", &secret, 1)
+                    }],
+                    // Kim's device list, as new as the name says.
+                    "Kim5" => vec![entry("Kim", &secret, 5)],
+                    "Kim3" => vec![entry("Kim", &secret, 3)],
+                    "Kim9" => vec![entry("Kim", &secret, 9)],
+                    // Another identity key for Kim, with an old list.
+                    "KimOther" => vec![entry("Kim", &other, 1)],
+                    // A list for another account under Kim's name.
+                    "KimForeign" => vec![RemoteAccount {
+                        device_list: Some(device_list(&secret, "sam@example.org", 50)),
+                        ..entry("Kim", &secret, 0)
+                    }],
+                    name => vec![RemoteAccount {
+                        name: name.into(),
+                        identity: None,
+                        devices: Vec::new(),
+                        device_list: None,
+                        profile: None,
+                        bot: false,
+                    }],
+                })
+                .collect();
+            serde_json::to_value(DirectoryAnswer { entries }).unwrap()
+        }
+    };
+    let (org, com) = (place().await, place().await);
+    let org_config = config(ORG, &org.base, &[(COM, &com.base)]);
+    let _com = hostile(COM, com, answers).await;
+    let org = serve(ORG, org, org_config).await;
+    let fed = org.federation().await;
+
+    for name in ["swapped", "extra", "missing", "elsewhere", "huge"] {
+        assert_eq!(
+            fed.lookup(name, COM).await,
+            Err(LookupProblem::Unreachable),
+            "{name}"
+        );
+    }
+
+    // The fake names above stand for what the server says of Kim at
+    // different times: each is asked for as a name, then checked as Kim
+    // by asking the batch directly.
+    let version = |entry: &RemoteAccount, key: &AccountSecret| {
+        entry
+            .device_list
+            .as_ref()
+            .and_then(|l| l.open(&key.identity_key()))
+            .map(|l| l.version)
+    };
+    let says = |name: &'static str| {
+        let fed = fed.clone();
+        async move {
+            // The answer is about Kim, so it is asked as Kim would be:
+            // through the request the lookup makes.
+            let answer: DirectoryAnswer = fed
+                .post(
+                    COM,
+                    "/directory",
+                    &DirectoryQuery {
+                        names: vec![name.into()],
+                    },
+                )
+                .await
+                .unwrap();
+            fed.remember(COM, "Kim", answer.entries.into_iter().next().unwrap())
+                .await
+        }
+    };
+    assert_eq!(version(&says("Kim5").await.unwrap(), &secret), Some(5));
+    // An older list under the same key: the newer one is handed out.
+    assert_eq!(version(&says("Kim3").await.unwrap(), &secret), Some(5));
+    // And it stays the one handed out from memory.
+    assert_eq!(
+        version(&fed.lookup("Kim", COM).await.unwrap(), &secret),
+        Some(5)
+    );
+    // A list for another account does not count as a newer one.
+    assert_eq!(
+        version(&says("KimForeign").await.unwrap(), &secret),
+        Some(5)
+    );
+    assert_eq!(version(&says("Kim9").await.unwrap(), &secret), Some(9));
+    // Another identity key is for Kim's contacts' devices to judge: they
+    // hold the key they trusted. It is passed on as it came.
+    let swapped = says("KimOther").await.unwrap();
+    assert_eq!(swapped.identity, Some(other.identity_info()));
+    assert_eq!(version(&swapped, &other), Some(1));
+}
+
+/// Sends a signed request from `from` to `to`'s server and gives the
+/// status and the refusal's reason.
+async fn signed_post(
+    from: &Server,
+    to: &Server,
+    path: &str,
+    body: &impl serde::Serialize,
+) -> (StatusCode, String) {
+    let body: Bytes = serde_json::to_vec(body).unwrap().into();
+    let signer = keys::load(&from.db, &from.config.federation, crate::history::now())
+        .await
+        .unwrap()
+        .signer;
+    let url = url::Url::parse(&format!("{}/s2s/1{path}", to.base)).unwrap();
+    let headers = sign::sign(&signer, &from.config.domain, &url, &body, &Signing::now())
+        .await
+        .unwrap();
+    send(&to.base, path, headers, body).await
+}
+
+#[tokio::test]
+async fn lookups_from_another_server_are_bounded() {
+    let (org, net) = two(|_, section| {
+        section.limits.lookups_per_minute = 40;
+        section.limits.new_peer_percent = 100;
+    })
+    .await;
+    account(&net, "Kim", 1).await;
+    let ask = |names: Vec<String>| {
+        let (org, net) = (&org, &net);
+        async move { signed_post(org, net, "/directory", &DirectoryQuery { names }).await }
+    };
+    // Between 1 and 32 names.
+    assert_eq!(ask(vec![]).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        ask((0..33).map(|n| format!("name{n}")).collect()).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    // A name too long to be one is nobody, not an error.
+    assert_eq!(ask(vec!["x".repeat(300)]).await.0, StatusCode::OK);
+    // Names count, not requests: 1 + 32 fit in 40 a minute, 32 more do not.
+    assert_eq!(
+        ask((0..32).map(|n| format!("name{n}")).collect()).await.0,
+        StatusCode::OK
+    );
+    let (status, reason) = ask((0..32).map(|n| format!("name{n}")).collect()).await;
+    assert_eq!(
+        (status, reason.as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, OVER_LIMIT)
+    );
+    // Channels count against the same limit: the few lookups left go,
+    // and then no more.
+    let query = heimdall_proto::federation::ChannelQuery {
+        name: "General".into(),
+    };
+    let mut answers = Vec::new();
+    for _ in 0..12 {
+        answers.push(signed_post(&org, &net, "/channel", &query).await.0);
+    }
+    assert_eq!(answers[0], StatusCode::OK);
+    assert_eq!(answers[11], StatusCode::TOO_MANY_REQUESTS);
+    // The asking server's people are told to try later, not that there
+    // is no such account.
+    assert_eq!(
+        org.federation().await.lookup("Kim", NET).await,
+        Err(LookupProblem::Unreachable)
+    );
+}
+
+#[tokio::test]
+async fn public_channels_are_found_on_another_server() {
+    let (org, net) = two(|_, _| {}).await;
+    net.db
+        .create_channel("Book Club", NET, None, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let fed = org.federation().await;
+    assert_eq!(
+        fed.find_channel("book club", NET).await,
+        Ok(Some("Book Club".into()))
+    );
+    assert_eq!(fed.find_channel("Nothing", NET).await, Ok(None));
+    // Used again for a while, like an account.
+    net.db
+        .create_channel("Nothing", NET, None, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fed.find_channel("Nothing", NET).await, Ok(None));
+}
+
+#[tokio::test]
+async fn notes_from_another_server_are_checked_before_they_are_kept() {
+    let (org, net) = two(|_, section| {
+        section.limits.new_peer_percent = 100;
+        section.limits.notes_per_sender_per_minute = 3;
+        section.limits.notes_per_minute = 8;
+    })
+    .await;
+    let (kim, _) = account(&net, "Kim", 1).await;
+    let note = |to: &str, from: &str, data: Vec<u8>| Note {
+        to: to.into(),
+        from: from.into(),
+        data,
+    };
+    let leave = |note: Note| {
+        let (org, net) = (&org, &net);
+        async move { signed_post(org, net, "/inbox", &note).await }
+    };
+    let waiting = || async { net.db.inbox(kim).await.unwrap().len() };
+    let sam = format!("Sam@{ORG}");
+
+    // Left, and kept with where it came from.
+    assert_eq!(
+        leave(note("kim", &sam, b"sealed".to_vec())).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(waiting().await, 1);
+    assert_eq!(net.db.remote_domains().await.unwrap(), [ORG]);
+
+    // A server speaks only for its own accounts.
+    for from in [
+        format!("Sam@{COM}"),
+        format!("Sam@{NET}"),
+        "Sam".to_string(),
+        format!("@{ORG}"),
+        format!("a@b@{ORG}"),
+    ] {
+        let (status, reason) = leave(note("Kim", &from, b"x".to_vec())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{from}");
+        assert!(reason.contains("not an account of yours"), "{reason}");
+    }
+    // Too large, and for nobody.
+    assert_eq!(
+        leave(note("Kim", &sam, vec![0; heimdall_proto::MAX_NOTE + 1]))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let (status, reason) = leave(note("Nobody", &format!("Ana@{ORG}"), b"x".to_vec())).await;
+    assert_eq!(
+        (status, reason.as_str()),
+        (StatusCode::NOT_FOUND, refusal::NO_SUCH_INBOX)
+    );
+    assert_eq!(waiting().await, 1);
+
+    // Each sender has its own limit: Sam's third note in a minute is the
+    // last, however the name is written, and Bo can still leave one.
+    assert_eq!(
+        leave(note("Kim", &sam, b"2".to_vec())).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        leave(note("Kim", &sam, b"3".to_vec())).await.0,
+        StatusCode::OK
+    );
+    let (status, reason) = leave(note("Kim", &format!("SAM@{ORG}"), b"4".to_vec())).await;
+    assert_eq!(
+        (status, reason.as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, OVER_LIMIT)
+    );
+    assert_eq!(
+        leave(note("Kim", &format!("Bo@{ORG}"), b"x".to_vec()))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(waiting().await, 4);
+    // And the server has one for all its accounts: eight a minute. Ana's
+    // note to nobody counted, so three more fit.
+    for n in 0..3 {
+        assert_eq!(
+            leave(note("Kim", &format!("p{n}@{ORG}"), b"x".to_vec()))
+                .await
+                .0,
+            StatusCode::OK,
+            "{n}"
+        );
+    }
+    assert_eq!(
+        leave(note("Kim", &format!("late@{ORG}"), b"x".to_vec()))
+            .await
+            .0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(waiting().await, 7);
+
+    // The operator blocks example.org: its notes go from the inboxes, and
+    // what was looked up on it is forgotten.
+    net.federation().await.lookup("Sam", ORG).await.unwrap();
+    assert!(
+        net.db
+            .remote_account(&heimdall_proto::address_key("Sam", ORG))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    net.db.set_federation_policy(ORG, true).await.unwrap();
+    eventually("the blocked server's notes are dropped", || async {
+        waiting().await == 0 && net.db.remote_domains().await.unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(
+        leave(note("Kim", &sam, b"again".to_vec())).await.0,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn a_blocked_sender_is_answered_like_any_other_and_dropped() {
+    let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
+    let (kim, _) = account(&net, "Kim", 1).await;
+    let (ana, _) = account(&net, "Ana", 1).await;
+    let at = crate::history::now();
+    let sam = heimdall_proto::address_key("Sam", ORG);
+    assert!(net.db.set_blocked(kim, true, &sam, true, at).await.unwrap());
+    assert!(net.db.set_blocked(ana, false, ORG, true, at).await.unwrap());
+    let fed = org.federation().await;
+    let leave = |from: &'static str, to: &'static str| {
+        let fed = fed.clone();
+        async move {
+            fed.leave_note(&format!("{from}@{ORG}"), to, NET, b"sealed".to_vec())
+                .await
+        }
+    };
+    // Sam is told the note was left; Kim never sees it. Bo's arrives.
+    leave("SAM", "Kim").await.unwrap();
+    assert!(net.db.inbox(kim).await.unwrap().is_empty());
+    leave("Bo", "Kim").await.unwrap();
+    assert_eq!(net.db.inbox(kim).await.unwrap().len(), 1);
+    // Ana takes nothing from that server at all.
+    leave("Bo", "Ana").await.unwrap();
+    assert!(net.db.inbox(ana).await.unwrap().is_empty());
+    // Taken off the list, Sam's notes arrive again.
+    assert!(
+        net.db
+            .set_blocked(kim, true, &sam, false, at)
+            .await
+            .unwrap()
+    );
+    leave("Sam", "Kim").await.unwrap();
+    assert_eq!(net.db.inbox(kim).await.unwrap().len(), 2);
+
+    // A full inbox and nobody's inbox are told apart from a note left.
+    match leave("Bo", "Nobody").await {
+        Err(SendError::Refused {
+            status: 404,
+            reason,
+            ..
+        }) => {
+            assert_eq!(reason, refusal::NO_SUCH_INBOX);
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // The list holds 500 and no more; a block already there still counts
+    // as done.
+    for n in 0..heimdall_proto::MAX_BLOCKED {
+        let who = format!("p{n}@{ORG}");
+        assert!(
+            net.db.set_blocked(ana, true, &who, true, at).await.unwrap() == (n < 499),
+            "{n}"
+        );
+    }
+    assert!(net.db.set_blocked(ana, false, ORG, true, at).await.unwrap());
+    let (people, domains) = net.db.blocked(ana).await.unwrap();
+    assert_eq!((people.len(), domains.len()), (499, 1));
+}

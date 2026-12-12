@@ -262,6 +262,13 @@ of its own:
   discovery document, when it was first and last seen and this hour's
   request counts, and the domains you allowed or blocked from the command
   line.
+- With federation on: what other servers published of the accounts your
+  people looked up there, which is each account's public keys, device
+  certificates, signed device list and encrypted profile. Not who looked.
+  Each is deleted 30 days after the last lookup. With a note left by
+  another server, that server's domain.
+- Each account's block list: the addresses and the servers whose contact
+  requests and channel invites it does not take.
 
 Treat the database, its backups and the Let's Encrypt private key as
 secrets: readable by root and the `heimdall` user only, and encrypted if
@@ -479,8 +486,9 @@ Federation is as experimental as the rest of Heimdall, and has not had an
 independent audit.
 
 In this version servers prove who they are to each other, and you choose
-which servers yours talks to. Contacts and channels across servers build
-on that.
+which servers yours talks to. People on your server can look up people
+and public channels on those servers, and send and get contact requests
+and channel invites across them. Talking across servers builds on that.
 
 ### Turning it on
 
@@ -515,6 +523,22 @@ Your server learns the same of every server that sends it a request. It
 keeps what [the database holds](#what-is-in-the-database-and-what-must-stay-secret)
 of each. Nothing said in a conversation is in any of this: what people
 say is end-to-end encrypted on their devices.
+
+When someone on your server looks up a person or a public channel on
+another server, that server learns that someone on yours asked about
+that name. It does not learn who asked. Your server keeps the answer for
+5 minutes and does not ask again in that time.
+
+When someone on your server sends a contact request or a channel invite
+to a person on another server, that server learns the sender's address
+and whom the note is for. It needs both to keep each sender within
+limits and to honor the block list of the person the note is for. The
+note itself is encrypted for that person. Neither server can read it.
+
+Other servers can look up the accounts and public channels on yours:
+each account's public keys, device certificates, signed device list and
+encrypted profile, and each public channel's name. That is what your
+own people get from the directory. Invite-only channels are not listed.
 
 ### Signing keys
 
@@ -568,6 +592,14 @@ file, or blocked from the command line. A block wins over every allow.
 Your server refuses a blocked server's requests with "this server does
 not talk to yours", before it fetches anything from it, and sends it
 nothing.
+
+When a server is blocked, or no longer allowed, your server also deletes
+what it keeps from it: the contact requests and channel invites it left
+that are still waiting in inboxes, and what it answered about its
+accounts. The log says "dropped what was kept from a server this one
+does not talk to", with the domain and the number of notes. People on
+your server who look someone up there are told that their server does
+not talk to that server.
 
 - `heimdall-server federation block DOMAIN` blocks a server. It says
   "Blocked DOMAIN. Its requests are refused and none are sent to it. A
@@ -648,7 +680,8 @@ restarts. The ones that depend on the server's size are in
   and saved logins on devices keep working. Second-factor codes count
   toward the same limits, and three wrong ones end a login.
 - **Contact requests and channel invites**: from one account to one
-  other, 20, then 6 a minute; in all, 100, then 60 a minute.
+  other, 20, then 6 a minute; in all, 100, then 60 a minute. An account
+  may block 500 people and servers.
 - **Text messages**: 30 a minute per account.
 - **Nudges**: one every 5 seconds per account, and one a minute to a
   channel.
@@ -662,10 +695,12 @@ restarts. The ones that depend on the server's size are in
 - **Channels**: besides `[channels] per_account`, at most 100 channels
   created in all per account, staff aside.
 - **Other servers**, with federation on: 20 signed requests a second from
-  one server, after a burst of 200, and a quarter of that during the
-  first day your server has to do with it; see
+  one server, after a burst of 200; 600 lookups of accounts and public
+  channels a minute; 60 contact requests and channel invites a minute,
+  and 6 a minute from one of its accounts. A server gets a quarter of
+  each during the first day your server has to do with it; see
   [`[federation.limits]`](configuration.md#federationlimits). A request is
-  at most 1 MiB. Your server fetches the discovery documents of at most 5
+  at most 1 MiB, and asks about at most 32 accounts. Your server fetches the discovery documents of at most 5
   servers it has never seen a second, after a burst of 50, and fetches a
   server's document again for a key it does not know at most once a
   minute.

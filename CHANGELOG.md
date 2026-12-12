@@ -13,6 +13,7 @@ What changed in each release of the Heimdall server. Each version starts with Br
 - From a dev build: the server updates its database when it starts, after copying it beside itself (`backup_before_migrate` in `[database]`, on by default). Stop the server before restoring a copy.
 - The `[channels]` section is new; every setting in it has a default, so a configuration without it keeps working.
 - The `[federation]` section is new and off by default. To turn federation on, also pass `/s2s/` through nginx, and pass `/.well-known/heimdall` on from the people's domain instead of serving a copy.
+- Contact requests and channel invites that were waiting in inboxes before this update can no longer be read by the apps, because invitations now name the server that hosts the conversation. Ask people to send them again.
 - Update the server first, then the apps.
 
 ### Added
@@ -36,6 +37,8 @@ What changed in each release of the Heimdall server. Each version starts with Br
 - Each build's version, commit and protocol, in `heimdall-server --version`.
 - Documentation for operators, in docs/.
 - Federation, off by default: the server's signing keys, published in the discovery document, replaced every year and revocable; signed requests between servers under `/s2s/1`; allow and block lists with a block file, and limits for each server; and `federation list`, `block`, `allow`, `unblock`, `forget`, `rotate-key`, `revoke-key` and `ping`.
+- Across servers, with federation on: people look up accounts and public channels on other servers through their own, and contact requests and channel invites reach people there. Limits for each in `[federation.limits]`: `lookups_per_minute`, `notes_per_minute` and `notes_per_sender_per_minute`.
+- Blocking: an account can block a person or everyone on another server, and the server drops their contact requests and channel invites without telling them. Blocking a server with `federation block` also deletes its waiting notes and what was kept of its accounts.
 
 ### Fixed
 

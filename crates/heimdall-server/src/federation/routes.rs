@@ -6,9 +6,13 @@ use axum::extract::{FromRequest, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use bytes::Bytes;
-use heimdall_proto::federation::{Ping, Pong, Refusal};
+use heimdall_proto::federation::{
+    ChannelAnswer, ChannelQuery, DirectoryAnswer, DirectoryQuery, MAX_DIRECTORY_BATCH, Note, Ping,
+    Pong, Refusal, RemoteAccount, refusal,
+};
 use http::StatusCode;
 
+use super::remote::MAX_ASKED_NAME;
 use super::{Refused, sign};
 use crate::AppState;
 
@@ -20,6 +24,9 @@ pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/s2s/1/ping", post(ping))
         .route("/s2s/1/keys-changed", post(keys_changed))
+        .route("/s2s/1/directory", post(directory))
+        .route("/s2s/1/channel", post(channel))
+        .route("/s2s/1/inbox", post(inbox))
 }
 
 impl IntoResponse for Refused {
@@ -45,6 +52,9 @@ pub(crate) struct Signed {
     pub(crate) origin: String,
     /// The id of the key it was signed with.
     pub(crate) key: String,
+    /// The sender is on its first day with this server, and its lower
+    /// limits.
+    pub(crate) new: bool,
     pub(crate) body: Bytes,
 }
 
@@ -76,6 +86,7 @@ impl FromRequest<AppState> for Signed {
         Ok(Signed {
             origin: accepted.origin,
             key: accepted.key,
+            new: accepted.new,
             body,
         })
     }
@@ -119,4 +130,145 @@ async fn keys_changed(State(state): State<AppState>, signed: Signed) -> StatusCo
         tokio::spawn(async move { federation.keys_changed(&signed.origin).await });
     }
     StatusCode::NO_CONTENT
+}
+
+/// Something went wrong here, not with the request.
+fn failed(what: &str, e: &anyhow::Error) -> Response {
+    tracing::error!("{what}: {e:#}");
+    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+}
+
+/// What this server publishes of the accounts asked about: for each
+/// name, what its own people get from the directory.
+async fn directory(
+    State(state): State<AppState>,
+    signed: Signed,
+) -> Result<axum::Json<DirectoryAnswer>, Response> {
+    let query: DirectoryQuery = signed.json()?;
+    if query.names.is_empty() || query.names.len() > MAX_DIRECTORY_BATCH {
+        return Err(bad_request("ask about 1 to 32 names"));
+    }
+    let Some(federation) = &state.federation else {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    };
+    federation
+        .may_look_up(&signed.origin, signed.new, query.names.len())
+        .map_err(IntoResponse::into_response)?;
+    let mut entries = Vec::with_capacity(query.names.len());
+    for name in query.names {
+        let found = if name.len() <= MAX_ASKED_NAME {
+            state.db.directory(&name).await
+        } else {
+            Ok(None)
+        }
+        .map_err(|e| failed("a directory lookup for another server", &e))?;
+        entries.push(match found {
+            Some(entry) => RemoteAccount {
+                name: entry.name,
+                identity: Some(entry.identity),
+                devices: entry.devices,
+                device_list: entry.device_list,
+                profile: entry.profile,
+                bot: entry.bot,
+            },
+            None => {
+                // The same work as for an account that is there, so how
+                // long the answer takes does not say which names exist.
+                let _ = state.db.device_certs(0).await;
+                RemoteAccount {
+                    name: name.trim().chars().take(MAX_ASKED_NAME).collect(),
+                    identity: None,
+                    devices: Vec::new(),
+                    device_list: None,
+                    profile: None,
+                    bot: false,
+                }
+            }
+        });
+    }
+    Ok(axum::Json(DirectoryAnswer { entries }))
+}
+
+/// Whether this server has a public channel by the name asked.
+async fn channel(
+    State(state): State<AppState>,
+    signed: Signed,
+) -> Result<axum::Json<ChannelAnswer>, Response> {
+    let query: ChannelQuery = signed.json()?;
+    let Some(federation) = &state.federation else {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    };
+    federation
+        .may_look_up(&signed.origin, signed.new, 1)
+        .map_err(IntoResponse::into_response)?;
+    let name = if query.name.len() <= MAX_ASKED_NAME {
+        state
+            .db
+            .find_channel(&query.name, &state.config.domain)
+            .await
+            .map_err(|e| failed("a channel lookup for another server", &e))?
+    } else {
+        None
+    };
+    Ok(axum::Json(ChannelAnswer { name }))
+}
+
+/// Leaves a sealed note from one of the sender's accounts in the inbox of
+/// one of this server's.
+async fn inbox(
+    State(state): State<AppState>,
+    signed: Signed,
+) -> Result<axum::Json<serde_json::Value>, Response> {
+    let note: Note = signed.json()?;
+    if note.data.len() > heimdall_proto::MAX_NOTE {
+        return Err(bad_request("the note is too large"));
+    }
+    // A server speaks only for its own accounts.
+    let (name, domain) = heimdall_proto::split_address(&note.from);
+    if name.is_empty()
+        || name.len() > MAX_ASKED_NAME
+        || name.contains('@')
+        || !domain.is_some_and(|d| d.eq_ignore_ascii_case(&signed.origin))
+    {
+        return Err(bad_request("the sender is not an account of yours"));
+    }
+    let sender = heimdall_proto::address_key(name, &signed.origin);
+    let Some(federation) = &state.federation else {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    };
+    federation
+        .may_leave_note(&signed.origin, signed.new, &sender)
+        .map_err(IntoResponse::into_response)?;
+    let no_inbox = || {
+        (
+            StatusCode::NOT_FOUND,
+            axum::Json(Refusal {
+                reason: refusal::NO_SUCH_INBOX.to_string(),
+            }),
+        )
+            .into_response()
+    };
+    let failed = |e: anyhow::Error| failed("a note from another server", &e);
+    if note.to.len() > MAX_ASKED_NAME {
+        return Err(no_inbox());
+    }
+    let Some(user_id) = state.db.inbox_owner(&note.to).await.map_err(failed)? else {
+        return Err(no_inbox());
+    };
+    let done = axum::Json(serde_json::json!({}));
+    // Dropped, and answered like one that was left: whoever is blocked is
+    // not told.
+    if state.db.blocks(user_id, &sender).await.map_err(failed)? {
+        return Ok(done);
+    }
+    let Some(item) = state
+        .db
+        .deliver_to(user_id, &note.data, Some(&signed.origin))
+        .await
+        .map_err(failed)?
+    else {
+        return Err(no_inbox());
+    };
+    crate::rooms::note_left(&state, user_id, item);
+    Ok(done)
 }

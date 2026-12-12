@@ -201,6 +201,29 @@ server's log, and yours when it is your server that refuses.
 - "DOMAIN is taking no more requests from this server for N seconds":
   your server is over that server's limit.
 
+## Someone cannot add a person on another server
+
+The app says why.
+
+- "You can't add NAME@DOMAIN: your server does not talk to DOMAIN.":
+  federation is off on your server, or your lists block that server, or
+  your mode is `"allowlist"` and it is not allowed. See
+  [which servers yours talks to](operating.md#which-servers-yours-talks-to).
+- "You can't add NAME@DOMAIN: DOMAIN does not talk to your server.":
+  federation is off there, or that server blocks yours or does not allow
+  it.
+- "You can't add NAME@DOMAIN: DOMAIN could not be reached. Try again
+  later.": run `heimdall-server federation ping DOMAIN`, which says why;
+  see [another server refuses yours](#another-server-refuses-yours). The
+  same message shows when your server is over that server's limit for
+  lookups.
+- "There is no account called NAME@DOMAIN.": that server answered, and
+  has no such account, or the account is disabled.
+
+A contact request that the other person never sees, with no message on
+either side, can mean they blocked the sender or the sender's server.
+Nobody is told about a block.
+
 ## Old history, logins or invites are not deleted
 
 Nothing is deleted by age while the clock reads earlier than 2026, and for

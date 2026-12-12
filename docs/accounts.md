@@ -329,6 +329,9 @@ In the apps, and on the account web page, people:
   remove passkeys. Passkeys are added on the web page.
 - Approve a browser by the code its **Log in with the app** page shows.
 - Create server invites, if `[invites] members` lets them.
+- Block a person, or everyone on another server, in the apps. The
+  server then drops that person's contact requests and channel invites.
+  It keeps the list to do so, and does not tell the people blocked.
 
 Linking devices, the recovery key and changing an account's encryption
 keys happen between a person's own devices; the server only passes

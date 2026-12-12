@@ -13,11 +13,12 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use heimdall_proto::{
-    AudioDown, AudioUp, ECHO_STREAM, MAX_GROUP_MESSAGE, MAX_HISTORY_BATCH, MAX_MESSAGE,
-    MAX_MOVE_NOTE, MAX_NOTE, MAX_SEALED_WELCOME, Retention, RoomCommit, RoomEvent, RoomRequest,
-    ServerMessage, ServerRole, room_id, valid_room, verify_room_proof,
+    AudioDown, AudioUp, ECHO_STREAM, LookupProblem, MAX_GROUP_MESSAGE, MAX_HISTORY_BATCH,
+    MAX_MESSAGE, MAX_MOVE_NOTE, MAX_NOTE, MAX_SEALED_WELCOME, Retention, RoomCommit, RoomEvent,
+    RoomRequest, ServerMessage, ServerRole, room_id, valid_room, verify_room_proof,
 };
 
+use heimdall_proto::federation::federation_domain;
 use heimdall_proto::moderation::{Admin, ChannelState, Level};
 
 use crate::AppState;
@@ -931,6 +932,33 @@ pub(crate) async fn handle(
     }
 }
 
+/// Tells the devices of account `user_id` about the note just left in its
+/// inbox, or wakes them with a push if none is connected.
+pub(crate) fn note_left(state: &AppState, user_id: i64, item: heimdall_proto::InboxItem) {
+    let online = !state.hub.lock().conns_of_id(user_id).is_empty();
+    let msg = heimdall_proto::ServerMessage::Inbox { items: vec![item] };
+    state.hub.lock().send_account(user_id, None, &msg);
+    if !online {
+        tokio::spawn(crate::push::inbox(state.clone(), user_id));
+    }
+}
+
+/// What someone is told when a note for `to` on `domain` did not go.
+fn note_refused(error: &crate::federation::SendError, to: &str, domain: &str) -> String {
+    use crate::federation::SendError;
+    match error {
+        SendError::NotAllowed(_) => format!("Your server does not talk to {domain}."),
+        SendError::Refused { status: 404, .. } => format!("Could not send that to {}.", to.trim()),
+        SendError::Refused { status: 429, .. } | SendError::Busy { .. } => {
+            format!("Too many requests to {domain}. Try again later.")
+        }
+        _ => match crate::federation::lookup_problem(error) {
+            LookupProblem::Refused => format!("{domain} does not talk to your server."),
+            _ => format!("Could not reach {domain}. Try again later."),
+        },
+    }
+}
+
 /// Whose a room request is.
 #[derive(Clone, Copy)]
 struct Who {
@@ -994,16 +1022,45 @@ async fn handle_inner(
     }
     match request {
         RoomRequest::Directory { name } => {
-            let name = match state.config.local_name(&name) {
-                Ok(name) => name,
-                Err(message) => {
-                    return Ok(send(RoomEvent::Error {
-                        room: None,
-                        request: None,
-                        message,
-                    }));
-                }
+            let (name, domain) = state.config.place(&name);
+            let unknown = |name: String, problem| RoomEvent::DirectoryEntry {
+                name,
+                identity: None,
+                devices: Vec::new(),
+                device_list: None,
+                profile: None,
+                bot: false,
+                problem,
             };
+            if let Some(domain) = domain {
+                // The other server may take its time: the connection goes
+                // on with its other requests meanwhile.
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let address = format!("{name}@{domain}");
+                    let found = match (&state.federation, federation_domain(&domain)) {
+                        (None, _) => Err(LookupProblem::NotFederating),
+                        (Some(_), Err(_)) => Err(LookupProblem::Unreachable),
+                        (Some(federation), Ok(domain)) => federation.lookup(&name, &domain).await,
+                    };
+                    let event = match found {
+                        // The name as the account spells it, with its
+                        // server: a bare name is one on this server.
+                        Ok(entry) => RoomEvent::DirectoryEntry {
+                            name: format!("{}@{domain}", entry.name),
+                            identity: entry.identity,
+                            devices: entry.devices,
+                            device_list: entry.device_list,
+                            profile: entry.profile,
+                            bot: entry.bot,
+                            problem: None,
+                        },
+                        Err(problem) => unknown(address, Some(problem)),
+                    };
+                    state.rooms.lock().send(conn, &event);
+                });
+                return Ok(());
+            }
             let event = match db.directory(&name).await? {
                 Some(entry) => RoomEvent::DirectoryEntry {
                     name: entry.name,
@@ -1012,28 +1069,46 @@ async fn handle_inner(
                     device_list: entry.device_list,
                     profile: entry.profile,
                     bot: entry.bot,
+                    problem: None,
                 },
-                None => RoomEvent::DirectoryEntry {
-                    name: name.trim().to_string(),
-                    identity: None,
-                    devices: Vec::new(),
-                    device_list: None,
-                    profile: None,
-                    bot: false,
-                },
+                None => unknown(name.trim().to_string(), None),
             };
             send(event);
         }
         RoomRequest::ChannelFind { name } => {
             let query = name.clone();
-            let found = match state.config.local_name(&name) {
-                Ok(name) => db.find_channel(&name, &state.config.domain).await?,
-                Err(_) => None,
-            };
+            let (name, domain) = state.config.place(&name);
+            if let Some(domain) = domain {
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let found = match (&state.federation, federation_domain(&domain)) {
+                        (None, _) => Err(LookupProblem::NotFederating),
+                        (Some(_), Err(_)) => Err(LookupProblem::Unreachable),
+                        (Some(federation), Ok(domain)) => {
+                            federation.find_channel(&name, &domain).await
+                        }
+                    };
+                    let (name, problem) = match found {
+                        Ok(found) => (found.map(|name| format!("{name}@{domain}")), None),
+                        Err(problem) => (None, Some(problem)),
+                    };
+                    state.rooms.lock().send(
+                        conn,
+                        &RoomEvent::Channel {
+                            query,
+                            name,
+                            created: false,
+                            problem,
+                        },
+                    );
+                });
+                return Ok(());
+            }
             send(RoomEvent::Channel {
                 query,
-                name: found,
+                name: db.find_channel(&name, &state.config.domain).await?,
                 created: false,
+                problem: None,
             });
         }
         RoomRequest::ChannelCreate {
@@ -1119,12 +1194,14 @@ async fn handle_inner(
                         query,
                         name: Some(made.name),
                         created: true,
+                        problem: None,
                     })
                 }
                 Ok(None) => send(RoomEvent::Channel {
                     query,
                     name: None,
                     created: false,
+                    problem: None,
                 }),
                 Err(message) => send(RoomEvent::Error {
                     room: None,
@@ -1276,40 +1353,69 @@ async fn handle_inner(
                 });
                 return Ok(());
             }
-            let name = match state.config.local_name(&to) {
-                Ok(name) => name,
-                Err(message) => {
-                    return Ok(send(RoomEvent::Error {
-                        room: None,
-                        request: None,
-                        message,
-                    }));
-                }
+            let (name, domain) = state.config.place(&to);
+            let error = |message: String| RoomEvent::Error {
+                room: None,
+                request: None,
+                message,
             };
             // Anyone may leave a note for anyone, so how fast is limited,
             // for each recipient and in all (in memory, nothing stored).
-            if !state.throttle.deliver(user_id, &name) {
-                return Ok(send(RoomEvent::Error {
-                    room: None,
-                    request: None,
-                    message: format!("Too many requests to {}. Wait a minute.", to.trim()),
-                }));
+            let limited = match &domain {
+                Some(domain) => format!("{name}@{domain}"),
+                None => name.clone(),
+            };
+            if !state.throttle.deliver(user_id, &limited) {
+                return Ok(send(error(format!(
+                    "Too many requests to {}. Wait a minute.",
+                    to.trim()
+                ))));
             }
-            match db.deliver(&name, &data).await? {
-                Some((user_id, item)) => {
+            let Some(sender) = db.account_by_id(user_id).await? else {
+                return Ok(());
+            };
+            let from = format!("{}@{}", sender.username, state.config.domain);
+            if let Some(domain) = domain {
+                let (Some(federation), Ok(domain)) =
+                    (state.federation.clone(), federation_domain(&domain))
+                else {
+                    return Ok(send(error(format!(
+                        "Your server does not talk to {domain}."
+                    ))));
+                };
+                // The other server may take its time: the connection goes
+                // on with its other requests meanwhile.
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let event = match federation.leave_note(&from, &name, &domain, data).await {
+                        Ok(()) => RoomEvent::Delivered { to },
+                        Err(e) => {
+                            tracing::debug!(peer = domain, "leaving a note: {e}");
+                            error(note_refused(&e, &to, &domain))
+                        }
+                    };
+                    state.rooms.lock().send(conn, &event);
+                });
+                return Ok(());
+            }
+            let Some(owner) = db.inbox_owner(&name).await? else {
+                return Ok(send(error(format!(
+                    "Could not send that to {}.",
+                    to.trim()
+                ))));
+            };
+            // Dropped, and answered like one that was left: whoever is
+            // blocked is not told.
+            let from = heimdall_proto::address_key(&sender.username, &state.config.domain);
+            if db.blocks(owner, &from).await? {
+                return Ok(send(RoomEvent::Delivered { to }));
+            }
+            match db.deliver_to(owner, &data, None).await? {
+                Some(item) => {
                     send(RoomEvent::Delivered { to });
-                    let online = !state.hub.lock().conns_of_id(user_id).is_empty();
-                    let msg = heimdall_proto::ServerMessage::Inbox { items: vec![item] };
-                    state.hub.lock().send_account(user_id, None, &msg);
-                    if !online {
-                        tokio::spawn(crate::push::inbox(state.clone(), user_id));
-                    }
+                    note_left(state, owner, item);
                 }
-                None => send(RoomEvent::Error {
-                    room: None,
-                    request: None,
-                    message: format!("Could not send that to {}.", to.trim()),
-                }),
+                None => send(error(format!("Could not send that to {}.", to.trim()))),
             }
         }
         RoomRequest::Open {

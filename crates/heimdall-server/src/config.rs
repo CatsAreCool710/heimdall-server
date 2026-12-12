@@ -110,6 +110,12 @@ impl Default for FederationSection {
 pub struct FederationLimits {
     /// Requests a second over HTTPS, after a burst of ten seconds' worth.
     pub requests_per_second: u32,
+    /// Accounts and channels it may look up a minute.
+    pub lookups_per_minute: u32,
+    /// Notes, such as invitations, it may leave in inboxes a minute.
+    pub notes_per_minute: u32,
+    /// Notes one of its accounts may leave a minute.
+    pub notes_per_sender_per_minute: u32,
     /// The share of each limit, in percent, a server gets on its first
     /// day.
     pub new_peer_percent: u32,
@@ -119,6 +125,9 @@ impl Default for FederationLimits {
     fn default() -> Self {
         FederationLimits {
             requests_per_second: 20,
+            lookups_per_minute: 600,
+            notes_per_minute: 60,
+            notes_per_sender_per_minute: 6,
             new_peer_percent: 25,
         }
     }
@@ -133,6 +142,13 @@ impl FederationLimits {
             Ok(())
         };
         within("requests_per_second", self.requests_per_second, 100_000)?;
+        within("lookups_per_minute", self.lookups_per_minute, 1_000_000)?;
+        within("notes_per_minute", self.notes_per_minute, 1_000_000)?;
+        within(
+            "notes_per_sender_per_minute",
+            self.notes_per_sender_per_minute,
+            1_000_000,
+        )?;
         within("new_peer_percent", self.new_peer_percent, 100)
     }
 }
@@ -1019,6 +1035,12 @@ mode = "open"
 # talked to before gets new_peer_percent of each for its first day.
 # Requests a second, after a burst of ten seconds' worth.
 # requests_per_second = {fed_requests}
+# Accounts and channels it may look up a minute.
+# lookups_per_minute = {fed_lookups}
+# Notes, such as invitations, it may leave in inboxes a minute, in all
+# and from one of its accounts.
+# notes_per_minute = {fed_notes}
+# notes_per_sender_per_minute = {fed_sender_notes}
 # new_peer_percent = {fed_new}
 "#,
         port = heimdall_proto::DEFAULT_PORT,
@@ -1039,6 +1061,9 @@ mode = "open"
         key_overlap = FederationSection::default().key_overlap_days,
         fed_requests = FederationLimits::default().requests_per_second,
         fed_new = FederationLimits::default().new_peer_percent,
+        fed_lookups = FederationLimits::default().lookups_per_minute,
+        fed_notes = FederationLimits::default().notes_per_minute,
+        fed_sender_notes = FederationLimits::default().notes_per_sender_per_minute,
     )
 }
 
@@ -1147,6 +1172,9 @@ domain = \"example.org\"
             "peers = []",
             "[federation.limits]\nrequests_per_second = 0",
             "[federation.limits]\nnew_peer_percent = 101",
+            "[federation.limits]\nlookups_per_minute = 0",
+            "[federation.limits]\nnotes_per_minute = 0",
+            "[federation.limits]\nnotes_per_sender_per_minute = 0",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }

@@ -394,6 +394,15 @@ writes, these lines are commented out.
   requests one server may send a second, after a burst of ten seconds'
   worth. Past that, your server answers with status 429 and the seconds
   to wait.
+- `lookups_per_minute` (`600` to start with, from 1 to 1,000,000): the
+  accounts and public channels one server may look up a minute. Each
+  name counts, however many go in one request.
+- `notes_per_minute` (`60` to start with, from 1 to 1,000,000): the
+  notes, such as contact requests and channel invites, one server may
+  leave in your people's inboxes a minute.
+- `notes_per_sender_per_minute` (`6` to start with, from 1 to
+  1,000,000): the notes one account on another server may leave a
+  minute.
 - `new_peer_percent` (`25` to start with, from 1 to 100): the share of
   each limit, in percent, that a server gets during the first day your
   server has to do with it.

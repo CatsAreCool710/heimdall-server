@@ -25,7 +25,7 @@ mod messages;
 mod security;
 mod staff;
 pub use accounts::NewInvite;
-pub use federation::{StoredKey, StoredPeer, Traffic};
+pub use federation::{RemoteAnswer, StoredKey, StoredPeer, StoredRemote, Traffic};
 pub use messages::{Kind, NewTurn, StoredTurn, Window};
 pub use security::{
     BACKUP_CODES, Grant, GrantKind, GrantState, LoginRecord, StoredPasskey, TotpSecret,
@@ -1837,20 +1837,44 @@ impl Db {
         name: &str,
         data: &[u8],
     ) -> anyhow::Result<Option<(i64, InboxItem)>> {
-        let user: Option<i64> = sqlx::query_scalar(
+        let Some(user_id) = self.inbox_owner(name).await? else {
+            return Ok(None);
+        };
+        Ok(self
+            .deliver_to(user_id, data, None)
+            .await?
+            .map(|item| (user_id, item)))
+    }
+
+    /// The account in use called `name`, whose inbox notes for that name
+    /// go to.
+    pub async fn inbox_owner(&self, name: &str) -> anyhow::Result<Option<i64>> {
+        Ok(sqlx::query_scalar(
             "SELECT id FROM users WHERE name_key = ? AND disabled = 0 AND pending = 0",
         )
         .bind(heimdall_proto::user_key(name))
         .fetch_optional(&self.pool)
-        .await?;
-        let Some(user_id) = user else { return Ok(None) };
+        .await?)
+    }
+
+    /// Leaves a sealed note in the inbox of account `user_id`; `origin` is
+    /// the domain of the server it came from, for a note from another
+    /// server. `None` if the inbox is full.
+    pub async fn deliver_to(
+        &self,
+        user_id: i64,
+        data: &[u8],
+        origin: Option<&str>,
+    ) -> anyhow::Result<Option<InboxItem>> {
         // Checking the count and adding in one statement, so the cap holds
         // even with deliveries racing.
         let done = sqlx::query(
-            "INSERT INTO inbox (user_id, data) SELECT ?, ?              WHERE (SELECT COUNT(*) FROM inbox WHERE user_id = ?) < ?",
+            "INSERT INTO inbox (user_id, data, origin) SELECT ?, ?, ?
+             WHERE (SELECT COUNT(*) FROM inbox WHERE user_id = ?) < ?",
         )
         .bind(user_id)
         .bind(data)
+        .bind(origin)
         .bind(user_id)
         .bind(MAX_INBOX as i64)
         .execute(&self.pool)
@@ -1858,14 +1882,10 @@ impl Db {
         if done.rows_affected() == 0 {
             return Ok(None);
         }
-        let id = done.last_insert_rowid();
-        Ok(Some((
-            user_id,
-            InboxItem {
-                id,
-                data: data.to_vec(),
-            },
-        )))
+        Ok(Some(InboxItem {
+            id: done.last_insert_rowid(),
+            data: data.to_vec(),
+        }))
     }
 
     pub async fn inbox(&self, user_id: i64) -> anyhow::Result<Vec<InboxItem>> {

@@ -45,11 +45,21 @@ intends, not as a guarantee.
 - **Sign-up notes and bot descriptions**: the note someone writes with a
   sign-up request, and what a bot says it does, which admins read.
 
+- **Whom each account blocks**: the addresses and the servers whose
+  contact requests and channel invites it does not take. The server
+  keeps the list to drop those notes. The people blocked are not told.
 - **Other servers**, with [federation](operating.md#federation) on: the
   domain of each server yours has talked to, its discovery document, when
   it was first and last seen, and how many requests went each way this
   hour. Those servers see the same of yours, and the IP address its
   requests come from. Federation is off to start with.
+- **Lookups and notes across servers**, with federation on: which
+  accounts and public channels on other servers your people look up, and
+  which of your accounts and public channels each other server asks
+  about. Neither server learns who asked. For a contact request or a
+  channel invite that crosses servers, both servers see the sender's
+  address and whom it is for, as your server does for one that stays on
+  it. Neither can read it. The server does not log any of this.
 
 ## What it cannot see
 

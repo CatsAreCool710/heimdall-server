@@ -35,6 +35,10 @@ const RETRY_AFTER: i64 = 60;
 const NEW_PER_SECOND: u32 = 5;
 const NEW_BURST: u32 = 50;
 
+/// Why nothing is known of a server whose discovery document says it
+/// talks to no other server.
+pub(crate) const NO_FEDERATION: &str = "it does not federate";
+
 /// What is known of another server.
 #[derive(Debug)]
 pub(crate) struct Peer {
@@ -280,7 +284,7 @@ impl Peers {
         }
         let info = match document.get("federation") {
             None | Some(serde_json::Value::Null) => {
-                return Err("it does not federate".into());
+                return Err(NO_FEDERATION.into());
             }
             Some(info) => serde_json::from_value::<FederationInfo>(info.clone())
                 .map_err(|_| "its discovery document's federation object is not valid")?,

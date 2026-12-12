@@ -240,6 +240,18 @@ impl Config {
         }
     }
 
+    /// Splits a name or `name@domain` address typed by a user into the
+    /// name and, if it is on another server, that server's domain as
+    /// typed, in lower case.
+    pub fn place(&self, raw: &str) -> (String, Option<String>) {
+        match split_address(raw) {
+            (name, Some(domain)) if !domain.eq_ignore_ascii_case(&self.domain) => {
+                (name.to_string(), Some(domain.to_ascii_lowercase()))
+            }
+            (name, _) => (name.to_string(), None),
+        }
+    }
+
     /// Turns a name or `name@domain` address typed by a user into a name on
     /// this server, or explains why it is not one.
     pub fn local_name(&self, raw: &str) -> Result<String, String> {
@@ -1145,6 +1157,7 @@ fn app_may(msg: &ClientMessage) -> bool {
         | ClientMessage::LinkAnswer { .. }
         | ClientMessage::SetKeep { .. }
         | ClientMessage::SetProfile { .. }
+        | ClientMessage::Block { .. }
         | ClientMessage::BotRequest { .. }
         | ClientMessage::ForgetDevice { device: Some(_) }
         | ClientMessage::ListDevices
@@ -1207,6 +1220,50 @@ async fn handle_inner(
             }
             db.set_profile(user_id, &data).await?;
             send(ServerMessage::ProfileSaved);
+        }
+        ClientMessage::Block { who, blocked } => {
+            let (person, value) = match who {
+                heimdall_proto::BlockTarget::Person(address) => {
+                    let (name, domain) = split_address(&address);
+                    let domain = match domain {
+                        Some(domain) => heimdall_proto::validate_domain(domain).ok(),
+                        None => Some(state.config.domain.clone()),
+                    };
+                    let (Some(domain), false) = (domain, name.is_empty() || name.contains('@'))
+                    else {
+                        return Ok(send(error("That is not an address.")));
+                    };
+                    let address = heimdall_proto::address_key(name, &domain);
+                    if address == heimdall_proto::address_key(session.name, &state.config.domain) {
+                        return Ok(send(error("You cannot block yourself.")));
+                    }
+                    (true, address)
+                }
+                heimdall_proto::BlockTarget::Domain(domain) => {
+                    let Ok(domain) = heimdall_proto::validate_domain(&domain) else {
+                        return Ok(send(error("That is not a server's domain.")));
+                    };
+                    if domain == state.config.domain {
+                        return Ok(send(error("You cannot block your own server.")));
+                    }
+                    (false, domain)
+                }
+            };
+            if !db
+                .set_blocked(user_id, person, &value, blocked, history::now())
+                .await?
+            {
+                return Ok(send(error(&format!(
+                    "You can block at most {} people and servers.",
+                    heimdall_proto::MAX_BLOCKED
+                ))));
+            }
+            let (people, domains) = db.blocked(user_id).await?;
+            state.hub.lock().send_account(
+                user_id,
+                None,
+                &ServerMessage::Blocked { people, domains },
+            );
         }
         ClientMessage::BotRequest { bot, about } => {
             if bot {
@@ -1962,6 +2019,7 @@ async fn login(
             state.db.keep(account.id).await?,
             history::waiting_announcements(state, account.id).await?,
             state.db.bot_state(account.id).await?,
+            state.db.blocked(account.id).await?,
         ))
     };
     // The token just issued, if this login is refused after all: it would
@@ -1974,7 +2032,7 @@ async fn login(
             tracing::error!("revoking an unused device token: {e:#}");
         }
     };
-    let (identity, devices, inbox, motd, keep, announcements, (bot, bot_pending)) =
+    let (identity, devices, inbox, motd, keep, announcements, (bot, bot_pending), blocked) =
         match loaded.await {
             Ok(found) => found,
             Err(e) => {
@@ -2083,6 +2141,10 @@ async fn login(
     welcome.extend(restart::at_login(state));
     if !inbox.is_empty() {
         welcome.push(ServerMessage::Inbox { items: inbox });
+    }
+    let (people, domains) = blocked;
+    if !people.is_empty() || !domains.is_empty() {
+        welcome.push(ServerMessage::Blocked { people, domains });
     }
     let welcomed = refused.is_none() && {
         let mut hub = state.hub.lock();
