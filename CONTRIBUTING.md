@@ -56,9 +56,8 @@ Commit messages are [Conventional Commits](https://www.conventionalcommits.org):
 `TYPE(SCOPE): what changed`, such as `feat(rooms): let channel admins take
 the floor` or `fix: keep the talk key working after reconnecting`. Types:
 `feat` `fix` `perf` `refactor` `docs` `test` `build` `ci` `chore` `style`
-`revert`. A `!` after the type marks a breaking change. The changelog and
-the next version number come from these, so the commit-msg hook and CI
-check them.
+`revert`. A `!` after the type marks a breaking change. Dev builds' notes
+list these, so the commit-msg hook and CI check them.
 
 ## Checks
 
@@ -108,35 +107,61 @@ Pushing refuses a pin to a protocol commit that is not pushed yet.
 
 ## Changelog and releases
 
-`CHANGELOG.md` is written from the commits by
-[git-cliff](https://git-cliff.org) (`cargo install --locked git-cliff`).
-`git cliff --unreleased` shows what the next release will list. To
-release, merge `dev` into `main` by pull request, then on `main`:
+Two channels, from two branches, as Heidrun has them: `main` holds only
+released versions; everything else happens on `dev`.
 
-```
-scripts/release.sh            # or scripts/release.sh 0.2.0
-git push --follow-tags
-git switch dev && git merge main && git push
-```
+| Channel | Branch | How it is published |
+| --- | --- | --- |
+| Dev | `dev` | Every push to `dev` that passes CI publishes a pre-release, `vX.Y.Z-dev.N`, with the Linux download (the `dev-build` job in `ci.yml`) |
+| Stable | `main` | A push to `main` with a version not released yet publishes a release, `vX.Y.Z`, with the Linux download and the source release (the `release` job in `ci.yml`) |
 
-The script runs the checks, sets the version, adds the release to the
-changelog, commits and tags.
+The Linux download is `scripts/package-linux.sh`'s. CI builds the source
+release on every push: `scripts/source-archive.sh` makes
+`dist/heimdall-server-VERSION-src.tar.gz`, with the protocol submodule
+inside, and its SHA-256, the same bytes for the same commit. Operators
+build from source, or use the Linux download or the Arch package. The
+newest three dev builds are kept, each with its own tag, so one that
+breaks something can be stepped back from.
 
-CI builds the source release on every push: `scripts/source-archive.sh`
-makes `dist/heimdall-server-VERSION-src.tar.gz`, with the protocol
-submodule inside, and its SHA-256, the same bytes for the same commit.
-Attach those to the release. Operators build from source, or use
-`scripts/package-linux.sh` or the Arch package themselves.
+### The changelog
 
-Every push to `dev` that passes CI becomes a dev build: a pre-release on
-GitHub tagged `vX.Y.Z-dev.N`, with the Linux download
-(`scripts/package-linux.sh`). The newest three are kept. For a release,
-build the downloads on `main` once it is tagged, with `HEIMDALL_RELEASE=1`
-set, and attach them to the release.
+`CHANGELOG.md` on `dev` keeps the next version's notes under
+`## [X.Y.Z] Unreleased`, grouped as Added, Changed, Removed, Fixed and
+Security, in the style of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/):
+one line for each change an operator or someone using the server would
+notice, in the words the apps and the server use, with defaults stated
+("off by default"). The documentation in `docs/` holds the details. Add
+the line in the same commit as the change; a change nobody would notice,
+such as a refactor, needs none. Say so in its line when a release needs
+something done on upgrading.
 
-Anything worth saying that commit messages do not, write by hand under
-`## [Unreleased]` at the top of `CHANGELOG.md`; at release it joins that
-release's entry.
+A dev build's notes list each commit since the dev build before, then
+the Unreleased section under "Changes since" the latest release, then a
+link to every commit since that release.
+
+### A stable release
+
+1. On `dev` (by the usual pull request), run
+   `python scripts/release.py X.Y.Z` (`--date YYYY-MM-DD` for another day
+   than today). In one commit, it sets the version in `[workspace.package]`
+   in `Cargo.toml`, which every crate inherits, and in `Cargo.lock`, and
+   turns `## [X.Y.Z] Unreleased` into `## [X.Y.Z] <date>`. It refuses
+   uncommitted changes, a version already tagged here or on `origin`, a
+   version older than the current one, and an empty Unreleased section. It
+   sets the version with `cargo set-version` when cargo-edit is installed,
+   or else with tomlkit (`pip install tomlkit`).
+2. Merge `dev` into `main` by pull request.
+3. CI on `main` sees a version with no tag and a dated changelog section,
+   runs every check, builds the Linux download with `HEIMDALL_RELEASE=1`
+   and the source release, and publishes tag `vX.Y.Z` with them and that
+   section as its notes. A push to `main` whose version has no tag and no
+   dated section fails, so nothing half-ready is published.
+4. Bring `dev` up to `main` (`git switch dev && git merge main`), then
+   start the next version's notes: `python scripts/release.py --next`
+   adds `## [X.Y.Z+1] Unreleased` in a commit of its own. Push `dev`.
+
+Once `vX.Y.Z` is tagged, dev builds are named for the next patch,
+`X.Y.Z+1-dev.N`, so they never look older than the release.
 
 ## Database migrations
 

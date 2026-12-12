@@ -20,5 +20,5 @@ if git show-ref --verify --quiet refs/heads/dev && [ "$(git branch --show-curren
 fi
 
 echo "Ready. Branch from dev, commit as Conventional Commits, and push."
-echo "Useful tools: cargo install --locked git-cliff cargo-deny sqlx-cli"
+echo "Useful tools: cargo install --locked cargo-edit cargo-deny sqlx-cli"
 echo "For the lint checks: gitleaks, shellcheck and actionlint (see CONTRIBUTING.md)."

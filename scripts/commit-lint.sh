@@ -1,7 +1,6 @@
 #!/bin/sh
 # Checks commit messages follow Conventional Commits
-# (https://www.conventionalcommits.org): the changelog and the next version
-# number are worked out from them.
+# (https://www.conventionalcommits.org): dev builds' notes list them.
 #
 #   scripts/commit-lint.sh --file MSGFILE   the commit-msg hook
 #   scripts/commit-lint.sh RANGE            CI: every commit in RANGE

@@ -6,10 +6,11 @@ on:
   pull_request:
   workflow_dispatch:
 
-# A newer push to the same branch or pull request cancels the older run.
+# A newer push to the same branch or pull request cancels the older run,
+# except on main, where a run may be publishing a release.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -18,6 +19,38 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # On main, whether its version is out yet. main holds only released
+  # versions: a push whose version (in Cargo.toml) has no tag publishes it,
+  # with its dated section of CHANGELOG.md as the notes (the release job
+  # below). A push whose version is already released, such as a fix to the
+  # README, publishes nothing.
+  version:
+    name: Release version
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release: ${{ steps.version.outputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION" > /dev/null 2>&1; then
+            echo "v$VERSION is already released, so there's nothing to publish."
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          elif ! grep -q "^## \[$VERSION\] [0-9]" CHANGELOG.md; then
+            # scripts/release.py dates the section; one still marked Unreleased isn't ready.
+            echo "CHANGELOG.md has no released section for $VERSION, \"## [$VERSION] <date>\": run scripts/release.py $VERSION on dev." >&2
+            exit 1
+          else
+            echo "Releasing v$VERSION."
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+
   # Which kind of files the push or pull request changes: one that
   # changes only documentation builds and tests nothing (the secrets and
   # workflow checks still run).
@@ -84,9 +117,13 @@ jobs:
   linux-package:
     name: Linux download
     needs: changes
-    # Only for a dev build.
-    if: needs.changes.outputs.code == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    # Only for a dev build or a release.
+    if: needs.changes.outputs.code == 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
+    env:
+      # main holds only releases, so its download is a release build, named
+      # X.Y.Z rather than X.Y.Z-dev.N (heimdall-build).
+      HEIMDALL_RELEASE: ${{ github.ref == 'refs/heads/main' && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -106,7 +143,7 @@ jobs:
   # v<version>, such as v0.1.1-dev.57, for anyone trying the newest
   # Heimdall. Each keeps its own tag, so a build that breaks something can
   # be stepped back from; the newest three are kept. Releases are made from
-  # main (scripts/release.sh).
+  # main (scripts/release.py, and the release job below).
   dev-build:
     name: Dev pre-release
     if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
@@ -115,6 +152,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          # The whole history, for the commits since the dev build before.
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           name: heimdall-server-linux
@@ -125,8 +166,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -eu
-          cd dist
-          package=$(ls heimdall-server-*-linux-*.tar.gz)
+          package=$(cd dist && ls heimdall-server-*-linux-*.tar.gz)
           version=${package#heimdall-server-}
           version=${version%-linux-*}
           tag=v$version
@@ -134,15 +174,107 @@ jobs:
             echo "$tag is out already."
             exit 0
           fi
-          notes="A dev build of commit $GITHUB_SHA, made from the dev branch once its checks passed. It is not a release: it may break, and a database it updates may not open in an older Heimdall server. Each download has its checksum beside it (.sha256)."
-          gh release create "$tag" ./* --prerelease --target "$GITHUB_SHA" \
-            --title "Heimdall server $version (dev build)" --notes "$notes"
+          # As Heidrun's: each commit since the dev build before, then the
+          # changelog's notes not released yet, and a link to every commit
+          # since the latest stable release.
+          stable=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>/dev/null || true)
+          prev=$(gh release list --limit 50 --json tagName,isPrerelease \
+            --jq '[.[] | select(.isPrerelease and (.tagName | test("-dev[.]")))][0].tagName // empty' 2>/dev/null || true)
+          from=""
+          if [ -n "$prev" ] && git rev-parse -q --verify "refs/tags/$prev^{commit}" >/dev/null \
+            && git merge-base --is-ancestor "$prev" HEAD; then
+            from=$prev
+          elif [ -n "$stable" ] && git rev-parse -q --verify "refs/tags/$stable^{commit}" >/dev/null; then
+            from=$stable
+          fi
+          awk '/^## \[[0-9.]+\] Unreleased/ { on = 1; next } on && /^## \[/ { exit } on { print }' CHANGELOG.md \
+            >unreleased.md
+          {
+            echo "A dev build of commit $GITHUB_SHA, made from the dev branch once its checks passed. It is not a release: it may break, and a database it updates may not open in an older Heimdall server. Stable releases are the ones not marked pre-release. Each download has its checksum beside it (.sha256)."
+            echo
+            echo "## In this build"
+            echo
+            if [ -n "$from" ]; then
+              count=$(git rev-list --no-merges --count "$from..HEAD")
+              if [ "$count" -eq 1 ]; then echo "1 commit since $from:"; else echo "$count commits since $from, newest first:"; fi
+              echo
+              git log --no-merges -n 100 --format="- %s ([%h]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/%H))" "$from..HEAD"
+              if [ "$count" -gt 100 ]; then echo "- and $((count - 100)) more, in the link below"; fi
+            else
+              git log --no-merges -n 20 --format="- %s ([%h]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/%H))"
+            fi
+            echo
+            if grep -q '[^[:space:]]' unreleased.md; then
+              echo "## Changes since ${stable:-the last release}"
+              echo
+              cat unreleased.md
+              echo
+            fi
+            if [ -n "$stable" ]; then
+              echo "[Every commit since $stable]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$stable...$GITHUB_SHA)"
+            fi
+          } >notes.md
+          cat notes.md
+          gh release create "$tag" dist/* --prerelease --target "$GITHUB_SHA" \
+            --title "Heimdall server $version (dev build)" --notes-file notes.md
           # The newest three dev builds stay.
           gh release list --limit 100 --json tagName,createdAt \
             --jq '[.[] | select(.tagName | test("-dev[.]"))] | sort_by(.createdAt) | reverse | .[3:] | .[].tagName' |
             while read -r old; do
               gh release delete "$old" --yes --cleanup-tag
             done
+
+  # A push to main whose version isn't released yet publishes it, once
+  # everything passes: tag v<version>, the Linux download and the source
+  # release, and that version's section of CHANGELOG.md as the notes.
+  release:
+    name: Release
+    needs: [version, check, source, linux-package, msrv, deny, hygiene]
+    if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: heimdall-server-*
+          path: dist
+          merge-multiple: true
+      - name: Check the downloads' version
+        run: |
+          set -eu
+          for f in "heimdall-server-$VERSION-linux-x86_64.tar.gz" "heimdall-server-$VERSION-src.tar.gz"; do
+            if [ ! -f "dist/$f" ] || [ ! -f "dist/$f.sha256" ]; then
+              echo "dist/$f or its .sha256 is missing: the builds aren't named $VERSION." >&2
+              ls dist >&2
+              exit 1
+            fi
+          done
+      - name: Take the notes from the changelog
+        run: |
+          awk -v v="$VERSION" '
+            index($0, "## [" v "]") == 1 { on = 1; next }
+            on && /^## \[/ { exit }
+            on { print }
+          ' CHANGELOG.md >notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then
+            echo "CHANGELOG.md's section for $VERSION is empty." >&2
+            exit 1
+          fi
+          {
+            echo
+            echo "Each download has its checksum beside it (.sha256). The source release holds the protocol submodule too."
+          } >>notes.md
+          cat notes.md
+      - name: Publish
+        run: |
+          gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" --latest \
+            --title "Heimdall server $VERSION" --notes-file notes.md
 
   msrv:
     name: Oldest supported Rust (1.91)
