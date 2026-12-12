@@ -6645,3 +6645,387 @@ async fn reports_reach_moderators_and_stay_out_of_logs() {
         "what a report says reached the logs: {logged}"
     );
 }
+
+/// Sends an admin request and waits for the line that says it was done.
+async fn admin_said(ws: &mut Ws, request: AdminRequest) -> String {
+    send(ws, ClientMessage::Admin(request)).await;
+    loop {
+        match recv(ws).await {
+            ServerMessage::Notice { message } => return message,
+            ServerMessage::Error { message } => panic!("admin request failed: {message}"),
+            _ => continue,
+        }
+    }
+}
+
+/// Waits for the server to end a connection, with the suspension it
+/// gives: until when, and the reason.
+async fn ended_suspended(ws: &mut Ws) -> (i64, String) {
+    let mut told = None;
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match ws.inner.next().await {
+                Some(Ok(Message::Text(t))) => {
+                    if let Ok(ServerMessage::Suspended { until, reason }) =
+                        ServerMessage::from_json(t.as_str())
+                    {
+                        told = Some((until, reason));
+                    }
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "the connection stayed open");
+    told.expect("told it is suspended")
+}
+
+#[tokio::test]
+async fn staff_warn_an_account_once_and_say_nothing_else() {
+    let server = start().await;
+    server.db.set_moderator("Kim", true).await.unwrap();
+    let mut kim = login(&server.url, "Kim").await;
+    admin_state(&mut kim).await;
+    let warn = |name: &str, text: &str| AdminRequest::Warn {
+        name: name.into(),
+        text: text.into(),
+        report: None,
+    };
+
+    // Someone logged in is told at once, on every device they have on.
+    let mut sam = login(&server.url, "Sam").await;
+    let (mut phone, _) = login_as(&server.url, "Sam", "sam-phone").await;
+    let done = admin_said(&mut kim, warn("Sam", "Stop posting the same link.")).await;
+    assert!(done.starts_with("Warned Sam."), "{done}");
+    for ws in [&mut sam, &mut phone] {
+        let text = wait_for(ws, |m| match m {
+            ServerMessage::Warning { text, .. } => Some(text),
+            _ => None,
+        })
+        .await;
+        assert_eq!(text, "Stop posting the same link.");
+    }
+    assert!(server.db.waiting_warnings(None).await.unwrap().is_empty());
+
+    // Someone who is not gets it at their next login, and only then.
+    admin_said(&mut kim, warn("ana@example.org", "Mind the channel rules.")).await;
+    assert_eq!(server.db.waiting_warnings(None).await.unwrap().len(), 1);
+    let mut ana = login(&server.url, "Ana").await;
+    let text = wait_for(&mut ana, |m| match m {
+        ServerMessage::Warning { text, .. } => Some(text),
+        _ => None,
+    })
+    .await;
+    assert_eq!(text, "Mind the channel rules.");
+    drop(ana);
+    let mut ana = login(&server.url, "Ana").await;
+    send(&mut ana, ClientMessage::VaultGet).await;
+    loop {
+        match recv(&mut ana).await {
+            ServerMessage::Warning { .. } => panic!("a warning was given twice"),
+            ServerMessage::Vault { .. } => break,
+            _ => continue,
+        }
+    }
+
+    // What is refused: nothing to say, too much, control characters,
+    // oneself, someone who is not here, an account of another server,
+    // and a report that does not exist.
+    for (request, says) in [
+        (warn("Sam", "  "), "needs some text"),
+        (
+            warn("Sam", &"x".repeat(heimdall_proto::MAX_WARNING_CHARS + 1)),
+            "too long",
+        ),
+        (warn("Sam", "bell \u{7} rings"), "control characters"),
+        (warn("Kim", "Stop."), "your own account"),
+        (warn("Nobody", "Stop."), "No account named"),
+        (warn("sam@example.net", "Stop."), "another server"),
+        (
+            AdminRequest::Warn {
+                name: "Sam".into(),
+                text: "Stop.".into(),
+                report: Some("019b0f5e-7c3a-7abc-8def-0123456789ab".into()),
+            },
+            "There is no report",
+        ),
+    ] {
+        admin_says_no(&mut kim, request, says).await;
+    }
+    // Staff act on nobody at their own level or above, and an owner is
+    // acted on only from the command line.
+    server.db.set_moderator("Sam", true).await.unwrap();
+    admin_says_no(&mut kim, warn("Sam", "Stop."), "at your level or above").await;
+    server.db.set_owner("Ana", true).await.unwrap();
+    admin_says_no(&mut kim, warn("Ana", "Stop."), "server owner").await;
+    // Someone without a role warns nobody.
+    server.db.set_moderator("Sam", false).await.unwrap();
+    admin_says_no(&mut sam, warn("Kim", "Stop."), "Only server staff").await;
+    assert!(server.db.waiting_warnings(None).await.unwrap().is_empty());
+
+    // The record says who warned whom, and names no reporter.
+    let audit = server.db.audit_list(0).await.unwrap();
+    let warned: Vec<_> = audit.iter().filter(|e| e.action == "warned").collect();
+    assert_eq!(warned.len(), 2, "{audit:?}");
+    assert_eq!(warned[0].admin, "Kim@example.org");
+    assert_eq!(warned[0].about, "Sam@example.org");
+    assert_eq!(warned[0].report, None);
+}
+
+#[tokio::test]
+async fn a_suspended_account_cannot_log_in_until_the_time_has_passed() {
+    let server = start_with(Config {
+        domain: "example.org".into(),
+        session_check: Duration::from_millis(200),
+        ..Config::default()
+    })
+    .await;
+    server.db.set_admin("Kim", true).await.unwrap();
+    let mut kim = login(&server.url, "Kim").await;
+    admin_state(&mut kim).await;
+    let suspend = |name: &str, seconds: u64, reason: &str| AdminRequest::Suspend {
+        name: name.into(),
+        seconds,
+        reason: reason.into(),
+        report: None,
+    };
+
+    // Sam has a device that stays logged in.
+    let (mut sam, reply) =
+        first_reply(&server.url, password_login("Sam", Some("Laptop"), None)).await;
+    let ServerMessage::Welcome {
+        device_token: Some(token),
+        ..
+    } = reply
+    else {
+        panic!("expected a welcome with a device token, got {reply:?}")
+    };
+
+    // Suspended: the open connection is told until when and why, and
+    // ends.
+    let before = heimdall_server::history::now();
+    let done = admin_said(&mut kim, suspend("Sam", 3600, "Threats in Lobby.")).await;
+    assert!(done.starts_with("Suspended Sam until "), "{done}");
+    let (until, reason) = ended_suspended(&mut sam).await;
+    assert!((before + 3600..=before + 3605).contains(&until), "{until}");
+    assert_eq!(reason, "Threats in Lobby.");
+
+    // Neither the password nor the saved login gets in, and both are
+    // told the same. The saved login is kept.
+    for hello in [
+        password_login("Sam", None, None),
+        token_login(&token, None).into(),
+    ] {
+        let (_, reply) = first_reply(&server.url, hello).await;
+        assert!(
+            matches!(&reply, ServerMessage::Suspended { until: u, reason } if *u == until && reason == "Threats in Lobby."),
+            "{reply:?}"
+        );
+    }
+    // A wrong password still says only that: not whether the account
+    // is suspended.
+    let wrong = Hello::Login {
+        username: "Sam".into(),
+        password: "not the password".into(),
+        protocol: PROTOCOL_VERSION,
+        device: None,
+        key_device: None,
+    };
+    let (_, reply) = first_reply(&server.url, wrong).await;
+    assert!(
+        matches!(&reply, ServerMessage::Error { message } if message == "Wrong address or password."),
+        "{reply:?}"
+    );
+
+    // Like a disabled account, it is not in the directory meanwhile.
+    send_room(&mut kim, RoomRequest::Directory { name: "Sam".into() }).await;
+    assert!(matches!(
+        recv_room(&mut kim).await,
+        RoomEvent::DirectoryEntry { identity: None, .. }
+    ));
+    // The account list says until when, and who is kept out of
+    // public channels.
+    assert!(server.db.set_restricted("Ana", true).await.unwrap());
+    send(&mut kim, ClientMessage::Admin(AdminRequest::State)).await;
+    // Earlier states may still be on their way: the one asked for now
+    // is the first that has Ana kept out.
+    let accounts = loop {
+        let ServerMessage::AdminState { accounts, .. } = admin_state(&mut kim).await else {
+            unreachable!()
+        };
+        if accounts.iter().any(|a| a.name == "Ana" && a.restricted) {
+            break accounts;
+        }
+    };
+    let listed = accounts.iter().find(|a| a.name == "Sam").unwrap();
+    assert_eq!(listed.suspended_until, Some(until));
+    assert!(!listed.restricted);
+    let ana = accounts.iter().find(|a| a.name == "Ana").unwrap();
+    assert!(ana.suspended_until.is_none());
+
+    // Lifted early: the same saved login works again.
+    let done = admin_said(&mut kim, AdminRequest::Unsuspend { name: "Sam".into() }).await;
+    assert_eq!(done, "Sam can log in again.");
+    let (mut sam, reply) = first_reply(&server.url, token_login(&token, None)).await;
+    assert!(matches!(reply, ServerMessage::Welcome { .. }), "{reply:?}");
+    admin_says_no(
+        &mut kim,
+        AdminRequest::Unsuspend { name: "Sam".into() },
+        "is not suspended",
+    )
+    .await;
+
+    // One that ends by itself: nothing lifts it but the time. As the
+    // command line does it, straight to the database; the running
+    // server ends the connection.
+    let soon = heimdall_server::history::now() + 2;
+    assert!(server.db.suspend("Sam", soon, "").await.unwrap());
+    let (told, reason) = ended_suspended(&mut sam).await;
+    assert_eq!((told, reason.as_str()), (soon, ""));
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    let (_sam, reply) = first_reply(&server.url, token_login(&token, None)).await;
+    assert!(matches!(reply, ServerMessage::Welcome { .. }), "{reply:?}");
+
+    // What is refused: too short, too long, a reason that is too long,
+    // oneself, an owner.
+    for (request, says) in [
+        (suspend("Sam", 59, ""), "one minute to five years"),
+        (
+            suspend("Sam", heimdall_proto::MAX_SUSPEND_SECONDS + 1, ""),
+            "one minute to five years",
+        ),
+        (
+            suspend(
+                "Sam",
+                3600,
+                &"x".repeat(heimdall_proto::MAX_REASON_CHARS + 1),
+            ),
+            "too long",
+        ),
+        (suspend("Kim", 3600, ""), "your own account"),
+        (suspend("sam@example.net", 3600, ""), "another server"),
+    ] {
+        admin_says_no(&mut kim, request, says).await;
+    }
+    server.db.set_owner("Ana", true).await.unwrap();
+    admin_says_no(&mut kim, suspend("Ana", 3600, ""), "server owner").await;
+    // A moderator suspends nobody.
+    server.db.set_admin("Kim", false).await.unwrap();
+    server.db.set_moderator("Kim", true).await.unwrap();
+    admin_says_no(
+        &mut kim,
+        suspend("Sam", 3600, ""),
+        "Only server admins and owners",
+    )
+    .await;
+    let sam = server.db.find_user("Sam").await.unwrap().unwrap();
+    assert!(sam.suspension(heimdall_server::history::now()).is_none());
+}
+
+#[tokio::test]
+async fn an_account_kept_out_of_public_channels_opens_and_creates_none() {
+    let server = start().await;
+    server.db.set_moderator("Kim", true).await.unwrap();
+    let mut kim = login(&server.url, "Kim").await;
+    admin_state(&mut kim).await;
+    let mut ana = connect(&server.url, "Ana").await;
+    let club = plain_channel(&mut ana, "Club").await;
+    let mut sam = connect(&server.url, "Sam").await;
+    sam.open(&club).await;
+    // A conversation between two people, which is not a channel.
+    let talk = RoomKey::random();
+    sam.open(&talk).await;
+
+    let restrict = |name: &str| AdminRequest::Restrict {
+        name: name.into(),
+        reason: "Spam in Club.".into(),
+        report: None,
+    };
+    let done = admin_said(&mut kim, restrict("Sam")).await;
+    assert!(done.contains("kept out of public channels"), "{done}");
+    // Put out of the public channel he had open, told whose staff did
+    // it, and not of his conversation.
+    let out = recv_room(&mut sam.ws).await;
+    assert!(
+        matches!(&out, RoomEvent::Restricted { room, server }
+            if *room == club.id() && server == "example.org"),
+        "{out:?}"
+    );
+
+    // He opens no public channel, and creates none.
+    let open = sam.open_request(&club, None);
+    send_room(&mut sam.ws, open).await;
+    assert!(matches!(
+        recv_room(&mut sam.ws).await,
+        RoomEvent::Restricted { room, server } if room == club.id() && server == "example.org"
+    ));
+    send_room(
+        &mut sam.ws,
+        RoomRequest::ChannelCreate {
+            name: "Mine".into(),
+            roster: None,
+            rules: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_room(&mut sam.ws).await,
+        RoomEvent::Error { message, .. }
+            if message == "An admin of example.org keeps your account out of public channels."
+    ));
+    assert!(
+        server
+            .db
+            .find_channel("Mine", "example.org")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Conversations are untouched: the one he has stays open, and
+    // another opens.
+    send_room(&mut sam.ws, RoomRequest::Leave { room: talk.id() }).await;
+    sam.open(&talk).await;
+    sam.open(&RoomKey::random()).await;
+
+    // Doing it twice does nothing.
+    assert!(
+        server
+            .db
+            .find_user("Sam")
+            .await
+            .unwrap()
+            .unwrap()
+            .restricted
+    );
+    admin_says_no(&mut kim, restrict("Sam"), "already kept out").await;
+    admin_says_no(&mut kim, restrict("Kim"), "your own account").await;
+    admin_says_no(&mut kim, restrict("sam@"), "No account named").await;
+    admin_says_no(&mut kim, restrict("sam@not a domain"), "not an address").await;
+
+    // Let back in: the channel opens again.
+    let done = admin_said(&mut kim, AdminRequest::Unrestrict { name: "Sam".into() }).await;
+    assert_eq!(done, "Sam can open public channels again.");
+    sam.open(&club).await;
+    admin_says_no(
+        &mut kim,
+        AdminRequest::Unrestrict { name: "Sam".into() },
+        "is not kept out",
+    )
+    .await;
+
+    // The record holds each step, with the reason staff gave.
+    let audit = server.db.audit_list(0).await.unwrap();
+    let steps: Vec<(&str, &str)> = audit
+        .iter()
+        .map(|e| (e.action.as_str(), e.detail.as_str()))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            ("closed public channels to", "Spam in Club."),
+            ("opened public channels to", ""),
+        ]
+    );
+}

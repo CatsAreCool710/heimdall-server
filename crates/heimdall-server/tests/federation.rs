@@ -2766,7 +2766,7 @@ async fn reported(person: &mut Person, report: heimdall_proto::NewReport) -> Str
     person.send(ClientMessage::Report { report }).await;
     let got = person
         .wait(|m| match m {
-            ServerMessage::ReportSent { id } => Some(id),
+            ServerMessage::ReportSent { id, .. } => Some(id),
             _ => None,
         })
         .await;
@@ -3860,5 +3860,299 @@ async fn a_channel_takes_people_only_from_the_servers_on_its_list() {
         tries += 1;
         assert!(tries < 200, "the list still holds");
         tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Whether a device gets into the room: opened, or kept out by a
+/// server's staff, banned or refused.
+async fn let_in(person: &mut Person, key: &RoomKey, hub: Option<&str>) -> Result<(), String> {
+    person.ask_open(key, hub).await;
+    loop {
+        match person.event().await {
+            RoomEvent::Opened { .. } => return Ok(()),
+            RoomEvent::Restricted { server, .. } => return Err(format!("kept out by {server}")),
+            RoomEvent::Banned { .. } => return Err("banned".into()),
+            RoomEvent::Error { message, .. } => return Err(message),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_account_kept_out_of_public_channels_is_kept_out_across_servers() {
+    use heimdall_proto::AdminRequest;
+    use heimdall_proto::moderation::{Admin, Level, NextRoster};
+    let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
+    let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
+    let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
+    let mut eve = Person::login(&all[2], "Ana", "ana-device").await;
+    // Staff on the server that hosts the channel, and on Sam's own.
+    all[0].db.set_moderator("Ana", true).await.unwrap();
+    let mut org_staff = Person::login(&all[0], "Ana", "staff-device").await;
+    all[1].db.set_moderator("Kim", true).await.unwrap();
+    let mut net_staff = Person::login(&all[1], "Kim", "staff-device").await;
+
+    let key = RoomKey::for_channel("Lobby", ORG);
+    let room = key.id();
+    let roster = kim_secret.sign_roster(&NextRoster::first(&room).roster(vec![Admin {
+        address: kim.address.clone(),
+        key: kim_secret.identity_key(),
+        level: Level::Owner,
+    }]));
+    kim.ask(RoomRequest::ChannelCreate {
+        name: "Lobby".into(),
+        roster: Some(roster),
+        rules: None,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::Channel { created: true, .. }).then_some(()))
+        .await;
+    kim.open(&key, None).await;
+    kim.ask(RoomRequest::Create {
+        room: room.clone(),
+        group_info: b"info 0".to_vec(),
+        closable: false,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
+        .await;
+    sam.open(&key, Some(ORG)).await;
+    eve.open(&key, Some(ORG)).await;
+    // A conversation the same server hosts, which is not a channel.
+    let talk = RoomKey::random();
+    start_room(&mut kim, &talk).await;
+    sam.open(&talk, Some(ORG)).await;
+
+    // The staff of the server that hosts the channel keep Sam, of
+    // another server, out of its public channels. He is put out, and
+    // told whose staff did it.
+    let restrict = |name: &str| AdminRequest::Restrict {
+        name: name.into(),
+        reason: String::new(),
+        report: None,
+    };
+    let unrestrict = |name: &str| AdminRequest::Unrestrict { name: name.into() };
+    let sam_address = format!("sam@{NET}");
+    let done = staff_asks(
+        &mut org_staff,
+        restrict(&format!("Sam@{}", NET.to_uppercase())),
+    )
+    .await;
+    assert_eq!(
+        done,
+        format!(
+            "{sam_address} is kept out of the public channels of {ORG} until you let them back in."
+        )
+    );
+    let out = sam
+        .find(|e| match e {
+            RoomEvent::Restricted { room, server } => Some((room, server)),
+            _ => None,
+        })
+        .await;
+    assert_eq!(out, (room.clone(), ORG.to_string()));
+    assert_eq!(
+        let_in(&mut sam, &key, Some(ORG)).await,
+        Err(format!("kept out by {ORG}"))
+    );
+    // Nobody else is: the channel goes on for the third server, and
+    // Sam's conversation there is untouched.
+    kim.say(&key, b"one", b"t1").await;
+    eve.hears().await;
+    kim.say(&talk, b"two", b"t2").await;
+    assert_eq!(sam.hears().await.1, b"two");
+    // An account of the hub's own with the same name is not meant.
+    assert!(
+        !all[0]
+            .db
+            .find_user("Sam")
+            .await
+            .unwrap()
+            .unwrap()
+            .restricted
+    );
+    // What only an account of this server can get.
+    for request in [
+        AdminRequest::Warn {
+            name: sam_address.clone(),
+            text: "Stop.".into(),
+            report: None,
+        },
+        AdminRequest::Suspend {
+            name: sam_address.clone(),
+            seconds: 3600,
+            reason: String::new(),
+            report: None,
+        },
+    ] {
+        // Suspending needs an admin: the refusal for a moderator comes
+        // first, and says nothing about the account.
+        let said = staff_asks(&mut org_staff, request).await;
+        assert!(
+            said.contains("another server") || said.contains("Only server admins"),
+            "{said}"
+        );
+    }
+    let done = staff_asks(&mut org_staff, unrestrict(&sam_address)).await;
+    assert_eq!(
+        done,
+        format!("{sam_address} can open the public channels of {ORG} again.")
+    );
+    assert_eq!(let_in(&mut sam, &key, Some(ORG)).await, Ok(()));
+
+    // Sam's own server's staff keep him out of public channels: he is
+    // put out of the one another server hosts, and it is his own
+    // server he is told of.
+    let done = staff_asks(&mut net_staff, restrict("Sam")).await;
+    assert!(
+        done.starts_with("Sam is kept out of public channels"),
+        "{done}"
+    );
+    let out = sam
+        .find(|e| match e {
+            RoomEvent::Restricted { room, server } => Some((room, server)),
+            _ => None,
+        })
+        .await;
+    assert_eq!(out, (room.clone(), NET.to_string()));
+    // The hub sees him leave, and is not told why.
+    kim.find(|e| matches!(e, RoomEvent::Left { room: left, .. } if *left == room).then_some(()))
+        .await;
+    assert_eq!(
+        let_in(&mut sam, &key, Some(ORG)).await,
+        Err(format!("kept out by {NET}"))
+    );
+    // His conversation on the other server still opens.
+    sam.ask(RoomRequest::Leave { room: talk.id() }).await;
+    assert_eq!(let_in(&mut sam, &talk, Some(ORG)).await, Ok(()));
+    let done = staff_asks(&mut net_staff, unrestrict("Sam")).await;
+    assert_eq!(done, "Sam can open public channels again.");
+    assert_eq!(let_in(&mut sam, &key, Some(ORG)).await, Ok(()));
+}
+
+#[tokio::test]
+async fn a_hub_does_not_speak_for_another_servers_staff() {
+    use heimdall_proto::moderation::{Admin, ChannelState, Level, NextRoster, Policy};
+    let (base, mut links, _voices) = hostile_hub().await;
+    let all = servers(&[NET], |_, federation| {
+        federation.test_peers.insert(EDU.into(), base.clone());
+    })
+    .await;
+    let mut sam = Person::login(&all[0], "Sam", "sam-device").await;
+    let owner = AccountSecret::generate();
+    // A channel as its owner signed it: public, or invite-only.
+    let channel = |room: &str, private: bool| {
+        let roster = owner.sign_roster(&NextRoster::first(room).roster(vec![Admin {
+            address: at("owner", EDU),
+            key: owner.identity_key(),
+            level: Level::Owner,
+        }]));
+        let rules = private.then(|| {
+            owner.sign_policy(&Policy {
+                room: room.to_string(),
+                version: 1,
+                roster: 1,
+                private: true,
+                ..Policy::default()
+            })
+        });
+        ChannelState::start_with(room, roster, rules, private).unwrap()
+    };
+    let opened = |conn: u64, room: &str, channel: ChannelState| LinkFrame::Events {
+        to: vec![conn],
+        event: RoomEvent::Opened {
+            room: room.to_string(),
+            sub: 1,
+            exists: true,
+            others: Vec::new(),
+            talk_limit: 60,
+            channel: Some(channel),
+            retention: heimdall_proto::Retention::ANY,
+            last: 0,
+        },
+    };
+
+    // Sam's own server keeps him out of public channels. An
+    // invite-only channel is not one: he is let in.
+    assert!(all[0].db.set_restricted("Sam", true).await.unwrap());
+    let private = RoomKey::random();
+    sam.ask_open(&private, Some(EDU)).await;
+    let mut hub = tokio::time::timeout(WAIT, links.recv())
+        .await
+        .expect("no link was opened")
+        .unwrap();
+    let Some(LinkFrame::Conn { conn, .. }) = hub_hears(&mut hub).await else {
+        panic!("no connection was named");
+    };
+    let asked_to_open = |frame: Option<LinkFrame>| {
+        assert!(
+            matches!(
+                frame,
+                Some(LinkFrame::Request {
+                    request: RoomRequest::Open { .. },
+                    ..
+                })
+            ),
+            "the hub was not asked to open the room"
+        )
+    };
+    asked_to_open(hub_hears(&mut hub).await);
+    hub_says(
+        &mut hub,
+        &opened(conn, &private.id(), channel(&private.id(), true)),
+    )
+    .await;
+    sam.find(|e| {
+        matches!(e, RoomEvent::Opened { room, .. } if *room == private.id()).then_some(())
+    })
+    .await;
+    let kept_out = |e: RoomEvent| match e {
+        RoomEvent::Restricted { room, server } => Some((room, server)),
+        _ => None,
+    };
+
+    // The hub says another server's staff keep Sam out of a room.
+    // Whatever it names, Sam is told it was the hub's own.
+    let key = RoomKey::random();
+    sam.ask_open(&key, Some(EDU)).await;
+    asked_to_open(hub_hears(&mut hub).await);
+    hub_says(
+        &mut hub,
+        &LinkFrame::Events {
+            to: vec![conn],
+            event: RoomEvent::Restricted {
+                room: key.id(),
+                server: NET.into(),
+            },
+        },
+    )
+    .await;
+    assert_eq!(sam.find(kept_out).await, (key.id(), EDU.to_string()));
+    // The room is not his: nothing of it is asked of the hub for him.
+    sam.ask(RoomRequest::History {
+        room: key.id(),
+        after: 0,
+        limit: 50,
+    })
+    .await;
+    refused(&mut sam).await;
+
+    // A hub that lets him into a public channel is not followed: his
+    // own server leaves it for him, and says it was its own staff.
+    let public = RoomKey::random();
+    sam.ask_open(&public, Some(EDU)).await;
+    asked_to_open(hub_hears(&mut hub).await);
+    hub_says(
+        &mut hub,
+        &opened(conn, &public.id(), channel(&public.id(), false)),
+    )
+    .await;
+    assert_eq!(sam.find(kept_out).await, (public.id(), NET.to_string()));
+    match hub_hears(&mut hub).await {
+        Some(LinkFrame::Request {
+            conn: left_conn,
+            request: RoomRequest::Leave { room: left },
+        }) => assert_eq!((left_conn, left), (conn, public.id())),
+        other => panic!("unexpected {other:?}"),
     }
 }

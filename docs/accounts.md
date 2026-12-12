@@ -162,6 +162,9 @@ Moderators keep order:
   once, and it cannot open the channel again until a moderator lets it
   back in. The channel's own members still hold it in their encrypted
   group until one of the channel's staff bans it.
+- Warn an account, and keep an account out of public channels or let it
+  back in; see
+  [warnings, suspensions and public channels](#warnings-suspensions-and-public-channels).
 
 Admins also look after accounts:
 
@@ -170,6 +173,7 @@ Admins also look after accounts:
 - Disable and enable accounts. Disabling logs the account out everywhere
   at once. Nobody can disable their own account this way, and an owner
   can be disabled only with `heimdall-server user disable`.
+- Suspend an account for a time, and end a suspension early.
 - Block public channel names, so nobody can create a channel with that
   name, however it is written. A channel that has the name already stays
   until it is deleted.
@@ -348,8 +352,12 @@ The [`[reports]`](configuration.md#reports) section sets these.
 
 The server records what the staff do with reports: reading one from
 the command line, saving its recordings, resolving, deleting and
-passing one on, and `user no-reports` and `user reports-ok`. Each
-entry says when, who, what, about whom, and for which report. Who is a
+passing one on, and `user no-reports` and `user reports-ok`. It also
+records what the staff do to accounts: warning, suspending and ending
+a suspension, keeping an account out of public channels and letting it
+back in, and disabling and enabling. Each entry says when, who, what,
+about whom, and for which report. A warning's entry ends with its
+text, and a suspension's with its end and its reason. Who is a
 staff member's address, or `operator` for the command line. Reading
 reports in the apps is not recorded.
 
@@ -446,6 +454,142 @@ ADDRESS` cuts one account on another server off, and
 `heimdall-server federation block DOMAIN` its whole server. See
 [which servers yours talks to](operating.md#which-servers-yours-talks-to).
 
+### Warnings, suspensions and public channels
+
+Staff have three ways to act on an account, short of disabling it: a
+warning, a suspension, and keeping the account out of public channels.
+None of them shows the staff anything the person said. The proposal
+calls the three warn, suspend and restrict, and the commands have those
+names.
+
+- A staff member acts on nobody at their own role or above, and not on
+  their own account. A moderator acts on accounts with no role, an admin
+  on moderators and accounts with no role. Someone refused is told, for
+  example, "Kim is one of the server's staff at your level or above. Ask
+  an owner."
+- An owner is acted on only from the command line: "Kim is a server
+  owner. Owners are acted on only from the server's command line." The
+  command line acts on any account.
+- Each action can name the report it answers, with `--report ID` on the
+  command line. The id is written in
+  [the record of what the staff did](#the-record-of-what-the-staff-did).
+  The report itself is not changed: resolve it as well. An id with no
+  report is refused: "There is no report ID."
+- Each action is recorded: who did it, to whom, and when.
+- Done from the apps, an action holds at once. Done from the command
+  line, it holds within 30 seconds on a running server.
+
+There is no appeal inside the apps. Someone who disagrees writes to you
+some other way, and a staff member ends the suspension or lets the
+account back in.
+
+#### Warnings
+
+A warning is text a staff member writes, at most 1,000 characters. A
+moderator can send one. The person's apps show and speak it once:
+"Warning from example.org's admins: TEXT". It reaches the person now if
+one of their apps is logged in, and at their next login otherwise.
+
+- The staff member writes the warning. It names no reporter. Do not
+  quote a report in it: the reporter chose to show those items to the
+  staff, not to the person reported.
+- A warning comes from your server, so it is not end-to-end encrypted.
+- The server keeps the text until one of the person's own apps has it,
+  then deletes it. The record of what the staff did keeps the text too,
+  for 730 days (`audit_days`).
+- An app that someone let in through OAuth is not given warnings.
+- Only an account on your server can be warned: "ADDRESS is on another
+  server. Only an account of example.org can be warned or suspended
+  here."
+- The warning does nothing else. The account keeps working as before.
+
+The command is `heimdall-server user warn NAME TEXT`. It answers "Warned
+Kim. They are told now if they are logged in, and at their next login
+otherwise."
+
+#### Suspensions
+
+A suspension keeps an account from logging in for a time, and ends by
+itself. An admin can suspend an account; a moderator cannot.
+
+- It lasts from one minute to five years. Anything else is refused: "A
+  suspension lasts from one minute to five years. Disable the account to
+  keep it out for good."
+- The account's connections end at once. Each of its apps is told until
+  when, and the reason if the staff member gave one, at most 500
+  characters. The apps say "Your account on example.org is suspended
+  until DATE. The admins said: REASON."
+- Until the time passes, every login is refused with the same message,
+  with a password, a saved login, a login link or the web pages. The
+  apps keep their saved login, so they connect again by themselves when
+  the suspension ends.
+- A suspended account is not in the directory: nobody can look it up,
+  send it a contact request or invite it. It gets no push
+  notifications. Its contacts, channels, keys and history are kept.
+- The reason is kept on the server until the suspension ends or is
+  ended, and in the record of what the staff did.
+- Suspending an account that is suspended already sets the new time and
+  reason.
+- Only an account on your server can be suspended. To keep an account
+  on another server away from yours, use
+  `heimdall-server federation block-account ADDRESS`.
+
+The commands:
+
+- `heimdall-server user suspend NAME --for TIME` suspends the account.
+  `TIME` is a length of time: `7d`, `12h`, `30m`, `"2 weeks"` or
+  `"1d 12h"`. A day is 24 hours and a week is seven days. Months and
+  years are refused, since their length depends on the date: write days
+  or weeks. `--reason TEXT` gives the reason the person is told. It
+  answers "Suspended Kim until 19 December 2026, 14:00 UTC. The
+  suspension ends by itself."
+- `heimdall-server user unsuspend NAME` ends the suspension early: "Kim
+  can log in again." For an account that is not suspended: "Kim is not
+  suspended."
+
+A suspension is not a disabled account. `user disable` has no end and
+gives no reason; see [account commands](#account-commands).
+
+#### Keeping an account out of public channels
+
+A moderator can keep an account out of public channels. The account
+opens no public channel and creates no channel. Its contacts, its
+group conversations and the invite-only channels it is in are not
+touched. It lasts until a staff member lets the account back in.
+
+- The account is put out of the public channels it has open, at once.
+  Its apps say "An admin of example.org keeps your account out of
+  public channels." The person is not told a reason. A reason given
+  with `--reason TEXT`, at most 500 characters, is for the record only.
+- Creating a channel is refused with the same message.
+- With federation on, your server also keeps the account out of public
+  channels that other servers host. It leaves such a channel for the
+  account as soon as the other server lets it in, and tells the app the
+  same message. The other server sees the account leave, and is not
+  told why.
+- With federation on, you can also keep an account of another server
+  out of the public channels your server hosts. Give its full address,
+  such as `sam@example.net`. Its apps say "An admin of example.org
+  keeps your account out of public channels there." It still opens
+  public channels on its own server and on others. Your server stores
+  the address until you let it back in.
+- A public channel is one with a name that anyone can open. Your server
+  knows a channel on another server is public from its signed rules. A
+  public channel on another server that has no staff has no rules to
+  show, so your server cannot tell it from a group conversation and
+  does not keep the account out of it.
+
+The commands:
+
+- `heimdall-server user restrict NAME` keeps the account out: "Kim is
+  kept out of public channels until you let them back in. Contacts and
+  invite-only channels are not touched." For an address on another
+  server: "sam@example.net is kept out of the public channels of
+  example.org until you let them back in."
+- `heimdall-server user unrestrict NAME` lets it back in: "Kim can open
+  public channels again.", or "sam@example.net can open the public
+  channels of example.org again."
+
 ## Account commands
 
 Every `heimdall-server user` command:
@@ -460,9 +604,13 @@ Every `heimdall-server user` command:
   out the account's browsers and devices. Accounts made before passwords
   were checked with OPAQUE need this once before they can log in with a
   password; logins kept on their devices go on working.
-- `user list`: lists the accounts, one a line, with its role and
-  "disabled" in brackets, such as "Kim (owner)". With none: "No accounts
-  yet. Add one with: heimdall-server user add NAME".
+- `user list`: lists the accounts, one a line, with what applies to it
+  in brackets: its role, "disabled", "suspended until 19 December 2026,
+  14:00 UTC" and "kept out of public channels", such as "Kim (owner)".
+  After them come the accounts of other servers that are kept out of
+  this server's public channels, such as "sam@example.net (on another
+  server, kept out of this server's public channels)". With none: "No
+  accounts yet. Add one with: heimdall-server user add NAME".
 - `user make-owner NAME`: makes the account an owner, and an admin.
 - `user remove-owner NAME`: takes away the owner role; the account stays
   an admin.
@@ -475,6 +623,17 @@ Every `heimdall-server user` command:
 - `user disable NAME`: stops the account logging in, without deleting it,
   and logs out its devices. This works on owners too.
 - `user enable NAME`: lets a disabled account log in again.
+- `user warn NAME TEXT [--report ID]`: sends the account a warning from
+  the server's admins; see [warnings](#warnings).
+- `user suspend NAME --for TIME [--reason TEXT] [--report ID]`: keeps
+  the account from logging in for a time; see
+  [suspensions](#suspensions).
+- `user unsuspend NAME`: ends a suspension early.
+- `user restrict NAME [--reason TEXT] [--report ID]`: keeps the account
+  out of public channels. `NAME` can be the full address of an account
+  on another server; see
+  [keeping an account out of public channels](#keeping-an-account-out-of-public-channels).
+- `user unrestrict NAME`: lets the account into public channels again.
 - `user delete NAME`: deletes the account, its keys, its saved data and
   its inbox. This cannot be undone.
 - `user second-factor-off NAME`: turns off the account's authenticator

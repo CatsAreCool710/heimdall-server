@@ -21,6 +21,7 @@ pub use heimdall_opaque::{MAX_PASSWORD_CHARS, MIN_PASSWORD_CHARS};
 
 mod accounts;
 mod across;
+mod actions;
 mod federation;
 mod messages;
 mod reports;
@@ -28,6 +29,7 @@ mod security;
 mod staff;
 pub use accounts::NewInvite;
 pub use across::{Waiting, hub_key};
+pub use actions::WaitingWarning;
 pub use federation::{RemoteAnswer, StoredKey, StoredPeer, StoredRemote, Traffic};
 pub use messages::{Kind, NewTurn, StoredTurn, Window};
 pub use reports::{
@@ -218,6 +220,13 @@ pub struct Account {
     /// password, logging out everywhere, being disabled). A login that
     /// read an older one is no longer valid.
     pub auth_generation: i64,
+    /// Suspended until this Unix time: it cannot log in before then. 0
+    /// if it is not.
+    pub suspended_until: i64,
+    /// What the staff said when they suspended it, for the person.
+    pub suspended_reason: String,
+    /// Kept out of public channels.
+    pub restricted: bool,
 }
 
 /// What the directory says of an account ([`Db::directory`]).
@@ -237,9 +246,15 @@ pub struct DirectoryEntry {
 pub const BLOCKED_NAME: &str = "That name cannot be used on this server.";
 
 /// The columns an `Account` is read from.
-const ACCOUNT_COLUMNS: &str = "id, username, disabled, admin, owner, moderator, auth_generation";
+const ACCOUNT_COLUMNS: &str = "id, username, disabled, admin, owner, moderator, auth_generation, suspended_until, suspended_reason, restricted";
 
 impl Account {
+    /// The time its suspension ends and what the staff said, if it is
+    /// suspended at `now`.
+    pub fn suspension(&self, now: i64) -> Option<(i64, &str)> {
+        (self.suspended_until > now).then_some((self.suspended_until, &*self.suspended_reason))
+    }
+
     /// Whether it is one of the server's admins or owners.
     pub fn is_admin(&self) -> bool {
         self.role >= Some(ServerRole::Admin)
@@ -402,6 +417,15 @@ async fn count_channel(
     Ok(Ok(()))
 }
 
+/// What a suspension's message ends with: what the staff said, if
+/// anything.
+fn reason_words(reason: &str) -> String {
+    match reason.trim() {
+        "" => String::new(),
+        reason => format!(". The admins said: {reason}"),
+    }
+}
+
 fn account_from(r: &sqlx::sqlite::SqliteRow) -> Account {
     Account {
         id: r.get("id"),
@@ -409,6 +433,9 @@ fn account_from(r: &sqlx::sqlite::SqliteRow) -> Account {
         disabled: r.get::<i64, _>("disabled") != 0,
         role: role_from(r),
         auth_generation: r.get("auth_generation"),
+        suspended_until: r.get("suspended_until"),
+        suspended_reason: r.get("suspended_reason"),
+        restricted: r.get::<i64, _>("restricted") != 0,
     }
 }
 
@@ -427,6 +454,9 @@ pub enum AuthError {
     BadCredentials,
     #[error("this account is disabled")]
     Disabled,
+    /// Suspended until a Unix time, with what the staff said.
+    #[error("this account is suspended until {}{}", crate::clock::utc_words(*.0), reason_words(.1))]
+    Suspended(i64, String),
     #[error("this account is waiting for an admin to approve it")]
     Pending,
     #[error("The username {0} is taken.")]
@@ -749,6 +779,9 @@ impl Db {
                 disabled: false,
                 role: admin.then_some(ServerRole::Admin),
                 auth_generation: 0,
+                suspended_until: 0,
+                suspended_reason: String::new(),
+                restricted: false,
             }),
             Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
                 Err(AuthError::Taken(username))
@@ -801,6 +834,9 @@ impl Db {
         match found {
             Some(f) if ok && f.pending => Err(AuthError::Pending),
             Some(f) if ok && f.account.disabled => Err(AuthError::Disabled),
+            Some(f) if ok && f.account.suspension(crate::history::now()).is_some() => Err(
+                AuthError::Suspended(f.account.suspended_until, f.account.suspended_reason),
+            ),
             Some(f) if ok => Ok(f.account),
             _ => Err(AuthError::BadCredentials),
         }
@@ -1000,7 +1036,7 @@ impl Db {
     /// Active accounts, as admins see them: names and standing only.
     pub async fn account_list(&self) -> anyhow::Result<Vec<heimdall_proto::AccountInfo>> {
         let rows = sqlx::query(
-            "SELECT username, admin, owner, moderator, disabled, bot FROM users WHERE pending = 0 ORDER BY username",
+            "SELECT username, admin, owner, moderator, disabled, bot, suspended_until, restricted FROM users WHERE pending = 0 ORDER BY username",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -1011,6 +1047,9 @@ impl Db {
                 role: role_from(&r),
                 disabled: r.get("disabled"),
                 bot: r.get("bot"),
+                suspended_until: Some(r.get::<i64, _>("suspended_until"))
+                    .filter(|until| *until > crate::history::now()),
+                restricted: r.get("restricted"),
             })
             .collect())
     }
@@ -1156,7 +1195,7 @@ impl Db {
         let rows = sqlx::query(
             "SELECT p.token_id, p.endpoint, p.p256dh, p.auth FROM push_subscriptions p
                JOIN tokens t ON t.id = p.token_id JOIN users u ON u.id = t.user_id
-              WHERE u.id = ? AND u.disabled = 0 AND t.expires_at > unixepoch()",
+              WHERE u.id = ? AND u.disabled = 0 AND u.suspended_until <= unixepoch() AND t.expires_at > unixepoch()",
         )
         .bind(user_id)
         .fetch_all(&self.pool)
@@ -1749,9 +1788,9 @@ impl Db {
 
     /// The directory: an account in use, by name, with its published keys,
     /// its devices' certificates and its own signed list of its devices.
-    /// `None` for no such account, or one disabled or waiting.
+    /// `None` for no such account, or one disabled, suspended or waiting.
     pub async fn directory(&self, name: &str) -> anyhow::Result<Option<DirectoryEntry>> {
-        let row = sqlx::query("SELECT id, username, identity, device_list, profile, bot FROM users WHERE name_key = ? AND disabled = 0 AND pending = 0")
+        let row = sqlx::query("SELECT id, username, identity, device_list, profile, bot FROM users WHERE name_key = ? AND disabled = 0 AND suspended_until <= unixepoch() AND pending = 0")
             .bind(heimdall_proto::user_key(name))
             .fetch_optional(&self.pool)
             .await?;
@@ -1869,7 +1908,7 @@ impl Db {
     /// go to.
     pub async fn inbox_owner(&self, name: &str) -> anyhow::Result<Option<i64>> {
         Ok(sqlx::query_scalar(
-            "SELECT id FROM users WHERE name_key = ? AND disabled = 0 AND pending = 0",
+            "SELECT id FROM users WHERE name_key = ? AND disabled = 0 AND suspended_until <= unixepoch() AND pending = 0",
         )
         .bind(heimdall_proto::user_key(name))
         .fetch_optional(&self.pool)

@@ -267,6 +267,9 @@ impl AppState {
         if found.account.disabled {
             return Err(AuthError::Disabled);
         }
+        if let Some((until, reason)) = found.account.suspension(crate::history::now()) {
+            return Err(AuthError::Suspended(until, reason.to_string()));
+        }
         // Begun with the password from before a change, or before the
         // account was logged out everywhere: start again.
         if self.ended_since(&found.account).await? {
@@ -538,8 +541,13 @@ async fn refuse(tx: &OutTx, e: AuthError) {
     }
     send(
         tx,
-        ServerMessage::Error {
-            message: e.to_string(),
+        match e {
+            // With the time as a number, so the app says it in the
+            // person's own time.
+            AuthError::Suspended(until, reason) => ServerMessage::Suspended { until, reason },
+            e => ServerMessage::Error {
+                message: e.to_string(),
+            },
         },
     );
 }

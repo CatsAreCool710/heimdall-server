@@ -98,6 +98,10 @@ struct Following {
     /// room is filed under here: not pushed to while it has the room
     /// open.
     watching: HashMap<RoomConnId, HashMap<String, String>>,
+    /// The open rooms that are public channels, by the name each is
+    /// filed under here: an account this server's staff keep out of
+    /// public channels is put out of them.
+    public: HashSet<String>,
 }
 
 /// A device's talk turn in a room another server hosts.
@@ -180,6 +184,7 @@ impl Following {
             conns.remove(&conn);
             if conns.is_empty() {
                 self.rooms.remove(&key);
+                self.public.remove(&key);
             }
         }
         if self.talking.get(&conn).is_some_and(|t| t.key == key) {
@@ -311,6 +316,7 @@ fn event_room(event: &RoomEvent) -> Result<Option<&str>, ()> {
         | E::ChannelChanged { room, .. }
         | E::RulesOutdated { room, .. }
         | E::Banned { room }
+        | E::Restricted { room, .. }
         | E::Kicked { room }
         | E::Joined { room, .. }
         | E::Left { room, .. }
@@ -1291,6 +1297,40 @@ async fn pass_event(
                         .send(conn, &RoomEvent::Banned { room: room.clone() });
                     continue;
                 }
+                // A public channel, for an account this server's staff
+                // keep out of public channels: it is not let in, here
+                // or anywhere. A channel whose rules say it is
+                // invite-only is not public; one without staff cannot
+                // be told from a conversation, and is let through.
+                let public = channel
+                    .as_ref()
+                    .is_some_and(|c| !rooms::server_rules(c, &room).is_some_and(|r| r.private));
+                let user_id = state.rooms.lock().user_of(conn);
+                if public && user_id.is_some_and(|id| id > 0) && {
+                    let id = user_id.unwrap_or_default();
+                    db.is_restricted(id).await?
+                } {
+                    let following = follow.state.lock();
+                    if let Some(link) = following.links.get(hub) {
+                        link.send(&LinkFrame::Request {
+                            conn,
+                            request: RoomRequest::Leave { room: room.clone() },
+                        });
+                        link.went_idle();
+                    }
+                    drop(following);
+                    state.rooms.lock().send(
+                        conn,
+                        &RoomEvent::Restricted {
+                            room: room.clone(),
+                            server: state.config.domain.clone(),
+                        },
+                    );
+                    continue;
+                }
+                if public {
+                    follow.state.lock().public.insert(key.clone());
+                }
                 db.opened_hub_room(&room, hub, now()).await?;
                 // No more is kept here than the hub keeps, and no more
                 // than this server's own settings say.
@@ -1362,11 +1402,22 @@ async fn pass_event(
             }
         }
         mut event => {
+            // A hub speaks for its own staff only: whatever it wrote,
+            // the device is told it was that server's.
+            if let RoomEvent::Restricted { server, .. } = &mut event {
+                *server = hub.to_string();
+            }
             let out = matches!(
                 event,
-                RoomEvent::Banned { .. } | RoomEvent::Kicked { .. } | RoomEvent::Closed { .. }
+                RoomEvent::Banned { .. }
+                    | RoomEvent::Restricted { .. }
+                    | RoomEvent::Kicked { .. }
+                    | RoomEvent::Closed { .. }
             );
-            let banned = matches!(event, RoomEvent::Banned { .. });
+            let banned = matches!(
+                event,
+                RoomEvent::Banned { .. } | RoomEvent::Restricted { .. }
+            );
             // New rules for a channel: this server puts out those of its
             // own people they ban, whatever the hub does.
             let rules = match &event {
@@ -1476,6 +1527,59 @@ async fn pass_event(
                 db.unwatch(&key, &watch).await?;
             }
         }
+    }
+    Ok(())
+}
+
+/// Puts this server's accounts `local`, which its staff keep out of
+/// public channels, out of the public channels they have open at other
+/// servers: each is left at its hub, and the device told.
+pub(crate) async fn put_out_restricted(
+    state: &AppState,
+    federation: &Arc<Federation>,
+    local: &[i64],
+) -> anyhow::Result<()> {
+    let conns = state.rooms.lock().conns_of_users(local);
+    let mut unwatch: Vec<(String, String)> = Vec::new();
+    let mut told: Vec<(RoomConnId, String)> = Vec::new();
+    {
+        let mut following = federation.follow.state.lock();
+        for conn in conns {
+            let open: Vec<(String, Arc<str>)> = following
+                .opens
+                .get(&conn)
+                .map(|opens| opens.iter().map(|(r, h)| (r.clone(), h.clone())).collect())
+                .unwrap_or_default();
+            for (room, hub) in open {
+                let key = hub_key(&room, &hub);
+                if !following.public.contains(&key) {
+                    continue;
+                }
+                if let Some(watch) = following.watching.get(&conn).and_then(|w| w.get(&key)) {
+                    unwatch.push((key, watch.clone()));
+                }
+                if let Some(link) = following.links.get(&hub) {
+                    link.send(&LinkFrame::Request {
+                        conn,
+                        request: RoomRequest::Leave { room: room.clone() },
+                    });
+                }
+                following.drop_open(conn, &room, &hub);
+                told.push((conn, room));
+            }
+        }
+    }
+    for (conn, room) in told {
+        state.rooms.lock().send(
+            conn,
+            &RoomEvent::Restricted {
+                room,
+                server: state.config.domain.clone(),
+            },
+        );
+    }
+    for (key, watch) in unwatch {
+        state.db.unwatch(&key, &watch).await?;
     }
     Ok(())
 }

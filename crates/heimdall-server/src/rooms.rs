@@ -133,6 +133,16 @@ struct RoomConn {
     hidden: bool,
 }
 
+/// Whether a connection is of an account kept out of public channels:
+/// one of this server's by id, or one of another server's by address.
+fn restricted(conn: &RoomConn, local: &[i64], remote: &[String]) -> bool {
+    if conn.user_id > 0 {
+        local.contains(&conn.user_id)
+    } else {
+        remote.contains(&conn.account.to_lowercase())
+    }
+}
+
 #[derive(Default)]
 struct LiveRoom {
     next_sub: u32,
@@ -476,6 +486,12 @@ impl Rooms {
     }
 
     /// Whose a connection is, as [`heimdall_proto::address_key`] gives it.
+    /// The id of the account a connection is of: negative for an
+    /// account of another server.
+    pub fn user_of(&self, conn: RoomConnId) -> Option<i64> {
+        self.conns.get(&conn).map(|c| c.user_id)
+    }
+
     pub fn account(&self, conn: RoomConnId) -> String {
         self.conns
             .get(&conn)
@@ -758,6 +774,65 @@ impl Rooms {
     /// How many connections have the room open, not counting hidden ones.
     pub fn online(&self, room: &str) -> u32 {
         self.shown_subs(room, None).len() as u32
+    }
+
+    /// The rooms that connections of the accounts kept out of public
+    /// channels have open here: this server's accounts by id (`local`),
+    /// other servers' by address in lower case (`remote`).
+    pub fn open_rooms_of(&self, local: &[i64], remote: &[String]) -> Vec<String> {
+        let mut rooms: Vec<String> = self
+            .conns
+            .values()
+            .filter(|c| restricted(c, local, remote))
+            .flat_map(|c| c.rooms.keys().cloned())
+            .collect();
+        rooms.sort_unstable();
+        rooms.dedup();
+        rooms
+    }
+
+    /// The connections of this server's accounts `users`.
+    pub fn conns_of_users(&self, users: &[i64]) -> Vec<RoomConnId> {
+        self.conns
+            .iter()
+            .filter(|(_, c)| c.user_id > 0 && users.contains(&c.user_id))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Puts the connections of the accounts kept out of public channels
+    /// out of `room`, a public channel, telling each with `event`.
+    /// Returns the push watches they listened with, to be deleted.
+    #[must_use]
+    pub fn put_out_restricted(
+        &mut self,
+        room: &str,
+        local: &[i64],
+        remote: &[String],
+        event: &RoomEvent,
+    ) -> Vec<String> {
+        let Some(live) = self.rooms.get(room) else {
+            return Vec::new();
+        };
+        let out: Vec<RoomConnId> = live
+            .subs
+            .values()
+            .copied()
+            .filter(|c| {
+                self.conns
+                    .get(c)
+                    .is_some_and(|c| restricted(c, local, remote))
+            })
+            .collect();
+        let watches = out
+            .iter()
+            .filter_map(|c| live.watching.get(c).cloned())
+            .collect();
+        for conn in out {
+            self.leave(conn, room);
+            self.send(conn, event);
+        }
+        watches
     }
 
     /// Puts every connection of account `user_id` out of `room`, telling
@@ -1496,6 +1571,13 @@ async fn handle_inner(
             roster,
             rules,
         } => {
+            if db.is_restricted(user_id).await? {
+                return Ok(send(RoomEvent::Error {
+                    room: None,
+                    request: None,
+                    message: crate::actions::restricted_words(&state.config.domain),
+                }));
+            }
             let query = name.clone();
             let name = match state.config.local_name(&name) {
                 Ok(name) => name,
@@ -1900,6 +1982,27 @@ async fn handle_inner(
                     return Ok(send(refuse(
                         "Server staff have blocked you from this channel.",
                     )));
+                }
+                // An account the staff keep out of public channels: its
+                // own, for one of this server's; this server's public
+                // channels, for one of another's.
+                let public = found.as_ref().is_some_and(|(name, _)| name.is_some());
+                if public {
+                    let kept_out = if user_id > 0 {
+                        db.is_restricted(user_id).await?
+                    } else {
+                        let account = state.rooms.lock().account(conn);
+                        db.is_restricted_remote(&account).await?
+                    };
+                    if kept_out {
+                        if let Some(watch) = &watch {
+                            db.unwatch(&room, watch).await?;
+                        }
+                        return Ok(send(RoomEvent::Restricted {
+                            room,
+                            server: state.config.domain.clone(),
+                        }));
+                    }
                 }
                 // The operator's own list of servers, for people on
                 // other servers.

@@ -268,6 +268,51 @@ enum UserCommand {
     Enable { name: String },
     /// Delete an account, its keys, vault and inbox.
     Delete { name: String },
+    /// Send an account a warning from the server's admins. The person
+    /// is told once: now if they are logged in, at their next login
+    /// otherwise. Write the warning yourself: it names no reporter, and
+    /// should not quote a report.
+    Warn {
+        name: String,
+        /// What the person is told, at most 1,000 characters.
+        text: String,
+        /// The id of the report this answers, for the record.
+        #[arg(long)]
+        report: Option<String>,
+    },
+    /// Keep an account from logging in for a time. It ends by itself.
+    /// The person is told until when, and the reason if you give one.
+    Suspend {
+        name: String,
+        /// How long: 7d, 12h, 30m, "2 weeks" (from one minute to five
+        /// years).
+        #[arg(long = "for", value_name = "TIME")]
+        time: String,
+        /// What the person is told, at most 500 characters.
+        #[arg(long)]
+        reason: Option<String>,
+        /// The id of the report this answers, for the record.
+        #[arg(long)]
+        report: Option<String>,
+    },
+    /// End an account's suspension early.
+    Unsuspend { name: String },
+    /// Keep an account out of public channels: it opens none and
+    /// creates none. Contacts and invite-only channels are not touched.
+    /// With a full address on another server, such as
+    /// kim@example.net, keep that account out of this server's public
+    /// channels.
+    Restrict {
+        name: String,
+        /// Why, for the record. The person is not told the reason.
+        #[arg(long)]
+        reason: Option<String>,
+        /// The id of the report this answers, for the record.
+        #[arg(long)]
+        report: Option<String>,
+    },
+    /// Let an account into public channels again.
+    Unrestrict { name: String },
     /// Stop taking reports from an account, for someone who files
     /// false ones. Their reports are refused, and they are told so.
     NoReports { name: String },
@@ -599,6 +644,25 @@ fn wait_seconds(text: &str) -> anyhow::Result<u32> {
     };
     u32::try_from(duration.as_secs())
         .map_err(|_| anyhow::anyhow!("{text:?} is not a wait: try 5m, 1h30m or 90s"))
+}
+
+/// Reads how long a suspension lasts: 7d, 12h, 30m, "2 weeks" (jiff's
+/// friendly format). A day is 24 hours and a week seven days; months
+/// and years are not taken, since their length depends on the date.
+fn suspend_seconds(text: &str) -> anyhow::Result<u64> {
+    let text = text.trim();
+    let not = || anyhow::anyhow!("{text:?} is not a length of time: try 7d, 12h or 30m");
+    let span: jiff::Span = text.parse().map_err(|_| not())?;
+    let seconds = span
+        .total((
+            jiff::Unit::Second,
+            jiff::SpanRelativeTo::days_are_24_hours(),
+        ))
+        .map_err(|_| not())?;
+    if !(1.0..=1e12).contains(&seconds) {
+        return Err(not());
+    }
+    Ok(seconds as u64)
 }
 
 /// The server and the commands that touch the database run as the server's
@@ -1011,15 +1075,94 @@ async fn user_command(cmd: UserCommand, db: &Db, domain: &str) -> anyhow::Result
                 .with_context(|| format!("No account named {name}."))?;
             db.set_disabled(&name, true).await?;
             db.revoke_all_tokens(account.id).await?;
+            db.audit(
+                heimdall_server::reports::OPERATOR,
+                heimdall_server::actions::did::DISABLED,
+                &format!("{}@{domain}", account.username),
+                None,
+                "",
+            )
+            .await?;
             println!(
                 "Disabled {name} and logged out their devices. If the server is running, connections already open end within 30 seconds."
             );
         }
         UserCommand::Enable { name } => {
-            if !db.set_disabled(&name, false).await? {
-                bail!("No account named {name}.");
-            }
+            let account = db
+                .find_user(&name)
+                .await?
+                .with_context(|| format!("No account named {name}."))?;
+            db.set_disabled(&name, false).await?;
+            db.audit(
+                heimdall_server::reports::OPERATOR,
+                heimdall_server::actions::did::ENABLED,
+                &format!("{}@{domain}", account.username),
+                None,
+                "",
+            )
+            .await?;
             println!("Enabled {name}.");
+        }
+        UserCommand::Warn { name, text, report } => {
+            let by = heimdall_server::actions::By::operator(domain);
+            let done = heimdall_server::actions::warn(db, by, &name, &text, report.as_deref())
+                .await?
+                .map_err(anyhow::Error::msg)?;
+            println!("{done} A running server gives it to them within 30 seconds.");
+        }
+        UserCommand::Suspend {
+            name,
+            time,
+            reason,
+            report,
+        } => {
+            let by = heimdall_server::actions::By::operator(domain);
+            let done = heimdall_server::actions::suspend(
+                db,
+                by,
+                &name,
+                suspend_seconds(&time)?,
+                reason.as_deref().unwrap_or_default(),
+                report.as_deref(),
+            )
+            .await?
+            .map_err(anyhow::Error::msg)?;
+            println!(
+                "{done} If the server is running, connections already open end within 30 seconds. Lift it early with: heimdall-server user unsuspend {name}"
+            );
+        }
+        UserCommand::Unsuspend { name } => {
+            let by = heimdall_server::actions::By::operator(domain);
+            let done = heimdall_server::actions::unsuspend(db, by, &name)
+                .await?
+                .map_err(anyhow::Error::msg)?;
+            println!("{done}");
+        }
+        UserCommand::Restrict {
+            name,
+            reason,
+            report,
+        } => {
+            let by = heimdall_server::actions::By::operator(domain);
+            let done = heimdall_server::actions::restrict(
+                db,
+                by,
+                &name,
+                reason.as_deref().unwrap_or_default(),
+                report.as_deref(),
+            )
+            .await?
+            .map_err(anyhow::Error::msg)?;
+            println!(
+                "{done} If the server is running, they are put out of the public channels they have open within 30 seconds."
+            );
+        }
+        UserCommand::Unrestrict { name } => {
+            let by = heimdall_server::actions::By::operator(domain);
+            let done = heimdall_server::actions::unrestrict(db, by, &name)
+                .await?
+                .map_err(anyhow::Error::msg)?;
+            println!("{done}");
         }
         UserCommand::NoReports { name } => {
             let account = db
@@ -1145,16 +1288,30 @@ async fn user_command(cmd: UserCommand, db: &Db, domain: &str) -> anyhow::Result
             for u in users {
                 let mut notes = Vec::new();
                 if let Some(role) = u.role {
-                    notes.push(role.name());
+                    notes.push(role.name().to_string());
                 }
                 if u.disabled {
-                    notes.push("disabled");
+                    notes.push("disabled".to_string());
+                }
+                if let Some((until, _)) = u.suspension(heimdall_server::history::now()) {
+                    notes.push(format!(
+                        "suspended until {}",
+                        heimdall_server::clock::utc_words(until)
+                    ));
+                }
+                if u.restricted {
+                    notes.push("kept out of public channels".to_string());
                 }
                 if notes.is_empty() {
                     println!("{}", u.username);
                 } else {
                     println!("{} ({})", u.username, notes.join(", "));
                 }
+            }
+            for address in db.restricted_remote().await? {
+                println!(
+                    "{address} (on another server, kept out of this server's public channels)"
+                );
             }
         }
     }
@@ -1462,6 +1619,20 @@ fn web_logins(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suspensions_are_read_as_lengths_of_time() {
+        assert_eq!(suspend_seconds("7d").unwrap(), 7 * 86_400);
+        assert_eq!(suspend_seconds("12h").unwrap(), 12 * 3600);
+        assert_eq!(suspend_seconds(" 30m ").unwrap(), 1800);
+        assert_eq!(suspend_seconds("2 weeks").unwrap(), 14 * 86_400);
+        assert_eq!(suspend_seconds("1d 12h").unwrap(), 36 * 3600);
+        // Not a length of time, nothing, a negative one, and months and
+        // years, whose length depends on the date.
+        for bad in ["", "soon", "7", "-1d", "0s", "1 month", "2y"] {
+            assert!(suspend_seconds(bad).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn reads_how_long_until_a_restart() {

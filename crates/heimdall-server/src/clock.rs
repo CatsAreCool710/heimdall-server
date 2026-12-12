@@ -36,6 +36,16 @@ struct Look {
 
 static LAST: Mutex<Option<Look>> = Mutex::new(None);
 
+/// A time as the server's own output words it, in UTC: "17 December
+/// 2026, 14:00 UTC". The apps say times in the person's own time; the
+/// server does not know it.
+pub fn utc_words(at: i64) -> String {
+    match chrono::DateTime::from_timestamp(at, 0) {
+        Some(time) => time.format("%-d %B %Y, %H:%M UTC").to_string(),
+        None => "a time too far off to write".into(),
+    }
+}
+
 /// The setting the last trusted wall clock time is kept under.
 const LAST_TRUSTED: &str = "clock_last_trusted";
 

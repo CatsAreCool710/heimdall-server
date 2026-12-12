@@ -88,6 +88,10 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
             .map_err(internal)?
             .ok_or_else(|| format!("No account named {name}."))
     };
+    let by = || crate::actions::By {
+        actor: Some(actor),
+        domain: &state.config.domain,
+    };
     let channel = |room: String| async move {
         match db.channel_by_room(&room).await.map_err(internal)? {
             Some(_) => Ok(room),
@@ -197,6 +201,43 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
                 .await
                 .map_err(internal)??
         }
+        AdminRequest::Warn { name, text, report } => {
+            let done = crate::actions::warn(db, by(), &name, &text, report.as_deref())
+                .await
+                .map_err(internal)??;
+            crate::actions::tell_warnings(state).await;
+            done
+        }
+        AdminRequest::Suspend {
+            name,
+            seconds,
+            reason,
+            report,
+        } => {
+            let done =
+                crate::actions::suspend(db, by(), &name, seconds, &reason, report.as_deref())
+                    .await
+                    .map_err(internal)??;
+            crate::actions::enforce(state).await.map_err(internal)?;
+            done
+        }
+        AdminRequest::Unsuspend { name } => crate::actions::unsuspend(db, by(), &name)
+            .await
+            .map_err(internal)??,
+        AdminRequest::Restrict {
+            name,
+            reason,
+            report,
+        } => {
+            let done = crate::actions::restrict(db, by(), &name, &reason, report.as_deref())
+                .await
+                .map_err(internal)??;
+            crate::actions::enforce(state).await.map_err(internal)?;
+            done
+        }
+        AdminRequest::Unrestrict { name } => crate::actions::unrestrict(db, by(), &name)
+            .await
+            .map_err(internal)??,
         AdminRequest::Approve { name } => {
             if !db.approve_signup(&name).await.map_err(internal)? {
                 return Err(format!("No sign-up request from {name}."));
@@ -247,6 +288,11 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
                 .await
                 .map_err(internal)?;
             db.revoke_all_tokens(account.id).await.map_err(internal)?;
+            let by = format!("{}@{}", actor.username, state.config.domain);
+            let about = format!("{}@{}", account.username, state.config.domain);
+            db.audit(&by, crate::actions::did::DISABLED, &about, None, "")
+                .await
+                .map_err(internal)?;
             // Its devices are logged out, and vanish from the directory,
             // so the others in its conversations take them out.
             state
@@ -262,6 +308,11 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
                 .map_err(internal)?
                 .ok_or_else(|| format!("No account named {name}."))?;
             db.set_disabled(&account.username, false)
+                .await
+                .map_err(internal)?;
+            let by = format!("{}@{}", actor.username, state.config.domain);
+            let about = format!("{}@{}", account.username, state.config.domain);
+            db.audit(&by, crate::actions::did::ENABLED, &about, None, "")
                 .await
                 .map_err(internal)?;
             format!("Enabled {}.", account.username)

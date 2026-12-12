@@ -8,6 +8,7 @@
 //! `docs/privacy.md`.
 
 pub mod accounts;
+pub mod actions;
 mod admin;
 mod auth;
 pub mod clock;
@@ -601,7 +602,8 @@ async fn check_sessions(state: &AppState) -> anyhow::Result<()> {
     if new_admins {
         admin::broadcast_state(state).await;
     }
-    Ok(())
+    // Suspensions, restrictions and warnings from the command line.
+    actions::enforce(state).await
 }
 
 /// Discovery document. Clients fetch
@@ -1562,7 +1564,7 @@ async fn handle_inner(
         },
         ClientMessage::Report { report } => {
             match reports::make(state, user_id, name, report).await? {
-                Ok(id) => send(ServerMessage::ReportSent { id }),
+                Ok(id) => send(ServerMessage::ReportSent { id, added_to: None }),
                 Err(message) => send(error(&message)),
             }
         }
@@ -1917,6 +1919,16 @@ async fn login(
                         );
                         return None;
                     }
+                    Some((found, _, _)) if found.account.suspension(history::now()).is_some() => {
+                        let _ = tx.send(Outbound::Text(
+                            ServerMessage::Suspended {
+                                until: found.account.suspended_until,
+                                reason: found.account.suspended_reason.clone(),
+                            }
+                            .to_json(),
+                        ));
+                        return None;
+                    }
                     Some((found, device, is_device)) => {
                         scopes = found.scopes.clone();
                         first_party = !found.app;
@@ -2048,8 +2060,11 @@ async fn login(
     // Welcome with its new token, until this has passed.
     let still_valid = async {
         let current = state.db.account_by_id(account.id).await?;
-        let active =
-            current.is_some_and(|a| !a.disabled && a.auth_generation == account.auth_generation);
+        let active = current.is_some_and(|a| {
+            !a.disabled
+                && a.auth_generation == account.auth_generation
+                && a.suspension(history::now()).is_none()
+        });
         let token = match device_token {
             Some(id) => state.db.token_alive(id).await?,
             None => true,
@@ -2059,7 +2074,7 @@ async fn login(
     let refused = match still_valid.await {
         Ok(true) => None,
         Ok(false) => Some(
-            "You were logged out while logging in: the login was revoked or the account disabled.",
+            "You were logged out while logging in: the login was revoked, or the account disabled or suspended.",
         ),
         Err(e) => {
             tracing::error!("checking a login again: {e:#}");
@@ -2116,6 +2131,14 @@ async fn login(
     } else {
         Vec::new()
     };
+    // Warnings from the staff that wait for it, likewise.
+    let warned = if first_party {
+        let (ids, told) = actions::at_login(state, account.id).await;
+        welcome.extend(told);
+        ids
+    } else {
+        Vec::new()
+    };
     if !inbox.is_empty() {
         welcome.push(ServerMessage::Inbox { items: inbox });
     }
@@ -2144,6 +2167,11 @@ async fn login(
     for id in &reviewed {
         if let Err(e) = state.db.report_told(id).await {
             tracing::error!("noting a reporter was told: {e:#}");
+        }
+    }
+    for id in warned {
+        if let Err(e) = state.db.warning_told(id).await {
+            tracing::error!("noting a warning was given: {e:#}");
         }
     }
 

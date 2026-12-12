@@ -57,6 +57,17 @@ intends, not as a guarantee.
   they chose that, names nobody else but the reported person, and
   names the conversation only to the server that hosts it. The other
   server learns which server passed it on.
+- **Warnings, suspensions and accounts kept out of public channels**:
+  what the staff write and decide, never anything a person said. A
+  warning's text is kept until one of the person's own apps has it. A
+  suspension's end and reason are kept until it ends. The server keeps
+  which of its accounts are kept out of public channels, and the
+  addresses of other servers' accounts that are kept out of its own
+  public channels. The record of what the staff did keeps each action,
+  with the warning's text and the reasons, for 730 days. Warnings and
+  suspension reasons come from your server, so they are not end-to-end
+  encrypted. With federation on, another server learns only that the
+  account left a channel, or that it was refused: never the reason.
 - **Stored history**: when each stored text or voice message was sent and
   how big it is, for as long as it is kept, but not who sent it or what it
   says.

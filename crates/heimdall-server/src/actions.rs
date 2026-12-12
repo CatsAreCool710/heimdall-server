@@ -1,0 +1,500 @@
+//! What the server's staff do to accounts, short of disabling them: a
+//! warning, a suspension that ends by itself, and keeping an account
+//! out of public channels.
+//!
+//! Staff act on accounts, never on what was said: nothing here reads a
+//! conversation, and nothing here is told to anyone but the account
+//! itself. A warning and a suspension's reason are written by the staff
+//! member; they name no reporter and hold nothing of a report unless the
+//! staff member typed it.
+//!
+//! Each action is carried out on the database, so the command line does
+//! the same as the apps and the web page, whether or not the server
+//! runs. The running server then makes it so for those logged in
+//! ([`enforce`]): it also does that every minute or so, for what the
+//! command line did meanwhile. Every action is noted in the record of
+//! staff actions ([`crate::db::Db::audit`]).
+
+use heimdall_proto::{
+    MAX_REASON_CHARS, MAX_SUSPEND_SECONDS, MAX_WARNING_CHARS, MIN_SUSPEND_SECONDS, RoomEvent,
+    ServerMessage, ServerRole, split_address,
+};
+
+use crate::AppState;
+use crate::db::{Account, Db};
+use crate::history::now;
+
+/// What staff did to an account, as the record of staff actions words
+/// it: "sam@example.org warned kim@example.org".
+pub mod did {
+    pub const WARNED: &str = "warned";
+    pub const SUSPENDED: &str = "suspended";
+    pub const UNSUSPENDED: &str = "lifted the suspension of";
+    pub const RESTRICTED: &str = "closed public channels to";
+    pub const UNRESTRICTED: &str = "opened public channels to";
+    pub const DISABLED: &str = "disabled";
+    pub const ENABLED: &str = "enabled";
+}
+
+/// What an account kept out of public channels is told when it tries to
+/// make one.
+pub fn restricted_words(domain: &str) -> String {
+    format!("An admin of {domain} keeps your account out of public channels.")
+}
+
+/// Who asks: a staff member, or the operator at the command line.
+#[derive(Clone, Copy)]
+pub struct By<'a> {
+    /// The staff member's account. `None` for the command line, which
+    /// may act on anyone.
+    pub actor: Option<&'a Account>,
+    /// This server's domain.
+    pub domain: &'a str,
+}
+
+impl By<'_> {
+    /// The command line, on the server `domain`.
+    pub fn operator(domain: &str) -> By<'_> {
+        By {
+            actor: None,
+            domain,
+        }
+    }
+
+    /// How the record of staff actions names who asks.
+    fn name(&self) -> String {
+        match self.actor {
+            Some(actor) => format!("{}@{}", actor.username, self.domain),
+            None => crate::reports::OPERATOR.into(),
+        }
+    }
+
+    /// Whether who asks may do `what` to `account`, or why not. A staff
+    /// member acts on nobody at their own level or above, and not on
+    /// themself; owners are acted on only from the command line.
+    fn may(&self, account: &Account, what: &str) -> Result<(), String> {
+        let Some(actor) = self.actor else {
+            return Ok(());
+        };
+        if actor.id == account.id {
+            return Err(format!("You cannot {what} your own account."));
+        }
+        if account.role == Some(ServerRole::Owner) {
+            return Err(format!(
+                "{} is a server owner. Owners are acted on only from the server's command line.",
+                account.username
+            ));
+        }
+        if account.role >= actor.role {
+            return Err(format!(
+                "{} is one of the server's staff at your level or above. Ask an owner.",
+                account.username
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// What staff wrote, trimmed and checked: at most `most` characters, and
+/// no control characters but line breaks.
+fn written(text: &str, most: usize, what: &str) -> Result<String, String> {
+    let text = text.trim();
+    if text.chars().count() > most {
+        return Err(format!("{what} is too long: at most {most} characters."));
+    }
+    if text.chars().any(|c| c.is_control() && c != '\n') {
+        return Err(format!("{what} cannot hold control characters."));
+    }
+    Ok(text.to_string())
+}
+
+/// The account of this server that `name` names: a name, or a full
+/// address on this server.
+async fn local(db: &Db, by: By<'_>, name: &str) -> anyhow::Result<Result<Account, String>> {
+    let (local, domain) = split_address(name.trim());
+    if domain.is_some_and(|d| !d.eq_ignore_ascii_case(by.domain)) {
+        return Ok(Err(format!(
+            "{} is on another server. Only an account of {} can be warned or suspended here.",
+            name.trim(),
+            by.domain
+        )));
+    }
+    Ok(db
+        .find_user(local)
+        .await?
+        .ok_or_else(|| format!("No account named {local}.")))
+}
+
+/// The report an action answers, checked: its id, if there is such a
+/// report.
+async fn answered(db: &Db, report: Option<&str>) -> anyhow::Result<Result<Option<String>, String>> {
+    let Some(id) = report.map(str::trim).filter(|id| !id.is_empty()) else {
+        return Ok(Ok(None));
+    };
+    Ok(match db.report(id).await? {
+        Some(_) => Ok(Some(id.to_string())),
+        None => Err(format!("There is no report {id}.")),
+    })
+}
+
+/// Sends an account a warning from the server's admins. It waits in the
+/// database until one of the person's own apps has it.
+pub async fn warn(
+    db: &Db,
+    by: By<'_>,
+    name: &str,
+    text: &str,
+    report: Option<&str>,
+) -> anyhow::Result<Result<String, String>> {
+    let text = match written(text, MAX_WARNING_CHARS, "The warning") {
+        Ok(text) if text.is_empty() => return Ok(Err("A warning needs some text.".into())),
+        Ok(text) => text,
+        Err(problem) => return Ok(Err(problem)),
+    };
+    let account = match local(db, by, name).await? {
+        Ok(account) => account,
+        Err(problem) => return Ok(Err(problem)),
+    };
+    if let Err(problem) = by.may(&account, "warn") {
+        return Ok(Err(problem));
+    }
+    let report = match answered(db, report).await? {
+        Ok(report) => report,
+        Err(problem) => return Ok(Err(problem)),
+    };
+    db.add_warning(account.id, now(), &text).await?;
+    let about = format!("{}@{}", account.username, by.domain);
+    db.audit(&by.name(), did::WARNED, &about, report.as_deref(), &text)
+        .await?;
+    Ok(Ok(format!(
+        "Warned {}. They are told now if they are logged in, and at their next login otherwise.",
+        account.username
+    )))
+}
+
+/// Suspends an account for `seconds` from now.
+pub async fn suspend(
+    db: &Db,
+    by: By<'_>,
+    name: &str,
+    seconds: u64,
+    reason: &str,
+    report: Option<&str>,
+) -> anyhow::Result<Result<String, String>> {
+    if !(MIN_SUSPEND_SECONDS..=MAX_SUSPEND_SECONDS).contains(&seconds) {
+        return Ok(Err(
+            "A suspension lasts from one minute to five years. Disable the account to keep it out for good."
+                .into(),
+        ));
+    }
+    let reason = match written(reason, MAX_REASON_CHARS, "The reason") {
+        Ok(reason) => reason,
+        Err(problem) => return Ok(Err(problem)),
+    };
+    let account = match local(db, by, name).await? {
+        Ok(account) => account,
+        Err(problem) => return Ok(Err(problem)),
+    };
+    if let Err(problem) = by.may(&account, "suspend") {
+        return Ok(Err(problem));
+    }
+    let report = match answered(db, report).await? {
+        Ok(report) => report,
+        Err(problem) => return Ok(Err(problem)),
+    };
+    let until = now().saturating_add(i64::try_from(seconds).unwrap_or(i64::MAX));
+    db.suspend(&account.username, until, &reason).await?;
+    let about = format!("{}@{}", account.username, by.domain);
+    let detail = match reason.as_str() {
+        "" => format!("until {}", crate::clock::utc_words(until)),
+        reason => format!("until {}: {reason}", crate::clock::utc_words(until)),
+    };
+    db.audit(
+        &by.name(),
+        did::SUSPENDED,
+        &about,
+        report.as_deref(),
+        &detail,
+    )
+    .await?;
+    Ok(Ok(format!(
+        "Suspended {} until {}. The suspension ends by itself.",
+        account.username,
+        crate::clock::utc_words(until)
+    )))
+}
+
+/// Ends an account's suspension early.
+pub async fn unsuspend(db: &Db, by: By<'_>, name: &str) -> anyhow::Result<Result<String, String>> {
+    let account = match local(db, by, name).await? {
+        Ok(account) => account,
+        Err(problem) => return Ok(Err(problem)),
+    };
+    if !db.unsuspend(&account.username, now()).await? {
+        return Ok(Err(format!("{} is not suspended.", account.username)));
+    }
+    let about = format!("{}@{}", account.username, by.domain);
+    db.audit(&by.name(), did::UNSUSPENDED, &about, None, "")
+        .await?;
+    Ok(Ok(format!("{} can log in again.", account.username)))
+}
+
+/// Whom a restriction names: an account of this server, or the full
+/// address of one on another.
+enum Whom {
+    Local(Account),
+    Remote(String),
+}
+
+async fn whom(db: &Db, by: By<'_>, name: &str) -> anyhow::Result<Result<Whom, String>> {
+    let name = name.trim();
+    let (local, domain) = split_address(name);
+    match domain.filter(|d| !d.eq_ignore_ascii_case(by.domain)) {
+        Some(_) if !crate::reports::full_address(name) => Ok(Err(format!(
+            "{name} is not an address. Write it as name@server."
+        ))),
+        Some(_) => Ok(Ok(Whom::Remote(name.to_lowercase()))),
+        None => Ok(db
+            .find_user(local)
+            .await?
+            .map(Whom::Local)
+            .ok_or_else(|| format!("No account named {local}."))),
+    }
+}
+
+/// Keeps an account out of public channels: one of this server's out of
+/// every public channel, or one of another server's out of those this
+/// server hosts.
+pub async fn restrict(
+    db: &Db,
+    by: By<'_>,
+    name: &str,
+    reason: &str,
+    report: Option<&str>,
+) -> anyhow::Result<Result<String, String>> {
+    let reason = match written(reason, MAX_REASON_CHARS, "The reason") {
+        Ok(reason) => reason,
+        Err(problem) => return Ok(Err(problem)),
+    };
+    let whom = match whom(db, by, name).await? {
+        Ok(whom) => whom,
+        Err(problem) => return Ok(Err(problem)),
+    };
+    let report = match answered(db, report).await? {
+        Ok(report) => report,
+        Err(problem) => return Ok(Err(problem)),
+    };
+    let (about, said) = match whom {
+        Whom::Local(account) => {
+            if let Err(problem) = by.may(&account, "restrict") {
+                return Ok(Err(problem));
+            }
+            if !db.set_restricted(&account.username, true).await? {
+                return Ok(Err(format!(
+                    "{} is already kept out of public channels.",
+                    account.username
+                )));
+            }
+            (
+                format!("{}@{}", account.username, by.domain),
+                format!(
+                    "{} is kept out of public channels until you let them back in. Contacts and invite-only channels are not touched.",
+                    account.username
+                ),
+            )
+        }
+        Whom::Remote(address) => {
+            if !db.set_restricted_remote(&address, true).await? {
+                return Ok(Err(format!(
+                    "{address} is already kept out of the public channels of {}.",
+                    by.domain
+                )));
+            }
+            let said = format!(
+                "{address} is kept out of the public channels of {} until you let them back in.",
+                by.domain
+            );
+            (address, said)
+        }
+    };
+    db.audit(
+        &by.name(),
+        did::RESTRICTED,
+        &about,
+        report.as_deref(),
+        &reason,
+    )
+    .await?;
+    Ok(Ok(said))
+}
+
+/// Lets an account into public channels again.
+pub async fn unrestrict(db: &Db, by: By<'_>, name: &str) -> anyhow::Result<Result<String, String>> {
+    let whom = match whom(db, by, name).await? {
+        Ok(whom) => whom,
+        Err(problem) => return Ok(Err(problem)),
+    };
+    let (about, said) = match whom {
+        Whom::Local(account) => {
+            if !db.set_restricted(&account.username, false).await? {
+                return Ok(Err(format!(
+                    "{} is not kept out of public channels.",
+                    account.username
+                )));
+            }
+            (
+                format!("{}@{}", account.username, by.domain),
+                format!("{} can open public channels again.", account.username),
+            )
+        }
+        Whom::Remote(address) => {
+            if !db.set_restricted_remote(&address, false).await? {
+                return Ok(Err(format!(
+                    "{address} is not kept out of the public channels of {}.",
+                    by.domain
+                )));
+            }
+            let said = format!(
+                "{address} can open the public channels of {} again.",
+                by.domain
+            );
+            (address, said)
+        }
+    };
+    db.audit(&by.name(), did::UNRESTRICTED, &about, None, "")
+        .await?;
+    Ok(Ok(said))
+}
+
+/// Makes what the database says so for those logged in: ends the
+/// sessions of suspended accounts, puts accounts kept out of public
+/// channels out of those they have open, and gives waiting warnings to
+/// the accounts that are logged in.
+pub(crate) async fn enforce(state: &AppState) -> anyhow::Result<()> {
+    end_suspended(state).await?;
+    put_out_restricted(state).await?;
+    tell_warnings(state).await;
+    Ok(())
+}
+
+/// Ends the sessions of the accounts that are suspended, telling each
+/// until when and what the staff said.
+async fn end_suspended(state: &AppState) -> anyhow::Result<()> {
+    let sessions = state.hub.lock().sessions();
+    let mut ids: Vec<i64> = sessions.iter().map(|s| s.user_id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let accounts = state.db.accounts_by_ids(&ids).await?;
+    let at = now();
+    let mut hub = state.hub.lock();
+    for session in sessions {
+        if let Some((until, reason)) = accounts
+            .get(&session.user_id)
+            .and_then(|a| a.suspension(at))
+        {
+            hub.end_conn(
+                session.conn,
+                &ServerMessage::Suspended {
+                    until,
+                    reason: reason.to_string(),
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Puts the accounts kept out of public channels out of those they have
+/// open: this server's own accounts out of every public channel, here
+/// and at other servers, and other servers' accounts out of the public
+/// channels hosted here.
+async fn put_out_restricted(state: &AppState) -> anyhow::Result<()> {
+    let db = &state.db;
+    let local = db.restricted_ids().await?;
+    let remote = db.restricted_remote().await?;
+    if local.is_empty() && remote.is_empty() {
+        return Ok(());
+    }
+    let open = state.rooms.lock().open_rooms_of(&local, &remote);
+    let public = db.public_channels_among(&open).await?;
+    let event = |room: &str| RoomEvent::Restricted {
+        room: room.to_string(),
+        server: state.config.domain.clone(),
+    };
+    let mut unwatch = Vec::new();
+    for room in &public {
+        let watches = state
+            .rooms
+            .lock()
+            .put_out_restricted(room, &local, &remote, &event(room));
+        unwatch.extend(watches.into_iter().map(|w| (room.clone(), w)));
+    }
+    for (room, watch) in unwatch {
+        db.unwatch(&room, &watch).await?;
+    }
+    if let Some(federation) = &state.federation
+        && !local.is_empty()
+    {
+        crate::federation::put_out_restricted(state, federation, &local).await?;
+    }
+    Ok(())
+}
+
+/// Gives the warnings that wait to the accounts that are logged in on
+/// one of their own apps: each once.
+pub(crate) async fn tell_warnings(state: &AppState) {
+    let waiting = match state.db.waiting_warnings(None).await {
+        Ok(waiting) => waiting,
+        Err(e) => {
+            tracing::error!("reading waiting warnings: {e:#}");
+            return;
+        }
+    };
+    for warning in waiting {
+        let told = {
+            let mut hub = state.hub.lock();
+            let conns: Vec<_> = hub
+                .sessions()
+                .into_iter()
+                .filter(|s| s.user_id == warning.user_id && s.first_party)
+                .map(|s| s.conn)
+                .collect();
+            let msg = ServerMessage::Warning {
+                id: warning.id,
+                at: warning.at,
+                text: warning.text.clone(),
+            };
+            for conn in &conns {
+                hub.send(*conn, &msg);
+            }
+            !conns.is_empty()
+        };
+        if told && let Err(e) = state.db.warning_told(warning.id).await {
+            tracing::error!("noting a warning was given: {e:#}");
+        }
+    }
+}
+
+/// The warnings an account that logs in is given, with their ids to
+/// note as given once it has them.
+pub(crate) async fn at_login(state: &AppState, user_id: i64) -> (Vec<i64>, Vec<ServerMessage>) {
+    match state.db.waiting_warnings(Some(user_id)).await {
+        Ok(waiting) => waiting
+            .into_iter()
+            .map(|w| {
+                (
+                    w.id,
+                    ServerMessage::Warning {
+                        id: w.id,
+                        at: w.at,
+                        text: w.text,
+                    },
+                )
+            })
+            .unzip(),
+        Err(e) => {
+            tracing::error!("reading waiting warnings: {e:#}");
+            Default::default()
+        }
+    }
+}

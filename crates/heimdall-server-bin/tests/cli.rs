@@ -471,6 +471,124 @@ fn admin_commands() {
 }
 
 #[test]
+fn accounts_are_warned_suspended_and_kept_out_from_the_command_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("heimdall.toml");
+    ok(
+        &config,
+        &["config", "init", "--domain", "example.org"],
+        None,
+    );
+    for (name, role) in [("Root", Some("--owner")), ("Sam", None)] {
+        let mut args = vec!["user", "add", name, "--password-stdin"];
+        args.extend(role);
+        ok(&config, &args, Some("a long password\n"));
+    }
+
+    // A warning, which needs text and an account of this server.
+    let done = ok(&config, &["user", "warn", "sam", "Stop shouting."], None);
+    assert!(done.starts_with("Warned Sam."), "{done}");
+    assert!(fails(&config, &["user", "warn", "Sam", " "]).contains("A warning needs some text."));
+    assert!(fails(&config, &["user", "warn", "Nobody", "Stop."]).contains("No account named"));
+    assert!(
+        fails(&config, &["user", "warn", "sam@example.net", "Stop."]).contains("another server")
+    );
+    assert!(
+        fails(
+            &config,
+            &["user", "warn", "Sam", "Stop.", "--report", "0199"]
+        )
+        .contains("There is no report 0199.")
+    );
+
+    // A suspension, for a length of time.
+    assert!(fails(&config, &["user", "suspend", "Sam"]).contains("--for"));
+    assert!(
+        fails(&config, &["user", "suspend", "Sam", "--for", "soon"])
+            .contains("is not a length of time: try 7d, 12h or 30m")
+    );
+    for short_or_long in ["10s", "600 weeks"] {
+        assert!(
+            fails(&config, &["user", "suspend", "Sam", "--for", short_or_long])
+                .contains("from one minute to five years")
+        );
+    }
+    let done = ok(
+        &config,
+        &["user", "suspend", "Sam", "--for", "7d", "--reason", "Spam."],
+        None,
+    );
+    assert!(done.starts_with("Suspended Sam until "), "{done}");
+    assert!(done.contains("UTC. The suspension ends by itself."));
+    let list = ok(&config, &["user", "list"], None);
+    assert!(list.contains("Sam (suspended until "), "{list}");
+    // The command line acts on an owner too.
+    ok(&config, &["user", "suspend", "Root", "--for", "1h"], None);
+    assert!(ok(&config, &["user", "unsuspend", "Root"], None).contains("Root can log in again."));
+    assert!(ok(&config, &["user", "unsuspend", "Sam"], None).contains("Sam can log in again."));
+    assert!(fails(&config, &["user", "unsuspend", "Sam"]).contains("Sam is not suspended."));
+
+    // Kept out of public channels: an account of this server, and one
+    // of another by its address.
+    let done = ok(
+        &config,
+        &["user", "restrict", "Sam", "--reason", "Spam in Lobby."],
+        None,
+    );
+    assert!(
+        done.starts_with("Sam is kept out of public channels until you let them back in."),
+        "{done}"
+    );
+    assert!(fails(&config, &["user", "restrict", "Sam"]).contains("already kept out"));
+    let done = ok(&config, &["user", "restrict", "Ana@Example.NET"], None);
+    assert!(
+        done.starts_with(
+            "ana@example.net is kept out of the public channels of example.org until you let them back in."
+        ),
+        "{done}"
+    );
+    assert!(fails(&config, &["user", "restrict", "@example.net"]).contains("is not an address"));
+    let list = ok(&config, &["user", "list"], None);
+    assert!(list.contains("Sam (kept out of public channels)"), "{list}");
+    assert!(
+        list.contains(
+            "ana@example.net (on another server, kept out of this server's public channels)"
+        ),
+        "{list}"
+    );
+    assert!(
+        ok(&config, &["user", "unrestrict", "Sam"], None)
+            .contains("Sam can open public channels again.")
+    );
+    assert!(
+        ok(&config, &["user", "unrestrict", "ana@example.net"], None)
+            .contains("ana@example.net can open the public channels of example.org again.")
+    );
+    assert!(fails(&config, &["user", "unrestrict", "Sam"]).contains("is not kept out"));
+
+    // Each is in the record, the warning with its text and the
+    // suspension with its end and reason; the reason for keeping
+    // someone out is there too, and nowhere else.
+    let record = ok(&config, &["audit", "list", "--about", "sam"], None);
+    for line in [
+        "operator warned Sam@example.org: Stop shouting..",
+        "operator suspended Sam@example.org: until ",
+        ": Spam..",
+        "operator lifted the suspension of Sam@example.org.",
+        "operator closed public channels to Sam@example.org: Spam in Lobby..",
+        "operator opened public channels to Sam@example.org.",
+    ] {
+        assert!(record.contains(line), "{line}: {record}");
+    }
+    let record = ok(
+        &config,
+        &["audit", "list", "--about", "ana@example.net"],
+        None,
+    );
+    assert!(record.contains("2 entries."), "{record}");
+}
+
+#[test]
 fn bad_config_is_reported() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("heimdall.toml");

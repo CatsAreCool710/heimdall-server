@@ -490,6 +490,16 @@ impl Hub {
         self.disconnect(conn);
     }
 
+    /// Ends a session with a message of its own in place of an error:
+    /// a suspension, which the app says in the person's own time.
+    pub fn end_conn(&mut self, conn: ConnId, message: &ServerMessage) {
+        self.send(conn, message);
+        if let Some(user) = self.users.get(&conn) {
+            let _ = user.tx.send(Outbound::Close);
+        }
+        self.disconnect(conn);
+    }
+
     /// Sends to every connection of an account but `except`.
     pub fn send_account(&mut self, user_id: i64, except: Option<ConnId>, msg: &ServerMessage) {
         for conn in self.conns_of_id(user_id) {

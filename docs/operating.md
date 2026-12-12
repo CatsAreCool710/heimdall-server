@@ -30,9 +30,10 @@ the server's own user, `sudo -u heimdall heimdall-server ...`; see
 - `user add`, `user passwd`, `user list`, `user make-owner`,
   `user remove-owner`, `user make-admin`, `user remove-admin`,
   `user make-moderator`, `user remove-moderator`, `user disable`,
-  `user enable`, `user delete`, `user second-factor-off` and
-  `user logout`: accounts and server roles. See
-  [account commands](accounts.md#account-commands).
+  `user enable`, `user warn`, `user suspend`, `user unsuspend`,
+  `user restrict`, `user unrestrict`, `user delete`,
+  `user second-factor-off` and `user logout`: accounts and server
+  roles. See [account commands](accounts.md#account-commands).
 - `signups list`, `signups close`, `signups require-approval`,
   `signups open`, `signups approve NAME` and `signups reject NAME`: see
   [sign-ups](accounts.md#sign-ups).
@@ -295,6 +296,12 @@ of its own:
   text, and their recordings as plain audio. Then, for longer, a summary
   of each without what it held, and the record of what the staff did
   with reports. See [how long reports are kept](accounts.md#how-long-reports-are-kept).
+- What the staff did to accounts: until when each suspended account is
+  suspended and the reason given, which accounts are kept out of public
+  channels, the addresses of other servers' accounts that are kept out
+  of yours, and each warning until one of its person's apps has it,
+  readable. See
+  [warnings, suspensions and public channels](accounts.md#warnings-suspensions-and-public-channels).
 - With federation on: the servers yours has talked to, each with its
   discovery document, when it was first and last seen and this hour's
   request counts, and the domains you allowed or blocked from the command
