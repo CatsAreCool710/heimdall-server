@@ -67,8 +67,8 @@ admins and owners) or **Log in** and **Sign up**.
     to the account, each with **Log out** and its name.
   - **Login security**: **Authenticator app** (**Set up an authenticator
     app**, with its setup key as text and as a QR code, or **Turn off the
-    authenticator app**), **Passkeys** (each with **Remove passkey** and its name), and
-    **Backup codes** (**Create new backup codes**).
+    authenticator app**), **Passkeys** (each with **Remove passkey** and
+    its name), and **Backup codes** (**Create new backup codes**).
   - **Password**: a link to the password page.
   - **Log out**: **Log out of this browser**.
 - `/account/password`, **Password and passkeys**: **Change password**,
