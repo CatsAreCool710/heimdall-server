@@ -22,6 +22,7 @@ pub mod logging;
 mod login_limits;
 mod push;
 mod quic;
+pub mod report_words;
 pub mod reports;
 pub mod restart;
 pub mod rooms;
