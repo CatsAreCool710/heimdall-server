@@ -17,6 +17,9 @@ pub(crate) struct Policy {
     allowlist: bool,
     allow: HashSet<String>,
     block: HashSet<String>,
+    /// Accounts on other servers the operator cut off, as addresses are
+    /// compared.
+    accounts: HashSet<String>,
     /// When the block file was last changed, as read.
     pub(crate) file_changed: Option<SystemTime>,
 }
@@ -26,6 +29,12 @@ impl Policy {
     /// whatever else says.
     pub(crate) fn allows(&self, domain: &str) -> bool {
         !self.block.contains(domain) && (!self.allowlist || self.allow.contains(domain))
+    }
+
+    /// Whether the operator cut off the account at `address`, given as
+    /// addresses are compared.
+    pub(crate) fn blocks_account(&self, address: &str) -> bool {
+        self.accounts.contains(address)
     }
 }
 
@@ -61,6 +70,11 @@ pub(crate) async fn load(db: &Db, section: &FederationSection) -> anyhow::Result
         allowlist: section.mode == FederationMode::Allowlist,
         allow: section.allow.iter().cloned().chain(allowed).collect(),
         block: section.block.iter().cloned().chain(blocked).collect(),
+        accounts: db
+            .federation_blocked_accounts()
+            .await?
+            .into_iter()
+            .collect(),
         file_changed: file_changed(section),
     };
     if let Some(file) = &section.block_file {

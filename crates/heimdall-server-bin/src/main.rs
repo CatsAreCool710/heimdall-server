@@ -1,4 +1,5 @@
 mod federation;
+mod reports;
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -95,6 +96,10 @@ enum Command {
     /// the keys it signs with. Off unless the config file turns it on.
     #[command(subcommand)]
     Federation(federation::FederationCommand),
+    /// Reports people sent the server's moderators: read them, pass one
+    /// on to another server's moderators, or delete one.
+    #[command(subcommand)]
+    Report(reports::ReportCommand),
 }
 
 #[derive(Subcommand)]
@@ -381,6 +386,12 @@ async fn main() -> anyhow::Result<()> {
             let config = FileConfig::load(&args.config)?;
             let db = open_db(&args.config).await?;
             federation::command(cmd, &db, &config, &args.config).await
+        }
+        Command::Report(cmd) => {
+            logging::init_for_commands();
+            let config = FileConfig::load(&args.config)?;
+            let db = open_db(&args.config).await?;
+            reports::command(cmd, &db, &config, &args.config).await
         }
         Command::Room(RoomCommand::Purge { room }) => {
             logging::init_for_commands();

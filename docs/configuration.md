@@ -408,10 +408,21 @@ writes, these lines are commented out.
   devices, for conversations your server hosts, after a burst of ten
   seconds' worth. Past that, the device is told "Your server is sending
   too fast. Slow down."
+- `link_kilobytes_per_second` (`1024` to start with, from 1 to
+  100,000): the kilobytes one server may send a second over its link
+  for conversations your server hosts, requests and audio together,
+  after a burst of ten seconds' worth. Past that, audio is dropped and
+  a request is refused with "Your server is sending too fast. Slow
+  down." A server that is refused 200 times in a minute on its link
+  loses the link and may not open another for 5 minutes.
 - `link_connections` (`2000` to start with, from 1 to 1,000,000): the
   devices of one server's people that may have conversations open on
   your server at the same time. Past that, the device is told "Too many
   people from your server are connected there."
+- `reports_per_hour` (`20` to start with, from 1 to 100,000): the
+  reports the moderators of one server may pass on to yours an hour.
+  Past that, your server answers with status 429 and the seconds to
+  wait.
 - `queue_megabytes` (`64` to start with, from 1 to 100,000): the
   megabytes of encrypted messages your server holds for one server that
   it cannot reach. Past that, it drops the oldest, and that server's

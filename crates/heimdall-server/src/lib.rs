@@ -1549,9 +1549,27 @@ async fn handle_inner(
         ClientMessage::Report {
             about,
             room,
+            hub,
             reason,
             quoted,
-        } => match report(state, user_id, name, about, room, reason, quoted).await? {
+            forward,
+            forward_with_name,
+        } => match report(
+            state,
+            user_id,
+            name,
+            Reported {
+                about,
+                room,
+                hub,
+                reason,
+                quoted,
+                forward,
+                forward_with_name,
+            },
+        )
+        .await?
+        {
             Ok(()) => send(ServerMessage::Reported),
             Err(message) => send(error(&message)),
         },
@@ -1695,18 +1713,35 @@ async fn handle_inner(
     Ok(())
 }
 
+/// What a device's `report` request carries.
+struct Reported {
+    about: String,
+    room: Option<String>,
+    hub: Option<String>,
+    reason: String,
+    quoted: Option<String>,
+    forward: bool,
+    forward_with_name: bool,
+}
+
 /// Keeps a report for the server's moderators and tells those online.
 /// `Err` says what is wrong with it. What it says is never logged.
 async fn report(
     state: &AppState,
     user_id: i64,
     name: &str,
-    about: String,
-    room: Option<String>,
-    reason: String,
-    quoted: Option<String>,
+    reported: Reported,
 ) -> anyhow::Result<Result<(), String>> {
     use heimdall_proto::MAX_REPORT_TEXT;
+    let Reported {
+        about,
+        room,
+        hub,
+        reason,
+        quoted,
+        forward,
+        forward_with_name,
+    } = reported;
     let about = about.trim();
     let (who, domain) = heimdall_proto::split_address(about);
     if who.is_empty() || domain.is_none_or(|d| heimdall_proto::validate_domain(d).is_err()) {
@@ -1732,14 +1767,31 @@ async fn report(
     {
         return Ok(Err("Invalid conversation ID.".into()));
     }
+    // A conversation another server hosts: one this server's people
+    // opened there, or it is not named at all.
+    let hub = match (&room, hub) {
+        (Some(room), Some(hub)) => {
+            let known = match heimdall_proto::federation::federation_domain(&hub) {
+                Ok(hub) if state.federation.is_some() && hub != state.config.domain => {
+                    state.db.is_hub_room(room, &hub, 0).await?.then_some(hub)
+                }
+                _ => None,
+            };
+            if known.is_none() {
+                return Ok(Err("Invalid conversation ID.".into()));
+            }
+            known
+        }
+        _ => None,
+    };
     if !state.throttle.report(user_id) {
         return Ok(Err(
             "You have sent many reports recently. Try again later.".into()
         ));
     }
     let channel = match &room {
-        Some(room) => state.db.channel_by_room(room).await?.and_then(|(n, _)| n),
-        None => None,
+        Some(room) if hub.is_none() => state.db.channel_by_room(room).await?.and_then(|(n, _)| n),
+        _ => None,
     };
     let from = format!("{name}@{}", state.config.domain);
     state
@@ -1751,6 +1803,11 @@ async fn report(
             channel: channel.as_deref(),
             reason,
             quoted,
+            hub: hub.as_deref(),
+            forward,
+            forward_with_name: forward && forward_with_name,
+            forwarded_by: None,
+            at: history::now(),
         })
         .await?;
     // Nobody named, and nothing it says.

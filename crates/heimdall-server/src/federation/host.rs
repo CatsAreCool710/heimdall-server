@@ -79,7 +79,22 @@ pub(crate) struct Host {
     deliverers: Mutex<HashMap<String, Arc<Deliverer>>>,
     /// When each server with no link was last woken about each room.
     woken: Mutex<HashMap<(String, String), Instant>>,
+    /// Servers whose link was closed for sending past their limits, and
+    /// when each may open another.
+    barred: Mutex<HashMap<String, Instant>>,
 }
+
+/// What a link's device is told when its server is over its limits.
+const TOO_FAST: &str = "Your server is sending too fast. Slow down.";
+
+/// A server refused this many times within [`LINK_STRIKE_WINDOW`] for
+/// being over its limits on its link keeps at it: the link is closed.
+pub(crate) const LINK_STRIKES: u32 = 200;
+const LINK_STRIKE_WINDOW: Duration = Duration::from_secs(60);
+
+/// How long a server whose link was closed for that may not open
+/// another.
+const LINK_BARRED: Duration = Duration::from_secs(300);
 
 #[derive(Clone)]
 struct HostLink {
@@ -103,6 +118,23 @@ struct Remote {
     conn: RoomConnId,
     user_id: i64,
     challenge: Vec<u8>,
+    /// Its account's address.
+    account: String,
+}
+
+/// Tells one device at the other end of a link that something failed.
+fn link_error(tx: &OutTx, conn: u64, message: String) {
+    let frame = LinkFrame::Events {
+        to: vec![conn],
+        event: RoomEvent::Error {
+            room: None,
+            request: None,
+            message,
+        },
+    };
+    if let Ok(frame) = serde_json::to_string(&frame) {
+        let _ = tx.send(Outbound::Text(frame));
+    }
 }
 
 impl Federation {
@@ -451,6 +483,23 @@ pub(crate) async fn link(
         Ok(accepted) => accepted,
         Err(refused) => return refused.into_response(),
     };
+    // Its last link was closed for sending past its limits.
+    let barred = {
+        let mut barred = federation.host.barred.lock();
+        let now = Instant::now();
+        barred.retain(|_, until| *until > now);
+        barred
+            .get(&accepted.origin)
+            .map(|until| until.duration_since(now).as_secs().max(1))
+    };
+    if let Some(seconds) = barred {
+        return super::Refused {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            reason: super::OVER_LIMIT,
+            retry_after: Some(seconds),
+        }
+        .into_response();
+    }
     ws.max_message_size(MAX_FRAME)
         .max_frame_size(MAX_FRAME)
         .on_upgrade(move |socket| serve(state, federation, accepted.origin, accepted.new, socket))
@@ -531,7 +580,40 @@ async fn serve(
         }
     };
     let mut writer_done = false;
+    let cut_off = || format!("{} has blocked your account.", state.config.domain);
+    // Whether the link's byte limit lets this much more through.
+    let within = |bytes: usize| {
+        let bytes = u32::try_from(bytes).unwrap_or(u32::MAX);
+        federation
+            .limits
+            .link_bytes
+            .check(&origin, bytes, new)
+            .is_ok()
+    };
+    let strike = |strikes: &mut (u32, Instant)| {
+        federation.count(&origin, |t| t.refused += 1);
+        if strikes.1.elapsed() > LINK_STRIKE_WINDOW {
+            *strikes = (0, Instant::now());
+        }
+        strikes.0 += 1;
+    };
+    let mut lists = federation.generation.load(Ordering::SeqCst);
+    // Refusals for being over a limit, since when.
+    let mut strikes = (0u32, Instant::now());
     let why = loop {
+        if strikes.0 >= LINK_STRIKES {
+            federation
+                .host
+                .barred
+                .lock()
+                .insert(origin.clone(), Instant::now() + LINK_BARRED);
+            tracing::warn!(
+                peer = %origin,
+                seconds = LINK_BARRED.as_secs(),
+                "closed the link of a server that kept sending past its limits; it may open another after that long"
+            );
+            break "it kept sending past its limits";
+        }
         let msg = tokio::select! {
             msg = tokio::time::timeout(LINK_IDLE, stream.next()) => msg,
             _ = &mut writer => {
@@ -540,11 +622,29 @@ async fn serve(
             }
             _ = stopping.cancelled() => break "this server is stopping",
         };
+        // The operator's lists changed: an account cut off since leaves
+        // its rooms.
+        let now_lists = federation.generation.load(Ordering::SeqCst);
+        if now_lists != lists {
+            lists = now_lists;
+            conns.retain(|conn, remote| {
+                let keep = !federation.blocks_account(&remote.account);
+                if !keep {
+                    state.rooms.lock().disconnect(remote.conn);
+                    link_error(&tx, *conn, cut_off());
+                }
+                keep
+            });
+        }
         let text = match msg {
             Err(_) => break "it went quiet",
             Ok(None | Some(Err(_)) | Some(Ok(Message::Close(_)))) => break "it closed",
             Ok(Some(Ok(Message::Text(text)))) => text,
             Ok(Some(Ok(Message::Binary(audio)))) => {
+                if !within(audio.len()) {
+                    strike(&mut strikes);
+                    continue;
+                }
                 // A talking device's audio: dropped unless its
                 // connection holds the floor, and held to the frame
                 // rate a device of this server's own has.
@@ -561,22 +661,13 @@ async fn serve(
         if !federation.allows(&origin) {
             break "this server no longer talks to it";
         }
+        // What tells this server that a device went, or that deliveries
+        // arrived, is taken whatever the link's limits say.
+        let over = !within(text.len());
         let Ok(frame) = serde_json::from_str::<LinkFrame>(text.as_str()) else {
             break "it sent what could not be read";
         };
-        let error = |conn: u64, message: &str| {
-            let frame = LinkFrame::Events {
-                to: vec![conn],
-                event: RoomEvent::Error {
-                    room: None,
-                    request: None,
-                    message: message.into(),
-                },
-            };
-            if let Ok(frame) = serde_json::to_string(&frame) {
-                let _ = tx.send(Outbound::Text(frame));
-            }
-        };
+        let error = |conn: u64, message: &str| link_error(&tx, conn, message.into());
         match frame {
             LinkFrame::Conn {
                 conn,
@@ -596,6 +687,15 @@ async fn serve(
                 if let Some(old) = conns.remove(&conn) {
                     state.rooms.lock().disconnect(old.conn);
                 }
+                if over {
+                    strike(&mut strikes);
+                    error(conn, TOO_FAST);
+                    continue;
+                }
+                if federation.blocks_account(&account) {
+                    error(conn, &cut_off());
+                    continue;
+                }
                 if conns.len() >= most {
                     federation.count(&origin, |t| t.refused += 1);
                     error(
@@ -611,6 +711,7 @@ async fn serve(
                         break "the database failed";
                     }
                 };
+                let address = account.clone();
                 let room_conn = {
                     let mut rooms = state.rooms.lock();
                     let room_conn = rooms.connect(
@@ -631,6 +732,7 @@ async fn serve(
                         conn: room_conn,
                         user_id,
                         challenge,
+                        account: address,
                     },
                 );
             }
@@ -639,14 +741,15 @@ async fn serve(
                     error(conn, "Open the conversation again.");
                     continue;
                 };
-                if federation
-                    .limits
-                    .link_requests
-                    .check(&origin, 1, new)
-                    .is_err()
+                if over
+                    || federation
+                        .limits
+                        .link_requests
+                        .check(&origin, 1, new)
+                        .is_err()
                 {
-                    federation.count(&origin, |t| t.refused += 1);
-                    error(conn, "Your server is sending too fast. Slow down.");
+                    strike(&mut strikes);
+                    error(conn, TOO_FAST);
                     continue;
                 }
                 federation.count(&origin, |t| t.requests_in += 1);

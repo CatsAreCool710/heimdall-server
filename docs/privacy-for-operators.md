@@ -36,7 +36,14 @@ intends, not as a guarantee.
   was said that they chose to add. That copy is plain text, not the
   signed message, so it proves nothing about who said what. Reports are
   kept until a moderator dismisses them, at most the newest 1,000, never
-  logged, and seen only by the server's staff.
+  logged, and seen only by the server's staff. With federation on, a
+  report also keeps whether the reporter allows your moderators to pass
+  it on to another server's moderators, and whether with their address.
+  A report that is passed on carries the reported person's address,
+  what the reporter says, the copy of what was said, and the time. It
+  carries the reporter's address only if they chose that, and names the
+  conversation only to the server that hosts it. The other server
+  learns which server passed it on.
 - **Stored history**: when each stored text or voice message was sent and
   how big it is, for as long as it is kept, but not who sent it or what it
   says.

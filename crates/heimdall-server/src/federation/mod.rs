@@ -19,6 +19,7 @@ mod keys;
 mod peers;
 mod policy;
 mod remote;
+mod reports;
 mod routes;
 mod sign;
 #[cfg(test)]
@@ -207,6 +208,10 @@ struct Limits {
     senders: Limit<(String, String)>,
     /// Room requests passed on over the live link, by domain.
     link_requests: Limit<String>,
+    /// Bytes sent over the live link, by domain.
+    link_bytes: Limit<String>,
+    /// Reports passed on by its staff, by domain.
+    reports: Limit<String>,
     /// Conversations started here by one account on another server, by
     /// its address: as many a day as this server's own accounts may.
     rooms_made: DefaultKeyedRateLimiter<String>,
@@ -224,6 +229,18 @@ impl Limits {
             notes: Limit::new(limits.notes_per_minute, minute, 1, percent),
             senders: Limit::new(limits.notes_per_sender_per_minute, minute, 1, percent),
             link_requests: Limit::new(limits.link_requests_per_second, second, 10, percent),
+            link_bytes: Limit::new(
+                limits.link_kilobytes_per_second.saturating_mul(1024),
+                second,
+                10,
+                percent,
+            ),
+            reports: Limit::new(
+                limits.reports_per_hour,
+                Duration::from_secs(3600),
+                1,
+                percent,
+            ),
             rooms_made: {
                 let a_day = u32::try_from(crate::db::MAX_ROOMS_PER_DAY).unwrap_or(u32::MAX);
                 let a_day = NonZeroU32::new(a_day).unwrap_or(NonZeroU32::MIN);
@@ -242,6 +259,8 @@ impl Limits {
         self.notes.tidy();
         self.senders.tidy();
         self.link_requests.tidy();
+        self.reports.tidy();
+        self.link_bytes.tidy();
     }
 }
 
@@ -369,6 +388,17 @@ impl Federation {
         domain != self.domain && self.policy.read().allows(domain)
     }
 
+    /// Whether the operator cut the account at `address` off from this
+    /// server (`federation block-account`).
+    pub fn blocks_account(&self, address: &str) -> bool {
+        let (name, domain) = heimdall_proto::split_address(address);
+        domain.is_some_and(|domain| {
+            self.policy
+                .read()
+                .blocks_account(&heimdall_proto::address_key(name, domain))
+        })
+    }
+
     /// The largest body a request from another server may have.
     pub(crate) fn max_body(&self) -> usize {
         heimdall_proto::MAX_FRAME
@@ -432,6 +462,15 @@ impl Federation {
         let pair = (origin.to_string(), sender.to_string());
         self.limited(origin, self.limits.senders.check(&pair, 1, new))?;
         self.limited(origin, self.limits.notes.check(&origin.to_string(), 1, new))
+    }
+
+    /// Counts a report that the staff of `origin` pass on to this
+    /// server's.
+    pub(crate) fn may_report(&self, origin: &str, new: bool) -> Result<(), Refused> {
+        self.limited(
+            origin,
+            self.limits.reports.check(&origin.to_string(), 1, new),
+        )
     }
 
     /// Notes a refusal for the operator, who is the one to act on it.

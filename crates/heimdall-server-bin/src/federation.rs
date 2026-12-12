@@ -38,6 +38,19 @@ pub enum FederationCommand {
         /// The server's domain, such as example.net.
         domain: String,
     },
+    /// Cut one account on another server off from this server: the notes
+    /// it leaves for this server's people are dropped, and it opens no
+    /// conversation this server hosts. Takes effect within seconds,
+    /// without a restart.
+    BlockAccount {
+        /// The account's address, such as kim@example.net.
+        address: String,
+    },
+    /// Undo `federation block-account`.
+    UnblockAccount {
+        /// The account's address, such as kim@example.net.
+        address: String,
+    },
     /// Forget what is kept of a server: its discovery document, when it
     /// was seen and its traffic counts. Its place on the allow and block
     /// lists stays.
@@ -70,6 +83,24 @@ fn when(at: i64) -> String {
     jiff::Timestamp::from_second(at)
         .map(|t| t.strftime("%Y-%m-%d %H:%M UTC").to_string())
         .unwrap_or_else(|_| at.to_string())
+}
+
+/// The address of an account on another server, as addresses are
+/// compared, or what is wrong with what was typed.
+fn account_of(raw: &str, own: &str) -> anyhow::Result<String> {
+    let (name, domain) = heimdall_proto::split_address(raw.trim());
+    let Some(domain) = domain.filter(|_| !name.is_empty() && !name.contains(char::is_whitespace))
+    else {
+        bail!("Give the account's full address, such as kim@example.net.");
+    };
+    let domain = federation_domain(domain).map_err(anyhow::Error::msg)?;
+    if domain == own {
+        bail!(
+            "{} is an account on this server. To stop it logging in, use `heimdall-server user disable`.",
+            raw.trim()
+        );
+    }
+    Ok(heimdall_proto::address_key(name, &domain))
 }
 
 /// What to say when a command needs federation and it is off.
@@ -176,6 +207,25 @@ pub async fn command(
             } else {
                 println!("Allowed {domain}. A running server follows within seconds.");
             }
+        }
+        FederationCommand::BlockAccount { address } => {
+            let address = account_of(&address, &config.server.domain)?;
+            if db.set_federation_account_blocked(&address, true).await? {
+                println!(
+                    "Blocked {address}. Its notes to this server's people are dropped, and it opens no conversation this server hosts. The rest of its server is not affected."
+                );
+            } else {
+                println!("{address} is blocked already.");
+            }
+        }
+        FederationCommand::UnblockAccount { address } => {
+            let address = account_of(&address, &config.server.domain)?;
+            if !db.set_federation_account_blocked(&address, false).await? {
+                bail!(
+                    "{address} is not blocked. `heimdall-server federation list` shows the blocked accounts."
+                );
+            }
+            println!("Unblocked {address}.");
         }
         FederationCommand::Unblock { domain } => {
             let domain = domain_of(&domain)?;
@@ -325,6 +375,11 @@ async fn list(db: &Db, section: &FederationSection, config_path: &Path) -> anyho
             when(key.created_at),
             key_fingerprint(&key.public)
         );
+    }
+
+    let accounts = db.federation_blocked_accounts().await?;
+    if !accounts.is_empty() {
+        println!("Blocked accounts: {}.", accounts.join(", "));
     }
 
     let mut lists = listed(db, section).await?;

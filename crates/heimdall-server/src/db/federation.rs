@@ -272,6 +272,40 @@ impl Db {
         Ok(done)
     }
 
+    /// The accounts on other servers the operator cut off, as addresses
+    /// are compared.
+    pub async fn federation_blocked_accounts(&self) -> anyhow::Result<Vec<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT address FROM federation_blocked_accounts ORDER BY address")
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
+    /// Cuts the account at `address` (as addresses are compared) off
+    /// from this server, or lets it back. False if nothing changed.
+    pub async fn set_federation_account_blocked(
+        &self,
+        address: &str,
+        blocked: bool,
+    ) -> anyhow::Result<bool> {
+        let done = if blocked {
+            sqlx::query(
+                "INSERT OR IGNORE INTO federation_blocked_accounts (address, at) VALUES (?, ?)",
+            )
+            .bind(address)
+            .bind(crate::history::now())
+        } else {
+            sqlx::query("DELETE FROM federation_blocked_accounts WHERE address = ?").bind(address)
+        }
+        .execute(&self.pool)
+        .await?
+        .rows_affected()
+            > 0;
+        self.bump_federation().await?;
+        Ok(done)
+    }
+
     // --- peers ------------------------------------------------------------
 
     /// Every server this one has talked to, by domain.

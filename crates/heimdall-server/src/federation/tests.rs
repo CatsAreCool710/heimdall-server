@@ -1192,6 +1192,138 @@ async fn notes_from_another_server_are_checked_before_they_are_kept() {
 }
 
 #[tokio::test]
+async fn reports_from_another_server_are_checked_before_they_are_kept() {
+    use heimdall_proto::federation::ForwardedReport;
+    let (org, net) = two(|_, section| {
+        section.limits.new_peer_percent = 100;
+        section.limits.reports_per_hour = 14;
+    })
+    .await;
+    account(&net, "Sam", 1).await;
+    let report = |about: &str| ForwardedReport {
+        about: about.into(),
+        from: None,
+        room: None,
+        channel: None,
+        reason: "they keep shouting".into(),
+        quoted: Some("the words".into()),
+        at: crate::history::now() - 60,
+    };
+    let pass = |report: ForwardedReport| {
+        let (org, net) = (&org, &net);
+        async move { signed_post(org, net, "/report", &report).await }
+    };
+    let kept = || async { net.db.reports().await.unwrap() };
+    let sam = format!("sam@{NET}");
+
+    // Kept, with the server that passed it on and nobody who made it.
+    assert_eq!(pass(report(&sam)).await.0, StatusCode::OK);
+    let reports = kept().await;
+    assert_eq!(reports.len(), 1);
+    let first = &reports[0];
+    assert_eq!(
+        (first.from.as_str(), first.forwarded_by.as_deref()),
+        ("", Some(ORG))
+    );
+    assert_eq!(
+        (first.about.as_str(), first.quoted.as_deref()),
+        (sam.as_str(), Some("the words"))
+    );
+    assert!(!first.forward && first.other_server(NET).is_none());
+
+    // A server names only its own people as reporters and its own
+    // channels.
+    for (bad, says) in [
+        (
+            ForwardedReport {
+                from: Some(format!("kim@{COM}")),
+                ..report(&sam)
+            },
+            "the reporter is not an account of yours",
+        ),
+        (
+            ForwardedReport {
+                channel: Some(format!("General@{COM}")),
+                ..report(&sam)
+            },
+            "the channel is not one of yours",
+        ),
+        // Nothing of this server's: someone on a third server, or on
+        // the sender, in a room this server does not host.
+        (report(&format!("sam@{COM}")), refusal::NOT_ABOUT_HERE),
+        (
+            ForwardedReport {
+                room: Some(heimdall_e2ee::RoomKey::random().id()),
+                ..report(&format!("kim@{ORG}"))
+            },
+            refusal::NOT_ABOUT_HERE,
+        ),
+        (report("sam"), "the report names no address"),
+        (
+            ForwardedReport {
+                reason: "  ".into(),
+                ..report(&sam)
+            },
+            "a report says what happened",
+        ),
+        (
+            ForwardedReport {
+                quoted: Some("x".repeat(heimdall_proto::MAX_REPORT_TEXT + 1)),
+                ..report(&sam)
+            },
+            "a report says what happened",
+        ),
+        (
+            ForwardedReport {
+                room: Some("not a room".into()),
+                ..report(&sam)
+            },
+            "the conversation's id could not be read",
+        ),
+    ] {
+        let (status, reason) = pass(bad).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reason}");
+        assert!(reason.contains(says), "{reason}");
+    }
+    // One about an account this server does not have is answered like
+    // one that was kept, and dropped.
+    assert_eq!(
+        pass(report(&format!("nobody@{NET}"))).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(kept().await.len(), 1);
+    // A time from the future is not believed.
+    let ahead = ForwardedReport {
+        from: Some(format!("Kim@{ORG}")),
+        channel: Some(format!("General@{ORG}")),
+        at: crate::history::now() + 86_400,
+        ..report(&sam)
+    };
+    assert_eq!(pass(ahead).await.0, StatusCode::OK);
+    let reports = kept().await;
+    assert_eq!(reports.len(), 2);
+    assert_eq!(reports[1].from, format!("Kim@{ORG}"));
+    assert_eq!(reports[1].channel, Some(format!("General@{ORG}")));
+    assert!(reports[1].at <= crate::history::now());
+
+    // A server is held to its reports an hour: fourteen, and those
+    // refused above counted too.
+    let mut told = None;
+    for _ in 0..9 {
+        let (status, reason) = pass(report(&sam)).await;
+        if status != StatusCode::OK {
+            told = Some((status, reason));
+            break;
+        }
+    }
+    assert_eq!(
+        told,
+        Some((StatusCode::TOO_MANY_REQUESTS, OVER_LIMIT.to_string()))
+    );
+    assert_eq!(kept().await.len(), 5);
+}
+
+#[tokio::test]
 async fn a_blocked_sender_is_answered_like_any_other_and_dropped() {
     let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
     let (kim, _) = account(&net, "Kim", 1).await;
@@ -1298,6 +1430,26 @@ async fn event(link: &mut Link, conn: u64) -> RoomEvent {
             event
         }
         other => panic!("unexpected {other:?}"),
+    }
+}
+
+/// The next event for connection `conn` that `pick` takes, passing over
+/// what the hub tells the link's other connections meanwhile.
+async fn event_for<T>(
+    link: &mut Link,
+    conn: u64,
+    mut pick: impl FnMut(RoomEvent) -> Option<T>,
+) -> T {
+    loop {
+        match heard(link).await {
+            Some(LinkFrame::Events { to, event }) if to == vec![conn] => {
+                if let Some(found) = pick(event) {
+                    return found;
+                }
+            }
+            Some(_) => {}
+            None => panic!("the hub closed the link"),
+        }
     }
 }
 
@@ -1699,6 +1851,233 @@ async fn what_waits_too_long_for_a_follower_is_dropped_and_noted() {
     // The follower has everything up to a number: that much is deleted.
     db.delivered(NET, waiting[1].id).await.unwrap();
     assert_eq!(db.deliveries_waiting(NET).await.unwrap().0, 1);
+}
+
+#[tokio::test]
+async fn a_server_that_keeps_sending_past_its_limits_loses_its_link() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    // One kilobyte a second, ten seconds' worth at once.
+    let (_org, net) = two(|_, section| {
+        section.limits.new_peer_percent = 100;
+        section.limits.link_kilobytes_per_second = 1;
+    })
+    .await;
+    let mut hostile = link(&net, ORG).await;
+    say(
+        &mut hostile,
+        &LinkFrame::Conn {
+            conn: 1,
+            account: heimdall_proto::address_key("Sam", NET),
+            challenge: vec![7u8; 32],
+            hidden: false,
+        },
+    )
+    .await;
+    // Audio counts against the link's bytes: three frames of 4,000
+    // bytes are more than it may send at once. The last is dropped
+    // without a word, as audio is.
+    for _ in 0..3 {
+        let framed = heimdall_proto::federation::link_audio_up(1, &[0u8; 4000]);
+        hostile.send(Message::Binary(framed.into())).await.unwrap();
+    }
+    // Requests use up what is left (each of these is refused for
+    // itself, which still counts), and then they are refused for the
+    // limit and their device is told.
+    let leave = serde_json::to_string(&LinkFrame::Request {
+        conn: 1,
+        request: RoomRequest::Fetch {
+            room: RoomKey::random().id(),
+            from_epoch: None,
+        },
+    })
+    .unwrap();
+    let mut asked = 0;
+    loop {
+        hostile
+            .send(Message::Text(leave.clone().into()))
+            .await
+            .unwrap();
+        match event(&mut hostile, 1).await {
+            RoomEvent::Rejected { .. } => {}
+            refused => {
+                assert_eq!(
+                    error(refused),
+                    "Your server is sending too fast. Slow down."
+                );
+                break;
+            }
+        }
+        asked += 1;
+        assert!(asked < 100, "the link's bytes are not limited");
+    }
+    // It keeps at it, and the link is closed.
+    for _ in 0..super::host::LINK_STRIKES + 100 {
+        if hostile
+            .send(Message::Text(leave.clone().into()))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    while heard(&mut hostile).await.is_some() {}
+    // It may not open another for a while, and is told for how long.
+    match net.federation().await.open_link(ORG).await {
+        Err(SendError::Busy { domain, seconds }) => {
+            assert_eq!(domain, ORG);
+            assert!((1..=300).contains(&seconds), "{seconds}");
+        }
+        other => panic!("a new link was not refused: {:?}", other.map(|_| ())),
+    }
+}
+
+#[tokio::test]
+async fn an_account_the_operator_cut_off_leaves_no_notes_and_opens_no_rooms() {
+    let (org, net) = two(|_, section| {
+        section.limits.new_peer_percent = 100;
+        section.limits.notes_per_sender_per_minute = 1000;
+        section.limits.notes_per_minute = 1000;
+    })
+    .await;
+    let (kim, _) = account(&org, "Kim", 1).await;
+    let key = RoomKey::random();
+    let challenge = vec![7u8; 32];
+    let sam = heimdall_proto::address_key("Sam", NET);
+    let ana = heimdall_proto::address_key("Ana", NET);
+    let intro = |conn: u64, account: &str| LinkFrame::Conn {
+        conn,
+        account: account.into(),
+        challenge: challenge.clone(),
+        hidden: false,
+    };
+    let open = |conn: u64, account: &str| {
+        let at = clock();
+        LinkFrame::Request {
+            conn,
+            request: RoomRequest::Open {
+                room: key.id(),
+                hub: Some(ORG.into()),
+                at: Some(at),
+                auth_key: key.auth_key(),
+                proof: key.prove_remote(&challenge, ORG, account, at),
+                watch: None,
+            },
+        }
+    };
+    let note = |from: &str| Note {
+        to: "kim".into(),
+        from: from.into(),
+        data: b"sealed".to_vec(),
+    };
+    let waiting = || async { org.db.inbox(kim).await.unwrap().len() };
+
+    // Both are in a room this server hosts.
+    let mut follower = link(&net, ORG).await;
+    for (conn, account) in [(1, &sam), (2, &ana)] {
+        say(&mut follower, &intro(conn, account)).await;
+        say(&mut follower, &open(conn, account)).await;
+        event_for(&mut follower, conn, |e| {
+            matches!(e, RoomEvent::Opened { .. }).then_some(())
+        })
+        .await;
+    }
+    let failed = |e: RoomEvent| match e {
+        RoomEvent::Error { message, .. } => Some(message),
+        _ => None,
+    };
+
+    // Any spelling of the address cuts the account off.
+    assert!(
+        org.db
+            .set_federation_account_blocked(&sam, true)
+            .await
+            .unwrap()
+    );
+    assert!(
+        org.federation()
+            .await
+            .blocks_account(&format!("SAM@{}", NET.to_uppercase()))
+    );
+    // Within moments the running server reads its lists again. From
+    // then on the account's note is answered like one that was left,
+    // and dropped. The rest of its server is not affected.
+    let mut kept = 0;
+    let mut dropped = false;
+    for _ in 0..200 {
+        assert_eq!(
+            signed_post(&net, &org, "/inbox", &note(&format!("Sam@{NET}")))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        let now = waiting().await;
+        if now == kept {
+            dropped = true;
+            break;
+        }
+        kept = now;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(dropped, "the account's notes are still kept");
+    assert_eq!(
+        signed_post(&net, &org, "/inbox", &note(&ana)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(waiting().await, kept + 1);
+
+    // Its device leaves the room at the next thing its server says, and
+    // is told why. The other stays.
+    let cut_off = format!("{ORG} has blocked your account.");
+    say(&mut follower, &intro(3, &sam)).await;
+    assert_eq!(event_for(&mut follower, 1, failed).await, cut_off);
+    assert_eq!(event_for(&mut follower, 3, failed).await, cut_off);
+    say(&mut follower, &open(1, &sam)).await;
+    assert_eq!(
+        event_for(&mut follower, 1, failed).await,
+        "Open the conversation again."
+    );
+    say(
+        &mut follower,
+        &LinkFrame::Request {
+            conn: 2,
+            request: RoomRequest::Fetch {
+                room: key.id(),
+                from_epoch: None,
+            },
+        },
+    )
+    .await;
+    let still_in = event_for(&mut follower, 2, |e| match e {
+        RoomEvent::State { .. } => Some(true),
+        RoomEvent::Error { .. } => Some(false),
+        _ => None,
+    })
+    .await;
+    assert!(still_in);
+
+    // Let back, it opens the room again.
+    org.db
+        .set_federation_account_blocked(&sam, false)
+        .await
+        .unwrap();
+    let mut conn = 4;
+    loop {
+        say(&mut follower, &intro(conn, &sam)).await;
+        say(&mut follower, &open(conn, &sam)).await;
+        let opened = event_for(&mut follower, conn, |e| match e {
+            RoomEvent::Opened { .. } => Some(true),
+            RoomEvent::Error { .. } => Some(false),
+            _ => None,
+        })
+        .await;
+        if opened {
+            break;
+        }
+        conn += 1;
+        assert!(conn < 200, "the account is still cut off");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 #[tokio::test]

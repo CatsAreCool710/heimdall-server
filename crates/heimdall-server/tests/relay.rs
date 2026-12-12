@@ -6556,8 +6556,11 @@ async fn reports_reach_moderators_and_stay_out_of_logs() {
     let report = |about: &str, reason: &str| ClientMessage::Report {
         about: about.into(),
         room: Some(club.id()),
+        hub: None,
         reason: reason.into(),
         quoted: Some("the very secret words".into()),
+        forward: false,
+        forward_with_name: false,
     };
 
     for (bad, says) in [

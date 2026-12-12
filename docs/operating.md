@@ -49,9 +49,12 @@ the server's own user, `sudo -u heimdall heimdall-server ...`; see
   [channels and rooms](#channels-and-rooms).
 - `room purge ROOM`: delete a room's stored history.
 - `federation list`, `federation block DOMAIN`, `federation allow DOMAIN`,
-  `federation unblock DOMAIN`, `federation forget DOMAIN`,
+  `federation unblock DOMAIN`, `federation block-account ADDRESS`,
+  `federation unblock-account ADDRESS`, `federation forget DOMAIN`,
   `federation rotate-key`, `federation revoke-key ID` and
   `federation ping DOMAIN`: see [federation](#federation).
+- `report list`, `report forward ID` and `report dismiss ID`: see
+  [reports](accounts.md#reports).
 
 Apart from `serve`, the commands print only warnings and their own
 results.
@@ -736,6 +739,20 @@ not talk to that server.
   counts. Its place on the lists stays. The next time the two servers
   talk, it counts as a new server.
 
+- `heimdall-server federation block-account ADDRESS` cuts one account
+  on another server off from yours, such as `kim@example.net`. Your
+  server drops the contact requests and channel invites that account
+  leaves for your people, and answers its server as if they were left.
+  The account opens no conversation your server hosts, and leaves the
+  ones it has open: its app is told "DOMAIN has blocked your account.",
+  with your server's domain. The rest of its server is not affected. It
+  can still be in conversations that other servers host with your
+  people. The command says "Blocked ADDRESS. Its notes to this server's
+  people are dropped, and it opens no conversation this server hosts.
+  The rest of its server is not affected."
+- `heimdall-server federation unblock-account ADDRESS` undoes that. It
+  says "Unblocked ADDRESS."
+
 A running server follows each of these within 5 seconds, without a
 restart. Changes to `mode`, `allow` and `block` in the config file need
 a restart. The block file does not: the server reads it again within 5
@@ -751,6 +768,8 @@ seconds of a change.
   was first and last seen, its key ids, and this hour's requests from it,
   to it and refused for being over the limit.
 - Each server on a list that yours has never talked to.
+- "Blocked accounts:" and the accounts on other servers that you cut
+  off, if there are any.
 
 ### Checking that two servers accept each other
 
@@ -781,6 +800,14 @@ says why, such as "it closed", "it went quiet" or "it named an account
 that is not its own". "dropped items held for a server that could not
 be reached" gives the server and how many. The log never names a
 conversation or an account for any of this.
+
+A server that keeps sending past its limits on its link is logged at
+the `warn` level: "closed the link of a server that kept sending past
+its limits; it may open another after that long", with the domain and
+the seconds. "a report was passed on to another server" and "another
+server passed on a report" are logged at the `info` level with the
+other server's domain, and never with what the report says or whom it
+names.
 
 ## Limits
 

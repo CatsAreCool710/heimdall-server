@@ -19,6 +19,36 @@ pub struct NewReport<'a> {
     pub channel: Option<&'a str>,
     pub reason: &'a str,
     pub quoted: Option<&'a str>,
+    /// The server that hosts `room`, if it is another.
+    pub hub: Option<&'a str>,
+    /// The reporter lets the staff pass it on to another server's, and
+    /// with their address.
+    pub forward: bool,
+    pub forward_with_name: bool,
+    /// The server that passed it on to this one.
+    pub forwarded_by: Option<&'a str>,
+    /// When it was made: Unix time.
+    pub at: i64,
+}
+
+const REPORT_COLUMNS: &str = "id, from_address, about, room, channel, reason, quoted, at,                               forward, forward_with_name, hub, forwarded_by, passed_to";
+
+fn report_from(r: &sqlx::sqlite::SqliteRow) -> Report {
+    Report {
+        id: r.get("id"),
+        from: r.get("from_address"),
+        about: r.get("about"),
+        room: r.get("room"),
+        channel: r.get("channel"),
+        reason: r.get("reason"),
+        quoted: r.get("quoted"),
+        at: r.get("at"),
+        forward: r.get("forward"),
+        forward_with_name: r.get("forward_with_name"),
+        hub: r.get("hub"),
+        forwarded_by: r.get("forwarded_by"),
+        passed_to: r.get("passed_to"),
+    }
 }
 
 /// The Unix time members who opened a channel before it no longer count.
@@ -223,8 +253,9 @@ impl Db {
     pub async fn add_report(&self, report: &NewReport<'_>) -> anyhow::Result<i64> {
         let mut tx = self.begin_write().await?;
         let id = sqlx::query(
-            "INSERT INTO reports (from_address, about, room, channel, reason, quoted, at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO reports (from_address, about, room, channel, reason, quoted, at,
+                                  forward, forward_with_name, hub, forwarded_by)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(report.from)
         .bind(report.about)
@@ -232,7 +263,11 @@ impl Db {
         .bind(report.channel)
         .bind(report.reason)
         .bind(report.quoted)
-        .bind(crate::history::now())
+        .bind(report.at)
+        .bind(report.forward)
+        .bind(report.forward_with_name)
+        .bind(report.hub)
+        .bind(report.forwarded_by)
         .execute(&mut *tx)
         .await?
         .last_insert_rowid();
@@ -248,25 +283,29 @@ impl Db {
 
     /// Every report kept, oldest first.
     pub async fn reports(&self) -> anyhow::Result<Vec<Report>> {
-        let rows = sqlx::query(
-            "SELECT id, from_address, about, room, channel, reason, quoted, at
-               FROM reports ORDER BY id",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows
-            .into_iter()
-            .map(|r| Report {
-                id: r.get("id"),
-                from: r.get("from_address"),
-                about: r.get("about"),
-                room: r.get("room"),
-                channel: r.get("channel"),
-                reason: r.get("reason"),
-                quoted: r.get("quoted"),
-                at: r.get("at"),
-            })
-            .collect())
+        let sql = format!("SELECT {REPORT_COLUMNS} FROM reports ORDER BY id");
+        let rows = sqlx::query(&sql).fetch_all(&self.pool).await?;
+        Ok(rows.iter().map(report_from).collect())
+    }
+
+    /// One report, if it is still kept.
+    pub async fn report(&self, id: i64) -> anyhow::Result<Option<Report>> {
+        let sql = format!("SELECT {REPORT_COLUMNS} FROM reports WHERE id = ?");
+        let row = sqlx::query(&sql)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.as_ref().map(report_from))
+    }
+
+    /// Notes that a report was passed on to the server of `domain`.
+    pub async fn report_passed(&self, id: i64, domain: &str) -> anyhow::Result<()> {
+        sqlx::query("UPDATE reports SET passed_to = ? WHERE id = ?")
+            .bind(domain)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     /// Deletes a report. False if there is none with that id.
@@ -294,6 +333,11 @@ mod tests {
                 channel: None,
                 reason: &format!("report {i}"),
                 quoted: None,
+                hub: None,
+                forward: false,
+                forward_with_name: false,
+                forwarded_by: None,
+                at: i,
             })
             .await
             .unwrap();

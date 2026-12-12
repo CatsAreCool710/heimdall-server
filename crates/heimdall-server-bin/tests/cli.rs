@@ -170,6 +170,11 @@ fn admin_commands() {
     ok(&config, &["user", "delete", "Sam"], None);
     assert!(fails(&config, &["user", "delete", "Sam"]).contains("No account named"));
 
+    // Reports: none yet, and none is passed on while federation is off.
+    assert!(ok(&config, &["report", "list"], None).contains("No reports are waiting."));
+    assert!(fails(&config, &["report", "dismiss", "7"]).contains("There is no report 7."));
+    assert!(fails(&config, &["report", "forward", "7"]).contains("Federation is off"));
+
     // The database sits next to the config file.
     assert!(dir.path().join("heimdall.db").exists());
 }
@@ -511,6 +516,28 @@ fn two_servers_federate_from_the_command_line() {
         "{list}"
     );
     assert!(list.contains("Its keys: "), "{list}");
+
+    // One account there is cut off, and let back.
+    let sam = format!("Sam@{NET}");
+    let blocked = ok(&org, &["federation", "block-account", &sam], None);
+    assert!(
+        blocked.starts_with(&format!("Blocked sam@{NET}.")),
+        "{blocked}"
+    );
+    assert!(ok(&org, &["federation", "block-account", &sam], None).contains("is blocked already"));
+    assert!(
+        ok(&org, &["federation", "list"], None).contains(&format!("Blocked accounts: sam@{NET}.")),
+    );
+    assert!(
+        fails(
+            &org,
+            &["federation", "block-account", &format!("sam@{ORG}")]
+        )
+        .contains("is an account on this server")
+    );
+    assert!(fails(&org, &["federation", "block-account", "sam"]).contains("full address"));
+    ok(&org, &["federation", "unblock-account", &sam], None);
+    assert!(fails(&org, &["federation", "unblock-account", &sam]).contains("is not blocked"));
 
     // Blocked: nothing is sent, at once.
     ok(&org, &["federation", "block", NET], None);

@@ -235,6 +235,70 @@ Reports are kept in the database until a moderator dismisses them, at
 most the newest 1,000. The server never logs what a report says, who sent
 it or whom it is about.
 
+Moderators read and dismiss reports in the apps. An operator can do the
+same from the command line:
+
+- `heimdall-server report list` shows the reports that wait, oldest
+  first, one on each line: its number, when it was made, who reported
+  whom, where and why, and what was quoted.
+- `heimdall-server report dismiss ID` deletes one. It says "Report ID
+  dismissed."
+
+#### Reports and other servers
+
+With [federation](operating.md#federation) on, a report can be about
+someone on another server, or about something that happened in a
+conversation another server hosts. The report still goes to your
+server's moderators only. The reporter chooses in the app whether your
+moderators may pass it on to the moderators of that server, and whether
+their own address may go with it. Passing on is allowed to start with,
+and the reporter's address is left out to start with.
+
+`report list` ends such a report with one of these:
+
+- "example.net is another server; the reporter allows passing it on,
+  without their name."
+- "example.net is another server; the reporter allows passing it on,
+  with their name."
+- "example.net is another server; the reporter does not allow passing
+  it on."
+- "Passed on to example.net."
+
+A moderator passes a report on from the apps, or you run
+`heimdall-server report forward ID` while the server is running. It
+goes to the server the reported person is on. If that person is on
+your server, it goes to the server that hosts the conversation. The
+command says "Passed report ID on to example.net, without the
+reporter's name." or "with the reporter's name." It refuses when the
+reporter did not allow it, when the report was passed on before, and
+when the report is about nobody and no conversation on another server.
+
+What crosses is the reported person's address, what the reporter says
+happened, the copy of what was said if there is one, and when the
+report was made. The reporter's address crosses only if they chose
+that. The conversation is named only to the server that hosts it, and
+a public channel on your server by its name. A report never carries a
+signed message, so it proves nothing on the other server either.
+
+A report that another server passed on to yours is in the same list.
+`report list` says "someone on example.net, who is not named," in
+place of the reporter when the address was left out, and ends the line
+with "Passed on by example.net." When that server passed on more than
+one report about the same person on the same day, the later ones say
+how many came before and "together they count as one", so that one
+server cannot make a person look reported by many. Your server takes a
+report from another server only about one of your accounts or a
+conversation your server hosts, and at most
+[`reports_per_hour`](configuration.md#federationlimits) from each
+server. A report that was passed on to your server is not passed on
+again.
+
+When you do not want a report passed on, or it was not allowed, you can
+still act on your own server: `heimdall-server federation block-account
+ADDRESS` cuts one account on another server off, and
+`heimdall-server federation block DOMAIN` its whole server. See
+[which servers yours talks to](operating.md#which-servers-yours-talks-to).
+
 ## Account commands
 
 Every `heimdall-server user` command:

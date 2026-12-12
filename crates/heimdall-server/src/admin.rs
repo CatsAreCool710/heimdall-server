@@ -168,6 +168,14 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
             }
             "Report dismissed.".to_string()
         }
+        AdminRequest::ForwardReport { id } => {
+            let Some(federation) = &state.federation else {
+                return Err(
+                    "Federation is off on this server, so a report cannot be passed on.".into(),
+                );
+            };
+            federation.forward_report(id).await.map_err(internal)??
+        }
         AdminRequest::Approve { name } => {
             if !db.approve_signup(&name).await.map_err(internal)? {
                 return Err(format!("No sign-up request from {name}."));

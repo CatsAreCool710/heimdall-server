@@ -2457,3 +2457,179 @@ async fn a_follower_keeps_its_own_people_to_a_channels_bans() {
     }
     ana.quiet().await;
 }
+
+/// Asks as server staff, and gives what the server said was done.
+async fn staff_asks(person: &mut Person, request: heimdall_proto::AdminRequest) -> String {
+    person.send(ClientMessage::Admin(request)).await;
+    loop {
+        match person.next().await {
+            // Staff are told of each new report as it comes.
+            ServerMessage::Notice { message } if message.starts_with("A new report") => {}
+            ServerMessage::Notice { message } | ServerMessage::Error { message } => {
+                return message;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_report_is_passed_on_only_as_its_reporter_allows() {
+    use heimdall_proto::AdminRequest;
+    let all = servers(&[ORG, NET], |_, _| {}).await;
+    let (org, net) = (&all[0], &all[1]);
+    org.db.set_moderator("Sam", true).await.unwrap();
+    let mut kim = Person::login(org, "Kim", "kim-device").await;
+    let mut staff = Person::login(org, "Sam", "sam-device").await;
+    // A room on the other server, which Kim opened there, and one
+    // nobody here ever opened.
+    let mut ana = Person::login(net, "Ana", "ana-device").await;
+    let key = RoomKey::random();
+    start_room(&mut ana, &key).await;
+    kim.open(&key, Some(NET)).await;
+
+    let sam_net = at("sam", NET);
+    let report = |about: &str, forward: bool, with_name: bool| ClientMessage::Report {
+        about: about.into(),
+        room: None,
+        hub: None,
+        reason: "they keep shouting".into(),
+        quoted: Some("the words".into()),
+        forward,
+        forward_with_name: with_name,
+    };
+    async fn reported(kim: &mut Person, report: ClientMessage) {
+        kim.send(report).await;
+        kim.wait(|m| (m == ServerMessage::Reported).then_some(()))
+            .await;
+    }
+    async fn pass(staff: &mut Person, id: i64) -> String {
+        staff_asks(staff, AdminRequest::ForwardReport { id }).await
+    }
+
+    // 1: not to be passed on. 2: passed on, without a name. 3: with it.
+    // 4: about someone on this server, in the room the other hosts.
+    // 5: about someone here, and nowhere else.
+    reported(&mut kim, report(&sam_net, false, true)).await;
+    reported(&mut kim, report(&sam_net, true, false)).await;
+    reported(&mut kim, report(&sam_net, true, true)).await;
+    reported(
+        &mut kim,
+        ClientMessage::Report {
+            about: at("ana", ORG),
+            room: Some(key.id()),
+            hub: Some(NET.into()),
+            reason: "in that room".into(),
+            quoted: None,
+            forward: true,
+            forward_with_name: false,
+        },
+    )
+    .await;
+    reported(&mut kim, report(&at("ana", ORG), true, false)).await;
+    // A room on a server where nobody here opened it is not believed.
+    kim.send(ClientMessage::Report {
+        about: sam_net.clone(),
+        room: Some(RoomKey::random().id()),
+        hub: Some(NET.into()),
+        reason: "made up".into(),
+        quoted: None,
+        forward: true,
+        forward_with_name: false,
+    })
+    .await;
+    assert_eq!(kim.error().await, "Invalid conversation ID.");
+
+    let kept = org.db.reports().await.unwrap();
+    assert_eq!(kept.len(), 5);
+    let ids: Vec<i64> = kept.iter().map(|r| r.id).collect();
+    // Asking to be named without allowing it to be passed on names
+    // nobody.
+    assert!(!kept[0].forward && !kept[0].forward_with_name);
+    assert_eq!(kept[3].hub.as_deref(), Some(NET));
+
+    assert_eq!(
+        pass(&mut staff, ids[0]).await,
+        format!(
+            "The reporter did not allow report {} to be passed on to {NET}.",
+            ids[0]
+        )
+    );
+    assert!(net.db.reports().await.unwrap().is_empty());
+    assert_eq!(
+        pass(&mut staff, ids[1]).await,
+        format!(
+            "Passed report {} on to {NET}, without the reporter's name.",
+            ids[1]
+        )
+    );
+    assert_eq!(
+        pass(&mut staff, ids[2]).await,
+        format!(
+            "Passed report {} on to {NET}, with the reporter's name.",
+            ids[2]
+        )
+    );
+    assert_eq!(
+        pass(&mut staff, ids[3]).await,
+        format!(
+            "Passed report {} on to {NET}, without the reporter's name.",
+            ids[3]
+        )
+    );
+    assert_eq!(
+        pass(&mut staff, ids[4]).await,
+        format!(
+            "Report {} is about nobody and no conversation on another server.",
+            ids[4]
+        )
+    );
+    // Once only, and not one that is gone.
+    assert_eq!(
+        pass(&mut staff, ids[1]).await,
+        format!("Report {} was already passed on to {NET}.", ids[1])
+    );
+    assert_eq!(pass(&mut staff, 999).await, "There is no report 999.");
+    // Only staff pass reports on.
+    kim.send(ClientMessage::Admin(AdminRequest::ForwardReport {
+        id: ids[1],
+    }))
+    .await;
+    kim.error().await;
+
+    // What the other server's staff have: no name unless the reporter
+    // chose, the room only where that server hosts it, and where it
+    // came from.
+    let there = net.db.reports().await.unwrap();
+    assert_eq!(there.len(), 3);
+    assert!(
+        there
+            .iter()
+            .all(|r| r.forwarded_by.as_deref() == Some(ORG) && !r.forward && r.hub.is_none())
+    );
+    assert_eq!(
+        (there[0].from.as_str(), there[0].about.as_str()),
+        ("", sam_net.as_str())
+    );
+    assert_eq!(there[0].reason, "they keep shouting");
+    assert_eq!(there[0].quoted.as_deref(), Some("the words"));
+    assert_eq!(there[1].from, format!("Kim@{ORG}"));
+    assert_eq!(
+        (there[2].from.as_str(), there[2].room.clone()),
+        ("", Some(key.id()))
+    );
+    assert_eq!(there[0].room, None);
+    // And what this server's staff see of theirs.
+    let here = org.db.reports().await.unwrap();
+    assert_eq!(here[1].passed_to.as_deref(), Some(NET));
+    assert_eq!(here[0].passed_to, None);
+    // One that came from another server is not passed on again.
+    net.db.set_moderator("Ana", true).await.unwrap();
+    assert_eq!(
+        staff_asks(&mut ana, AdminRequest::ForwardReport { id: there[1].id }).await,
+        format!(
+            "Report {} was passed on to this server by {ORG}. It is not passed on again.",
+            there[1].id
+        )
+    );
+}

@@ -27,6 +27,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/s2s/1/directory", post(directory))
         .route("/s2s/1/channel", post(channel))
         .route("/s2s/1/inbox", post(inbox))
+        .route("/s2s/1/report", post(super::reports::report))
         .route("/s2s/1/deliver", post(super::host::deliver))
         .route("/s2s/1/since", post(super::host::since))
         .route("/s2s/1/wake", post(super::follow::wake))
@@ -137,7 +138,7 @@ async fn keys_changed(State(state): State<AppState>, signed: Signed) -> StatusCo
 }
 
 /// Something went wrong here, not with the request.
-fn failed(what: &str, e: &anyhow::Error) -> Response {
+pub(crate) fn failed(what: &str, e: &anyhow::Error) -> Response {
     tracing::error!("{what}: {e:#}");
     StatusCode::INTERNAL_SERVER_ERROR.into_response()
 }
@@ -262,7 +263,9 @@ async fn inbox(
     let done = axum::Json(serde_json::json!({}));
     // Dropped, and answered like one that was left: whoever is blocked is
     // not told.
-    if state.db.blocks(user_id, &sender).await.map_err(failed)? {
+    if federation.blocks_account(&sender)
+        || state.db.blocks(user_id, &sender).await.map_err(failed)?
+    {
         return Ok(done);
     }
     let Some(item) = state

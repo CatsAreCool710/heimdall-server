@@ -119,8 +119,13 @@ pub struct FederationLimits {
     /// Room requests a second it may pass on from its people's devices
     /// over its live link, after a burst of ten seconds' worth.
     pub link_requests_per_second: u32,
+    /// Kilobytes a second it may send over its live link, requests and
+    /// audio together, after a burst of ten seconds' worth.
+    pub link_kilobytes_per_second: u32,
     /// Devices of its people that may have rooms open here at once.
     pub link_connections: u32,
+    /// Reports its staff may pass on to this server's an hour.
+    pub reports_per_hour: u32,
     /// Megabytes of sealed items kept for it while it cannot be reached.
     /// Past that the oldest are dropped, and it is told of the gap.
     pub queue_megabytes: u32,
@@ -137,7 +142,9 @@ impl Default for FederationLimits {
             notes_per_minute: 60,
             notes_per_sender_per_minute: 6,
             link_requests_per_second: 100,
+            link_kilobytes_per_second: 1024,
             link_connections: 2000,
+            reports_per_hour: 20,
             queue_megabytes: 64,
             new_peer_percent: 25,
         }
@@ -165,7 +172,13 @@ impl FederationLimits {
             self.link_requests_per_second,
             100_000,
         )?;
+        within(
+            "link_kilobytes_per_second",
+            self.link_kilobytes_per_second,
+            100_000,
+        )?;
         within("link_connections", self.link_connections, 1_000_000)?;
+        within("reports_per_hour", self.reports_per_hour, 100_000)?;
         within("queue_megabytes", self.queue_megabytes, 100_000)?;
         within("new_peer_percent", self.new_peer_percent, 100)
     }
@@ -1059,6 +1072,16 @@ mode = "open"
 # and from one of its accounts.
 # notes_per_minute = {fed_notes}
 # notes_per_sender_per_minute = {fed_sender_notes}
+# Over its link, for conversations this server hosts: requests a second
+# and kilobytes a second, each after a burst of ten seconds' worth, and
+# its people's devices connected at once.
+# link_requests_per_second = {fed_link_requests}
+# link_kilobytes_per_second = {fed_link_kilobytes}
+# link_connections = {fed_link_connections}
+# Reports its moderators may pass on to this server's an hour.
+# reports_per_hour = {fed_reports}
+# Megabytes of encrypted messages held for it while it cannot be reached.
+# queue_megabytes = {fed_queue}
 # new_peer_percent = {fed_new}
 "#,
         port = heimdall_proto::DEFAULT_PORT,
@@ -1082,6 +1105,11 @@ mode = "open"
         fed_lookups = FederationLimits::default().lookups_per_minute,
         fed_notes = FederationLimits::default().notes_per_minute,
         fed_sender_notes = FederationLimits::default().notes_per_sender_per_minute,
+        fed_link_requests = FederationLimits::default().link_requests_per_second,
+        fed_link_kilobytes = FederationLimits::default().link_kilobytes_per_second,
+        fed_link_connections = FederationLimits::default().link_connections,
+        fed_reports = FederationLimits::default().reports_per_hour,
+        fed_queue = FederationLimits::default().queue_megabytes,
     )
 }
 
