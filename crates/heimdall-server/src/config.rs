@@ -279,8 +279,8 @@ pub struct ServerSection {
     /// which overrides this until `heimdall-server motd --reset`.
     #[serde(default)]
     pub motd: Option<String>,
-    /// The message of the day from a file, for a longer one. Relative to
-    /// the config file.
+    /// The message of the day from a file, for one over several lines.
+    /// Relative to the config file. At most as long as `motd`.
     #[serde(default)]
     pub motd_file: Option<PathBuf>,
     /// How long until the server is back after a restart, in seconds, as
@@ -527,7 +527,16 @@ impl FileConfig {
             let file = placed(file);
             let text = std::fs::read_to_string(&file)
                 .with_context(|| format!("reading server.motd_file {}", file.display()))?;
-            config.server.motd = Some(text.trim().to_string());
+            let text = text.trim();
+            // As server.motd, checked in parse, which cannot see the file.
+            if text.chars().count() > heimdall_proto::MAX_ANNOUNCEMENT_CHARS {
+                bail!(
+                    "server.motd_file {} is longer than {} characters",
+                    file.display(),
+                    heimdall_proto::MAX_ANNOUNCEMENT_CHARS
+                );
+            }
+            config.server.motd = Some(text.to_string());
             config.server.motd_file = Some(file);
         }
         if config.database.path.is_relative() {
@@ -674,8 +683,9 @@ bind = "127.0.0.1:{port}"
 # websocket_url = "wss://heimdall.{domain}/ws"
 
 # The message of the day, sent at login: what the server is for, its
-# rules, who runs it. Or motd_file for a longer one. Admins can change it
-# from the web admin page while the server runs.
+# rules, who runs it; at most 2,000 characters. Or motd_file, for one over
+# several lines. Admins can change it from the web admin page while the
+# server runs.
 # motd = "Welcome to {domain}. Be kind."
 # motd_file = "motd.txt"
 
@@ -991,5 +1001,36 @@ websocket_url = \"https://a.example/ws\"
         let c = FileConfig::load(&path).unwrap();
         assert_eq!(c.database.path, dir.path().join("heimdall.db"));
         assert_eq!(c.logging.directory, Some(dir.path().join("logs")));
+    }
+
+    #[test]
+    fn the_message_of_the_day_file_has_the_same_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("heimdall.toml");
+        std::fs::write(
+            &path,
+            "[server]\ndomain = \"example.org\"\nmotd_file = \"motd.txt\"\n",
+        )
+        .unwrap();
+        let most = heimdall_proto::MAX_ANNOUNCEMENT_CHARS;
+        // Spaces and line ends at the ends do not count.
+        let text = format!("\n{}\n\n", "é".repeat(most));
+        std::fs::write(dir.path().join("motd.txt"), &text).unwrap();
+        let c = FileConfig::load(&path).unwrap();
+        assert_eq!(c.server.motd.unwrap().chars().count(), most);
+        // One more is refused, as in server.motd.
+        std::fs::write(dir.path().join("motd.txt"), "é".repeat(most + 1)).unwrap();
+        let e = FileConfig::load(&path).unwrap_err().to_string();
+        assert!(e.starts_with("server.motd_file "), "{e}");
+        assert!(
+            e.ends_with(&format!(" is longer than {most} characters")),
+            "{e}"
+        );
+        let inline = format!(
+            "[server]\ndomain = \"example.org\"\nmotd = \"{}\"\n",
+            "é".repeat(most + 1)
+        );
+        let e = FileConfig::parse(&inline).unwrap_err().to_string();
+        assert_eq!(e, format!("server.motd is longer than {most} characters"));
     }
 }

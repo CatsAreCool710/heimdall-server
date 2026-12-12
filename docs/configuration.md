@@ -99,7 +99,11 @@ values instead, apart from the name and who can sign up.
   what the server is for, its rules, who runs it. At most 2,000
   characters.
 - `motd_file` (not set to start with): the message of the day read from a
-  file, for a longer one. Set `motd` or `motd_file`, not both.
+  file, for one over several lines, relative to the config file's folder.
+  Spaces and blank lines at its start and end are dropped. It has the
+  same limit as `motd`: a longer one stops the server starting, with
+  "server.motd_file PATH is longer than 2000 characters". Set `motd` or
+  `motd_file`, not both.
 - `restart_seconds` (`10` to start with): how long until the server is
   back after it stops, in seconds. The server tells the apps this when it
   stops; they keep their sessions, wait that long, then connect again by
