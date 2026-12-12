@@ -77,7 +77,7 @@ pub(crate) struct Host {
     /// The newest link from each server.
     links: Mutex<HashMap<String, HostLink>>,
     /// What sends each server its queue.
-    deliverers: Mutex<HashMap<String, Arc<Deliverer>>>,
+    deliverers: Deliverers,
     /// When each server with no link was last woken about each room.
     woken: Mutex<HashMap<(String, String), Instant>>,
     /// Servers whose link was closed for sending past their limits, and
@@ -146,10 +146,56 @@ struct HostLink {
 /// Wakes the task that sends one server its queue.
 #[derive(Default)]
 struct Deliverer {
-    /// Something new waits.
-    wake: Notify,
     /// The server is back: try now, whatever the wait.
     retry: Notify,
+    /// Woken since it last looked. Set and read with the deliverers
+    /// held, so that a task with nothing to send ends only when nobody
+    /// woke it meanwhile.
+    woken: std::sync::atomic::AtomicBool,
+}
+
+/// The tasks that send servers their queues: one for each server that
+/// has something waiting, and none for the others. A task for every
+/// server that ever followed a room would be kept for good otherwise.
+#[derive(Default)]
+struct Deliverers(Mutex<HashMap<String, Arc<Deliverer>>>);
+
+impl Deliverers {
+    /// Something waits for `domain`. Gives its task's waker, and
+    /// whether the task is to be started: it has none.
+    fn wake(&self, domain: &str) -> (Arc<Deliverer>, bool) {
+        let mut all = self.0.lock();
+        let (deliverer, start) = match all.get(domain) {
+            Some(deliverer) => (deliverer.clone(), false),
+            None => {
+                let deliverer = Arc::new(Deliverer::default());
+                all.insert(domain.to_string(), deliverer.clone());
+                (deliverer, true)
+            }
+        };
+        deliverer.woken.store(true, Ordering::SeqCst);
+        (deliverer, start)
+    }
+
+    /// The task of `deliverer` is about to look at what waits: a wake
+    /// from now on is for something it may not see.
+    fn looking(deliverer: &Deliverer) {
+        deliverer.woken.store(false, Ordering::SeqCst);
+    }
+
+    /// The task of `deliverer` found nothing waiting for `domain`.
+    /// True if it is to end: nobody woke it since it looked. It is
+    /// forgotten then, and the next wake starts another.
+    fn idle(&self, domain: &str, deliverer: &Arc<Deliverer>) -> bool {
+        let mut all = self.0.lock();
+        if deliverer.woken.load(Ordering::SeqCst) {
+            return false;
+        }
+        if all.get(domain).is_some_and(|d| Arc::ptr_eq(d, deliverer)) {
+            all.remove(domain);
+        }
+        true
+    }
 }
 
 /// One device of another server's account, as this server knows it.
@@ -251,24 +297,15 @@ impl Federation {
     /// `at_once`: the server is known to be back, so do not wait out a
     /// retry.
     pub(crate) fn kick(self: &Arc<Self>, state: &AppState, domain: &str, at_once: bool) {
-        let deliverer = {
-            let mut deliverers = self.host.deliverers.lock();
-            match deliverers.get(domain) {
-                Some(deliverer) => deliverer.clone(),
-                None => {
-                    let deliverer = Arc::new(Deliverer::default());
-                    deliverers.insert(domain.to_string(), deliverer.clone());
-                    tokio::spawn(run_deliverer(
-                        state.clone(),
-                        self.clone(),
-                        domain.to_string(),
-                        deliverer.clone(),
-                    ));
-                    deliverer
-                }
-            }
-        };
-        deliverer.wake.notify_one();
+        let (deliverer, start) = self.host.deliverers.wake(domain);
+        if start {
+            tokio::spawn(run_deliverer(
+                state.clone(),
+                self.clone(),
+                domain.to_string(),
+                deliverer.clone(),
+            ));
+        }
         if at_once {
             deliverer.retry.notify_one();
         }
@@ -432,14 +469,16 @@ async fn run_deliverer(
         if stopping.is_cancelled() {
             return;
         }
+        Deliverers::looking(&deliverer);
         match deliver_batch(&state, &federation, &domain).await {
             Ok(true) => wait = FIRST_RETRY,
             Ok(false) => {
-                wait = FIRST_RETRY;
-                tokio::select! {
-                    _ = deliverer.wake.notified() => {}
-                    _ = stopping.cancelled() => return,
+                // Nothing waits, and nobody woke this since it looked:
+                // it ends, and is started again when something waits.
+                if federation.host.deliverers.idle(&domain, &deliverer) {
+                    return;
                 }
+                wait = FIRST_RETRY;
             }
             Err(e) => {
                 tracing::debug!(peer = %domain, "could not deliver to another server: {e:#}");
@@ -1004,5 +1043,58 @@ pub(crate) async fn deliver(State(state): State<AppState>, signed: Signed) -> Re
             tracing::error!("taking deliveries from another server: {e:#}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A server with nothing waiting for it has no task. One is started
+    /// when something waits, and it ends when it has sent all of it,
+    /// but never while something was queued behind its back.
+    #[test]
+    fn a_task_sends_a_servers_queue_only_while_something_waits() {
+        let all = Deliverers::default();
+        let (first, start) = all.wake("example.net");
+        assert!(start, "nothing sent it its queue yet");
+        // More waits before the task has looked: the same task.
+        let (same, start) = all.wake("example.net");
+        assert!(!start && Arc::ptr_eq(&first, &same));
+        // Another server has its own.
+        let (other, start) = all.wake("example.com");
+        assert!(start && !Arc::ptr_eq(&first, &other));
+
+        // It looks, sends what waits, looks again and finds nothing:
+        // it ends, and the server is forgotten.
+        Deliverers::looking(&first);
+        assert!(all.idle("example.net", &first));
+        assert!(!all.0.lock().contains_key("example.net"));
+        assert!(all.0.lock().contains_key("example.com"));
+        // The next thing that waits starts a new one.
+        let (second, start) = all.wake("example.net");
+        assert!(start && !Arc::ptr_eq(&first, &second));
+
+        // Something is queued after the task looked and before it
+        // ends: it stays, and looks again.
+        Deliverers::looking(&second);
+        let (same, start) = all.wake("example.net");
+        assert!(!start && Arc::ptr_eq(&second, &same));
+        assert!(!all.idle("example.net", &second));
+        assert!(all.0.lock().contains_key("example.net"));
+        Deliverers::looking(&second);
+        assert!(all.idle("example.net", &second));
+
+        // A task that ended does not take its successor with it.
+        let (third, _) = all.wake("example.net");
+        Deliverers::looking(&first);
+        assert!(all.idle("example.net", &first));
+        assert!(
+            all.0
+                .lock()
+                .get("example.net")
+                .is_some_and(|d| Arc::ptr_eq(d, &third))
+        );
+        assert_eq!(all.0.lock().len(), 2);
     }
 }
