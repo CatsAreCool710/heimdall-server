@@ -3203,3 +3203,52 @@ async fn padding_what_is_always_taken_does_not_get_past_the_links_limit() {
         Err(SendError::Busy { .. })
     ));
 }
+
+#[tokio::test]
+async fn a_hubs_number_that_comes_round_keeps_the_new_item_and_spares_the_old() {
+    let db = Db::open_in_memory().await.unwrap();
+    let key = crate::db::hub_key("room", ORG);
+    let at = crate::history::now();
+    let old = db.store_hub_text(&key, 5, at, b"old").await.unwrap();
+    assert!(old.is_some());
+    // The same item again is the one already kept.
+    assert_eq!(db.store_hub_text(&key, 5, at, b"old").await.unwrap(), old);
+    // The hub's database was put back, and it numbers a new message as
+    // it numbered an older one. The new one is kept, under that number;
+    // the old one stays, and no longer answers to it, so that deleting
+    // the new one at the hub leaves the old one alone.
+    let new = db.store_hub_text(&key, 5, at, b"new").await.unwrap();
+    assert!(new.is_some() && new != old, "{new:?} and {old:?}");
+    assert_eq!(db.seq_of_hub_item(&key, 5).await.unwrap(), new);
+    assert_eq!(db.hub_seq_of(&key, old.unwrap()).await.unwrap(), None);
+    assert_eq!(db.hub_seq_of(&key, new.unwrap()).await.unwrap(), Some(5));
+
+    // The same for a voice message, told apart by its sealed talk note.
+    let frames = vec![vec![1u8; 20]; 3];
+    let turn = |note: &'static [u8]| crate::db::NewTurn {
+        room: &key,
+        owner: None,
+        at,
+        note,
+        frames: &frames,
+        epoch: 1,
+        millis: 60,
+    };
+    let first = db.store_hub_turn(6, turn(b"first")).await.unwrap();
+    assert!(first.is_some());
+    assert!(
+        db.store_hub_turn(6, turn(b"first"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let second = db.store_hub_turn(6, turn(b"second")).await.unwrap();
+    assert!(
+        second.is_some(),
+        "a new voice message was taken for an old one"
+    );
+    assert_eq!(
+        db.seq_of_hub_item(&key, 6).await.unwrap(),
+        second.map(|turn| turn.seq)
+    );
+}

@@ -694,7 +694,7 @@ impl Db {
         at: i64,
         data: &[u8],
     ) -> anyhow::Result<Option<u64>> {
-        if let Some(seq) = self.seq_of_hub_item(key, hub_seq).await? {
+        if let Some(seq) = self.kept_hub_item(key, hub_seq, data).await? {
             return Ok(Some(seq));
         }
         let Some(seq) = self.store_text(key, None, at, data).await? else {
@@ -717,7 +717,11 @@ impl Db {
         hub_seq: u64,
         turn: super::NewTurn<'_>,
     ) -> anyhow::Result<Option<heimdall_proto::TurnInfo>> {
-        if self.seq_of_hub_item(turn.room, hub_seq).await?.is_some() {
+        if self
+            .kept_hub_item(turn.room, hub_seq, turn.note)
+            .await?
+            .is_some()
+        {
             return Ok(None);
         }
         let key = turn.room;
@@ -764,6 +768,40 @@ impl Db {
         .execute(&self.pool)
         .await?;
         Ok(done.rows_affected() > 0)
+    }
+
+    /// This server's number for the item the hub numbered `hub_seq`, if
+    /// it is the one whose sealed data (a message, or a turn's talk
+    /// note) is `data`: the hub sent it before. Another item under that
+    /// number means the hub's numbers came round, as they do when its
+    /// database was put back from a copy: the hub no longer has the
+    /// older item, which loses the number here, so that the new one can
+    /// be kept under it and a deletion of the new one never reaches the
+    /// old.
+    async fn kept_hub_item(
+        &self,
+        key: &str,
+        hub_seq: u64,
+        data: &[u8],
+    ) -> anyhow::Result<Option<u64>> {
+        let kept = sqlx::query("SELECT seq, data FROM room_items WHERE room = ? AND hub_seq = ?")
+            .bind(key)
+            .bind(hub_seq as i64)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(kept) = kept else {
+            return Ok(None);
+        };
+        let seq: i64 = kept.get(0);
+        if kept.get::<Vec<u8>, _>(1) == data {
+            return Ok(Some(seq as u64));
+        }
+        sqlx::query("UPDATE room_items SET hub_seq = NULL WHERE room = ? AND seq = ?")
+            .bind(key)
+            .bind(seq)
+            .execute(&self.pool)
+            .await?;
+        Ok(None)
     }
 
     /// This server's number for the item the hub numbered `hub_seq`.
