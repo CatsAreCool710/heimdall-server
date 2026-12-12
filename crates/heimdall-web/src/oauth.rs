@@ -3,24 +3,32 @@
 //! `/oauth/authorize` to log in and approve it, and trades the code it gets
 //! back for a token at `/oauth/token`. The protocol itself is the
 //! oxide-auth library's; this module stores its clients, codes and tokens
-//! and draws the approval page.
+//! and draws the approval page. It also serves the server's metadata
+//! (`/.well-known/oauth-authorization-server`), the account a token is for
+//! (`/api/v1/accounts/verify_credentials`) and logging a token out
+//! (`/oauth/revoke`).
 //!
-//! - Authorization code grant only, with PKCE (S256) always required.
-//! - Scopes: `read` (the account), `talk` (log in to the WebSocket and use
-//!   conversations), `admin` (server administration, for admins).
+//! - Two grants: the authorization code grant, with PKCE (S256) always
+//!   required, and the device authorization grant (RFC 8628) for apps with
+//!   no browser at hand: `/oauth/device` gives them a short code, which the
+//!   person approves at `/device` on any device, while the app asks
+//!   `/oauth/token` until it is answered. Its messages are the oauth2
+//!   crate's types. No refresh tokens: tokens last while they are used.
+//! - Scopes ([`SCOPES`]): `read` (the account's address and whether it is
+//!   an admin), `talk` (log in to the WebSocket and use conversations),
+//!   `admin` (the server's staff tools, for its owners, admins and
+//!   moderators) and `account` (for the person's own Heimdall apps: the
+//!   token is traded, once, for a full device login).
 //! - Tokens are device tokens with a scope and an app: the account page
 //!   lists them by the app's name and logs them out.
 //! - Apps on this computer come back to a loopback address on any port
-//!   (RFC 8252, 7.3). Apps with no browser at hand use the device
-//!   authorization grant (RFC 8628): `/oauth/device` gives them a short
-//!   code, which the person approves at `/device` on any device, while the
-//!   app asks `/oauth/token` until it is answered. The messages are the
-//!   oauth2 crate's types.
+//!   (RFC 8252, 7.3).
 //!
-//! None of this reaches conversations: those are end-to-end encrypted, and
-//! an app with a token is not one of the person's devices. It cannot be
-//! linked as one, nor change the account's keys, devices or vault (see
-//! `app_may` in heimdall-server's crate root).
+//! Without `account`, none of this reaches conversations: those are
+//! end-to-end encrypted, and an app with a token is not one of the
+//! person's devices. It cannot be linked as one, nor change the account's
+//! keys, devices or encrypted contacts and settings (see `app_may` in
+//! heimdall-server's crate root).
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;

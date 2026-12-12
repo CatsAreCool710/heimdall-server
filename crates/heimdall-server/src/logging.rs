@@ -2,16 +2,22 @@
 //!
 //! Logs always go to standard error, which systemd forwards to the journal
 //! (`journalctl -u heimdall`). With `logging.directory` set they also go to
-//! a file per day there, keeping the last 14. `RUST_LOG` overrides the configured level.
+//! a file per day there, keeping the last 14 (`KEEP_DAYS`). `RUST_LOG`
+//! overrides the configured level.
 //!
-//! What gets logged at `info`: startup and settings, logins and logouts with
-//! the client's address, failed logins, new accounts, channel and contact
-//! changes, and talk turns being cut by the time limit, without naming any
-//! account. `debug` adds every talk turn, dropped frames, and which account
-//! each of those lines was about. `trace` adds the libraries' own detail.
-//! No level logs what is said, keys, passwords, tokens or login links: the
+//! What gets logged: at `warn`, failed logins and what the server turned
+//! away or could not do. `info` adds starting and stopping, logins and
+//! sign-ups, new accounts, staff requests carried out or refused, and
+//! password and two-step verification changes. No line at `info` or above
+//! names an account: [`crate::who!`] gives the name only while `debug`
+//! lines are kept. `debug` adds which account each line was about, what a
+//! staff request did, talking starting and stopping, and dropped audio.
+//! `trace` adds the libraries' own detail. Which lines carry the client's
+//! address is `[logging] addresses`, failed logins only to start with. No
+//! level logs what is said, keys, passwords, tokens or login links: the
 //! WebSocket library, whose own trace output prints whole messages, is
-//! held at `info` ([`QUIET`]).
+//! held at `info` ([`QUIET`]). docs/operating.md, "Logs", says the same
+//! for operators.
 //!
 //! Each connection's lines carry a span with a short random id
 //! (`conn{id=7f3a}`), so they can be read together.
