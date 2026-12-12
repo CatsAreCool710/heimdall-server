@@ -444,7 +444,7 @@ impl ReportsSection {
 #[serde(deny_unknown_fields, default)]
 pub struct ChannelsSection {
     /// Who may make public channels: "staff" (to start with),
-    /// "everyone" or "nobody".
+    /// "everyone", "admins" or "nobody".
     pub public: heimdall_proto::ChannelMakers,
     /// Who may make invite-only channels: "everyone" to start with.
     pub private: heimdall_proto::ChannelMakers,
@@ -1139,8 +1139,9 @@ keep_days = 7
 
 [channels]
 # Who may make public channels, and invite-only ones: "everyone", "staff"
-# (the server's moderators, admins and owners) or "nobody". Public
-# channels are the staff's to make unless you open that up.
+# (the server's moderators, admins and owners), "admins" (its admins and
+# owners, not its moderators) or "nobody". Public channels are the
+# staff's to make unless you open that up.
 public = "staff"
 private = "everyone"
 # Most public channels, and most invite-only channels, that one account

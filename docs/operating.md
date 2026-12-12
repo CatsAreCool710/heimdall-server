@@ -654,8 +654,10 @@ have. The apps say so before the owner lists a channel.
 Who can list a channel follows `[channels] public`. With `"staff"`,
 which is what a new server starts with, only your staff (Owners, Admins
 and Moderators) can put a channel they own on the list. With
-`"everyone"`, every account can list a channel it owns. With `"nobody"`,
-nobody can. An account you keep out of public channels with
+`"everyone"`, every account can list a channel it owns. With
+`"admins"`, only your Owners and Admins can, and a Moderator is told
+"Only the server's admins and owners can put a channel on this server's
+public list." With `"nobody"`, nobody can. An account you keep out of public channels with
 `user restrict` cannot list one. The refusals are "Only server staff can
 put a channel on this server's public list." and "Nobody can put a
 channel on this server's public list."

@@ -1806,6 +1806,9 @@ async fn handle_inner(
                     heimdall_proto::ChannelMakers::Nobody => {
                         "Nobody can put a channel on this server's public list.".into()
                     }
+                    heimdall_proto::ChannelMakers::Admins => {
+                        "Only the server's admins and owners can put a channel on this server's public list.".into()
+                    }
                     _ => "Only server staff can put a channel on this server's public list.".into(),
                 })));
             }
@@ -4243,6 +4246,9 @@ fn makers_refusal(makers: heimdall_proto::ChannelMakers, kind: &str) -> String {
     match makers {
         heimdall_proto::ChannelMakers::Nobody => {
             format!("Nobody can create {kind} channels on this server.")
+        }
+        heimdall_proto::ChannelMakers::Admins => {
+            format!("Only the server's admins and owners can create {kind} channels here.")
         }
         _ => format!("Only server staff can create {kind} channels here."),
     }

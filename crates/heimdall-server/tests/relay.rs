@@ -7932,6 +7932,148 @@ async fn a_new_server_keeps_public_channels_for_its_staff() {
     assert_eq!((private.used, private.most), (1, 25));
 }
 
+/// Where the server keeps a kind of channel to its admins and owners,
+/// a moderator is not enough: for a public channel on this server only
+/// or open to other servers, for the public list, and for an
+/// invite-only channel.
+#[tokio::test]
+async fn admins_and_owners_alone_make_channels_where_the_server_says_so() {
+    use heimdall_proto::ChannelMakers;
+    use heimdall_proto::moderation::{Admin, Level, NextRoster};
+    let server = start_as_shipped(Config {
+        domain: "example.org".into(),
+        ..Config::default()
+    })
+    .await;
+    server.db.set_owner("Kim", true).await.unwrap();
+    server.db.set_admin("Ana", true).await.unwrap();
+    server.db.set_moderator("Sam", true).await.unwrap();
+    let mut kim = connect(&server.url, "Kim").await;
+    admin_state(&mut kim.ws).await;
+    let set = |change: SettingsChange| AdminRequest::SetSettings { change };
+    admin_done(
+        &mut kim.ws,
+        set(SettingsChange {
+            public_channels: Some(ChannelMakers::Admins),
+            ..Default::default()
+        }),
+    )
+    .await;
+
+    // A moderator is staff, and still may not make a public channel.
+    let mut sam = connect(&server.url, "Sam").await;
+    send_room(
+        &mut sam.ws,
+        RoomRequest::ChannelCreate {
+            federated: false,
+            name: "Lobby".into(),
+            roster: None,
+            rules: None,
+        },
+    )
+    .await;
+    error_saying(
+        &mut sam.ws,
+        "Only the server's admins and owners can create public channels here.",
+    )
+    .await;
+    assert!(!channel_limits(&mut sam.ws).await.0.allowed);
+    // Nor put a channel of Sam's on the public list.
+    let own = |address: &str, key: &RoomKey| {
+        let secret = AccountSecret::generate();
+        let roster = secret.sign_roster(&NextRoster::first(&key.id()).roster(vec![Admin {
+            address: address.into(),
+            key: secret.identity_key(),
+            level: Level::Owner,
+        }]));
+        (
+            secret,
+            RoomRequest::PrivateChannelCreate {
+                federated: false,
+                room: key.id(),
+                roster,
+                rules: None,
+            },
+        )
+    };
+    let sams = RoomKey::random();
+    let (sam_secret, create) = own("sam@example.org", &sams);
+    send_room(&mut sam.ws, create).await;
+    assert_eq!(
+        recv_room(&mut sam.ws).await,
+        RoomEvent::PrivateChannel { room: sams.id() }
+    );
+    assert!(matches!(
+        open_with(&mut sam, &sams, None).await,
+        RoomEvent::Opened { .. }
+    ));
+    list_as(&mut sam, &sam_secret, &sams, "General", None).await;
+    turned_down(
+        &mut sam,
+        &sams.id(),
+        "list_channel",
+        "Only the server's admins and owners can put a channel on this server's public list.",
+    )
+    .await;
+
+    // An admin and an owner may do both.
+    let mut ana = connect(&server.url, "Ana").await;
+    plain_channel(&mut ana, "Lobby").await;
+    assert!(channel_limits(&mut ana.ws).await.0.allowed);
+    plain_channel(&mut kim, "Yard").await;
+    let anas = RoomKey::random();
+    let (ana_secret, create) = own("ana@example.org", &anas);
+    send_room(&mut ana.ws, create).await;
+    assert_eq!(
+        recv_room(&mut ana.ws).await,
+        RoomEvent::PrivateChannel { room: anas.id() }
+    );
+    assert!(matches!(
+        open_with(&mut ana, &anas, None).await,
+        RoomEvent::Opened { .. }
+    ));
+    list_as(&mut ana, &ana_secret, &anas, "General", None).await;
+    assert!(matches!(
+        answer(&mut ana).await,
+        RoomEvent::ChannelListed {
+            listing: Some(_),
+            ..
+        }
+    ));
+
+    // The same value keeps invite-only channels to them.
+    admin_done(
+        &mut kim.ws,
+        set(SettingsChange {
+            private_channels: Some(ChannelMakers::Admins),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let (_, create) = own("sam@example.org", &RoomKey::random());
+    send_room(&mut sam.ws, create).await;
+    error_saying(
+        &mut sam.ws,
+        "Only the server's admins and owners can create invite-only channels here.",
+    )
+    .await;
+    assert!(!channel_limits(&mut sam.ws).await.1.allowed);
+    let more = RoomKey::random();
+    let (_, create) = own("ana@example.org", &more);
+    send_room(&mut ana.ws, create).await;
+    assert_eq!(
+        recv_room(&mut ana.ws).await,
+        RoomEvent::PrivateChannel { room: more.id() }
+    );
+    let kims = RoomKey::random();
+    let (_, create) = own("kim@example.org", &kims);
+    send_room(&mut kim.ws, create).await;
+    assert_eq!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::PrivateChannel { room: kims.id() }
+    );
+}
+
 /// Invite-only channels come from a pool of each account's own, apart
 /// from the public ones. The staff have no limit, an admin gives one
 /// account its own number, and a deleted channel frees its slot.

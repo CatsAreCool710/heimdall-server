@@ -246,12 +246,17 @@ joins. "Staff" here are the server's moderators, admins and owners; see
 [server roles](accounts.md#server-roles). Owners can change these from the
 apps.
 
-- `public` (`"staff"` to start with): who may create public channels:
-  `"everyone"`, `"staff"` or `"nobody"`. The same rule covers making an
-  invite-only channel public, and putting an invite-only channel on the
-  server's [public list](operating.md#the-public-list). A new server's
-  public channels are its staff's to create; set `"everyone"` to let
-  every account create them.
+- `public` (`"staff"` to start with): who may create public channels,
+  on this server only or open to other servers. The same rule covers
+  making an invite-only channel public, and putting an invite-only
+  channel on the server's [public list](operating.md#the-public-list).
+  A new server's public channels are its staff's to create. The values:
+  - `"everyone"`: every account.
+  - `"staff"`: the server's Owners, Admins and Moderators.
+  - `"admins"`: the server's Owners and Admins. A Moderator is refused
+    with "Only the server's admins and owners can create public
+    channels here."
+  - `"nobody"`: no account, the Owners included.
 - `private` (`"everyone"` to start with): who may create invite-only
   channels, with the same choices. The same rule covers making a public
   channel invite-only.

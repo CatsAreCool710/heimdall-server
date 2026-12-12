@@ -176,6 +176,7 @@ fn makers_words(makers: ChannelMakers) -> &'static str {
     match makers {
         ChannelMakers::Everyone => "everyone",
         ChannelMakers::Staff => "only the server's staff",
+        ChannelMakers::Admins => "only the server's admins and owners",
         ChannelMakers::Nobody => "nobody",
     }
 }
