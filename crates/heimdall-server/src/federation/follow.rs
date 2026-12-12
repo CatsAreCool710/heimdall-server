@@ -294,6 +294,10 @@ fn room_of(request: &RoomRequest) -> Option<&str> {
         | R::SetRetention { room, .. }
         | R::SetWelcome { room, .. }
         | R::MoveChannel { room, .. }
+        | R::CreateTicket { room, .. }
+        | R::ListTickets { room, .. }
+        | R::RevokeTicket { room, .. }
+        | R::RevokeTickets { room, .. }
         | R::Watch { room, .. }
         | R::Unwatch { room, .. } => room,
         R::Directory { .. }
@@ -319,6 +323,10 @@ fn event_room(event: &RoomEvent) -> Result<Option<&str>, ()> {
         | E::Restricted { room, .. }
         | E::ChannelSuspended { room, .. }
         | E::ChannelFull { room, .. }
+        | E::TicketRefused { room, .. }
+        | E::TicketCreated { room, .. }
+        | E::Tickets { room, .. }
+        | E::TicketsRevoked { room, .. }
         | E::Kicked { room }
         | E::Joined { room, .. }
         | E::Left { room, .. }
@@ -373,6 +381,7 @@ pub(crate) async fn route(
             auth_key,
             proof,
             watch,
+            ticket,
         } if !hub.eq_ignore_ascii_case(&state.config.domain) => {
             let Some(federation) = federation else {
                 send(RoomEvent::Unreachable {
@@ -389,6 +398,7 @@ pub(crate) async fn route(
                 auth_key,
                 proof,
                 watch,
+                ticket,
             };
             open(state, &federation, conn, challenge, wanted);
             None
@@ -467,6 +477,9 @@ struct Wanted {
     /// The push watch the device listens with. It stays here: the hub
     /// never learns of it.
     watch: Option<String>,
+    /// The join ticket the device sent, for the hub to check: passed
+    /// on with the request and kept nowhere here.
+    ticket: Option<heimdall_proto::JoinTicket>,
 }
 
 /// Opens a room at another server for `conn`, or says why not.
@@ -484,6 +497,7 @@ fn open(
         auth_key,
         proof,
         watch,
+        ticket,
     } = wanted;
     let send = |event: RoomEvent| state.rooms.lock().send(conn, &event);
     let refuse = |message: &str| {
@@ -542,6 +556,7 @@ fn open(
         auth_key,
         proof,
         watch: None,
+        ticket,
     };
     let intro = LinkFrame::Conn {
         conn,
@@ -1486,6 +1501,7 @@ async fn pass_event(
                     | RoomEvent::Restricted { .. }
                     | RoomEvent::ChannelSuspended { .. }
                     | RoomEvent::ChannelFull { .. }
+                    | RoomEvent::TicketRefused { .. }
                     | RoomEvent::Kicked { .. }
                     | RoomEvent::Closed { .. }
             );

@@ -301,6 +301,100 @@ fn admin_commands() {
         );
         assert!(record.contains(&line), "{line}: {record}");
     }
+    // An invite-only channel's invite links: listed with who made
+    // each, what is left and when it ends, and revoked one by one or
+    // all at once. Never a link or a ticket, which the server has not.
+    let den = heimdall_proto::keys::room_id(b"an invite-only channel");
+    let ticket = heimdall_proto::JoinTicket::random();
+    let ids = tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let db = heimdall_server::db::Db::open_with_backup(
+            &file.database.path,
+            heimdall_server::db::DATABASE_CONNECTIONS,
+            false,
+        )
+        .await
+        .unwrap();
+        let kim = db.find_user("Kim").await.unwrap().unwrap();
+        let maker = heimdall_server::db::Maker {
+            user_id: kim.id,
+            per_account: 0,
+            private_per_account: 0,
+            staff: false,
+        };
+        let state = heimdall_proto::moderation::ChannelState::default();
+        assert_eq!(
+            db.create_private_channel(&den, &state, maker)
+                .await
+                .unwrap(),
+            Ok(true)
+        );
+        let by = format!("kim@{}", file.server.domain);
+        let mut ids = Vec::new();
+        for (ticket, label, uses) in [
+            (ticket.clone(), Some("Choir"), Some(5)),
+            (heimdall_proto::JoinTicket::random(), None, None),
+            (heimdall_proto::JoinTicket::random(), None, Some(1)),
+        ] {
+            ids.push(
+                db.create_ticket(&den, &ticket.hash(), &by, label, None, uses)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        ids
+    });
+    let listed = ok(&config, &["channel", "link", "list", &den], None);
+    assert_eq!(listed.lines().count(), 3, "{listed}");
+    assert!(
+        listed.contains(&format!(
+            "{}: made by kim@{} at ",
+            ids[0], file.server.domain
+        )) && listed.contains(", label Choir, does not end, 5 uses left, used 0 times."),
+        "{listed}"
+    );
+    assert!(listed.contains("any number of uses"), "{listed}");
+    assert!(listed.contains("1 use left"), "{listed}");
+    let hash = heimdall_proto::to_b64(&ticket.hash());
+    assert!(
+        !listed.contains(&ticket.to_text()) && !listed.contains(&hash),
+        "{listed}"
+    );
+    let first = ids[0].to_string();
+    assert!(
+        ok(&config, &["channel", "link", "revoke", &den, &first], None)
+            .contains(&format!("Revoked invite link {first}."))
+    );
+    assert!(
+        fails(&config, &["channel", "link", "revoke", &den, &first])
+            .contains(&format!("no open invite link {first}"))
+    );
+    assert!(
+        ok(&config, &["channel", "link", "revoke-all", &den], None).contains(
+            "Revoked 2 invite links. The channel's key did not change, nobody is banned, and its members stay."
+        )
+    );
+    assert!(
+        ok(&config, &["channel", "link", "list", &den], None).contains("No open invite links.")
+    );
+    assert!(
+        fails(&config, &["channel", "link", "revoke-all", &den]).contains("no open invite links")
+    );
+    // A public channel has none, and there is no making one here.
+    assert!(
+        fails(&config, &["channel", "link", "list", "Hiking"])
+            .contains("is a public channel: anyone can join it")
+    );
+    assert!(fails(&config, &["channel", "link", "create", &den]).contains("unrecognized"));
+    let record = ok(&config, &["audit", "list"], None);
+    for detail in [format!("link {first}"), "all, 2".to_string()] {
+        let line = format!("operator revoked invite links to {den}: {detail}.");
+        assert!(record.contains(&line), "{line}: {record}");
+    }
+    assert!(
+        !record.contains(&ticket.to_text()) && !record.contains(&hash),
+        "{record}"
+    );
     // The config that `config init` writes names the two limits, and
     // one that still names the old `members` is refused.
     let text = std::fs::read_to_string(&config).unwrap();
@@ -348,7 +442,9 @@ fn admin_commands() {
     );
     assert_eq!(
         ok(&config, &["channel", "list", "--rooms"], None).trim(),
-        format!("{whole}: room {room}, 0 members, blocked: Sam, ana@example.net")
+        format!(
+            "{whole}: room {room}, 0 members, blocked: Sam, ana@example.net\nInvite-only: room {den}, 0 members"
+        )
     );
     assert!(ok(&config, &["audit", "list"], None).contains(&format!(
         "operator blocked from a channel ana@example.net: #Hiking@{}.",
@@ -435,10 +531,11 @@ fn admin_commands() {
     assert!(fails(&config, &["report", "forward", "7"]).contains("Federation is off"));
     // So far the record holds that a channel was suspended and let
     // open again, that it was given its own number of members three
-    // times, that two accounts were blocked from it and let back in,
-    // and that Sam was disabled, and nothing about reports.
+    // times, that invite links were revoked twice, that two accounts
+    // were blocked from it and let back in, and that Sam was disabled,
+    // and nothing about reports.
     let record = ok(&config, &["audit", "list"], None);
-    assert!(record.contains("10 entries."), "{record}");
+    assert!(record.contains("12 entries."), "{record}");
     assert!(
         record.contains("operator disabled Sam@ptt.example.org."),
         "{record}"
@@ -596,7 +693,7 @@ fn admin_commands() {
     // What was done with it is recorded, reading it too.
     let record = ok(&config, &["audit", "list"], None);
     for line in [
-        "14 entries.",
+        "16 entries.",
         &format!("operator read a report about sam@example.net (report {id})."),
         &format!("operator saved the recordings of a report about sam@example.net (report {id})."),
         &format!("operator resolved a report about sam@example.net (report {id}): acted."),

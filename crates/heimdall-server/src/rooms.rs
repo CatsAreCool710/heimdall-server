@@ -1443,7 +1443,11 @@ fn not_for_remote(request: &RoomRequest) -> Option<&'static str> {
         | R::SetWelcome { .. }
         | R::Kick { .. }
         | R::CloseChannel { .. }
-        | R::MoveChannel { .. } => None,
+        | R::MoveChannel { .. }
+        | R::CreateTicket { .. }
+        | R::ListTickets { .. }
+        | R::RevokeTicket { .. }
+        | R::RevokeTickets { .. } => None,
         R::Directory { .. }
         | R::ChannelFind { .. }
         | R::ChannelCreate { .. }
@@ -1808,7 +1812,12 @@ async fn handle_inner(
                 .create_private_channel(&room, &first, who.maker(state, role))
                 .await?
             {
-                Ok(true) => send(RoomEvent::PrivateChannel { room }),
+                Ok(true) => {
+                    // Whoever makes a channel is its first member, and
+                    // opens it without a join ticket.
+                    db.note_member(&room, user_id).await?;
+                    send(RoomEvent::PrivateChannel { room })
+                }
                 Ok(false) => send(RoomEvent::Error {
                     room: None,
                     request: None,
@@ -2001,6 +2010,7 @@ async fn handle_inner(
             auth_key,
             proof,
             watch,
+            ticket,
         } => {
             // Push watches stay with a device's own server.
             let watch = watch.filter(|_| !who.remote);
@@ -2150,6 +2160,34 @@ async fn handle_inner(
                         return Ok(send(RoomEvent::ChannelFull { room, members }));
                     }
                 }
+                // An invite-only channel takes a new member only with a
+                // join ticket: its key alone lets in those who are
+                // members already, and its staff.
+                if private && !db.is_member(&room, user_id).await? {
+                    let account = state.rooms.lock().account(conn);
+                    let staff = found
+                        .as_ref()
+                        .and_then(|(_, c)| c.as_ref())
+                        .and_then(|c| c.admins(None))
+                        .is_some_and(|a| {
+                            a.roster
+                                .admins
+                                .iter()
+                                .any(|a| heimdall_proto::same_address(&a.address, &account))
+                        });
+                    if !staff {
+                        let why = match &ticket {
+                            None => Err(heimdall_proto::TicketRefusal::Needed),
+                            Some(ticket) => db.use_ticket(&room, ticket).await?,
+                        };
+                        if let Err(why) = why {
+                            return Ok(send(RoomEvent::TicketRefused { room, why }));
+                        }
+                        // A member from here on, whatever becomes of
+                        // this connection: the use is taken.
+                        db.note_member(&room, user_id).await?;
+                    }
+                }
             }
             let channel = found.and_then(|(_, s)| s);
             let (admins, limit) = channel_rules(&room, &channel);
@@ -2217,6 +2255,120 @@ async fn handle_inner(
                     data,
                 });
             }
+        }
+        RoomRequest::CreateTicket {
+            room,
+            hash,
+            label,
+            expires_in,
+            uses,
+            signature,
+        } => {
+            let err = |message: &str| RoomEvent::Error {
+                room: Some(room.clone()),
+                request: Some("create_ticket".into()),
+                message: message.into(),
+            };
+            let Some(rules) = ticket_rules(state, conn, &room).await? else {
+                return Ok(send(err(TICKETS_NOT_HERE)));
+            };
+            // Any member, unless the channel keeps it to its staff.
+            let action = heimdall_proto::ticket_create_action(&hash);
+            let by_staff = signature
+                .is_some_and(|sig| signer_level(state, by, &room, &action, &sig).is_some());
+            if rules.no_member_invites && !by_staff {
+                return Ok(send(err(
+                    "Only this channel's staff can invite people to it.",
+                )));
+            }
+            let label = label
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty());
+            if hash.len() != 32
+                || label.as_ref().is_some_and(|l| {
+                    l.chars().count() > heimdall_proto::MAX_TICKET_LABEL
+                        || l.chars().any(char::is_control)
+                })
+                || expires_in.is_some_and(|s| s == 0 || s > heimdall_proto::MOST_TICKET_SECONDS)
+                || uses.is_some_and(|n| n == 0 || n > heimdall_proto::MOST_TICKET_USES)
+            {
+                return Ok(send(err("That invite link cannot be made.")));
+            }
+            let account = state.rooms.lock().account(conn);
+            let expires_at = expires_in.map(|s| history::now() + i64::from(s));
+            let made = db
+                .create_ticket(&room, &hash, &account, label.as_deref(), expires_at, uses)
+                .await?;
+            match made {
+                Some(id) => send(RoomEvent::TicketCreated { room, id, hash }),
+                None => send(err(&format!(
+                    "This channel has {} open invite links, the most it can have. Revoke one first.",
+                    heimdall_proto::MOST_JOIN_TICKETS
+                ))),
+            }
+        }
+        RoomRequest::ListTickets { room, signature } => {
+            if ticket_rules(state, conn, &room).await?.is_none() {
+                return Ok(send(RoomEvent::Error {
+                    room: Some(room),
+                    request: Some("list_tickets".into()),
+                    message: TICKETS_NOT_HERE.into(),
+                }));
+            }
+            let all = signature.is_some_and(|sig| {
+                signer_level(state, by, &room, heimdall_proto::TICKET_LIST_ACTION, &sig)
+                    >= Some(Level::Admin)
+            });
+            let account = state.rooms.lock().account(conn);
+            let tickets = db.tickets(&room, (!all).then_some(&account)).await?;
+            send(RoomEvent::Tickets { room, tickets });
+        }
+        RoomRequest::RevokeTicket {
+            room,
+            id,
+            signature,
+        } => {
+            let err = |message: &str| RoomEvent::Error {
+                room: Some(room.clone()),
+                request: Some("revoke_ticket".into()),
+                message: message.into(),
+            };
+            if ticket_rules(state, conn, &room).await?.is_none() {
+                return Ok(send(err(TICKETS_NOT_HERE)));
+            }
+            let action = heimdall_proto::ticket_revoke_action(id);
+            let any = signature.is_some_and(|sig| {
+                signer_level(state, by, &room, &action, &sig) >= Some(Level::Admin)
+            });
+            let account = state.rooms.lock().account(conn);
+            if db
+                .revoke_ticket(&room, id, (!any).then_some(&account))
+                .await?
+            {
+                send(RoomEvent::TicketsRevoked { room, count: 1 });
+            } else {
+                send(err(
+                    "This channel has no such invite link that you can revoke.",
+                ));
+            }
+        }
+        RoomRequest::RevokeTickets { room, signature } => {
+            let err = |message: &str| RoomEvent::Error {
+                room: Some(room.clone()),
+                request: Some("revoke_tickets".into()),
+                message: message.into(),
+            };
+            if ticket_rules(state, conn, &room).await?.is_none() {
+                return Ok(send(err(TICKETS_NOT_HERE)));
+            }
+            let action = heimdall_proto::TICKET_REVOKE_ALL_ACTION;
+            if signer_level(state, by, &room, action, &signature) < Some(Level::Admin) {
+                return Ok(send(err(
+                    "Only the channel's admins and owners can revoke all its invite links.",
+                )));
+            }
+            let count = db.revoke_tickets(&room).await?;
+            send(RoomEvent::TicketsRevoked { room, count });
         }
         RoomRequest::Leave { room } => state.rooms.lock().leave(conn, &room),
         RoomRequest::Visibility { hidden } => state.rooms.lock().set_hidden(conn, hidden),
@@ -3268,6 +3420,32 @@ fn policy_version(channel: &ChannelState) -> u64 {
 /// invite-only one.
 async fn is_channel_room(db: &crate::Db, room: &str) -> anyhow::Result<bool> {
     Ok(db.channel_by_room(room).await?.is_some())
+}
+
+/// Said to a request about join tickets for a room that has none: one
+/// the connection has not open, or that is no invite-only channel.
+const TICKETS_NOT_HERE: &str =
+    "Invite links with a limit are for an invite-only channel you have open.";
+
+/// The rules of the invite-only channel in `room`, which `conn` has
+/// open: what a request about its join tickets goes by. None if the
+/// connection has not opened the room or it is no invite-only channel.
+async fn ticket_rules(
+    state: &AppState,
+    conn: RoomConnId,
+    room: &str,
+) -> anyhow::Result<Option<heimdall_proto::moderation::Policy>> {
+    if !state.rooms.lock().is_open(conn, room) {
+        return Ok(None);
+    }
+    Ok(match state.db.channel_by_room(room).await? {
+        Some((None, channel)) => Some(
+            channel
+                .and_then(|c| server_rules(&c, room))
+                .unwrap_or_default(),
+        ),
+        _ => None,
+    })
 }
 
 /// A channel's rules as the server holds them. It takes the chain of

@@ -383,6 +383,7 @@ impl Person {
             auth_key: key.auth_key(),
             proof: key.prove(&self.challenge),
             watch: watch.map(Into::into),
+            ticket: Some(test_ticket(key)),
         }
     }
 
@@ -2126,6 +2127,7 @@ async fn rooms_open_only_with_their_key() {
         auth_key: other.auth_key(),
         proof: other.prove(&kim.challenge),
         watch: None,
+        ticket: None,
     };
     send_room(&mut kim.ws, squat).await;
     assert!(matches!(
@@ -3569,6 +3571,7 @@ async fn sleeping_devices_get_encrypted_push() {
         proof: room.prove(&challenge),
         // Watched only once open, below: that counts as listening too.
         watch: None,
+        ticket: None,
     };
     send_room(&mut phone, open).await;
     recv_room(&mut phone).await;
@@ -4314,6 +4317,37 @@ async fn announcements_and_the_message_of_the_day_reach_everyone() {
 
 // --- invite-only channels and welcome messages ---------------------------
 
+/// The join ticket these tests use for the invite-only channel of
+/// `key`: always the same for a room, so every helper that opens a room
+/// can send it. [`let_in`] makes it one the server knows.
+fn test_ticket(key: &RoomKey) -> heimdall_proto::JoinTicket {
+    let bytes = heimdall_proto::keys::hashed("test ticket", &[key.id().as_bytes()]);
+    heimdall_proto::JoinTicket::from_text(&heimdall_proto::to_b64(&bytes[..16])).unwrap()
+}
+
+/// What makes [`test_ticket`] let any number of accounts into the
+/// invite-only channel of `key`, sent by one who has it open.
+fn let_in_request(key: &RoomKey) -> RoomRequest {
+    RoomRequest::CreateTicket {
+        room: key.id(),
+        hash: test_ticket(key).hash().to_vec(),
+        label: None,
+        expires_in: None,
+        uses: None,
+        signature: None,
+    }
+}
+
+/// Makes [`test_ticket`] one that lets people into `key`'s channel, as
+/// `member`, who has it open.
+async fn let_in(member: &mut Person, key: &RoomKey) {
+    send_room(&mut member.ws, let_in_request(key)).await;
+    assert!(matches!(
+        recv_room(&mut member.ws).await,
+        RoomEvent::TicketCreated { .. }
+    ));
+}
+
 /// Makes `key`'s room an invite-only channel with `admin`'s key, as Kim.
 async fn private_channel(kim: &mut Person, key: &RoomKey, admin: &ChannelAdmin) {
     send_room(
@@ -4445,6 +4479,7 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
     );
     kim.open(&channel).await;
     start_group(&mut kim, &channel).await;
+    let_in(&mut kim, &channel).await;
     let mut ana = connect(&server.url, "Ana").await;
     ana.open(&channel).await;
     recv_room(&mut kim.ws).await; // Ana joined
@@ -4576,6 +4611,7 @@ async fn a_name_taken_back_starts_its_room_over() {
     let squatter = ChannelAdmin::generate();
     private_channel(&mut sam, &lobby, &squatter).await;
     sam.open(&lobby).await;
+    let_in(&mut sam, &lobby).await;
     start_group(&mut sam, &lobby).await;
     server
         .db
@@ -4652,6 +4688,7 @@ async fn channel_welcome_messages_are_kept_sealed() {
 
     private_channel(&mut kim, &channel, &admin).await;
     kim.open(&channel).await;
+    let_in(&mut kim, &channel).await;
     start_group(&mut kim, &channel).await;
     sam.open(&channel).await;
     recv_room(&mut kim.ws).await; // Sam joined
@@ -4870,6 +4907,7 @@ async fn channels_move_to_a_new_key() {
     let room = channel.id();
     private_channel(&mut kim, &channel, &admin).await;
     kim.open(&channel).await;
+    let_in(&mut kim, &channel).await;
     start_group(&mut kim, &channel).await;
     sam.open(&channel).await;
     recv_room(&mut kim.ws).await; // Sam joined
@@ -6500,6 +6538,7 @@ async fn a_full_channel_takes_no_new_members_not_even_staff() {
     let den = RoomKey::random();
     private_channel(&mut kim, &den, &admin).await;
     kim.open(&den).await;
+    let_in(&mut kim, &den).await;
     send_room(&mut kim.ws, RoomRequest::Leave { room: den.id() }).await;
     full(&mut sam, &den, 1).await;
     let lobby = plain_channel(&mut kim, "Lobby").await;
@@ -7338,6 +7377,7 @@ async fn an_invite_only_channel_is_suspended_by_its_room() {
     let key = RoomKey::random();
     private_channel(&mut ana, &key, &admin).await;
     ana.open(&key).await;
+    let_in(&mut ana, &key).await;
     let mut sam = connect(&server.url, "Sam").await;
     sam.open(&key).await;
     drain(&mut ana.ws).await;
@@ -7731,6 +7771,7 @@ async fn a_new_server_keeps_public_channels_for_its_staff() {
     let key = RoomKey::random();
     private_channel(&mut sam, &key, &admin).await;
     sam.open(&key).await;
+    let_in(&mut sam, &key).await;
     let public = RoomKey::for_channel("Lobby", "example.org");
     let made_public = move_request(
         &sam.challenge,
@@ -7894,4 +7935,430 @@ async fn invite_only_channels_come_from_each_accounts_pool() {
     let did = "set how many invite-only channels there can be for";
     assert!(steps.contains(&(did, "3")), "{steps:?}");
     assert!(steps.contains(&(did, "the server's number")), "{steps:?}");
+}
+
+// --- join tickets ----------------------------------------------------------
+
+/// Opens the room of `key` with `ticket`, and gives the server's answer.
+async fn open_with(
+    person: &mut Person,
+    key: &RoomKey,
+    ticket: Option<&heimdall_proto::JoinTicket>,
+) -> RoomEvent {
+    send_room(
+        &mut person.ws,
+        RoomRequest::Open {
+            hub: None,
+            at: None,
+            room: key.id(),
+            auth_key: key.auth_key(),
+            proof: key.prove(&person.challenge),
+            watch: None,
+            ticket: ticket.cloned(),
+        },
+    )
+    .await;
+    answer(person).await
+}
+
+/// The next event that is not about others coming and going.
+async fn answer(person: &mut Person) -> RoomEvent {
+    loop {
+        match recv_room(&mut person.ws).await {
+            RoomEvent::Joined { .. } | RoomEvent::Left { .. } => {}
+            event => return event,
+        }
+    }
+}
+
+fn create_ticket(
+    key: &RoomKey,
+    ticket: &heimdall_proto::JoinTicket,
+    uses: Option<u32>,
+    signature: Option<Vec<u8>>,
+) -> RoomRequest {
+    RoomRequest::CreateTicket {
+        room: key.id(),
+        hash: ticket.hash().to_vec(),
+        label: None,
+        expires_in: None,
+        uses,
+        signature,
+    }
+}
+
+/// A channel's key alone lets nobody new into an invite-only channel:
+/// a new member needs a join ticket the channel's server knows, which
+/// has a use left and has not ended. Members come back without one.
+/// Admins list and revoke tickets, and can keep the making of them to
+/// the staff.
+#[tokio::test]
+async fn an_invite_only_channel_takes_new_members_only_with_a_ticket() {
+    use heimdall_proto::moderation::Policy;
+    use heimdall_proto::{JoinTicket, TicketRefusal};
+    let server = start().await;
+    server.db.create_user("Bo", PASSWORD).await.unwrap();
+    let mut kim = connect(&server.url, "Kim").await;
+    let mut sam = connect(&server.url, "Sam").await;
+    let mut ana = connect(&server.url, "Ana").await;
+    let mut bo = connect(&server.url, "Bo").await;
+    let admin = ChannelAdmin::generate();
+    let key = RoomKey::random();
+    let room = key.id();
+    private_channel(&mut kim, &key, &admin).await;
+    let refused_as = |why| RoomEvent::TicketRefused {
+        room: room.clone(),
+        why,
+    };
+    let opened = |event: RoomEvent| matches!(event, RoomEvent::Opened { .. });
+
+    // Whoever made the channel opens it without a ticket.
+    assert!(opened(open_with(&mut kim, &key, None).await));
+    // The key alone, or with a ticket nobody made, lets Sam in nowhere.
+    assert_eq!(
+        open_with(&mut sam, &key, None).await,
+        refused_as(TicketRefusal::Needed)
+    );
+    assert_eq!(
+        open_with(&mut sam, &key, Some(&JoinTicket::random())).await,
+        refused_as(TicketRefusal::Unknown)
+    );
+
+    // Kim makes a ticket for one account, with a label, that ends.
+    let one = JoinTicket::random();
+    send_room(
+        &mut kim.ws,
+        RoomRequest::CreateTicket {
+            room: room.clone(),
+            hash: one.hash().to_vec(),
+            label: Some(" Choir ".into()),
+            expires_in: Some(3600),
+            uses: Some(1),
+            signature: None,
+        },
+    )
+    .await;
+    let RoomEvent::TicketCreated {
+        id: first, hash, ..
+    } = answer(&mut kim).await
+    else {
+        panic!("no ticket");
+    };
+    assert_eq!(hash, one.hash());
+    // What is no ticket is refused: a hash of the wrong length, no uses,
+    // no time, a label that is too long or has a line break.
+    let other = JoinTicket::random();
+    let shaped = |hash: Vec<u8>, label: Option<&str>, expires_in, uses| RoomRequest::CreateTicket {
+        room: room.clone(),
+        hash,
+        label: label.map(str::to_string),
+        expires_in,
+        uses,
+        signature: None,
+    };
+    let long = "x".repeat(65);
+    for bad in [
+        shaped(vec![1; 16], None, None, None),
+        shaped(other.hash().to_vec(), None, None, Some(0)),
+        shaped(other.hash().to_vec(), None, Some(0), None),
+        shaped(other.hash().to_vec(), None, Some(367 * 86400), None),
+        shaped(other.hash().to_vec(), Some(&long), None, None),
+        shaped(other.hash().to_vec(), Some("two\nlines"), None, None),
+    ] {
+        send_room(&mut kim.ws, bad).await;
+        refused(&mut kim.ws, &room, "create_ticket", "cannot be made").await;
+    }
+    // The same ticket is not made twice.
+    send_room(&mut kim.ws, create_ticket(&key, &one, None, None)).await;
+    refused(&mut kim.ws, &room, "create_ticket", "open invite links").await;
+    // Nor by someone who has not the channel open, or for a room that
+    // is no invite-only channel.
+    send_room(&mut sam.ws, create_ticket(&key, &other, None, None)).await;
+    refused(&mut sam.ws, &room, "create_ticket", "you have open").await;
+    let talk = RoomKey::random();
+    sam.open(&talk).await;
+    send_room(&mut sam.ws, create_ticket(&talk, &other, None, None)).await;
+    refused(
+        &mut sam.ws,
+        &talk.id(),
+        "create_ticket",
+        "invite-only channel",
+    )
+    .await;
+
+    // Sam joins with it, which takes its one use: Ana comes too late.
+    assert!(opened(open_with(&mut sam, &key, Some(&one)).await));
+    assert_eq!(
+        open_with(&mut ana, &key, Some(&one)).await,
+        refused_as(TicketRefusal::UsedUp)
+    );
+    // Sam is a member now, and comes back without a ticket, or with the
+    // one that is used up.
+    for ticket in [None, Some(&one)] {
+        send_room(&mut sam.ws, RoomRequest::Leave { room: room.clone() }).await;
+        assert!(opened(open_with(&mut sam, &key, ticket).await));
+    }
+    // A ticket that ended lets nobody in.
+    let late = JoinTicket::random();
+    let past = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        - 1;
+    server
+        .db
+        .create_ticket(
+            &room,
+            &late.hash(),
+            "kim@example.org",
+            None,
+            Some(past),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        open_with(&mut ana, &key, Some(&late)).await,
+        refused_as(TicketRefusal::Expired)
+    );
+
+    // Any member makes tickets. Each lists their own; an admin, who
+    // signs, lists them all, with who made each and what is left.
+    let sams = JoinTicket::random();
+    send_room(&mut sam.ws, create_ticket(&key, &sams, Some(5), None)).await;
+    let RoomEvent::TicketCreated { id: second, .. } = answer(&mut sam).await else {
+        panic!("no ticket");
+    };
+    let kims = JoinTicket::random();
+    send_room(&mut kim.ws, create_ticket(&key, &kims, None, None)).await;
+    let RoomEvent::TicketCreated { id: third, .. } = answer(&mut kim).await else {
+        panic!("no ticket");
+    };
+    assert!(first < second && second < third);
+    send_room(
+        &mut sam.ws,
+        RoomRequest::ListTickets {
+            room: room.clone(),
+            signature: None,
+        },
+    )
+    .await;
+    let RoomEvent::Tickets { tickets, .. } = answer(&mut sam).await else {
+        panic!("no list");
+    };
+    assert_eq!(tickets.len(), 1, "{tickets:?}");
+    assert_eq!(tickets[0].id, second);
+    assert!(tickets[0].by.eq_ignore_ascii_case("sam@example.org"));
+    assert_eq!((tickets[0].uses_left, tickets[0].used), (Some(5), 0));
+    send_room(
+        &mut kim.ws,
+        RoomRequest::ListTickets {
+            room: room.clone(),
+            signature: Some(admin.sign_action(
+                &kim.challenge,
+                &room,
+                heimdall_proto::TICKET_LIST_ACTION,
+            )),
+        },
+    )
+    .await;
+    let RoomEvent::Tickets { tickets, .. } = answer(&mut kim).await else {
+        panic!("no list");
+    };
+    // The one that is used up is not among them.
+    let ids: Vec<u64> = tickets.iter().map(|t| t.id).collect();
+    assert_eq!(ids, [second, third], "{tickets:?}");
+    assert_eq!(tickets[1].expires_at, None);
+
+    // Sam revokes his own, and not Kim's. An admin revokes anyone's.
+    let revoke = |id, signature| RoomRequest::RevokeTicket {
+        room: room.clone(),
+        id,
+        signature,
+    };
+    send_room(&mut sam.ws, revoke(third, None)).await;
+    refused(&mut sam.ws, &room, "revoke_ticket", "no such invite link").await;
+    send_room(&mut sam.ws, revoke(second, None)).await;
+    assert_eq!(
+        answer(&mut sam).await,
+        RoomEvent::TicketsRevoked {
+            room: room.clone(),
+            count: 1
+        }
+    );
+    assert_eq!(
+        open_with(&mut ana, &key, Some(&sams)).await,
+        refused_as(TicketRefusal::Unknown)
+    );
+    let again = JoinTicket::random();
+    send_room(&mut sam.ws, create_ticket(&key, &again, None, None)).await;
+    let RoomEvent::TicketCreated { id: fourth, .. } = answer(&mut sam).await else {
+        panic!("no ticket");
+    };
+    let signed = admin.sign_action(
+        &kim.challenge,
+        &room,
+        &heimdall_proto::ticket_revoke_action(fourth),
+    );
+    // A signature for another ticket revokes nothing of someone else's.
+    send_room(&mut kim.ws, revoke(third + 100, Some(signed.clone()))).await;
+    refused(&mut kim.ws, &room, "revoke_ticket", "no such invite link").await;
+    send_room(&mut kim.ws, revoke(fourth, Some(signed))).await;
+    assert!(matches!(
+        answer(&mut kim).await,
+        RoomEvent::TicketsRevoked { count: 1, .. }
+    ));
+
+    // Revoking them all is for admins. It changes no key, bans nobody,
+    // and leaves the members where they are.
+    let all = |signature| RoomRequest::RevokeTickets {
+        room: room.clone(),
+        signature,
+    };
+    send_room(&mut sam.ws, all(vec![0; 64])).await;
+    refused(&mut sam.ws, &room, "revoke_tickets", "admins and owners").await;
+    let signed = admin.sign_action(
+        &kim.challenge,
+        &room,
+        heimdall_proto::TICKET_REVOKE_ALL_ACTION,
+    );
+    send_room(&mut kim.ws, all(signed)).await;
+    assert!(matches!(
+        answer(&mut kim).await,
+        RoomEvent::TicketsRevoked { count: 1, .. }
+    ));
+    assert_eq!(
+        open_with(&mut ana, &key, Some(&kims)).await,
+        refused_as(TicketRefusal::Unknown)
+    );
+    send_room(&mut sam.ws, RoomRequest::Leave { room: room.clone() }).await;
+    assert!(opened(open_with(&mut sam, &key, None).await));
+
+    // The channel's admins keep invitations to its staff: a member's
+    // ticket is refused, and one of the staff's needs their signature.
+    send_room(
+        &mut kim.ws,
+        RoomRequest::SetPolicy {
+            room: room.clone(),
+            policy: admin.sign_policy(&Policy {
+                room: room.clone(),
+                version: 1,
+                private: true,
+                no_member_invites: true,
+                ..Policy::default()
+            }),
+        },
+    )
+    .await;
+    loop {
+        if let RoomEvent::ChannelChanged { .. } = recv_room(&mut sam.ws).await {
+            break;
+        }
+    }
+    let staff_only = JoinTicket::random();
+    send_room(&mut sam.ws, create_ticket(&key, &staff_only, None, None)).await;
+    refused(
+        &mut sam.ws,
+        &room,
+        "create_ticket",
+        "Only this channel's staff",
+    )
+    .await;
+    loop {
+        if let RoomEvent::ChannelChanged { .. } = recv_room(&mut kim.ws).await {
+            break;
+        }
+    }
+    send_room(&mut kim.ws, create_ticket(&key, &staff_only, None, None)).await;
+    refused(
+        &mut kim.ws,
+        &room,
+        "create_ticket",
+        "Only this channel's staff",
+    )
+    .await;
+    // Signed for another ticket, it is no signature for this one.
+    let wrong = admin.sign_action(
+        &kim.challenge,
+        &room,
+        &heimdall_proto::ticket_create_action(&other.hash()),
+    );
+    send_room(
+        &mut kim.ws,
+        create_ticket(&key, &staff_only, None, Some(wrong)),
+    )
+    .await;
+    refused(
+        &mut kim.ws,
+        &room,
+        "create_ticket",
+        "Only this channel's staff",
+    )
+    .await;
+    let signed = admin.sign_action(
+        &kim.challenge,
+        &room,
+        &heimdall_proto::ticket_create_action(&staff_only.hash()),
+    );
+    send_room(
+        &mut kim.ws,
+        create_ticket(&key, &staff_only, Some(2), Some(signed)),
+    )
+    .await;
+    assert!(matches!(
+        answer(&mut kim).await,
+        RoomEvent::TicketCreated { .. }
+    ));
+    // Two come for its two uses at once, and both get in; a third does
+    // not.
+    let (a, b) = tokio::join!(
+        open_with(&mut ana, &key, Some(&staff_only)),
+        open_with(&mut bo, &key, Some(&staff_only))
+    );
+    assert!(opened(a) && opened(b));
+
+    // Nothing of a ticket is in the record of what the staff did, and
+    // the table of tickets has hashes, not tickets.
+    assert!(server.db.audit_list(0).await.unwrap().is_empty());
+}
+
+/// Two accounts that come at once with a ticket's last use: one gets in.
+#[tokio::test]
+async fn the_last_use_of_a_ticket_lets_one_account_in() {
+    use heimdall_proto::{JoinTicket, TicketRefusal};
+    let server = start().await;
+    let mut kim = connect(&server.url, "Kim").await;
+    let key = RoomKey::random();
+    private_channel(&mut kim, &key, &ChannelAdmin::generate()).await;
+    kim.open(&key).await;
+    for round in 0..2 {
+        // Two who are not members yet, each round.
+        let names = [format!("Racer{round}a"), format!("Racer{round}b")];
+        for name in &names {
+            server.db.create_user(name, PASSWORD).await.unwrap();
+        }
+        let mut sam = connect(&server.url, &names[0]).await;
+        let mut ana = connect(&server.url, &names[1]).await;
+        let ticket = JoinTicket::random();
+        send_room(&mut kim.ws, create_ticket(&key, &ticket, Some(1), None)).await;
+        assert!(matches!(
+            answer(&mut kim).await,
+            RoomEvent::TicketCreated { .. }
+        ));
+        let (a, b) = tokio::join!(
+            open_with(&mut sam, &key, Some(&ticket)),
+            open_with(&mut ana, &key, Some(&ticket))
+        );
+        let got_in = |e: &RoomEvent| matches!(e, RoomEvent::Opened { .. });
+        assert!(got_in(&a) != got_in(&b), "{a:?} {b:?}");
+        let other = if got_in(&a) { b } else { a };
+        assert_eq!(
+            other,
+            RoomEvent::TicketRefused {
+                room: key.id(),
+                why: TicketRefusal::UsedUp
+            }
+        );
+    }
 }

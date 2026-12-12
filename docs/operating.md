@@ -54,6 +54,9 @@ the server's own user, `sudo -u heimdall heimdall-server ...`; see
   [suspending a channel](#suspending-a-channel).
 - `channel max-members NAME N` and `channel max-members NAME default`:
   see [a channel's own member limit](#a-channels-own-member-limit).
+- `channel link list ROOM`, `channel link revoke ROOM ID` and
+  `channel link revoke-all ROOM`: see
+  [invite links to an invite-only channel](#invite-links-to-an-invite-only-channel).
 - `channel servers NAME`, `channel allow-server NAME DOMAIN`,
   `channel remove-server NAME DOMAIN` and `channel any-server NAME`:
   see [which servers a channel takes people from](#which-servers-a-channel-takes-people-from).
@@ -592,6 +595,67 @@ number: a lower number only keeps new members out. Each change is in
 #General@example.org: 40." Admins and owners can do the same under
 **Members per channel** on the `/admin` web page. There is no command
 that shows who a channel's members are.
+
+### Invite links to an invite-only channel
+
+An invite-only channel takes a new member only with an invite link that
+your server knows. A link holds the channel's key and a join ticket. The
+app that makes a link tells your server the hash of the ticket, how long
+the link lasts, how many accounts it lets in, and a label if the person
+wrote one. Your server never has the link, the key or the ticket, so it
+cannot make a link or show one. It sees a ticket once, when someone
+joins with it, checks it against the hashes it keeps, and counts one
+use. It does not write tickets or their hashes to the log or to `audit
+list`.
+
+An account that opened the channel in the last 365 days is a member and
+opens it again without a link. So does an account on the channel's
+staff. Anyone else needs a link that has not ended, has a use left and
+has not been revoked. A channel has at most 100 open links.
+
+The channel's own admins and owners manage its links from their apps.
+Any member can make a link unless the channel's admins keep that to the
+channel's staff. You can list and revoke links from the command line:
+
+- `channel link list ROOM` lists the open links, one a line, as in "12:
+  made by kim@example.org at 2026-12-12T09:30:00Z, label Choir, ends
+  2026-12-19T09:30:00Z, 3 uses left, used 2 times." A link with no end
+  says "does not end", and one with no number says "any number of uses".
+  With none it says "No open invite links."
+- `channel link revoke ROOM ID` revokes one link by its number: "Revoked
+  invite link 12. Nobody can join with it now. Those who joined with it
+  stay."
+- `channel link revoke-all ROOM` revokes every link of the channel:
+  "Revoked 3 invite links. The channel's key did not change, nobody is
+  banned, and its members stay."
+
+`ROOM` is the channel's room id, which `channel list --rooms` shows.
+Each revocation is in `audit list`, as "operator revoked invite links to
+ROOM: link 12." or "operator revoked invite links to ROOM: all, 3." A
+public channel has no invite links: "#General@example.org is a public
+channel: anyone can join it, and it has no invite links."
+
+Revoking links does not put anyone out. To close a channel, see
+[suspending a channel](#suspending-a-channel). Links and invitations
+made before your server had join tickets hold a key and no ticket, and
+let nobody new in. Members share new links.
+
+### What an invite-only channel with a widely shared link is
+
+An invite-only channel whose link is posted where anyone can find it
+works like a public channel that your server cannot see into. Your
+server does not know its name and cannot read or hear anything in it.
+You cannot moderate what is said there. Its moderation rests on four
+things:
+
+- The channel's own admins and owners, who remove and ban people, set
+  its rules, and revoke its links.
+- Reports from its members, to the channel's staff and to you. A report
+  shows you only what the reporter chose to include.
+- `channel suspend ROOM`, which closes the channel for everyone when a
+  report shows that the channel itself is the problem.
+- The member limit, `[channels] private_members`, 100 to start with, and
+  the limits a link has: its expiry and its number of uses.
 
 ### Suspending a channel
 

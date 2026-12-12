@@ -348,6 +348,22 @@ enum UserCommand {
 }
 
 #[derive(Subcommand)]
+enum LinkCommand {
+    /// List the channel's open invite links: each one's number, who
+    /// made it, its label, when it ends, and how many uses it has left.
+    /// ROOM is the invite-only channel's room id, which `channel list
+    /// --rooms` shows.
+    List { room: String },
+    /// Revoke one invite link, by the number `channel link list` shows.
+    /// Nobody can join with it afterwards. Those who joined with it
+    /// stay.
+    Revoke { room: String, id: u64 },
+    /// Revoke every invite link of the channel. Its key does not
+    /// change, nobody is banned, and its members stay.
+    RevokeAll { room: String },
+}
+
+#[derive(Subcommand)]
 enum ChannelCommand {
     /// List channel names, and count invite-only channels, which have none.
     List {
@@ -369,6 +385,13 @@ enum ChannelCommand {
     },
     /// Lift a channel's suspension.
     Unsuspend { name: String },
+    /// The invite links of an invite-only channel: list those that
+    /// still let someone in, or revoke them. The server never has a
+    /// link itself, so it cannot make or show one.
+    Link {
+        #[command(subcommand)]
+        command: LinkCommand,
+    },
     /// Give one channel its own number of members it may have, in place
     /// of `[channels] private_members` or `public_members`. NAME is a
     /// public channel's name, or an invite-only channel's room id. N is
@@ -1444,6 +1467,39 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
                 .map_err(anyhow::Error::msg)?;
             println!("{done}");
         }
+        ChannelCommand::Link { command } => {
+            use heimdall_server::actions;
+            let (LinkCommand::List { room }
+            | LinkCommand::Revoke { room, .. }
+            | LinkCommand::RevokeAll { room }) = &command;
+            let room = any_channel(db, room, domain).await?;
+            let by = actions::By::operator(domain);
+            match command {
+                LinkCommand::List { .. } => {
+                    let links = actions::channel_links(db, &room, domain)
+                        .await?
+                        .map_err(anyhow::Error::msg)?;
+                    if links.is_empty() {
+                        println!("No open invite links.");
+                    }
+                    for link in links {
+                        println!("{}", invite_link_line(&link));
+                    }
+                }
+                LinkCommand::Revoke { id, .. } => {
+                    let done = actions::revoke_channel_links(db, by, &room, Some(id))
+                        .await?
+                        .map_err(anyhow::Error::msg)?;
+                    println!("{done}");
+                }
+                LinkCommand::RevokeAll { .. } => {
+                    let done = actions::revoke_channel_links(db, by, &room, None)
+                        .await?
+                        .map_err(anyhow::Error::msg)?;
+                    println!("{done}");
+                }
+            }
+        }
         ChannelCommand::Unsuspend { name } => {
             let room = any_channel(db, &name, domain).await?;
             let by = heimdall_server::actions::By::operator(domain);
@@ -1632,6 +1688,39 @@ async fn public_channel(db: &Db, name: &str, domain: &str) -> anyhow::Result<(St
 /// The room of the channel `name` names: a public channel by its name,
 /// or an invite-only one by its room id, which is all the server knows
 /// of it.
+/// An invite link as `channel link list` shows it: never the link.
+fn invite_link_line(link: &heimdall_proto::TicketInfo) -> String {
+    let when = |at: u64| {
+        i64::try_from(at)
+            .ok()
+            .and_then(|at| jiff::Timestamp::from_second(at).ok())
+            .map_or_else(|| at.to_string(), |at| at.to_string())
+    };
+    let mut line = format!(
+        "{}: made by {} at {}",
+        link.id,
+        plain(&link.by),
+        when(link.created_at)
+    );
+    if let Some(label) = &link.label {
+        line.push_str(&format!(", label {}", plain(label)));
+    }
+    line.push_str(&match link.expires_at {
+        Some(at) => format!(", ends {}", when(at)),
+        None => ", does not end".to_string(),
+    });
+    line.push_str(&match link.uses_left {
+        Some(left) => format!(", {left} use{} left", if left == 1 { "" } else { "s" }),
+        None => ", any number of uses".to_string(),
+    });
+    line.push_str(&format!(
+        ", used {} time{}.",
+        link.used,
+        if link.used == 1 { "" } else { "s" }
+    ));
+    line
+}
+
 async fn any_channel(db: &Db, name: &str, domain: &str) -> anyhow::Result<String> {
     let name = &own_channel(name, domain)?;
     if db.find_channel(name, domain).await?.is_some() {

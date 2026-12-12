@@ -25,10 +25,19 @@ intends, not as a guarantee.
 - **Public channels**: their names, rules and staff, and who is in them.
 - **Invite-only channels**: that they exist, their staff, rules and bans,
   and who is in them while connected, but not their names.
+- **Invite links to invite-only channels**: for each link, a hash of its
+  join ticket, the room it is for, the address of the account that made
+  it, its label as that person wrote it, when it ends, how many uses it
+  has left and how many accounts joined with it. Not the link, the
+  channel's key or the ticket. When an account joins with a link, the
+  server sees the ticket once, and learns that this account joined that
+  room with that link. A link that ended is forgotten 30 days later.
 - **Who created each channel**, for the owners' limit on channels per
   account, and **which accounts opened each channel in the last 30
   days**, with the last time only, for the limit on members per channel
-  and for the staff's list of channels. Older ones are forgotten.
+  and for the staff's list of channels. Older ones are forgotten. For
+  an invite-only channel they are kept for 365 days, so that a member
+  who was away opens it again without a new invite link.
 - **Accounts blocked from a channel** by the server's moderators, and
   **blocked channel names**. An account of another server that is
   blocked from a channel is kept by its full address.
@@ -133,7 +142,8 @@ intends, not as a guarantee.
 The database holds the encrypted data above, and the server's own
 secrets; see [backups](operating.md#backups). Logs hold logins, that a
 staff request was carried out or refused, and failures, never what a
-report says or whom it names, and never rooms or who is in them. They
+report says or whom it names, never a join ticket or its hash, and
+never rooms or who is in them. They
 name accounts only at the `debug` level. They hold IP addresses only as
 `[logging] addresses` says: failed logins only, to start with. See
 [logs](operating.md#logs).

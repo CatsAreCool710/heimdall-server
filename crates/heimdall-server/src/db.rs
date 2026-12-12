@@ -27,6 +27,7 @@ mod messages;
 mod reports;
 mod security;
 mod staff;
+mod tickets;
 pub use accounts::NewInvite;
 pub use across::{Waiting, hub_key};
 pub use actions::WaitingWarning;
@@ -342,6 +343,7 @@ async fn forget_room(conn: &mut sqlx::SqliteConnection, room: &str) -> anyhow::R
         "DELETE FROM room_retention WHERE room = ?",
         "DELETE FROM room_welcome WHERE room = ?",
         "DELETE FROM channel_members WHERE room = ?",
+        "DELETE FROM join_tickets WHERE room = ?",
         "DELETE FROM channel_removals WHERE room = ?",
         "DELETE FROM channel_removals_remote WHERE room = ?",
         "DELETE FROM channel_servers WHERE room = ?",
@@ -2265,6 +2267,7 @@ impl Db {
         }
         for sql in [
             "DELETE FROM channel_members WHERE room = ?",
+            "DELETE FROM join_tickets WHERE room = ?",
             "DELETE FROM channel_removals WHERE room = ?",
             "DELETE FROM channel_removals_remote WHERE room = ?",
             "DELETE FROM channel_servers WHERE room = ?",
@@ -2712,6 +2715,12 @@ impl Db {
             .bind(m.room)
             .execute(&mut *tx)
             .await?;
+        // The join tickets of the room it leaves let nobody into the
+        // new one.
+        sqlx::query("DELETE FROM join_tickets WHERE room = ?")
+            .bind(m.room)
+            .execute(&mut *tx)
+            .await?;
         // Its members, those kept out of it, and the servers its
         // operator takes people from go along.
         for sql in [
@@ -2838,10 +2847,18 @@ impl Db {
                AND room_id NOT IN (SELECT room FROM moved_rooms)",
             "DELETE FROM devices WHERE token_id IS NULL AND last_seen < unixepoch() - 90 * 86400",
             "DELETE FROM inbox WHERE created_at < unixepoch() - 30 * 86400",
-            // Members are counted only while they come.
+            // Members are counted only while they come. Those of an
+            // invite-only channel are kept longer: they open it again
+            // without a join ticket.
+            &format!(
+                "DELETE FROM channel_members WHERE last_open < unixepoch() - {} * 86400
+                   AND room NOT IN (SELECT room_id FROM channels
+                                     WHERE name IS NULL AND room_id IS NOT NULL)",
+                heimdall_proto::ACTIVE_MEMBER_DAYS
+            ),
             &format!(
                 "DELETE FROM channel_members WHERE last_open < unixepoch() - {} * 86400",
-                heimdall_proto::ACTIVE_MEMBER_DAYS
+                heimdall_proto::JOINED_MEMBER_DAYS
             ),
             // A room another server hosts is filed under its name and
             // the hub's (`across::hub_key`).
@@ -2857,6 +2874,7 @@ impl Db {
         let days = heimdall_proto::MOVED_ROOM_DAYS as i64;
         self.sweep_moved_rooms(crate::history::now() - days * 86400)
             .await?;
+        self.sweep_tickets().await?;
         Ok(())
     }
 

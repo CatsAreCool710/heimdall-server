@@ -33,6 +33,7 @@ pub mod did {
     pub const RESTRICTED: &str = "closed public channels to";
     pub const UNRESTRICTED: &str = "opened public channels to";
     pub const CHANNEL_MEMBERS: &str = "set how many members there can be in";
+    pub const LINKS_REVOKED: &str = "revoked invite links to";
     pub const PRIVATE_CHANNELS: &str = "set how many invite-only channels there can be for";
     pub const CHANNEL_BLOCKED: &str = "blocked from a channel";
     pub const CHANNEL_UNBLOCKED: &str = "let back into a channel";
@@ -618,6 +619,79 @@ pub async fn set_channel_members(
         Some(most) => (most.to_string(), format!("{name} can have {most} members.")),
     };
     db.audit(&by.name(), did::CHANNEL_MEMBERS, &about, None, &detail)
+        .await?;
+    Ok(Ok(done))
+}
+
+/// The invite links of the invite-only channel in `room` that still let
+/// someone in: each one's number, who made it, its label, when it ends
+/// and how many uses it has left. Never a link itself, or its ticket,
+/// which the server does not have.
+pub async fn channel_links(
+    db: &Db,
+    room: &str,
+    domain: &str,
+) -> anyhow::Result<Result<Vec<heimdall_proto::TicketInfo>, String>> {
+    match invite_only(db, room, domain).await? {
+        Ok(_) => Ok(Ok(db.tickets(room, None).await?)),
+        Err(problem) => Ok(Err(problem)),
+    }
+}
+
+/// The room's name for the record, if it is an invite-only channel's:
+/// otherwise why it has no invite links.
+async fn invite_only(db: &Db, room: &str, domain: &str) -> anyhow::Result<Result<String, String>> {
+    Ok(match db.channel_by_room(room).await? {
+        None => Err("That channel no longer exists.".into()),
+        Some((Some(name), _)) => Err(format!(
+            "{} is a public channel: anyone can join it, and it has no invite links.",
+            heimdall_proto::channel_address(&name, domain)
+        )),
+        Some((None, _)) => Ok(room.to_string()),
+    })
+}
+
+/// Revokes invite link `id` of the invite-only channel in `room`, or
+/// all of its links when no number is given. Nobody joins with a
+/// revoked link. The channel's key stays, nobody is banned, and those
+/// who are members stay.
+pub async fn revoke_channel_links(
+    db: &Db,
+    by: By<'_>,
+    room: &str,
+    id: Option<u64>,
+) -> anyhow::Result<Result<String, String>> {
+    let about = match invite_only(db, room, by.domain).await? {
+        Ok(about) => about,
+        Err(problem) => return Ok(Err(problem)),
+    };
+    let (detail, done) = match id {
+        Some(id) => {
+            if !db.revoke_ticket(room, id, None).await? {
+                return Ok(Err(format!("That channel has no open invite link {id}.")));
+            }
+            (
+                format!("link {id}"),
+                format!(
+                    "Revoked invite link {id}. Nobody can join with it now. Those who joined with it stay."
+                ),
+            )
+        }
+        None => {
+            let count = db.revoke_tickets(room).await?;
+            if count == 0 {
+                return Ok(Err("That channel has no open invite links.".into()));
+            }
+            (
+                format!("all, {count}"),
+                format!(
+                    "Revoked {count} invite link{}. The channel's key did not change, nobody is banned, and its members stay.",
+                    if count == 1 { "" } else { "s" }
+                ),
+            )
+        }
+    };
+    db.audit(&by.name(), did::LINKS_REVOKED, &about, None, &detail)
         .await?;
     Ok(Ok(done))
 }
