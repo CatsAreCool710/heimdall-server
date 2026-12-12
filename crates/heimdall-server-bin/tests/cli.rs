@@ -232,7 +232,7 @@ fn admin_commands() {
     // Suspending a channel, by name, and lifting it.
     assert!(
         fails(&config, &["channel", "suspend", "Climbing"])
-            .contains("No channel named Climbing. For an invite-only channel, give its room id")
+            .contains("No channel named Climbing. For an invite-only channel that is not on the public list, give its room id")
     );
     let done = ok(
         &config,
@@ -380,6 +380,57 @@ fn admin_commands() {
     assert!(
         fails(&config, &["channel", "link", "revoke-all", &den]).contains("no open invite links")
     );
+    // The channel's owner put it on the public list: it is shown there
+    // with its description, a command takes it by that name, and the
+    // operator takes it off the list.
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let db = heimdall_server::db::Db::open_with_backup(
+            &file.database.path,
+            heimdall_server::db::DATABASE_CONNECTIONS,
+            false,
+        )
+        .await
+        .unwrap();
+        let by = format!("kim@{}", file.server.domain);
+        let listed = db
+            .list_channel(&den, "Den", &file.server.domain, Some("For the choir"), &by)
+            .await
+            .unwrap();
+        assert!(listed.is_ok(), "{listed:?}");
+        let asked = db
+            .ask_to_join(&den, &format!("sam@{}", file.server.domain), 1)
+            .await
+            .unwrap();
+        assert_eq!(asked, heimdall_proto::AskResult::Sent);
+    });
+    let den_address = format!("#Den@{}", file.server.domain);
+    let all = ok(&config, &["channel", "list"], None);
+    assert!(
+        all.contains(&format!(
+            "{den_address}: invite only, on the public list. For the choir"
+        )) && !all.contains("not listed"),
+        "{all}"
+    );
+    assert!(
+        ok(&config, &["channel", "list", "--rooms"], None).contains(&format!(
+            "Invite-only, on the public list as {den_address}: room {den}"
+        ))
+    );
+    assert!(
+        ok(&config, &["channel", "link", "list", "den"], None).contains("No open invite links.")
+    );
+    assert_eq!(
+        ok(&config, &["channel", "unlist", "Den"], None).trim(),
+        format!(
+            "Took {den_address} off the public list. Requests to join it that waited are dropped. Its owners can list it again."
+        )
+    );
+    assert!(fails(&config, &["channel", "unlist", &den]).contains("is not on the public list"));
+    assert!(fails(&config, &["channel", "unlist", "Den"]).contains("No channel named Den"));
+    assert!(ok(&config, &["channel", "list"], None).contains("1 invite-only, not listed."));
+    let record = ok(&config, &["audit", "list"], None);
+    let line = format!("operator took off the public list {den}: {den_address}.");
+    assert!(record.contains(&line), "{line}: {record}");
     // A public channel has none, and there is no making one here.
     assert!(
         fails(&config, &["channel", "link", "list", "Hiking"])
@@ -531,11 +582,12 @@ fn admin_commands() {
     assert!(fails(&config, &["report", "forward", "7"]).contains("Federation is off"));
     // So far the record holds that a channel was suspended and let
     // open again, that it was given its own number of members three
-    // times, that invite links were revoked twice, that two accounts
-    // were blocked from it and let back in, and that Sam was disabled,
-    // and nothing about reports.
+    // times, that invite links were revoked twice, that a channel was
+    // taken off the public list, that two accounts were blocked from a
+    // channel and let back in, and that Sam was disabled, and nothing
+    // about reports.
     let record = ok(&config, &["audit", "list"], None);
-    assert!(record.contains("12 entries."), "{record}");
+    assert!(record.contains("13 entries."), "{record}");
     assert!(
         record.contains("operator disabled Sam@ptt.example.org."),
         "{record}"
@@ -693,7 +745,7 @@ fn admin_commands() {
     // What was done with it is recorded, reading it too.
     let record = ok(&config, &["audit", "list"], None);
     for line in [
-        "16 entries.",
+        "17 entries.",
         &format!("operator read a report about sam@example.net (report {id})."),
         &format!("operator saved the recordings of a report about sam@example.net (report {id})."),
         &format!("operator resolved a report about sam@example.net (report {id}): acted."),

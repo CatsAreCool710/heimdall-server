@@ -1823,6 +1823,7 @@ async fn names_are_the_same_however_they_are_written() {
                 query: spelling.into(),
                 name: Some(name.clone()),
                 created: false,
+                invite_only: false,
                 problem: None,
             }
         );
@@ -3042,6 +3043,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
             query: "Hiking".into(),
             name: Some("Hiking".into()),
             created: true,
+            invite_only: false,
             problem: None,
         }
     );
@@ -3060,6 +3062,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
             query: "hiking".into(),
             name: None,
             created: false,
+            invite_only: false,
             problem: None,
         }
     );
@@ -3076,6 +3079,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
             query: "HIKING".into(),
             name: Some("Hiking".into()),
             created: false,
+            invite_only: false,
             problem: None,
         }
     );
@@ -7632,6 +7636,7 @@ async fn channels_and_people_are_told_apart_by_how_they_are_written() {
             query: "#Hiking@EXAMPLE.org".into(),
             name: Some("Hiking".into()),
             created: true,
+            invite_only: false,
             problem: None,
         }
     );
@@ -7643,6 +7648,7 @@ async fn channels_and_people_are_told_apart_by_how_they_are_written() {
                 query: typed.into(),
                 name: Some("Hiking".into()),
                 created: false,
+                invite_only: false,
                 problem: None,
             },
             "{typed}"
@@ -8361,4 +8367,821 @@ async fn the_last_use_of_a_ticket_lets_one_account_in() {
             }
         );
     }
+}
+
+/// Like [`refused`], past what is said of others coming and going.
+async fn turned_down(person: &mut Person, room: &str, request: &str, says: &str) {
+    match answer(person).await {
+        RoomEvent::Error {
+            room: Some(r),
+            request: Some(q),
+            message,
+        } if r == room && q == request && message.contains(says) => {}
+        other => panic!("expected {request} in {room} refused with {says:?}, got {other:?}"),
+    }
+}
+
+/// Waits until `person` hears that a channel moved.
+async fn moved(person: &mut Person) {
+    loop {
+        match recv_room(&mut person.ws).await {
+            RoomEvent::Moved { .. } => return,
+            RoomEvent::Error { message, .. } => panic!("the move was refused: {message}"),
+            _ => {}
+        }
+    }
+}
+
+/// Makes `key`'s room an invite-only channel whose one Owner is Kim's
+/// account, with an identity key made here, and opens it as Kim.
+async fn kims_channel(kim: &mut Person, key: &RoomKey) -> AccountSecret {
+    use heimdall_proto::moderation::{Admin, Level, NextRoster};
+    let secret = AccountSecret::generate();
+    let roster = secret.sign_roster(&NextRoster::first(&key.id()).roster(vec![Admin {
+        address: "kim@example.org".into(),
+        key: secret.identity_key(),
+        level: Level::Owner,
+    }]));
+    send_room(
+        &mut kim.ws,
+        RoomRequest::PrivateChannelCreate {
+            room: key.id(),
+            roster,
+            rules: None,
+        },
+    )
+    .await;
+    assert_eq!(
+        answer(kim).await,
+        RoomEvent::PrivateChannel { room: key.id() }
+    );
+    assert!(matches!(
+        open_with(kim, key, None).await,
+        RoomEvent::Opened { .. }
+    ));
+    secret
+}
+
+/// Asks to put `key`'s channel on the public list as `name`, signed by
+/// `secret` on `person`'s connection.
+async fn list_as(
+    person: &mut Person,
+    secret: &AccountSecret,
+    key: &RoomKey,
+    name: &str,
+    description: Option<&str>,
+) {
+    let action = heimdall_proto::list_channel_action(name, description.unwrap_or_default().trim());
+    let signature = secret.sign_admin_action(&person.challenge, &key.id(), &action);
+    send_room(
+        &mut person.ws,
+        RoomRequest::ListChannel {
+            room: key.id(),
+            name: name.into(),
+            description: description.map(str::to_string),
+            signature,
+        },
+    )
+    .await;
+}
+
+/// The server's public list, as `person` is given it.
+async fn public_list(person: &mut Person) -> Vec<heimdall_proto::ListedChannel> {
+    send_room(&mut person.ws, RoomRequest::ChannelList { domain: None }).await;
+    match answer(person).await {
+        RoomEvent::ChannelList {
+            domain: None,
+            channels,
+            more: false,
+            problem: None,
+        } => channels,
+        other => panic!("expected the public list, got {other:?}"),
+    }
+}
+
+/// What `person` is answered when asking to join `name`.
+async fn ask_to_join(person: &mut Person, name: &str) -> heimdall_proto::AskResult {
+    send_room(&mut person.ws, RoomRequest::AskToJoin { name: name.into() }).await;
+    match answer(person).await {
+        RoomEvent::Asked {
+            name: asked,
+            result: Some(result),
+            problem: None,
+        } if asked == name => result,
+        other => panic!("expected an answer to asking, got {other:?}"),
+    }
+}
+
+/// The requests to join `room` that `person` is told wait, next.
+async fn requests_told(person: &mut Person, room: &str) -> Vec<String> {
+    match answer(person).await {
+        RoomEvent::JoinRequests { room: r, waiting } if r == room => {
+            waiting.into_iter().map(|w| w.from).collect()
+        }
+        other => panic!("expected the requests to join, got {other:?}"),
+    }
+}
+
+fn listed(name: &str, description: Option<&str>, requests: bool) -> heimdall_proto::ListedChannel {
+    heimdall_proto::ListedChannel {
+        name: name.into(),
+        description: description.map(str::to_string),
+        invite_only: true,
+        requests,
+    }
+}
+
+fn public(name: &str) -> heimdall_proto::ListedChannel {
+    heimdall_proto::ListedChannel {
+        name: name.into(),
+        description: None,
+        invite_only: false,
+        requests: false,
+    }
+}
+
+async fn make_public(person: &mut Person, name: &str) {
+    send_room(
+        &mut person.ws,
+        RoomRequest::ChannelCreate {
+            name: name.into(),
+            roster: None,
+            rules: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_room(&mut person.ws).await,
+        RoomEvent::Channel { created: true, .. }
+    ));
+}
+
+#[tokio::test]
+async fn an_owner_puts_an_invite_only_channel_on_the_public_list_and_takes_it_off() {
+    let server = start().await;
+    let mut kim = connect(&server.url, "Kim").await;
+    let mut sam = connect(&server.url, "Sam").await;
+    let mut ana = connect(&server.url, "Ana").await;
+    let key = RoomKey::random();
+    let room = key.id();
+    let secret = kims_channel(&mut kim, &key).await;
+    let_in(&mut kim, &key).await;
+    sam.open(&key).await;
+    make_public(&mut ana, "Lobby").await;
+
+    // The list has the server's public channels, and nothing of an
+    // invite-only channel nobody listed.
+    assert_eq!(public_list(&mut ana).await, [public("Lobby")]);
+
+    // Only the channel's owner lists it: a member's signature is nobody's
+    // on the staff, and so is the owner's for other words.
+    let nobody = AccountSecret::generate();
+    list_as(&mut sam, &nobody, &key, "General", None).await;
+    turned_down(&mut sam, &room, "list_channel", "Only the channel's owners").await;
+    send_room(
+        &mut kim.ws,
+        RoomRequest::ListChannel {
+            room: room.clone(),
+            name: "General".into(),
+            description: Some("Talk about everything".into()),
+            signature: secret.sign_admin_action(
+                &kim.challenge,
+                &room,
+                &heimdall_proto::list_channel_action("General", "Something else"),
+            ),
+        },
+    )
+    .await;
+    turned_down(&mut kim, &room, "list_channel", "Only the channel's owners").await;
+    // A channel that is not open here, or is no invite-only channel, is
+    // not listed.
+    let lobby = RoomKey::for_channel("Lobby", "example.org");
+    ana.open(&lobby).await;
+    list_as(&mut ana, &nobody, &lobby, "Lobby", None).await;
+    turned_down(
+        &mut ana,
+        &lobby.id(),
+        "list_channel",
+        "Only an invite-only channel",
+    )
+    .await;
+    list_as(&mut ana, &nobody, &key, "General", None).await;
+    turned_down(
+        &mut ana,
+        &room,
+        "list_channel",
+        "Only an invite-only channel",
+    )
+    .await;
+
+    // The name is one name on the server: a public channel's is taken,
+    // and so is no name at all, and a description says only so much.
+    list_as(&mut kim, &secret, &key, "lobby", None).await;
+    turned_down(
+        &mut kim,
+        &room,
+        "list_channel",
+        "on this server's public list already",
+    )
+    .await;
+    let endless = "x".repeat(200);
+    for (name, says) in [
+        (endless.as_str(), "longer than"),
+        ("#General@example.net", "is on another server"),
+    ] {
+        list_as(&mut kim, &secret, &key, name, None).await;
+        turned_down(&mut kim, &room, "list_channel", says).await;
+    }
+    let long = "x".repeat(201);
+    for bad in [long.as_str(), "two\nlines"] {
+        list_as(&mut kim, &secret, &key, "General", Some(bad)).await;
+        turned_down(&mut kim, &room, "list_channel", "at most 200 characters").await;
+    }
+    assert_eq!(public_list(&mut ana).await, [public("Lobby")]);
+
+    // Listed: everyone who has the channel open is told, and the list
+    // names it with its description, as invite only.
+    list_as(
+        &mut kim,
+        &secret,
+        &key,
+        "General",
+        Some(" Talk about everything "),
+    )
+    .await;
+    let told = RoomEvent::ChannelListed {
+        room: room.clone(),
+        listing: Some(heimdall_proto::Listing {
+            name: "General".into(),
+            description: Some("Talk about everything".into()),
+        }),
+    };
+    assert_eq!(answer(&mut kim).await, told);
+    assert_eq!(answer(&mut sam).await, told);
+    assert_eq!(
+        public_list(&mut ana).await,
+        [
+            listed("General", Some("Talk about everything"), true),
+            public("Lobby")
+        ]
+    );
+    // Looking the name up finds it, however it is written, and says it
+    // is invite only.
+    send_room(
+        &mut ana.ws,
+        RoomRequest::ChannelFind {
+            name: "GENERAL".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        answer(&mut ana).await,
+        RoomEvent::Channel {
+            query: "GENERAL".into(),
+            name: Some("General".into()),
+            created: false,
+            invite_only: true,
+            problem: None,
+        }
+    );
+    // Whoever opens the channel later is told it is listed.
+    let mut kim_phone = connect(&server.url, "Kim").await;
+    assert!(matches!(
+        open_with(&mut kim_phone, &key, None).await,
+        RoomEvent::Opened { .. }
+    ));
+    assert_eq!(answer(&mut kim_phone).await, told);
+
+    // The name is taken now: no public channel is made with it, and no
+    // other channel is listed by it.
+    send_room(
+        &mut ana.ws,
+        RoomRequest::ChannelCreate {
+            name: "general".into(),
+            roster: None,
+            rules: None,
+        },
+    )
+    .await;
+    assert_eq!(
+        answer(&mut ana).await,
+        RoomEvent::Channel {
+            query: "general".into(),
+            name: None,
+            created: false,
+            invite_only: false,
+            problem: None,
+        }
+    );
+    let other = RoomKey::random();
+    let other_secret = kims_channel(&mut kim, &other).await;
+    list_as(&mut kim, &other_secret, &other, "GENERAL", None).await;
+    turned_down(
+        &mut kim,
+        &other.id(),
+        "list_channel",
+        "on this server's public list already",
+    )
+    .await;
+    // Listing again changes the description, and may change the name.
+    list_as(&mut kim, &secret, &key, "General", None).await;
+    let plain = RoomEvent::ChannelListed {
+        room: room.clone(),
+        listing: Some(heimdall_proto::Listing {
+            name: "General".into(),
+            description: None,
+        }),
+    };
+    assert_eq!(answer(&mut kim).await, plain);
+    assert_eq!(
+        public_list(&mut ana).await,
+        [listed("General", None, true), public("Lobby")]
+    );
+
+    // Only the owner takes it off the list. Then it is on no list, and
+    // its name finds nothing.
+    send_room(
+        &mut sam.ws,
+        RoomRequest::UnlistChannel {
+            room: room.clone(),
+            signature: nobody.sign_admin_action(
+                &sam.challenge,
+                &room,
+                heimdall_proto::UNLIST_CHANNEL_ACTION,
+            ),
+        },
+    )
+    .await;
+    loop {
+        match recv_room(&mut sam.ws).await {
+            RoomEvent::ChannelListed { .. } | RoomEvent::Joined { .. } => {}
+            RoomEvent::Error { message, .. } => {
+                assert!(message.contains("Only the channel's owners"), "{message}");
+                break;
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    send_room(
+        &mut kim.ws,
+        RoomRequest::UnlistChannel {
+            room: room.clone(),
+            signature: secret.sign_admin_action(
+                &kim.challenge,
+                &room,
+                heimdall_proto::UNLIST_CHANNEL_ACTION,
+            ),
+        },
+    )
+    .await;
+    assert_eq!(
+        answer(&mut kim).await,
+        RoomEvent::ChannelListed {
+            room: room.clone(),
+            listing: None,
+        }
+    );
+    assert_eq!(public_list(&mut ana).await, [public("Lobby")]);
+    send_room(
+        &mut ana.ws,
+        RoomRequest::ChannelFind {
+            name: "General".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        answer(&mut ana).await,
+        RoomEvent::Channel {
+            query: "General".into(),
+            name: None,
+            created: false,
+            invite_only: false,
+            problem: None,
+        }
+    );
+}
+
+#[tokio::test]
+async fn listing_a_channel_follows_who_may_make_public_channels() {
+    // As shipped, only the server's staff make public channels, and only
+    // they put a channel on the public list.
+    let server = start_as_shipped(Config {
+        domain: "example.org".into(),
+        ..Config::default()
+    })
+    .await;
+    server.db.set_admin("Sam", true).await.unwrap();
+    let mut kim = connect(&server.url, "Kim").await;
+    let key = RoomKey::random();
+    let secret = kims_channel(&mut kim, &key).await;
+    list_as(&mut kim, &secret, &key, "General", None).await;
+    turned_down(
+        &mut kim,
+        &key.id(),
+        "list_channel",
+        "Only server staff can put a channel on this server's public list.",
+    )
+    .await;
+    assert_eq!(public_list(&mut kim).await, []);
+
+    // Sam is an admin of the server, and an owner of a channel of Sam's.
+    use heimdall_proto::moderation::{Admin, Level, NextRoster};
+    let mut sam = connect(&server.url, "Sam").await;
+    let sams = RoomKey::random();
+    let sam_secret = AccountSecret::generate();
+    let roster = sam_secret.sign_roster(&NextRoster::first(&sams.id()).roster(vec![Admin {
+        address: "sam@example.org".into(),
+        key: sam_secret.identity_key(),
+        level: Level::Owner,
+    }]));
+    send_room(
+        &mut sam.ws,
+        RoomRequest::PrivateChannelCreate {
+            room: sams.id(),
+            roster,
+            rules: None,
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_room(&mut sam.ws).await,
+        RoomEvent::PrivateChannel { room: sams.id() }
+    );
+    assert!(matches!(
+        open_with(&mut sam, &sams, None).await,
+        RoomEvent::Opened { .. }
+    ));
+    list_as(&mut sam, &sam_secret, &sams, "General", None).await;
+    assert!(matches!(
+        answer(&mut sam).await,
+        RoomEvent::ChannelListed {
+            listing: Some(_),
+            ..
+        }
+    ));
+    assert_eq!(public_list(&mut kim).await, [listed("General", None, true)]);
+
+    // Where nobody makes public channels, nobody lists one.
+    let server = start_with(Config {
+        domain: "example.org".into(),
+        channels: heimdall_proto::ChannelRules {
+            public: heimdall_proto::ChannelMakers::Nobody,
+            ..Default::default()
+        },
+        ..Config::default()
+    })
+    .await;
+    let mut kim = connect(&server.url, "Kim").await;
+    let key = RoomKey::random();
+    let secret = kims_channel(&mut kim, &key).await;
+    list_as(&mut kim, &secret, &key, "General", None).await;
+    turned_down(
+        &mut kim,
+        &key.id(),
+        "list_channel",
+        "Nobody can put a channel on this server's public list.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn people_ask_to_join_a_listed_channel_and_its_admins_answer() {
+    use heimdall_proto::AskResult;
+    use heimdall_proto::moderation::Policy;
+    let server = start().await;
+    for name in ["Bo", "Eve"] {
+        server.db.create_user(name, PASSWORD).await.unwrap();
+    }
+    let mut kim = connect(&server.url, "Kim").await;
+    let mut sam = connect(&server.url, "Sam").await;
+    let mut ana = connect(&server.url, "Ana").await;
+    let mut bo = connect(&server.url, "Bo").await;
+    let mut eve = connect(&server.url, "Eve").await;
+    let key = RoomKey::random();
+    let room = key.id();
+    let secret = kims_channel(&mut kim, &key).await;
+    let_in(&mut kim, &key).await;
+    sam.open(&key).await;
+    make_public(&mut ana, "Lobby").await;
+
+    // Nobody asks to join what is not on the list: an invite-only
+    // channel nobody listed has no name to ask by, and a public channel
+    // needs no asking.
+    assert_eq!(ask_to_join(&mut ana, "General").await, AskResult::NotListed);
+    assert_eq!(ask_to_join(&mut ana, "Lobby").await, AskResult::NotListed);
+    list_as(&mut kim, &secret, &key, "General", None).await;
+    assert!(matches!(
+        answer(&mut kim).await,
+        RoomEvent::ChannelListed { .. }
+    ));
+    assert!(matches!(
+        answer(&mut sam).await,
+        RoomEvent::ChannelListed { .. }
+    ));
+
+    // Ana asks. The channel's owner is told who waits; a member who is
+    // not on its staff is told nothing.
+    assert_eq!(ask_to_join(&mut ana, "general").await, AskResult::Sent);
+    assert_eq!(requests_told(&mut kim, &room).await, ["Ana@example.org"]);
+    quiet(&mut sam.ws).await;
+    // Asking twice leaves one request, and tells the admins once.
+    assert_eq!(ask_to_join(&mut ana, "General").await, AskResult::Waiting);
+    // Those who are in the channel already have nothing to ask.
+    assert_eq!(ask_to_join(&mut sam, "General").await, AskResult::Member);
+    assert_eq!(ask_to_join(&mut kim, "General").await, AskResult::Member);
+    assert_eq!(ask_to_join(&mut bo, "General").await, AskResult::Sent);
+    assert_eq!(
+        requests_told(&mut kim, &room).await,
+        ["Ana@example.org", "Bo@example.org"]
+    );
+
+    // An admin who opens the channel later is told who waits; a member
+    // is not.
+    let mut kim_phone = connect(&server.url, "Kim").await;
+    assert!(matches!(
+        open_with(&mut kim_phone, &key, None).await,
+        RoomEvent::Opened { .. }
+    ));
+    assert!(matches!(
+        answer(&mut kim_phone).await,
+        RoomEvent::ChannelListed { .. }
+    ));
+    assert_eq!(
+        requests_told(&mut kim_phone, &room).await,
+        ["Ana@example.org", "Bo@example.org"]
+    );
+    drop(kim_phone);
+    let mut sam_phone = connect(&server.url, "Sam").await;
+    assert!(matches!(
+        open_with(&mut sam_phone, &key, None).await,
+        RoomEvent::Opened { .. }
+    ));
+    assert!(matches!(
+        answer(&mut sam_phone).await,
+        RoomEvent::ChannelListed { .. }
+    ));
+    quiet(&mut sam_phone.ws).await;
+    drop(sam_phone);
+
+    // Only the channel's admins answer a request: a member's signature
+    // is nobody's on the staff, and the owner's for another asker does
+    // not answer this one.
+    let answer_as = |person: &Person, signer: &AccountSecret, who: &str, signed_for: &str| {
+        RoomRequest::AnswerJoinRequest {
+            room: room.clone(),
+            who: who.into(),
+            signature: signer.sign_admin_action(
+                &person.challenge,
+                &room,
+                &heimdall_proto::join_request_action(signed_for),
+            ),
+        }
+    };
+    let request = answer_as(
+        &sam,
+        &AccountSecret::generate(),
+        "Ana@example.org",
+        "Ana@example.org",
+    );
+    send_room(&mut sam.ws, request).await;
+    loop {
+        match recv_room(&mut sam.ws).await {
+            RoomEvent::Joined { .. } | RoomEvent::Left { .. } => {}
+            RoomEvent::Error { message, .. } => {
+                assert!(
+                    message.contains("Only the channel's admins and owners"),
+                    "{message}"
+                );
+                break;
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    let request = answer_as(&kim, &secret, "Ana@example.org", "Bo@example.org");
+    send_room(&mut kim.ws, request).await;
+    turned_down(
+        &mut kim,
+        &room,
+        "answer_join_request",
+        "Only the channel's admins and owners",
+    )
+    .await;
+    // Kim answers Ana's, however the address is written. The server is
+    // not told how: it only stops showing the request.
+    let request = answer_as(&kim, &secret, "ana@EXAMPLE.org", "ana@EXAMPLE.org");
+    send_room(&mut kim.ws, request).await;
+    assert_eq!(requests_told(&mut kim, &room).await, ["Bo@example.org"]);
+    // A request that is answered is not made again the same day.
+    assert_eq!(ask_to_join(&mut ana, "General").await, AskResult::TooMany);
+    // Answering what nobody asked changes nothing.
+    let request = answer_as(&kim, &secret, "Eve@example.org", "Eve@example.org");
+    send_room(&mut kim.ws, request).await;
+    assert_eq!(requests_told(&mut kim, &room).await, ["Bo@example.org"]);
+
+    // Someone the channel banned is answered like anyone else, and the
+    // admins are not troubled.
+    let rules = |version, no_join_requests| Policy {
+        room: room.clone(),
+        version,
+        private: true,
+        banned: vec!["eve@example.org".into()],
+        no_join_requests,
+        ..Policy::default()
+    };
+    let set_rules = |policy: Policy| RoomRequest::SetPolicy {
+        room: room.clone(),
+        policy: secret.sign_policy(&Policy {
+            roster: 1,
+            ..policy
+        }),
+    };
+    send_room(&mut kim.ws, set_rules(rules(1, false))).await;
+    loop {
+        if let RoomEvent::ChannelChanged { .. } = recv_room(&mut kim.ws).await {
+            break;
+        }
+    }
+    assert_eq!(ask_to_join(&mut eve, "General").await, AskResult::Sent);
+    quiet(&mut kim.ws).await;
+
+    // The admins turn requests off: the list says so, and asking is
+    // answered that the channel takes none.
+    assert_eq!(
+        public_list(&mut eve).await,
+        [listed("General", None, true), public("Lobby")]
+    );
+    send_room(&mut kim.ws, set_rules(rules(2, true))).await;
+    loop {
+        if let RoomEvent::ChannelChanged { .. } = recv_room(&mut kim.ws).await {
+            break;
+        }
+    }
+    assert_eq!(
+        public_list(&mut eve).await,
+        [listed("General", None, false), public("Lobby")]
+    );
+    assert_eq!(ask_to_join(&mut eve, "General").await, AskResult::Closed);
+    send_room(&mut kim.ws, set_rules(rules(3, false))).await;
+    loop {
+        if let RoomEvent::ChannelChanged { .. } = recv_room(&mut kim.ws).await {
+            break;
+        }
+    }
+
+    // Taking the channel off the list drops what waited, and tells the
+    // admins nobody waits.
+    send_room(
+        &mut kim.ws,
+        RoomRequest::UnlistChannel {
+            room: room.clone(),
+            signature: secret.sign_admin_action(
+                &kim.challenge,
+                &room,
+                heimdall_proto::UNLIST_CHANNEL_ACTION,
+            ),
+        },
+    )
+    .await;
+    assert_eq!(
+        answer(&mut kim).await,
+        RoomEvent::ChannelListed {
+            room: room.clone(),
+            listing: None,
+        }
+    );
+    assert_eq!(requests_told(&mut kim, &room).await, [] as [&str; 0]);
+    assert_eq!(ask_to_join(&mut bo, "General").await, AskResult::NotListed);
+    // Listed again, it starts with nobody waiting.
+    list_as(&mut kim, &secret, &key, "General", None).await;
+    assert!(matches!(
+        answer(&mut kim).await,
+        RoomEvent::ChannelListed { .. }
+    ));
+    assert_eq!(ask_to_join(&mut bo, "General").await, AskResult::Sent);
+    assert_eq!(requests_told(&mut kim, &room).await, ["Bo@example.org"]);
+}
+
+#[tokio::test]
+async fn asking_to_join_is_rate_limited() {
+    use heimdall_proto::AskResult;
+    let server = start().await;
+    let mut kim = connect(&server.url, "Kim").await;
+    let mut ana = connect(&server.url, "Ana").await;
+    let key = RoomKey::random();
+    let secret = kims_channel(&mut kim, &key).await;
+    list_as(&mut kim, &secret, &key, "General", None).await;
+    assert!(matches!(
+        answer(&mut kim).await,
+        RoomEvent::ChannelListed { .. }
+    ));
+    // One account asks one channel only so often, however the name is
+    // written, whatever the answer.
+    assert_eq!(ask_to_join(&mut ana, "General").await, AskResult::Sent);
+    let mut asked = 1;
+    loop {
+        let name = if asked % 2 == 0 { "General" } else { "GENERAL" };
+        match ask_to_join(&mut ana, name).await {
+            AskResult::Waiting => asked += 1,
+            AskResult::TooMany => break,
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(asked <= 20, "never limited");
+    }
+    assert_eq!(asked, 20);
+    // The limit is the account's for that channel: asking for others is
+    // still answered, up to the account's limit on notes in all.
+    assert_eq!(
+        ask_to_join(&mut ana, "Elsewhere").await,
+        AskResult::NotListed
+    );
+    let mut more = 0;
+    while ask_to_join(&mut ana, &format!("Name{more}")).await == AskResult::NotListed {
+        more += 1;
+        assert!(more <= 100, "never limited");
+    }
+    assert!(more > 20, "{more}");
+    // The admins heard of one request.
+    assert_eq!(
+        requests_told(&mut kim, &key.id()).await,
+        ["Ana@example.org"]
+    );
+    quiet(&mut kim.ws).await;
+}
+
+#[tokio::test]
+async fn a_listing_follows_its_channel_to_a_new_key_and_ends_when_it_goes_public() {
+    use heimdall_proto::AskResult;
+    let server = start().await;
+    let mut kim = connect(&server.url, "Kim").await;
+    let mut sam = connect(&server.url, "Sam").await;
+    let mut ana = connect(&server.url, "Ana").await;
+    let key = RoomKey::random();
+    let room = key.id();
+    let secret = kims_channel(&mut kim, &key).await;
+    let admin = ChannelAdmin(secret.clone());
+    list_as(&mut kim, &secret, &key, "General", Some("All of it")).await;
+    assert!(matches!(
+        answer(&mut kim).await,
+        RoomEvent::ChannelListed { .. }
+    ));
+    assert_eq!(ask_to_join(&mut ana, "General").await, AskResult::Sent);
+    assert_eq!(requests_told(&mut kim, &room).await, ["Ana@example.org"]);
+
+    // The channel moves to a new key and stays invite only: it is still
+    // on the list, and whoever waited still waits.
+    start_group(&mut kim, &key).await;
+    let new = RoomKey::random();
+    let request = move_request(&kim.challenge, &admin, &room, &new, None, 1, 0, b"note");
+    send_room(&mut kim.ws, request).await;
+    moved(&mut kim).await;
+    assert_eq!(
+        public_list(&mut sam).await,
+        [listed("General", Some("All of it"), true)]
+    );
+    assert_eq!(server.db.listing(&room).await.unwrap(), None);
+    assert_eq!(ask_to_join(&mut ana, "General").await, AskResult::Waiting);
+    assert!(matches!(
+        open_with(&mut kim, &new, None).await,
+        RoomEvent::Opened { .. }
+    ));
+    assert!(matches!(
+        answer(&mut kim).await,
+        RoomEvent::ChannelListed {
+            listing: Some(_),
+            ..
+        }
+    ));
+    assert_eq!(
+        requests_told(&mut kim, &new.id()).await,
+        ["Ana@example.org"]
+    );
+    start_group(&mut kim, &new).await;
+
+    // It becomes a public channel, by the name it was listed under: the
+    // listing ends, nobody waits to be let in, and the name is the
+    // public channel's.
+    let public_key = RoomKey::for_channel("General", "example.org");
+    let request = move_request(
+        &kim.challenge,
+        &admin,
+        &new.id(),
+        &public_key,
+        Some("General"),
+        2,
+        0,
+        b"note",
+    );
+    send_room(&mut kim.ws, request).await;
+    moved(&mut kim).await;
+    assert_eq!(public_list(&mut sam).await, [public("General")]);
+    assert_eq!(server.db.listing(&new.id()).await.unwrap(), None);
+    assert_eq!(
+        server
+            .db
+            .join_requests(&new.id(), i64::MAX / 2)
+            .await
+            .unwrap(),
+        []
+    );
+    assert_eq!(ask_to_join(&mut ana, "General").await, AskResult::NotListed);
 }

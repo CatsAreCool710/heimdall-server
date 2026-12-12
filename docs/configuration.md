@@ -248,8 +248,10 @@ apps.
 
 - `public` (`"staff"` to start with): who may create public channels:
   `"everyone"`, `"staff"` or `"nobody"`. The same rule covers making an
-  invite-only channel public. A new server's public channels are its
-  staff's to create; set `"everyone"` to let every account create them.
+  invite-only channel public, and putting an invite-only channel on the
+  server's [public list](operating.md#the-public-list). A new server's
+  public channels are its staff's to create; set `"everyone"` to let
+  every account create them.
 - `private` (`"everyone"` to start with): who may create invite-only
   channels, with the same choices. The same rule covers making a public
   channel invite-only.

@@ -631,6 +631,7 @@ async fn people_look_each_other_up_across_servers() {
             query: channel_at("book club", NET),
             name: Some(channel_at("Book Club", NET)),
             created: false,
+            invite_only: false,
             problem: None,
         }
     );
@@ -686,6 +687,7 @@ async fn people_look_each_other_up_across_servers() {
             query: channel_at("Nothing", COM),
             name: None,
             created: false,
+            invite_only: false,
             problem: Some(LookupProblem::Unreachable),
         }
     );
@@ -5776,4 +5778,260 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
     for server in &all {
         assert!(server.db.audit_list(0).await.unwrap().is_empty());
     }
+}
+
+#[tokio::test]
+async fn the_public_list_and_requests_to_join_cross_servers() {
+    use heimdall_proto::moderation::{Admin, Level, NextRoster};
+    use heimdall_proto::{AskResult, ListedChannel};
+    let all = servers(&[ORG, NET], |domain, federation| {
+        // One account of another server asks here only so often.
+        if domain == ORG {
+            federation.limits.notes_per_sender_per_minute = 6;
+        }
+    })
+    .await;
+    let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
+    let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
+    let (mut ana, ana_secret) = Person::with_keys(&all[1], "Ana").await;
+
+    // Kim's invite-only channel on example.org has an admin on
+    // example.net, Ana. Kim puts it on example.org's public list.
+    let key = RoomKey::random();
+    let room = key.id();
+    let roster = kim_secret.sign_roster(&NextRoster::first(&room).roster(vec![
+        Admin {
+            address: kim.address.clone(),
+            key: kim_secret.identity_key(),
+            level: Level::Owner,
+        },
+        Admin {
+            address: ana.address.clone(),
+            key: ana_secret.identity_key(),
+            level: Level::Admin,
+        },
+    ]));
+    kim.ask(RoomRequest::PrivateChannelCreate {
+        room: room.clone(),
+        roster,
+        rules: None,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::PrivateChannel { .. }).then_some(()))
+        .await;
+    kim.open(&key, None).await;
+    let list = |kim: &Person, secret: &AccountSecret, room: &str, name: &str, about: &str| {
+        RoomRequest::ListChannel {
+            room: room.into(),
+            name: name.into(),
+            description: Some(about.into()),
+            signature: secret.sign_admin_action(
+                &kim.challenge,
+                room,
+                &heimdall_proto::list_channel_action(name, about),
+            ),
+        }
+    };
+    let request = list(&kim, &kim_secret, &room, "General", "Talk about everything");
+    kim.ask(request).await;
+    kim.find(|e| matches!(e, RoomEvent::ChannelListed { .. }).then_some(()))
+        .await;
+    // A second listed channel, and a public one, take nobody from
+    // example.net: the operator's list names another server for each.
+    let members = RoomKey::random();
+    let roster = kim_secret.sign_roster(&NextRoster::first(&members.id()).roster(vec![Admin {
+        address: kim.address.clone(),
+        key: kim_secret.identity_key(),
+        level: Level::Owner,
+    }]));
+    kim.ask(RoomRequest::PrivateChannelCreate {
+        room: members.id(),
+        roster,
+        rules: None,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::PrivateChannel { .. }).then_some(()))
+        .await;
+    kim.open(&members, None).await;
+    let request = list(&kim, &kim_secret, &members.id(), "Members", "For members");
+    kim.ask(request).await;
+    kim.find(|e| matches!(e, RoomEvent::ChannelListed { .. }).then_some(()))
+        .await;
+    let db = &all[0].db;
+    for name in ["Lobby", "Locals"] {
+        db.create_channel(name, ORG, None, None)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    for closed in [members.id(), RoomKey::for_channel("Locals", ORG).id()] {
+        assert!(db.allow_channel_server(&closed, COM).await.unwrap());
+    }
+
+    let entry = |name: &str, about: Option<&str>| ListedChannel {
+        name: name.into(),
+        description: about.map(str::to_string),
+        invite_only: about.is_some(),
+        requests: about.is_some(),
+    };
+    let general = entry("General", Some("Talk about everything"));
+    // Kim, on example.org, is given all of its list.
+    kim.ask(RoomRequest::ChannelList { domain: None }).await;
+    assert_eq!(
+        kim.find(|e| match e {
+            RoomEvent::ChannelList { channels, .. } => Some(channels),
+            _ => None,
+        })
+        .await,
+        [
+            general.clone(),
+            entry("Lobby", None),
+            entry("Locals", None),
+            entry("Members", Some("For members")),
+        ]
+    );
+    // Sam, on example.net, is given what takes people from example.net:
+    // the two closed channels are not there, as if there were none.
+    sam.ask(RoomRequest::ChannelList {
+        domain: Some(format!(" {} ", ORG.to_uppercase())),
+    })
+    .await;
+    assert_eq!(
+        sam.event().await,
+        RoomEvent::ChannelList {
+            domain: Some(ORG.into()),
+            channels: vec![general.clone(), entry("Lobby", None)],
+            more: false,
+            problem: None,
+        }
+    );
+    // A server that cannot be reached has no list to give.
+    sam.ask(RoomRequest::ChannelList {
+        domain: Some(COM.into()),
+    })
+    .await;
+    assert_eq!(
+        sam.event().await,
+        RoomEvent::ChannelList {
+            domain: Some(COM.into()),
+            channels: Vec::new(),
+            more: false,
+            problem: Some(LookupProblem::Unreachable),
+        }
+    );
+    // Looking a listed name up from example.net finds it, and says it is
+    // invite only; the closed one is not found.
+    for (name, found) in [("general", Some("General")), ("members", None)] {
+        sam.ask(RoomRequest::ChannelFind {
+            name: channel_at(name, ORG),
+        })
+        .await;
+        assert_eq!(
+            sam.event().await,
+            RoomEvent::Channel {
+                query: channel_at(name, ORG),
+                name: found.map(|n| channel_at(n, ORG)),
+                created: false,
+                invite_only: found.is_some(),
+                problem: None,
+            }
+        );
+    }
+
+    // Sam asks to join from example.net. Kim, who has the channel open,
+    // is told who asks.
+    async fn ask(person: &mut Person, name: &str) -> Result<AskResult, LookupProblem> {
+        person
+            .ask(RoomRequest::AskToJoin { name: name.into() })
+            .await;
+        person
+            .find(|e| match e {
+                RoomEvent::Asked {
+                    name: asked,
+                    result,
+                    problem,
+                } if asked == name => Some(result.ok_or_else(|| problem.unwrap())),
+                _ => None,
+            })
+            .await
+    }
+    async fn waiting(person: &mut Person) -> Vec<String> {
+        person
+            .find(|e| match e {
+                RoomEvent::JoinRequests { waiting, .. } => {
+                    Some(waiting.into_iter().map(|w| w.from).collect())
+                }
+                _ => None,
+            })
+            .await
+    }
+    let general_at = channel_at("General", ORG);
+    let sams = format!("Sam@{NET}");
+    assert_eq!(ask(&mut sam, &general_at).await, Ok(AskResult::Sent));
+    assert_eq!(waiting(&mut kim).await, [sams.as_str()]);
+    assert_eq!(ask(&mut sam, &general_at).await, Ok(AskResult::Waiting));
+    // What takes nobody from example.net, what is public and what is
+    // not there are all answered alike.
+    for name in ["Members", "Lobby", "Locals", "Nowhere"] {
+        assert_eq!(
+            ask(&mut sam, &channel_at(name, ORG)).await,
+            Ok(AskResult::NotListed),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        ask(&mut sam, &channel_at("General", COM)).await,
+        Err(LookupProblem::Unreachable)
+    );
+    // example.org takes only so many requests a minute from one account
+    // of another server: the seventh is turned away, and Sam is told to
+    // wait. Ana, of the same server, is still heard.
+    assert_eq!(ask(&mut sam, &general_at).await, Ok(AskResult::TooMany));
+
+    // Ana is one of the channel's admins, on example.net. She joins it
+    // with a ticket, and is told it is listed and who waits.
+    kim.make_ticket(&key).await;
+    ana.open(&key, Some(ORG)).await;
+    ana.find(|e| {
+        matches!(
+            e,
+            RoomEvent::ChannelListed {
+                listing: Some(_),
+                ..
+            }
+        )
+        .then_some(())
+    })
+    .await;
+    assert_eq!(waiting(&mut ana).await, [sams.as_str()]);
+    // A member has nothing to ask, on whichever server they are.
+    assert_eq!(ask(&mut ana, &general_at).await, Ok(AskResult::Member));
+    // The public list is example.org's: an account of another server
+    // puts nothing on it, whatever it is in the channel.
+    let action = heimdall_proto::list_channel_action("General", "Mine now");
+    let signature = staff_signs(&ana, &ana_secret, &room, ORG, unix_now(), &action);
+    ana.ask(RoomRequest::ListChannel {
+        room: room.clone(),
+        name: "General".into(),
+        description: Some("Mine now".into()),
+        signature,
+    })
+    .await;
+    assert_eq!(
+        refused(&mut ana).await,
+        format!("Only an account of {ORG} can put a channel on its public list.")
+    );
+    // Ana answers Sam's request from example.net: both admins are told
+    // nobody waits now.
+    let action = heimdall_proto::join_request_action(&sams);
+    let signature = staff_signs(&ana, &ana_secret, &room, ORG, unix_now(), &action);
+    ana.ask(RoomRequest::AnswerJoinRequest {
+        room: room.clone(),
+        who: sams.clone(),
+        signature,
+    })
+    .await;
+    assert_eq!(waiting(&mut ana).await, [] as [&str; 0]);
+    assert_eq!(waiting(&mut kim).await, [] as [&str; 0]);
+    assert_eq!(db.join_requests(&room, i64::MAX / 2).await.unwrap(), []);
 }

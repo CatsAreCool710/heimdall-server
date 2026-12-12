@@ -52,6 +52,8 @@ the server's own user, `sudo -u heimdall heimdall-server ...`; see
   [blocking an account from one channel](#blocking-an-account-from-one-channel).
 - `channel suspend NAME` and `channel unsuspend NAME`: see
   [suspending a channel](#suspending-a-channel).
+- `channel unlist NAME`: see
+  [the public list](#the-public-list).
 - `channel max-members NAME N` and `channel max-members NAME default`:
   see [a channel's own member limit](#a-channels-own-member-limit).
 - `channel link list ROOM`, `channel link revoke ROOM ID` and
@@ -299,6 +301,10 @@ of its own:
   encrypted; who created each channel, which accounts opened each in the
   last 30 days, whom the server's moderators blocked from each, and
   the servers you let into each with `channel allow-server`.
+- The public list: for each invite-only channel on it, the name and
+  description its owner wrote, who listed it and when. And the requests
+  to join each: the asker's address, when they asked and, for 24 hours
+  after, when it was answered.
 - The server's settings as owners set them, the message of the day as
   admins set it, and announcements waiting to be delivered.
 - Blocked channel names.
@@ -517,8 +523,9 @@ from the apps.
 
 ## Channels and rooms
 
-The server knows public channels by name. Invite-only channels have no
-name on the server, only a room id.
+The server knows public channels by name. An invite-only channel has no
+name on the server, only a room id, unless its owner puts it on
+[the public list](#the-public-list).
 
 A channel's address is its name with `#` in front and the server after
 it: `#General@example.org`. A person's address has no `#`:
@@ -544,13 +551,18 @@ account, a whole address may have `@` in front, as in
 looks like kim@example.org."
 
 - `channel list`: lists the public channels' addresses, one on each
-  line, then "N invite-only, not listed." With none, "No channels yet."
+  line. An invite-only channel that is on the public list has a line
+  too, such as "#Choir@example.org: invite only, on the public list. For
+  the choir". The last line counts the rest: "N invite-only, not
+  listed." With none, "No channels yet."
 - `channel list --rooms`: lists every channel on one line each, with its
   room id, its owners, how many members it has and, if it is suspended,
   "suspended". A public channel starts with its address, such as
   "#General@example.org: room ROOM, owned by kim@example.org, 12
   members". An invite-only
-  channel starts with "Invite-only: room ROOM". Members are the accounts
+  channel starts with "Invite-only: room ROOM", or, when it is on the
+  public list, with "Invite-only, on the public list as
+  #Choir@example.org: room ROOM". Members are the accounts
   that opened the channel in the last 30 days.
 - `channel delete NAME`: takes a public channel out of the directory,
   deletes its conversation, stored history and members, and forgets the
@@ -570,6 +582,81 @@ looks like kim@example.org."
 `channel delete` needs a name, so it cannot delete an invite-only
 channel; the server's moderators can, from the apps. `channel reset-room`
 and `room purge` work on one by room id.
+
+### The public list
+
+Every account on your server can ask it for its public list of
+channels. The list has every public channel, by name. It also has the
+invite-only channels that their owners put there, each with the name
+and the short description its owner wrote.
+
+An invite-only channel on the list is still invite-only. Its key is
+random and your server does not have it, what is said in it is
+end-to-end encrypted, it counts under `private_members` and
+`private_per_account`, and it takes a new member only with an invite
+link. Listing shows your server, and everyone who can see the list,
+the name and the description, which your server otherwise does not
+have. The apps say so before the owner lists a channel.
+
+Who can list a channel follows `[channels] public`. With `"staff"`,
+which is what a new server starts with, only your staff (Owners, Admins
+and Moderators) can put a channel they own on the list. With
+`"everyone"`, every account can list a channel it owns. With `"nobody"`,
+nobody can. An account you keep out of public channels with
+`user restrict` cannot list one. The refusals are "Only server staff can
+put a channel on this server's public list." and "Nobody can put a
+channel on this server's public list."
+
+A name on the list is one name on your server. A listed channel cannot
+take the name of a public channel or of another listed channel, however
+it is written, and nobody can create a public channel with a listed
+name: "A channel with that name is on this server's public list
+already." A blocked channel name cannot be listed either. A description
+has at most 200 characters on one line. The list holds at most 500
+channels for one request.
+
+Someone who sees a listed invite-only channel can ask to join it. Your
+server keeps the request, which is the asker's address and the time, and
+shows it to the channel's Admins and Owners when they have the channel
+open. It shows it to nobody else. An Admin lets the person in by sending
+them an invitation, or declines. The invitation and the answer to a
+declined request are encrypted notes between the two accounts, so your
+server does not learn which it was: it is told only that the request
+was answered, and stops showing it. This is how requests are kept:
+
+- One account has at most one request waiting for one channel, and a
+  channel has at most 100 waiting.
+- A request waits for 30 days and is then deleted.
+- After a request is answered, the same account cannot ask that channel
+  again for 24 hours.
+- Asking counts toward the same limits as contact requests. One account
+  asks one channel 6 times a minute after a burst of 20, and leaves 60
+  notes a minute in all after a burst of 100.
+- A request from an account the channel banned is answered like any
+  other and is not kept.
+- The channel's Admins can turn requests off in the channel's rules. The
+  list then shows the channel without a way to ask.
+
+A suspended channel is not on the list while it is suspended. A channel
+that is deleted, or that is made public, leaves the list, and the
+requests to join it are deleted. A channel that moves to a new key stays
+on the list with its requests.
+
+- `channel unlist NAME` takes an invite-only channel off the list:
+  "Took #Choir@example.org off the public list. Requests to join it that
+  waited are dropped. Its owners can list it again." NAME is the name on
+  the list, or the room id. It is in `audit list` as "operator took off
+  the public list ROOM: #Choir@example.org." Members who have the
+  channel open learn of it the next time they open it. To keep a channel
+  off the list, suspend it with `channel suspend`.
+
+The commands that take an invite-only channel's room id also take the
+name it is listed under: `channel suspend Choir`,
+`channel link list Choir`, `channel max-members Choir 50`.
+
+With federation on, the servers yours talks to can ask for the list, and
+their people can ask to join a listed channel. See
+[what other servers learn](#what-other-servers-learn).
 
 ### A channel's own member limit
 
@@ -884,7 +971,24 @@ note itself is encrypted for that person. Neither server can read it.
 Other servers can look up the accounts and public channels on yours:
 each account's public keys, device certificates, signed device list and
 encrypted profile, and each public channel's name. That is what your
-own people get from the directory. Invite-only channels are not listed.
+own people get from the directory. An invite-only channel is not shown
+to them unless its owner put it on [the public list](#the-public-list).
+
+A server yours talks to can ask for your server's public list. It is
+given the public channels by name and the listed invite-only channels
+with their names and descriptions. A channel that does not take people
+from that server, by its rules or by `channel allow-server`, is left
+out, and looking it up answers that there is no such channel. A request
+for the list counts as one lookup under `lookups_per_minute`.
+
+When someone on another server asks to join a listed invite-only channel
+on yours, your server learns that person's address and which channel
+they ask for, and keeps the request as it keeps one from its own people.
+Each request counts as a note under `notes_per_minute` and
+`notes_per_sender_per_minute`. When someone on your server asks to join
+a channel on another server, that server learns their address and which
+channel they ask for. A server cannot put a channel on another server's
+list: only your own accounts list channels on yours.
 
 ### Conversations across servers
 

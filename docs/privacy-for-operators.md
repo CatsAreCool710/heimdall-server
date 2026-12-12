@@ -25,6 +25,16 @@ intends, not as a guarantee.
 - **Public channels**: their names, rules and staff, and who is in them.
 - **Invite-only channels**: that they exist, their staff, rules and bans,
   and who is in them while connected, but not their names.
+- **Invite-only channels on the public list**: an owner can put an
+  invite-only channel on the server's public list. The server then has
+  the name and the short description the owner wrote, and shows them to
+  every account and, with federation on, to the servers it talks to. It
+  also keeps who listed the channel and when. The channel's key and what
+  is said in it stay unknown to the server.
+- **Requests to join a listed channel**: the asker's address, the channel
+  and the time. The server shows them to the channel's Admins and
+  Owners, and deletes each after 30 days, or 24 hours after it was
+  answered. It is not told whether a request was accepted or declined.
 - **Invite links to invite-only channels**: for each link, a hash of its
   join ticket, the room it is for, the address of the account that made
   it, its label as that person wrote it, when it ends, how many uses it

@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use heimdall_proto::federation::{
-    ChannelAnswer, ChannelQuery, DirectoryAnswer, DirectoryQuery, MAX_DIRECTORY_BATCH, Note,
-    RemoteAccount,
+    AskAnswer, AskQuery, ChannelAnswer, ChannelListAnswer, ChannelListQuery, ChannelQuery,
+    DirectoryAnswer, DirectoryQuery, MAX_DIRECTORY_BATCH, Note, RemoteAccount,
 };
 use heimdall_proto::{LookupProblem, address_key, user_key};
 use parking_lot::Mutex;
@@ -47,8 +47,9 @@ type Asked = Result<RemoteAccount, LookupProblem>;
 type Waiting = Vec<(String, oneshot::Sender<Asked>)>;
 
 /// A channel found, or not, on another server: when it was asked, and
-/// its name as spelled there.
-type Found = (i64, Option<String>);
+/// its name as spelled there, with whether it is an invite-only channel
+/// on that server's public list.
+type Found = (i64, Option<(String, bool)>);
 
 /// Lookups on their way, and channels found lately.
 #[derive(Default)]
@@ -301,11 +302,104 @@ impl Federation {
 
     /// The public channel `name` on `domain`, as it is spelled there, if
     /// there is one.
+    #[cfg(test)]
     pub(crate) async fn find_channel(
         &self,
         name: &str,
         domain: &str,
     ) -> Result<Option<String>, LookupProblem> {
+        Ok(self
+            .lookup_channel(name, domain)
+            .await?
+            .filter(|(_, invite_only)| !invite_only)
+            .map(|(name, _)| name))
+    }
+
+    /// The public list of `domain`, as it gives it to this server: the
+    /// channels, and whether it has more. Entries that are no channel
+    /// names are dropped, and what an entry says is cut to what one may
+    /// say.
+    pub(crate) async fn list_channels(
+        &self,
+        domain: &str,
+    ) -> Result<(Vec<heimdall_proto::ListedChannel>, bool), LookupProblem> {
+        if !self.allows(domain) {
+            return Err(LookupProblem::NotFederating);
+        }
+        let answer: ChannelListAnswer = self
+            .post(domain, "/channels", &ChannelListQuery {})
+            .await
+            .map_err(|e| {
+                tracing::debug!(peer = domain, "asking for the public list: {e}");
+                problem(&e)
+            })?;
+        let more = answer.more || answer.channels.len() > heimdall_proto::MOST_LISTED_CHANNELS;
+        let channels = answer
+            .channels
+            .into_iter()
+            .take(heimdall_proto::MOST_LISTED_CHANNELS)
+            .filter(|c| {
+                c.name.len() <= MAX_ASKED_NAME
+                    && heimdall_proto::validate_channel_name(&c.name).is_ok_and(|n| n == c.name)
+            })
+            .map(|c| heimdall_proto::ListedChannel {
+                description: c
+                    .description
+                    .map(|d| {
+                        d.chars()
+                            .filter(|ch| !ch.is_control())
+                            .take(heimdall_proto::MAX_CHANNEL_DESCRIPTION)
+                            .collect::<String>()
+                            .trim()
+                            .to_string()
+                    })
+                    .filter(|d| c.invite_only && !d.is_empty()),
+                requests: c.invite_only && c.requests,
+                ..c
+            })
+            .collect();
+        Ok((channels, more))
+    }
+
+    /// Passes on the request of this server's account `from` to join
+    /// the listed invite-only channel `name` on `domain`.
+    pub(crate) async fn ask_to_join(
+        &self,
+        from: &str,
+        name: &str,
+        domain: &str,
+    ) -> Result<heimdall_proto::AskResult, LookupProblem> {
+        if !self.allows(domain) {
+            return Err(LookupProblem::NotFederating);
+        }
+        if name.trim().is_empty() || name.len() > MAX_ASKED_NAME {
+            return Ok(heimdall_proto::AskResult::NotListed);
+        }
+        let query = AskQuery {
+            from: from.to_string(),
+            name: name.trim().to_string(),
+        };
+        let answer: Result<AskAnswer, _> = self.post(domain, "/ask", &query).await;
+        match answer {
+            Ok(answer) => Ok(answer.result),
+            // That server takes no more from here for now: from this
+            // account, or from this server.
+            Err(super::SendError::Busy { .. }) => Ok(heimdall_proto::AskResult::TooMany),
+            Err(e) => {
+                tracing::debug!(peer = domain, "passing a request to join on: {e}");
+                Err(problem(&e))
+            }
+        }
+    }
+
+    /// The channel `name` on `domain`, as it is spelled there, if it is
+    /// a public channel or an invite-only one on that server's public
+    /// list: the second says which.
+    pub(crate) async fn lookup_channel(
+        &self,
+        name: &str,
+        domain: &str,
+    ) -> Result<Option<(String, bool)>, LookupProblem> {
         if !self.allows(domain) {
             return Err(LookupProblem::NotFederating);
         }
@@ -334,11 +428,12 @@ impl Federation {
             tracing::warn!(peer = domain, "an answer about another channel than asked");
             return Err(LookupProblem::Unreachable);
         }
+        let found = answer.name.map(|name| (name, answer.invite_only));
         self.lookups
             .channels
             .lock()
-            .insert(key, (now(), answer.name.clone()));
-        Ok(answer.name)
+            .insert(key, (now(), found.clone()));
+        Ok(found)
     }
 
     /// Leaves the sealed note `data` from this server's account `from`

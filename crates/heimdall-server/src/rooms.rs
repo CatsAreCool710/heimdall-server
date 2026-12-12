@@ -985,6 +985,19 @@ impl Rooms {
         self.conns.get(&conn)?.rooms.get(room).copied()
     }
 
+    /// Sends to the room's connections whose accounts are on the
+    /// channel's staff at `level` or above.
+    pub fn send_to_staff(&self, room: &str, level: Level, event: &RoomEvent) {
+        let Some(live) = self.rooms.get(room) else {
+            return;
+        };
+        for conn in live.subs.values() {
+            if self.level_of(room, *conn) >= Some(level) {
+                self.send(*conn, event);
+            }
+        }
+    }
+
     pub fn broadcast_all(&self, room: &str, event: &RoomEvent) {
         self.broadcast(room, None, event);
     }
@@ -1447,9 +1460,14 @@ fn not_for_remote(request: &RoomRequest) -> Option<&'static str> {
         | R::CreateTicket { .. }
         | R::ListTickets { .. }
         | R::RevokeTicket { .. }
-        | R::RevokeTickets { .. } => None,
+        | R::RevokeTickets { .. }
+        | R::ListChannel { .. }
+        | R::UnlistChannel { .. }
+        | R::AnswerJoinRequest { .. } => None,
         R::Directory { .. }
         | R::ChannelFind { .. }
+        | R::ChannelList { .. }
+        | R::AskToJoin { .. }
         | R::ChannelCreate { .. }
         | R::PrivateChannelCreate { .. }
         | R::Deliver { .. }
@@ -1641,15 +1659,17 @@ async fn handle_inner(
                         (None, _) => Err(LookupProblem::NotFederating),
                         (Some(_), Err(_)) => Err(LookupProblem::Unreachable),
                         (Some(federation), Ok(domain)) => {
-                            federation.find_channel(&name, &domain).await
+                            federation.lookup_channel(&name, &domain).await
                         }
                     };
-                    let (name, problem) = match found {
-                        Ok(found) => (
-                            found.map(|name| heimdall_proto::channel_address(&name, &domain)),
+                    let (name, invite_only, problem) = match found {
+                        Ok(Some((name, invite_only))) => (
+                            Some(heimdall_proto::channel_address(&name, &domain)),
+                            invite_only,
                             None,
                         ),
-                        Err(problem) => (None, Some(problem)),
+                        Ok(None) => (None, false, None),
+                        Err(problem) => (None, false, Some(problem)),
                     };
                     state.rooms.lock().send(
                         conn,
@@ -1657,18 +1677,246 @@ async fn handle_inner(
                             query,
                             name,
                             created: false,
+                            invite_only,
                             problem,
                         },
                     );
                 });
                 return Ok(());
             }
+            // A public channel, or an invite-only one on the public list.
+            let (name, invite_only) = match db.find_channel(&name, &state.config.domain).await? {
+                Some(name) => (Some(name), false),
+                None => match db.listed_room(&name, &state.config.domain).await? {
+                    Some((room, name)) if !db.channel_suspended(&room).await? => (Some(name), true),
+                    _ => (None, false),
+                },
+            };
             send(RoomEvent::Channel {
                 query,
-                name: db.find_channel(&name, &state.config.domain).await?,
+                name,
                 created: false,
+                invite_only,
                 problem: None,
             });
+        }
+        RoomRequest::ChannelList { domain } => {
+            let domain = domain
+                .map(|d| d.trim().to_ascii_lowercase())
+                .filter(|d| !d.is_empty() && !d.eq_ignore_ascii_case(&state.config.domain));
+            let Some(domain) = domain else {
+                let (channels, more) = public_list_for(state, None).await?;
+                return Ok(send(RoomEvent::ChannelList {
+                    domain: None,
+                    channels,
+                    more,
+                    problem: None,
+                }));
+            };
+            let state = state.clone();
+            tokio::spawn(async move {
+                let listed = match (&state.federation, federation_domain(&domain)) {
+                    (None, _) => Err(LookupProblem::NotFederating),
+                    (Some(_), Err(_)) => Err(LookupProblem::Unreachable),
+                    (Some(federation), Ok(domain)) => federation.list_channels(&domain).await,
+                };
+                let (channels, more, problem) = match listed {
+                    Ok((channels, more)) => (channels, more, None),
+                    Err(problem) => (Vec::new(), false, Some(problem)),
+                };
+                state.rooms.lock().send(
+                    conn,
+                    &RoomEvent::ChannelList {
+                        domain: Some(domain),
+                        channels,
+                        more,
+                        problem,
+                    },
+                );
+            });
+        }
+        RoomRequest::ListChannel {
+            room,
+            name,
+            description,
+            signature,
+        } => {
+            let err = |message: String| RoomEvent::Error {
+                room: Some(room.clone()),
+                request: Some("list_channel".into()),
+                message,
+            };
+            // The public list is this server's, as public channels are.
+            if who.remote {
+                return Ok(send(err(format!(
+                    "Only an account of {} can put a channel on its public list.",
+                    state.config.domain
+                ))));
+            }
+            if ticket_rules(state, conn, &room).await?.is_none() {
+                return Ok(send(err(LIST_NOT_HERE.into())));
+            }
+            let description = description
+                .map(|d| d.trim().to_string())
+                .filter(|d| !d.is_empty());
+            if description.as_ref().is_some_and(|d| {
+                d.chars().count() > heimdall_proto::MAX_CHANNEL_DESCRIPTION
+                    || d.chars().any(char::is_control)
+            }) {
+                return Ok(send(err(format!(
+                    "A description has at most {} characters, on one line.",
+                    heimdall_proto::MAX_CHANNEL_DESCRIPTION
+                ))));
+            }
+            let action = heimdall_proto::list_channel_action(
+                &name,
+                description.as_deref().unwrap_or_default(),
+            );
+            if signer_level(state, by, &room, &action, &signature) < Some(Level::Owner) {
+                return Ok(send(err(
+                    "Only the channel's owners can put it on the public list.".into(),
+                )));
+            }
+            if db.is_restricted(user_id).await? {
+                return Ok(send(err(crate::actions::restricted_words(
+                    &state.config.domain,
+                ))));
+            }
+            // Whoever may make public channels here may list one.
+            let role = who.role(state).await?;
+            let makers = state.settings().channels.public;
+            if !makers.allow(role) {
+                return Ok(send(err(match makers {
+                    heimdall_proto::ChannelMakers::Nobody => {
+                        "Nobody can put a channel on this server's public list.".into()
+                    }
+                    _ => "Only server staff can put a channel on this server's public list.".into(),
+                })));
+            }
+            let name = match state.config.local_channel(&name) {
+                Ok(name) => name,
+                Err(message) => return Ok(send(err(message))),
+            };
+            let by_address = state.rooms.lock().account(conn);
+            let listed = db
+                .list_channel(
+                    &room,
+                    &name,
+                    &state.config.domain,
+                    description.as_deref(),
+                    &by_address,
+                )
+                .await?;
+            match listed {
+                Ok(listing) => state.rooms.lock().broadcast_all(
+                    &room,
+                    &RoomEvent::ChannelListed {
+                        room: room.clone(),
+                        listing: Some(listing),
+                    },
+                ),
+                Err(message) => send(err(message)),
+            }
+        }
+        RoomRequest::UnlistChannel { room, signature } => {
+            let err = |message: &str| RoomEvent::Error {
+                room: Some(room.clone()),
+                request: Some("unlist_channel".into()),
+                message: message.into(),
+            };
+            if ticket_rules(state, conn, &room).await?.is_none() {
+                return Ok(send(err(LIST_NOT_HERE)));
+            }
+            let action = heimdall_proto::UNLIST_CHANNEL_ACTION;
+            if signer_level(state, by, &room, action, &signature) < Some(Level::Owner) {
+                return Ok(send(err(
+                    "Only the channel's owners can take it off the public list.",
+                )));
+            }
+            db.unlist_channel(&room).await?;
+            state.rooms.lock().broadcast_all(
+                &room,
+                &RoomEvent::ChannelListed {
+                    room: room.clone(),
+                    listing: None,
+                },
+            );
+            tell_admins_of_requests(state, &room).await?;
+        }
+        RoomRequest::AskToJoin { name } => {
+            let query = name.clone();
+            let asked = move |result, problem| RoomEvent::Asked {
+                name: query.clone(),
+                result,
+                problem,
+            };
+            let (name, domain) = match state.config.place_channel(&name) {
+                Ok(placed) => placed,
+                Err(message) => {
+                    return Ok(send(RoomEvent::Error {
+                        room: None,
+                        request: Some("ask_to_join".into()),
+                        message,
+                    }));
+                }
+            };
+            // Asking is held to the limits on leaving notes, as a contact
+            // request is: so many for one channel, so many in all.
+            let limited = match &domain {
+                Some(domain) => format!("#{name}@{domain}"),
+                None => format!("#{name}"),
+            };
+            if !state.throttle.deliver(user_id, &limited) {
+                return Ok(send(asked(Some(heimdall_proto::AskResult::TooMany), None)));
+            }
+            let Some(asker) = db.account_by_id(user_id).await? else {
+                return Ok(());
+            };
+            let from = format!("{}@{}", asker.username, state.config.domain);
+            let Some(domain) = domain else {
+                let result = ask_here(state, &from, Some(user_id), None, &name).await?;
+                return Ok(send(asked(Some(result), None)));
+            };
+            let state = state.clone();
+            tokio::spawn(async move {
+                let answer = match (&state.federation, federation_domain(&domain)) {
+                    (None, _) => Err(LookupProblem::NotFederating),
+                    (Some(_), Err(_)) => Err(LookupProblem::Unreachable),
+                    (Some(federation), Ok(domain)) => {
+                        federation.ask_to_join(&from, &name, &domain).await
+                    }
+                };
+                let event = match answer {
+                    Ok(result) => asked(Some(result), None),
+                    Err(problem) => asked(None, Some(problem)),
+                };
+                state.rooms.lock().send(conn, &event);
+            });
+        }
+        RoomRequest::AnswerJoinRequest {
+            room,
+            who: asker,
+            signature,
+        } => {
+            let err = |message: &str| RoomEvent::Error {
+                room: Some(room.clone()),
+                request: Some("answer_join_request".into()),
+                message: message.into(),
+            };
+            if ticket_rules(state, conn, &room).await?.is_none() {
+                return Ok(send(err(LIST_NOT_HERE)));
+            }
+            let action = heimdall_proto::join_request_action(&asker);
+            if signer_level(state, by, &room, &action, &signature) < Some(Level::Admin) {
+                return Ok(send(err(
+                    "Only the channel's admins and owners can answer requests to join.",
+                )));
+            }
+            // One that another admin dealt with first is no error: every
+            // admin in the room is told how the list stands now.
+            db.answer_join_request(&room, &asker, history::now())
+                .await?;
+            tell_admins_of_requests(state, &room).await?;
         }
         RoomRequest::ChannelCreate {
             name,
@@ -1762,6 +2010,7 @@ async fn handle_inner(
                         query,
                         name: Some(made.name),
                         created: true,
+                        invite_only: false,
                         problem: None,
                     })
                 }
@@ -1769,6 +2018,7 @@ async fn handle_inner(
                     query,
                     name: None,
                     created: false,
+                    invite_only: false,
                     problem: None,
                 }),
                 Err(message) => send(RoomEvent::Error {
@@ -2244,6 +2494,20 @@ async fn handle_inner(
                         epoch,
                         data,
                     });
+                }
+                // An invite-only channel on the public list: its members
+                // are told it is, and its admins who waits to be let in.
+                if let Some(listing) = db.listing(&room).await? {
+                    send(RoomEvent::ChannelListed {
+                        room: room.clone(),
+                        listing: Some(listing),
+                    });
+                    if state.rooms.lock().level_of(&room, conn) >= Some(Level::Admin) {
+                        let waiting = db.join_requests(&room, history::now()).await?;
+                        if !waiting.is_empty() {
+                            send(RoomEvent::JoinRequests { room, waiting });
+                        }
+                    }
                 }
             } else if let Some((new_room, epoch, data, version, signature)) = moved {
                 send(RoomEvent::Moved {
@@ -3420,6 +3684,125 @@ fn policy_version(channel: &ChannelState) -> u64 {
 /// invite-only one.
 async fn is_channel_room(db: &crate::Db, room: &str) -> anyhow::Result<bool> {
     Ok(db.channel_by_room(room).await?.is_some())
+}
+
+/// Said to a request about the public list for a room that cannot be
+/// on it: one the connection has not open, or no invite-only channel.
+const LIST_NOT_HERE: &str = "Only an invite-only channel you have open can be on the public list.";
+
+/// The server's public list as `origin` may see it, another server's
+/// domain, or as this server's own accounts do: the channels, and
+/// whether there are more than fit. A channel that takes nobody from
+/// `origin`, by its rules or by the operator's list, is left out, as a
+/// lookup of it answers that there is none.
+pub(crate) async fn public_list_for(
+    state: &AppState,
+    origin: Option<&str>,
+) -> anyhow::Result<(Vec<heimdall_proto::ListedChannel>, bool)> {
+    let all = state.db.public_list().await?;
+    let lists = match origin {
+        Some(_) => state.db.channel_server_lists().await?,
+        None => Vec::new(),
+    };
+    let mut channels = Vec::new();
+    for listed in all {
+        let rules = listed
+            .state
+            .as_ref()
+            .and_then(|c| server_rules(c, &listed.room));
+        if let Some(origin) = origin {
+            let mut own = lists
+                .iter()
+                .filter(|(room, _)| *room == listed.room)
+                .map(|(_, domain)| domain)
+                .peekable();
+            let off_list =
+                own.peek().is_some() && !own.any(|domain| domain.eq_ignore_ascii_case(origin));
+            if off_list || rules.as_ref().is_some_and(|r| !r.takes_server(origin)) {
+                continue;
+            }
+        }
+        if channels.len() == heimdall_proto::MOST_LISTED_CHANNELS {
+            return Ok((channels, true));
+        }
+        channels.push(heimdall_proto::ListedChannel {
+            requests: listed.invite_only && !rules.is_some_and(|r| r.no_join_requests),
+            name: listed.name,
+            description: listed.description,
+            invite_only: listed.invite_only,
+        });
+    }
+    Ok((channels, false))
+}
+
+/// Takes the request of the account at `address` to join the listed
+/// invite-only channel `name` of this server. `user_id` is the
+/// account's, if it is one of this server's; `origin` its server's
+/// domain, if it is not.
+pub(crate) async fn ask_here(
+    state: &AppState,
+    address: &str,
+    user_id: Option<i64>,
+    origin: Option<&str>,
+    name: &str,
+) -> anyhow::Result<heimdall_proto::AskResult> {
+    use heimdall_proto::AskResult;
+    let db = &state.db;
+    let Some((room, _)) = db.listed_room(name, &state.config.domain).await? else {
+        return Ok(AskResult::NotListed);
+    };
+    let Some((None, channel)) = db.channel_by_room(&room).await? else {
+        return Ok(AskResult::NotListed);
+    };
+    if db.channel_suspended(&room).await? {
+        return Ok(AskResult::NotListed);
+    }
+    let rules = channel
+        .as_ref()
+        .and_then(|c| server_rules(c, &room))
+        .unwrap_or_default();
+    // A channel that takes nobody from the asker's server is, to that
+    // server, not there.
+    if let Some(origin) = origin
+        && (!rules.takes_server(origin) || !db.channel_takes(&room, origin).await?)
+    {
+        return Ok(AskResult::NotListed);
+    }
+    if rules.no_join_requests {
+        return Ok(AskResult::Closed);
+    }
+    let member = match user_id {
+        Some(user_id) => db.is_member(&room, user_id).await?,
+        None => db.is_remote_member(&room, address).await?,
+    };
+    if member {
+        return Ok(AskResult::Member);
+    }
+    // Someone the channel banned is answered like anyone, and the
+    // request is dropped: whoever is banned is not told here.
+    if !rules.allows(address) {
+        return Ok(AskResult::Sent);
+    }
+    let result = db.ask_to_join(&room, address, history::now()).await?;
+    if result == AskResult::Sent {
+        tell_admins_of_requests(state, &room).await?;
+    }
+    Ok(result)
+}
+
+/// Tells the channel's admins and owners who have `room` open which
+/// requests to join it wait now.
+async fn tell_admins_of_requests(state: &AppState, room: &str) -> anyhow::Result<()> {
+    let waiting = state.db.join_requests(room, history::now()).await?;
+    state.rooms.lock().send_to_staff(
+        room,
+        Level::Admin,
+        &RoomEvent::JoinRequests {
+            room: room.to_string(),
+            waiting,
+        },
+    );
+    Ok(())
 }
 
 /// Said to a request about join tickets for a room that has none: one

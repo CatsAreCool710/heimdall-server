@@ -385,6 +385,11 @@ enum ChannelCommand {
     },
     /// Lift a channel's suspension.
     Unsuspend { name: String },
+    /// Take an invite-only channel off the server's public list. NAME
+    /// is the name it is listed under, or its room id. Requests to join
+    /// it that waited are dropped. Its owners can list it again: to
+    /// keep it off the list, suspend the channel.
+    Unlist { name: String },
     /// The invite links of an invite-only channel: list those that
     /// still let someone in, or revoke them. The server never has a
     /// link itself, so it cannot make or show one.
@@ -1410,7 +1415,14 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
                         heimdall_proto::channel_address(name, domain),
                         channel.room
                     ),
-                    None => format!("Invite-only: room {}", channel.room),
+                    None => match db.listing(&channel.room).await? {
+                        Some(listing) => format!(
+                            "Invite-only, on the public list as {}: room {}",
+                            heimdall_proto::channel_address(&listing.name, domain),
+                            channel.room
+                        ),
+                        None => format!("Invite-only: room {}", channel.room),
+                    },
                 };
                 if !channel.owners.is_empty() {
                     line.push_str(&format!(", owned by {}", channel.owners.join(" and ")));
@@ -1508,18 +1520,41 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
                 .map_err(anyhow::Error::msg)?;
             println!("{done}");
         }
+        ChannelCommand::Unlist { name } => {
+            let room = any_channel(db, &name, domain).await?;
+            let by = heimdall_server::actions::By::operator(domain);
+            let done = heimdall_server::actions::unlist_channel(db, by, &room)
+                .await?
+                .map_err(anyhow::Error::msg)?;
+            println!("{}", plain(&done));
+        }
         ChannelCommand::List { rooms: false } => {
-            let channels = db.list_channels().await?;
+            let listed = db.public_list().await?;
             let private = db.count_private_channels().await?;
-            if channels.is_empty() && private == 0 {
+            if listed.is_empty() && private == 0 {
                 println!("No channels yet.");
             }
-            for name in channels {
-                println!("{}", heimdall_proto::channel_address(&name, domain));
+            let mut on_the_list = 0;
+            for channel in listed {
+                let address = heimdall_proto::channel_address(&channel.name, domain);
+                if !channel.invite_only {
+                    println!("{address}");
+                    continue;
+                }
+                on_the_list += 1;
+                // The name and the description are what its owner wrote.
+                let line = match &channel.description {
+                    Some(about) => {
+                        format!("{address}: invite only, on the public list. {about}")
+                    }
+                    None => format!("{address}: invite only, on the public list."),
+                };
+                println!("{}", plain(&line));
             }
             // A count only: the server knows nothing else to show of them.
-            if private > 0 {
-                println!("{private} invite-only, not listed.");
+            let unlisted = private - on_the_list;
+            if unlisted > 0 {
+                println!("{unlisted} invite-only, not listed.");
             }
         }
         ChannelCommand::Reset { name } => {
@@ -1729,8 +1764,12 @@ async fn any_channel(db: &Db, name: &str, domain: &str) -> anyhow::Result<String
     if db.channel_by_room(name).await?.is_some() {
         return Ok(name.to_string());
     }
+    // An invite-only channel on the public list has a name there.
+    if let Some((room, _)) = db.listed_room(name, domain).await? {
+        return Ok(room);
+    }
     anyhow::bail!(
-        "No channel named {name}. For an invite-only channel, give its room id, which `channel list --rooms` shows."
+        "No channel named {name}. For an invite-only channel that is not on the public list, give its room id, which `channel list --rooms` shows."
     )
 }
 

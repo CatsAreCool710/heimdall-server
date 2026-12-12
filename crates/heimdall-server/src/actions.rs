@@ -34,6 +34,7 @@ pub mod did {
     pub const UNRESTRICTED: &str = "opened public channels to";
     pub const CHANNEL_MEMBERS: &str = "set how many members there can be in";
     pub const LINKS_REVOKED: &str = "revoked invite links to";
+    pub const UNLISTED: &str = "took off the public list";
     pub const PRIVATE_CHANNELS: &str = "set how many invite-only channels there can be for";
     pub const CHANNEL_BLOCKED: &str = "blocked from a channel";
     pub const CHANNEL_UNBLOCKED: &str = "let back into a channel";
@@ -694,6 +695,27 @@ pub async fn revoke_channel_links(
     db.audit(&by.name(), did::LINKS_REVOKED, &about, None, &detail)
         .await?;
     Ok(Ok(done))
+}
+
+/// Takes the invite-only channel in `room` off the server's public
+/// list. Requests to join it that waited are dropped. Nothing else of
+/// the channel changes, and its owners can list it again: suspending
+/// the channel keeps it off the list.
+pub async fn unlist_channel(
+    db: &Db,
+    by: By<'_>,
+    room: &str,
+) -> anyhow::Result<Result<String, String>> {
+    let Some(listing) = db.listing(room).await? else {
+        return Ok(Err("That channel is not on the public list.".into()));
+    };
+    db.unlist_channel(room).await?;
+    let name = heimdall_proto::channel_address(&listing.name, by.domain);
+    db.audit(&by.name(), did::UNLISTED, room, None, &name)
+        .await?;
+    Ok(Ok(format!(
+        "Took {name} off the public list. Requests to join it that waited are dropped. Its owners can list it again."
+    )))
 }
 
 /// Makes what the database says so for those logged in: ends the

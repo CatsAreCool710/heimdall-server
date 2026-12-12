@@ -298,10 +298,15 @@ fn room_of(request: &RoomRequest) -> Option<&str> {
         | R::ListTickets { room, .. }
         | R::RevokeTicket { room, .. }
         | R::RevokeTickets { room, .. }
+        | R::ListChannel { room, .. }
+        | R::UnlistChannel { room, .. }
+        | R::AnswerJoinRequest { room, .. }
         | R::Watch { room, .. }
         | R::Unwatch { room, .. } => room,
         R::Directory { .. }
         | R::ChannelFind { .. }
+        | R::ChannelList { .. }
+        | R::AskToJoin { .. }
         | R::ChannelCreate { .. }
         | R::PrivateChannelCreate { .. }
         | R::Deliver { .. }
@@ -327,6 +332,8 @@ fn event_room(event: &RoomEvent) -> Result<Option<&str>, ()> {
         | E::TicketCreated { room, .. }
         | E::Tickets { room, .. }
         | E::TicketsRevoked { room, .. }
+        | E::ChannelListed { room, .. }
+        | E::JoinRequests { room, .. }
         | E::Kicked { room }
         | E::Joined { room, .. }
         | E::Left { room, .. }
@@ -349,6 +356,8 @@ fn event_room(event: &RoomEvent) -> Result<Option<&str>, ()> {
         E::Ready { .. }
         | E::DirectoryEntry { .. }
         | E::Channel { .. }
+        | E::ChannelList { .. }
+        | E::Asked { .. }
         | E::Delivered { .. }
         | E::Message { .. }
         | E::History { .. }

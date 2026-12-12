@@ -23,6 +23,7 @@ mod accounts;
 mod across;
 mod actions;
 mod federation;
+mod listings;
 mod messages;
 mod reports;
 mod security;
@@ -344,6 +345,8 @@ async fn forget_room(conn: &mut sqlx::SqliteConnection, room: &str) -> anyhow::R
         "DELETE FROM room_welcome WHERE room = ?",
         "DELETE FROM channel_members WHERE room = ?",
         "DELETE FROM join_tickets WHERE room = ?",
+        "DELETE FROM channel_listings WHERE room = ?",
+        "DELETE FROM join_requests WHERE room = ?",
         "DELETE FROM channel_removals WHERE room = ?",
         "DELETE FROM channel_removals_remote WHERE room = ?",
         "DELETE FROM channel_servers WHERE room = ?",
@@ -2117,11 +2120,14 @@ impl Db {
         // made there first.
         took_over |= take_back_name_room(&mut tx, &room).await?;
         // Another spelling of a name that is taken gives the same room.
-        let taken: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM channels WHERE room_id = ?)")
-                .bind(&room)
-                .fetch_one(&mut *tx)
-                .await?;
+        // So does the name of an invite-only channel on the public list.
+        let taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM channels WHERE room_id = ?1)
+                 OR EXISTS (SELECT 1 FROM channel_listings WHERE name_room = ?1)",
+        )
+        .bind(&room)
+        .fetch_one(&mut *tx)
+        .await?;
         if taken {
             return Ok(Ok(None));
         }
@@ -2268,6 +2274,8 @@ impl Db {
         for sql in [
             "DELETE FROM channel_members WHERE room = ?",
             "DELETE FROM join_tickets WHERE room = ?",
+            "DELETE FROM channel_listings WHERE room = ?",
+            "DELETE FROM join_requests WHERE room = ?",
             "DELETE FROM channel_removals WHERE room = ?",
             "DELETE FROM channel_removals_remote WHERE room = ?",
             "DELETE FROM channel_servers WHERE room = ?",
@@ -2629,11 +2637,16 @@ impl Db {
             return Ok(Err("That conversation already exists.".into()));
         }
         if let Some(name) = m.name {
+            // A public channel of the name, or another channel that is
+            // on the public list by it.
             let taken: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM channels WHERE name = ? AND room_id IS NOT ?)",
+                "SELECT EXISTS (SELECT 1 FROM channels WHERE name = ?1 AND room_id IS NOT ?2)
+                     OR EXISTS (SELECT 1 FROM channel_listings
+                                 WHERE name_room = ?3 AND room != ?2)",
             )
             .bind(name)
             .bind(m.room)
+            .bind(m.new_room)
             .fetch_one(&mut *tx)
             .await?;
             if taken {
@@ -2721,6 +2734,27 @@ impl Db {
             .bind(m.room)
             .execute(&mut *tx)
             .await?;
+        // Its place on the public list and the requests to join it go
+        // along to another invite-only room. Made public, it is on the
+        // list as any public channel is, and nobody asks to join.
+        let listing: [&str; 2] = if m.name.is_some() {
+            [
+                "DELETE FROM channel_listings WHERE room = ?2 AND ?1 = ?1",
+                "DELETE FROM join_requests WHERE room = ?2 AND ?1 = ?1",
+            ]
+        } else {
+            [
+                "UPDATE channel_listings SET room = ?1 WHERE room = ?2",
+                "UPDATE join_requests SET room = ?1 WHERE room = ?2",
+            ]
+        };
+        for sql in listing {
+            sqlx::query(sql)
+                .bind(m.new_room)
+                .bind(m.room)
+                .execute(&mut *tx)
+                .await?;
+        }
         // Its members, those kept out of it, and the servers its
         // operator takes people from go along.
         for sql in [
@@ -2875,6 +2909,7 @@ impl Db {
         self.sweep_moved_rooms(crate::history::now() - days * 86400)
             .await?;
         self.sweep_tickets().await?;
+        self.sweep_join_requests().await?;
         Ok(())
     }
 

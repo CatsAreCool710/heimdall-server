@@ -7,8 +7,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use bytes::Bytes;
 use heimdall_proto::federation::{
-    ChannelAnswer, ChannelQuery, DirectoryAnswer, DirectoryQuery, MAX_DIRECTORY_BATCH, Note, Ping,
-    Pong, Refusal, RemoteAccount, refusal,
+    AskAnswer, AskQuery, ChannelAnswer, ChannelListAnswer, ChannelListQuery, ChannelQuery,
+    DirectoryAnswer, DirectoryQuery, MAX_DIRECTORY_BATCH, Note, Ping, Pong, Refusal, RemoteAccount,
+    refusal,
 };
 use http::StatusCode;
 
@@ -26,6 +27,8 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/s2s/1/keys-changed", post(keys_changed))
         .route("/s2s/1/directory", post(directory))
         .route("/s2s/1/channel", post(channel))
+        .route("/s2s/1/channels", post(channels))
+        .route("/s2s/1/ask", post(ask))
         .route("/s2s/1/inbox", post(inbox))
         .route("/s2s/1/report", post(super::reports::report))
         .route("/s2s/1/report/withdraw", post(super::reports::withdraw))
@@ -218,11 +221,28 @@ async fn channel(
     } else {
         None
     };
+    // No public channel of the name: an invite-only one may be on the
+    // public list by it.
+    let mut listed = None;
+    if name.is_none()
+        && query.name.len() <= MAX_ASKED_NAME
+        && let Some((room, spelled)) = state
+            .db
+            .listed_room(&query.name, &state.config.domain)
+            .await
+            .map_err(failed)?
+        && !state.db.channel_suspended(&room).await.map_err(failed)?
+    {
+        name = Some(spelled);
+        listed = Some(room);
+    }
+    let invite_only = listed.is_some();
     // A channel that does not take people from the asking server is
     // answered as no channel: by its staff's signed rules, or by the
     // operator's list.
     if name.is_some() {
-        let room = heimdall_proto::channel_room_id(&query.name, &state.config.domain);
+        let room = listed
+            .unwrap_or_else(|| heimdall_proto::channel_room_id(&query.name, &state.config.domain));
         let ruled_out = state
             .db
             .channel_by_room(&room)
@@ -241,7 +261,67 @@ async fn channel(
             name = None;
         }
     }
-    Ok(axum::Json(ChannelAnswer { name }))
+    Ok(axum::Json(ChannelAnswer {
+        invite_only: invite_only && name.is_some(),
+        name,
+    }))
+}
+
+/// This server's public list, as the asking server may see it.
+async fn channels(
+    State(state): State<AppState>,
+    signed: Signed,
+) -> Result<axum::Json<ChannelListAnswer>, Response> {
+    let _: ChannelListQuery = signed.json()?;
+    let Some(federation) = &state.federation else {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    };
+    federation
+        .may_look_up(&signed.origin, signed.new, 1)
+        .map_err(IntoResponse::into_response)?;
+    let (channels, more) = crate::rooms::public_list_for(&state, Some(&signed.origin))
+        .await
+        .map_err(|e| failed("the public list for another server", &e))?;
+    Ok(axum::Json(ChannelListAnswer { channels, more }))
+}
+
+/// Takes a request from one of the sender's accounts to join a listed
+/// invite-only channel of this server. It counts as a note that account
+/// leaves, for the limits.
+async fn ask(
+    State(state): State<AppState>,
+    signed: Signed,
+) -> Result<axum::Json<AskAnswer>, Response> {
+    let query: AskQuery = signed.json()?;
+    // A server speaks only for its own accounts.
+    let (name, domain) = heimdall_proto::split_address(&query.from);
+    if name.is_empty()
+        || name.len() > MAX_ASKED_NAME
+        || name.contains('@')
+        || !domain.is_some_and(|d| d.eq_ignore_ascii_case(&signed.origin))
+    {
+        return Err(bad_request("the asker is not an account of yours"));
+    }
+    let sender = heimdall_proto::address_key(name, &signed.origin);
+    let Some(federation) = &state.federation else {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    };
+    federation
+        .may_leave_note(&signed.origin, signed.new, &sender)
+        .map_err(IntoResponse::into_response)?;
+    let result = if query.name.len() > MAX_ASKED_NAME {
+        heimdall_proto::AskResult::NotListed
+    // An account the operator cut off is answered like anyone, and the
+    // request is dropped.
+    } else if federation.blocks_account(&sender) {
+        heimdall_proto::AskResult::Sent
+    } else {
+        let from = format!("{name}@{}", signed.origin);
+        crate::rooms::ask_here(&state, &from, None, Some(&signed.origin), &query.name)
+            .await
+            .map_err(|e| failed("a request to join from another server", &e))?
+    };
+    Ok(axum::Json(AskAnswer { result }))
 }
 
 /// Leaves a sealed note from one of the sender's accounts in the inbox of
