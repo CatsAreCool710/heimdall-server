@@ -2800,6 +2800,19 @@ async fn a_report_is_passed_on_only_as_its_reporter_allows() {
     start_room(&mut ana, &key).await;
     kim.open(&key, Some(NET)).await;
 
+    // This server keeps what that room holds under numbers of its own:
+    // its third item is the one the other server numbered 41.
+    let followed = heimdall_server::db::hub_key(&key.id(), NET);
+    let mut own = None;
+    for (theirs, data) in [(39, b"a"), (40, b"b"), (41, b"c")] {
+        own = org
+            .db
+            .store_hub_text(&followed, theirs, 1_765_400_000, data)
+            .await
+            .unwrap();
+    }
+    assert_eq!(own, Some(3));
+
     let sam_net = at("sam", NET);
     let kim_org = at("kim", ORG);
     let audio = b"OggS what the reporter's device played".to_vec();
@@ -2989,8 +3002,9 @@ async fn a_report_is_passed_on_only_as_its_reporter_allows() {
     );
 
     // About someone on this server, in a room the other server hosts:
-    // everyone but that person is unnamed there too, and the items keep
-    // their numbers in that room.
+    // everyone but that person is unnamed there too, and the items have
+    // the numbers that server gave them, not the ones Kim's server
+    // keeps them under.
     let hosted = &there[2].report;
     assert_eq!(
         (hosted.from.as_str(), hosted.room.clone()),
@@ -3011,7 +3025,7 @@ async fn a_report_is_passed_on_only_as_its_reporter_allows() {
             ANOTHER_MEMBER
         ]
     );
-    assert_eq!(hosted.items[0].seq, Some(3));
+    assert_eq!(hosted.items[0].seq, Some(41));
 
     // And what this server's staff see of theirs.
     let here = org.db.reports(false).await.unwrap();
