@@ -447,7 +447,6 @@ impl Rooms {
         }
     }
 
-    /// Takes a connection out of a room; the others are told, unless it
     /// Counts `watch` as listening on `room` while `conn` has it open:
     /// for a watch set after the room was opened.
     pub fn listen(&mut self, conn: RoomConnId, room: &str, watch: Option<String>) {
@@ -461,6 +460,7 @@ impl Rooms {
         }
     }
 
+    /// Takes a connection out of a room; the others are told, unless it
     /// was `hidden`.
     fn drop_sub(&mut self, conn: RoomConnId, room: &str, hidden: bool) {
         let Some(live) = self.rooms.get_mut(room) else {
