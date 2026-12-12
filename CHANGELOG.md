@@ -12,6 +12,8 @@ What changed in each release of the Heimdall server. Each version starts with Br
 
 ### Upgrading
 
+- `[channels] public` now starts at `"staff"`: on a server whose configuration does not name it, only the staff (Owners, Admins and Moderators) create public channels, where everyone could before. A configuration file that names `public` keeps what it says. The file that `heimdall-server config init` wrote before this change names it, as `public = "everyone"`, so such a server keeps letting everyone create public channels until you change the line. A file that has no `[channels]` section, or no `public` line in it, now means `"staff"`: add `public = "everyone"` to keep the old behavior. If an owner already chose who creates public channels from an app, that choice is kept.
+- `[channels] per_account` now counts public channels only. Invite-only channels have their own limit, `private_per_account`, which starts at 25. An account that already has more than 25 invite-only channels keeps them and creates no more until it has fewer than 25, or until an admin gives it its own number with `user channels NAME N`. Set `private_per_account = 0` for no limit.
 - Scripts that read the output of `channel list` now get `#Name@domain` on each line where they got the bare name. The `channel` commands still take the bare name. They also take `'#Name'` and `'#Name@domain'`; put those in quotes, because most shells read `#` as the start of a comment. Reports made before this change keep the channel as it was written then.
 - From a dev build: the server updates its database when it starts, after copying it beside itself (`backup_before_migrate` in `[database]`, on by default). Stop the server before restoring a copy.
 - The `[channels]` section is new; every setting in it has a default, so a configuration without it keeps working.
@@ -23,6 +25,7 @@ What changed in each release of the Heimdall server. Each version starts with Br
 
 ### Added
 
+- A pool of invite-only channels for each account: `[channels] private_per_account`, 25 to start with, is the most invite-only channels one account may have created and still have. Public channels are counted apart, staff are not limited, and deleting a channel frees its slot. Owners can change the number from the apps. Admins give one account its own number with `heimdall-server user channels NAME N`, or `user channels NAME default` for the server's number again, and with **Invite-only channels NAME can have** on the account's web page. Apps can ask the server how many channels of each kind an account has and may have.
 - Where a command, the apps or the web pages take an account, a whole address may have `@` in front, as in `@kim@example.net`. A channel's address where an account is asked for, and an account's where a channel is asked for, are refused with a message that says what to type.
 - Withdrawing a report across servers, with federation on: when a reporter takes back a report that your staff passed on to another server, your server tells that server, which deletes what its copy held. Your server tries again every 5 minutes until that server answers. A report that another server passed on to yours is withdrawn here in the same way, unless your staff resolved it already. Before, the copy stayed on the other server.
 - Blocking an account on another server from one channel, with federation on: server staff can keep an account of another server out of one channel their server hosts, as they could already keep out one of their own. From the apps, staff type the full address, such as `kim@example.net`. From the command line, `channel block NAME ACCOUNT` and `channel unblock NAME ACCOUNT` do it for an account here or on another server, and `channel list --rooms` shows who is blocked. Blocking and unblocking are now written to the record of what the staff did.
@@ -68,6 +71,9 @@ What changed in each release of the Heimdall server. Each version starts with Br
 
 ### Changed
 
+- New servers start with `[channels] public = "staff"`: only the staff create public channels until an owner opens that to everyone, in the configuration or from an app. `heimdall-server config init` writes `public = "staff"`.
+- Making an invite-only channel public, or a public channel invite-only, now follows `[channels] public` and `[channels] private`, and counts the channel with its new kind for the account that created it. Before, a channel owner who could not create a public channel could create an invite-only one and make it public.
+- The message at the limit of channels per account now reads "You have 5 public channels, the most this server allows one account. Deleting one frees a slot.", and says "invite-only" for the other kind.
 - A channel's staff kick and ban only those with a lower role than their own. The server now refuses a kick of someone with the same role as the one who asks, and rules that newly ban such a person or keep them out by a list of servers. Before, only someone with a higher role was protected. This holds for staff on other servers too. An owner who wants another owner out first changes the staff list.
 
 ### Fixed

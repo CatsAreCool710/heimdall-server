@@ -730,6 +730,43 @@ fn accounts_are_warned_suspended_and_kept_out_from_the_command_line() {
         None,
     );
     assert!(record.contains("2 entries."), "{record}");
+
+    // One account's own number of invite-only channels: a number, no
+    // limit, or the server's number again.
+    assert!(
+        ok(&config, &["user", "channels", "Sam", "40"], None)
+            .contains("Sam can have 40 invite-only channels.")
+    );
+    assert!(
+        ok(
+            &config,
+            &["user", "channels", "@sam@example.org", "0"],
+            None
+        )
+        .contains("Sam can have any number of invite-only channels.")
+    );
+    assert!(
+        ok(&config, &["user", "channels", "Sam", "default"], None)
+            .contains("Sam can have as many invite-only channels as the server allows everyone.")
+    );
+    assert!(
+        fails(&config, &["user", "channels", "Sam", "many"])
+            .contains("Give a number, 0 for no limit, or default for the server's number.")
+    );
+    assert!(fails(&config, &["user", "channels", "Sam", "100001"]).contains("at most 100000"));
+    assert!(
+        fails(&config, &["user", "channels", "ana@example.net", "5"])
+            .contains("ana@example.net is on another server.")
+    );
+    assert!(fails(&config, &["user", "channels", "Nobody", "5"]).contains("No account named"));
+    let record = ok(&config, &["audit", "list", "--about", "sam"], None);
+    for line in [
+        "operator set how many invite-only channels there can be for Sam@example.org: 40.",
+        "operator set how many invite-only channels there can be for Sam@example.org: no limit.",
+        "operator set how many invite-only channels there can be for Sam@example.org: the server's number.",
+    ] {
+        assert!(record.contains(line), "{line}: {record}");
+    }
 }
 
 #[test]

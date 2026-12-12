@@ -94,6 +94,11 @@ fn config(domain: &str, base: &str, peers: &[(&str, &str)]) -> Config {
                 .collect(),
             ..FederationSection::default()
         },
+        // Its owners opened public channels to everyone.
+        channels: heimdall_proto::ChannelRules {
+            public: heimdall_proto::ChannelMakers::Everyone,
+            ..Default::default()
+        },
         ..Config::default()
     }
 }

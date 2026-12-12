@@ -308,6 +308,12 @@ pub struct ChannelMove<'a> {
     /// The rules version and an admin's signature over the move.
     pub version: u64,
     pub signature: &'a [u8],
+    /// Most public channels, and most invite-only ones, that one account
+    /// may have ([`Maker::per_account`], [`Maker::private_per_account`]):
+    /// a channel that changes kind is counted with its maker's channels
+    /// of the new kind, where there must be room for it.
+    pub per_account: u32,
+    pub private_per_account: u32,
 }
 
 /// The rooms the channel now in `room` moved away from, following the
@@ -373,34 +379,83 @@ async fn take_back_name_room(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Maker {
     pub user_id: i64,
-    /// Most channels it may have made and still have; 0 for no limit. Server
-    /// staff have none, and are not counted toward
+    /// Most public channels it may have made and still have; 0 for no
+    /// limit. Server staff have none, and are not counted toward
     /// [`MAX_CHANNELS_PER_ACCOUNT`] either.
     pub per_account: u32,
+    /// Most invite-only channels it may have made and still have, unless
+    /// an admin gave the account its own number; 0 for no limit.
+    pub private_per_account: u32,
     /// Server staff: no limit on how many channels.
     pub staff: bool,
 }
 
+/// What someone is told who has as many channels of a kind as one
+/// account may have.
+pub fn pool_full(private: bool, has: i64) -> String {
+    let kind = if private { "invite-only" } else { "public" };
+    format!(
+        "You have {has} {kind} channels, the most this server allows one account. Deleting one frees a slot."
+    )
+}
+
+/// The public channels account `user_id` made and still has, or the
+/// invite-only ones: the two are counted apart.
+async fn channels_of(
+    conn: &mut sqlx::SqliteConnection,
+    user_id: i64,
+    private: bool,
+) -> anyhow::Result<i64> {
+    Ok(sqlx::query_scalar(if private {
+        "SELECT COUNT(*) FROM channels WHERE created_by = ? AND name IS NULL"
+    } else {
+        "SELECT COUNT(*) FROM channels WHERE created_by = ? AND name IS NOT NULL"
+    })
+    .bind(user_id)
+    .fetch_one(conn)
+    .await?)
+}
+
+/// The most invite-only channels account `user_id` may have: its own
+/// number where an admin gave it one, else `server`. 0 is no limit.
+async fn private_pool(
+    conn: &mut sqlx::SqliteConnection,
+    user_id: i64,
+    server: u32,
+) -> anyhow::Result<u32> {
+    let own: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT private_channels_most FROM users WHERE id = ?")
+            .bind(user_id)
+            .fetch_optional(conn)
+            .await?;
+    Ok(match own.flatten() {
+        Some(own) => u32::try_from(own).unwrap_or(u32::MAX),
+        None => server,
+    })
+}
+
 /// Counts a channel made by `maker`, within `tx`, and notes it as theirs:
 /// `Err` (with why, for the person) if it has made as many as it may, in
-/// all ([`MAX_CHANNELS_PER_ACCOUNT`]) or that it still has
-/// ([`Maker::per_account`]). Call before the channel is added.
+/// all ([`MAX_CHANNELS_PER_ACCOUNT`]) or of this kind that it still has
+/// ([`Maker::per_account`] for public channels, the account's pool of
+/// invite-only ones for those). Call before the channel is added.
 async fn count_channel(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     maker: Maker,
+    private: bool,
 ) -> anyhow::Result<Result<(), String>> {
     if maker.staff {
         return Ok(Ok(()));
     }
-    if maker.per_account > 0 {
-        let has: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM channels WHERE created_by = ?")
-            .bind(maker.user_id)
-            .fetch_one(&mut **tx)
-            .await?;
-        if has >= i64::from(maker.per_account) {
-            return Ok(Err(format!(
-                "You have reached this server's limit of {has} channels per account. Delete one to create another."
-            )));
+    let most = if private {
+        private_pool(tx, maker.user_id, maker.private_per_account).await?
+    } else {
+        maker.per_account
+    };
+    if most > 0 {
+        let has = channels_of(tx, maker.user_id, private).await?;
+        if has >= i64::from(most) {
+            return Ok(Err(pool_full(private, has)));
         }
     }
     let counted = sqlx::query(
@@ -2069,7 +2124,7 @@ impl Db {
             return Ok(Ok(None));
         }
         if let Some(maker) = by
-            && let Err(e) = count_channel(&mut tx, maker).await?
+            && let Err(e) = count_channel(&mut tx, maker, false).await?
         {
             return Ok(Err(e));
         }
@@ -2108,7 +2163,7 @@ impl Db {
     ) -> anyhow::Result<Result<bool, String>> {
         let state = serde_json::to_string(state)?;
         let mut tx = self.begin_write().await?;
-        if let Err(e) = count_channel(&mut tx, by).await? {
+        if let Err(e) = count_channel(&mut tx, by, true).await? {
             return Ok(Err(e));
         }
         // One statement, so a room made meanwhile cannot slip in between
@@ -2580,6 +2635,33 @@ impl Db {
             .await?;
             if taken {
                 return Ok(Err("A channel with that name already exists.".into()));
+            }
+        }
+        if old_name.is_some() != m.name.is_some() {
+            // Made invite-only or made public, it counts with its maker's
+            // channels of that kind from now on, or making one of the
+            // other kind first would be a way around the limit.
+            let private = m.name.is_none();
+            let maker: Option<(i64, i64)> = sqlx::query_as(
+                "SELECT u.id, (u.admin OR u.owner OR u.moderator) FROM channels c
+                   JOIN users u ON u.id = c.created_by WHERE c.room_id = ?",
+            )
+            .bind(m.room)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((maker, 0)) = maker {
+                let most = if private {
+                    private_pool(&mut tx, maker, m.private_per_account).await?
+                } else {
+                    m.per_account
+                };
+                let has = channels_of(&mut tx, maker, private).await?;
+                if most > 0 && has >= i64::from(most) {
+                    let kind = if private { "invite-only" } else { "public" };
+                    return Ok(Err(format!(
+                        "The account that made this channel has {has} {kind} channels, the most this server allows one account. Deleting one frees a slot."
+                    )));
+                }
             }
         }
         if old_name.is_some() || m.name.is_some() {
@@ -3479,7 +3561,89 @@ mod tests {
         Maker {
             user_id,
             per_account: 0,
+            private_per_account: 0,
             staff: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn invite_only_channels_have_a_pool_of_their_own() {
+        let db = Db::open_in_memory().await.unwrap();
+        let kim = db.create_user("Kim", "kim password").await.unwrap();
+        let sam = db.create_user("Sam", "sam password").await.unwrap();
+        let state = || ChannelState::default();
+        let pool = |user_id| Maker {
+            per_account: 1,
+            private_per_account: 2,
+            ..maker(user_id)
+        };
+        let rooms: Vec<String> = (0..5).map(|n| format!("room-{n}")).collect();
+        let make = |room: &str, by: Maker| {
+            let (db, room) = (db.clone(), room.to_string());
+            async move {
+                db.create_private_channel(&room, &state(), by)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(db.channels_made(kim.id).await.unwrap(), (0, 0));
+        // Two, and no third. A public channel is not one of them, and
+        // has its own count.
+        assert_eq!(make(&rooms[0], pool(kim.id)).await, Ok(true));
+        db.create_channel("A", "example.org", None, Some(pool(kim.id)))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(make(&rooms[1], pool(kim.id)).await, Ok(true));
+        assert_eq!(
+            make(&rooms[2], pool(kim.id)).await.unwrap_err(),
+            "You have 2 invite-only channels, the most this server allows one account. Deleting one frees a slot."
+        );
+        assert_eq!(
+            db.create_channel("B", "example.org", None, Some(pool(kim.id)))
+                .await
+                .unwrap()
+                .unwrap_err(),
+            "You have 1 public channels, the most this server allows one account. Deleting one frees a slot."
+        );
+        assert_eq!(db.channels_made(kim.id).await.unwrap(), (1, 2));
+        // Another account has its own pool, and what Kim has made does
+        // not count in it.
+        assert_eq!(make(&rooms[2], pool(sam.id)).await, Ok(true));
+        assert_eq!(db.channels_made(sam.id).await.unwrap(), (0, 1));
+        // An admin gives her account its own number: more, none at all,
+        // and the server's again.
+        assert_eq!(db.private_channels_most(kim.id).await.unwrap(), None);
+        db.set_private_channels_most(kim.id, Some(3)).await.unwrap();
+        assert_eq!(db.private_channels_most(kim.id).await.unwrap(), Some(3));
+        assert_eq!(make(&rooms[3], pool(kim.id)).await, Ok(true));
+        assert!(make(&rooms[4], pool(kim.id)).await.is_err());
+        db.set_private_channels_most(kim.id, Some(0)).await.unwrap();
+        assert_eq!(make(&rooms[4], pool(kim.id)).await, Ok(true));
+        db.set_private_channels_most(kim.id, None).await.unwrap();
+        assert!(make("room-5", pool(kim.id)).await.is_err());
+        // A deleted channel frees its slot.
+        for room in &rooms[..2] {
+            db.close_channel(room).await.unwrap().unwrap();
+        }
+        db.close_channel(&rooms[3]).await.unwrap().unwrap();
+        assert_eq!(db.channels_made(kim.id).await.unwrap(), (1, 1));
+        assert_eq!(make("room-5", pool(kim.id)).await, Ok(true));
+        assert!(make("room-6", pool(kim.id)).await.is_err());
+        // The server's staff are not limited.
+        let staff = Maker {
+            staff: true,
+            ..pool(kim.id)
+        };
+        assert_eq!(make("room-6", staff).await, Ok(true));
+        // A server with no limit.
+        let unlimited = Maker {
+            private_per_account: 0,
+            ..pool(sam.id)
+        };
+        for n in 0..4 {
+            assert_eq!(make(&format!("sam-{n}"), unlimited).await, Ok(true));
         }
     }
 
@@ -3724,6 +3888,8 @@ mod tests {
         state: &ChannelState,
     ) -> Result<bool, String> {
         db.move_channel(&ChannelMove {
+            per_account: 0,
+            private_per_account: 0,
             room: from,
             new_room: to,
             name,
@@ -3735,6 +3901,116 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_channel_made_invite_only_joins_its_makers_pool() {
+        let db = Db::open_in_memory().await.unwrap();
+        let kim = db.create_user("Kim", "kim password").await.unwrap();
+        let state = new_channel_state(1);
+        let pool = Maker {
+            private_per_account: 1,
+            ..maker(kim.id)
+        };
+        for name in ["A", "B"] {
+            db.create_channel(name, "example.org", Some(&state), Some(pool))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+        let room = |name: &str| heimdall_proto::channel_room_id(name, "example.org");
+        // Each room has its conversation, as a channel in use does.
+        let group = |id: String| {
+            let db = db.clone();
+            async move {
+                assert_eq!(
+                    db.create_room(&id, &[1], &[1], false, None).await.unwrap(),
+                    Ok(true)
+                );
+            }
+        };
+        group(room("A")).await;
+        group(room("B")).await;
+        let made_private = |from: String, to: &'static str, most: u32| {
+            let (db, state) = (db.clone(), state.clone());
+            async move {
+                db.move_channel(&ChannelMove {
+                    per_account: 1,
+                    private_per_account: most,
+                    room: &from,
+                    new_room: to,
+                    name: None,
+                    state: &state,
+                    epoch: 0,
+                    data: b"note",
+                    version: 1,
+                    signature: b"signature",
+                })
+                .await
+                .unwrap()
+            }
+        };
+        // The first has room in her pool of one. The second does not.
+        assert_eq!(made_private(room("A"), "private-a", 1).await, Ok(false));
+        assert_eq!(db.channels_made(kim.id).await.unwrap(), (1, 1));
+        assert_eq!(
+            made_private(room("B"), "private-b", 1).await.unwrap_err(),
+            "The account that made this channel has 1 invite-only channels, the most this server allows one account. Deleting one frees a slot."
+        );
+        // One that is invite-only already moves to a new key, as when
+        // someone is banned, whatever the pool holds.
+        group("private-a".into()).await;
+        let again = db
+            .move_channel(&ChannelMove {
+                per_account: 1,
+                private_per_account: 1,
+                room: "private-a",
+                new_room: "private-a2",
+                name: None,
+                state: &state,
+                epoch: 0,
+                data: b"note",
+                version: 1,
+                signature: b"signature",
+            })
+            .await
+            .unwrap();
+        assert_eq!(again, Ok(false));
+        // With her own number from an admin, or as one of the staff,
+        // there is room.
+        db.set_private_channels_most(kim.id, Some(2)).await.unwrap();
+        assert_eq!(made_private(room("B"), "private-b", 1).await, Ok(false));
+        assert_eq!(db.channels_made(kim.id).await.unwrap(), (0, 2));
+        // Made public again, each counts as a public channel of hers:
+        // one fits the limit of 1 and the other does not.
+        group("private-a2".into()).await;
+        group("private-b".into()).await;
+        let made_public = |from: &'static str, name: &'static str| {
+            let (db, state) = (db.clone(), state.clone());
+            async move {
+                db.move_channel(&ChannelMove {
+                    per_account: 1,
+                    private_per_account: 1,
+                    room: from,
+                    new_room: &heimdall_proto::channel_room_id(name, "example.org"),
+                    name: Some(name),
+                    state: &state,
+                    epoch: 0,
+                    data: b"note",
+                    version: 1,
+                    signature: b"signature",
+                })
+                .await
+                .unwrap()
+            }
+        };
+        assert_eq!(made_public("private-a2", "C").await, Ok(false));
+        assert_eq!(
+            made_public("private-b", "D").await.unwrap_err(),
+            "The account that made this channel has 1 public channels, the most this server allows one account. Deleting one frees a slot."
+        );
+        assert_eq!(db.channels_made(kim.id).await.unwrap(), (1, 1));
     }
 
     #[tokio::test]

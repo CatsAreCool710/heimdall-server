@@ -32,6 +32,7 @@ pub mod did {
     pub const UNSUSPENDED: &str = "lifted the suspension of";
     pub const RESTRICTED: &str = "closed public channels to";
     pub const UNRESTRICTED: &str = "opened public channels to";
+    pub const PRIVATE_CHANNELS: &str = "set how many invite-only channels there can be for";
     pub const CHANNEL_BLOCKED: &str = "blocked from a channel";
     pub const CHANNEL_UNBLOCKED: &str = "let back into a channel";
     pub const CHANNEL_SUSPENDED: &str = "suspended the channel";
@@ -245,6 +246,53 @@ pub async fn unsuspend(db: &Db, by: By<'_>, name: &str) -> anyhow::Result<Result
     db.audit(&by.name(), did::UNSUSPENDED, &about, None, "")
         .await?;
     Ok(Ok(format!("{} can log in again.", account.username)))
+}
+
+/// Gives one account of this server its own number of invite-only
+/// channels it may have made and still have, in place of the server's:
+/// 0 for no limit, none to follow the server's number again. An account
+/// of another server makes no channels here, so it has no number.
+pub async fn set_private_channels(
+    db: &Db,
+    by: By<'_>,
+    name: &str,
+    most: Option<u32>,
+) -> anyhow::Result<Result<String, String>> {
+    let account = match local(db, by, name).await? {
+        Ok(account) => account,
+        Err(problem) => return Ok(Err(problem)),
+    };
+    if most.is_some_and(|most| most > heimdall_proto::MOST_CHANNEL_LIMIT) {
+        return Ok(Err(format!(
+            "An account can have at most {} invite-only channels, or 0 for no limit.",
+            heimdall_proto::MOST_CHANNEL_LIMIT
+        )));
+    }
+    db.set_private_channels_most(account.id, most).await?;
+    let about = format!("{}@{}", account.username, by.domain);
+    let (detail, done) = match most {
+        None => (
+            "the server's number".to_string(),
+            format!(
+                "{} can have as many invite-only channels as the server allows everyone.",
+                account.username
+            ),
+        ),
+        Some(0) => (
+            "no limit".to_string(),
+            format!(
+                "{} can have any number of invite-only channels.",
+                account.username
+            ),
+        ),
+        Some(most) => (
+            most.to_string(),
+            format!("{} can have {most} invite-only channels.", account.username),
+        ),
+    };
+    db.audit(&by.name(), did::PRIVATE_CHANNELS, &about, None, &detail)
+        .await?;
+    Ok(Ok(done))
 }
 
 /// Whom a restriction names: an account of this server, or the full

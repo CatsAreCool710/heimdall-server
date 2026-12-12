@@ -118,8 +118,9 @@ admins and owners) or **Log in** and **Sign up**.
     report's id.
   - **Delete**: tick **Delete this report**, then **Delete the report**.
 - `/admin/accounts/NAME`, **Account NAME**, for the same staff. It says
-  how an account of this server stands (its role, and whether it is
-  disabled, suspended or kept out of public channels), lists what the
+  how an account of this server stands (its role, whether it is
+  disabled, suspended or kept out of public channels, and how many
+  invite-only channels it has created and may have), lists what the
   staff did about it before, and has these forms:
   - **Warning for NAME**, then **Send the warning**.
   - **Suspend NAME**, for admins and owners: **For how long**, **Unit**
@@ -129,6 +130,10 @@ admins and owners) or **Log in** and **Sign up**.
   - **Reason for keeping NAME out of public channels, for the record
     (optional)**, then **Keep NAME out of public channels**. **Let NAME
     into public channels again** undoes it.
+  - **Invite-only channels NAME can have**, for admins and owners: a
+    number, with 0 for no limit, then **Set the number of invite-only
+    channels**. Leave the field empty to put the account back on the
+    server's number, `[channels] private_per_account`.
 
 The reports pages and the account page run no script. They do what the
 apps' Admin menu and the `report` and `user` commands do, through the

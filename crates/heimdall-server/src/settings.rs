@@ -206,8 +206,14 @@ fn describe_channels(before: &ChannelRules, after: &ChannelRules) -> Vec<String>
     }
     if before.per_account != after.per_account {
         said.push(format!(
-            "Channels per account: {}.",
+            "Public channels per account: {}.",
             limit_words(after.per_account)
+        ));
+    }
+    if before.private_per_account != after.private_per_account {
+        said.push(format!(
+            "Invite-only channels per account: {}.",
+            limit_words(after.private_per_account)
         ));
     }
     if before.members != after.members {
@@ -266,8 +272,13 @@ mod tests {
             first.channels.auto_join.is_empty(),
             "none joined by default"
         );
+        // As it starts, the staff make the public channels, and each
+        // account has a pool of invite-only ones.
+        assert_eq!(first.channels.public, ChannelMakers::Staff);
+        assert_eq!(first.channels.private_per_account, 25);
         let change = SettingsChange {
-            public_channels: Some(ChannelMakers::Staff),
+            public_channels: Some(ChannelMakers::Everyone),
+            private_channels_per_account: Some(3),
             members_per_channel: Some(50),
             auto_join: Some(vec!["Lobby".into()]),
             ..Default::default()
@@ -277,7 +288,11 @@ mod tests {
         assert_eq!(load(&db, &config).await.unwrap().channels, next.channels);
         let said = describe(&first, &next);
         assert!(
-            said.contains("Public channels can now be created by only the server's staff."),
+            said.contains("Public channels can now be created by everyone."),
+            "{said}"
+        );
+        assert!(
+            said.contains("Invite-only channels per account: 3."),
             "{said}"
         );
         assert!(said.contains("Members per channel: 50."), "{said}");

@@ -1505,6 +1505,7 @@ impl Who {
         crate::db::Maker {
             user_id: self.user_id,
             per_account: state.settings().channels.per_account,
+            private_per_account: state.settings().channels.private_per_account,
             staff: role.is_some(),
         }
     }
@@ -3022,12 +3023,26 @@ async fn handle_inner(
             };
             let _first = state.room_locks.lock(first).await;
             let _second = state.room_locks.lock(second).await;
-            let Some((_, Some(current))) = db.channel_by_room(&room).await? else {
+            let Some((old_name, Some(current))) = db.channel_by_room(&room).await? else {
                 return Ok(send(err("This channel has no staff.".into())));
             };
             let Some(admins) = current.admins(None) else {
                 return Ok(send(err("This channel has no staff.".into())));
             };
+            // Made public or made invite-only, it is a channel of a kind
+            // its mover must be allowed to make: moving one is not a way
+            // around the owners' rule. One that keeps its kind moves as
+            // before, as when someone is banned and it takes a new key.
+            if old_name.is_some() != name.is_some() {
+                let role = who.role(state).await?;
+                let (makers, kind) = match name {
+                    Some(_) => (state.settings().channels.public, "public"),
+                    None => (state.settings().channels.private, "invite-only"),
+                };
+                if !makers.allow(role) {
+                    return Ok(send(err(makers_refusal(makers, kind))));
+                }
+            }
             // The rules for the new room, signed by one of the admins:
             // the same admin signs the request and the move itself.
             let Some(rules) = policy.open(&admins.roster.admins, admins.roster.index) else {
@@ -3087,6 +3102,8 @@ async fn handle_inner(
                     data: &data,
                     version,
                     signature: &move_signature,
+                    per_account: state.settings().channels.per_account,
+                    private_per_account: state.settings().channels.private_per_account,
                 })
                 .await?
             {

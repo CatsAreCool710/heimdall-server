@@ -174,6 +174,8 @@ Admins also look after accounts:
   at once. Nobody can disable their own account this way, and an owner
   can be disabled only with `heimdall-server user disable`.
 - Suspend an account for a time, and end a suspension early.
+- Give one account its own number of invite-only channels it may have
+  created and still have, in place of the server's number.
 - Block public channel names, so nobody can create a channel with that
   name, however it is written. A channel that has the name already stays
   until it is deleted.
@@ -695,6 +697,16 @@ Every `heimdall-server user` command:
   on another server; see
   [keeping an account out of public channels](#keeping-an-account-out-of-public-channels).
 - `user unrestrict NAME`: lets the account into public channels again.
+- `user channels NAME N`: gives the account its own number of invite-only
+  channels it may have created and still have, in place of
+  `[channels] private_per_account`: "Kim can have 40 invite-only
+  channels." `0` is no limit: "Kim can have any number of invite-only
+  channels." `user channels NAME default` puts the account back on the
+  server's number: "Kim can have as many invite-only channels as the
+  server allows everyone." `N` is at most 100,000. The account must be one
+  of this server; an account of another server creates no channels here.
+  Each change is in `audit list`. Admins and owners can do the same on
+  the account's web page.
 - `user delete NAME`: deletes the account, its keys, its saved data and
   its inbox. This cannot be undone.
 - `user second-factor-off NAME`: turns off the account's authenticator

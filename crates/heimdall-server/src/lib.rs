@@ -1229,6 +1229,7 @@ fn app_may(msg: &ClientMessage) -> bool {
         // Which reports the account made is the account's own.
         | ClientMessage::ReportWithdraw { .. }
         | ClientMessage::SentReports
+        | ClientMessage::ChannelLimits
         | ClientMessage::Invite { .. } => false,
     }
 }
@@ -1615,6 +1616,27 @@ async fn handle_inner(
         ClientMessage::SentReports => send(ServerMessage::SentReports {
             reports: reports::sent(state, user_id).await?,
         }),
+        ClientMessage::ChannelLimits => {
+            // Its own channels on this server, of each kind, and how
+            // many it may have: the staff have no limit.
+            let rules = state.settings().channels;
+            let role = db.account_by_id(user_id).await?.and_then(|a| a.role);
+            let (public, private) = db.channels_made(user_id).await?;
+            let own = db.private_channels_most(user_id).await?;
+            let most = |most: u32| if role.is_some() { 0 } else { most };
+            send(ServerMessage::ChannelLimits {
+                public: heimdall_proto::ChannelPool {
+                    allowed: rules.public.allow(role),
+                    used: public,
+                    most: most(rules.per_account),
+                },
+                private: heimdall_proto::ChannelPool {
+                    allowed: rules.private.allow(role),
+                    used: private,
+                    most: most(own.unwrap_or(rules.private_per_account)),
+                },
+            })
+        }
         ClientMessage::ForgetDevice { device: Some(id) } if Some(id) != device_token => {
             if !accounts::forget_device(
                 state,

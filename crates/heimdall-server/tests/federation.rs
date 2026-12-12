@@ -85,6 +85,11 @@ async fn servers(
                 key: None,
             }),
             federation,
+            // Its owners opened public channels to everyone.
+            channels: heimdall_proto::ChannelRules {
+                public: heimdall_proto::ChannelMakers::Everyone,
+                ..Default::default()
+            },
             ..Config::default()
         };
         let db = Db::open_in_memory().await.unwrap();
@@ -4103,6 +4108,11 @@ async fn nobody_talks_across_servers_without_a_voice_link() {
                 key: None,
             }),
             federation,
+            // Its owners opened public channels to everyone.
+            channels: heimdall_proto::ChannelRules {
+                public: heimdall_proto::ChannelMakers::Everyone,
+                ..Default::default()
+            },
             ..Config::default()
         };
         let db = Db::open_in_memory().await.unwrap();
@@ -5391,4 +5401,131 @@ async fn a_report_taken_back_is_withdrawn_where_it_was_passed_on() {
         .await,
         format!("Report {id} is not open.")
     );
+}
+
+/// An account's pool of invite-only channels is its own server's: one
+/// from another server makes none here, joining a channel uses no slot,
+/// and a channel on another server is not one of its own on this one.
+#[tokio::test]
+async fn an_account_of_another_server_uses_none_of_this_servers_channels() {
+    use heimdall_proto::moderation::{Admin, Level, NextRoster};
+    use heimdall_proto::{AdminRequest, ChannelPool, SettingsChange};
+    let all = servers(&[ORG, NET], |_, _| {}).await;
+    // On example.org an account has one invite-only channel.
+    all[0].db.set_owner("Ana", true).await.unwrap();
+    let mut owner = Person::login(&all[0], "Ana", "owner-device").await;
+    owner
+        .send(ClientMessage::Admin(AdminRequest::SetSettings {
+            change: SettingsChange {
+                private_channels_per_account: Some(1),
+                ..Default::default()
+            },
+        }))
+        .await;
+    owner
+        .wait(|m| matches!(m, ServerMessage::AdminState { .. }).then_some(()))
+        .await;
+    let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
+    let (mut sam, sam_secret) = Person::with_keys(&all[1], "Sam").await;
+    async fn limits(person: &mut Person) -> ChannelPool {
+        person.send(ClientMessage::ChannelLimits).await;
+        person
+            .wait(|m| match m {
+                ServerMessage::ChannelLimits { private, .. } => Some(private),
+                _ => None,
+            })
+            .await
+    }
+    let first = |secret: &AccountSecret, address: &str, room: &str| {
+        secret.sign_roster(&NextRoster::first(room).roster(vec![Admin {
+            address: address.to_string(),
+            key: secret.identity_key(),
+            level: Level::Owner,
+        }]))
+    };
+    async fn made(
+        person: &mut Person,
+        key: &RoomKey,
+        roster: heimdall_proto::moderation::SignedRoster,
+    ) {
+        let room = key.id();
+        person
+            .ask(RoomRequest::PrivateChannelCreate {
+                room: room.clone(),
+                roster,
+                rules: None,
+            })
+            .await;
+        person
+            .find(|e| matches!(e, RoomEvent::PrivateChannel { .. }).then_some(()))
+            .await;
+        person.open(key, None).await;
+        person
+            .ask(RoomRequest::Create {
+                room,
+                group_info: b"info 0".to_vec(),
+                closable: false,
+            })
+            .await;
+        person
+            .find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
+            .await;
+    }
+    // Sam's channel on his own server, which Kim joins from hers.
+    let theirs = RoomKey::random();
+    let roster = first(&sam_secret, &sam.address, &theirs.id());
+    made(&mut sam, &theirs, roster).await;
+    kim.open(&theirs, Some(NET)).await;
+    // It is not one of hers on example.org, where she still has her one.
+    assert_eq!(limits(&mut kim).await.used, 0);
+    let hers = RoomKey::random();
+    let roster = first(&kim_secret, &kim.address, &hers.id());
+    made(&mut kim, &hers, roster).await;
+    assert_eq!(
+        limits(&mut kim).await,
+        ChannelPool {
+            allowed: true,
+            used: 1,
+            most: 1
+        }
+    );
+    // A second is refused her, whatever she has joined elsewhere.
+    let second = RoomKey::random();
+    let roster = first(&kim_secret, &kim.address, &second.id());
+    kim.ask(RoomRequest::PrivateChannelCreate {
+        room: second.id(),
+        roster,
+        rules: None,
+    })
+    .await;
+    assert_eq!(
+        refused(&mut kim).await,
+        "You have 1 invite-only channels, the most this server allows one account. Deleting one frees a slot."
+    );
+    // Sam joins hers. That uses none of her pool, and what he made at
+    // home is counted there alone, against his own server's number.
+    sam.open(&hers, Some(ORG)).await;
+    assert_eq!(limits(&mut kim).await.used, 1);
+    assert_eq!(
+        limits(&mut sam).await,
+        ChannelPool {
+            allowed: true,
+            used: 1,
+            most: 25
+        }
+    );
+    // What he makes next is made on his own server too: an account
+    // makes no channels on another.
+    let third = RoomKey::random();
+    let roster = first(&sam_secret, &sam.address, &third.id());
+    sam.ask(RoomRequest::PrivateChannelCreate {
+        room: third.id(),
+        roster,
+        rules: None,
+    })
+    .await;
+    sam.find(|e| matches!(e, RoomEvent::PrivateChannel { .. }).then_some(()))
+        .await;
+    assert_eq!(limits(&mut sam).await.used, 2);
+    assert_eq!(limits(&mut kim).await.used, 1);
 }

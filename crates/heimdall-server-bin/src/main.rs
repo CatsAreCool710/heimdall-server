@@ -314,6 +314,16 @@ enum UserCommand {
     },
     /// Let an account into public channels again.
     Unrestrict { name: String },
+    /// Give one account its own number of invite-only channels it may
+    /// have made and still have, in place of `[channels]
+    /// private_per_account`. N is a number, with 0 for no limit, or
+    /// `default` to follow the server's number again.
+    Channels {
+        name: String,
+        /// A number, or `default`.
+        #[arg(value_name = "N", value_parser = pool_size)]
+        most: PoolSize,
+    },
     /// Stop taking reports from an account, for someone who files
     /// false ones. Their reports are refused, and they are told so.
     NoReports { name: String },
@@ -1191,6 +1201,13 @@ async fn user_command(cmd: UserCommand, db: &Db, domain: &str) -> anyhow::Result
                 .map_err(anyhow::Error::msg)?;
             println!("{done}");
         }
+        UserCommand::Channels { name, most } => {
+            let by = heimdall_server::actions::By::operator(domain);
+            let done = heimdall_server::actions::set_private_channels(db, by, &name, most.0)
+                .await?
+                .map_err(anyhow::Error::msg)?;
+            println!("{done}");
+        }
         UserCommand::NoReports { name } => {
             let account = db
                 .find_user(&name)
@@ -1549,6 +1566,22 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
         }
     }
     Ok(())
+}
+
+/// How many invite-only channels an account may have: a number, or none
+/// for the server's own number.
+#[derive(Debug, Clone, Copy)]
+struct PoolSize(Option<u32>);
+
+fn pool_size(typed: &str) -> Result<PoolSize, String> {
+    let typed = typed.trim();
+    if typed.eq_ignore_ascii_case("default") {
+        return Ok(PoolSize(None));
+    }
+    typed
+        .parse()
+        .map(|most| PoolSize(Some(most)))
+        .map_err(|_| "Give a number, 0 for no limit, or default for the server's number.".into())
 }
 
 /// The name of one of this server's channels as it is typed: `General`,

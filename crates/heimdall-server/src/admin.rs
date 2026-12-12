@@ -235,6 +235,11 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
         AdminRequest::Unrestrict { name } => crate::actions::unrestrict(db, by(), &name)
             .await
             .map_err(internal)??,
+        AdminRequest::SetPrivateChannels { name, most } => {
+            crate::actions::set_private_channels(db, by(), &name, most)
+                .await
+                .map_err(internal)??
+        }
         AdminRequest::Approve { name } => {
             if !db.approve_signup(&name).await.map_err(internal)? {
                 return Err(format!("No sign-up request from {name}."));

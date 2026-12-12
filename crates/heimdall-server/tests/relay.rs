@@ -143,7 +143,17 @@ fn channel_room(name: &str) -> String {
     RoomKey::for_channel(name, "example.org").id()
 }
 
-async fn start_with(config: Config) -> Server {
+/// A server whose owners opened public channels to everyone, unless
+/// `config` has channel rules of its own: most tests make channels as
+/// ordinary accounts. [`start_as_shipped`] is one as it starts.
+async fn start_with(mut config: Config) -> Server {
+    if config.channels == heimdall_proto::ChannelRules::default() {
+        config.channels.public = heimdall_proto::ChannelMakers::Everyone;
+    }
+    start_as_shipped(config).await
+}
+
+async fn start_as_shipped(config: Config) -> Server {
     let db = Db::open_in_memory().await.unwrap();
     for name in ["Kim", "Sam", "Ana"] {
         db.create_user(name, PASSWORD).await.unwrap();
@@ -6485,7 +6495,11 @@ async fn owners_say_who_makes_channels_and_how_many() {
     let mut sam = connect(&server.url, "Sam").await;
     plain_channel(&mut sam, "One").await;
     send_room(&mut sam.ws, create("Two")).await;
-    error_saying(&mut sam.ws, "limit of 1 channels per account").await;
+    error_saying(
+        &mut sam.ws,
+        "You have 1 public channels, the most this server allows one account. Deleting one frees a slot.",
+    )
+    .await;
     // Staff are not limited.
     plain_channel(&mut kim, "Three").await;
     plain_channel(&mut kim, "Four").await;
@@ -7542,4 +7556,222 @@ async fn channels_and_people_are_told_apart_by_how_they_are_written() {
             .await
             .is_err()
     );
+}
+
+/// The channel limits the server answers an account with.
+async fn channel_limits(ws: &mut Ws) -> (heimdall_proto::ChannelPool, heimdall_proto::ChannelPool) {
+    send(ws, ClientMessage::ChannelLimits).await;
+    wait_for(ws, |m| match m {
+        ServerMessage::ChannelLimits { public, private } => Some((public, private)),
+        _ => None,
+    })
+    .await
+}
+
+/// As it starts, a server's public channels are its staff's to make,
+/// and each account has a pool of invite-only channels.
+#[tokio::test]
+async fn a_new_server_keeps_public_channels_for_its_staff() {
+    use heimdall_proto::ChannelPool;
+    let server = start_as_shipped(Config {
+        domain: "example.org".into(),
+        ..Config::default()
+    })
+    .await;
+    let create = |name: &str| RoomRequest::ChannelCreate {
+        name: name.into(),
+        roster: None,
+        rules: None,
+    };
+    let mut sam = connect(&server.url, "Sam").await;
+    send_room(&mut sam.ws, create("Lobby")).await;
+    error_saying(
+        &mut sam.ws,
+        "Only server staff can create public channels here.",
+    )
+    .await;
+    assert_eq!(
+        channel_limits(&mut sam.ws).await,
+        (
+            ChannelPool {
+                allowed: false,
+                used: 0,
+                most: 0
+            },
+            ChannelPool {
+                allowed: true,
+                used: 0,
+                most: 25
+            }
+        )
+    );
+    // He makes an invite-only one, and cannot make it public: that
+    // would be a public channel made by someone who may not.
+    let admin = ChannelAdmin::generate();
+    let key = RoomKey::random();
+    private_channel(&mut sam, &key, &admin).await;
+    sam.open(&key).await;
+    let public = RoomKey::for_channel("Lobby", "example.org");
+    let made_public = move_request(
+        &sam.challenge,
+        &admin,
+        &key.id(),
+        &public,
+        Some("Lobby"),
+        1,
+        0,
+        b"sealed note",
+    );
+    send_room(&mut sam.ws, made_public).await;
+    error_saying(
+        &mut sam.ws,
+        "Only server staff can create public channels here.",
+    )
+    .await;
+    // A moderator is staff, and makes one.
+    server.db.set_moderator("Ana", true).await.unwrap();
+    let mut ana = connect(&server.url, "Ana").await;
+    plain_channel(&mut ana, "Lobby").await;
+    // An owner opens public channels to everyone.
+    server.db.set_owner("Kim", true).await.unwrap();
+    let mut kim = connect(&server.url, "Kim").await;
+    admin_state(&mut kim.ws).await;
+    admin_done(
+        &mut kim.ws,
+        AdminRequest::SetSettings {
+            change: SettingsChange {
+                public_channels: Some(heimdall_proto::ChannelMakers::Everyone),
+                ..Default::default()
+            },
+        },
+    )
+    .await;
+    plain_channel(&mut sam, "Den").await;
+    let (public, private) = channel_limits(&mut sam.ws).await;
+    assert_eq!((public.allowed, public.used), (true, 1));
+    assert_eq!((private.used, private.most), (1, 25));
+}
+
+/// Invite-only channels come from a pool of each account's own, apart
+/// from the public ones. The staff have no limit, an admin gives one
+/// account its own number, and a deleted channel frees its slot.
+#[tokio::test]
+async fn invite_only_channels_come_from_each_accounts_pool() {
+    let server = start().await;
+    server.db.set_owner("Kim", true).await.unwrap();
+    let mut kim = connect(&server.url, "Kim").await;
+    admin_state(&mut kim.ws).await;
+    admin_done(
+        &mut kim.ws,
+        AdminRequest::SetSettings {
+            change: SettingsChange {
+                private_channels_per_account: Some(2),
+                ..Default::default()
+            },
+        },
+    )
+    .await;
+    let mut sam = connect(&server.url, "Sam").await;
+    let full = "You have 2 invite-only channels, the most this server allows one account. Deleting one frees a slot.";
+    // What Sam makes, by the room ids.
+    let mut made = Vec::new();
+    async fn make(person: &mut Person) -> Result<String, String> {
+        let (admin, key) = (ChannelAdmin::generate(), RoomKey::random());
+        send_room(
+            &mut person.ws,
+            RoomRequest::PrivateChannelCreate {
+                room: key.id(),
+                roster: admin.first(&key.id()),
+                rules: None,
+            },
+        )
+        .await;
+        match recv_room(&mut person.ws).await {
+            RoomEvent::PrivateChannel { room } => Ok(room),
+            RoomEvent::Error { message, .. } => Err(message),
+            other => panic!("{other:?}"),
+        }
+    }
+    for _ in 0..2 {
+        made.push(make(&mut sam).await.unwrap());
+    }
+    assert_eq!(make(&mut sam).await.unwrap_err(), full);
+    let (public, private) = channel_limits(&mut sam.ws).await;
+    assert_eq!((private.allowed, private.used, private.most), (true, 2, 2));
+    // Public channels are counted apart, and have no limit here.
+    assert_eq!((public.used, public.most), (0, 0));
+    plain_channel(&mut sam, "Open").await;
+    assert_eq!(channel_limits(&mut sam.ws).await.0.used, 1);
+    assert_eq!(make(&mut sam).await.unwrap_err(), full);
+    // What others made does not count in his pool, and the staff have
+    // no limit.
+    for _ in 0..3 {
+        make(&mut kim).await.unwrap();
+    }
+    let (_, staff) = channel_limits(&mut kim.ws).await;
+    assert_eq!((staff.used, staff.most), (3, 0));
+    assert_eq!(channel_limits(&mut sam.ws).await.1.used, 2);
+    // An admin gives his account its own number.
+    let said = admin_done(
+        &mut kim.ws,
+        AdminRequest::SetPrivateChannels {
+            name: "Sam".into(),
+            most: Some(3),
+        },
+    )
+    .await;
+    let _ = said;
+    made.push(make(&mut sam).await.unwrap());
+    assert_eq!(
+        make(&mut sam).await.unwrap_err(),
+        "You have 3 invite-only channels, the most this server allows one account. Deleting one frees a slot."
+    );
+    assert_eq!(channel_limits(&mut sam.ws).await.1.most, 3);
+    // Back on the server's number, he is over it until he deletes two.
+    admin_done(
+        &mut kim.ws,
+        AdminRequest::SetPrivateChannels {
+            name: "Sam".into(),
+            most: None,
+        },
+    )
+    .await;
+    assert_eq!(channel_limits(&mut sam.ws).await.1.most, 2);
+    assert!(make(&mut sam).await.is_err());
+    server.db.close_channel(&made[0]).await.unwrap().unwrap();
+    assert!(make(&mut sam).await.is_err());
+    server.db.close_channel(&made[1]).await.unwrap().unwrap();
+    assert_eq!(channel_limits(&mut sam.ws).await.1.used, 1);
+    make(&mut sam).await.unwrap();
+    // Only admins and owners set it, for accounts of this server, and
+    // it is on the record.
+    server.db.set_moderator("Ana", true).await.unwrap();
+    let mut ana = connect(&server.url, "Ana").await;
+    admin_state(&mut ana.ws).await;
+    admin_says_no(
+        &mut ana.ws,
+        AdminRequest::SetPrivateChannels {
+            name: "Sam".into(),
+            most: Some(9),
+        },
+        "",
+    )
+    .await;
+    admin_says_no(
+        &mut kim.ws,
+        AdminRequest::SetPrivateChannels {
+            name: "sam@example.net".into(),
+            most: Some(9),
+        },
+        "sam@example.net is on another server.",
+    )
+    .await;
+    let record = server.db.audit_about("Sam@example.org", 10).await.unwrap();
+    let steps: Vec<_> = record
+        .iter()
+        .map(|e| (e.action.as_str(), e.detail.as_str()))
+        .collect();
+    let did = "set how many invite-only channels there can be for";
+    assert!(steps.contains(&(did, "3")), "{steps:?}");
+    assert!(steps.contains(&(did, "the server's number")), "{steps:?}");
 }

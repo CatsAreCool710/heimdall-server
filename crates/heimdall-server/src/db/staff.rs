@@ -14,6 +14,46 @@ fn members_since() -> i64 {
 }
 
 impl Db {
+    /// The public and the invite-only channels account `user_id` made
+    /// and still has.
+    pub async fn channels_made(&self, user_id: i64) -> anyhow::Result<(u32, u32)> {
+        let (public, private): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(name), COUNT(*) - COUNT(name) FROM channels WHERE created_by = ?",
+        )
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await?;
+        let count = |n: i64| u32::try_from(n).unwrap_or(u32::MAX);
+        Ok((count(public), count(private)))
+    }
+
+    /// The account's own number of invite-only channels it may have, if
+    /// an admin gave it one: 0 is no limit, and none follows the
+    /// server's.
+    pub async fn private_channels_most(&self, user_id: i64) -> anyhow::Result<Option<u32>> {
+        let own: Option<Option<i64>> =
+            sqlx::query_scalar("SELECT private_channels_most FROM users WHERE id = ?")
+                .bind(user_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(own.flatten().map(|n| u32::try_from(n).unwrap_or(u32::MAX)))
+    }
+
+    /// Gives the account its own number of invite-only channels, or
+    /// with none puts it back on the server's.
+    pub async fn set_private_channels_most(
+        &self,
+        user_id: i64,
+        most: Option<u32>,
+    ) -> anyhow::Result<()> {
+        sqlx::query("UPDATE users SET private_channels_most = ? WHERE id = ?")
+            .bind(most.map(i64::from))
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     // --- members ----------------------------------------------------------
 
     /// Account `user_id` opened channel `room` now.

@@ -31,7 +31,7 @@ the server's own user, `sudo -u heimdall heimdall-server ...`; see
   `user remove-owner`, `user make-admin`, `user remove-admin`,
   `user make-moderator`, `user remove-moderator`, `user disable`,
   `user enable`, `user warn`, `user suspend`, `user unsuspend`,
-  `user restrict`, `user unrestrict`, `user delete`,
+  `user restrict`, `user unrestrict`, `user channels`, `user delete`,
   `user second-factor-off` and `user logout`: accounts and server
   roles. See [account commands](accounts.md#account-commands).
 - `signups list`, `signups close`, `signups require-approval`,
@@ -1121,8 +1121,9 @@ restarts. The ones that depend on the server's size are in
   16 MiB. Past that, nothing more is stored.
 - **Group changes**: 30 a minute per account; each room keeps its last 64.
 - **Reports**: 10 an hour per account.
-- **Channels**: besides `[channels] per_account`, at most 100 channels
-  created in all per account, staff aside.
+- **Channels**: besides `[channels] per_account` for public channels and
+  `[channels] private_per_account` for invite-only ones, at most 100
+  channels created in all per account, staff aside.
 - **Other servers**, with federation on: 20 signed requests a second from
   one server, after a burst of 200; 600 lookups of accounts and public
   channels a minute; 60 contact requests and channel invites a minute,

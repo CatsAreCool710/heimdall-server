@@ -440,20 +440,39 @@ impl ReportsSection {
 
 /// Channels: who may make them, how many and how big, and which everyone
 /// joins. The first values of what the owners change from the apps.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ChannelsSection {
-    /// Who may make public channels: "everyone", "staff" or "nobody".
+    /// Who may make public channels: "staff" (to start with),
+    /// "everyone" or "nobody".
     pub public: heimdall_proto::ChannelMakers,
-    /// Who may make invite-only channels.
+    /// Who may make invite-only channels: "everyone" to start with.
     pub private: heimdall_proto::ChannelMakers,
-    /// Most channels one account may have; 0 for no limit. Server staff
-    /// are not limited.
+    /// Most public channels one account may have made and still have;
+    /// 0 for no limit. Server staff are not limited.
     pub per_account: u32,
+    /// Most invite-only channels one account may have made and still
+    /// have: 25 to start with, 0 for no limit. Server staff are not
+    /// limited.
+    pub private_per_account: u32,
     /// Most members one channel may have; 0 for no limit.
     pub members: u32,
     /// Public channels everyone joins once. None by default.
     pub auto_join: Vec<String>,
+}
+
+impl Default for ChannelsSection {
+    fn default() -> Self {
+        let rules = heimdall_proto::ChannelRules::default();
+        ChannelsSection {
+            public: rules.public,
+            private: rules.private,
+            per_account: rules.per_account,
+            private_per_account: rules.private_per_account,
+            members: rules.members,
+            auto_join: rules.auto_join,
+        }
+    }
 }
 
 impl ChannelsSection {
@@ -462,6 +481,7 @@ impl ChannelsSection {
             public: self.public,
             private: self.private,
             per_account: self.per_account,
+            private_per_account: self.private_per_account,
             members: self.members,
             auto_join: self.auto_join.clone(),
         }
@@ -1097,13 +1117,18 @@ keep_days = 7
 
 [channels]
 # Who may make public channels, and invite-only ones: "everyone", "staff"
-# (the server's moderators, admins and owners) or "nobody".
-public = "everyone"
+# (the server's moderators, admins and owners) or "nobody". Public
+# channels are the staff's to make unless you open that up.
+public = "staff"
 private = "everyone"
-# Most channels one account may have, and members one channel may have
-# (accounts that opened it in the last 30 days); 0 for no limit. The
-# server's staff may have any number of channels, but count as members.
+# Most public channels, and most invite-only channels, that one account
+# may have made and still have; 0 for no limit. The two are counted
+# apart, deleting a channel frees its slot, and the server's staff may
+# have any number.
 per_account = 0
+private_per_account = 25
+# Most members one channel may have (accounts that opened it in the last
+# 30 days); 0 for no limit. The server's staff count as members.
 members = 0
 # Public channels everyone joins once, such as ["Lobby"]. None by default.
 auto_join = []
@@ -1304,6 +1329,31 @@ database_connections = 16
         )
         .unwrap();
         assert_eq!(c.runtime().total_send_budget, 2048 << 20);
+        // Channels: the staff make the public ones and each account has
+        // 25 invite-only ones, unless the file says otherwise. A file
+        // that names `public` keeps what it says.
+        use heimdall_proto::ChannelMakers;
+        assert_eq!(c.channels.public, ChannelMakers::Staff);
+        assert_eq!(c.channels.private, ChannelMakers::Everyone);
+        assert_eq!(
+            (c.channels.per_account, c.channels.private_per_account),
+            (0, 25)
+        );
+        assert_eq!(
+            c.runtime().channels,
+            heimdall_proto::ChannelRules::default()
+        );
+        let named = FileConfig::parse(
+            "[server]
+domain = \"example.org\"
+[channels]
+public = \"everyone\"
+private_per_account = 0
+",
+        )
+        .unwrap();
+        assert_eq!(named.channels.public, ChannelMakers::Everyone);
+        assert_eq!(named.runtime().channels.private_per_account, 0);
         assert_eq!(c.limits.database_connections, 16);
         assert_eq!(c.limits.connections_per_account, crate::MAX_CONNECTIONS);
         for bad in [

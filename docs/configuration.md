@@ -246,14 +246,35 @@ joins. "Staff" here are the server's moderators, admins and owners; see
 [server roles](accounts.md#server-roles). Owners can change these from the
 apps.
 
-- `public` (`"everyone"` to start with): who may create public channels:
-  `"everyone"`, `"staff"` or `"nobody"`.
+- `public` (`"staff"` to start with): who may create public channels:
+  `"everyone"`, `"staff"` or `"nobody"`. The same rule covers making an
+  invite-only channel public. A new server's public channels are its
+  staff's to create; set `"everyone"` to let every account create them.
 - `private` (`"everyone"` to start with): who may create invite-only
-  channels, with the same choices.
-- `per_account` (`0` to start with, no limit): the most channels one
-  account may have created and still have, at most 100,000. Staff are not
-  limited. Separately, each account other than staff may create at most
-  100 channels in all.
+  channels, with the same choices. The same rule covers making a public
+  channel invite-only.
+- `per_account` (`0` to start with, no limit): the most public channels
+  one account may have created and still have, at most 100,000. It does
+  not count invite-only channels. Staff are not limited.
+- `private_per_account` (`25` to start with): the most invite-only
+  channels one account may have created and still have, at most 100,000;
+  `0` is no limit. It does not count public channels. Staff are not
+  limited. Deleting a channel frees its slot. At the limit, the person
+  reads "You have 25 invite-only channels, the most this server allows
+  one account. Deleting one frees a slot." An admin can give one account
+  its own number with `heimdall-server user channels NAME N`; see
+  [account commands](accounts.md#account-commands).
+
+Both limits count the channels an account created on this server and that
+still exist. A channel the account joined, and a channel on another
+server, are not counted. A channel that is made public or made
+invite-only is counted with the channels of its new kind, for the account
+that created it, and the change is refused when that account has no room:
+"The account that made this channel has 25 invite-only channels, the most
+this server allows one account. Deleting one frees a slot." Separately,
+each account other than staff may create at most 100 channels in all, of
+both kinds together; deleting a channel does not give one of those back.
+
 - `members` (`0` to start with, no limit): the most members one channel
   may have, at most 100,000. Members are the accounts that opened the
   channel in the last 30 days. Staff count like anyone else.
@@ -268,6 +289,7 @@ Admins can also block public channel names from the apps; see
 public = "everyone"
 private = "staff"
 per_account = 5
+private_per_account = 10
 members = 500
 auto_join = ["Lobby"]
 ```
@@ -560,9 +582,10 @@ per_member = 5
 keep_days = 7
 
 [channels]
-public = "everyone"
+public = "staff"
 private = "everyone"
 per_account = 0
+private_per_account = 25
 members = 0
 auto_join = []
 

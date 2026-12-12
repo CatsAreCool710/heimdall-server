@@ -358,6 +358,17 @@ fn account_forms(s: &TokenUse, action: &str, name: &str, here: bool) -> Markup {
             (hidden("unrestrict"))
             button type="submit" { "Let " (name) " into public channels again" }
         }
+        @if here && admin {
+            form method="post" action=(action) {
+                (hidden("private-channels"))
+                div class="field" {
+                    label for="pool-amount" { "Invite-only channels " (name) " can have" }
+                    p class="hint" id="pool-hint" { "The most invite-only channels this account can have made and still have. 0 is no limit. Leave it empty to follow the server's number." }
+                    input type="number" id="pool-amount" name="amount" min="0" max=(heimdall_proto::MOST_CHANNEL_LIMIT) aria-describedby="pool-hint";
+                }
+                button type="submit" { "Set the number of invite-only channels" }
+            }
+        }
     }
 }
 
@@ -425,8 +436,39 @@ fn account_request(
             report,
         },
         "unrestrict" => AdminRequest::Unrestrict { name },
+        "private-channels" => {
+            let typed = form.amount.trim();
+            let most = match typed.parse::<u32>() {
+                _ if typed.is_empty() => None,
+                Ok(most) if most <= heimdall_proto::MOST_CHANNEL_LIMIT => Some(most),
+                _ => {
+                    return Some(Err(
+                        "Give a number of invite-only channels, 0 for no limit, or leave the field empty for the server's number.".into(),
+                    ));
+                }
+            };
+            AdminRequest::SetPrivateChannels { name, most }
+        }
         _ => return None,
     }))
+}
+
+/// How many invite-only channels an account has made and still has,
+/// and how many it may have: its own number, the server's, or any
+/// number for the staff.
+fn pool_words(has: u32, own: Option<u32>, server: u32, staff: bool) -> String {
+    let has = match has {
+        1 => "It has made 1 invite-only channel that still exists".to_string(),
+        n => format!("It has made {n} invite-only channels that still exist"),
+    };
+    let most = match (staff, own, server) {
+        (true, _, _) => "The server's staff can have any number.".to_string(),
+        (_, Some(0), _) => "An admin gave it no limit.".to_string(),
+        (_, Some(own), _) => format!("An admin set the most it can have to {own}."),
+        (_, None, 0) => "The server sets no limit.".to_string(),
+        (_, None, server) => format!("The most it can have is {server}, the server's number."),
+    };
+    format!("{has}. {most}")
 }
 
 const TRY_AGAIN: &str = "Something went wrong. Reload the page and try again.";
@@ -609,6 +651,18 @@ async fn account_view(state: &AppState, s: &TokenUse, name: &str, f: Flash) -> R
             Err(e) => return internal(e),
         };
     let now = heimdall_server::history::now();
+    let pool = match tokio::try_join!(
+        db.channels_made(account.id),
+        db.private_channels_most(account.id)
+    ) {
+        Ok(((_, has), own)) => pool_words(
+            has,
+            own,
+            state.settings().channels.private_per_account,
+            account.role.is_some(),
+        ),
+        Err(e) => return internal(e),
+    };
     let action = format!("/admin/accounts/{}", account.username);
     page(
         &format!("Account {}", account.username),
@@ -636,6 +690,7 @@ async fn account_view(state: &AppState, s: &TokenUse, name: &str, f: Flash) -> R
                     li {
                         @if restricted { "It is kept out of public channels." } @else { "It is not kept out of public channels." }
                     }
+                    li { (pool) }
                 }
             }
             section class="card" {
@@ -713,6 +768,39 @@ mod tests {
             unit: unit.into(),
             sure: String::new(),
         }
+    }
+
+    #[test]
+    fn the_number_of_invite_only_channels_is_a_number_or_left_empty() {
+        let asked = |amount: &str| {
+            account_request(&form("private-channels", amount, ""), "kim", None).unwrap()
+        };
+        let set = |most| {
+            Ok(AdminRequest::SetPrivateChannels {
+                name: "kim".into(),
+                most,
+            })
+        };
+        assert_eq!(asked("40"), set(Some(40)));
+        assert_eq!(asked(" 0 "), set(Some(0)));
+        // Left empty, the account follows the server's number again.
+        assert_eq!(asked(""), set(None));
+        for bad in ["-1", "many", "1.5", "100001", "18446744073709551615"] {
+            assert!(asked(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            pool_words(2, None, 25, false),
+            "It has made 2 invite-only channels that still exist. The most it can have is 25, the server's number."
+        );
+        assert_eq!(
+            pool_words(1, Some(40), 25, false),
+            "It has made 1 invite-only channel that still exists. An admin set the most it can have to 40."
+        );
+        assert!(pool_words(0, Some(0), 25, false).ends_with("An admin gave it no limit."));
+        assert!(pool_words(0, None, 0, false).ends_with("The server sets no limit."));
+        assert!(
+            pool_words(9, Some(3), 25, true).ends_with("The server's staff can have any number.")
+        );
     }
 
     #[test]
