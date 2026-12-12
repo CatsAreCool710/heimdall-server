@@ -572,7 +572,9 @@ pub async fn serve_until(
 async fn check_sessions(state: &AppState) -> anyhow::Result<()> {
     let sessions = state.hub.lock().sessions();
     if sessions.is_empty() {
-        return Ok(());
+        // People of other servers may still be in a channel this one
+        // hosts, on their server's link.
+        return actions::enforce(state).await;
     }
     let mut ids: Vec<i64> = sessions.iter().map(|s| s.user_id).collect();
     ids.sort_unstable();

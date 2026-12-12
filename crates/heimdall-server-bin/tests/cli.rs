@@ -197,6 +197,45 @@ fn admin_commands() {
             .starts_with("Deleted Hiking's list.")
     );
     assert!(ok(&config, &["channel", "any-server", "Hiking"], None).contains("had no list"));
+
+    // Suspending a channel, by name, and lifting it.
+    assert!(
+        fails(&config, &["channel", "suspend", "Climbing"])
+            .contains("No channel named Climbing. For an invite-only channel, give its room id")
+    );
+    let done = ok(
+        &config,
+        &[
+            "channel",
+            "suspend",
+            "hiking",
+            "--reason",
+            "Reports about it",
+        ],
+        None,
+    );
+    assert!(
+        done.starts_with("Hiking is suspended. Nobody can open it until you lift the suspension."),
+        "{done}"
+    );
+    assert!(done.contains("within 30 seconds"), "{done}");
+    assert!(fails(&config, &["channel", "suspend", "Hiking"]).contains("already suspended"));
+    let rooms = ok(&config, &["channel", "list", "--rooms"], None);
+    let room = heimdall_proto::channel_room_id("Hiking", &file.server.domain);
+    assert_eq!(
+        rooms.trim(),
+        format!("Hiking: room {room}, 0 members, suspended")
+    );
+    assert!(ok(&config, &["audit", "list"], None).contains(&format!(
+        "operator suspended the channel Hiking@{}: Reports about it.",
+        file.server.domain
+    )));
+    // By its room id, as for an invite-only channel.
+    assert!(ok(&config, &["channel", "unsuspend", &room], None).contains("can be opened again"));
+    assert!(
+        fails(&config, &["channel", "unsuspend", "Hiking"]).contains("Hiking is not suspended.")
+    );
+    assert!(!ok(&config, &["channel", "list", "--rooms"], None).contains("suspended"));
     ok(&config, &["channel", "delete", "Hiking"], None);
 
     // Sign-ups.
@@ -258,10 +297,10 @@ fn admin_commands() {
     );
     assert!(fails(&config, &["report", "show", "7"]).contains("There is no report 7."));
     assert!(fails(&config, &["report", "forward", "7"]).contains("Federation is off"));
-    // So far the record holds that Sam was disabled, and nothing about
-    // reports.
+    // So far the record holds that a channel was suspended and let
+    // open again and that Sam was disabled, and nothing about reports.
     let record = ok(&config, &["audit", "list"], None);
-    assert!(record.contains("1 entry."), "{record}");
+    assert!(record.contains("3 entries."), "{record}");
     assert!(
         record.contains("operator disabled Sam@ptt.example.org."),
         "{record}"
@@ -419,7 +458,7 @@ fn admin_commands() {
     // What was done with it is recorded, reading it too.
     let record = ok(&config, &["audit", "list"], None);
     for line in [
-        "5 entries.",
+        "7 entries.",
         &format!("operator read a report about sam@example.net (report {id})."),
         &format!("operator saved the recordings of a report about sam@example.net (report {id})."),
         &format!("operator resolved a report about sam@example.net (report {id}): acted."),

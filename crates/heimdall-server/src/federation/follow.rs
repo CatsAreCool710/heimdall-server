@@ -317,6 +317,7 @@ fn event_room(event: &RoomEvent) -> Result<Option<&str>, ()> {
         | E::RulesOutdated { room, .. }
         | E::Banned { room }
         | E::Restricted { room, .. }
+        | E::ChannelSuspended { room, .. }
         | E::Kicked { room }
         | E::Joined { room, .. }
         | E::Left { room, .. }
@@ -1473,13 +1474,16 @@ async fn pass_event(
         mut event => {
             // A hub speaks for its own staff only: whatever it wrote,
             // the device is told it was that server's.
-            if let RoomEvent::Restricted { server, .. } = &mut event {
+            if let RoomEvent::Restricted { server, .. }
+            | RoomEvent::ChannelSuspended { server, .. } = &mut event
+            {
                 *server = hub.to_string();
             }
             let out = matches!(
                 event,
                 RoomEvent::Banned { .. }
                     | RoomEvent::Restricted { .. }
+                    | RoomEvent::ChannelSuspended { .. }
                     | RoomEvent::Kicked { .. }
                     | RoomEvent::Closed { .. }
             );

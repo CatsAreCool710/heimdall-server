@@ -155,6 +155,21 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
             }
             format!("{} can open that channel again.", account.username)
         }
+        AdminRequest::SuspendChannel { room, reason } => {
+            // Held as for opening, so nobody opens it between the
+            // database and the room.
+            let _writing = state.room_locks.lock(&room).await;
+            let done = crate::actions::suspend_channel(db, by(), &room, &reason)
+                .await
+                .map_err(internal)??;
+            state.rooms.lock().suspended(&room, &state.config.domain);
+            done
+        }
+        AdminRequest::UnsuspendChannel { room } => {
+            crate::actions::unsuspend_channel(db, by(), &room)
+                .await
+                .map_err(internal)??
+        }
         AdminRequest::BlockName { name } => match db.block_name(&name).await.map_err(internal)? {
             Ok(true) => format!("Nobody can create a channel named {} now.", name.trim()),
             Ok(false) => return Err(format!("{} is already blocked.", name.trim())),

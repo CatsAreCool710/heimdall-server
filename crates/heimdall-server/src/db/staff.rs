@@ -73,6 +73,41 @@ impl Db {
         Ok(done.rows_affected() > 0)
     }
 
+    // --- suspended channels ----------------------------------------------
+
+    /// Suspends the channel in `room`, or lifts that. False if it was
+    /// so already, or `room` is no channel's.
+    pub async fn set_channel_suspended(&self, room: &str, on: bool) -> anyhow::Result<bool> {
+        let done = sqlx::query(
+            "UPDATE channels SET suspended_at = CASE WHEN ?2 THEN unixepoch() ELSE 0 END
+              WHERE room_id = ?1 AND (suspended_at != 0) != ?2",
+        )
+        .bind(room)
+        .bind(on)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Whether the channel in `room` is suspended.
+    pub async fn channel_suspended(&self, room: &str) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM channels WHERE room_id = ? AND suspended_at != 0)",
+        )
+        .bind(room)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// The rooms of the channels that are suspended.
+    pub async fn suspended_rooms(&self) -> anyhow::Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT room_id FROM channels WHERE room_id IS NOT NULL AND suspended_at != 0",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     /// Whether account `user_id` is kept out of `room`.
     pub async fn removed_from(&self, room: &str, user_id: i64) -> anyhow::Result<bool> {
         Ok(sqlx::query_scalar(
@@ -93,7 +128,7 @@ impl Db {
         online: impl Fn(&str) -> u32,
     ) -> anyhow::Result<Vec<ServerChannel>> {
         let rows = sqlx::query(
-            "SELECT c.room_id, c.name, c.created_at, c.state,
+            "SELECT c.room_id, c.name, c.created_at, c.state, c.suspended_at,
                     (SELECT COUNT(*) FROM channel_members m
                       WHERE m.room = c.room_id AND m.last_open >= ?) AS members
                FROM channels c WHERE c.room_id IS NOT NULL ORDER BY c.name IS NULL, c.name, c.created_at",
@@ -137,6 +172,7 @@ impl Db {
                     owners,
                     members: u32::try_from(r.get::<i64, _>("members")).unwrap_or(u32::MAX),
                     removed,
+                    suspended: r.get::<i64, _>("suspended_at") != 0,
                     room,
                 }
             })

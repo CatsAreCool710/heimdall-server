@@ -7044,3 +7044,210 @@ async fn an_account_kept_out_of_public_channels_opens_and_creates_none() {
         ]
     );
 }
+
+/// Suspends the channel in `room`, as staff do from the apps.
+fn suspend_channel(room: &str) -> AdminRequest {
+    AdminRequest::SuspendChannel {
+        room: room.into(),
+        reason: "Reports about it.".into(),
+    }
+}
+
+/// Waits to be told the channel in `room` is suspended, and by whom.
+async fn told_suspended(ws: &mut Ws, room: &str) {
+    wait_room(ws, |e| {
+        matches!(e, RoomEvent::ChannelSuspended { room: r, server }
+            if r == room && server == "example.org")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_suspended_channel_opens_for_nobody_until_it_is_lifted() {
+    let server = start().await;
+    server.db.set_moderator("Kim", true).await.unwrap();
+    let mut kim = connect(&server.url, "Kim").await;
+    let mut ana = connect(&server.url, "Ana").await;
+    let club = plain_channel(&mut ana, "Club").await;
+    let mut sam = connect(&server.url, "Sam").await;
+    sam.open(&club).await;
+    // A conversation between two people, which is not a channel.
+    let talk = RoomKey::random();
+    sam.open(&talk).await;
+    drain(&mut ana.ws).await;
+
+    // Only the server's staff suspend a channel, and only a channel.
+    admin_says_no(
+        &mut sam.ws,
+        suspend_channel(&club.id()),
+        "Only server staff",
+    )
+    .await;
+    admin_says_no(
+        &mut kim.ws,
+        suspend_channel(&talk.id()),
+        "That channel no longer exists.",
+    )
+    .await;
+
+    let done = admin_said(&mut kim.ws, suspend_channel(&club.id())).await;
+    assert_eq!(
+        done,
+        "Club is suspended. Nobody can open it until you lift the suspension. Nothing in it is deleted."
+    );
+    // Everyone in it is put out and told whose staff did it: its
+    // owner as much as anyone.
+    told_suspended(&mut ana.ws, &club.id()).await;
+    told_suspended(&mut sam.ws, &club.id()).await;
+    // It opens for nobody: not its owner, not a member, not the staff.
+    for person in [&mut ana, &mut sam, &mut kim] {
+        let open = person.open_request(&club, None);
+        send_room(&mut person.ws, open).await;
+        told_suspended(&mut person.ws, &club.id()).await;
+    }
+    // Nobody is in it, so nothing is said there.
+    send_room(
+        &mut sam.ws,
+        RoomRequest::Message {
+            room: club.id(),
+            data: b"hello".to_vec(),
+            owner: None,
+        },
+    )
+    .await;
+    room_error(&mut sam.ws, "Open the conversation first.").await;
+    // Its name stays taken, and the conversation between two people is
+    // untouched.
+    send_room(
+        &mut sam.ws,
+        RoomRequest::ChannelCreate {
+            name: "Club".into(),
+            roster: None,
+            rules: None,
+        },
+    )
+    .await;
+    wait_room(&mut sam.ws, |e| {
+        matches!(e, RoomEvent::Channel { created: false, .. })
+    })
+    .await;
+    send_room(&mut sam.ws, RoomRequest::Leave { room: talk.id() }).await;
+    sam.open(&talk).await;
+
+    // The staff's list says so, and doing it twice does nothing.
+    let listed = server_channels(&mut kim.ws).await;
+    let club_listed = listed.iter().find(|c| c.room == club.id()).unwrap();
+    assert!(club_listed.suspended);
+    assert_eq!(club_listed.online, 0);
+    admin_says_no(
+        &mut kim.ws,
+        suspend_channel(&club.id()),
+        "Club is already suspended.",
+    )
+    .await;
+
+    // Lifted: it opens again, for everyone.
+    let lift = || AdminRequest::UnsuspendChannel { room: club.id() };
+    assert_eq!(
+        admin_said(&mut kim.ws, lift()).await,
+        "Club can be opened again."
+    );
+    sam.open(&club).await;
+    ana.open(&club).await;
+    assert!(
+        !server_channels(&mut kim.ws)
+            .await
+            .iter()
+            .any(|c| c.suspended)
+    );
+    admin_says_no(&mut kim.ws, lift(), "Club is not suspended.").await;
+
+    // The record holds each step, with the reason the staff gave.
+    let audit = server.db.audit_list(0).await.unwrap();
+    let steps: Vec<(&str, &str, &str, &str)> = audit
+        .iter()
+        .map(|e| {
+            (
+                e.admin.as_str(),
+                e.action.as_str(),
+                e.about.as_str(),
+                e.detail.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            (
+                "Kim@example.org",
+                "suspended the channel",
+                "Club@example.org",
+                "Reports about it."
+            ),
+            (
+                "Kim@example.org",
+                "lifted the suspension of the channel",
+                "Club@example.org",
+                ""
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_invite_only_channel_is_suspended_by_its_room() {
+    let server = start().await;
+    server.db.set_moderator("Kim", true).await.unwrap();
+    let mut kim = connect(&server.url, "Kim").await;
+    let mut ana = connect(&server.url, "Ana").await;
+    let admin = ChannelAdmin::generate();
+    let key = RoomKey::random();
+    private_channel(&mut ana, &key, &admin).await;
+    ana.open(&key).await;
+    let mut sam = connect(&server.url, "Sam").await;
+    sam.open(&key).await;
+    drain(&mut ana.ws).await;
+
+    // The server knows it by its room alone, and says no name.
+    let done = admin_said(&mut kim.ws, suspend_channel(&key.id())).await;
+    assert_eq!(
+        done,
+        "That invite-only channel is suspended. Nobody can open it until you lift the suspension. Nothing in it is deleted."
+    );
+    told_suspended(&mut ana.ws, &key.id()).await;
+    told_suspended(&mut sam.ws, &key.id()).await;
+    // Holding its key opens it for nobody.
+    for person in [&mut ana, &mut sam] {
+        let open = person.open_request(&key, None);
+        send_room(&mut person.ws, open).await;
+        told_suspended(&mut person.ws, &key.id()).await;
+    }
+    // Someone without its key learns nothing of it, as before.
+    let wrong = RoomKey::random();
+    let mut open = sam.open_request(&wrong, None);
+    if let RoomRequest::Open { room, .. } = &mut open {
+        *room = key.id();
+    }
+    send_room(&mut sam.ws, open).await;
+    room_error(&mut sam.ws, "You do not have access to that conversation.").await;
+    let listed = server_channels(&mut kim.ws).await;
+    let it = listed.iter().find(|c| c.room == key.id()).unwrap();
+    assert!(it.suspended && it.name.is_none());
+
+    // The record names it by its room, which is all the server knows.
+    let audit = server.db.audit_list(0).await.unwrap();
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0].action, "suspended the channel");
+    assert_eq!(audit[0].about, key.id());
+
+    assert_eq!(
+        admin_said(
+            &mut kim.ws,
+            AdminRequest::UnsuspendChannel { room: key.id() }
+        )
+        .await,
+        "That invite-only channel can be opened again."
+    );
+    ana.open(&key).await;
+    sam.open(&key).await;
+}

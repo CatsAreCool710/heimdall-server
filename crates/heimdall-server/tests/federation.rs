@@ -4332,6 +4332,9 @@ async fn let_in(person: &mut Person, key: &RoomKey, hub: Option<&str>) -> Result
         match person.event().await {
             RoomEvent::Opened { .. } => return Ok(()),
             RoomEvent::Restricted { server, .. } => return Err(format!("kept out by {server}")),
+            RoomEvent::ChannelSuspended { server, .. } => {
+                return Err(format!("suspended by {server}"));
+            }
             RoomEvent::Banned { .. } => return Err("banned".into()),
             RoomEvent::Error { message, .. } => return Err(message),
             _ => {}
@@ -4616,4 +4619,110 @@ async fn a_hub_does_not_speak_for_another_servers_staff() {
         }) => assert_eq!((left_conn, left), (conn, public.id())),
         other => panic!("unexpected {other:?}"),
     }
+}
+
+/// Waits to be told the channel in `room` is suspended by `server`'s
+/// staff.
+async fn told_suspended(person: &mut Person, room: &str, server: &str) {
+    let out = person
+        .find(|e| match e {
+            RoomEvent::ChannelSuspended { room, server } => Some((room, server)),
+            _ => None,
+        })
+        .await;
+    assert_eq!(out, (room.to_string(), server.to_string()));
+}
+
+#[tokio::test]
+async fn a_suspended_channel_opens_for_nobody_on_any_server() {
+    use heimdall_proto::AdminRequest;
+    use heimdall_proto::moderation::{Admin, Level, NextRoster};
+    let all = servers(&[ORG, NET], |_, _| {}).await;
+    let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
+    let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
+    all[0].db.set_moderator("Ana", true).await.unwrap();
+    let mut staff = Person::login(&all[0], "Ana", "staff-device").await;
+
+    // An invite-only channel: its server knows it by its room alone.
+    let key = RoomKey::random();
+    let room = key.id();
+    let roster = kim_secret.sign_roster(&NextRoster::first(&room).roster(vec![Admin {
+        address: kim.address.clone(),
+        key: kim_secret.identity_key(),
+        level: Level::Owner,
+    }]));
+    kim.ask(RoomRequest::PrivateChannelCreate {
+        room: room.clone(),
+        roster,
+        rules: None,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::PrivateChannel { .. }).then_some(()))
+        .await;
+    kim.open(&key, None).await;
+    kim.ask(RoomRequest::Create {
+        room: room.clone(),
+        group_info: b"info 0".to_vec(),
+        closable: false,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
+        .await;
+    sam.open(&key, Some(ORG)).await;
+    // A conversation the same server hosts, which is not a channel.
+    let talk = RoomKey::random();
+    start_room(&mut kim, &talk).await;
+    sam.open(&talk, Some(ORG)).await;
+
+    // The staff of the server that hosts it suspend it. Its owner and
+    // the member on another server are put out, and told whose staff
+    // did it.
+    let suspend = || AdminRequest::SuspendChannel {
+        room: room.clone(),
+        reason: String::new(),
+    };
+    let lift = || AdminRequest::UnsuspendChannel { room: room.clone() };
+    assert_eq!(
+        staff_asks(&mut staff, suspend()).await,
+        "That invite-only channel is suspended. Nobody can open it until you lift the suspension. Nothing in it is deleted."
+    );
+    told_suspended(&mut kim, &room, ORG).await;
+    told_suspended(&mut sam, &room, ORG).await;
+    // It opens for nobody, from its own server or over a link.
+    let suspended = Err(format!("suspended by {ORG}"));
+    assert_eq!(let_in(&mut kim, &key, None).await, suspended);
+    assert_eq!(let_in(&mut sam, &key, Some(ORG)).await, suspended);
+    // The staff of the member's server cannot lift it: the channel is
+    // not theirs.
+    all[1].db.set_moderator("Kim", true).await.unwrap();
+    let mut net_staff = Person::login(&all[1], "Kim", "staff-device").await;
+    assert_eq!(
+        staff_asks(&mut net_staff, lift()).await,
+        "That channel no longer exists."
+    );
+    assert_eq!(let_in(&mut sam, &key, Some(ORG)).await, suspended);
+    // The conversation the same server hosts goes on.
+    kim.say(&talk, b"two", b"t2").await;
+    assert_eq!(sam.hears().await.1, b"two");
+
+    // Lifted: it opens again on both servers, and goes on as it was.
+    assert_eq!(
+        staff_asks(&mut staff, lift()).await,
+        "That invite-only channel can be opened again."
+    );
+    assert_eq!(let_in(&mut kim, &key, None).await, Ok(()));
+    assert_eq!(let_in(&mut sam, &key, Some(ORG)).await, Ok(()));
+    kim.say(&key, b"three", b"t3").await;
+    assert_eq!(sam.hears().await.1, b"three");
+
+    // From the command line, which writes to the database alone: the
+    // running server puts everyone out at its next check.
+    let by = heimdall_server::actions::By::operator(ORG);
+    let done = heimdall_server::actions::suspend_channel(&all[0].db, by, &room, "Spam.")
+        .await
+        .unwrap();
+    assert!(done.is_ok(), "{done:?}");
+    told_suspended(&mut kim, &room, ORG).await;
+    told_suspended(&mut sam, &room, ORG).await;
+    assert_eq!(let_in(&mut sam, &key, Some(ORG)).await, suspended);
 }

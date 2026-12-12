@@ -635,6 +635,35 @@ impl Rooms {
         }
     }
 
+    /// The staff of `server`, this one, suspended the channel in `room`:
+    /// everyone who has it open is told, and it is closed for them. What
+    /// the room keeps stays, for when the suspension is lifted.
+    pub fn suspended(&mut self, room: &str, server: &str) {
+        let Some(live) = self.rooms.get(room) else {
+            return;
+        };
+        let conns: Vec<RoomConnId> = live.subs.values().copied().collect();
+        self.broadcast(
+            room,
+            None,
+            &RoomEvent::ChannelSuspended {
+                room: room.to_string(),
+                server: server.to_string(),
+            },
+        );
+        // Everyone goes at once; nobody needs to hear who left.
+        self.rooms.remove(room);
+        for conn in conns {
+            if let Some(c) = self.conns.get_mut(&conn) {
+                c.rooms.remove(room);
+                c.keys.remove(room);
+                if c.talk.as_ref().is_some_and(|(r, _, _)| r == room) {
+                    c.talk = None;
+                }
+            }
+        }
+    }
+
     /// The auth key `conn` opened the room with.
     pub fn pending_key(&self, conn: RoomConnId, room: &str) -> Option<Vec<u8>> {
         self.conns.get(&conn)?.keys.get(room).cloned()
@@ -1959,6 +1988,14 @@ async fn handle_inner(
             // between checking them and opening.
             let _writing = state.room_locks.lock(&room).await;
             let found = db.channel_by_room(&room).await?;
+            // A channel the staff suspended opens for nobody, of this
+            // server or another, whatever its rules say.
+            if found.is_some() && db.channel_suspended(&room).await? {
+                return Ok(send(RoomEvent::ChannelSuspended {
+                    room,
+                    server: state.config.domain.clone(),
+                }));
+            }
             if let Some((_, channel)) = &found {
                 let account = state.rooms.lock().account(conn);
                 let rules = channel.as_ref().and_then(|c| server_rules(c, &room));

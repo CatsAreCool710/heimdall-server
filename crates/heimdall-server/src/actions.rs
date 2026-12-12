@@ -32,6 +32,8 @@ pub mod did {
     pub const UNSUSPENDED: &str = "lifted the suspension of";
     pub const RESTRICTED: &str = "closed public channels to";
     pub const UNRESTRICTED: &str = "opened public channels to";
+    pub const CHANNEL_SUSPENDED: &str = "suspended the channel";
+    pub const CHANNEL_UNSUSPENDED: &str = "lifted the suspension of the channel";
     pub const DISABLED: &str = "disabled";
     pub const ENABLED: &str = "enabled";
 }
@@ -366,13 +368,71 @@ pub async fn unrestrict(db: &Db, by: By<'_>, name: &str) -> anyhow::Result<Resul
     Ok(Ok(said))
 }
 
+/// How a channel is named to the staff and in their record: a public
+/// channel by its address, an invite-only one by its room, which is all
+/// the server knows of it. `None` if `room` is no channel's.
+async fn channel_named(
+    db: &Db,
+    room: &str,
+    domain: &str,
+) -> anyhow::Result<Option<(String, String)>> {
+    Ok(db.channel_by_room(room).await?.map(|(name, _)| match name {
+        Some(name) => (name.clone(), format!("{name}@{domain}")),
+        None => ("That invite-only channel".to_string(), room.to_string()),
+    }))
+}
+
+/// Suspends the channel in `room`, public or invite-only: nobody opens
+/// it until [`unsuspend_channel`]. Nothing of it is deleted. A running
+/// server puts out those who have it open ([`enforce`]).
+pub async fn suspend_channel(
+    db: &Db,
+    by: By<'_>,
+    room: &str,
+    reason: &str,
+) -> anyhow::Result<Result<String, String>> {
+    let reason = match written(reason, MAX_REASON_CHARS, "The reason") {
+        Ok(reason) => reason,
+        Err(problem) => return Ok(Err(problem)),
+    };
+    let Some((name, about)) = channel_named(db, room, by.domain).await? else {
+        return Ok(Err("That channel no longer exists.".into()));
+    };
+    if !db.set_channel_suspended(room, true).await? {
+        return Ok(Err(format!("{name} is already suspended.")));
+    }
+    db.audit(&by.name(), did::CHANNEL_SUSPENDED, &about, None, &reason)
+        .await?;
+    Ok(Ok(format!(
+        "{name} is suspended. Nobody can open it until you lift the suspension. Nothing in it is deleted."
+    )))
+}
+
+/// Lifts a channel's suspension.
+pub async fn unsuspend_channel(
+    db: &Db,
+    by: By<'_>,
+    room: &str,
+) -> anyhow::Result<Result<String, String>> {
+    let Some((name, about)) = channel_named(db, room, by.domain).await? else {
+        return Ok(Err("That channel no longer exists.".into()));
+    };
+    if !db.set_channel_suspended(room, false).await? {
+        return Ok(Err(format!("{name} is not suspended.")));
+    }
+    db.audit(&by.name(), did::CHANNEL_UNSUSPENDED, &about, None, "")
+        .await?;
+    Ok(Ok(format!("{name} can be opened again.")))
+}
+
 /// Makes what the database says so for those logged in: ends the
 /// sessions of suspended accounts, puts accounts kept out of public
-/// channels out of those they have open, and gives waiting warnings to
-/// the accounts that are logged in.
+/// channels out of those they have open, empties suspended channels,
+/// and gives waiting warnings to the accounts that are logged in.
 pub(crate) async fn enforce(state: &AppState) -> anyhow::Result<()> {
     end_suspended(state).await?;
     put_out_restricted(state).await?;
+    empty_suspended(state).await?;
     tell_warnings(state).await;
     Ok(())
 }
@@ -436,6 +496,20 @@ async fn put_out_restricted(state: &AppState) -> anyhow::Result<()> {
         && !local.is_empty()
     {
         crate::federation::put_out_restricted(state, federation, &local).await?;
+    }
+    Ok(())
+}
+
+/// Puts everyone out of the channels that are suspended, people of
+/// other servers included, telling each whose staff did it.
+pub(crate) async fn empty_suspended(state: &AppState) -> anyhow::Result<()> {
+    let suspended = state.db.suspended_rooms().await?;
+    if suspended.is_empty() {
+        return Ok(());
+    }
+    let mut rooms = state.rooms.lock();
+    for room in &suspended {
+        rooms.suspended(room, &state.config.domain);
     }
     Ok(())
 }

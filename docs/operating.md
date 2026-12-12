@@ -48,6 +48,8 @@ the server's own user, `sudo -u heimdall heimdall-server ...`; see
 - `channel list`, `channel delete NAME`, `channel reset NAME`,
   `channel reset-room ROOM` and `channel purge NAME`: see
   [channels and rooms](#channels-and-rooms).
+- `channel suspend NAME` and `channel unsuspend NAME`: see
+  [suspending a channel](#suspending-a-channel).
 - `channel servers NAME`, `channel allow-server NAME DOMAIN`,
   `channel remove-server NAME DOMAIN` and `channel any-server NAME`:
   see [which servers a channel takes people from](#which-servers-a-channel-takes-people-from).
@@ -513,6 +515,12 @@ name on the server, only a room id.
 
 - `channel list`: lists the public channels' names, then "N invite-only,
   not listed." With none, "No channels yet."
+- `channel list --rooms`: lists every channel on one line each, with its
+  room id, its owners, how many members it has and, if it is suspended,
+  "suspended". A public channel starts with its name, such as "General:
+  room ROOM, owned by kim@example.org, 12 members". An invite-only
+  channel starts with "Invite-only: room ROOM". Members are the accounts
+  that opened the channel in the last 30 days.
 - `channel delete NAME`: takes a public channel out of the directory,
   deletes its conversation, stored history and members, and forgets the
   rooms it moved away from. Those in it are removed from the conversation;
@@ -531,6 +539,52 @@ name on the server, only a room id.
 `channel delete` needs a name, so it cannot delete an invite-only
 channel; the server's moderators can, from the apps. `channel reset-room`
 and `room purge` work on one by room id.
+
+### Suspending a channel
+
+Suspending a channel closes it for everyone until you lift the
+suspension. Use it when a channel itself is the problem and you want
+time to look into it without deleting anything.
+
+- `channel suspend NAME [--reason TEXT]` suspends the channel: "General
+  is suspended. Nobody can open it until you lift the suspension.
+  Nothing in it is deleted. A running server puts out those who have it
+  open within 30 seconds." `--reason` is for the record of what the
+  staff did, at most 500 characters. Nobody in the channel is shown it.
+- `channel unsuspend NAME` lifts it: "General can be opened again."
+
+`NAME` is a public channel's name, or an invite-only channel's room id.
+The server knows an invite-only channel only by its room id.
+`channel list --rooms` shows the room ids, and a report about an
+invite-only channel names its room id too. For an invite-only channel
+the answers start with "That invite-only channel" in place of a name.
+
+While a channel is suspended:
+
+- The server opens it for nobody: not its members, not its owners and
+  not your staff. This is the same for public and invite-only channels.
+- Everyone who has it open is put out and told "An admin of example.org
+  suspended General. Nobody can open it until the suspension is lifted.
+  It stays in your channels, with its history.", with your server's
+  domain. Their apps open it again the next time they connect after you
+  lift the suspension.
+- With [federation](#federation) on, people on other servers are put
+  out and refused in the same way, and their apps name your server.
+- Nothing is deleted. The stored history, the members, the rules and
+  the channel's encryption stay as they are, and a public channel keeps
+  its name. When you lift the suspension the channel goes on as it was.
+- The channel stays in the directory and in people's channel lists.
+
+Suspending and lifting are written to the record of what the staff did
+(`audit list`), with the reason. A public channel is recorded by its
+address, such as `General@example.org`, and an invite-only channel by
+its room id.
+
+Your server's Moderators, Admins and Owners can suspend a channel from
+the apps too, in the staff's list of channels.
+
+Suspending a channel does not let anyone read it. The server cannot
+read what is said in a channel, suspended or not.
 
 ### Which servers a channel takes people from
 

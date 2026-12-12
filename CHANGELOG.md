@@ -21,6 +21,7 @@ What changed in each release of the Heimdall server. Each version starts with Br
 
 ### Added
 
+- Suspending a channel: `heimdall-server channel suspend NAME` closes a channel for everyone until `channel unsuspend NAME` lifts that. The server opens it for nobody, puts out those who have it open and tells them whose staff did it, and deletes nothing. It works for public channels by name and for invite-only channels by room id, which the new `channel list --rooms` shows, and the server's Moderators, Admins and Owners can do it from the apps. With federation on, people on other servers are put out and refused in the same way. Both steps are written to the record of what the staff did.
 - Accounts with closed, by-approval or open sign-ups, server invites, OPAQUE password logins with optional two-step verification, login links, device codes, and a login link for another device asked for from an app.
 - One logged-in connection per device for the account and its conversations, end-to-end encrypted: the server knows who is in which channel, so bans hold, but never what is said.
 - Push-to-talk voice, messages, nudges, replies, reactions and stored history, sealed so only members can read them, with how much is kept set by the server and each channel.

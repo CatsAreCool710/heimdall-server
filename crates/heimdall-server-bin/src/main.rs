@@ -9,6 +9,7 @@ use clap::{Parser, Subcommand};
 use heimdall_proto::SignupMode;
 use heimdall_server::config::{self, FileConfig};
 use heimdall_server::db::{AuthError, Db, NewAccount};
+use heimdall_server::report_words::{count, plain};
 use heimdall_server::{BUILD_INFO, VERSION, WebPages, crash, history, logging, serve_until};
 use secrecy::{ExposeSecret, SecretString};
 
@@ -339,7 +340,25 @@ enum UserCommand {
 #[derive(Subcommand)]
 enum ChannelCommand {
     /// List channel names, and count invite-only channels, which have none.
-    List,
+    List {
+        /// Show each channel with its room id, its owners, how many
+        /// members it has and whether it is suspended. Invite-only
+        /// channels are shown too, by room id.
+        #[arg(long)]
+        rooms: bool,
+    },
+    /// Suspend a channel: nobody can open it until you lift that, and
+    /// those in it are put out. Nothing in it is deleted. NAME is a
+    /// public channel's name, or an invite-only channel's room id.
+    Suspend {
+        name: String,
+        /// Why, for the record of what the staff did. At most 500
+        /// characters.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Lift a channel's suspension.
+    Unsuspend { name: String },
     /// Take a channel out of the directory, and delete its conversation
     /// and stored history. Those in it are removed from the conversation;
     /// a channel created later with the name starts a new one.
@@ -1320,7 +1339,50 @@ async fn user_command(cmd: UserCommand, db: &Db, domain: &str) -> anyhow::Result
 
 async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::Result<()> {
     match cmd {
-        ChannelCommand::List => {
+        ChannelCommand::List { rooms: true } => {
+            let channels = db.server_channels(|_| 0).await?;
+            if channels.is_empty() {
+                println!("No channels yet.");
+            }
+            for channel in channels {
+                let mut line = match &channel.name {
+                    Some(name) => format!("{name}: room {}", channel.room),
+                    None => format!("Invite-only: room {}", channel.room),
+                };
+                if !channel.owners.is_empty() {
+                    line.push_str(&format!(", owned by {}", channel.owners.join(" and ")));
+                }
+                let members = usize::try_from(channel.members).unwrap_or(usize::MAX);
+                line.push_str(&format!(", {}", count(members, "member", "members")));
+                if channel.suspended {
+                    line.push_str(", suspended");
+                }
+                // The owners' addresses are what their apps wrote.
+                println!("{}", plain(&line));
+            }
+        }
+        ChannelCommand::Suspend { name, reason } => {
+            let room = any_channel(db, &name, domain).await?;
+            let by = heimdall_server::actions::By::operator(domain);
+            let done = heimdall_server::actions::suspend_channel(
+                db,
+                by,
+                &room,
+                reason.as_deref().unwrap_or_default(),
+            )
+            .await?
+            .map_err(anyhow::Error::msg)?;
+            println!("{done} A running server puts out those who have it open within 30 seconds.");
+        }
+        ChannelCommand::Unsuspend { name } => {
+            let room = any_channel(db, &name, domain).await?;
+            let by = heimdall_server::actions::By::operator(domain);
+            let done = heimdall_server::actions::unsuspend_channel(db, by, &room)
+                .await?
+                .map_err(anyhow::Error::msg)?;
+            println!("{done}");
+        }
+        ChannelCommand::List { rooms: false } => {
             let channels = db.list_channels().await?;
             let private = db.count_private_channels().await?;
             if channels.is_empty() && private == 0 {
@@ -1462,6 +1524,22 @@ async fn public_channel(db: &Db, name: &str, domain: &str) -> anyhow::Result<(St
             name.trim()
         ),
     }
+}
+
+/// The room of the channel `name` names: a public channel by its name,
+/// or an invite-only one by its room id, which is all the server knows
+/// of it.
+async fn any_channel(db: &Db, name: &str, domain: &str) -> anyhow::Result<String> {
+    let name = name.trim();
+    if db.find_channel(name, domain).await?.is_some() {
+        return Ok(heimdall_proto::channel_room_id(name, domain));
+    }
+    if db.channel_by_room(name).await?.is_some() {
+        return Ok(name.to_string());
+    }
+    anyhow::bail!(
+        "No channel named {name}. For an invite-only channel, give its room id, which `channel list --rooms` shows."
+    )
 }
 
 /// The domain of another server, in lower case.
