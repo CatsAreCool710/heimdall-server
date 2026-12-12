@@ -847,7 +847,9 @@ async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
             if !db.set_admin(&name, true).await? {
                 bail!("No account named {name}.");
             }
-            println!("{name} is an admin. They see the Admin menu after logging in again.");
+            println!(
+                "{name} is an admin. If the server is running, their app offers the admins' tools within 30 seconds."
+            );
         }
         UserCommand::RemoveAdmin { name } => {
             if !db.set_admin(&name, false).await? {
@@ -856,7 +858,7 @@ async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
                 );
             }
             println!(
-                "{name} is no longer an admin. Admin requests stop working at once; an open connection stops hearing about sign-ups within 30 seconds."
+                "{name} is no longer an admin. Admin requests stop working at once; if the server is running, their app stops offering the admins' tools within 30 seconds."
             );
         }
         UserCommand::Disable { name } => {
@@ -933,21 +935,23 @@ async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
                 bail!("No account named {name}.");
             }
             println!(
-                "{name} owns the server, and is an admin. Their app offers the owner's commands within 30 seconds."
+                "{name} owns the server, and is an admin. If the server is running, their app offers the owner's commands within 30 seconds."
             );
         }
         UserCommand::RemoveOwner { name } => {
             if !db.set_owner(&name, false).await? {
                 bail!("No account named {name}.");
             }
-            println!("{name} no longer owns the server, and stays an admin.");
+            println!(
+                "{name} no longer owns the server, and stays an admin. If the server is running, their app stops offering the owner's commands within 30 seconds."
+            );
         }
         UserCommand::MakeModerator { name } => {
             if !db.set_moderator(&name, true).await? {
                 bail!("No account named {name}.");
             }
             println!(
-                "{name} is a moderator. Their app offers the moderators' tools within 30 seconds."
+                "{name} is a moderator. If the server is running, their app offers the moderators' tools within 30 seconds."
             );
         }
         UserCommand::RemoveModerator { name } => {
@@ -955,7 +959,7 @@ async fn user_command(cmd: UserCommand, db: &Db) -> anyhow::Result<()> {
                 bail!("No account named {name}.");
             }
             println!(
-                "{name} is no longer a moderator. If they are an admin or owner, they stay one."
+                "{name} is no longer a moderator. If they are an admin or owner, they stay one; if not, and the server is running, their app stops offering the moderators' tools within 30 seconds."
             );
         }
         UserCommand::List => {

@@ -37,6 +37,7 @@ What changed in each release of the Heimdall server. Each version starts with Br
 
 ### Fixed
 
+- `user make-admin` no longer says the role takes effect after logging in again: like the other role commands, it says a running server gives it to the person's open apps within 30 seconds.
 - A message of the day from `motd_file` is held to the same 2,000 characters as `motd`: a longer one stops the server starting, with "server.motd_file PATH is longer than 2000 characters".
 - Accounts made by a dev build older than migration 14 can log in and be found by `heimdall-server user` again: the server fills in the form their name is compared by each time it opens the database, and logs two such accounts that are now one name.
 - A Heimdall app's login through the browser becomes one of the account's devices and is used up once logged in with, as a login link is, so a first device sets up its keys and stays logged in.

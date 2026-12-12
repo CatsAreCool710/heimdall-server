@@ -282,6 +282,12 @@ Every `heimdall-server user` command:
 
 A command given a name with no account answers "No account named NAME."
 
+A role given or taken with these commands reaches the person's open apps
+within 30 seconds if the server is running, and their next login if not.
+Each command says so; `user make-admin kim`, for example, answers "kim is
+an admin. If the server is running, their app offers the admins' tools
+within 30 seconds."
+
 Web logins are random tokens the server keeps, hashed, in its database,
 not cookies signed with a secret, so there is no cookie secret to change
 after a break-in: `user logout --everyone` ends every web login at once,
