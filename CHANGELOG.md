@@ -7,6 +7,7 @@ What changed in each release of the Heimdall server. Each version starts with Br
 ### Breaking changes
 
 - The server needs apps of the same release. Before version 1.0, the protocol changes between releases while its version on the wire stays 1, so older apps may be refused, or work only in part.
+- A channel's staff on another server sign the deletion of someone's item for that item, by its hash. A server from before this refuses such a deletion from a newer app, and this server refuses one from an older app.
 
 ### Upgrading
 
@@ -55,5 +56,9 @@ What changed in each release of the Heimdall server. Each version starts with Br
 
 ### Fixed
 
-- A Heimdall app's login through the browser becomes one of the account's devices and is used up once logged in with, as a login link is, so a first device sets up its keys and stays logged in.
 - A server that hosts conversations numbers what it sends to other servers from the time it starts, so a database that was put back from a copy, or made anew, no longer sends under numbers the other servers have passed, which they dropped. If its clock was behind too, it numbers what waits anew when another server says it has later numbers.
+- A Heimdall app's login through the browser becomes one of the account's devices and is used up once logged in with, as a login link is, so a first device sets up its keys and stays logged in.
+
+### Security
+
+- A deletion that a channel's staff ask for from another server deletes only the item they signed for. Their own server passes the request on and names the item by number; it could point the deletion at another item of the channel before, and cannot now.

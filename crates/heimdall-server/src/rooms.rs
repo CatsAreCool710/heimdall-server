@@ -2654,8 +2654,26 @@ async fn handle_inner(
                     message: "Too many deletions. Wait a minute.".into(),
                 }));
             }
-            let by_admin = admin
-                .is_some_and(|sig| signer_level(state, by, &room, &by.remove(seq), &sig).is_some());
+            // Staff on another server sign for the item itself, by its
+            // hash: their server names it by number, and is not trusted
+            // to name the one they meant.
+            let by_admin = match admin {
+                None => false,
+                Some(sig) => {
+                    let action = if by.remote {
+                        db.item_sealed(&room, seq).await?.map(|sealed| {
+                            heimdall_proto::keys::remote_remove_action(
+                                &heimdall_proto::keys::item_hash(&sealed),
+                            )
+                        })
+                    } else {
+                        Some(format!("remove {seq}"))
+                    };
+                    action.is_some_and(|action| {
+                        signer_level(state, by, &room, &action, &sig).is_some()
+                    })
+                }
+            };
             let proves = |owner: &Option<Vec<u8>>| {
                 use sha2::Digest;
                 match (owner, &token) {
@@ -3095,17 +3113,6 @@ impl Signer<'_> {
             && heimdall_proto::same_address(&admin.address, &account)
             && keys::verify(&admin.key, &message, signed)
             && federation.fresh_proof(signature, at)
-    }
-
-    /// The action that deletes the stored item `seq`. A device on
-    /// another server does not know this server's number for it: its
-    /// own server names the item.
-    fn remove(self, seq: u64) -> String {
-        if self.remote {
-            "remove".into()
-        } else {
-            format!("remove {seq}")
-        }
     }
 }
 

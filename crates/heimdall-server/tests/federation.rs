@@ -2318,27 +2318,51 @@ async fn a_channels_staff_act_from_another_server() {
     kim.find(|e| matches!(e, RoomEvent::Nudged { .. }).then_some(()))
         .await;
 
-    // Staff delete what someone else wrote, on every server.
+    // Staff delete what someone else wrote, on every server. What they
+    // sign names the item by its hash, as every server keeps it.
     ana.say(&key, b"rude", b"ana token").await;
     let (kim_seq, _) = kim.hears().await;
     let (sam_seq, _) = sam.hears().await;
     let (ana_seq, _) = ana.hears().await;
+    ana.say(&key, b"kind", b"another token").await;
+    let (kim_kind, _) = kim.hears().await;
+    let (sam_kind, _) = sam.hears().await;
+    ana.hears().await;
     let remove = |seq: u64, admin: Vec<u8>| RoomRequest::Remove {
         room: room.clone(),
         seq,
         admin: Some(admin),
         token: None,
     };
+    let removes = |sealed: &[u8]| {
+        heimdall_proto::keys::remote_remove_action(&heimdall_proto::keys::item_hash(sealed))
+    };
     // Not with a signature of someone who is not staff.
     sam.ask(remove(
         sam_seq,
-        staff_signs(&sam, &ana_secret, &room, ORG, unix_now(), "remove"),
+        staff_signs(&sam, &ana_secret, &room, ORG, unix_now(), &removes(b"rude")),
     ))
     .await;
     refused(&mut sam).await;
+    // Not signed for no item in particular, as it was once.
     sam.ask(remove(
         sam_seq,
         staff_signs(&sam, &sam_secret, &room, ORG, unix_now(), "remove"),
+    ))
+    .await;
+    refused(&mut sam).await;
+    // And what is signed for one item deletes no other: a server that
+    // passes a deletion on cannot point it somewhere else.
+    sam.ask(remove(
+        sam_kind,
+        staff_signs(&sam, &sam_secret, &room, ORG, unix_now(), &removes(b"rude")),
+    ))
+    .await;
+    refused(&mut sam).await;
+    assert_eq!(kim.history(&key).await.len(), 2);
+    sam.ask(remove(
+        sam_seq,
+        staff_signs(&sam, &sam_secret, &room, ORG, unix_now(), &removes(b"rude")),
     ))
     .await;
     let removed = |e: RoomEvent| match e {
@@ -2348,8 +2372,12 @@ async fn a_channels_staff_act_from_another_server() {
     assert_eq!(kim.find(removed).await, kim_seq);
     assert_eq!(sam.find(removed).await, sam_seq);
     assert_eq!(ana.find(removed).await, ana_seq);
-    assert!(sam.history(&key).await.is_empty());
-    assert!(ana.history(&key).await.is_empty());
+    let left = |history: Vec<(u64, Vec<u8>)>| -> Vec<Vec<u8>> {
+        history.into_iter().map(|(_, data)| data).collect()
+    };
+    assert_eq!(left(sam.history(&key).await), [b"kind".to_vec()]);
+    assert_eq!(left(ana.history(&key).await), [b"kind".to_vec()]);
+    assert_eq!(kim.history(&key).await, [(kim_kind, b"kind".to_vec())]);
 
     // Kicked from another server, she can come back.
     sam.ask(RoomRequest::Kick {
@@ -2417,7 +2445,7 @@ async fn a_channels_staff_act_from_another_server() {
 
     // An owner on another server moves the channel to a new key. What
     // each server kept of the old room goes.
-    assert_eq!(all[1].db.hub_items(&room, ORG).await.unwrap(), 1);
+    assert_eq!(all[1].db.hub_items(&room, ORG).await.unwrap(), 2);
     let new_key = RoomKey::random();
     let new_room = new_key.id();
     let moving = |signature: Vec<u8>| {

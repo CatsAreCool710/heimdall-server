@@ -384,6 +384,18 @@ impl Db {
         )
     }
 
+    /// A stored item as it is kept, if it is there: a message's sealed
+    /// data, or a voice message's sealed talk note.
+    pub async fn item_sealed(&self, room: &str, seq: u64) -> anyhow::Result<Option<Vec<u8>>> {
+        Ok(
+            sqlx::query_scalar("SELECT data FROM room_items WHERE room = ? AND seq = ?")
+                .bind(room)
+                .bind(seq as i64)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
     /// Deletes one stored item. False if it was not there.
     pub async fn remove_item(&self, room: &str, seq: u64) -> anyhow::Result<bool> {
         let done = sqlx::query("DELETE FROM room_items WHERE room = ? AND seq = ?")
