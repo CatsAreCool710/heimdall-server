@@ -1,8 +1,18 @@
 # Changelog
 
-What changed in each release of the Heimdall server. Each version's changes are grouped as Added, Changed, Removed, Fixed and Security, in the style of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), one line each; the [documentation](docs/index.md) has the details. Dev builds also list their own commits. Versions follow [Semantic Versioning](https://semver.org).
+What changed in each release of the Heimdall server. Each version starts with Breaking changes, what stops working with older apps or servers, and Upgrading, what to do when moving to it, when it has any. Its changes are then grouped as Added, Changed, Removed, Fixed and Security, in the style of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), one line each; the [documentation](docs/index.md) has the details. Dev builds also list their own commits. Versions follow [Semantic Versioning](https://semver.org).
 
 ## [0.1.0] Unreleased
+
+### Breaking changes
+
+- The server needs apps of the same release. Before version 1.0, the protocol changes between releases while its version on the wire stays 1, so older apps may be refused, or work only in part.
+
+### Upgrading
+
+- From a dev build: the server updates its database when it starts, after copying it beside itself (`backup_before_migrate` in `[database]`, on by default). Stop the server before restoring a copy.
+- The `[channels]` section is new; every setting in it has a default, so a configuration without it keeps working.
+- Update the server first, then the apps.
 
 ### Added
 
