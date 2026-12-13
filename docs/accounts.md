@@ -31,7 +31,7 @@ again."
   kept as typed and compared without regard to case, so `Kim` and `kim`
   are one account. A person's address is their name, `@`, and the
   server's domain: `kim@example.org`. The name Echo is kept for the apps'
-  test contact.
+  test contact, and so is a name that reads as Echo, such as `Ech0`.
 - A new account gets no name that looks like the name of an account on
   this server: `Kirn` beside `Kim`, a Cyrillic letter for a Latin one,
   a capital I for a small l. The apps, the sign-up page and
@@ -380,8 +380,10 @@ reporter.
 A report names its reporter, so a member of the staff is never shown a
 report about their own account. It is not in the list in their apps or
 on their `/admin/reports` page, and the report's own page and its
-recordings are answered "No such report" for them. The command line
-shows every report.
+recordings are answered "No such report" for them. They are not sent
+"A new report is waiting." when it is made, and their own account page
+leaves out what the staff did with it. The command line shows every
+report.
 
 - Nobody resolves, deletes or passes on a report about their own
   account. The apps say "That report is about your own account. Someone
