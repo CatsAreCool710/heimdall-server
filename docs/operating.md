@@ -800,6 +800,30 @@ member for that long, counted from joining. Your server keeps the end
 with the membership and tells the channel's members who is a guest
 until when.
 
+- A guest's app signs for the pass with the account's own key: that
+  this account joins this channel as a guest, for the time the invite
+  link says, with this ticket. Your server lets a guest in only with
+  that signature. It checks it against the key the account publishes,
+  which for an account of another server it asks that server for. It
+  refuses a signature that is for another account, another ticket or
+  another length than the pass has, or that was made more than 5
+  minutes from your server's clock. The person's app then says "This
+  invite link did not check out", and no use of the link is counted. A
+  server clock that is more than 5 minutes off refuses every guest.
+- Your server keeps what the guest signed with the membership, and
+  hands it to the channel's members with the list of guests and again
+  when the pass ends. Their apps take the guest out of the channel's
+  encrypted group only on that signature. Your server's word alone
+  takes nobody out of a group.
+- A member of the channel's staff signs each invite link they make,
+  over all of it: how long it lasts, how many it lets in, whether it is
+  a guest pass and for how long, whether it is listen-only, and its
+  label. Your server takes a link from someone on the channel's staff
+  only with that signature, and refuses one whose signature does not
+  fit: "That invite link is not the one a member of the channel's
+  staff signed." A server between that person's app and yours can
+  therefore not change the link.
+
 - Your server looks for passes that are over every 2 seconds. It puts
   the guest's connections out, forgets the membership, and tells the
   channel's members. The account opens the channel again only with a
@@ -817,9 +841,13 @@ until when.
   every 5 minutes. One of their apps moves the channel. Your server
   cannot: it has no key. Until one of them is connected, the channel
   keeps its key.
-- An admin or owner of the channel can make a guest a member whose time
-  does not end. Someone on the channel's staff is never put out as a
-  guest.
+- An Admin or Owner of the channel can make a guest a member whose time
+  does not end. Your server then forgets what the guest signed, and the
+  channel's signed rules say that the guest was kept. Someone on the
+  channel's staff is never put out as a guest.
+- Your server ends passes by its clock. After the clock jumps by more
+  than an hour, or reads a time before 2026, it ends no pass for a day,
+  as it deletes nothing else by time then.
 - A guest makes no invite links: one would let the guest back in for
   good when the pass ends. Your server refuses with "You are a guest of
   this channel. Guests cannot invite people to it."
@@ -831,7 +859,12 @@ until when.
   about one is written to the log or the audit record.
 
 Migration 0039 adds `join_tickets.guest`, `channel_members.guest_until`
-and the table `guest_key_moves`.
+and the table `guest_key_moves`. Migration 0042 adds
+`channel_members.guest_accept`, what a guest signed. A guest who joined
+before migration 0042 has none: your server puts that guest out when
+the pass ends and lets the account in no more, and the members' apps
+leave that guest in the encrypted group. To take such a guest out of
+the group, one of the channel's staff kicks or bans the account.
 
 ### Listeners
 
@@ -840,8 +873,15 @@ talk, write or react. A channel's admins and owners list its Listeners
 in the channel's signed rules, which your server keeps and checks as it
 does bans. A join ticket can also be listen-only: whoever joins with it
 is a Listener from the first moment, and your server keeps that with
-the membership until the rules list the account or an admin or owner
+the membership until the rules list the account or an Admin or Owner
 of the channel clears it.
+
+The rules give each Listener the time it was listed. The members' apps
+drop what a Listener in the rules sends, and drop a stored message or
+voice message from one if the time sealed inside it is not before that
+time. They show who joined with a listen-only ticket, and drop nothing
+on your server's word for that: only your server holds such an account
+to listening, until an Admin or Owner lists it in the rules.
 
 - Your server refuses a Listener the floor, messages and nudges. The
   person's app is told, and says so.

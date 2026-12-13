@@ -166,7 +166,9 @@ pub(crate) async fn pair(
             return Err(refuse(match why {
                 TicketRefusal::Expired => refusal::PAIR_EXPIRED,
                 TicketRefusal::UsedUp => refusal::PAIR_USED,
-                TicketRefusal::Unknown | TicketRefusal::Needed => refusal::PAIR_UNKNOWN,
+                TicketRefusal::Unknown | TicketRefusal::Needed | TicketRefusal::Terms => {
+                    refusal::PAIR_UNKNOWN
+                }
             }));
         }
     };

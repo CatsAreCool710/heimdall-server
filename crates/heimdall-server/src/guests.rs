@@ -36,6 +36,12 @@ pub(crate) async fn sweeper(state: AppState) {
 /// and is then written down again by that open as a member whose time
 /// does not end.
 async fn end_over(state: &AppState) -> anyhow::Result<()> {
+    // A membership that ends is deleted by the time on the wall clock,
+    // as history is. A clock that jumped ahead would end every pass at
+    // once, for good: it waits as every delete by time does.
+    if !crate::clock::may_delete_by_time() {
+        return Ok(());
+    }
     let over = state
         .db
         .guests(None, Some(history::now()), &state.config.domain)
@@ -122,6 +128,8 @@ pub(crate) async fn end_guests(state: &AppState, room: Option<&str>) -> anyhow::
     }
     let mut out = false;
     let mut ended: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // What each of them signed to join, for the members' devices.
+    let mut accepted: BTreeMap<String, Vec<heimdall_proto::GuestAccept>> = BTreeMap::new();
     let mut unwatch = Vec::new();
     for guest in over {
         let staff = state
@@ -148,6 +156,9 @@ pub(crate) async fn end_guests(state: &AppState, room: Option<&str>) -> anyhow::
             },
         );
         unwatch.extend(watches.into_iter().map(|w| (guest.room.clone(), w)));
+        if let Some(accept) = guest.accept {
+            accepted.entry(guest.room.clone()).or_default().push(accept);
+        }
         ended.entry(guest.room).or_default().push(guest.address);
     }
     for (room, who) in ended {
@@ -158,6 +169,7 @@ pub(crate) async fn end_guests(state: &AppState, room: Option<&str>) -> anyhow::
             rooms.broadcast_all(
                 &room,
                 &RoomEvent::GuestsEnded {
+                    accepted: accepted.remove(&room).unwrap_or_default(),
                     room: room.clone(),
                     who,
                 },

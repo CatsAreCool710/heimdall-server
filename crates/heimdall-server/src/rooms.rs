@@ -2482,6 +2482,7 @@ async fn handle_inner(
             proof,
             watch,
             ticket,
+            accept,
         } => {
             // Push watches stay with a device's own server.
             let watch = watch.filter(|_| !who.remote);
@@ -2539,6 +2540,13 @@ async fn handle_inner(
                 });
                 return Ok(());
             }
+            // The key a guest's signature for its pass is checked
+            // against: the one the account publishes. Looked up before
+            // the room is held, since another server may be asked.
+            let guest_key = match &accept {
+                Some(_) => published_key(state, conn, user_id).await?,
+                None => None,
+            };
             // Held until the room is open, so new rules cannot slip in
             // between checking them and opening.
             let _writing = state.room_locks.lock(&room).await;
@@ -2691,9 +2699,30 @@ async fn handle_inner(
                 if private && !db.is_member(&room, user_id).await? {
                     let account = state.rooms.lock().account(conn);
                     if !on_staff(&found, &account) {
+                        // A guest pass is taken only with the guest's
+                        // own signature for it, and a signature only
+                        // with a guest pass: the device signs what the
+                        // link says, and a link that says other than
+                        // the ticket was changed on the way.
+                        let now = u64::try_from(history::now()).unwrap_or(0);
                         let pass = match &ticket {
                             None => Err(heimdall_proto::TicketRefusal::Needed),
-                            Some(ticket) => db.use_ticket(&room, ticket, &account).await?,
+                            Some(ticket) => {
+                                let hash = ticket.hash();
+                                let agreed =
+                                    |pass: crate::db::TicketPass| match (&accept, pass.guest) {
+                                        (None, None) => true,
+                                        (Some(accept), Some(seconds)) => guest_signed(
+                                            accept,
+                                            guest_key.as_deref(),
+                                            (&room, &account),
+                                            (&hash, seconds),
+                                            now,
+                                        ),
+                                        _ => false,
+                                    };
+                                db.use_ticket(&room, ticket, &account, &agreed).await?
+                            }
                         };
                         let pass = match pass {
                             Ok(pass) => pass,
@@ -2708,8 +2737,13 @@ async fn handle_inner(
                         // this connection: the use is taken.
                         db.note_member(&room, user_id).await?;
                         if let Some(seconds) = pass.guest {
-                            db.set_guest(&room, user_id, history::now() + i64::from(seconds))
-                                .await?;
+                            db.set_guest(
+                                &room,
+                                user_id,
+                                history::now() + i64::from(seconds),
+                                accept.as_ref(),
+                            )
+                            .await?;
                             new_pass = true;
                         }
                         if pass.listener {
@@ -2852,22 +2886,47 @@ async fn handle_inner(
             let Some(rules) = ticket_rules(state, conn, &room).await? else {
                 return Ok(send(err(TICKETS_NOT_HERE)));
             };
-            // Any member, unless the channel keeps it to its staff.
-            let action = heimdall_proto::ticket_create_action(&hash);
+            let terms = heimdall_proto::TicketTerms {
+                label,
+                expires_in,
+                uses,
+                guest,
+                listener,
+            };
+            let terms = match terms.checked() {
+                Ok(terms) if hash.len() == 32 => terms,
+                Ok(_) => return Ok(send(err("That invite link cannot be made."))),
+                Err(why) => return Ok(send(err(&why.to_string()))),
+            };
+            // The staff sign the hash and every term. A ticket from one
+            // of them counts only with that signature, so a server that
+            // passes the request on changes nothing of it and makes
+            // none in a staff member's name; and a signature that does
+            // not fit what came is refused, not left out.
+            let action = heimdall_proto::ticket_create_action(&hash, &terms);
             let by_staff = signature
-                .is_some_and(|sig| signer_level(state, by, &room, &action, &sig).is_some());
+                .as_ref()
+                .is_some_and(|sig| signer_level(state, by, &room, &action, sig).is_some());
+            let on_staff = state.rooms.lock().level_of(&room, conn).is_some();
+            if (on_staff || signature.is_some()) && !by_staff {
+                return Ok(send(err(
+                    "That invite link is not the one a member of the channel's staff signed.",
+                )));
+            }
+            // Any member, unless the channel keeps it to its staff.
             if rules.no_member_invites && !by_staff {
                 return Ok(send(err(
                     "Only this channel's staff can invite people to it.",
                 )));
             }
-            let Some((label, expires_at)) = crate::db::ticket_terms(&hash, label, expires_in, uses)
-            else {
-                return Ok(send(err("That invite link cannot be made.")));
-            };
-            if guest.is_some_and(|s| s == 0 || s > heimdall_proto::MOST_GUEST_SECONDS) {
-                return Ok(send(err("A guest pass lasts 30 days at most.")));
-            }
+            let heimdall_proto::TicketTerms {
+                label,
+                expires_in,
+                uses,
+                guest,
+                listener,
+            } = terms;
+            let expires_at = crate::db::ends_at(expires_in);
             // A pass gives no more than its holder has. A guest's own
             // link would outlast the guest: it would let them back in
             // when their time ends, for good. A Listener's would let in
@@ -4337,7 +4396,7 @@ fn rule_listeners(room: &str, channel: &Option<ChannelState>) -> Vec<String> {
     channel
         .as_ref()
         .and_then(|c| server_rules(c, room))
-        .map(|p| p.listeners)
+        .map(|p| p.listeners.into_iter().map(|l| l.address).collect())
         .unwrap_or_default()
 }
 
@@ -4345,6 +4404,50 @@ fn rule_listeners(room: &str, channel: &Option<ChannelState>) -> Vec<String> {
 fn effective_limit(state: &AppState, limit: Option<Duration>) -> u32 {
     let max = state.max_talk();
     limit.map_or(max, |l| l.min(max)).as_secs() as u32
+}
+
+/// The identity key that the account of connection `conn` publishes:
+/// from this server's own directory, or for an account of another
+/// server from that server, as any lookup. None if it publishes none or
+/// cannot be asked now.
+async fn published_key(
+    state: &AppState,
+    conn: RoomConnId,
+    user_id: i64,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    if user_id > 0 {
+        return Ok(state.db.identity(user_id).await?.map(|i| i.identity_key));
+    }
+    let account = state.rooms.lock().account(conn);
+    let (name, Some(domain)) = heimdall_proto::split_address(&account) else {
+        return Ok(None);
+    };
+    let Some(federation) = &state.federation else {
+        return Ok(None);
+    };
+    Ok(federation
+        .lookup(name, domain)
+        .await
+        .ok()
+        .and_then(|entry| entry.identity)
+        .map(|i| i.identity_key))
+}
+
+/// Whether `accept` is the signature of the account at `account` for a
+/// guest pass to `room`: for the ticket of hash `hash` and its
+/// `seconds`, signed just now by the key the account publishes.
+fn guest_signed(
+    accept: &heimdall_proto::GuestAccept,
+    key: Option<&[u8]>,
+    (room, account): (&str, &str),
+    (hash, seconds): (&[u8], u32),
+    now: u64,
+) -> bool {
+    heimdall_proto::same_address(&accept.address, account)
+        && accept.ticket == hash
+        && accept.seconds == seconds
+        && accept.at.abs_diff(now) <= heimdall_proto::GUEST_ACCEPT_SKEW
+        && key.is_some_and(|key| accept.holds(room, key))
 }
 
 /// The level of the one of the channel's staff whose identity key made

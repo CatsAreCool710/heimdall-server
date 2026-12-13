@@ -399,6 +399,7 @@ pub(crate) async fn route(
             proof,
             watch,
             ticket,
+            accept,
         } if !hub.eq_ignore_ascii_case(&state.config.domain) => {
             // An account that is local to this server opens nothing at
             // another. A failed lookup refuses too.
@@ -426,6 +427,7 @@ pub(crate) async fn route(
                 proof,
                 watch,
                 ticket,
+                accept,
             };
             open(state, &federation, conn, challenge, wanted);
             None
@@ -507,6 +509,9 @@ struct Wanted {
     /// The join ticket the device sent, for the hub to check: passed
     /// on with the request and kept nowhere here.
     ticket: Option<heimdall_proto::JoinTicket>,
+    /// What the device signed for a guest pass, for the hub to check
+    /// and keep: passed on as it came.
+    accept: Option<heimdall_proto::GuestAccept>,
 }
 
 /// Opens a room at another server for `conn`, or says why not.
@@ -525,6 +530,7 @@ fn open(
         proof,
         watch,
         ticket,
+        accept,
     } = wanted;
     let send = |event: RoomEvent| state.rooms.lock().send(conn, &event);
     let refuse = |message: &str| {
@@ -584,6 +590,7 @@ fn open(
         proof,
         watch: None,
         ticket,
+        accept,
     };
     let intro = LinkFrame::Conn {
         conn,

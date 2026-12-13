@@ -139,6 +139,43 @@ fn test_ticket(key: &RoomKey) -> heimdall_proto::JoinTicket {
 
 /// What makes [`test_ticket`] let any number of accounts into the
 /// invite-only channel of `key`, sent by one who has it open.
+/// `request`, a `create_ticket`, signed as one of the channel's staff
+/// signs it on the channel's own server: over the ticket's hash and
+/// every one of its terms.
+fn staff_signed(secret: &AccountSecret, challenge: &[u8], request: RoomRequest) -> RoomRequest {
+    let RoomRequest::CreateTicket {
+        room,
+        hash,
+        label,
+        expires_in,
+        uses,
+        guest,
+        listener,
+        ..
+    } = request
+    else {
+        panic!("not a create_ticket");
+    };
+    let terms = heimdall_proto::TicketTerms {
+        label: label.clone(),
+        expires_in,
+        uses,
+        guest,
+        listener,
+    };
+    let action = heimdall_proto::ticket_create_action(&hash, &terms);
+    RoomRequest::CreateTicket {
+        signature: Some(secret.sign_admin_action(challenge, &room, &action)),
+        room,
+        hash,
+        label,
+        expires_in,
+        uses,
+        guest,
+        listener,
+    }
+}
+
 fn let_in_request(key: &RoomKey) -> RoomRequest {
     RoomRequest::CreateTicket {
         room: key.id(),
@@ -446,9 +483,12 @@ impl Person {
     }
 
     /// Makes [`test_ticket`] one that lets people into the invite-only
-    /// channel of `key`, which this person has open.
-    async fn make_ticket(&mut self, key: &RoomKey) {
-        self.ask(let_in_request(key)).await;
+    /// channel of `key`, which this person has open, as someone on the
+    /// channel's staff with the key of `secret`: their ticket counts
+    /// only signed.
+    async fn make_ticket_as(&mut self, key: &RoomKey, secret: &AccountSecret) {
+        let request = staff_signed(secret, &self.challenge, let_in_request(key));
+        self.ask(request).await;
         self.find(|e| matches!(e, RoomEvent::TicketCreated { .. }).then_some(()))
             .await;
     }
@@ -468,6 +508,7 @@ impl Person {
                 proof: key.prove(&self.challenge),
                 watch: None,
                 ticket: Some(test_ticket(key)),
+                accept: None,
             },
             Some(hub) => {
                 let at = unix_now();
@@ -479,6 +520,7 @@ impl Person {
                     proof: key.prove_remote(&self.challenge, hub, &self.address, at),
                     watch: None,
                     ticket: Some(test_ticket(key)),
+                    accept: None,
                 }
             }
         };
@@ -1281,6 +1323,7 @@ async fn a_device_is_told_when_the_hub_cannot_be_asked() {
         proof,
         watch: None,
         ticket: None,
+        accept: None,
     };
     let challenge = sam.challenge.clone();
     let address = sam.address.clone();
@@ -4838,7 +4881,7 @@ async fn a_suspended_channel_opens_for_nobody_on_any_server() {
     kim.find(|e| matches!(e, RoomEvent::PrivateChannel { .. }).then_some(()))
         .await;
     kim.open(&key, None).await;
-    kim.make_ticket(&key).await;
+    kim.make_ticket_as(&key, &kim_secret).await;
     kim.ask(RoomRequest::Create {
         room: room.clone(),
         group_info: b"info 0".to_vec(),
@@ -4940,7 +4983,7 @@ async fn staff_keep_an_account_of_another_server_out_of_one_channel() {
     kim.find(|e| matches!(e, RoomEvent::PrivateChannel { .. }).then_some(()))
         .await;
     kim.open(&key, None).await;
-    kim.make_ticket(&key).await;
+    kim.make_ticket_as(&key, &kim_secret).await;
     kim.ask(RoomRequest::Create {
         room: room.clone(),
         group_info: b"info 0".to_vec(),
@@ -5089,7 +5132,7 @@ async fn a_server_with_nobody_left_in_a_channel_follows_it_no_more() {
     kim.find(|e| matches!(e, RoomEvent::PrivateChannel { .. }).then_some(()))
         .await;
     kim.open(&key, None).await;
-    kim.make_ticket(&key).await;
+    kim.make_ticket_as(&key, &kim_secret).await;
     kim.ask(RoomRequest::Create {
         room: room.clone(),
         group_info: b"info 0".to_vec(),
@@ -5575,6 +5618,7 @@ async fn an_account_of_another_server_uses_none_of_this_servers_channels() {
         person: &mut Person,
         key: &RoomKey,
         roster: heimdall_proto::moderation::SignedRoster,
+        secret: &AccountSecret,
     ) {
         let room = key.id();
         person
@@ -5589,7 +5633,7 @@ async fn an_account_of_another_server_uses_none_of_this_servers_channels() {
             .find(|e| matches!(e, RoomEvent::PrivateChannel { .. }).then_some(()))
             .await;
         person.open(key, None).await;
-        person.make_ticket(key).await;
+        person.make_ticket_as(key, secret).await;
         person
             .ask(RoomRequest::Create {
                 room,
@@ -5604,13 +5648,13 @@ async fn an_account_of_another_server_uses_none_of_this_servers_channels() {
     // Sam's channel on his own server, which Kim joins from hers.
     let theirs = RoomKey::random();
     let roster = first(&sam_secret, &sam.address, &theirs.id());
-    made(&mut sam, &theirs, roster).await;
+    made(&mut sam, &theirs, roster, &sam_secret).await;
     kim.open(&theirs, Some(NET)).await;
     // It is not one of hers on example.org, where she still has her one.
     assert_eq!(limits(&mut kim).await.used, 0);
     let hers = RoomKey::random();
     let roster = first(&kim_secret, &kim.address, &hers.id());
-    made(&mut kim, &hers, roster).await;
+    made(&mut kim, &hers, roster, &kim_secret).await;
     assert_eq!(
         limits(&mut kim).await,
         ChannelPool {
@@ -5784,6 +5828,7 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
         person: &mut Person,
         key: &RoomKey,
         ticket: Option<&JoinTicket>,
+        accept: Option<heimdall_proto::GuestAccept>,
     ) -> Result<(), TicketRefusal> {
         // A proof is taken once: each is made for a second of its own.
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -5800,6 +5845,7 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
                 proof: key.prove_remote(&person.challenge, ORG, &person.address, at),
                 watch: None,
                 ticket: ticket.cloned(),
+                accept,
             })
             .await;
         person
@@ -5813,37 +5859,41 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
 
     // The key alone lets nobody in from another server either.
     assert_eq!(
-        try_open(&mut sam, &key, None).await,
+        try_open(&mut sam, &key, None, None).await,
         Err(TicketRefusal::Needed)
     );
     assert_eq!(
-        try_open(&mut sam, &key, Some(&JoinTicket::random())).await,
+        try_open(&mut sam, &key, Some(&JoinTicket::random()), None).await,
         Err(TicketRefusal::Unknown)
     );
     // Kim makes a ticket for one account. Sam joins with it from
     // example.net; Ana comes too late.
     let ticket = JoinTicket::random();
-    kim.ask(RoomRequest::CreateTicket {
-        room: room.clone(),
-        hash: ticket.hash().to_vec(),
-        label: None,
-        expires_in: None,
-        uses: Some(1),
-        guest: None,
-        listener: false,
-        signature: None,
-    })
+    kim.ask(staff_signed(
+        &kim_secret,
+        &kim.challenge,
+        RoomRequest::CreateTicket {
+            room: room.clone(),
+            hash: ticket.hash().to_vec(),
+            label: None,
+            expires_in: None,
+            uses: Some(1),
+            guest: None,
+            listener: false,
+            signature: None,
+        },
+    ))
     .await;
     kim.find(|e| matches!(e, RoomEvent::TicketCreated { .. }).then_some(()))
         .await;
-    assert_eq!(try_open(&mut sam, &key, Some(&ticket)).await, Ok(()));
+    assert_eq!(try_open(&mut sam, &key, Some(&ticket), None).await, Ok(()));
     assert_eq!(
-        try_open(&mut ana, &key, Some(&ticket)).await,
+        try_open(&mut ana, &key, Some(&ticket), None).await,
         Err(TicketRefusal::UsedUp)
     );
     // Sam is a member where the channel is, and comes back without one.
     sam.ask(RoomRequest::Leave { room: room.clone() }).await;
-    assert_eq!(try_open(&mut sam, &key, None).await, Ok(()));
+    assert_eq!(try_open(&mut sam, &key, None, None).await, Ok(()));
     // The tickets are the hub's alone: Sam's server keeps none, not
     // even the hash, and counts no use.
     let kept = |server: &Server| {
@@ -5873,7 +5923,7 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
     assert_eq!(listed[0].by, sam.address);
     assert_eq!(listed[0].label.as_deref(), Some("From Sam"));
     assert_eq!(kept(&all[1]).await, 0);
-    assert_eq!(try_open(&mut ana, &key, Some(&sams)).await, Ok(()));
+    assert_eq!(try_open(&mut ana, &key, Some(&sams), None).await, Ok(()));
 
     // A guest pass works for someone on another server as for one of
     // the hub's own: Bo of example.net is a guest for two seconds. He
@@ -5881,19 +5931,23 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
     // hub puts him out, tells him through his server, tells the
     // members, and tells the owner that the key is due a move.
     all[1].db.create_user("Bo", PASSWORD).await.unwrap();
-    let mut bo = Person::login(&all[1], "Bo", "bo-device").await;
+    let (mut bo, bo_secret) = Person::with_keys(&all[1], "Bo").await;
     let bo_address = bo.address.clone();
     let pass = JoinTicket::random();
-    kim.ask(RoomRequest::CreateTicket {
-        room: room.clone(),
-        hash: pass.hash().to_vec(),
-        label: None,
-        expires_in: None,
-        uses: Some(1),
-        guest: Some(2),
-        listener: false,
-        signature: None,
-    })
+    kim.ask(staff_signed(
+        &kim_secret,
+        &kim.challenge,
+        RoomRequest::CreateTicket {
+            room: room.clone(),
+            hash: pass.hash().to_vec(),
+            label: None,
+            expires_in: None,
+            uses: Some(1),
+            guest: Some(2),
+            listener: false,
+            signature: None,
+        },
+    ))
     .await;
     kim.find(|e| matches!(e, RoomEvent::TicketCreated { .. }).then_some(()))
         .await;
@@ -5905,7 +5959,18 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
             .as_secs()
     };
     let before = clock();
-    assert_eq!(try_open(&mut bo, &key, Some(&pass)).await, Ok(()));
+    // Bo's device signs for the pass, and the hub checks that against
+    // the key his own server publishes for him. Without it the hub
+    // takes no guest, and counts no use.
+    assert_eq!(
+        try_open(&mut bo, &key, Some(&pass), None).await,
+        Err(TicketRefusal::Terms)
+    );
+    let signed = bo_secret.sign_guest_accept(&room, &bo_address, &pass.hash(), 2, clock());
+    assert_eq!(
+        try_open(&mut bo, &key, Some(&pass), Some(signed.clone())).await,
+        Ok(())
+    );
     let guests = |e: RoomEvent| match e {
         RoomEvent::Passes { guests, .. } if !guests.is_empty() => Some(guests),
         _ => None,
@@ -5914,6 +5979,7 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
         let guests = person.find(guests).await;
         assert_eq!(guests.len(), 1, "{guests:?}");
         assert_eq!(guests[0].address, bo_address);
+        assert_eq!(guests[0].accept.as_ref(), Some(&signed));
         assert!(
             (before + 2..=before + 4).contains(&guests[0].until),
             "{guests:?}"
@@ -5922,24 +5988,27 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
     bo.find(|e| matches!(e, RoomEvent::GuestEnded { .. }).then_some(()))
         .await;
     for person in [&mut kim, &mut sam] {
-        let who = person
+        let (who, accepted) = person
             .find(|e| match e {
-                RoomEvent::GuestsEnded { who, .. } => Some(who),
+                RoomEvent::GuestsEnded { who, accepted, .. } => Some((who, accepted)),
                 _ => None,
             })
             .await;
         assert_eq!(who, std::slice::from_ref(&bo_address));
+        // With what Bo signed, which each member's device checks.
+        assert_eq!(accepted, std::slice::from_ref(&signed));
+        assert!(signed.holds(&room, &bo_secret.identity_key()));
     }
     kim.find(|e| matches!(e, RoomEvent::KeyMoveDue { .. }).then_some(()))
         .await;
     assert!(clock() <= before + 6, "the pass ended late");
     // Bo is no member any more, and the pass is used up.
     assert_eq!(
-        try_open(&mut bo, &key, None).await,
+        try_open(&mut bo, &key, None, None).await,
         Err(TicketRefusal::Needed)
     );
     assert_eq!(
-        try_open(&mut bo, &key, Some(&pass)).await,
+        try_open(&mut bo, &key, Some(&pass), None).await,
         Err(TicketRefusal::UsedUp)
     );
 
@@ -5948,20 +6017,24 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
     // members here and there are told, and the hub refuses him the
     // floor and messages through his own server.
     let listen = JoinTicket::random();
-    kim.ask(RoomRequest::CreateTicket {
-        room: room.clone(),
-        hash: listen.hash().to_vec(),
-        label: None,
-        expires_in: None,
-        uses: Some(1),
-        guest: None,
-        listener: true,
-        signature: None,
-    })
+    kim.ask(staff_signed(
+        &kim_secret,
+        &kim.challenge,
+        RoomRequest::CreateTicket {
+            room: room.clone(),
+            hash: listen.hash().to_vec(),
+            label: None,
+            expires_in: None,
+            uses: Some(1),
+            guest: None,
+            listener: true,
+            signature: None,
+        },
+    ))
     .await;
     kim.find(|e| matches!(e, RoomEvent::TicketCreated { .. }).then_some(()))
         .await;
-    assert_eq!(try_open(&mut bo, &key, Some(&listen)).await, Ok(()));
+    assert_eq!(try_open(&mut bo, &key, Some(&listen), None).await, Ok(()));
     let listeners = |e: RoomEvent| match e {
         RoomEvent::Passes { listeners, .. } if !listeners.is_empty() => Some(listeners),
         _ => None,
@@ -6002,7 +6075,10 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
             version: 1,
             roster: 1,
             private: true,
-            listeners: vec![sam.address.clone()],
+            listeners: vec![heimdall_proto::moderation::Listed {
+                address: sam.address.clone(),
+                since: 1,
+            }],
             ..Default::default()
         }),
     })
@@ -6261,7 +6337,7 @@ async fn the_public_list_and_requests_to_join_cross_servers() {
 
     // Ana is one of the channel's admins, on example.net. She joins it
     // with a ticket, and is told it is listed and who waits.
-    kim.make_ticket(&key).await;
+    kim.make_ticket_as(&key, &kim_secret).await;
     ana.open(&key, Some(ORG)).await;
     ana.find(|e| {
         matches!(
@@ -7327,7 +7403,7 @@ async fn a_guests_server_follows_the_channel_no_more_when_the_pass_ends() {
     use heimdall_proto::moderation::{Admin, Level, NextRoster};
     let all = servers(&[ORG, NET], |_, _| {}).await;
     let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
-    let mut bo = Person::login(&all[1], "Sam", "sam-device").await;
+    let (mut bo, bo_secret) = Person::with_keys(&all[1], "Sam").await;
     let key = RoomKey::random();
     let room = key.id();
     let roster = kim_secret.sign_roster(&NextRoster::first(&room).roster(vec![Admin {
@@ -7346,16 +7422,20 @@ async fn a_guests_server_follows_the_channel_no_more_when_the_pass_ends() {
         .await;
     kim.open(&key, None).await;
     let pass = JoinTicket::random();
-    kim.ask(RoomRequest::CreateTicket {
-        room: room.clone(),
-        hash: pass.hash().to_vec(),
-        label: None,
-        expires_in: None,
-        uses: Some(1),
-        guest: Some(2),
-        listener: false,
-        signature: None,
-    })
+    kim.ask(staff_signed(
+        &kim_secret,
+        &kim.challenge,
+        RoomRequest::CreateTicket {
+            room: room.clone(),
+            hash: pass.hash().to_vec(),
+            label: None,
+            expires_in: None,
+            uses: Some(1),
+            guest: Some(2),
+            listener: false,
+            signature: None,
+        },
+    ))
     .await;
     kim.find(|e| matches!(e, RoomEvent::TicketCreated { .. }).then_some(()))
         .await;
@@ -7370,6 +7450,18 @@ async fn a_guests_server_follows_the_channel_no_more_when_the_pass_ends() {
         auth_key: key.auth_key(),
         proof: key.prove_remote(&bo.challenge, ORG, &bo.address, at),
         watch: None,
+        accept: Some(
+            bo_secret.sign_guest_accept(
+                &room,
+                &bo.address,
+                &pass.hash(),
+                2,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+            ),
+        ),
         ticket: Some(pass),
     })
     .await;

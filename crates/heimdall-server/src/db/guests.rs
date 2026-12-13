@@ -2,7 +2,7 @@
 //! ends, and the move to a new key that is due once one has left. And
 //! the members who joined with a listen-only ticket.
 
-use heimdall_proto::{GUEST_KEY_MOVE_SECONDS, GuestInfo, address_key};
+use heimdall_proto::{GUEST_KEY_MOVE_SECONDS, GuestAccept, GuestInfo, address_key};
 use sqlx::Row;
 
 use super::Db;
@@ -19,17 +19,31 @@ pub struct Guest {
     pub user_id: i64,
     pub address: String,
     pub until: i64,
+    /// What the guest's device signed to join, if it is kept.
+    pub accept: Option<GuestAccept>,
 }
 
 impl Db {
-    /// Makes member `user_id` of `room` a guest until `until`.
-    pub async fn set_guest(&self, room: &str, user_id: i64, until: i64) -> anyhow::Result<()> {
-        sqlx::query("UPDATE channel_members SET guest_until = ? WHERE room = ? AND user_id = ?")
-            .bind(until)
-            .bind(room)
-            .bind(user_id)
-            .execute(&self.pool)
-            .await?;
+    /// Makes member `user_id` of `room` a guest until `until`, and keeps
+    /// what the guest's device signed to join.
+    pub async fn set_guest(
+        &self,
+        room: &str,
+        user_id: i64,
+        until: i64,
+        accept: Option<&GuestAccept>,
+    ) -> anyhow::Result<()> {
+        let accept = accept.map(serde_json::to_string).transpose()?;
+        sqlx::query(
+            "UPDATE channel_members SET guest_until = ?, guest_accept = ?
+              WHERE room = ? AND user_id = ?",
+        )
+        .bind(until)
+        .bind(accept)
+        .bind(room)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -56,7 +70,7 @@ impl Db {
         domain: &str,
     ) -> anyhow::Result<Vec<Guest>> {
         let rows = sqlx::query(
-            "SELECT m.room, m.user_id, m.guest_until, u.username, r.address
+            "SELECT m.room, m.user_id, m.guest_until, m.guest_accept, u.username, r.address
                FROM channel_members m
                LEFT JOIN users u ON u.id = m.user_id
                LEFT JOIN remote_members r ON r.id = -m.user_id
@@ -83,6 +97,9 @@ impl Db {
                     user_id,
                     address,
                     until: row.get("guest_until"),
+                    accept: row
+                        .get::<Option<String>, _>("guest_accept")
+                        .and_then(|json| serde_json::from_str(&json).ok()),
                 })
             })
             .collect())
@@ -97,6 +114,7 @@ impl Db {
             .map(|g| GuestInfo {
                 address: g.address,
                 until: u64::try_from(g.until).unwrap_or(0),
+                accept: g.accept,
             })
             .collect())
     }
@@ -135,7 +153,7 @@ impl Db {
     /// end. False if the account is no guest of it.
     pub async fn keep_guest(&self, room: &str, user_id: i64) -> anyhow::Result<bool> {
         let done = sqlx::query(
-            "UPDATE channel_members SET guest_until = NULL
+            "UPDATE channel_members SET guest_until = NULL, guest_accept = NULL
               WHERE room = ? AND user_id = ? AND guest_until IS NOT NULL",
         )
         .bind(room)
@@ -266,7 +284,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        db.set_guest("r", sam, 1_000_000).await.unwrap();
+        db.set_guest("r", sam, 1_000_000, None).await.unwrap();
         let guests = db.guests(Some("r"), None, "example.org").await.unwrap();
         assert_eq!(
             guests,
@@ -275,6 +293,7 @@ mod tests {
                 user_id: sam,
                 address: "sam@example.org".into(),
                 until: 1_000_000,
+                accept: None,
             }]
         );
         assert_eq!(
@@ -282,6 +301,7 @@ mod tests {
             [GuestInfo {
                 address: "sam@example.org".into(),
                 until: 1_000_000,
+                accept: None,
             }]
         );
         // Not over before its time, and a member who is no guest never.
@@ -333,7 +353,7 @@ mod tests {
         let ana = db.create_user("Ana", "ana password").await.unwrap().id;
         for (user, until) in [(sam, 1_100), (ana, 2_000)] {
             db.note_member("r", user).await.unwrap();
-            db.set_guest("r", user, until).await.unwrap();
+            db.set_guest("r", user, until, None).await.unwrap();
         }
         // The key moved at 1000.
         sqlx::query("INSERT INTO guest_key_moves (room, due, moved_at) VALUES ('r', 0, 1000)")
@@ -405,7 +425,7 @@ mod tests {
         let sam = db.create_user("Sam", "sam password").await.unwrap().id;
         db.note_member("r", sam).await.unwrap();
         assert!(!db.keep_guest("r", sam).await.unwrap());
-        db.set_guest("r", sam, 1_000_000).await.unwrap();
+        db.set_guest("r", sam, 1_000_000, None).await.unwrap();
         assert!(db.keep_guest("r", sam).await.unwrap());
         assert!(
             db.guests(None, None, "example.org")
@@ -416,7 +436,7 @@ mod tests {
         assert!(!db.end_guest("r", sam, 5_000_000).await.unwrap());
         assert!(db.is_member("r", sam).await.unwrap());
         // Opening the channel again leaves a guest a guest.
-        db.set_guest("r", sam, 2_000_000).await.unwrap();
+        db.set_guest("r", sam, 2_000_000, None).await.unwrap();
         db.note_member("r", sam).await.unwrap();
         assert_eq!(db.guests(None, None, "example.org").await.unwrap().len(), 1);
     }

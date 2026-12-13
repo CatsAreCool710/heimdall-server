@@ -39,27 +39,27 @@ pub const PAIR_SCOPE: &str = "pair";
 const _: () = assert!(heimdall_proto::MOST_CONTACT_TICKETS == MOST_JOIN_TICKETS);
 
 /// A new ticket's terms as they are kept, if they are ones a ticket can
-/// have: its label, trimmed, and when it ends.
+/// have ([`heimdall_proto::TicketTerms::checked`]): its label, trimmed,
+/// and when it ends.
 pub fn ticket_terms(
     hash: &[u8],
     label: Option<String>,
     expires_in: Option<u32>,
     uses: Option<u32>,
 ) -> Option<(Option<String>, Option<i64>)> {
-    let label = label
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty());
-    if hash.len() != 32
-        || label.as_ref().is_some_and(|l| {
-            l.chars().count() > heimdall_proto::MAX_TICKET_LABEL || l.chars().any(char::is_control)
-        })
-        || expires_in.is_some_and(|s| s == 0 || s > heimdall_proto::MOST_TICKET_SECONDS)
-        || uses.is_some_and(|n| n == 0 || n > heimdall_proto::MOST_TICKET_USES)
-    {
-        return None;
-    }
-    let expires_at = expires_in.map(|s| crate::history::now() + i64::from(s));
-    Some((label, expires_at))
+    let terms = heimdall_proto::TicketTerms {
+        label,
+        expires_in,
+        uses,
+        ..Default::default()
+    };
+    let terms = terms.checked().ok().filter(|_| hash.len() == 32)?;
+    Some((terms.label, ends_at(terms.expires_in)))
+}
+
+/// When a ticket that lasts `expires_in` seconds from now ends.
+pub fn ends_at(expires_in: Option<u32>) -> Option<i64> {
+    expires_in.map(|s| crate::history::now() + i64::from(s))
 }
 
 /// What a join ticket makes of whoever joins with it, beyond a member.
@@ -244,11 +244,17 @@ impl Db {
     /// A guest pass lets one account in once. Its time counts from
     /// joining, so a pass with uses left would otherwise give the same
     /// guest that time again each time it ended.
+    ///
+    /// `agreed` is asked what the ticket makes of its holder before
+    /// anything is kept: where it says no, the answer is
+    /// [`TicketRefusal::Terms`] and no use is taken. A guest pass is
+    /// taken only from an account whose device signed for it.
     pub async fn use_ticket(
         &self,
         room: &str,
         ticket: &JoinTicket,
         who: &str,
+        agreed: &(dyn Fn(TicketPass) -> bool + Sync),
     ) -> anyhow::Result<Result<TicketPass, TicketRefusal>> {
         let Some(id) = self.find_ticket(room, ticket).await? else {
             return Ok(Err(TicketRefusal::Unknown));
@@ -267,6 +273,10 @@ impl Db {
                 .and_then(|s| u32::try_from(s).ok()),
             listener: row.get("listener"),
         };
+        if !agreed(pass) {
+            // Dropped with the use it took.
+            return Ok(Err(TicketRefusal::Terms));
+        }
         if pass.guest.is_some() {
             let first =
                 sqlx::query("INSERT OR IGNORE INTO ticket_uses (ticket, who) VALUES (?, ?)")
@@ -519,7 +529,7 @@ mod tests {
             Err(TicketRefusal::Unknown)
         );
         assert_eq!(
-            db.use_ticket("r", &ticket, "sam@example.org")
+            db.use_ticket("r", &ticket, "sam@example.org", &|_| true)
                 .await
                 .unwrap(),
             Err(TicketRefusal::Unknown)
@@ -679,32 +689,32 @@ mod tests {
         assert_eq!((listed[0].uses_left, listed[0].used), (Some(2), 0));
         // Another room's ticket, and one nobody made, are not known.
         assert_eq!(
-            db.use_ticket("other", &ticket, "sam@example.org")
+            db.use_ticket("other", &ticket, "sam@example.org", &|_| true)
                 .await
                 .unwrap(),
             Err(TicketRefusal::Unknown)
         );
         assert_eq!(
-            db.use_ticket("r", &JoinTicket::random(), "sam@example.org")
+            db.use_ticket("r", &JoinTicket::random(), "sam@example.org", &|_| true)
                 .await
                 .unwrap(),
             Err(TicketRefusal::Unknown)
         );
         assert_eq!(
-            db.use_ticket("r", &ticket, "sam@example.org")
+            db.use_ticket("r", &ticket, "sam@example.org", &|_| true)
                 .await
                 .unwrap(),
             Ok(TicketPass::default())
         );
         assert_eq!(db.tickets("r", None).await.unwrap()[0].uses_left, Some(1));
         assert_eq!(
-            db.use_ticket("r", &ticket, "sam@example.org")
+            db.use_ticket("r", &ticket, "sam@example.org", &|_| true)
                 .await
                 .unwrap(),
             Ok(TicketPass::default())
         );
         assert_eq!(
-            db.use_ticket("r", &ticket, "sam@example.org")
+            db.use_ticket("r", &ticket, "sam@example.org", &|_| true)
                 .await
                 .unwrap(),
             Err(TicketRefusal::UsedUp)
@@ -720,7 +730,9 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            db.use_ticket("r", &late, "sam@example.org").await.unwrap(),
+            db.use_ticket("r", &late, "sam@example.org", &|_| true)
+                .await
+                .unwrap(),
             Err(TicketRefusal::Expired)
         );
         assert!(db.tickets("r", None).await.unwrap().is_empty());
@@ -732,7 +744,9 @@ mod tests {
             .unwrap();
         for _ in 0..5 {
             assert_eq!(
-                db.use_ticket("r", &open, "sam@example.org").await.unwrap(),
+                db.use_ticket("r", &open, "sam@example.org", &|_| true)
+                    .await
+                    .unwrap(),
                 Ok(TicketPass::default())
             );
         }
@@ -750,8 +764,8 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let (a, b) = tokio::join!(
-                db.use_ticket("r", &ticket, "sam@example.org"),
-                db.use_ticket("r", &ticket, "ana@example.org")
+                db.use_ticket("r", &ticket, "sam@example.org", &|_| true),
+                db.use_ticket("r", &ticket, "ana@example.org", &|_| true)
             );
             let (a, b) = (a.unwrap(), b.unwrap());
             assert!(a.is_ok() != b.is_ok(), "{a:?} {b:?}");
@@ -806,17 +820,23 @@ mod tests {
         );
         assert!(!db.revoke_ticket("r", ids[1], None).await.unwrap());
         assert_eq!(
-            db.use_ticket("r", &two, "sam@example.org").await.unwrap(),
+            db.use_ticket("r", &two, "sam@example.org", &|_| true)
+                .await
+                .unwrap(),
             Err(TicketRefusal::Unknown)
         );
         assert_eq!(
-            db.use_ticket("r", &one, "sam@example.org").await.unwrap(),
+            db.use_ticket("r", &one, "sam@example.org", &|_| true)
+                .await
+                .unwrap(),
             Ok(TicketPass::default())
         );
         assert_eq!(db.revoke_tickets("r").await.unwrap(), 2);
         for ticket in [&one, &three] {
             assert_eq!(
-                db.use_ticket("r", ticket, "sam@example.org").await.unwrap(),
+                db.use_ticket("r", ticket, "sam@example.org", &|_| true)
+                    .await
+                    .unwrap(),
                 Err(TicketRefusal::Unknown)
             );
         }
@@ -847,7 +867,9 @@ mod tests {
         assert_eq!((listed[0].id, listed[0].guest), (id, Some(3600)));
         assert!(listed[0].listener);
         assert_eq!(
-            db.use_ticket("r", &pass, "sam@example.org").await.unwrap(),
+            db.use_ticket("r", &pass, "sam@example.org", &|_| true)
+                .await
+                .unwrap(),
             Ok(TicketPass {
                 guest: Some(3600),
                 listener: true,
@@ -860,7 +882,9 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            db.use_ticket("r", &plain, "sam@example.org").await.unwrap(),
+            db.use_ticket("r", &plain, "sam@example.org", &|_| true)
+                .await
+                .unwrap(),
             Ok(TicketPass::default())
         );
         let plain = &db.tickets("r", None).await.unwrap()[1];
@@ -894,7 +918,9 @@ mod tests {
             async move { db.tickets("r", None).await.unwrap()[0].uses_left }
         };
         assert_eq!(
-            db.use_ticket("r", &pass, "sam@example.org").await.unwrap(),
+            db.use_ticket("r", &pass, "sam@example.org", &|_| true)
+                .await
+                .unwrap(),
             Ok(guest)
         );
         assert_eq!(left(&db).await, Some(2));
@@ -902,7 +928,7 @@ mod tests {
         // second pass, and no use is taken from the others.
         for again in ["sam@example.org", " Sam@Example.ORG "] {
             assert_eq!(
-                db.use_ticket("r", &pass, again).await.unwrap(),
+                db.use_ticket("r", &pass, again, &|_| true).await.unwrap(),
                 Err(TicketRefusal::UsedUp)
             );
         }
@@ -910,7 +936,10 @@ mod tests {
         // Someone else still gets in with it, and an account of the
         // same name on another server is someone else.
         for other in ["ana@example.org", "sam@example.net"] {
-            assert_eq!(db.use_ticket("r", &pass, other).await.unwrap(), Ok(guest));
+            assert_eq!(
+                db.use_ticket("r", &pass, other, &|_| true).await.unwrap(),
+                Ok(guest)
+            );
         }
         assert!(db.tickets("r", None).await.unwrap().is_empty());
 
@@ -923,7 +952,9 @@ mod tests {
             .unwrap();
         for _ in 0..2 {
             assert_eq!(
-                db.use_ticket("r", &plain, "sam@example.org").await.unwrap(),
+                db.use_ticket("r", &plain, "sam@example.org", &|_| true)
+                    .await
+                    .unwrap(),
                 Ok(TicketPass::default())
             );
         }

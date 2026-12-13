@@ -54,12 +54,17 @@ intends, not as a guarantee.
 - **Guest passes**: for a join ticket that is a guest pass, how long it
   makes its holder a member, and the addresses of the accounts that
   joined with it, until the ticket is forgotten. For each guest of an
-  invite-only channel, when the membership ends. For each invite-only channel that had
+  invite-only channel, when the membership ends, and what the guest's
+  app signed to join: the account's address, the ticket's hash, how
+  long the pass lasts, the time, and the signature. That is kept until
+  the pass ends or an Admin of the channel makes the guest a member,
+  and it is handed to the channel's members. For each invite-only channel that had
   guests, whether a move to a new key is due, when its key last moved,
   and when its admins were last told. The channel's members are told
   the addresses of its guests and when each pass ends.
 - **Listeners**: a channel's signed rules list the addresses of its
-  Listeners, and the server keeps the rules. For a join ticket that is
+  Listeners, each with the time it was listed, and of the guests an
+  Admin made members, each with the time. The server keeps the rules. For a join ticket that is
   listen-only, that it is. For each member who joined with one, that
   they did, until the rules list them or an admin or owner of the
   channel clears it. The channel's members are told those addresses.
