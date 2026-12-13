@@ -165,8 +165,7 @@ fn account_of(about: &ReportAbout, domain: &str) -> Option<(String, bool)> {
         return None;
     };
     match split_address(address) {
-        (name, Some(d)) if d.eq_ignore_ascii_case(domain) => Some((name.to_string(), true)),
-        (name, None) => Some((name.to_string(), true)),
+        (name, at) if heimdall_proto::is_own_domain(at, domain) => Some((name.to_string(), true)),
         _ => Some((address.clone(), false)),
     }
 }

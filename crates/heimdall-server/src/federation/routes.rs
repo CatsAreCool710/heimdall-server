@@ -314,15 +314,9 @@ async fn ask(
 ) -> Result<axum::Json<AskAnswer>, Response> {
     let query: AskQuery = signed.json()?;
     // A server speaks only for its own accounts.
-    let (name, domain) = heimdall_proto::split_address(&query.from);
-    if name.is_empty()
-        || name.len() > MAX_ASKED_NAME
-        || name.contains('@')
-        || !domain.is_some_and(|d| d.eq_ignore_ascii_case(&signed.origin))
-    {
+    let Some(sender) = heimdall_proto::account_of_server(&query.from, &signed.origin) else {
         return Err(bad_request("the asker is not an account of yours"));
-    }
-    let sender = heimdall_proto::address_key(name, &signed.origin);
+    };
     let Some(federation) = &state.federation else {
         return Err(StatusCode::NOT_FOUND.into_response());
     };
@@ -336,6 +330,8 @@ async fn ask(
     } else if federation.blocks_account(&sender) {
         heimdall_proto::AskResult::Sent
     } else {
+        // As the asker's server spells the name.
+        let (name, _) = heimdall_proto::split_address(&query.from);
         let from = format!("{name}@{}", signed.origin);
         crate::rooms::ask_here(&state, &from, None, Some(&signed.origin), &query.name)
             .await
@@ -355,15 +351,9 @@ async fn inbox(
         return Err(bad_request("the note is too large"));
     }
     // A server speaks only for its own accounts.
-    let (name, domain) = heimdall_proto::split_address(&note.from);
-    if name.is_empty()
-        || name.len() > MAX_ASKED_NAME
-        || name.contains('@')
-        || !domain.is_some_and(|d| d.eq_ignore_ascii_case(&signed.origin))
-    {
+    let Some(sender) = heimdall_proto::account_of_server(&note.from, &signed.origin) else {
         return Err(bad_request("the sender is not an account of yours"));
-    }
-    let sender = heimdall_proto::address_key(name, &signed.origin);
+    };
     let Some(federation) = &state.federation else {
         return Err(StatusCode::NOT_FOUND.into_response());
     };

@@ -1761,7 +1761,7 @@ fn pool_size(typed: &str) -> Result<PoolSize, String> {
 fn own_channel(raw: &str, domain: &str) -> anyhow::Result<String> {
     let typed = heimdall_proto::typed_channel(raw).map_err(anyhow::Error::msg)?;
     match typed.domain {
-        Some(other) if !other.eq_ignore_ascii_case(domain) => anyhow::bail!(
+        Some(other) if !heimdall_proto::same_domain(other, domain) => anyhow::bail!(
             "{} is on another server. This command is for the channels of {domain}.",
             raw.trim()
         ),

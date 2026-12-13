@@ -1627,7 +1627,7 @@ fn remote_proof(
     };
     let now = u64::try_from(history::now()).unwrap_or(0);
     let account = state.rooms.lock().account(conn);
-    hub.eq_ignore_ascii_case(&state.config.domain)
+    heimdall_proto::same_domain(hub, &state.config.domain)
         && at.abs_diff(now) <= REMOTE_PROOF_SECONDS
         && verify_remote_room_proof(auth_key, challenge, room, hub, &account, at, proof)
         && federation.fresh_proof(proof, at)
@@ -1846,7 +1846,7 @@ async fn handle_inner(
         RoomRequest::ChannelList { domain } => {
             let domain = domain
                 .map(|d| d.trim().to_ascii_lowercase())
-                .filter(|d| !d.is_empty() && !d.eq_ignore_ascii_case(&state.config.domain));
+                .filter(|d| !d.is_empty() && !heimdall_proto::same_domain(d, &state.config.domain));
             let Some(domain) = domain else {
                 let (channels, more) = public_list_for(state, None).await?;
                 return Ok(send(RoomEvent::ChannelList {

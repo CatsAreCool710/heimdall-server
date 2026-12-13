@@ -132,7 +132,7 @@ async fn local(db: &Db, by: By<'_>, name: &str) -> anyhow::Result<Result<Account
         Err(problem) => return Ok(Err(problem)),
     };
     let (local, domain) = split_address(name);
-    if domain.is_some_and(|d| !d.eq_ignore_ascii_case(by.domain)) {
+    if !heimdall_proto::is_own_domain(domain, by.domain) {
         return Ok(Err(format!(
             "{} is on another server. Only an account of {} can be warned or suspended here.",
             name.trim(),
@@ -325,7 +325,7 @@ async fn whom(db: &Db, by: By<'_>, name: &str) -> anyhow::Result<Result<Whom, St
         Err(problem) => return Ok(Err(problem)),
     };
     let (local, domain) = split_address(name);
-    match domain.filter(|d| !d.eq_ignore_ascii_case(by.domain)) {
+    match domain.filter(|d| !heimdall_proto::same_domain(d, by.domain)) {
         Some(_) if !crate::reports::full_address(name) => Ok(Err(format!(
             "{name} is not an address. Write it as name@server."
         ))),
@@ -836,10 +836,7 @@ pub async fn set_local(
     name: &str,
     local: bool,
 ) -> anyhow::Result<Result<String, String>> {
-    if split_address(name.trim())
-        .1
-        .is_some_and(|d| !d.eq_ignore_ascii_case(by.domain))
-    {
+    if !heimdall_proto::is_own_domain(split_address(name.trim()).1, by.domain) {
         return Ok(Err(format!(
             "{} is on another server. Only an account of {} can be made local to it.",
             name.trim(),

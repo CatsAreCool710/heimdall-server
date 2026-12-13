@@ -15,7 +15,7 @@ use crate::db::{NewReportRow, Withdrawn};
 use crate::{AppState, admin, history};
 
 /// The longest address a report may name.
-pub(crate) const MAX_ADDRESS: usize = 320;
+pub(crate) use heimdall_proto::MAX_ADDRESS;
 
 /// How old an account is before it may send more than one report a
 /// day: seconds.
@@ -49,8 +49,7 @@ pub const ABOUT_YOU: &str =
 /// about a person names, if the person is on this server.
 fn local_person<'a>(about: &'a ReportAbout, domain: &str) -> Option<&'a str> {
     let (name, at) = split_address(about.person()?);
-    at.is_none_or(|d| d.eq_ignore_ascii_case(domain))
-        .then_some(name)
+    heimdall_proto::is_own_domain(at, domain).then_some(name)
 }
 
 /// Whether a report about `about` is about the account named `name`

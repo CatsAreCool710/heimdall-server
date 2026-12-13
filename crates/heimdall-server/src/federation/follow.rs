@@ -401,7 +401,7 @@ pub(crate) async fn route(
             watch,
             ticket,
             accept,
-        } if !hub.eq_ignore_ascii_case(&state.config.domain) => {
+        } if !heimdall_proto::same_domain(&hub, &state.config.domain) => {
             // An account that is local to this server opens nothing at
             // another. A failed lookup refuses too.
             if state.db.is_local_account(user_id).await.unwrap_or(true) {

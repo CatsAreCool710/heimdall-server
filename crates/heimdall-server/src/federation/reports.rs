@@ -80,7 +80,7 @@ impl Federation {
         body.channel = report.channel.clone().filter(|channel| {
             report.hub.is_none()
                 && heimdall_proto::split_channel(channel)
-                    .is_some_and(|(_, domain)| domain.eq_ignore_ascii_case(&self.domain))
+                    .is_some_and(|(_, domain)| heimdall_proto::same_domain(domain, &self.domain))
         });
         match self
             .post::<_, serde_json::Value>(&to, "/report", &body)
@@ -291,7 +291,7 @@ pub(crate) async fn report(
     let ours = |address: &str| {
         split_address(address)
             .1
-            .is_some_and(|d| d.eq_ignore_ascii_case(&state.config.domain))
+            .is_some_and(|d| heimdall_proto::same_domain(d, &state.config.domain))
     };
     let known = match &report.about {
         ReportAbout::Person { address } if ours(address) => state

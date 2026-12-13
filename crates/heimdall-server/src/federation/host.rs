@@ -67,9 +67,6 @@ const MAX_RETRY: Duration = Duration::from_secs(300);
 /// Most bytes of items in one batch, well under the largest request.
 const MAX_BATCH_BYTES: usize = MAX_FRAME / 2;
 
-/// The longest account address a follower may name.
-const MAX_ADDRESS: usize = 320;
-
 /// The links followers have open to this server, and the queues to them.
 #[derive(Default)]
 pub(crate) struct Host {
@@ -956,11 +953,8 @@ async fn serve(
                 hidden,
             } => {
                 // Only its own accounts, named as addresses are compared.
-                let (name, domain) = split_address(&account);
-                let own = domain == Some(origin.as_str())
-                    && account.len() <= MAX_ADDRESS
-                    && !name.is_empty()
-                    && heimdall_proto::address_key(name, &origin) == account;
+                let own = heimdall_proto::account_of_server(&account, &origin)
+                    .is_some_and(|key| key == account);
                 if !own || challenge.len() != 32 {
                     break "it named an account that is not its own";
                 }

@@ -280,7 +280,7 @@ impl Config {
 
     fn placed(&self, name: &str, domain: Option<&str>) -> (String, Option<String>) {
         match domain {
-            Some(domain) if !domain.eq_ignore_ascii_case(&self.domain) => {
+            Some(domain) if !heimdall_proto::same_domain(domain, &self.domain) => {
                 (name.to_string(), Some(domain.to_ascii_lowercase()))
             }
             _ => (name.to_string(), None),

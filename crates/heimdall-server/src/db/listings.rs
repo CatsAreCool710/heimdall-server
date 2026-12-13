@@ -280,9 +280,7 @@ impl Db {
                 .map(str::to_ascii_lowercase)
         };
         let server = server_of(&asker);
-        let elsewhere = server
-            .as_deref()
-            .is_some_and(|server| !server.eq_ignore_ascii_case(own));
+        let elsewhere = !heimdall_proto::is_own_domain(server.as_deref(), own);
         let of_server = others
             .iter()
             .filter(|(key, _)| server_of(key) == server)
