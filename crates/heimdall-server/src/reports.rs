@@ -288,11 +288,7 @@ pub(crate) async fn make(
     }
     // Nobody named, and nothing it says.
     tracing::info!("a report was made");
-    admin::tell_staff(
-        state,
-        ServerRole::Moderator,
-        "A new report is waiting.".into(),
-    );
+    admin::tell_staff_of_report(state, &report.about, "A new report is waiting.".into());
     admin::broadcast_state(state).await;
     Ok(Ok((report.id, None)))
 }

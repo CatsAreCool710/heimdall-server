@@ -7194,8 +7194,14 @@ async fn a_report_about_one_of_the_staff_is_for_the_staff_above_them() {
     );
     // Each of the staff is sent the reports about the others, and never
     // the one about themselves, which names who reported them.
-    async fn sees(ws: &mut Ws, ids: &[&String]) {
+    // It says how many times they were told that a report waits.
+    async fn sees(ws: &mut Ws, ids: &[&String]) -> usize {
+        let mut told = 0;
         wait_for(ws, |m| match m {
+            ServerMessage::Notice { message } => {
+                told += usize::from(message == "A new report is waiting.");
+                None
+            }
             ServerMessage::AdminState { reports, .. } => {
                 let mut got: Vec<&String> = reports.iter().map(|r| &r.id).collect();
                 let mut want = ids.to_vec();
@@ -7206,11 +7212,18 @@ async fn a_report_about_one_of_the_staff_is_for_the_staff_above_them() {
             _ => None,
         })
         .await;
+        told
     }
-    sees(&mut sam, &[&about_ana, &about_kim]).await;
-    sees(&mut ana, &[&about_sam, &about_kim]).await;
-    sees(&mut kim, &[&about_sam, &about_ana]).await;
-    sees(&mut eve, &[&about_sam, &about_ana, &about_kim]).await;
+    // Nor are they told that the one about themselves was made: with
+    // the time and where they just were, that alone often says who
+    // made it.
+    assert_eq!(sees(&mut sam, &[&about_ana, &about_kim]).await, 2);
+    assert_eq!(sees(&mut ana, &[&about_sam, &about_kim]).await, 2);
+    assert_eq!(sees(&mut kim, &[&about_sam, &about_ana]).await, 2);
+    assert_eq!(
+        sees(&mut eve, &[&about_sam, &about_ana, &about_kim]).await,
+        3
+    );
     // Asking for the state anew leaves it out too.
     send(&mut sam, ClientMessage::Admin(AdminRequest::State)).await;
     sees(&mut sam, &[&about_ana, &about_kim]).await;

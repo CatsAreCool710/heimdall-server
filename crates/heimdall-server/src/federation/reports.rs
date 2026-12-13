@@ -11,7 +11,7 @@
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use heimdall_proto::federation::{ForwardedReport, WithdrawnReport, refusal};
-use heimdall_proto::{ReportAbout, ReportState, ServerRole, split_address};
+use heimdall_proto::{ReportAbout, ReportState, split_address};
 
 use super::Federation;
 use super::routes::{Signed, bad_request, failed};
@@ -456,9 +456,9 @@ async fn keep(
         .await?;
     // Nobody named, and nothing it says.
     tracing::info!(peer = %origin, "another server passed on a report");
-    crate::admin::tell_staff(
+    crate::admin::tell_staff_of_report(
         state,
-        ServerRole::Moderator,
+        &report.about,
         format!("A new report is waiting, passed on by {origin}."),
     );
     crate::admin::broadcast_state(state).await;

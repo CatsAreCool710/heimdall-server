@@ -604,6 +604,25 @@ pub(crate) fn tell_staff(state: &AppState, least: ServerRole, message: String) {
     }
 }
 
+/// Tells online staff that a report about `about` waits: all but the
+/// account it is about, who is not shown the report either.
+pub(crate) fn tell_staff_of_report(
+    state: &AppState,
+    about: &heimdall_proto::ReportAbout,
+    message: String,
+) {
+    let mut hub = state.hub.lock();
+    let notice = ServerMessage::Notice { message };
+    for (conn, _) in hub.staff_conns(ServerRole::Moderator) {
+        let own = hub
+            .name_of(conn)
+            .is_some_and(|name| crate::reports::is_about(about, &name, &state.config.domain));
+        if !own {
+            hub.send(conn, &notice);
+        }
+    }
+}
+
 /// Tells an account's devices whether it is marked as a bot.
 pub(crate) async fn tell_bot_state(state: &AppState, user_id: i64) {
     match state.db.bot_state(user_id).await {
