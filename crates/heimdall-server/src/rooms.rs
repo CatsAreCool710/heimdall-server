@@ -2803,8 +2803,8 @@ async fn handle_inner(
                     }
                 }
                 // Guests left with the key, and it is time it moved: one
-                // of the channel's owners moves it, as only they can.
-                if state.rooms.lock().level_of(&room, conn) >= Some(Level::Owner)
+                // of the channel's admins or owners moves it.
+                if state.rooms.lock().level_of(&room, conn) >= Some(Level::Admin)
                     && db.key_move_due(&room, history::now()).await?
                 {
                     send(RoomEvent::KeyMoveDue { room: room.clone() });
@@ -3911,15 +3911,27 @@ async fn handle_inner(
                 return Ok(send(err(message.into())));
             }
             let key = policy.by.clone();
-            let owner = admins
-                .roster
-                .admin(&key)
-                .filter(|a| a.level == Level::Owner);
-            let Some(owner) = owner else {
-                return Ok(send(err("Only a channel owner can do that.".into())));
+            // A move that keeps the channel as it is, to a new key, is
+            // an admin's or an owner's: after a ban, or when a guest
+            // pass ended. One that makes the channel public or
+            // invite-only, or opens it to other servers, is an owner's.
+            let (least, refusal) = if opens || old_name.is_some() != name.is_some() {
+                (Level::Owner, "Only a channel owner can do that.")
+            } else {
+                (Level::Admin, KEY_MOVE_REFUSED)
             };
-            if !by.signed(state, owner, &room, &format!("move {new_room}"), &signature) {
-                return Ok(send(err("Only a channel owner can do that.".into())));
+            let signer = admins.roster.admin(&key).filter(|a| a.level >= least);
+            let Some(signer) = signer else {
+                return Ok(send(err(refusal.into())));
+            };
+            if !by.signed(
+                state,
+                signer,
+                &room,
+                &format!("move {new_room}"),
+                &signature,
+            ) {
+                return Ok(send(err(refusal.into())));
             }
             if rules.version != version
                 || !heimdall_proto::keys::verify(
@@ -4639,6 +4651,10 @@ const KICK_REFUSED: &str =
 /// What one is told who tries to ban someone of their own rank or
 /// above.
 const BAN_REFUSED: &str = "You cannot ban someone with the same or a higher role in this channel.";
+
+/// What whoever asks for a move to a new key is told who is neither an
+/// admin nor an owner of the channel.
+const KEY_MOVE_REFUSED: &str = "Only the channel's admins and owners can change its key.";
 
 /// What someone is told when the rules they sent do not hold.
 const RULES_REFUSED: &str = "Those rules are not signed by one of the channel's admins or owners, or they keep out someone with a higher role than the signer.";

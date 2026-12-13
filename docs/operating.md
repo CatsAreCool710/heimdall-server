@@ -808,9 +808,10 @@ until when.
   For that, your server keeps the address of each account that joined
   with a guest pass until the pass is forgotten.
 - A guest who left still holds the channel's key. Your server tells the
-  channel's owners who are connected that the channel is due a move to
-  a new key, and tells each of them who opens the channel while a move
-  is due. It tells owners only, since it takes a move from nobody else. A move is due no sooner than an hour after the
+  channel's Admins and Owners who are connected that the channel is due
+  a move to a new key, and tells each of them who opens the channel
+  while a move is due. It takes a move to a new key from an Admin or an
+  Owner of the channel. A move is due no sooner than an hour after the
   channel's key last moved, so guests who leave within an hour are
   covered by one move. While one is due, your server tells them again
   every 5 minutes. One of their apps moves the channel. Your server

@@ -4995,7 +4995,7 @@ async fn channels_move_to_a_new_key() {
                     *signature = admin.sign_action(&kim.challenge, &room, "move elsewhere");
                 }
             }),
-            "Only a channel owner",
+            "Only the channel's admins and owners can change its key.",
         ),
         (
             move_request(&kim.challenge, &admin, &room, &new, None, 1, 0, b"x"),
@@ -9978,23 +9978,31 @@ async fn wait_room_long(ws: &mut Ws, pick: impl Fn(&RoomEvent) -> bool) -> RoomE
     }
 }
 
-/// A move to a new key is taken from a channel's owners only, so only
-/// they are told that one is due. An admin who is in the channel when a
-/// guest pass ends is not told. An owner who opens it later is.
+/// A move to a new key is an admin's or an owner's. An admin who is in
+/// the channel when a guest pass ends is told that one is due, and the
+/// server takes the move from her. It does not take one from her that
+/// makes the channel public, nor a move from a moderator.
 #[tokio::test]
-async fn a_key_move_after_a_guest_pass_is_asked_of_owners_only() {
+async fn an_admin_moves_a_channel_to_a_new_key_after_a_guest_pass() {
     use heimdall_proto::JoinTicket;
     use heimdall_proto::moderation::Level;
     let server = start().await;
     let mut kim = connect(&server.url, "Kim").await;
     let mut sam = connect(&server.url, "Sam").await;
     let mut ana = connect(&server.url, "Ana").await;
-    let (kim_key, ana_key) = (ChannelAdmin::generate(), ChannelAdmin::generate());
+    server.db.create_user("Bo", PASSWORD).await.unwrap();
+    let mut bo = connect(&server.url, "Bo").await;
+    let (kim_key, ana_key, bo_key) = (
+        ChannelAdmin::generate(),
+        ChannelAdmin::generate(),
+        ChannelAdmin::generate(),
+    );
     let key = RoomKey::random();
     let room = key.id();
     let roster = heimdall_proto::moderation::NextRoster::first(&room).roster(vec![
         staff(&kim_key, "kim", Level::Owner),
         staff(&ana_key, "ana", Level::Admin),
+        staff(&bo_key, "bo", Level::Moderator),
     ]);
     send_room(
         &mut kim.ws,
@@ -10012,6 +10020,7 @@ async fn a_key_move_after_a_guest_pass_is_asked_of_owners_only() {
     );
     let opened = |event: RoomEvent| matches!(event, RoomEvent::Opened { .. });
     assert!(opened(open_with(&mut kim, &key, None).await));
+    start_group(&mut kim, &key).await;
     let ticket_for = |ticket: &JoinTicket, guest| RoomRequest::CreateTicket {
         room: room.clone(),
         hash: ticket.hash().to_vec(),
@@ -10022,40 +10031,103 @@ async fn a_key_move_after_a_guest_pass_is_asked_of_owners_only() {
         listener: false,
         signature: None,
     };
-    // Ana, an admin, joins as a member. Sam joins for two seconds.
-    let (member, pass) = (JoinTicket::random(), JoinTicket::random());
-    for (ticket, guest) in [(&member, None), (&pass, Some(2))] {
-        send_room(&mut kim.ws, ticket_for(ticket, guest)).await;
-        assert!(matches!(
-            answer(&mut kim).await,
-            RoomEvent::TicketCreated { .. }
-        ));
-    }
-    assert!(opened(open_with(&mut ana, &key, Some(&member)).await));
+    // Ana, an admin, and Bo, a moderator, are on the staff and need no
+    // ticket. Sam joins for two seconds.
+    let pass = JoinTicket::random();
+    send_room(&mut kim.ws, ticket_for(&pass, Some(2))).await;
+    assert!(matches!(
+        answer(&mut kim).await,
+        RoomEvent::TicketCreated { .. }
+    ));
+    assert!(opened(open_with(&mut ana, &key, None).await));
+    assert!(opened(open_with(&mut bo, &key, None).await));
     assert!(opened(open_with(&mut sam, &key, Some(&pass)).await));
     // Kim, the only owner, leaves before the pass ends.
     send_room(&mut kim.ws, RoomRequest::Leave { room: room.clone() }).await;
     wait_room_long(&mut sam.ws, |e| matches!(e, RoomEvent::GuestEnded { .. })).await;
     wait_room_long(&mut ana.ws, |e| matches!(e, RoomEvent::GuestsEnded { .. })).await;
 
-    // Ana is asked for nothing she cannot do, however long she waits.
-    let until = tokio::time::Instant::now() + Duration::from_secs(5);
-    while tokio::time::Instant::now() < until {
-        ana.ws.pull(Duration::from_millis(250)).await;
-    }
+    // Ana is told that a move is due. Bo, a moderator, is not.
+    assert_eq!(
+        wait_room_long(&mut ana.ws, |e| matches!(e, RoomEvent::KeyMoveDue { .. })).await,
+        RoomEvent::KeyMoveDue { room: room.clone() }
+    );
+    bo.ws.pull(Duration::from_millis(500)).await;
     assert!(
-        !ana.ws
+        !bo.ws
             .room
             .iter()
             .any(|e| matches!(e, RoomEvent::KeyMoveDue { .. })),
         "{:?}",
-        ana.ws.room
+        bo.ws.room
     );
-    // Kim is told when she opens the channel again.
-    assert!(opened(open_with(&mut kim, &key, None).await));
+
+    // A moderator's move is refused, and so is an admin's that would
+    // make the channel public: that is an owner's.
+    let new = RoomKey::random();
+    send_room(
+        &mut bo.ws,
+        move_request(&bo.challenge, &bo_key, &room, &new, None, 1, 0, b"x"),
+    )
+    .await;
+    move_refused(&mut bo.ws, "not signed by one of").await;
+    let named = RoomKey::for_channel("Den", "example.org", heimdall_proto::Reach::Local);
+    send_room(
+        &mut ana.ws,
+        move_request(
+            &ana.challenge,
+            &ana_key,
+            &room,
+            &named,
+            Some("Den"),
+            1,
+            0,
+            b"x",
+        ),
+    )
+    .await;
+    move_refused(&mut ana.ws, "Only a channel owner can do that.").await;
+
+    // Her move to a new key is taken.
+    send_room(
+        &mut ana.ws,
+        move_request(&ana.challenge, &ana_key, &room, &new, None, 1, 0, b"note"),
+    )
+    .await;
+    let moved = wait_room(&mut ana.ws, |e| matches!(e, RoomEvent::Moved { .. })).await;
     assert_eq!(
-        wait_room(&mut kim.ws, |e| matches!(e, RoomEvent::KeyMoveDue { .. })).await,
-        RoomEvent::KeyMoveDue { room: room.clone() }
+        moved,
+        RoomEvent::Moved {
+            room: room.clone(),
+            new_room: new.id(),
+            version: 1,
+            signature: ana_key.sign_move(&room, &new.id(), 1),
+            epoch: 0,
+            data: b"note".to_vec(),
+        }
+    );
+    assert!(server.db.channel_by_room(&room).await.unwrap().is_none());
+    assert!(
+        server
+            .db
+            .channel_by_room(&new.id())
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// Waits for a move to be refused with words that hold `says`,
+/// whatever else the room is told meanwhile.
+async fn move_refused(ws: &mut Ws, says: &str) {
+    let refusal = wait_room(
+        ws,
+        |e| matches!(e, RoomEvent::Error { request: Some(r), .. } if r == "move_channel"),
+    )
+    .await;
+    assert!(
+        matches!(&refusal, RoomEvent::Error { message, .. } if message.contains(says)),
+        "{refusal:?}"
     );
 }
 
