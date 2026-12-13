@@ -271,6 +271,15 @@ impl Throttle {
 
     /// Whether account `user_id` may send another report now. An
     /// account made in the last day (`new`) sends one a day.
+    ///
+    /// Three limits are asked one after the other, and one that says
+    /// yes has counted the report even when a later one says no. The
+    /// order is the one in which that costs nothing: a new account's
+    /// one report a day first, which the other two never refuse; then
+    /// the hour, then the day. A report the day refuses has been
+    /// counted against the hour, and the day is over later than the
+    /// hour is. The other way round, reports the hour refuses would
+    /// use up the day.
     pub(crate) fn report(&self, user_id: i64, new: bool) -> bool {
         if new && self.reports_when_new.check_key(&user_id).is_err() {
             return false;
