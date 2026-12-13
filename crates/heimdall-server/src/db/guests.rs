@@ -2,7 +2,7 @@
 //! ends, and the move to a new key that is due once one has left. And
 //! the members who joined with a listen-only ticket.
 
-use heimdall_proto::{GUEST_KEY_MOVE_SECONDS, GuestAccept, GuestInfo, address_key};
+use heimdall_proto::{GUEST_KEY_MOVE_SECONDS, GuestInfo, JoinAccept, TicketRecord, address_key};
 use sqlx::Row;
 
 use super::Db;
@@ -20,31 +20,66 @@ pub struct Guest {
     pub address: String,
     pub until: i64,
     /// What the guest's device signed to join, if it is kept.
-    pub accept: Option<GuestAccept>,
+    pub accept: Option<JoinAccept>,
 }
 
 impl Db {
-    /// Makes member `user_id` of `room` a guest until `until`, and keeps
-    /// what the guest's device signed to join.
-    pub async fn set_guest(
+    /// Makes member `user_id` of `room` a guest until `until`.
+    pub async fn set_guest(&self, room: &str, user_id: i64, until: i64) -> anyhow::Result<()> {
+        sqlx::query("UPDATE channel_members SET guest_until = ? WHERE room = ? AND user_id = ?")
+            .bind(until)
+            .bind(room)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Keeps what the device of member `user_id` of `room` signed to
+    /// join with a ticket, and the ticket as its maker signed it.
+    pub async fn set_join(
         &self,
         room: &str,
         user_id: i64,
-        until: i64,
-        accept: Option<&GuestAccept>,
+        accept: &JoinAccept,
+        ticket: Option<&TicketRecord>,
     ) -> anyhow::Result<()> {
-        let accept = accept.map(serde_json::to_string).transpose()?;
+        let ticket = ticket.map(serde_json::to_string).transpose()?;
         sqlx::query(
-            "UPDATE channel_members SET guest_until = ?, guest_accept = ?
+            "UPDATE channel_members SET join_accept = ?, join_ticket = ?
               WHERE room = ? AND user_id = ?",
         )
-        .bind(until)
-        .bind(accept)
+        .bind(serde_json::to_string(accept)?)
+        .bind(ticket)
         .bind(room)
         .bind(user_id)
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// What the device of member `user_id` of `room` signed to join
+    /// with a ticket, and that ticket as its maker signed it, if the
+    /// account joined with one.
+    pub async fn join_of(
+        &self,
+        room: &str,
+        user_id: i64,
+    ) -> anyhow::Result<Option<(JoinAccept, Option<TicketRecord>)>> {
+        let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT join_accept, join_ticket FROM channel_members WHERE room = ? AND user_id = ?",
+        )
+        .bind(room)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.and_then(|(accept, ticket)| {
+            let accept = serde_json::from_str(&accept?).ok()?;
+            Some((
+                accept,
+                ticket.and_then(|json| serde_json::from_str(&json).ok()),
+            ))
+        }))
     }
 
     /// Whether member `user_id` of `room` is a guest: its time there ends.
@@ -70,7 +105,7 @@ impl Db {
         domain: &str,
     ) -> anyhow::Result<Vec<Guest>> {
         let rows = sqlx::query(
-            "SELECT m.room, m.user_id, m.guest_until, m.guest_accept, u.username, r.address
+            "SELECT m.room, m.user_id, m.guest_until, m.join_accept, u.username, r.address
                FROM channel_members m
                LEFT JOIN users u ON u.id = m.user_id
                LEFT JOIN remote_members r ON r.id = -m.user_id
@@ -98,7 +133,7 @@ impl Db {
                     address,
                     until: row.get("guest_until"),
                     accept: row
-                        .get::<Option<String>, _>("guest_accept")
+                        .get::<Option<String>, _>("join_accept")
                         .and_then(|json| serde_json::from_str(&json).ok()),
                 })
             })
@@ -153,7 +188,7 @@ impl Db {
     /// end. False if the account is no guest of it.
     pub async fn keep_guest(&self, room: &str, user_id: i64) -> anyhow::Result<bool> {
         let done = sqlx::query(
-            "UPDATE channel_members SET guest_until = NULL, guest_accept = NULL
+            "UPDATE channel_members SET guest_until = NULL
               WHERE room = ? AND user_id = ? AND guest_until IS NOT NULL",
         )
         .bind(room)
@@ -179,15 +214,16 @@ impl Db {
     }
 
     /// The members of `room` who joined with a listen-only ticket: each
-    /// one's number and address. `domain` is this server's, for the
-    /// addresses of its own accounts.
+    /// one's number, its address, and what its device signed to join.
+    /// `domain` is this server's, for the addresses of its own
+    /// accounts.
     pub async fn ticket_listeners(
         &self,
         room: &str,
         domain: &str,
-    ) -> anyhow::Result<Vec<(i64, String)>> {
+    ) -> anyhow::Result<Vec<(i64, String, Option<JoinAccept>)>> {
         let rows = sqlx::query(
-            "SELECT m.user_id, u.username, r.address
+            "SELECT m.user_id, m.join_accept, u.username, r.address
                FROM channel_members m
                LEFT JOIN users u ON u.id = m.user_id
                LEFT JOIN remote_members r ON r.id = -m.user_id
@@ -206,7 +242,10 @@ impl Db {
                 } else {
                     row.get::<Option<String>, _>("address")?
                 };
-                Some((user_id, address))
+                let accept = row
+                    .get::<Option<String>, _>("join_accept")
+                    .and_then(|json| serde_json::from_str(&json).ok());
+                Some((user_id, address, accept))
             })
             .collect())
     }
@@ -284,7 +323,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        db.set_guest("r", sam, 1_000_000, None).await.unwrap();
+        db.set_guest("r", sam, 1_000_000).await.unwrap();
         let guests = db.guests(Some("r"), None, "example.org").await.unwrap();
         assert_eq!(
             guests,
@@ -353,7 +392,7 @@ mod tests {
         let ana = db.create_user("Ana", "ana password").await.unwrap().id;
         for (user, until) in [(sam, 1_100), (ana, 2_000)] {
             db.note_member("r", user).await.unwrap();
-            db.set_guest("r", user, until, None).await.unwrap();
+            db.set_guest("r", user, until).await.unwrap();
         }
         // The key moved at 1000.
         sqlx::query("INSERT INTO guest_key_moves (room, due, moved_at) VALUES ('r', 0, 1000)")
@@ -399,7 +438,7 @@ mod tests {
         db.note_member("r", sam).await.unwrap();
         assert_eq!(
             db.ticket_listeners("r", "example.org").await.unwrap(),
-            [(sam, "sam@example.org".to_string())]
+            [(sam, "sam@example.org".to_string(), None)]
         );
         assert!(
             db.ticket_listeners("other", "example.org")
@@ -425,7 +464,7 @@ mod tests {
         let sam = db.create_user("Sam", "sam password").await.unwrap().id;
         db.note_member("r", sam).await.unwrap();
         assert!(!db.keep_guest("r", sam).await.unwrap());
-        db.set_guest("r", sam, 1_000_000, None).await.unwrap();
+        db.set_guest("r", sam, 1_000_000).await.unwrap();
         assert!(db.keep_guest("r", sam).await.unwrap());
         assert!(
             db.guests(None, None, "example.org")
@@ -436,8 +475,88 @@ mod tests {
         assert!(!db.end_guest("r", sam, 5_000_000).await.unwrap());
         assert!(db.is_member("r", sam).await.unwrap());
         // Opening the channel again leaves a guest a guest.
-        db.set_guest("r", sam, 2_000_000, None).await.unwrap();
+        db.set_guest("r", sam, 2_000_000).await.unwrap();
         db.note_member("r", sam).await.unwrap();
         assert_eq!(db.guests(None, None, "example.org").await.unwrap().len(), 1);
+    }
+
+    /// Guests and ticket Listeners from before their devices signed
+    /// for the ticket are put out by the migration that brings the
+    /// signatures in: no member's device would take such a guest out of
+    /// the encrypted group, or hold such a Listener to listening. The
+    /// channels' tickets of before go too. Members, those who signed,
+    /// and the tickets that are no channel's stay.
+    #[tokio::test]
+    async fn who_joined_with_a_ticket_and_signed_for_nothing_is_put_out_once() {
+        let db = Db::open_at_migration(42).await.unwrap();
+        let mut ids = Vec::new();
+        for name in ["Kim", "Sam", "Ana", "Bo", "Eve"] {
+            ids.push(db.create_user(name, "a password").await.unwrap().id);
+        }
+        let [kim, sam, ana, bo, eve] = ids[..] else {
+            unreachable!()
+        };
+        let member = |room: &'static str,
+                      user: i64,
+                      guest: Option<i64>,
+                      listener: bool,
+                      accept: Option<&'static str>| {
+            let db = db.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO channel_members
+                            (room, user_id, last_open, guest_until, listener, guest_accept)
+                     VALUES (?, ?, 1, ?, ?, ?)",
+                )
+                .bind(room)
+                .bind(user)
+                .bind(guest)
+                .bind(listener)
+                .bind(accept)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+            }
+        };
+        // Kim is a member. Sam is a guest who signed for nothing, Ana
+        // one who signed. Bo joined to listen and signed for nothing.
+        // Eve is a guest of another channel, unsigned too.
+        member("r", kim, None, false, None).await;
+        member("r", sam, Some(2_000_000_000), false, None).await;
+        member("r", ana, Some(2_000_000_000), false, Some("{}")).await;
+        member("r", bo, None, true, None).await;
+        member("other", eve, Some(2_000_000_000), false, None).await;
+        for (room, hash) in [("r", 1u8), ("pair", 2), ("contact:7", 3)] {
+            sqlx::query(
+                "INSERT INTO join_tickets (room, hash, maker, created_at) VALUES (?, ?, 'kim@example.org', 1)",
+            )
+            .bind(room)
+            .bind(vec![hash; 32])
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+
+        db.migrate().await.unwrap();
+
+        let left: Vec<(String, i64)> =
+            sqlx::query_as("SELECT room, user_id FROM channel_members ORDER BY room, user_id")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(left, [("r".to_string(), kim), ("r".to_string(), ana)]);
+        // A guest who left still holds the key: both channels are due a
+        // move to a new one.
+        let now = 3_000_000_000;
+        assert!(db.key_move_due("r", now).await.unwrap());
+        assert!(db.key_move_due("other", now).await.unwrap());
+        let tickets: Vec<String> =
+            sqlx::query_scalar("SELECT room FROM join_tickets ORDER BY room")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(tickets, ["contact:7", "pair"]);
+        // Run again, as at every start, it does nothing more.
+        db.migrate().await.unwrap();
     }
 }

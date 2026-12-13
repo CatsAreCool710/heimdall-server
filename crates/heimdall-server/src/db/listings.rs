@@ -248,9 +248,11 @@ impl Db {
         address: &str,
         now: i64,
         own: &str,
+        token: Option<&heimdall_proto::RequestToken>,
         shown: &(dyn Fn(&str) -> bool + Sync),
     ) -> anyhow::Result<AskResult> {
         let asker = asker_key(address);
+        let token = token.map(heimdall_proto::RequestToken::to_text);
         let mut tx = self.begin_write().await?;
         let before: Option<(i64, Option<i64>)> =
             sqlx::query_as("SELECT at, handled_at FROM join_requests WHERE room = ? AND asker = ?")
@@ -259,7 +261,21 @@ impl Db {
                 .fetch_optional(&mut *tx)
                 .await?;
         match before {
-            Some((at, None)) if at > now - WAITS => return Ok(AskResult::Waiting),
+            Some((at, None)) if at > now - WAITS => {
+                // The device that asks now may not be the one that
+                // asked first: the newest token is the one kept, so
+                // the answer reaches a device that waits for it.
+                if token.is_some() {
+                    sqlx::query("UPDATE join_requests SET token = ? WHERE room = ? AND asker = ?")
+                        .bind(&token)
+                        .bind(room)
+                        .bind(&asker)
+                        .execute(&mut *tx)
+                        .await?;
+                    tx.commit().await?;
+                }
+                return Ok(AskResult::Waiting);
+            }
             Some((_, Some(handled))) if handled > now - ASK_AGAIN_SECONDS as i64 => {
                 return Ok(AskResult::TooMany);
             }
@@ -292,24 +308,43 @@ impl Db {
             return Ok(AskResult::TooMany);
         }
         sqlx::query(
-            "INSERT INTO join_requests (room, asker, address, at) VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO join_requests (room, asker, address, at, token)
+             VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT (room, asker) DO UPDATE SET address = excluded.address,
-                 at = excluded.at, handled_at = NULL",
+                 at = excluded.at, handled_at = NULL, token = excluded.token",
         )
         .bind(room)
         .bind(&asker)
         .bind(address)
         .bind(now)
+        .bind(&token)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
         Ok(AskResult::Sent)
     }
 
+    /// The token of the request of the account at `address` to join
+    /// `room`, if it has one.
+    pub async fn request_token(
+        &self,
+        room: &str,
+        address: &str,
+    ) -> anyhow::Result<Option<heimdall_proto::RequestToken>> {
+        let token: Option<String> =
+            sqlx::query_scalar("SELECT token FROM join_requests WHERE room = ? AND asker = ?")
+                .bind(room)
+                .bind(asker_key(address))
+                .fetch_optional(&self.pool)
+                .await?
+                .flatten();
+        Ok(token.and_then(|t| heimdall_proto::RequestToken::from_text(&t)))
+    }
+
     /// The requests to join `room` that wait, oldest first.
     pub async fn join_requests(&self, room: &str, now: i64) -> anyhow::Result<Vec<JoinRequest>> {
-        let rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT address, at FROM join_requests
+        let rows: Vec<(String, i64, Option<String>)> = sqlx::query_as(
+            "SELECT address, at, token FROM join_requests
               WHERE room = ? AND handled_at IS NULL AND at > ? ORDER BY at, asker",
         )
         .bind(room)
@@ -318,9 +353,10 @@ impl Db {
         .await?;
         Ok(rows
             .into_iter()
-            .map(|(from, at)| JoinRequest {
+            .map(|(from, at, token)| JoinRequest {
                 from,
                 at: u64::try_from(at).unwrap_or(0),
+                token: token.and_then(|t| heimdall_proto::RequestToken::from_text(&t)),
             })
             .collect())
     }
@@ -469,7 +505,7 @@ mod tests {
     /// Asks to join `den` as `address`, on a server whose own domain
     /// is example.org, for a channel that bans nobody.
     async fn ask(db: &Db, address: &str, now: i64) -> AskResult {
-        db.ask_to_join("den", address, now, ORG, &|_| true)
+        db.ask_to_join("den", address, now, ORG, None, &|_| true)
             .await
             .unwrap()
     }
@@ -516,7 +552,7 @@ mod tests {
         let ask_as = |address: String| {
             let db = db.clone();
             async move {
-                db.ask_to_join("den", &address, now, ORG, &banned)
+                db.ask_to_join("den", &address, now, ORG, None, &banned)
                     .await
                     .unwrap()
             }
@@ -568,7 +604,8 @@ mod tests {
             waiting,
             [JoinRequest {
                 from: "Kim@Example.NET".into(),
-                at: 1_000_000
+                at: 1_000_000,
+                token: None,
             }]
         );
         // Dealt with, it waits no more, and the same account asks again

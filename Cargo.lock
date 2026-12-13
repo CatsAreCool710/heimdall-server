@@ -2167,6 +2167,7 @@ dependencies = [
 name = "heimdall-proto"
 version = "0.1.0"
 dependencies = [
+ "base16ct 0.2.0",
  "base64 0.23.1",
  "ed25519-dalek",
  "hkdf 0.12.4",
@@ -2179,12 +2180,14 @@ dependencies = [
  "serde_json",
  "serde_with",
  "sha2 0.10.9",
+ "subtle",
  "thiserror 2.0.21",
  "tls_codec 0.5.0",
  "unicode-properties",
  "unicode-security",
  "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

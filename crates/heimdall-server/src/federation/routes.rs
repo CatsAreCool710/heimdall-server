@@ -333,9 +333,16 @@ async fn ask(
         // As the asker's server spells the name.
         let (name, _) = heimdall_proto::split_address(&query.from);
         let from = format!("{name}@{}", signed.origin);
-        crate::rooms::ask_here(&state, &from, None, Some(&signed.origin), &query.name)
-            .await
-            .map_err(|e| failed("a request to join from another server", &e))?
+        crate::rooms::ask_here(
+            &state,
+            &from,
+            None,
+            Some(&signed.origin),
+            &query.name,
+            query.token.as_ref(),
+        )
+        .await
+        .map_err(|e| failed("a request to join from another server", &e))?
     };
     Ok(axum::Json(AskAnswer { result }))
 }

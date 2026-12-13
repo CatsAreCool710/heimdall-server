@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use heimdall_proto::{
     AudioDown, AudioUp, ECHO_STREAM, LookupProblem, MAX_GROUP_MESSAGE, MAX_HISTORY_BATCH,
     MAX_MESSAGE, MAX_MOVE_NOTE, MAX_NOTE, MAX_SEALED_WELCOME, REMOTE_PROOF_SECONDS, Reach,
-    Retention, RoomCommit, RoomEvent, RoomRequest, ServerMessage, ServerRole, room_id, valid_room,
+    Retention, RoomEvent, RoomRequest, ServerMessage, ServerRole, room_id, valid_room,
     verify_remote_room_proof, verify_room_proof,
 };
 
@@ -37,7 +37,7 @@ const MAX_ROSTER: usize = 16 * 1024;
 /// The length of an `owner`: a SHA-256.
 const OWNER_LEN: usize = 32;
 /// The longest a channel's signed rules may be.
-const MAX_POLICY: usize = 64 * 1024;
+use heimdall_proto::moderation::MAX_POLICY_BYTES;
 
 /// Longest push watch name: they are random ids.
 pub(crate) const MAX_WATCH: usize = 64;
@@ -685,8 +685,16 @@ impl Rooms {
         self.conns.get(&conn)?.keys.get(room).cloned()
     }
 
-    /// Passes an accepted commit to the room's other connections.
-    pub fn committed(&self, conn: RoomConnId, room: &str, epoch: u64, commit: Vec<u8>) {
+    /// Passes an accepted commit to the room's other connections, with
+    /// what the sender's account signed to join with a ticket.
+    pub fn committed(
+        &self,
+        conn: RoomConnId,
+        room: &str,
+        epoch: u64,
+        commit: Vec<u8>,
+        accept: Option<heimdall_proto::JoinAccept>,
+    ) {
         self.broadcast(
             room,
             Some(conn),
@@ -694,6 +702,7 @@ impl Rooms {
                 room: room.to_string(),
                 epoch,
                 commit,
+                accept,
             },
         );
     }
@@ -789,7 +798,8 @@ impl Rooms {
         }
     }
 
-    /// A channel's Listeners, as its rules list them.
+    /// A channel's Listeners, as its rules list them: a mark of each
+    /// address ([`heimdall_proto::moderation::listener_mark`]).
     pub fn set_listeners(&mut self, room: &str, listeners: Vec<String>) {
         if let Some(live) = self.rooms.get_mut(room) {
             live.listeners = listeners;
@@ -811,10 +821,13 @@ impl Rooms {
         let (Some(live), Some(c)) = (self.rooms.get(room), self.conns.get(&conn)) else {
             return false;
         };
-        live.listeners
-            .iter()
-            .chain(&live.ticket_listeners)
-            .any(|l| heimdall_proto::same_address(l, &c.account))
+        (live
+            .listeners
+            .contains(&heimdall_proto::moderation::listener_mark(&c.account))
+            || live
+                .ticket_listeners
+                .iter()
+                .any(|l| heimdall_proto::same_address(l, &c.account)))
             && self.level_of(room, conn).is_none()
     }
 
@@ -1990,7 +2003,7 @@ async fn handle_inner(
             );
             tell_admins_of_requests(state, &room).await?;
         }
-        RoomRequest::AskToJoin { name } => {
+        RoomRequest::AskToJoin { name, token } => {
             let query = name.clone();
             let asked = move |result, problem| RoomEvent::Asked {
                 name: query.clone(),
@@ -2031,7 +2044,8 @@ async fn handle_inner(
                 {
                     return Ok(send(asked(None, Some(LookupProblem::LocalAccount))));
                 }
-                let result = ask_here(state, &from, Some(user_id), None, &name).await?;
+                let result =
+                    ask_here(state, &from, Some(user_id), None, &name, token.as_ref()).await?;
                 return Ok(send(asked(Some(result), None)));
             };
             let state = state.clone();
@@ -2041,7 +2055,7 @@ async fn handle_inner(
                     (None, _) => Err(LookupProblem::NotFederating),
                     (Some(_), Err(_)) => Err(LookupProblem::Unreachable),
                     (Some(federation), Ok(domain)) => {
-                        federation.ask_to_join(&from, &name, &domain).await
+                        federation.ask_to_join(&from, &name, &domain, token).await
                     }
                 };
                 let event = match answer {
@@ -2541,12 +2555,21 @@ async fn handle_inner(
                 });
                 return Ok(());
             }
-            // The key a guest's signature for its pass is checked
+            // The key an account's signature for its ticket is checked
             // against: the one the account publishes. Looked up before
             // the room is held, since another server may be asked.
-            let guest_key = match &accept {
-                Some(_) => published_key(state, conn, user_id).await?,
-                None => None,
+            // Only where it is needed: for a ticket to an invite-only
+            // channel the account is no member of. Asked ahead of the
+            // check under the lock: if the two differ, the ticket is
+            // refused for its terms and the device asks again.
+            let guest_key = match (&accept, &ticket) {
+                (Some(_), Some(_))
+                    if matches!(db.channel_by_room(&room).await?, Some((None, _)))
+                        && !db.is_member(&room, user_id).await? =>
+                {
+                    published_key(state, conn, user_id).await?
+                }
+                _ => None,
             };
             // Held until the room is open, so new rules cannot slip in
             // between checking them and opening.
@@ -2717,28 +2740,29 @@ async fn handle_inner(
                 if private && !db.is_member(&room, user_id).await? {
                     let account = state.rooms.lock().account(conn);
                     if !on_staff(&found, &account) {
-                        // A guest pass is taken only with the guest's
-                        // own signature for it, and a signature only
-                        // with a guest pass: the device signs what the
-                        // link says, and a link that says other than
-                        // the ticket was changed on the way.
+                        // A ticket is taken only with the account's
+                        // own signature for it: for this ticket, with
+                        // what it makes of its holder. The device signs
+                        // what the link says, and a link that says
+                        // other than the ticket was changed on the way.
                         let now = u64::try_from(history::now()).unwrap_or(0);
+                        let mut record = None;
                         let pass = match &ticket {
                             None => Err(heimdall_proto::TicketRefusal::Needed),
                             Some(ticket) => {
                                 let hash = ticket.hash();
-                                let agreed =
-                                    |pass: crate::db::TicketPass| match (&accept, pass.guest) {
-                                        (None, None) => true,
-                                        (Some(accept), Some(seconds)) => guest_signed(
+                                record = db.ticket_record(&room, ticket).await?;
+                                let agreed = |pass: crate::db::TicketPass| {
+                                    accept.as_ref().is_some_and(|accept| {
+                                        join_signed(
                                             accept,
                                             guest_key.as_deref(),
                                             (&room, &account),
-                                            (&hash, seconds),
+                                            (&hash, pass),
                                             now,
-                                        ),
-                                        _ => false,
-                                    };
+                                        )
+                                    })
+                                };
                                 db.use_ticket(&room, ticket, &account, &agreed).await?
                             }
                         };
@@ -2754,14 +2778,16 @@ async fn handle_inner(
                         // A member from here on, whatever becomes of
                         // this connection: the use is taken.
                         db.note_member(&room, user_id).await?;
+                        // What the account signed, and the ticket as
+                        // its maker signed it, stay with the
+                        // membership: the account's devices show the
+                        // members' devices both.
+                        if let Some(accept) = &accept {
+                            db.set_join(&room, user_id, accept, record.as_ref()).await?;
+                        }
                         if let Some(seconds) = pass.guest {
-                            db.set_guest(
-                                &room,
-                                user_id,
-                                history::now() + i64::from(seconds),
-                                accept.as_ref(),
-                            )
-                            .await?;
+                            db.set_guest(&room, user_id, history::now() + i64::from(seconds))
+                                .await?;
                             new_pass = true;
                         }
                         if pass.listener {
@@ -2815,6 +2841,14 @@ async fn handle_inner(
             if guests_out {
                 drop_emptied(state, &room).await?;
             }
+            // The ticket this account joined with, as its maker signed
+            // it: its devices put it into their changes to the
+            // encrypted group, where the members' devices check it.
+            let ticket = if is_channel {
+                db.join_of(&room, user_id).await?.and_then(|(_, t)| t)
+            } else {
+                None
+            };
             send(RoomEvent::Opened {
                 room: room.clone(),
                 sub,
@@ -2824,6 +2858,7 @@ async fn handle_inner(
                 channel,
                 retention,
                 last,
+                ticket,
             });
             if is_channel {
                 // Every copy kept: the device takes the one the rules pin.
@@ -2894,6 +2929,7 @@ async fn handle_inner(
             uses,
             guest,
             listener,
+            made,
             signature,
         } => {
             let err = |message: &str| RoomEvent::Error {
@@ -2919,17 +2955,49 @@ async fn handle_inner(
                 Ok(_) => return Ok(send(err("That invite link cannot be made."))),
                 Err(why) => return Ok(send(err(&why.to_string()))),
             };
-            // The staff sign the hash and every term. A ticket from one
-            // of them counts only with that signature, so a server that
-            // passes the request on changes nothing of it and makes
-            // none in a staff member's name; and a signature that does
-            // not fit what came is refused, not left out.
-            let action = heimdall_proto::ticket_create_action(&hash, &terms);
-            let by_staff = signature
-                .as_ref()
-                .is_some_and(|sig| signer_level(state, by, &room, &action, sig).is_some());
-            let on_staff = state.rooms.lock().level_of(&room, conn).is_some();
-            if (on_staff || signature.is_some()) && !by_staff {
+            // The maker's device signs the hash and every term, with
+            // the room, the maker and the time. No ticket is taken
+            // without, so a server that passes the request on changes
+            // nothing of it. One from the channel's staff is checked
+            // here against the signed staff list. A member's is kept
+            // as it came: the key that counts for it is the one in the
+            // member's credentials in the encrypted group, which this
+            // server does not see, and the members' devices check it.
+            let account = state.rooms.lock().account(conn);
+            let Some(signature) = signature else {
+                return Ok(send(err(
+                    "This app is too old to make invite links on this server. Update it.",
+                )));
+            };
+            let record = heimdall_proto::TicketRecord {
+                hash: hash.clone(),
+                label: terms.label.clone(),
+                expires_in: terms.expires_in,
+                uses: terms.uses,
+                guest: terms.guest,
+                listener: terms.listener,
+                by: account.clone(),
+                made,
+                signature,
+            };
+            let now = u64::try_from(history::now()).unwrap_or(0);
+            if made.abs_diff(now) > heimdall_proto::TICKET_MADE_SKEW {
+                return Ok(send(err(
+                    "That invite link was signed at another time than this server has. Check the clock of your device.",
+                )));
+            }
+            // As for whatever else the staff sign: the key on the staff
+            // list says who signed, and from a device on another server
+            // the list's address is the account's too.
+            let (admins, on_staff) = {
+                let rooms = state.rooms.lock();
+                (rooms.admins(&room), rooms.level_of(&room, conn).is_some())
+            };
+            let by_staff = admins.iter().any(|a| {
+                (!by.remote || heimdall_proto::same_address(&a.address, &account))
+                    && record.holds(&room, &a.key)
+            });
+            if on_staff && !by_staff {
                 return Ok(send(err(
                     "That invite link is not the one a member of the channel's staff signed.",
                 )));
@@ -2968,7 +3036,6 @@ async fn handle_inner(
                     "You are a guest of this channel. Guests cannot invite people to it.",
                 )));
             }
-            let account = state.rooms.lock().account(conn);
             let made = db
                 .create_pass(
                     &room,
@@ -2978,6 +3045,7 @@ async fn handle_inner(
                     expires_at,
                     uses,
                     crate::db::TicketPass { guest, listener },
+                    Some(&record),
                 )
                 .await?;
             match made {
@@ -3109,7 +3177,7 @@ async fn handle_inner(
                     "Only the channel's admins and owners can make a Listener a member.",
                 )));
             }
-            for (user_id, address) in db.ticket_listeners(&room, &state.config.domain).await? {
+            for (user_id, address, _) in db.ticket_listeners(&room, &state.config.domain).await? {
                 if heimdall_proto::same_address(&address, &who) {
                     db.set_listener(&room, user_id, false).await?;
                 }
@@ -3129,6 +3197,9 @@ async fn handle_inner(
             let _writing = state.room_locks.lock(&room).await;
             state.rooms.lock().leave(conn, &room);
             if is_channel_room(db, &room).await? && db.forget_member(&room, user_id).await? {
+                // A ticket ends with its maker's place.
+                let account = state.rooms.lock().account(conn);
+                db.revoke_tickets_of(&room, &account).await?;
                 // A server whose last account in the channel left has
                 // nobody to follow it for.
                 drop_emptied(state, &room).await?;
@@ -3175,7 +3246,7 @@ async fn handle_inner(
                 from_epoch.filter(|f| *f <= epoch && epoch - *f <= MAX_FETCH_COMMITS)
             {
                 let found = db.room_commits(&room, from).await?;
-                let bytes: usize = found.iter().map(|(_, c)| c.len()).sum();
+                let bytes: usize = found.iter().map(|c| c.commit.len()).sum();
                 // With any gone, or too many to send, the device joins
                 // afresh instead.
                 if found.len() as u64 == epoch - from && bytes <= MAX_FETCH_BYTES {
@@ -3183,10 +3254,6 @@ async fn handle_inner(
                     caught_up = true;
                 }
             }
-            let commits = commits
-                .into_iter()
-                .map(|(epoch, commit)| RoomCommit { epoch, commit })
-                .collect();
             send(RoomEvent::State {
                 room,
                 epoch: Some(epoch),
@@ -3287,7 +3354,18 @@ async fn handle_inner(
                 reject(state, conn, room, "Too many member changes. Wait a minute.");
                 return Ok(());
             }
-            match db.commit_room(&room, epoch, &commit, &group_info).await? {
+            // What this account signed to join with a ticket goes with
+            // its commits, where its ticket is kept too: a device that
+            // comes into the group shows the ticket, and the members'
+            // devices check the two against each other.
+            let accept = db
+                .join_of(&room, user_id)
+                .await?
+                .and_then(|(accept, ticket)| ticket.map(|_| accept));
+            match db
+                .commit_room(&room, epoch, &commit, &group_info, accept.as_ref())
+                .await?
+            {
                 Some(new_epoch) => {
                     let rooms = state.rooms.lock();
                     // The sender hears first, so its next commit cannot overtake.
@@ -3298,7 +3376,7 @@ async fn handle_inner(
                             epoch: new_epoch,
                         },
                     );
-                    rooms.committed(conn, &room, epoch, commit);
+                    rooms.committed(conn, &room, epoch, commit, accept);
                 }
                 None => reject(
                     state,
@@ -3413,7 +3491,7 @@ async fn handle_inner(
                 });
                 return Ok(());
             }
-            if policy.policy.len() > MAX_POLICY {
+            if policy.policy.len() > MAX_POLICY_BYTES {
                 send(RoomEvent::Error {
                     room: None,
                     request: None,
@@ -3553,7 +3631,7 @@ async fn handle_inner(
             if !open(&room) {
                 return Ok(send(err("Open the conversation first.")));
             }
-            if policy.policy.len() > MAX_POLICY || roster.roster.len() > MAX_ROSTER {
+            if policy.policy.len() > MAX_POLICY_BYTES || roster.roster.len() > MAX_ROSTER {
                 return Ok(send(err("Those channel settings are too long.")));
             }
             if !state.throttle.edit(user_id) {
@@ -3929,7 +4007,7 @@ async fn handle_inner(
                     "Something went wrong (that move note is too large). Try again.".into(),
                 )));
             }
-            if policy.policy.len() > MAX_POLICY {
+            if policy.policy.len() > MAX_POLICY_BYTES {
                 return Ok(send(err("Those channel settings are too long.".into())));
             }
             // The new room's id is a hash of its auth key, as for Open.
@@ -4327,6 +4405,7 @@ pub(crate) async fn ask_here(
     user_id: Option<i64>,
     origin: Option<&str>,
     name: &str,
+    token: Option<&heimdall_proto::RequestToken>,
 ) -> anyhow::Result<heimdall_proto::AskResult> {
     use heimdall_proto::AskResult;
     let db = &state.db;
@@ -4364,16 +4443,26 @@ pub(crate) async fn ask_here(
     // is kept, so that asking again is answered as it is for others,
     // and the channel's admins are never shown it. Whoever is banned is
     // not told here.
+    let token_before = match token {
+        Some(_) => db.request_token(&room, address).await?,
+        None => None,
+    };
     let result = db
         .ask_to_join(
             &room,
             address,
             history::now(),
             &state.config.domain,
+            token,
             &|from| rules.allows(from),
         )
         .await?;
-    if result == AskResult::Sent && rules.allows(address) {
+    // A request that waits may have a new token, from another of the
+    // asker's devices: its admins are told again, so that their devices
+    // answer with the one that is kept.
+    let new_token =
+        result == AskResult::Waiting && token.is_some_and(|t| token_before.as_ref() != Some(t));
+    if (result == AskResult::Sent || new_token) && rules.allows(address) {
         tell_admins_of_requests(state, &room).await?;
     }
     Ok(result)
@@ -4460,7 +4549,7 @@ fn first_state(
     if roster.roster.len() > MAX_ROSTER
         || rules
             .as_ref()
-            .is_some_and(|r| r.policy.len() > MAX_POLICY || !fit(r, domain, reach))
+            .is_some_and(|r| r.policy.len() > MAX_POLICY_BYTES || !fit(r, domain, reach))
     {
         return None;
     }
@@ -4484,7 +4573,7 @@ fn rule_listeners(room: &str, channel: &Option<ChannelState>) -> Vec<String> {
     channel
         .as_ref()
         .and_then(|c| server_rules(c, room))
-        .map(|p| p.listeners.into_iter().map(|l| l.address).collect())
+        .map(|p| p.listeners)
         .unwrap_or_default()
 }
 
@@ -4521,19 +4610,21 @@ async fn published_key(
         .map(|i| i.identity_key))
 }
 
-/// Whether `accept` is the signature of the account at `account` for a
-/// guest pass to `room`: for the ticket of hash `hash` and its
-/// `seconds`, signed just now by the key the account publishes.
-fn guest_signed(
-    accept: &heimdall_proto::GuestAccept,
+/// Whether `accept` is the signature of the account at `account` for
+/// joining `room` with a ticket: the ticket of hash `hash`, with what
+/// that ticket makes of its holder, signed just now by the key the
+/// account publishes.
+fn join_signed(
+    accept: &heimdall_proto::JoinAccept,
     key: Option<&[u8]>,
     (room, account): (&str, &str),
-    (hash, seconds): (&[u8], u32),
+    (hash, pass): (&[u8], crate::db::TicketPass),
     now: u64,
 ) -> bool {
     heimdall_proto::same_address(&accept.address, account)
         && accept.ticket == hash
-        && accept.seconds == seconds
+        && accept.seconds == pass.guest.unwrap_or(0)
+        && accept.listener == pass.listener
         && accept.at.abs_diff(now) <= heimdall_proto::GUEST_ACCEPT_SKEW
         && key.is_some_and(|key| accept.holds(room, key))
 }
@@ -4612,8 +4703,7 @@ impl Signer<'_> {
 /// server.
 /// Said when rules list as a Listener something that is no whole
 /// address, or too many.
-const LISTENERS_NOT_WHOLE: &str =
-    "A Listener is named by a whole address, like kim@example.org, and a channel has at most 1000.";
+const LISTENERS_NOT_WHOLE: &str = "A channel has at most 1,000 Listeners, and its list is in the form that current apps write. Update your app.";
 
 const BANS_NOT_WHOLE: &str =
     "A ban names a whole address, like kim@example.org, or a whole server, like @example.org.";

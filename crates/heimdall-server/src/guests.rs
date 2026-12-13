@@ -66,17 +66,21 @@ async fn end_over(state: &AppState) -> anyhow::Result<()> {
 pub(crate) async fn passes(state: &AppState, room: &str) -> anyhow::Result<RoomEvent> {
     let domain = &state.config.domain;
     let guests = state.db.guest_infos(room, domain).await?;
-    let listeners: Vec<String> = state
-        .db
-        .ticket_listeners(room, domain)
-        .await?
+    let joined = state.db.ticket_listeners(room, domain).await?;
+    // The room holds every one of them to it. The members are handed
+    // what each of them signed: their devices hold an account to
+    // listening on its own signature, never on this server's word.
+    state.rooms.lock().set_ticket_listeners(
+        room,
+        joined
+            .iter()
+            .map(|(_, address, _)| address.clone())
+            .collect(),
+    );
+    let listeners = joined
         .into_iter()
-        .map(|(_, address)| address)
+        .filter_map(|(_, _, accept)| accept)
         .collect();
-    state
-        .rooms
-        .lock()
-        .set_ticket_listeners(room, listeners.clone());
     Ok(RoomEvent::Passes {
         room: room.to_string(),
         guests,
@@ -93,7 +97,7 @@ pub(crate) async fn settle_listeners(
     rules: &heimdall_proto::moderation::Policy,
 ) -> anyhow::Result<()> {
     let mut changed = false;
-    for (user_id, address) in state
+    for (user_id, address, _) in state
         .db
         .ticket_listeners(room, &state.config.domain)
         .await?
@@ -129,7 +133,7 @@ pub(crate) async fn end_guests(state: &AppState, room: Option<&str>) -> anyhow::
     let mut out = false;
     let mut ended: BTreeMap<String, Vec<String>> = BTreeMap::new();
     // What each of them signed to join, for the members' devices.
-    let mut accepted: BTreeMap<String, Vec<heimdall_proto::GuestAccept>> = BTreeMap::new();
+    let mut accepted: BTreeMap<String, Vec<heimdall_proto::JoinAccept>> = BTreeMap::new();
     let mut unwatch = Vec::new();
     for guest in over {
         let staff = state

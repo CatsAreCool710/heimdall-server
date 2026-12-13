@@ -764,6 +764,48 @@ joins with it, checks it against the hashes it keeps, and counts one
 use. It does not write tickets or their hashes to the log or to `audit
 list`.
 
+The app that makes a link signs it with its account's key: the room,
+the maker's address, the hash of the ticket, how long the link lasts,
+how many accounts it lets in, whether it is a guest pass and for how
+long, whether it is listen-only, its label, and the time. Your server
+refuses a link with no signature: "This app is too old to make invite
+links on this server. Update it." It refuses one signed more than 5
+minutes from its own clock: "That invite link was signed at another
+time than this server has. Check the clock of your device." It keeps
+the signed link with the hash.
+
+- From someone on the channel's staff, your server takes a link only if
+  the signature is by a key on the channel's signed staff list, and
+  refuses any other: "That invite link is not the one a member of the
+  channel's staff signed." A server between that person's app and yours
+  can therefore not change the link or make one in their name.
+- From any other member, your server keeps the signature as it comes.
+  It has no list of members' keys to check it against. The members'
+  apps check it, against the keys in the channel's encrypted group.
+- An account that joins with a link signs for it with its own key: this
+  account joins this channel with this ticket, as a guest for the time
+  the link says or as a member, to listen only or not, at this time.
+  Your server lets nobody in without that signature. It checks it
+  against the key the account publishes, which for an account of
+  another server it asks that server for. It refuses a signature that
+  is for another account, another ticket or other terms than the link
+  has, or that was made more than 5 minutes from your server's clock.
+  The person's app then says "This invite link did not check out", and
+  no use of the link is counted. A server clock that is more than 5
+  minutes off refuses every join with a link.
+- Your server hands the signed link to the account that joined with
+  it, each time one of its devices opens the channel. The device shows
+  it to the channel's members inside the encrypted group. Your server
+  sends what the account signed along with that account's changes to
+  the group. The members' apps check the two against each other and
+  against the maker's key, and take out of the group an account whose
+  link does not check out. Your server cannot read what the device
+  shows in the group, and its word alone lets nobody stay.
+- A link ends with its maker's place in the channel. Your server
+  revokes the links of an account that leaves the channel, that the
+  channel's rules ban, or that your staff block from it. A kick ends no
+  link.
+
 An account that opened the channel in the last 365 days is a member and
 opens it again without a link. So does an account on the channel's
 staff. Anyone else needs a link that has not ended, has a use left and
@@ -810,30 +852,12 @@ member for that long, counted from joining. Your server keeps the end
 with the membership and tells the channel's members who is a guest
 until when.
 
-- A guest's app signs for the pass with the account's own key: that
-  this account joins this channel as a guest, for the time the invite
-  link says, with this ticket. Your server lets a guest in only with
-  that signature. It checks it against the key the account publishes,
-  which for an account of another server it asks that server for. It
-  refuses a signature that is for another account, another ticket or
-  another length than the pass has, or that was made more than 5
-  minutes from your server's clock. The person's app then says "This
-  invite link did not check out", and no use of the link is counted. A
-  server clock that is more than 5 minutes off refuses every guest.
-- Your server keeps what the guest signed with the membership, and
-  hands it to the channel's members with the list of guests and again
-  when the pass ends. Their apps take the guest out of the channel's
-  encrypted group only on that signature. Your server's word alone
-  takes nobody out of a group.
-- A member of the channel's staff signs each invite link they make,
-  over all of it: how long it lasts, how many it lets in, whether it is
-  a guest pass and for how long, whether it is listen-only, and its
-  label. Your server takes a link from someone on the channel's staff
-  only with that signature, and refuses one whose signature does not
-  fit: "That invite link is not the one a member of the channel's
-  staff signed." A server between that person's app and yours can
-  therefore not change the link.
-
+- A guest's app signs for the pass as for any invite link, and the
+  signature says how long the pass lasts. Your server keeps what the
+  guest signed with the membership, and hands it to the channel's
+  members with the list of guests and again when the pass ends. Their
+  apps take the guest out of the channel's encrypted group only on that
+  signature. Your server's word alone takes nobody out of a group.
 - Your server looks for passes that are over every 2 seconds. It puts
   the guest's connections out, forgets the membership, and tells the
   channel's members. The account opens the channel again only with a
@@ -852,9 +876,9 @@ until when.
   cannot: it has no key. Until one of them is connected, the channel
   keeps its key.
 - An Admin or Owner of the channel can make a guest a member whose time
-  does not end. Your server then forgets what the guest signed, and the
-  channel's signed rules say that the guest was kept. Someone on the
-  channel's staff is never put out as a guest.
+  does not end. The channel's signed rules then say that the guest was
+  kept, and your server ends the pass. Someone on the channel's staff is
+  never put out as a guest.
 - Your server ends passes by its clock. After the clock jumps by more
   than an hour, or reads a time before 2026, it ends no pass for a day,
   as it deletes nothing else by time then.
@@ -869,12 +893,20 @@ until when.
   about one is written to the log or the audit record.
 
 Migration 0039 adds `join_tickets.guest`, `channel_members.guest_until`
-and the table `guest_key_moves`. Migration 0042 adds
-`channel_members.guest_accept`, what a guest signed. A guest who joined
-before migration 0042 has none: your server puts that guest out when
-the pass ends and lets the account in no more, and the members' apps
-leave that guest in the encrypted group. To take such a guest out of
-the group, one of the channel's staff kicks or bans the account.
+and the table `guest_key_moves`. Migration 0042 adds what a guest
+signed. Migration 0043 keeps that for every join with a link, as
+`channel_members.join_accept`, and adds `join_tickets.record`, the link
+as its maker signed it, and `channel_members.join_ticket`, the signed
+link a member joined with. Migration 0044 adds `room_commits.accept`,
+what a member signed, kept with that member's changes to the encrypted
+group.
+
+Migration 0043 also puts out what came before the signatures. It
+revokes every invite link to a channel. It ends the membership of every
+guest, and of everyone who joined with a listen-only link, whose app
+signed nothing when it joined. For each channel that had such a guest
+it marks a move to a new key as due, so the channel's Admins and Owners
+are told. See Upgrading in the [changelog](../CHANGELOG.md).
 
 ### Listeners
 
@@ -886,12 +918,18 @@ is a Listener from the first moment, and your server keeps that with
 the membership until the rules list the account or an Admin or Owner
 of the channel clears it.
 
-The rules give each Listener the time it was listed. The members' apps
-drop what a Listener in the rules sends, and drop a stored message or
-voice message from one if the time sealed inside it is not before that
-time. They show who joined with a listen-only ticket, and drop nothing
-on your server's word for that: only your server holds such an account
-to listening, until an Admin or Owner lists it in the rules.
+The rules list a mark of each Listener's address: 22 characters made
+from a hash of the address. The members' apps take nothing new from an
+account whose mark is listed, live or stored. What they already have
+from that account stays. No clock is involved, so a Listener's device
+that lies about the time gains nothing.
+
+For someone who joined with a listen-only link, the members' apps go by
+what that account signed when it joined, which your server hands them.
+They hold the account to listening until the channel's signed rules say
+that an Admin or Owner cleared it. Your server's word alone frees
+nobody: an app that has the signature keeps to it while the channel is
+open, even if your server stops listing the account.
 
 - Your server refuses a Listener the floor, messages and nudges. The
   person's app is told, and says so.
@@ -902,8 +940,11 @@ to listening, until an Admin or Owner lists it in the rules.
   rules list.
 - A Listener counts as a member for the limit on members, and receives
   what the channel's members receive.
-- Rules name a Listener by a whole address, as in `kim@example.org`,
-  and list at most 1000. Your server refuses rules that do not.
+- Rules list at most 1,000 Listeners, each as a mark of 22 characters.
+  That many take about 25 KiB of the 64 KiB a channel's rules can have.
+  Your server refuses rules that list more, or anything that is not a
+  mark, such as an address: "A channel has at most 1,000 Listeners, and
+  its list is in the form that current apps write. Update your app."
 - There is no setting and no operator command for Listeners. Server
   staff cannot make anyone a Listener. Nothing about one is written to
   the log or the audit record.

@@ -413,6 +413,7 @@ fn admin_commands() {
                 &format!("sam@{}", file.server.domain),
                 1,
                 &file.server.domain,
+                None,
                 &|_| true,
             )
             .await

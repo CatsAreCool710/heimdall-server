@@ -170,9 +170,12 @@ impl Db {
             } else {
                 row.get::<Option<String>, _>("address")
             };
-            if address.is_some_and(|address| !allowed(&address))
-                && self.forget_member(room, user_id).await?
-            {
+            let Some(address) = address.filter(|address| !allowed(address)) else {
+                continue;
+            };
+            // A ticket ends with its maker's place.
+            self.revoke_tickets_of(room, &address).await?;
+            if self.forget_member(room, user_id).await? {
                 gone += 1;
             }
         }

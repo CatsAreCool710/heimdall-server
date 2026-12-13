@@ -512,7 +512,7 @@ struct Wanted {
     ticket: Option<heimdall_proto::JoinTicket>,
     /// What the device signed for a guest pass, for the hub to check
     /// and keep: passed on as it came.
-    accept: Option<heimdall_proto::GuestAccept>,
+    accept: Option<heimdall_proto::JoinAccept>,
 }
 
 /// Opens a room at another server for `conn`, or says why not.
@@ -1361,6 +1361,7 @@ async fn pass_event(
             talk_limit,
             channel,
             retention,
+            ticket,
             ..
         } => {
             let key = hub_key(&room, hub);
@@ -1480,6 +1481,7 @@ async fn pass_event(
                             channel: channel.clone(),
                             retention: kept,
                             last,
+                            ticket: ticket.clone(),
                         },
                     );
                     for (from, to) in gaps {

@@ -6,7 +6,7 @@
 //! ticket is the room's id, for an account's contact ticket is
 //! [`contact_scope`], and for a pairing ticket is [`PAIR_SCOPE`].
 
-use heimdall_proto::{JoinTicket, MOST_JOIN_TICKETS, TicketInfo, TicketRefusal};
+use heimdall_proto::{JoinTicket, MOST_JOIN_TICKETS, TicketInfo, TicketRecord, TicketRefusal};
 use sqlx::Row;
 use subtle::ConstantTimeEq;
 
@@ -109,12 +109,14 @@ impl Db {
             expires_at,
             uses,
             TicketPass::default(),
+            None,
         )
         .await
     }
 
     /// As [`Db::create_ticket`], for a ticket that makes whoever joins
-    /// with it what `pass` says.
+    /// with it what `pass` says. `record` is the ticket as its maker's
+    /// device signed it, for a channel's ticket.
     #[allow(clippy::too_many_arguments)]
     pub async fn create_pass(
         &self,
@@ -125,7 +127,9 @@ impl Db {
         expires_at: Option<i64>,
         uses: Option<u32>,
         pass: TicketPass,
+        record: Option<&TicketRecord>,
     ) -> anyhow::Result<Option<u64>> {
+        let record = record.map(serde_json::to_string).transpose()?;
         let now = crate::history::now();
         let mut tx = self.pool.begin().await?;
         let (open, same): (i64, i64) = sqlx::query_as(&open_at(
@@ -144,8 +148,8 @@ impl Db {
         let id = sqlx::query(
             "INSERT INTO join_tickets
                     (room, hash, maker, label, created_at, expires_at, uses_left, guest,
-                     listener)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     listener, record)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(room)
         .bind(hash)
@@ -156,6 +160,7 @@ impl Db {
         .bind(uses)
         .bind(pass.guest)
         .bind(pass.listener)
+        .bind(record)
         .execute(&mut *tx)
         .await?
         .last_insert_rowid();
@@ -240,6 +245,54 @@ impl Db {
         .execute(&self.pool)
         .await?;
         Ok(done.rows_affected() > 0)
+    }
+
+    /// Revokes the tickets of `room` that the account at address `by`
+    /// made, as addresses are compared, and says how many still let
+    /// someone in: a ticket ends with its maker's place in the channel.
+    pub async fn revoke_tickets_of(&self, room: &str, by: &str) -> anyhow::Result<u32> {
+        let now = crate::history::now();
+        let mut tx = self.pool.begin().await?;
+        let rows = sqlx::query(&open_at(
+            "SELECT id, maker, {open} AS open FROM join_tickets WHERE room = ?1",
+            "?2",
+        ))
+        .bind(room)
+        .bind(now)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut open = 0u32;
+        for row in rows {
+            if !heimdall_proto::same_address(&row.get::<String, _>("maker"), by) {
+                continue;
+            }
+            open += u32::from(row.get::<bool, _>("open"));
+            sqlx::query("DELETE FROM join_tickets WHERE id = ?")
+                .bind(row.get::<i64, _>("id"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(open)
+    }
+
+    /// The ticket of `room` that `ticket` is, as its maker signed it,
+    /// if the room keeps one with a signature. It takes no use.
+    pub async fn ticket_record(
+        &self,
+        room: &str,
+        ticket: &JoinTicket,
+    ) -> anyhow::Result<Option<TicketRecord>> {
+        let Some(id) = self.find_ticket(room, ticket).await? else {
+            return Ok(None);
+        };
+        let record: Option<String> =
+            sqlx::query_scalar("SELECT record FROM join_tickets WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?
+                .flatten();
+        Ok(record.and_then(|json| serde_json::from_str(&json).ok()))
     }
 
     /// Revokes every ticket of `room`, and says how many still let
@@ -945,6 +998,7 @@ mod tests {
                     guest: Some(3600),
                     listener: true,
                 },
+                None,
             )
             .await
             .unwrap()
@@ -995,6 +1049,7 @@ mod tests {
             None,
             Some(3),
             guest,
+            None,
         )
         .await
         .unwrap()

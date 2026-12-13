@@ -369,6 +369,7 @@ impl Federation {
         from: &str,
         name: &str,
         domain: &str,
+        token: Option<heimdall_proto::RequestToken>,
     ) -> Result<heimdall_proto::AskResult, LookupProblem> {
         if !self.allows(domain) {
             return Err(LookupProblem::NotFederating);
@@ -379,6 +380,7 @@ impl Federation {
         let query = AskQuery {
             from: from.to_string(),
             name: name.trim().to_string(),
+            token,
         };
         let answer: Result<AskAnswer, _> = self.post(domain, "/ask", &query).await;
         match answer {

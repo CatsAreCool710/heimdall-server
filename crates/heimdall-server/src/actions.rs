@@ -518,6 +518,8 @@ pub async fn remove_from_channel(
             (address.clone(), address.clone(), KeptOut::Remote(address))
         }
     };
+    // A ticket ends with its maker's place.
+    db.revoke_tickets_of(room, &about).await?;
     db.audit(&by.name(), did::CHANNEL_BLOCKED, &about, None, &channel)
         .await?;
     Ok(Ok((

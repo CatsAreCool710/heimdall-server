@@ -40,8 +40,10 @@ intends, not as a guarantee.
   every account and, with federation on, to the servers it talks to. It
   also keeps who listed the channel and when. The channel's key and what
   is said in it stay unknown to the server.
-- **Requests to join a listed channel**: the asker's address, the channel
-  and the time. The server shows them to the channel's Admins and
+- **Requests to join a listed channel**: the asker's address, the channel,
+  the time, and a random token that the asker's app made, which the
+  answer to the request carries back so that the app knows the answer
+  is to its own request. The server shows them to the channel's Admins and
   Owners, and deletes each after 30 days, or 24 hours after it was
   answered. It is not told whether a request was accepted or declined.
 - **Invite links to invite-only channels**: for each link, a hash of its
@@ -51,21 +53,29 @@ intends, not as a guarantee.
   channel's key or the ticket. When an account joins with a link, the
   server sees the ticket once, and learns that this account joined that
   room with that link. A link that ended is forgotten 30 days later,
-  or sooner when the channel has more than 200 that ended.
+  or sooner when the channel has more than 200 that ended. With each
+  link the server keeps what its maker's app signed: the same facts,
+  the time and the signature. For each member who joined with a link,
+  it keeps that signed link and what the member's app signed to join:
+  the account's address, the ticket's hash, whether it joined as a
+  guest and for how long, whether it joined to listen only, the time,
+  and the signature. Both are kept with the membership, and handed to
+  the channel's members so that their apps check them.
 - **Guest passes**: for a join ticket that is a guest pass, how long it
   makes its holder a member, and the addresses of the accounts that
   joined with it, until the ticket is forgotten. For each guest of an
-  invite-only channel, when the membership ends, and what the guest's
-  app signed to join: the account's address, the ticket's hash, how
-  long the pass lasts, the time, and the signature. That is kept until
-  the pass ends or an Admin of the channel makes the guest a member,
-  and it is handed to the channel's members. For each invite-only channel that had
+  invite-only channel, when the membership ends. For each invite-only
+  channel that had
   guests, whether a move to a new key is due, when its key last moved,
   and when its Admins were last told. The channel's members are told
   the addresses of its guests and when each pass ends.
-- **Listeners**: a channel's signed rules list the addresses of its
-  Listeners, each with the time it was listed, and of the guests an
-  Admin made members, each with the time. The server keeps the rules. For a join ticket that is
+- **Listeners**: a channel's signed rules list a mark of each
+  Listener's address, a hash cut to 22 characters, and the addresses of
+  the guests and of those who joined to listen that an Admin made full
+  members, each with the time. The server keeps the rules. A mark does
+  not name the account to someone who does not know the address; the
+  server knows the addresses of a channel's members, so it can tell
+  whose mark each is. For a join ticket that is
   listen-only, that it is. For each member who joined with one, that
   they did, until the rules list them or an Admin or Owner of the
   channel clears it. The channel's members are told those addresses.

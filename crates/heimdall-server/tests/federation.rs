@@ -127,6 +127,9 @@ struct Person {
     challenge: Vec<u8>,
     /// The account's address, as addresses are compared.
     address: String,
+    /// The account's secret, if it published keys
+    /// ([`Person::with_keys`]).
+    secret: Option<AccountSecret>,
 }
 
 /// The join ticket these tests use for the invite-only channel of
@@ -139,10 +142,10 @@ fn test_ticket(key: &RoomKey) -> heimdall_proto::JoinTicket {
 
 /// What makes [`test_ticket`] let any number of accounts into the
 /// invite-only channel of `key`, sent by one who has it open.
-/// `request`, a `create_ticket`, signed as one of the channel's staff
-/// signs it on the channel's own server: over the ticket's hash and
-/// every one of its terms.
-fn staff_signed(secret: &AccountSecret, challenge: &[u8], request: RoomRequest) -> RoomRequest {
+/// `request`, a `create_ticket`, signed as the device of the account at
+/// `by` signs it: over the room, the maker, the ticket's hash, every
+/// one of its terms and the time.
+fn staff_signed(secret: &AccountSecret, by: &str, request: RoomRequest) -> RoomRequest {
     let RoomRequest::CreateTicket {
         room,
         hash,
@@ -163,9 +166,15 @@ fn staff_signed(secret: &AccountSecret, challenge: &[u8], request: RoomRequest) 
         guest,
         listener,
     };
-    let action = heimdall_proto::ticket_create_action(&hash, &terms);
+    // By the clock itself: `unix_now` runs ahead of it.
+    let made = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let record = secret.sign_ticket(&room, by, &hash, &terms, made);
     RoomRequest::CreateTicket {
-        signature: Some(secret.sign_admin_action(challenge, &room, &action)),
+        made,
+        signature: Some(record.signature),
         room,
         hash,
         label,
@@ -185,6 +194,7 @@ fn let_in_request(key: &RoomKey) -> RoomRequest {
         uses: None,
         guest: None,
         listener: false,
+        made: 0,
         signature: None,
     }
 }
@@ -200,6 +210,7 @@ impl Person {
             audio: VecDeque::new(),
             challenge: Vec::new(),
             address: heimdall_proto::address_key(name, server.domain),
+            secret: None,
         };
         let (client, request) = heimdall_opaque::login_start(PASSWORD).unwrap();
         person
@@ -227,19 +238,53 @@ impl Person {
     async fn with_keys(server: &Server, name: &str) -> (Person, AccountSecret) {
         let device = format!("{}-device", name.to_lowercase());
         let mut person = Person::login(server, name, &device).await;
-        let secret = AccountSecret::generate();
-        person
-            .send(ClientMessage::SetIdentity {
-                identity: secret.identity_info(),
-                replace: false,
-                device: None,
-                device_list: None,
-            })
-            .await;
-        person
-            .wait(|m| matches!(m, ServerMessage::Devices { .. }).then_some(()))
-            .await;
+        let secret = person.publish_keys().await;
         (person, secret)
+    }
+
+    /// Publishes keys for the account, as its first device does. An
+    /// invite-only channel takes a new member only with the account's
+    /// signature for the ticket, which is checked against them.
+    async fn publish_keys(&mut self) -> AccountSecret {
+        let secret = AccountSecret::generate();
+        self.send(ClientMessage::SetIdentity {
+            identity: secret.identity_info(),
+            replace: false,
+            device: None,
+            device_list: None,
+        })
+        .await;
+        self.wait(|m| matches!(m, ServerMessage::Devices { .. }).then_some(()))
+            .await;
+        self.secret = Some(secret.clone());
+        secret
+    }
+
+    /// What this account's device signs to join the room of `key` with
+    /// `ticket`, a guest pass of `seconds` if that is not 0, and
+    /// listen-only if `listener`. None for an account without keys.
+    fn accept(
+        &self,
+        key: &RoomKey,
+        ticket: &heimdall_proto::JoinTicket,
+        seconds: u32,
+        listener: bool,
+    ) -> Option<heimdall_proto::JoinAccept> {
+        // By the clock itself: `unix_now` runs ahead of it.
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        self.secret.as_ref().map(|secret| {
+            secret.sign_join_accept(
+                &key.id(),
+                &self.address,
+                &ticket.hash(),
+                seconds,
+                listener,
+                at,
+            )
+        })
     }
 
     async fn send(&mut self, msg: ClientMessage) {
@@ -249,7 +294,22 @@ impl Person {
             .unwrap();
     }
 
+    /// Sends `request`. A `create_ticket` that the test did not sign
+    /// gets the time and a signature, as every device gives one: the
+    /// account's own if it has keys. The hub keeps a member's signature
+    /// as it comes, and these tests have no devices that check it.
     async fn ask(&mut self, request: RoomRequest) {
+        let request = match request {
+            RoomRequest::CreateTicket {
+                made: 0,
+                signature: None,
+                ..
+            } => {
+                let secret = self.secret.clone().unwrap_or_else(AccountSecret::generate);
+                staff_signed(&secret, &self.address, request)
+            }
+            other => other,
+        };
         self.send(ClientMessage::Room { request }).await;
     }
 
@@ -487,7 +547,7 @@ impl Person {
     /// channel's staff with the key of `secret`: their ticket counts
     /// only signed.
     async fn make_ticket_as(&mut self, key: &RoomKey, secret: &AccountSecret) {
-        let request = staff_signed(secret, &self.challenge, let_in_request(key));
+        let request = staff_signed(secret, &self.address, let_in_request(key));
         self.ask(request).await;
         self.find(|e| matches!(e, RoomEvent::TicketCreated { .. }).then_some(()))
             .await;
@@ -508,7 +568,7 @@ impl Person {
                 proof: key.prove(&self.challenge),
                 watch: None,
                 ticket: Some(test_ticket(key)),
-                accept: None,
+                accept: self.accept(key, &test_ticket(key), 0, false),
             },
             Some(hub) => {
                 let at = unix_now();
@@ -520,7 +580,7 @@ impl Person {
                     proof: key.prove_remote(&self.challenge, hub, &self.address, at),
                     watch: None,
                     ticket: Some(test_ticket(key)),
-                    accept: None,
+                    accept: self.accept(key, &test_ticket(key), 0, false),
                 }
             }
         };
@@ -1087,7 +1147,8 @@ async fn two_people_on_two_servers_share_a_room() {
         RoomEvent::Committed {
             room: room.clone(),
             epoch: 0,
-            commit: b"commit 1".to_vec()
+            commit: b"commit 1".to_vec(),
+            accept: None,
         }
     );
 
@@ -1978,6 +2039,7 @@ async fn a_hub_that_is_not_what_it_should_be_is_not_believed() {
             channel: None,
             retention: heimdall_proto::Retention::ANY,
             last: 0,
+            ticket: None,
         }),
     )
     .await;
@@ -2188,6 +2250,7 @@ async fn opens_at_the_hub(
                 channel: None,
                 retention: heimdall_proto::Retention::ANY,
                 last: 0,
+                ticket: None,
             },
         },
     )
@@ -3022,6 +3085,7 @@ async fn a_follower_keeps_its_own_people_to_a_channels_bans() {
             channel: Some(channel),
             retention: heimdall_proto::Retention::ANY,
             last: 0,
+            ticket: None,
         },
     };
     let mut sam = Person::login(&all[0], "Sam", "sam-device").await;
@@ -4753,6 +4817,7 @@ async fn a_hub_does_not_speak_for_another_servers_staff() {
             channel: Some(channel),
             retention: heimdall_proto::Retention::ANY,
             last: 0,
+            ticket: None,
         },
     };
 
@@ -4860,6 +4925,7 @@ async fn a_suspended_channel_opens_for_nobody_on_any_server() {
     let all = servers(&[ORG, NET], |_, _| {}).await;
     let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
     let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
+    sam.publish_keys().await;
     all[0].db.set_moderator("Ana", true).await.unwrap();
     let mut staff = Person::login(&all[0], "Ana", "staff-device").await;
 
@@ -4959,8 +5025,11 @@ async fn staff_keep_an_account_of_another_server_out_of_one_channel() {
     let all = servers(&[ORG, NET], |_, _| {}).await;
     let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
     let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
+    sam.publish_keys().await;
     let mut ana = Person::login(&all[1], "Ana", "ana-device").await;
+    ana.publish_keys().await;
     let mut own_sam = Person::login(&all[0], "Sam", "own-device").await;
+    own_sam.publish_keys().await;
     all[0].db.set_moderator("Ana", true).await.unwrap();
     let mut staff = Person::login(&all[0], "Ana", "staff-device").await;
 
@@ -5109,8 +5178,11 @@ async fn a_server_with_nobody_left_in_a_channel_follows_it_no_more() {
     let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
     let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
     let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
+    sam.publish_keys().await;
     let mut ana = Person::login(&all[1], "Ana", "ana-device").await;
+    ana.publish_keys().await;
     let mut eve = Person::login(&all[2], "Ana", "eve-device").await;
+    eve.publish_keys().await;
     all[0].db.set_moderator("Ana", true).await.unwrap();
     let mut staff = Person::login(&all[0], "Ana", "staff-device").await;
 
@@ -5892,7 +5964,9 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
     let all = servers(&[ORG, NET], |_, _| {}).await;
     let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
     let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
+    sam.publish_keys().await;
     let mut ana = Person::login(&all[1], "Ana", "ana-device").await;
+    ana.publish_keys().await;
     let key = RoomKey::random();
     let room = key.id();
     let roster = kim_secret.sign_roster(&NextRoster::first(&room).roster(vec![Admin {
@@ -5916,7 +5990,7 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
         person: &mut Person,
         key: &RoomKey,
         ticket: Option<&JoinTicket>,
-        accept: Option<heimdall_proto::GuestAccept>,
+        accept: Option<heimdall_proto::JoinAccept>,
     ) -> Result<(), TicketRefusal> {
         // A proof is taken once: each is made for a second of its own.
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -5933,7 +6007,11 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
                 proof: key.prove_remote(&person.challenge, ORG, &person.address, at),
                 watch: None,
                 ticket: ticket.cloned(),
-                accept,
+                // Without one from the test, the device signs for a
+                // ticket that is no guest pass and not listen-only, if
+                // the account has keys.
+                accept: accept
+                    .or_else(|| ticket.and_then(|ticket| person.accept(key, ticket, 0, false))),
             })
             .await;
         person
@@ -5959,7 +6037,7 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
     let ticket = JoinTicket::random();
     kim.ask(staff_signed(
         &kim_secret,
-        &kim.challenge,
+        &kim.address,
         RoomRequest::CreateTicket {
             room: room.clone(),
             hash: ticket.hash().to_vec(),
@@ -5968,6 +6046,7 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
             uses: Some(1),
             guest: None,
             listener: false,
+            made: 0,
             signature: None,
         },
     ))
@@ -6001,6 +6080,7 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
         uses: None,
         guest: None,
         listener: false,
+        made: 0,
         signature: None,
     })
     .await;
@@ -6024,7 +6104,7 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
     let pass = JoinTicket::random();
     kim.ask(staff_signed(
         &kim_secret,
-        &kim.challenge,
+        &kim.address,
         RoomRequest::CreateTicket {
             room: room.clone(),
             hash: pass.hash().to_vec(),
@@ -6033,6 +6113,7 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
             uses: Some(1),
             guest: Some(2),
             listener: false,
+            made: 0,
             signature: None,
         },
     ))
@@ -6054,7 +6135,7 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
         try_open(&mut bo, &key, Some(&pass), None).await,
         Err(TicketRefusal::Terms)
     );
-    let signed = bo_secret.sign_guest_accept(&room, &bo_address, &pass.hash(), 2, clock());
+    let signed = bo_secret.sign_join_accept(&room, &bo_address, &pass.hash(), 2, false, clock());
     assert_eq!(
         try_open(&mut bo, &key, Some(&pass), Some(signed.clone())).await,
         Ok(())
@@ -6107,7 +6188,7 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
     let listen = JoinTicket::random();
     kim.ask(staff_signed(
         &kim_secret,
-        &kim.challenge,
+        &kim.address,
         RoomRequest::CreateTicket {
             room: room.clone(),
             hash: listen.hash().to_vec(),
@@ -6116,22 +6197,31 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
             uses: Some(1),
             guest: None,
             listener: true,
+            made: 0,
             signature: None,
         },
     ))
     .await;
     kim.find(|e| matches!(e, RoomEvent::TicketCreated { .. }).then_some(()))
         .await;
-    assert_eq!(try_open(&mut bo, &key, Some(&listen), None).await, Ok(()));
+    // Bo's device signs that he joins to listen: without that the hub
+    // takes him with no such ticket.
+    assert_eq!(
+        try_open(&mut bo, &key, Some(&listen), None).await,
+        Err(TicketRefusal::Terms)
+    );
+    let listens = bo_secret.sign_join_accept(&room, &bo_address, &listen.hash(), 0, true, clock());
+    assert_eq!(
+        try_open(&mut bo, &key, Some(&listen), Some(listens.clone())).await,
+        Ok(())
+    );
+    // The members here and there are handed what Bo signed.
     let listeners = |e: RoomEvent| match e {
         RoomEvent::Passes { listeners, .. } if !listeners.is_empty() => Some(listeners),
         _ => None,
     };
     for person in [&mut kim, &mut sam, &mut bo] {
-        assert_eq!(
-            person.find(listeners).await,
-            std::slice::from_ref(&bo_address)
-        );
+        assert_eq!(person.find(listeners).await, std::slice::from_ref(&listens));
     }
     let talk = || RoomRequest::TalkStart {
         room: room.clone(),
@@ -6163,10 +6253,7 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
             version: 1,
             roster: 1,
             private: true,
-            listeners: vec![heimdall_proto::moderation::Listed {
-                address: sam.address.clone(),
-                since: 1,
-            }],
+            listeners: vec![heimdall_proto::moderation::listener_mark(&sam.address)],
             ..Default::default()
         }),
     })
@@ -6353,7 +6440,10 @@ async fn the_public_list_and_requests_to_join_cross_servers() {
     // is told who asks.
     async fn ask(person: &mut Person, name: &str) -> Result<AskResult, LookupProblem> {
         person
-            .ask(RoomRequest::AskToJoin { name: name.into() })
+            .ask(RoomRequest::AskToJoin {
+                name: name.into(),
+                token: None,
+            })
             .await;
         person
             .find(|e| match e {
@@ -6380,7 +6470,33 @@ async fn the_public_list_and_requests_to_join_cross_servers() {
     let sams = format!("Sam@{NET}");
     assert_eq!(ask(&mut sam, &general_at).await, Ok(AskResult::Sent));
     assert_eq!(waiting(&mut kim).await, [sams.as_str()]);
-    assert_eq!(ask(&mut sam, &general_at).await, Ok(AskResult::Waiting));
+    // Asked again, the request is the one that waits. The token Sam's
+    // device asks with this time crosses with it, and Kim's device is
+    // told it: an invitation that answers the request carries it back.
+    let token = heimdall_proto::RequestToken::random();
+    sam.ask(RoomRequest::AskToJoin {
+        name: general_at.clone(),
+        token: Some(token.clone()),
+    })
+    .await;
+    let again = sam
+        .find(|e| match e {
+            RoomEvent::Asked { result, .. } => Some(result),
+            _ => None,
+        })
+        .await;
+    assert_eq!(again, Some(AskResult::Waiting));
+    let told = kim
+        .find(|e| match e {
+            RoomEvent::JoinRequests { waiting, .. } => Some(waiting),
+            _ => None,
+        })
+        .await;
+    assert_eq!(told.len(), 1);
+    assert_eq!(
+        (told[0].from.as_str(), &told[0].token),
+        (sams.as_str(), &Some(token))
+    );
     // An account that is local to example.org asks to join no channel
     // that other servers can reach, on its own server either: the
     // channel's admins, one of them on example.net, are told who asks.
@@ -6524,7 +6640,10 @@ async fn a_channel_on_one_server_only_is_not_there_for_another_server() {
     }
     async fn ask(person: &mut Person, name: &str) -> Result<AskResult, LookupProblem> {
         person
-            .ask(RoomRequest::AskToJoin { name: name.into() })
+            .ask(RoomRequest::AskToJoin {
+                name: name.into(),
+                token: None,
+            })
             .await;
         person
             .find(|e| match e {
@@ -7094,6 +7213,7 @@ async fn an_account_local_to_its_server_reaches_no_other_server() {
     ));
     kim.ask(RoomRequest::AskToJoin {
         name: channel_at("Lobby", NET),
+        token: None,
     })
     .await;
     assert!(matches!(
@@ -7514,7 +7634,7 @@ async fn a_guests_server_follows_the_channel_no_more_when_the_pass_ends() {
     let pass = JoinTicket::random();
     kim.ask(staff_signed(
         &kim_secret,
-        &kim.challenge,
+        &kim.address,
         RoomRequest::CreateTicket {
             room: room.clone(),
             hash: pass.hash().to_vec(),
@@ -7523,6 +7643,7 @@ async fn a_guests_server_follows_the_channel_no_more_when_the_pass_ends() {
             uses: Some(1),
             guest: Some(2),
             listener: false,
+            made: 0,
             signature: None,
         },
     ))
@@ -7541,11 +7662,12 @@ async fn a_guests_server_follows_the_channel_no_more_when_the_pass_ends() {
         proof: key.prove_remote(&bo.challenge, ORG, &bo.address, at),
         watch: None,
         accept: Some(
-            bo_secret.sign_guest_accept(
+            bo_secret.sign_join_accept(
                 &room,
                 &bo.address,
                 &pass.hash(),
                 2,
+                false,
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()

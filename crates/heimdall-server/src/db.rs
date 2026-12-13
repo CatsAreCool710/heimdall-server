@@ -11,7 +11,9 @@ use std::str::FromStr;
 use anyhow::Context;
 use heimdall_proto::Reach;
 use heimdall_proto::moderation::ChannelState;
-use heimdall_proto::{DeviceCert, IdentityInfo, InboxItem, ServerRole, SignedDeviceList};
+use heimdall_proto::{
+    DeviceCert, IdentityInfo, InboxItem, RoomCommit, ServerRole, SignedDeviceList,
+};
 use sqlx::Row;
 use sqlx::sqlite::{
     SqliteAutoVacuum, SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions,
@@ -796,7 +798,32 @@ impl Db {
         Ok(db)
     }
 
-    async fn migrate(&self) -> anyhow::Result<()> {
+    /// A database in memory with the migrations up to number `last`
+    /// run, as a server of before left it: for tests of what a later
+    /// migration does with what it finds. [`Db::migrate`] runs the rest.
+    #[cfg(test)]
+    pub(crate) async fn open_at_migration(last: i64) -> anyhow::Result<Self> {
+        let options = SqliteConnectOptions::from_str("sqlite::memory:")?;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        let earlier = sqlx::migrate::Migrator {
+            migrations: MIGRATOR
+                .iter()
+                .filter(|m| m.version <= last)
+                .cloned()
+                .collect::<Vec<_>>()
+                .into(),
+            ignore_missing: false,
+            locking: true,
+            no_tx: false,
+        };
+        earlier.run(&pool).await?;
+        Ok(Db { pool })
+    }
+
+    pub(crate) async fn migrate(&self) -> anyhow::Result<()> {
         // A database a newer server has migrated has migrations this one
         // does not know, and sqlx refuses it rather than guess.
         MIGRATOR
@@ -2534,10 +2561,13 @@ impl Db {
         }))
     }
 
-    /// A room's sealed commits from `from` on, oldest first.
-    pub async fn room_commits(&self, id: &str, from: u64) -> anyhow::Result<Vec<(u64, Vec<u8>)>> {
+    /// A room's sealed commits from `from` on, oldest first, each with
+    /// what its sender's account signed to join with a ticket, if it
+    /// joined with one.
+    pub async fn room_commits(&self, id: &str, from: u64) -> anyhow::Result<Vec<RoomCommit>> {
         let rows = sqlx::query(
-            "SELECT epoch, data FROM room_commits WHERE room_id = ? AND epoch >= ? ORDER BY epoch",
+            "SELECT epoch, data, accept FROM room_commits
+              WHERE room_id = ? AND epoch >= ? ORDER BY epoch",
         )
         .bind(id)
         .bind(from as i64)
@@ -2545,7 +2575,13 @@ impl Db {
         .await?;
         Ok(rows
             .into_iter()
-            .map(|r| (r.get::<i64, _>("epoch") as u64, r.get("data")))
+            .map(|r| RoomCommit {
+                epoch: r.get::<i64, _>("epoch") as u64,
+                commit: r.get("data"),
+                accept: r
+                    .get::<Option<String>, _>("accept")
+                    .and_then(|json| serde_json::from_str(&json).ok()),
+            })
             .collect())
     }
 
@@ -2594,13 +2630,17 @@ impl Db {
 
     /// Accepts a commit made in `epoch` if the room is still in it, and
     /// returns the new epoch. Only the first commit for an epoch gets in.
+    /// `accept` is what the sender's account signed to join the channel
+    /// with a ticket, kept with the commit for those who fetch it later.
     pub async fn commit_room(
         &self,
         id: &str,
         epoch: u64,
         commit: &[u8],
         group_info: &[u8],
+        accept: Option<&heimdall_proto::JoinAccept>,
     ) -> anyhow::Result<Option<u64>> {
+        let accept = accept.map(serde_json::to_string).transpose()?;
         let mut tx = self.pool.begin().await?;
         let done = sqlx::query(
             "UPDATE rooms SET epoch = epoch + 1, group_info = ?, updated_at = unixepoch()
@@ -2614,10 +2654,11 @@ impl Db {
         if done.rows_affected() != 1 {
             return Ok(None);
         }
-        sqlx::query("INSERT INTO room_commits (room_id, epoch, data) VALUES (?, ?, ?)")
+        sqlx::query("INSERT INTO room_commits (room_id, epoch, data, accept) VALUES (?, ?, ?, ?)")
             .bind(id)
             .bind(epoch as i64)
             .bind(commit)
+            .bind(accept)
             .execute(&mut *tx)
             .await?;
         // Older commits than a Fetch passes on are of no use to anyone, and
@@ -3614,17 +3655,24 @@ mod tests {
         assert_eq!(channel.await.unwrap(), Ok(true));
         assert!(!db.delete_room("channel").await.unwrap(), "channels stay");
         assert_eq!(
-            db.commit_room("r", 0, b"c0", b"info1").await.unwrap(),
+            db.commit_room("r", 0, b"c0", b"info1", None).await.unwrap(),
             Some(1)
         );
-        assert_eq!(db.commit_room("r", 0, b"late", b"x").await.unwrap(), None);
+        assert_eq!(
+            db.commit_room("r", 0, b"late", b"x", None).await.unwrap(),
+            None
+        );
         assert_eq!(
             db.room("r").await.unwrap(),
             Some((b"auth".to_vec(), 1, b"info1".to_vec()))
         );
         assert_eq!(
             db.room_commits("r", 0).await.unwrap(),
-            [(0, b"c0".to_vec())]
+            [RoomCommit {
+                epoch: 0,
+                commit: b"c0".to_vec(),
+                accept: None,
+            }]
         );
         assert!(db.delete_room("r").await.unwrap());
         assert_eq!(db.room("r").await.unwrap(), None);
@@ -3640,13 +3688,16 @@ mod tests {
             .unwrap();
         let total = MAX_FETCH_COMMITS + 10;
         for epoch in 0..total {
-            let made = db.commit_room("r", epoch, b"c", b"info").await.unwrap();
+            let made = db
+                .commit_room("r", epoch, b"c", b"info", None)
+                .await
+                .unwrap();
             assert_eq!(made, Some(epoch + 1));
         }
         let kept = db.room_commits("r", 0).await.unwrap();
         assert_eq!(kept.len() as u64, MAX_FETCH_COMMITS);
-        assert_eq!(kept[0].0, total - MAX_FETCH_COMMITS, "the oldest go");
-        assert_eq!(kept.last().unwrap().0, total - 1);
+        assert_eq!(kept[0].epoch, total - MAX_FETCH_COMMITS, "the oldest go");
+        assert_eq!(kept.last().unwrap().epoch, total - 1);
     }
 
     #[tokio::test]
