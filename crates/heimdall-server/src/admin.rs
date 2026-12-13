@@ -48,9 +48,10 @@ pub(crate) async fn apply(
     request: AdminRequest,
 ) -> Result<Answer, String> {
     // Look the actor up again every time: their role may have changed
-    // since they logged in.
+    // since they logged in, or they may be suspended.
+    let now = crate::history::now();
     let actor = match state.db.account_by_id(actor_id).await {
-        Ok(Some(a)) if a.role.is_some() && !a.disabled => a,
+        Ok(Some(a)) if a.role.is_some() && !a.disabled && a.suspension(now).is_none() => a,
         Ok(_) => return Err(needs_words(ServerRole::Moderator).into()),
         Err(e) => {
             tracing::error!("admin check: {e:#}");
@@ -319,6 +320,7 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
                     "{name} is a server owner. Owners can only be disabled from the server's command line."
                 ));
             }
+            crate::actions::below(&actor, &account)?;
             db.set_disabled(&account.username, true)
                 .await
                 .map_err(internal)?;
@@ -342,6 +344,15 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
                 .await
                 .map_err(internal)?
                 .ok_or_else(|| format!("No account named {name}."))?;
+            if account.id == actor.id {
+                return Err("You cannot enable your own account.".into());
+            }
+            if account.is_owner() {
+                return Err(format!(
+                    "{name} is a server owner. Owners can only be enabled from the server's command line."
+                ));
+            }
+            crate::actions::below(&actor, &account)?;
             db.set_disabled(&account.username, false)
                 .await
                 .map_err(internal)?;

@@ -95,14 +95,20 @@ impl By<'_> {
                 account.username
             ));
         }
-        if account.role >= actor.role {
-            return Err(format!(
-                "{} is one of the server's staff at your level or above. Ask an owner.",
-                account.username
-            ));
-        }
-        Ok(())
+        below(actor, account)
     }
+}
+
+/// Whether `account` is below staff member `actor`: a staff member acts
+/// on nobody at their own level or above. Says why not.
+pub(crate) fn below(actor: &Account, account: &Account) -> Result<(), String> {
+    if account.role >= actor.role {
+        return Err(format!(
+            "{} is one of the server's staff at your level or above. Ask an owner.",
+            account.username
+        ));
+    }
+    Ok(())
 }
 
 /// What staff wrote, trimmed and checked: at most `most` characters, and
@@ -244,6 +250,12 @@ pub async fn unsuspend(db: &Db, by: By<'_>, name: &str) -> anyhow::Result<Result
         Ok(account) => account,
         Err(problem) => return Ok(Err(problem)),
     };
+    // Lifting is an act on the account like any other: not on oneself,
+    // and not on someone at the same level or above, whose suspension
+    // someone above them may have set.
+    if let Err(problem) = by.may(&account, "lift the suspension of") {
+        return Ok(Err(problem));
+    }
     if !db.unsuspend(&account.username, now()).await? {
         return Ok(Err(format!("{} is not suspended.", account.username)));
     }
@@ -400,6 +412,9 @@ pub async fn unrestrict(db: &Db, by: By<'_>, name: &str) -> anyhow::Result<Resul
     };
     let (about, said) = match whom {
         Whom::Local(account) => {
+            if let Err(problem) = by.may(&account, "open public channels to") {
+                return Ok(Err(problem));
+            }
             if !db.set_restricted(&account.username, false).await? {
                 return Ok(Err(format!(
                     "{} is not kept out of public channels.",
@@ -479,6 +494,9 @@ pub async fn remove_from_channel(
             if by.actor.is_some_and(|actor| actor.id == account.id) {
                 return Ok(Err("You cannot block yourself from a channel.".into()));
             }
+            if let Err(problem) = by.may(&account, "block") {
+                return Ok(Err(problem));
+            }
             if !db.remove_from_channel(room, account.id).await? {
                 return Ok(Err(format!(
                     "{} is already blocked from that channel.",
@@ -526,6 +544,9 @@ pub async fn allow_in_channel(
     };
     let (about, said) = match whom {
         Whom::Local(account) => {
+            if let Err(problem) = by.may(&account, "unblock") {
+                return Ok(Err(problem));
+            }
             if !db.allow_in_channel(room, account.id).await? {
                 return Ok(Err(format!(
                     "{} is not blocked from that channel.",

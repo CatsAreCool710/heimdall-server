@@ -6889,6 +6889,149 @@ async fn admin_said(ws: &mut Ws, request: AdminRequest) -> String {
     }
 }
 
+/// Lifting what the staff did to an account is an act on that account
+/// like any other. Nobody lifts their own suspension or restriction, or
+/// that of someone at their level or above, whom someone above them may
+/// have suspended. A suspended staff member carries out nothing at all.
+/// Disabling and enabling go by the same levels.
+#[tokio::test]
+async fn staff_lift_nothing_of_their_own_or_of_those_at_their_level() {
+    let server = start().await;
+    let db = &server.db;
+    db.set_admin("Kim", true).await.unwrap();
+    db.set_admin("Sam", true).await.unwrap();
+    db.set_moderator("Ana", true).await.unwrap();
+    let mut kim = login(&server.url, "Kim").await;
+    admin_state(&mut kim).await;
+    let mut sam = login(&server.url, "Sam").await;
+    admin_state(&mut sam).await;
+    let mut ana = login(&server.url, "Ana").await;
+    admin_state(&mut ana).await;
+    let named = |name: &str| name.to_string();
+    let later = heimdall_server::history::now() + 3600;
+    let suspended = |name: &'static str| async move {
+        let account = db.find_user(name).await.unwrap().unwrap();
+        account
+            .suspension(heimdall_server::history::now())
+            .is_some()
+    };
+
+    // The operator suspends Sam from the command line. Until the server
+    // next looks, Sam's app is still connected: it lifts nothing, and
+    // does nothing else as one of the staff either.
+    assert!(
+        db.suspend("Sam", later, "From the command line.")
+            .await
+            .unwrap()
+    );
+    for request in [
+        AdminRequest::Unsuspend { name: named("Sam") },
+        AdminRequest::State,
+        AdminRequest::Disable { name: named("Ana") },
+    ] {
+        admin_says_no(&mut sam, request, "Only server staff").await;
+    }
+    assert!(suspended("Sam").await);
+    // Kim is an admin as Sam is: she does not lift it either. An owner
+    // does, or the command line.
+    admin_says_no(
+        &mut kim,
+        AdminRequest::Unsuspend { name: named("Sam") },
+        "at your level or above",
+    )
+    .await;
+    assert!(suspended("Sam").await);
+    // Someone below her she suspends and lets back in.
+    let done = admin_said(
+        &mut kim,
+        AdminRequest::Suspend {
+            name: named("Ana"),
+            seconds: 3600,
+            reason: String::new(),
+            report: None,
+        },
+    )
+    .await;
+    assert!(done.starts_with("Suspended Ana"), "{done}");
+    let done = admin_said(&mut kim, AdminRequest::Unsuspend { name: named("Ana") }).await;
+    assert_eq!(done, "Ana can log in again.");
+    assert!(
+        db.unsuspend("Sam", heimdall_server::history::now())
+            .await
+            .unwrap()
+    );
+
+    // Kept out of public channels: a moderator does not let herself
+    // back in, or an admin.
+    let mut ana = login(&server.url, "Ana").await;
+    admin_state(&mut ana).await;
+    assert!(db.set_restricted("Ana", true).await.unwrap());
+    assert!(db.set_restricted("Sam", true).await.unwrap());
+    admin_says_no(
+        &mut ana,
+        AdminRequest::Unrestrict { name: named("Ana") },
+        "your own account",
+    )
+    .await;
+    admin_says_no(
+        &mut ana,
+        AdminRequest::Unrestrict { name: named("Sam") },
+        "at your level or above",
+    )
+    .await;
+    for name in ["Ana", "Sam"] {
+        assert!(db.find_user(name).await.unwrap().unwrap().restricted);
+    }
+    let done = admin_said(&mut kim, AdminRequest::Unrestrict { name: named("Ana") }).await;
+    assert_eq!(done, "Ana can open public channels again.");
+
+    // Blocked from one channel: a moderator blocks nobody above her,
+    // and lets neither herself nor them back in.
+    let mut owner = connect(&server.url, "Kim").await;
+    let club = plain_channel(&mut owner, "Club").await;
+    let block = |name: &str| AdminRequest::RemoveFromChannel {
+        room: club.id(),
+        name: named(name),
+    };
+    let allow = |name: &str| AdminRequest::AllowInChannel {
+        room: club.id(),
+        name: named(name),
+    };
+    admin_says_no(&mut ana, block("Sam"), "at your level or above").await;
+    admin_done(&mut kim, block("Ana")).await;
+    admin_says_no(&mut ana, allow("Ana"), "your own account").await;
+    let sam_id = db.find_user("Sam").await.unwrap().unwrap().id;
+    assert!(db.remove_from_channel(&club.id(), sam_id).await.unwrap());
+    admin_says_no(&mut ana, allow("Sam"), "at your level or above").await;
+    assert!(db.removed_from(&club.id(), sam_id).await.unwrap());
+    admin_done(&mut kim, allow("Ana")).await;
+
+    // Disabling and enabling: not someone at the same level, whichever
+    // way. Someone below, both ways.
+    admin_says_no(
+        &mut kim,
+        AdminRequest::Disable { name: named("Sam") },
+        "at your level or above",
+    )
+    .await;
+    assert!(db.set_disabled("Sam", true).await.unwrap());
+    admin_says_no(
+        &mut kim,
+        AdminRequest::Enable { name: named("Sam") },
+        "at your level or above",
+    )
+    .await;
+    assert!(db.find_user("Sam").await.unwrap().unwrap().disabled);
+    admin_done(&mut kim, AdminRequest::Disable { name: named("Ana") }).await;
+    admin_done(&mut kim, AdminRequest::Enable { name: named("Ana") }).await;
+    admin_says_no(
+        &mut kim,
+        AdminRequest::Enable { name: named("Kim") },
+        "your own account",
+    )
+    .await;
+}
+
 /// Waits for the server to end a connection, with the suspension it
 /// gives: until when, and the reason.
 async fn ended_suspended(ws: &mut Ws) -> (i64, String) {

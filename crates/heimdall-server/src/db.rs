@@ -1391,6 +1391,12 @@ impl Db {
     /// Checks a token. Expired tokens, and tokens of disabled accounts, do
     /// not count. A link token is used up by this; a device token's time
     /// is extended.
+    ///
+    /// A browser session does not count while its account is suspended:
+    /// the web pages are closed to it, the staff's among them. A device
+    /// or link token of a suspended account is still found, so that the
+    /// login can say until when ([`Account::suspension`]): whoever asks
+    /// with one checks that.
     pub async fn use_token(
         &self,
         token: &str,
@@ -1414,6 +1420,11 @@ impl Db {
             scopes: row.get("scopes"),
             app: row.get::<i64, _>("app") != 0,
         };
+        if matches!(kind, TokenKind::Web)
+            && found.account.suspension(crate::history::now()).is_some()
+        {
+            return Ok(None);
+        }
         match kind {
             TokenKind::Link => {
                 // Single use: whoever deletes it first gets it.

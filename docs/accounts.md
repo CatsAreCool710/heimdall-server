@@ -171,8 +171,10 @@ Admins also look after accounts:
 - Approve or reject sign-up requests.
 - Approve or reject bot requests, and remove bot labels.
 - Disable and enable accounts. Disabling logs the account out everywhere
-  at once. Nobody can disable their own account this way, and an owner
-  can be disabled only with `heimdall-server user disable`.
+  at once. Nobody can disable or enable their own account this way, or
+  the account of someone at their own role or above, and an owner can be
+  disabled or enabled only with `heimdall-server user disable` and
+  `heimdall-server user enable`.
 - Suspend an account for a time, and end a suspension early.
 - Give one account its own number of invite-only channels it may have
   created and still have, in place of the server's number.
@@ -587,7 +589,13 @@ itself. An admin can suspend an account; a moderator cannot.
 - Until the time passes, every login is refused with the same message,
   with a password, a saved login, a login link or the web pages. The
   apps keep their saved login, so they connect again by themselves when
-  the suspension ends.
+  the suspension ends. A browser that was logged in to the web pages
+  has no session until then.
+- A suspended staff member does nothing as one of the staff: every
+  request is refused with "Only server staff can do that." Ending a
+  suspension, or letting an account back into public channels or a
+  channel, is an action on the account like the others: nobody does it
+  for their own account, or for someone at their own role or above.
 - A suspended account is not in the directory: nobody can look it up,
   send it a contact request or invite it. It gets no push
   notifications. Its contacts, channels, keys and history are kept.

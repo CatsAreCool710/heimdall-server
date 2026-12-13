@@ -1187,7 +1187,15 @@ async fn verify_credentials(State(state): State<AppState>, headers: HeaderMap) -
         .use_token(bearer.token(), TokenKind::Device)
         .await
     {
-        Ok(Some(found)) if found.allows("read") => {
+        // An app's token tells nothing of a suspended account, as the
+        // server takes no login with it.
+        Ok(Some(found))
+            if found.allows("read")
+                && found
+                    .account
+                    .suspension(heimdall_server::history::now())
+                    .is_none() =>
+        {
             let a = &found.account;
             api(axum::Json(json!({
                 "id": a.id.to_string(),

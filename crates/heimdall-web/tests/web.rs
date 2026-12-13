@@ -799,6 +799,76 @@ async fn the_reports_pages_are_for_staff_and_show_what_a_report_holds() {
     assert_eq!(record(&site).await.len(), before);
 }
 
+/// A suspended account has no web pages: the session it had stops
+/// counting, and it cannot lift its own suspension from the staff's
+/// pages. Nobody lifts the suspension of someone at their own level.
+#[tokio::test]
+async fn a_suspended_staff_member_has_no_web_session() {
+    let site = start().await;
+    for name in ["Ada", "Bo"] {
+        site.db.create_user(name, PASSWORD).await.unwrap();
+        site.db.set_admin(name, true).await.unwrap();
+    }
+    let ada = site.log_in("Ada").await;
+    let bo = site.log_in("Bo").await;
+    let (status, _) = site.get("/admin/accounts/ada", Some(&ada)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let until = heimdall_server::history::now() + 3600;
+    assert!(site.db.suspend("Ada", until, "Cool off.").await.unwrap());
+    let suspended = || async {
+        site.db
+            .find_user("Ada")
+            .await
+            .unwrap()
+            .unwrap()
+            .suspended_until
+    };
+
+    // The session Ada had is no session now: the form to let herself
+    // log in again changes nothing, and no page opens.
+    let res = site
+        .post(
+            "/admin/accounts/ada",
+            Some(&ada),
+            &[("csrf", &ada.csrf), ("action", "unsuspend")],
+        )
+        .await;
+    assert_ne!(res.status(), StatusCode::OK);
+    assert_eq!(suspended().await, until);
+    let (status, page) = site.get("/admin/accounts/ada", Some(&ada)).await;
+    assert_ne!(status, StatusCode::OK, "{page}");
+    // A new password login is refused and says until when.
+    let res = site.try_log_in("Ada", PASSWORD).await;
+    assert_ne!(res.status(), StatusCode::SEE_OTHER);
+    assert!(res.text().await.unwrap().contains("suspended until"));
+
+    // Bo is an admin as Ada is, and does not lift it. The owner does.
+    let res = site
+        .post(
+            "/admin/accounts/ada",
+            Some(&bo),
+            &[("csrf", &bo.csrf), ("action", "unsuspend")],
+        )
+        .await;
+    let page = res.text().await.unwrap();
+    assert!(page.contains("at your level or above"), "{page}");
+    assert_eq!(suspended().await, until);
+    let root = site.log_in("Root").await;
+    let res = site
+        .post(
+            "/admin/accounts/ada",
+            Some(&root),
+            &[("csrf", &root.csrf), ("action", "unsuspend")],
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(suspended().await, 0);
+    // Her old session counts again: it was never deleted.
+    let (status, _) = site.get("/admin/accounts/ada", Some(&ada)).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
 #[tokio::test]
 async fn staff_act_on_a_report_and_an_account_from_the_web_pages() {
     let site = start().await;

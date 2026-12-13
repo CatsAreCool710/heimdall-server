@@ -345,6 +345,22 @@ pub(crate) async fn login_finish(
             None,
         );
     }
+    // As a password login does: no session while the account is
+    // suspended, and the person is told until when.
+    if account
+        .suspension(heimdall_server::history::now())
+        .is_some()
+    {
+        return problem(
+            StatusCode::FORBIDDEN,
+            &heimdall_server::db::AuthError::Suspended(
+                account.suspended_until,
+                account.suspended_reason.clone(),
+            )
+            .to_string(),
+            None,
+        );
+    }
     let token = match state
         .db()
         .issue_token(account.id, TokenKind::Web, "Browser")
