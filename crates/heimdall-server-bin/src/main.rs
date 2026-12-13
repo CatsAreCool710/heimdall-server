@@ -1,3 +1,6 @@
+#[macro_use]
+mod output;
+
 mod federation;
 mod reports;
 
@@ -507,7 +510,7 @@ async fn main() -> anyhow::Result<()> {
                 InviteCommand::List => heimdall_proto::InviteRequest::List,
                 InviteCommand::Revoke { id } => heimdall_proto::InviteRequest::Revoke { id },
             };
-            println!(
+            say!(
                 "{}",
                 heimdall_server::accounts::invite_command(&db, &config, request).await?
             );
@@ -521,7 +524,7 @@ async fn main() -> anyhow::Result<()> {
                 .await?
                 .announcement_days;
             history::store_announcement(&db, &text, keep_days).await?;
-            println!(
+            say!(
                 "Announced. Users logged in hear it within a minute; the others when they log in in the next {keep_days} days."
             );
             Ok(())
@@ -542,8 +545,8 @@ async fn main() -> anyhow::Result<()> {
                 None => config.server.motd.clone(),
             };
             match motd {
-                Some(motd) => println!("The message of the day:\n{motd}"),
-                None => println!("There is no message of the day."),
+                Some(motd) => say!("The message of the day:\n{motd}"),
+                None => say!("There is no message of the day."),
             }
             Ok(())
         }
@@ -569,7 +572,7 @@ async fn main() -> anyhow::Result<()> {
             logging::init_for_commands();
             let db = open_db(&args.config).await?;
             let gone = db.purge_room(room.trim()).await?;
-            println!("Deleted {gone} stored items.");
+            say!("Deleted {gone} stored items.");
             Ok(())
         }
     }
@@ -610,33 +613,31 @@ async fn server_command(cmd: ServerCommand, config_path: &Path) -> anyhow::Resul
     };
     match cmd {
         ServerCommand::Status => {
-            println!("Heimdall server {BUILD_INFO}");
-            println!("Config: {}", config_path.display());
+            say!("Heimdall server {BUILD_INFO}");
+            say!("Config: {}", config_path.display());
             match &pending {
-                None => println!(
+                None => say!(
                     "Database: {} (not made yet; the server makes it when it first starts)",
                     path.display()
                 ),
                 Some(pending) if pending.is_empty() => {
-                    println!("Database: {}", path.display());
-                    println!(
-                        "Migrations waiting: none. The database is up to date with this version."
-                    );
+                    say!("Database: {}", path.display());
+                    say!("Migrations waiting: none. The database is up to date with this version.");
                 }
                 Some(pending) => {
-                    println!("Database: {}", path.display());
-                    println!(
+                    say!("Database: {}", path.display());
+                    say!(
                         "Migrations waiting: {}. Starting this version, or `heimdall-server server migrate`, runs:",
                         pending.len()
                     );
-                    println!("{}", migration_lines(pending));
+                    say!("{}", migration_lines(pending));
                     if config.database.backup_before_migrate {
-                        println!(
+                        say!(
                             "A copy of the database is kept first, as {}.",
                             heimdall_server::db::backup_path(path, pending[0].0).display()
                         );
                     } else {
-                        println!(
+                        say!(
                             "No copy of the database is kept first: [database] backup_before_migrate is off."
                         );
                     }
@@ -644,9 +645,9 @@ async fn server_command(cmd: ServerCommand, config_path: &Path) -> anyhow::Resul
             }
             let copies = heimdall_server::db::backups(path);
             if !copies.is_empty() {
-                println!("Copies kept from earlier updates:");
+                say!("Copies kept from earlier updates:");
                 for copy in copies {
-                    println!("  {}", copy.display());
+                    say!("  {}", copy.display());
                 }
             }
         }
@@ -660,37 +661,37 @@ async fn server_command(cmd: ServerCommand, config_path: &Path) -> anyhow::Resul
             let now = heimdall_server::history::now();
             if cancel {
                 if restart::cancel(&db).await? {
-                    println!(
+                    say!(
                         "Planned restart canceled. A running server tells everyone within 15 seconds."
                     );
                 } else {
-                    println!("No restart is scheduled.");
+                    say!("No restart is scheduled.");
                 }
             } else if let Some(after) = after {
                 let seconds = wait_seconds(&after)?;
                 let planned = restart::plan(&db, seconds, reason.as_deref())
                     .await
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
-                println!(
+                say!(
                     "The server restarts in {}. A running server tells everyone within 15 seconds, and again ten minutes, one minute and ten seconds before.",
                     heimdall_proto::duration_words(seconds)
                 );
                 if let Some(reason) = planned.reason {
-                    println!("Reason given: {reason}");
+                    say!("Reason given: {reason}");
                 }
             } else {
                 match restart::planned(&db).await? {
                     Some(p) if p.at > now => {
                         let left = u32::try_from(p.at - now).unwrap_or(u32::MAX);
-                        println!(
+                        say!(
                             "A restart is scheduled in {}.",
                             heimdall_proto::duration_words(left)
                         );
                         if let Some(reason) = p.reason {
-                            println!("Reason given: {reason}");
+                            say!("Reason given: {reason}");
                         }
                     }
-                    _ => println!("No restart is scheduled."),
+                    _ => say!("No restart is scheduled."),
                 }
             }
             db.close().await;
@@ -700,16 +701,16 @@ async fn server_command(cmd: ServerCommand, config_path: &Path) -> anyhow::Resul
             let db = open_db(config_path).await?;
             db.close().await;
             match pending {
-                None => println!("Made the database {}.", path.display()),
+                None => say!("Made the database {}.", path.display()),
                 Some(pending) if pending.is_empty() => {
-                    println!("Nothing to do: the database is up to date with this version.")
+                    say!("Nothing to do: the database is up to date with this version.")
                 }
                 Some(pending) => {
-                    println!("Ran {} migrations:", pending.len());
-                    println!("{}", migration_lines(&pending));
+                    say!("Ran {} migrations:", pending.len());
+                    say!("{}", migration_lines(&pending));
                     for copy in heimdall_server::db::backups(path) {
                         if !before.contains(&copy) {
-                            println!("The database as it was is kept as {}.", copy.display());
+                            say!("The database as it was is kept as {}.", copy.display());
                         }
                     }
                 }
@@ -937,36 +938,36 @@ async fn config_command(cmd: ConfigCommand, path: &Path) -> anyhow::Result<()> {
                 })?;
             }
             std::fs::write(path, config::sample(&domain, federation))?;
-            println!(
+            say!(
                 "Wrote {}. Edit it, then add an account with: heimdall-server user add NAME",
                 path.display()
             );
-            println!(
+            say!(
                 "Federation is {}. To change that, set enabled under [federation] in the file.",
                 if federation { "on" } else { "off" }
             );
         }
         ConfigCommand::Check => {
             let c = FileConfig::load(path)?;
-            println!("{} is valid.", path.display());
-            println!("Domain: {}", c.server.domain);
-            println!("Listening on: {}", c.server.bind);
+            say!("{} is valid.", path.display());
+            say!("Domain: {}", c.server.domain);
+            say!("Listening on: {}", c.server.bind);
             match &c.server.websocket_url {
-                Some(url) => println!("Clients connect to: {url}"),
-                None => println!(
+                Some(url) => say!("Clients connect to: {url}"),
+                None => say!(
                     "Clients connect to: wss:// plus the host that serves the discovery document"
                 ),
             }
             match (c.web.enabled(), c.web.bind) {
-                (false, _) => println!("Web pages: off"),
-                (true, Some(bind)) => println!("Web pages: on {bind}"),
-                (true, None) => println!("Web pages: beside the WebSocket"),
+                (false, _) => say!("Web pages: off"),
+                (true, Some(bind)) => say!("Web pages: on {bind}"),
+                (true, None) => say!("Web pages: beside the WebSocket"),
             }
             if !cfg!(feature = "web") {
-                println!("This build has no web pages, whatever the config says.");
+                say!("This build has no web pages, whatever the config says.");
             }
-            println!("Database: {}", c.database.path.display());
-            println!(
+            say!("Database: {}", c.database.path.display());
+            say!(
                 "Copy before a database update: {}",
                 if c.database.backup_before_migrate {
                     "yes"
@@ -974,53 +975,53 @@ async fn config_command(cmd: ConfigCommand, path: &Path) -> anyhow::Result<()> {
                     "no"
                 }
             );
-            println!(
+            say!(
                 "Restart estimate told to the apps: {} seconds",
                 c.server.restart_seconds
             );
-            println!(
+            say!(
                 "Password logins: OPAQUE (ristretto255, 3DH, Argon2id 19 MiB x 2, run by the apps)"
             );
             match opaque_key_state(&c.database.path).await {
-                Ok(Some(fingerprint)) => println!(
+                Ok(Some(fingerprint)) => say!(
                     "OPAQUE server key: set up, fingerprint {fingerprint}. It is in the database: back that up, as no password works without it."
                 ),
-                Ok(None) => println!(
+                Ok(None) => say!(
                     "OPAQUE server key: not made yet; the server makes it the first time it starts or an account is added."
                 ),
-                Err(e) => println!("OPAQUE server key: could not check ({e:#})"),
+                Err(e) => say!("OPAQUE server key: could not check ({e:#})"),
             }
             if c.federation.enabled {
                 match c.federation.mode {
                     config::FederationMode::Open => {
-                        println!("Federation: on, with every server that is not blocked")
+                        say!("Federation: on, with every server that is not blocked")
                     }
-                    config::FederationMode::Allowlist => println!(
+                    config::FederationMode::Allowlist => say!(
                         "Federation: on, with the {} servers on the allow list only",
                         c.federation.allow.len()
                     ),
                 }
-                println!(
+                say!(
                     "Other servers reach this one at: {}",
                     heimdall_server::federation::endpoint(&c.runtime())
                 );
                 match federation_key_state(&c.database.path).await {
-                    Some((id, fingerprint)) => println!(
+                    Some((id, fingerprint)) => say!(
                         "Federation signing key: {id}, fingerprint {fingerprint}. It is in the database."
                     ),
-                    None => println!(
+                    None => say!(
                         "Federation signing key: not made yet; the server makes it the first time it starts with federation on."
                     ),
                 }
             } else {
-                println!("Federation: off");
+                say!("Federation: off");
             }
-            println!("Talk time limit: {} seconds", c.talk.max_seconds);
-            println!("Highest voice quality: {}", c.talk.quality);
-            println!("Log level: {}", c.logging.level);
+            say!("Talk time limit: {} seconds", c.talk.max_seconds);
+            say!("Highest voice quality: {}", c.talk.quality);
+            say!("Log level: {}", c.logging.level);
             match &c.logging.directory {
-                Some(dir) => println!("Log files: {}", dir.display()),
-                None => println!("Log files: none, standard error only"),
+                Some(dir) => say!("Log files: {}", dir.display()),
+                None => say!("Log files: none, standard error only"),
             }
         }
     }
@@ -1045,12 +1046,11 @@ fn ask_federation() -> anyhow::Result<bool> {
     if !std::io::stdin().is_terminal() {
         return Ok(false);
     }
-    print!(
+    output::ask(format_args!(
         "Talk to the servers of other domains (federation)? People here can then add contacts \
          and join channels on other servers. Those servers learn which of your accounts are in \
          conversations with theirs and when, never what is said. [y/N] "
-    );
-    std::io::stdout().flush()?;
+    ));
     let mut answer = String::new();
     std::io::stdin().lock().read_line(&mut answer)?;
     Ok(matches!(
@@ -1110,7 +1110,7 @@ async fn user_command(
             if moderator {
                 db.set_moderator(&account.username, true).await?;
             }
-            println!(
+            say!(
                 "Created {}{}.",
                 account.username,
                 if owner {
@@ -1135,7 +1135,7 @@ async fn user_command(
             db.set_password(&name, password.expose_secret())
                 .await
                 .map_err(auth_error)?;
-            println!(
+            say!(
                 "Password changed for {name}, and its browsers and devices logged out. If the server is running, connections already open end within 30 seconds."
             );
         }
@@ -1143,7 +1143,7 @@ async fn user_command(
             if !db.clear_second_factors(&name).await? {
                 bail!("No account named {name}.");
             }
-            println!(
+            say!(
                 "Turned off the authenticator app, passkeys and backup codes of {name}. They log in with their password alone until they turn them on again."
             );
         }
@@ -1151,7 +1151,7 @@ async fn user_command(
             if !db.set_admin(&name, true).await? {
                 bail!("No account named {name}.");
             }
-            println!("{name} is an admin. They see the Admin menu after logging in again.");
+            say!("{name} is an admin. They see the Admin menu after logging in again.");
         }
         UserCommand::RemoveAdmin { name } => {
             if !db.set_admin(&name, false).await? {
@@ -1159,7 +1159,7 @@ async fn user_command(
                     "No account named {name}, or they are a server owner: remove their owner role first with user remove-owner"
                 );
             }
-            println!(
+            say!(
                 "{name} is no longer an admin. Admin requests stop working at once; an open connection stops hearing about sign-ups within 30 seconds."
             );
         }
@@ -1178,7 +1178,7 @@ async fn user_command(
                 "",
             )
             .await?;
-            println!(
+            say!(
                 "Disabled {name} and logged out their devices. If the server is running, connections already open end within 30 seconds."
             );
         }
@@ -1196,14 +1196,14 @@ async fn user_command(
                 "",
             )
             .await?;
-            println!("Enabled {name}.");
+            say!("Enabled {name}.");
         }
         UserCommand::Warn { name, text, report } => {
             let by = heimdall_server::actions::By::operator(domain);
             let done = heimdall_server::actions::warn(db, by, &name, &text, report.as_deref())
                 .await?
                 .map_err(anyhow::Error::msg)?;
-            println!("{done} A running server gives it to them within 30 seconds.");
+            say!("{done} A running server gives it to them within 30 seconds.");
         }
         UserCommand::Suspend {
             name,
@@ -1222,7 +1222,7 @@ async fn user_command(
             )
             .await?
             .map_err(anyhow::Error::msg)?;
-            println!(
+            say!(
                 "{done} If the server is running, connections already open end within 30 seconds. Lift it early with: heimdall-server user unsuspend {name}"
             );
         }
@@ -1231,7 +1231,7 @@ async fn user_command(
             let done = heimdall_server::actions::unsuspend(db, by, &name)
                 .await?
                 .map_err(anyhow::Error::msg)?;
-            println!("{done}");
+            say!("{done}");
         }
         UserCommand::Restrict {
             name,
@@ -1248,7 +1248,7 @@ async fn user_command(
             )
             .await?
             .map_err(anyhow::Error::msg)?;
-            println!(
+            say!(
                 "{done} If the server is running, they are put out of the public channels they have open within 30 seconds."
             );
         }
@@ -1257,14 +1257,14 @@ async fn user_command(
             let done = heimdall_server::actions::unrestrict(db, by, &name)
                 .await?
                 .map_err(anyhow::Error::msg)?;
-            println!("{done}");
+            say!("{done}");
         }
         UserCommand::Local { name } => {
             let by = heimdall_server::actions::By::operator(domain);
             let done = heimdall_server::actions::set_local(db, by, &name, true)
                 .await?
                 .map_err(anyhow::Error::msg)?;
-            println!(
+            say!(
                 "{done} If the server is running, its devices are told and its channels that other servers can reach are closed within 30 seconds."
             );
         }
@@ -1273,14 +1273,14 @@ async fn user_command(
             let done = heimdall_server::actions::set_local(db, by, &name, false)
                 .await?
                 .map_err(anyhow::Error::msg)?;
-            println!("{done}");
+            say!("{done}");
         }
         UserCommand::Channels { name, most } => {
             let by = heimdall_server::actions::By::operator(domain);
             let done = heimdall_server::actions::set_private_channels(db, by, &name, most.0)
                 .await?
                 .map_err(anyhow::Error::msg)?;
-            println!("{done}");
+            say!("{done}");
         }
         UserCommand::NoReports { name } => {
             let account = db
@@ -1296,7 +1296,7 @@ async fn user_command(
                 "",
             )
             .await?;
-            println!(
+            say!(
                 "The server no longer takes reports from {name}. When they send one, they are told \"Your server does not take reports from your account.\""
             );
         }
@@ -1314,13 +1314,13 @@ async fn user_command(
                 "",
             )
             .await?;
-            println!("The server takes reports from {name} again.");
+            say!("The server takes reports from {name} again.");
         }
         UserCommand::Delete { name } => {
             if !db.delete_user(&name).await? {
                 bail!("No account named {name}.");
             }
-            println!(
+            say!(
                 "Deleted {name}. If the server is running, connections already open end within 30 seconds."
             );
         }
@@ -1340,7 +1340,7 @@ async fn user_command(
             match (account, everywhere) {
                 (Some(account), false) => {
                     let ended = db.end_web_logins(Some(account.id)).await?;
-                    println!(
+                    say!(
                         "Logged {} out of {}. Their apps stay logged in; add --everywhere to log those out too.",
                         account.username,
                         web_logins(ended)
@@ -1348,21 +1348,21 @@ async fn user_command(
                 }
                 (Some(account), true) => {
                     db.revoke_all_tokens(account.id).await?;
-                    println!(
+                    say!(
                         "Logged {} out everywhere: browsers, devices and apps. If the server is running, connections already open end within 30 seconds.",
                         account.username
                     );
                 }
                 (None, false) => {
                     let ended = db.end_web_logins(None).await?;
-                    println!(
+                    say!(
                         "Ended {} on this server. Apps stay logged in; add --everywhere to log those out too.",
                         web_logins(ended)
                     );
                 }
                 (None, true) => {
                     db.end_every_login().await?;
-                    println!(
+                    say!(
                         "Logged everyone out everywhere: browsers, devices and apps. Everyone logs in again. If the server is running, connections already open end within 30 seconds."
                     );
                 }
@@ -1372,7 +1372,7 @@ async fn user_command(
             if !db.set_owner(&name, true).await? {
                 bail!("No account named {name}.");
             }
-            println!(
+            say!(
                 "{name} owns the server, and is an admin. Their app offers the owner's commands within 30 seconds."
             );
         }
@@ -1380,13 +1380,13 @@ async fn user_command(
             if !db.set_owner(&name, false).await? {
                 bail!("No account named {name}.");
             }
-            println!("{name} no longer owns the server, and stays an admin.");
+            say!("{name} no longer owns the server, and stays an admin.");
         }
         UserCommand::MakeModerator { name } => {
             if !db.set_moderator(&name, true).await? {
                 bail!("No account named {name}.");
             }
-            println!(
+            say!(
                 "{name} is a moderator. Their app offers the moderators' tools within 30 seconds."
             );
         }
@@ -1394,14 +1394,12 @@ async fn user_command(
             if !db.set_moderator(&name, false).await? {
                 bail!("No account named {name}.");
             }
-            println!(
-                "{name} is no longer a moderator. If they are an admin or owner, they stay one."
-            );
+            say!("{name} is no longer a moderator. If they are an admin or owner, they stay one.");
         }
         UserCommand::List => {
             let users = db.list_users().await?;
             if users.is_empty() {
-                println!("No accounts yet. Add one with: heimdall-server user add NAME");
+                say!("No accounts yet. Add one with: heimdall-server user add NAME");
             }
             for u in users {
                 let mut notes = Vec::new();
@@ -1426,15 +1424,13 @@ async fn user_command(
                     notes.push("local to this server".to_string());
                 }
                 if notes.is_empty() {
-                    println!("{}", u.username);
+                    say!("{}", u.username);
                 } else {
-                    println!("{} ({})", u.username, notes.join(", "));
+                    say!("{} ({})", u.username, notes.join(", "));
                 }
             }
             for address in db.restricted_remote().await? {
-                println!(
-                    "{address} (on another server, kept out of this server's public channels)"
-                );
+                say!("{address} (on another server, kept out of this server's public channels)");
             }
         }
     }
@@ -1446,7 +1442,7 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
         ChannelCommand::List { rooms: true } => {
             let channels = db.server_channels(|_| 0).await?;
             if channels.is_empty() {
-                println!("No channels yet.");
+                say!("No channels yet.");
             }
             for channel in channels {
                 let local = db.channel_is_local(&channel.room).await?;
@@ -1482,7 +1478,7 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
                     line.push_str(&format!(", blocked: {}", channel.removed.join(", ")));
                 }
                 // The owners' addresses are what their apps wrote.
-                println!("{}", plain(&line));
+                say!("{}", plain(&line));
             }
         }
         ChannelCommand::Suspend { name, reason } => {
@@ -1496,7 +1492,7 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
             )
             .await?
             .map_err(anyhow::Error::msg)?;
-            println!("{done} A running server puts out those who have it open within 30 seconds.");
+            say!("{done} A running server puts out those who have it open within 30 seconds.");
         }
         ChannelCommand::Block { name, account } => {
             let room = any_channel(db, &name, domain).await?;
@@ -1504,7 +1500,7 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
             let (done, _) = heimdall_server::actions::remove_from_channel(db, by, &room, &account)
                 .await?
                 .map_err(anyhow::Error::msg)?;
-            println!(
+            say!(
                 "{} A running server puts them out within 30 seconds, if they have it open.",
                 plain(&done)
             );
@@ -1515,7 +1511,7 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
             let done = heimdall_server::actions::allow_in_channel(db, by, &room, &account)
                 .await?
                 .map_err(anyhow::Error::msg)?;
-            println!("{}", plain(&done));
+            say!("{}", plain(&done));
         }
         ChannelCommand::MaxMembers { name, most } => {
             let room = any_channel(db, &name, domain).await?;
@@ -1523,7 +1519,7 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
             let done = heimdall_server::actions::set_channel_members(db, by, &room, most.0)
                 .await?
                 .map_err(anyhow::Error::msg)?;
-            println!("{done}");
+            say!("{done}");
         }
         ChannelCommand::Link { command } => {
             use heimdall_server::actions;
@@ -1538,23 +1534,23 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
                         .await?
                         .map_err(anyhow::Error::msg)?;
                     if links.is_empty() {
-                        println!("No open invite links.");
+                        say!("No open invite links.");
                     }
                     for link in links {
-                        println!("{}", invite_link_line(&link));
+                        say!("{}", invite_link_line(&link));
                     }
                 }
                 LinkCommand::Revoke { id, .. } => {
                     let done = actions::revoke_channel_links(db, by, &room, Some(id))
                         .await?
                         .map_err(anyhow::Error::msg)?;
-                    println!("{done}");
+                    say!("{done}");
                 }
                 LinkCommand::RevokeAll { .. } => {
                     let done = actions::revoke_channel_links(db, by, &room, None)
                         .await?
                         .map_err(anyhow::Error::msg)?;
-                    println!("{done}");
+                    say!("{done}");
                 }
             }
         }
@@ -1564,7 +1560,7 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
             let done = heimdall_server::actions::unsuspend_channel(db, by, &room)
                 .await?
                 .map_err(anyhow::Error::msg)?;
-            println!("{done}");
+            say!("{done}");
         }
         ChannelCommand::Unlist { name } => {
             let room = any_channel(db, &name, domain).await?;
@@ -1572,14 +1568,14 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
             let done = heimdall_server::actions::unlist_channel(db, by, &room)
                 .await?
                 .map_err(anyhow::Error::msg)?;
-            println!("{}", plain(&done));
+            say!("{}", plain(&done));
         }
         ChannelCommand::List { rooms: false } => {
             // The operator is shown the whole list.
             let listed = db.public_list(0, u32::MAX).await?;
             let private = db.count_private_channels().await?;
             if listed.is_empty() && private == 0 {
-                println!("No channels yet.");
+                say!("No channels yet.");
             }
             let mut on_the_list = 0;
             for channel in listed {
@@ -1591,7 +1587,7 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
                     heimdall_proto::channel_address(&channel.name, domain)
                 };
                 if !channel.invite_only {
-                    println!("{address}");
+                    say!("{address}");
                     continue;
                 }
                 on_the_list += 1;
@@ -1602,24 +1598,24 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
                     }
                     None => format!("{address}: invite only, on the public list."),
                 };
-                println!("{}", plain(&line));
+                say!("{}", plain(&line));
             }
             // A count only: the server knows nothing else to show of them.
             let unlisted = private - on_the_list;
             if unlisted > 0 {
-                println!("{unlisted} invite-only, not listed.");
+                say!("{unlisted} invite-only, not listed.");
             }
         }
         ChannelCommand::Reset { name } => {
             let name = own_channel(&name, domain)?;
             let room = name_room(db, &name, domain).await?;
             if db.reset_room(&room).await? {
-                println!(
+                say!(
                     "Started {} over. Members join the new conversation the next time they connect.",
                     name.trim()
                 );
             } else {
-                println!("{} had no conversation yet.", name.trim());
+                say!("{} had no conversation yet.", name.trim());
             }
         }
         ChannelCommand::ResetRoom { room } => {
@@ -1628,30 +1624,30 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
                 anyhow::bail!("{room} is not a channel's room");
             }
             if db.reset_room(room).await? {
-                println!(
+                say!(
                     "Started {room} over. Members join the new conversation the next time they connect."
                 );
             } else {
-                println!("{room} had no conversation yet.");
+                say!("{room} had no conversation yet.");
             }
         }
         ChannelCommand::Purge { name } => {
             let name = own_channel(&name, domain)?;
             let room = name_room(db, &name, domain).await?;
             let gone = db.purge_room(&room).await?;
-            println!("Deleted {gone} stored items from {}.", name.trim());
+            say!("Deleted {gone} stored items from {}.", name.trim());
         }
         ChannelCommand::Servers { name } => {
             let (room, name) = public_channel(db, &name, domain).await?;
             if db.channel_is_local(&room).await? {
-                println!("{}", local_only(&name));
+                say!("{}", local_only(&name));
                 return Ok(());
             }
             let listed = db.channel_servers(&room).await?;
             if listed.is_empty() {
-                println!("{name} takes people from any server: no list is set here.");
+                say!("{name} takes people from any server: no list is set here.");
             } else {
-                println!(
+                say!(
                     "{name} takes people on other servers only from: {}.",
                     listed.join(", ")
                 );
@@ -1664,9 +1660,9 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
                 .map(|rules| rules.servers)
                 .unwrap_or_default();
             if signed.is_empty() {
-                println!("Its staff's rules list no servers.");
+                say!("Its staff's rules list no servers.");
             } else {
-                println!(
+                say!(
                     "Its staff's rules take people only from: {}.",
                     signed.join(", ")
                 );
@@ -1683,13 +1679,13 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
             let server = other_server(&server, domain)?;
             let first = db.channel_servers(&room).await?.is_empty();
             if !db.allow_channel_server(&room, &server).await? {
-                println!("{server} is on {name}'s list already.");
+                say!("{server} is on {name}'s list already.");
             } else if first {
-                println!(
+                say!(
                     "{name} now takes people on other servers only from {server}. People on any other server are put out of it. A running server follows within seconds."
                 );
             } else {
-                println!(
+                say!(
                     "{name} takes people from {server} too. A running server follows within seconds."
                 );
             }
@@ -1706,11 +1702,11 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
                 );
             }
             if db.channel_servers(&room).await?.is_empty() {
-                println!(
+                say!(
                     "Took {server} off {name}'s list. The list is empty now, so {name} takes people from any server again."
                 );
             } else {
-                println!(
+                say!(
                     "Took {server} off {name}'s list. Its people are put out of {name}. A running server follows within seconds."
                 );
             }
@@ -1718,15 +1714,15 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
         ChannelCommand::AnyServer { name } => {
             let (room, name) = public_channel(db, &name, domain).await?;
             if db.remove_channel_server(&room, None).await? == 0 {
-                println!("{name} had no list: it takes people from any server.");
+                say!("{name} had no list: it takes people from any server.");
             } else {
-                println!("Deleted {name}'s list. It takes people from any server again.");
+                say!("Deleted {name}'s list. It takes people from any server again.");
             }
         }
         ChannelCommand::Delete { name } => {
             let name = own_channel(&name, domain)?;
             if db.delete_channel(&name, domain).await? {
-                println!(
+                say!(
                     "Took {} out of the directory and deleted its conversation and stored history.",
                     name.trim()
                 );
@@ -1864,7 +1860,7 @@ fn other_server(raw: &str, own: &str) -> anyhow::Result<String> {
 async fn signups_command(cmd: SignupsCommand, db: &Db) -> anyhow::Result<()> {
     let set = |mode: SignupMode| async move {
         db.set_signup_mode(mode).await?;
-        println!(
+        say!(
             "Sign-ups: {}.",
             heimdall_server::web_api::describe_signups(mode)
         );
@@ -1872,19 +1868,19 @@ async fn signups_command(cmd: SignupsCommand, db: &Db) -> anyhow::Result<()> {
     };
     match cmd {
         SignupsCommand::List => {
-            println!(
+            say!(
                 "Sign-ups: {}.",
                 heimdall_server::web_api::describe_signups(db.signup_mode().await?)
             );
             let pending = db.pending_signups().await?;
             if pending.is_empty() {
-                println!("No requests waiting.");
+                say!("No requests waiting.");
             }
             for p in pending {
                 if p.note.is_empty() {
-                    println!("{} is waiting.", p.name);
+                    say!("{} is waiting.", p.name);
                 } else {
-                    println!("{} is waiting, and wrote: {}", p.name, p.note);
+                    say!("{} is waiting, and wrote: {}", p.name, p.note);
                 }
             }
         }
@@ -1895,13 +1891,13 @@ async fn signups_command(cmd: SignupsCommand, db: &Db) -> anyhow::Result<()> {
             if !db.approve_signup(&name).await? {
                 bail!("No sign-up request from {name}.");
             }
-            println!("Approved {name}.");
+            say!("Approved {name}.");
         }
         SignupsCommand::Reject { name } => {
             if !db.reject_signup(&name).await? {
                 bail!("No sign-up request from {name}.");
             }
-            println!("Rejected {name}.");
+            say!("Rejected {name}.");
         }
     }
     Ok(())
@@ -1918,29 +1914,29 @@ async fn bots_command(cmd: BotsCommand, db: &Db) -> anyhow::Result<()> {
                 .map(|a| a.name)
                 .collect();
             if bots.is_empty() {
-                println!("No accounts have the bot label.");
+                say!("No accounts have the bot label.");
             } else {
-                println!("Bots: {}.", bots.join(", "));
+                say!("Bots: {}.", bots.join(", "));
             }
             let pending = db.pending_bots().await?;
             if pending.is_empty() {
-                println!("No requests waiting.");
+                say!("No requests waiting.");
             }
             for p in pending {
-                println!("{} asks for the bot label: {}", p.name, p.about);
+                say!("{} asks for the bot label: {}", p.name, p.about);
             }
         }
         BotsCommand::Approve { name } => {
             if db.approve_bot(&name).await?.is_none() {
                 bail!("{name} has not asked for the bot label.");
             }
-            println!("{name} now has the bot label.");
+            say!("{name} now has the bot label.");
         }
         BotsCommand::Reject { name } => {
             if db.reject_bot(&name).await?.is_none() {
                 bail!("{name} does not have the bot label and has not asked for it.");
             }
-            println!("{name} does not have the bot label.");
+            say!("{name} does not have the bot label.");
         }
     }
     Ok(())

@@ -203,7 +203,7 @@ pub async fn command(
         FederationCommand::Block { domain } => {
             let domain = domain_of(&domain)?;
             db.set_federation_policy(&domain, true).await?;
-            println!(
+            say!(
                 "Blocked {domain}. Its requests are refused and none are sent to it. A running server follows within seconds."
             );
         }
@@ -222,26 +222,26 @@ pub async fn command(
                 .unwrap_or_default();
             db.set_federation_policy(&domain, false).await?;
             if !elsewhere.is_empty() {
-                println!(
+                say!(
                     "Allowed {domain} with the command line, but it is still blocked {}. A block wins: take it out there too.",
                     elsewhere.join(" and ")
                 );
             } else if section.mode == FederationMode::Open {
-                println!(
+                say!(
                     "Allowed {domain}. This server's mode is \"open\", so it talks to every server that is not blocked; the allow list matters when the mode is \"allowlist\"."
                 );
             } else {
-                println!("Allowed {domain}. A running server follows within seconds.");
+                say!("Allowed {domain}. A running server follows within seconds.");
             }
         }
         FederationCommand::BlockAccount { address } => {
             let address = account_of(&address, &config.server.domain)?;
             if db.set_federation_account_blocked(&address, true).await? {
-                println!(
+                say!(
                     "Blocked {address}. Its notes to this server's people are dropped, theirs to it are refused, and it opens no conversation this server hosts. The rest of its server is not affected."
                 );
             } else {
-                println!("{address} is blocked already.");
+                say!("{address} is blocked already.");
             }
         }
         FederationCommand::UnblockAccount { address } => {
@@ -251,7 +251,7 @@ pub async fn command(
                     "{address} is not blocked. `heimdall-server federation list` shows the blocked accounts."
                 );
             }
-            println!("Unblocked {address}.");
+            say!("Unblocked {address}.");
         }
         FederationCommand::Unblock { domain } => {
             let domain = domain_of(&domain)?;
@@ -276,7 +276,7 @@ pub async fn command(
             if !cleared {
                 bail!("{domain} was neither blocked nor allowed with the command line.");
             }
-            println!(
+            say!(
                 "{domain} is no longer blocked or allowed with the command line. A running server follows within seconds."
             );
         }
@@ -285,7 +285,7 @@ pub async fn command(
             if !db.forget_federation_peer(&domain).await? {
                 bail!("Nothing is kept of {domain}.");
             }
-            println!(
+            say!(
                 "Forgot {domain}: its discovery document, when it was seen and its traffic counts. It counts as a new server the next time the two talk."
             );
         }
@@ -295,14 +295,14 @@ pub async fn command(
             }
             let now = history::now();
             let (key, old) = rotate_key(db, section, now).await?;
-            println!(
+            say!(
                 "Made key {}, fingerprint {}. It is published at once and signs from {}.",
                 key.id,
                 key_fingerprint(&key.public),
                 when(now + NEW_KEY_WAIT)
             );
             if let Some(old) = old {
-                println!(
+                say!(
                     "Key {old} signs until then and stays published until {}, so what it signed still checks out.",
                     when(now + i64::from(section.key_overlap_days) * 86_400)
                 );
@@ -322,12 +322,12 @@ pub async fn command(
             // revoked.
             let federation = Federation::open(db, &config.runtime()).await?;
             db.ask_federation_announce().await?;
-            println!(
+            say!(
                 "Revoked key {}. This server signs with key {}.",
                 id.trim(),
                 federation.signing_key()
             );
-            println!(
+            say!(
                 "The server tells every server it talked to in the last 30 days: within seconds if it is running, when it starts if not. A server that misses that stops accepting the key within 24 hours."
             );
         }
@@ -348,7 +348,7 @@ pub async fn command(
             let result = federation.ping(&domain).await;
             federation.flush_counts().await;
             match result {
-                Ok((pong, took)) => println!(
+                Ok((pong, took)) => say!(
                     "{domain} answered in {} ms. It runs {} and accepted this server's key {}.",
                     took.as_millis(),
                     pong.server,
@@ -381,12 +381,12 @@ async fn pair(
                 .map_err(anyhow::Error::msg)?;
             // The ticket alone on its line, so that it can be copied
             // or piped.
-            println!("{ticket}");
-            println!(
+            say!("{ticket}");
+            say!(
                 "That is pairing ticket number {id}. It pairs one server with {own}, and it ends at {}.",
                 when(expires_at)
             );
-            println!(
+            say!(
                 "Give it to the other server's operator in a way you trust. There, they run `heimdall-server federation pair use` and enter the ticket. It is shown this once: only its hash is kept."
             );
         }
@@ -425,11 +425,11 @@ async fn pair(
             if let Err(e) = result {
                 bail!("The pairing failed: {e}. Nothing changed on this server.");
             }
-            println!(
+            say!(
                 "Paired with {domain}. Each server is on the other's allow list. A running server follows within seconds."
             );
             if section.mode == FederationMode::Open {
-                println!(
+                say!(
                     "This server's mode is \"open\", so it talks to every server that is not blocked; the allow list matters when the mode is \"allowlist\"."
                 );
             }
@@ -437,11 +437,11 @@ async fn pair(
         PairCommand::List => {
             let tickets = db.tickets(PAIR_SCOPE, None).await?;
             if tickets.is_empty() {
-                println!("There are no open pairing tickets.");
+                say!("There are no open pairing tickets.");
             }
             let at = |seconds: u64| when(i64::try_from(seconds).unwrap_or(i64::MAX));
             for ticket in tickets {
-                println!(
+                say!(
                     "{}. Made by {} at {}. Ends at {}.",
                     ticket.id,
                     ticket.by,
@@ -464,7 +464,7 @@ async fn pair(
                 &format!("number {id}"),
             )
             .await?;
-            println!("Revoked pairing ticket number {id}.");
+            say!("Revoked pairing ticket number {id}.");
         }
     }
     Ok(())
@@ -472,21 +472,21 @@ async fn pair(
 
 async fn list(db: &Db, section: &FederationSection, config_path: &Path) -> anyhow::Result<()> {
     if !section.enabled {
-        println!("{}", off(config_path));
+        say!("{}", off(config_path));
     } else {
         match section.mode {
             FederationMode::Open => {
-                println!("Federation is on, with every server that is not blocked.")
+                say!("Federation is on, with every server that is not blocked.")
             }
             FederationMode::Allowlist => {
-                println!("Federation is on, with the servers on the allow list only.")
+                say!("Federation is on, with the servers on the allow list only.")
             }
         }
     }
     let now = history::now();
     let keys = db.federation_keys().await?;
     if keys.is_empty() && section.enabled {
-        println!("Signing key: not made yet; the server makes it when it starts.");
+        say!("Signing key: not made yet; the server makes it when it starts.");
     }
     let signs = signing_key(&keys, now).map(|k| k.id.clone());
     for key in &keys {
@@ -505,7 +505,7 @@ async fn list(db: &Db, section: &FederationSection, config_path: &Path) -> anyho
                 when(key.expires_at)
             )
         };
-        println!(
+        say!(
             "Signing key {}: {state}. Made {}. Fingerprint {}.",
             key.id,
             when(key.created_at),
@@ -515,13 +515,13 @@ async fn list(db: &Db, section: &FederationSection, config_path: &Path) -> anyho
 
     let accounts = db.federation_blocked_accounts().await?;
     if !accounts.is_empty() {
-        println!("Blocked accounts: {}.", accounts.join(", "));
+        say!("Blocked accounts: {}.", accounts.join(", "));
     }
 
     let mut lists = listed(db, section).await?;
     let peers = db.federation_peers().await?;
     if peers.is_empty() && lists.is_empty() {
-        println!("No other server has been talked to, allowed or blocked.");
+        say!("No other server has been talked to, allowed or blocked.");
         return Ok(());
     }
     let hour = now / 3600;
@@ -555,7 +555,7 @@ async fn list(db: &Db, section: &FederationSection, config_path: &Path) -> anyho
                 bytes.div_ceil(1024)
             ),
         };
-        println!(
+        say!(
             "{}: {standing}. First seen {}, last seen {}. {keys} {traffic}{waiting}",
             peer.domain,
             when(peer.first_seen),
@@ -563,7 +563,7 @@ async fn list(db: &Db, section: &FederationSection, config_path: &Path) -> anyho
         );
     }
     for (domain, list) in &lists {
-        println!("{domain}: {}. Never talked to.", standing(list, section));
+        say!("{domain}: {}. Never talked to.", standing(list, section));
     }
     Ok(())
 }

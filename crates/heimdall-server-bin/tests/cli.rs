@@ -50,6 +50,38 @@ fn fails_with(config: &Path, args: &[&str], stdin: Option<&str>) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
+/// `heimdall-server config check | head -1`: the reader takes its line
+/// and goes. The command ends quietly, with the status of a program a
+/// closed pipe stopped, and does not panic.
+#[test]
+fn a_command_whose_reader_went_away_ends_quietly() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("heimdall.toml");
+    ok(
+        &config,
+        &["config", "init", "--domain", "example.org"],
+        None,
+    );
+    // A pipe that nobody reads: every write to it fails.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = Command::new(env!("CARGO_BIN_EXE_heimdall-server"))
+        .env("HEIMDALL_ALLOW_ROOT", "1")
+        .arg("--config")
+        .arg(&config)
+        .args(["config", "check"])
+        .env_remove("RUST_LOG")
+        .env_remove("HEIMDALL_CONFIG")
+        .stdin(Stdio::null())
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.is_empty(), "{said}");
+    assert_eq!(out.status.code(), Some(141));
+}
+
 #[test]
 fn admin_commands() {
     let dir = tempfile::tempdir().unwrap();

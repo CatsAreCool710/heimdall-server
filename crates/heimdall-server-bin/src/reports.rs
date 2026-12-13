@@ -20,7 +20,7 @@ use heimdall_server::reports::{OPERATOR, did, outcome_words};
 /// Prints one line, made safe for the terminal ([`plain`]).
 macro_rules! say {
     ($($arg:tt)*) => {
-        println!("{}", plain(&format!($($arg)*)))
+        $crate::output::line(format_args!("{}", plain(&format!($($arg)*))))
     };
 }
 
