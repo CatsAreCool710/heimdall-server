@@ -126,9 +126,9 @@ struct RoomConn {
     keys: HashMap<String, Vec<u8>>,
     /// The room this connection talks in, and its stream.
     talk: Option<(String, u32, Instant)>,
-    /// How much sound its talk may send
-    /// ([`crate::throttle::talk_limit`]), set as the talk starts.
-    voice_limit: Option<crate::throttle::TalkLimit>,
+    /// How much sound its talk may send ([`Rooms::talk_limit`]), set
+    /// as the talk starts.
+    voice_limit: Option<Arc<crate::throttle::TalkLimit>>,
     /// How its talk's sound has passed through, for the log.
     voice_timing: VoiceTiming,
     /// When the server last cut this connection's turn for its length.
@@ -187,6 +187,10 @@ pub struct Rooms {
     next_stream: u32,
     conns: HashMap<RoomConnId, RoomConn>,
     rooms: HashMap<String, LiveRoom>,
+    /// How much sound each connected account's talks may send, by the
+    /// account and what the room's server allows
+    /// ([`Rooms::talk_limit`]).
+    talk_limits: HashMap<(String, VoiceQuality, PacketLength), Arc<crate::throttle::TalkLimit>>,
     /// Where finished recordings go to be stored.
     recorder: Option<crate::history::RecorderTx>,
     /// Where what rooms keep goes for their followers, where federation
@@ -461,11 +465,37 @@ impl Rooms {
         }
     }
 
+    /// How much sound a talk of `conn`'s account may send, where the
+    /// room's server allows `highest` quality in packets no shorter
+    /// than `shortest`. An account has one limit, from one talk to the
+    /// next and for all its connections: a talk that ends and starts
+    /// again, or goes on from another device, does not start with the
+    /// two seconds' worth a first talk may send at once. Kept while
+    /// the account has a connection.
+    pub(crate) fn talk_limit(
+        &mut self,
+        conn: RoomConnId,
+        highest: VoiceQuality,
+        shortest: PacketLength,
+    ) -> Option<Arc<crate::throttle::TalkLimit>> {
+        let account = self.conns.get(&conn)?.account.clone();
+        Some(
+            self.talk_limits
+                .entry((account, highest, shortest))
+                .or_insert_with(|| Arc::new(crate::throttle::talk_limit(highest, shortest)))
+                .clone(),
+        )
+    }
+
     pub fn disconnect(&mut self, conn: RoomConnId) {
         self.talk_end(conn, None);
         let Some(c) = self.conns.remove(&conn) else {
             return;
         };
+        if !self.conns.values().any(|other| other.account == c.account) {
+            self.talk_limits
+                .retain(|(account, _, _), _| *account != c.account);
+        }
         for room in c.rooms.into_keys() {
             self.drop_sub(conn, &room, c.hidden);
         }
@@ -1295,9 +1325,10 @@ impl Rooms {
             _ => None,
         };
         let listening: HashSet<String> = live.watching.values().cloned().collect();
+        let limit = self.talk_limit(conn, quality, packet_ms);
         let c = self.conns.get_mut(&conn)?;
         c.talk = Some((room.to_string(), stream, Instant::now()));
-        c.voice_limit = Some(crate::throttle::talk_limit(quality, packet_ms));
+        c.voice_limit = limit;
         c.voice_timing = VoiceTiming::default();
         self.send(
             conn,

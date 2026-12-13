@@ -2974,6 +2974,68 @@ async fn a_talk_is_held_to_the_servers_highest_voice_quality() {
     }
 }
 
+/// A talk's limit is the account's, kept from one talk to the next and
+/// for all its connections. A talk that ends and starts again at once,
+/// or goes on from another device, does not get two more seconds'
+/// worth through each time.
+#[tokio::test]
+async fn a_talk_that_starts_again_does_not_start_its_limit_again() {
+    use heimdall_proto::moderation::{PacketLength, VoiceQuality};
+    let server = start().await;
+    server.db.set_owner("Kim", true).await.unwrap();
+    let mut kim = connect(&server.url, "Kim").await;
+    let mut sam = connect(&server.url, "Sam").await;
+    let mut tablet = connect(&server.url, "Sam").await;
+    let key = RoomKey::random();
+    kim.open(&key).await;
+    sam.open(&key).await;
+    recv_room(&mut kim.ws).await;
+    tablet.open(&key).await;
+    recv_room(&mut kim.ws).await;
+    recv_room(&mut sam.ws).await;
+    send(
+        &mut kim.ws,
+        ClientMessage::Admin(AdminRequest::SetSettings {
+            change: SettingsChange {
+                voice_quality: Some(VoiceQuality::VeryLow),
+                ..Default::default()
+            },
+        }),
+    )
+    .await;
+    for ws in [&mut kim.ws, &mut sam.ws, &mut tablet.ws] {
+        assert!(matches!(recv_room(ws).await, RoomEvent::Limits { .. }));
+    }
+    let most = VoiceQuality::VeryLow.most_bytes_a_second(PacketLength::Short) as usize * 2 / 164;
+    // What Kim hears of 100 packets of 164 bytes, sent at once.
+    async fn heard(kim: &mut Person) -> usize {
+        while kim.ws.pull(Duration::from_millis(300)).await {}
+        kim.ws.room.clear();
+        kim.ws.audio.drain(..).count()
+    }
+    sam.talk_start(&key, b"").await;
+    send_sound(&mut sam.ws, 100, 164).await;
+    send_room(&mut sam.ws, RoomRequest::TalkEnd).await;
+    let first = heard(&mut kim).await;
+    assert!((most..=most + 3).contains(&first), "{first}");
+    // Again at once, five times over: next to nothing more.
+    let mut more = 0;
+    for _ in 0..5 {
+        sam.talk_start(&key, b"").await;
+        send_sound(&mut sam.ws, 100, 164).await;
+        send_room(&mut sam.ws, RoomRequest::TalkEnd).await;
+        more += heard(&mut kim).await;
+    }
+    assert!(more <= 40, "{more}");
+    // And from his other device.
+    while tablet.ws.pull(Duration::from_millis(100)).await {}
+    tablet.ws.room.clear();
+    tablet.talk_start(&key, b"").await;
+    send_sound(&mut tablet.ws, 100, 164).await;
+    let other = heard(&mut kim).await;
+    assert!(other <= 8, "{other}");
+}
+
 /// A server's Owners set the shortest voice packets. A server starts
 /// with 10 ms, and two seconds of a talk at high quality in them get
 /// through whole. Held to 20 ms, every connection in a room is told, a
