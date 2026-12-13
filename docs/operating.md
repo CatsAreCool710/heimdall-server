@@ -540,7 +540,13 @@ A channel is on this server only, or open to other servers.
   for a name that no channel has. An account of another server that
   tries to open it is answered "You do not have access to that
   conversation.", as for a room it has no key to. Nothing about the
-  channel crosses a link to another server.
+  channel crosses a link to another server. A room's id follows from a
+  public channel's name, so another server can open the room before
+  the channel is there. When the channel is made, your server closes
+  the room for that server's accounts and stops sending it what the
+  room keeps. A report from another server that names the channel's
+  room is refused like one that names a room your server does not
+  have.
 - A channel that is open to other servers is written with `#` in front
   and the server after it: `#General@example.org`. Accounts of the
   servers yours talks to can find it and join it.

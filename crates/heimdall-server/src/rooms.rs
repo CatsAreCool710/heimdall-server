@@ -2178,6 +2178,9 @@ async fn handle_inner(
                     if made.took_over {
                         state.rooms.lock().closed(&room);
                     }
+                    if reach == Reach::Local {
+                        shut_to_other_servers(state, &room).await?;
+                    }
                     send(RoomEvent::Channel {
                         query,
                         name: Some(made.name),
@@ -2263,6 +2266,9 @@ async fn handle_inner(
                     // Whoever makes a channel is its first member, and
                     // opens it without a join ticket.
                     db.note_member(&room, user_id).await?;
+                    if reach == Reach::Local {
+                        shut_to_other_servers(state, &room).await?;
+                    }
                     send(RoomEvent::PrivateChannel { room })
                 }
                 Ok(false) => send(RoomEvent::Error {
@@ -3937,6 +3943,9 @@ async fn handle_inner(
                 Ok(took_over) => took_over,
                 Err(message) => return Ok(send(err(message))),
             };
+            if !took_over && db.room_is_local(&new_room).await? {
+                shut_to_other_servers(state, &new_room).await?;
+            }
             {
                 let mut rooms = state.rooms.lock();
                 // Anyone still in the room it takes over had it as a moved
@@ -4520,6 +4529,28 @@ pub(crate) async fn drop_emptied(state: &AppState, room: &str) -> anyhow::Result
             state.rooms.lock().stop_following(room, &domain);
         }
     }
+    Ok(())
+}
+
+/// `room` has just become the room of a channel on this server only.
+/// Another server may have opened the room before, while nothing was
+/// in it: a room's id follows from a public channel's name, so it can
+/// be opened ahead of the channel. Such a server would go on being
+/// sent what the channel keeps, and its accounts would stay in the
+/// room. The room is closed for whoever has it open, and no server
+/// follows it. This server's own accounts open it again.
+///
+/// The caller holds the room's lock.
+async fn shut_to_other_servers(state: &AppState, room: &str) -> anyhow::Result<()> {
+    let followed = !state.db.room_followers(room).await?.is_empty();
+    {
+        let mut rooms = state.rooms.lock();
+        if followed || !rooms.remote_accounts_in(room).is_empty() {
+            rooms.closed(room);
+        }
+    }
+    // Whether or not a link was there to tell: nothing more goes out.
+    state.db.unfollow_room(room).await?;
     Ok(())
 }
 

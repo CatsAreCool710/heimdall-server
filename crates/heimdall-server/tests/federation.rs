@@ -7171,3 +7171,62 @@ async fn an_owner_makes_a_pairing_ticket_in_an_app() {
     );
     assert!(quiet.db.audit_list(0).await.unwrap().is_empty());
 }
+
+/// A room's id follows from a public channel's name, so another server
+/// can open the room of a channel on one server only before the channel
+/// is there, while nothing is in it. When the channel is made, that
+/// server's accounts are put out of the room and it follows the room no
+/// more: nothing the channel keeps goes to it.
+#[tokio::test]
+async fn a_room_opened_ahead_of_a_local_channel_is_closed_to_the_other_server() {
+    use heimdall_proto::Reach;
+    use heimdall_proto::moderation::{Admin, Level, NextRoster};
+    let all = servers(&[ORG, NET], |_, _| {}).await;
+    let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
+    let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
+    let key = RoomKey::for_channel("Staff", ORG, Reach::Local);
+    let room = key.id();
+    let followers = || async { all[0].db.room_followers(&room).await.unwrap() };
+
+    // Sam's server opens the room at example.org ahead of the channel.
+    assert_eq!(let_in(&mut sam, &key, Some(ORG)).await, Ok(()));
+    settles("example.net follows the room", || async {
+        followers().await == [NET]
+    })
+    .await;
+
+    // Kim makes &Staff. Sam is told the room closed, and example.net
+    // follows it no more.
+    let roster = kim_secret.sign_roster(&NextRoster::first(&room).roster(vec![Admin {
+        address: kim.address.clone(),
+        key: kim_secret.identity_key(),
+        level: Level::Owner,
+    }]));
+    kim.ask(RoomRequest::ChannelCreate {
+        name: "Staff".into(),
+        roster: Some(roster),
+        rules: None,
+        federated: false,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::Channel { created: true, .. }).then_some(()))
+        .await;
+    sam.find(|e| matches!(e, RoomEvent::Closed { .. }).then_some(()))
+        .await;
+    settles("no server follows the room", || async {
+        followers().await.is_empty()
+    })
+    .await;
+
+    // What the channel keeps from here on waits for no server, and Sam
+    // does not get in again.
+    kim.open(&key, None).await;
+    kim.say(&key, b"sealed", b"token").await;
+    kim.find(|e| matches!(e, RoomEvent::Message { .. }).then_some(()))
+        .await;
+    assert_eq!(
+        let_in(&mut sam, &key, Some(ORG)).await,
+        Err("You do not have access to that conversation.".into())
+    );
+    assert!(followers().await.is_empty());
+}

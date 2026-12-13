@@ -1466,6 +1466,34 @@ async fn reports_from_another_server_are_checked_before_they_are_kept() {
         StatusCode::OK
     );
     assert_eq!(kept().await.len(), 1);
+    // A channel that lives on this server only is not there for another
+    // server. A report that names its room is answered like one that
+    // names a room this server does not have, so the answer does not
+    // say that the channel exists.
+    let cellar = heimdall_e2ee::RoomKey::for_channel("Cellar", NET, heimdall_proto::Reach::Local);
+    net.db
+        .create_channel("Cellar", NET, None, None, heimdall_proto::Reach::Local)
+        .await
+        .unwrap()
+        .unwrap();
+    net.db
+        .create_room(&cellar.id(), &cellar.auth_key(), b"info", false, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(net.db.room_is_local(&cellar.id()).await.unwrap());
+    for hidden in [
+        report(ReportAbout::PrivateChannel { room: cellar.id() }),
+        ForwardedReport {
+            room: Some(cellar.id()),
+            ..report(person(&format!("kim@{ORG}")))
+        },
+    ] {
+        let (status, reason) = pass(hidden).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reason}");
+        assert!(reason.contains(refusal::NOT_ABOUT_HERE), "{reason}");
+    }
+    assert_eq!(kept().await.len(), 1);
     // The reporter's name and note come only when the sender put them
     // in, and a time from the future is not believed.
     let mut named = ForwardedReport {

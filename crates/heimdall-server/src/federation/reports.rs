@@ -232,8 +232,12 @@ pub(crate) async fn report(
         return Err(bad_request("the conversation's id could not be read"));
     }
     let failed = |e: anyhow::Error| failed("a report from another server", &e);
+    // A channel that lives on this server only is, to another server,
+    // not there: its room is answered like one this server does not
+    // have.
     let hosts = async |room: &str| -> Result<bool, Response> {
-        Ok(state.db.room(room).await.map_err(failed)?.is_some())
+        Ok(state.db.room(room).await.map_err(failed)?.is_some()
+            && !state.db.room_is_local(room).await.map_err(failed)?)
     };
     // The conversation it happened in, if this server hosts it, with
     // its name if it is a public channel.
