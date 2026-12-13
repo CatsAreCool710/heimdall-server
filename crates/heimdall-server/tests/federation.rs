@@ -442,10 +442,28 @@ impl Person {
     /// Asks for the floor, for a turn `token` deletes once it is
     /// stored, and gives the stream this connection was granted.
     async fn talk(&mut self, key: &RoomKey, note: &[u8], token: &[u8]) -> u32 {
+        self.talk_at(
+            key,
+            note,
+            token,
+            heimdall_proto::moderation::VoiceQuality::High,
+        )
+        .await
+    }
+
+    /// As [`Person::talk`], for a talk that says it goes at `quality`.
+    async fn talk_at(
+        &mut self,
+        key: &RoomKey,
+        note: &[u8],
+        token: &[u8],
+        quality: heimdall_proto::moderation::VoiceQuality,
+    ) -> u32 {
         use sha2::Digest;
         self.ask(RoomRequest::TalkStart {
             room: key.id(),
             note: note.to_vec(),
+            quality,
             admin: None,
             owner: Some(sha2::Sha256::digest(token).to_vec()),
         })
@@ -1545,7 +1563,8 @@ async fn a_server_holds_its_own_people_to_what_a_rooms_server_allows() {
         person.room.clear();
         person.audio.drain(..).count()
     };
-    sam.talk(&key, b"sam's note", b"sam's token").await;
+    sam.talk_at(&key, b"sam's note", b"sam's token", VoiceQuality::VeryLow)
+        .await;
     sound(&mut sam).await;
     let mut at_kim = heard(&mut kim).await;
     assert!((most..=most + 4).contains(&at_kim), "{at_kim}");
@@ -1554,13 +1573,16 @@ async fn a_server_holds_its_own_people_to_what_a_rooms_server_allows() {
     // talks together get little more through than one may. (What a
     // second lets through besides is 21 packets.)
     sam.ask(RoomRequest::TalkEnd).await;
-    sam.talk(&key, b"sam's note", b"sam's token").await;
+    sam.talk_at(&key, b"sam's note", b"sam's token", VoiceQuality::VeryLow)
+        .await;
     sound(&mut sam).await;
     sam.ask(RoomRequest::TalkEnd).await;
     // The room's server has let both talks end before the next asks.
     kim.ended().await;
     kim.ended().await;
-    tablet.talk(&key, b"sam's note", b"sam's token").await;
+    tablet
+        .talk_at(&key, b"sam's note", b"sam's token", VoiceQuality::VeryLow)
+        .await;
     sound(&mut tablet).await;
     // The people of the other servers hear what the room's server
     // passed on. His other device hears his first two talks straight
@@ -1607,6 +1629,7 @@ async fn people_on_three_servers_talk_in_one_room() {
     ana.ask(RoomRequest::TalkStart {
         room: room.clone(),
         note: b"ana's note".to_vec(),
+        quality: heimdall_proto::moderation::VoiceQuality::High,
         admin: None,
         owner: None,
     })
@@ -2394,6 +2417,7 @@ async fn a_hub_gives_the_floor_only_to_a_device_that_asked() {
     sam.ask(RoomRequest::TalkStart {
         room: room.clone(),
         note: b"note".to_vec(),
+        quality: heimdall_proto::moderation::VoiceQuality::High,
         admin: None,
         owner: None,
     })
@@ -2879,6 +2903,7 @@ async fn a_channels_staff_act_from_another_server() {
     let take = |admin: Vec<u8>| RoomRequest::TalkStart {
         room: room.clone(),
         note: b"note".to_vec(),
+        quality: heimdall_proto::moderation::VoiceQuality::High,
         admin: Some(admin),
         owner: None,
     };
@@ -4679,6 +4704,7 @@ async fn nobody_talks_across_servers_without_a_voice_link() {
     sam.ask(RoomRequest::TalkStart {
         room: key.id(),
         note: b"note".to_vec(),
+        quality: heimdall_proto::moderation::VoiceQuality::High,
         admin: None,
         owner: None,
     })
@@ -6709,7 +6735,7 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
         let guests = person.find(guests).await;
         assert_eq!(guests.len(), 1, "{guests:?}");
         assert_eq!(guests[0].address, bo_address);
-        assert_eq!(guests[0].accept.as_ref(), Some(&signed));
+        assert_eq!(&guests[0].accept, &signed);
         assert!(
             (before + 2..=before + 4).contains(&guests[0].until),
             "{guests:?}"
@@ -6788,6 +6814,7 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
     let talk = || RoomRequest::TalkStart {
         room: room.clone(),
         note: b"note".to_vec(),
+        quality: heimdall_proto::moderation::VoiceQuality::High,
         admin: None,
         owner: None,
     };
@@ -7004,7 +7031,7 @@ async fn the_public_list_and_requests_to_join_cross_servers() {
         person
             .ask(RoomRequest::AskToJoin {
                 name: name.into(),
-                token: None,
+                token: heimdall_proto::RequestToken::random(),
             })
             .await;
         person
@@ -7038,7 +7065,7 @@ async fn the_public_list_and_requests_to_join_cross_servers() {
     let token = heimdall_proto::RequestToken::random();
     sam.ask(RoomRequest::AskToJoin {
         name: general_at.clone(),
-        token: Some(token.clone()),
+        token: token.clone(),
     })
     .await;
     let again = sam
@@ -7057,7 +7084,7 @@ async fn the_public_list_and_requests_to_join_cross_servers() {
     assert_eq!(told.len(), 1);
     assert_eq!(
         (told[0].from.as_str(), &told[0].token),
-        (sams.as_str(), &Some(token))
+        (sams.as_str(), &token)
     );
     // An account that is local to example.org asks to join no channel
     // that other servers can reach, on its own server either: the
@@ -7204,7 +7231,7 @@ async fn a_channel_on_one_server_only_is_not_there_for_another_server() {
         person
             .ask(RoomRequest::AskToJoin {
                 name: name.into(),
-                token: None,
+                token: heimdall_proto::RequestToken::random(),
             })
             .await;
         person
@@ -7797,7 +7824,7 @@ async fn an_account_local_to_its_server_reaches_no_other_server() {
     ));
     kim.ask(RoomRequest::AskToJoin {
         name: channel_at("Lobby", NET),
-        token: None,
+        token: heimdall_proto::RequestToken::random(),
     })
     .await;
     assert!(matches!(

@@ -2997,6 +2997,7 @@ async fn a_follower_is_held_to_the_floor_and_the_frame_rate() {
             request: RoomRequest::TalkStart {
                 room: room.clone(),
                 note: b"sam's note".to_vec(),
+                quality: heimdall_proto::moderation::VoiceQuality::High,
                 admin: None,
                 owner: None,
             },
@@ -3024,6 +3025,7 @@ async fn a_follower_is_held_to_the_floor_and_the_frame_rate() {
             request: RoomRequest::TalkStart {
                 room: room.clone(),
                 note: b"note".to_vec(),
+                quality: heimdall_proto::moderation::VoiceQuality::High,
                 admin: Some(vec![7; 72]),
                 owner: None,
             },

@@ -444,7 +444,7 @@ fn admin_commands() {
                 &format!("sam@{}", file.server.domain),
                 1,
                 &file.server.domain,
-                None,
+                &heimdall_proto::RequestToken::random(),
                 &|_| true,
             )
             .await

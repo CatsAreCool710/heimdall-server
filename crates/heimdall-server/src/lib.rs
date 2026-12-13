@@ -2290,7 +2290,7 @@ async fn login(
         motd,
         history: state.settings().history,
         keep,
-        now: Some(history::now()),
+        now: history::now(),
         server_name: state.settings().name,
     }];
     let last_announcement = announcements

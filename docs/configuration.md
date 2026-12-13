@@ -195,20 +195,23 @@ counts instead of `motd` and `motd_file` until `heimdall-server motd
 
   The apps keep to the limit themselves: a device talks at its own
   choice, brought within the channel's range and then down to the
-  server's limit. The server cannot hear the sound, which is sealed, so
-  it counts it. It counts the sound in each packet: the packet's size
-  without the 45 bytes that sealing adds at most. Each account may
-  send the most sound that the highest quality, or any quality below
-  it, sends in a second, and a quarter as much again, after two
-  seconds' worth at once. In bytes a second that is 375 for
+  server's limit. Each talk says its quality when it starts, and the
+  server refuses a talk above the highest quality that it or the
+  channel allows, whatever its packets: with `"medium"` here,
+  `standard` is refused in 10, 20 and 40 ms packets alike.
+
+  The server cannot hear the sound, which is sealed, so it also counts
+  it, as a backstop. It counts the sound in each packet: the packet's
+  size without the 45 bytes that sealing adds at most. Each talk may
+  send the most sound that its own quality, or any quality below it,
+  sends in a second, and a quarter as much again, after two seconds'
+  worth at once. In bytes a second that is 375 for
   `minimal`, 500 for `ultra-low`, 2,500 for `very-low`, 3,750 for
   `low`, 5,000 for `medium` and for `standard`, and 7,500 for `high`.
   The server drops the sound past that. An app that keeps to the
   limit never reaches it. The count is the same in packets of any
-  length. The limit is on data: the server sees and drops `high`
-  above any lower limit, and `medium` above `low`, and it does not see
-  an app that was changed to send `standard` where `low` or `medium` is
-  the highest, as that is no more data. The count is kept from one
+  length. It does not see an app that was changed to say one quality
+  and send another that is no more data. The count is kept from one
   talk of an account to its next, and for all its devices together.
 
   When an Owner changes the limit, the server tells every device in

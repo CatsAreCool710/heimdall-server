@@ -344,7 +344,7 @@ async fn ask(
             None,
             Some(&signed.origin),
             &query.name,
-            query.token.as_ref(),
+            &query.token,
         )
         .await
         .map_err(|e| failed("a request to join from another server", &e))?

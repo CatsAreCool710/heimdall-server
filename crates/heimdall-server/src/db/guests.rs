@@ -162,10 +162,12 @@ impl Db {
             .guests(Some(room), None, domain)
             .await?
             .into_iter()
-            .map(|g| GuestInfo {
-                address: g.address,
-                until: u64::try_from(g.until).unwrap_or(0),
-                accept: g.accept,
+            .filter_map(|g| {
+                Some(GuestInfo {
+                    address: g.address,
+                    until: u64::try_from(g.until).unwrap_or(0),
+                    accept: g.accept?,
+                })
             })
             .collect())
     }
@@ -426,14 +428,9 @@ mod tests {
                 accept: None,
             }]
         );
-        assert_eq!(
-            db.guest_infos("r", "example.org").await.unwrap(),
-            [GuestInfo {
-                address: "sam@example.org".into(),
-                until: 1_000_000,
-                accept: None,
-            }]
-        );
+        // Members are told of a guest with what its device signed:
+        // without it, of none. (A guest pass is taken only with it.)
+        assert!(db.guest_infos("r", "example.org").await.unwrap().is_empty());
         // Not over before its time, and a member who is no guest never.
         assert!(
             db.guests(None, Some(999_999), "example.org")

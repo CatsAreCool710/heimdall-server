@@ -515,20 +515,42 @@ impl Person {
     }
 
     async fn talk_start(&mut self, key: &RoomKey, note: &[u8]) -> u32 {
+        self.talk_at(key, note, heimdall_proto::moderation::VoiceQuality::High)
+            .await
+    }
+
+    /// Takes the floor, saying the talk goes at `quality`.
+    async fn talk_at(
+        &mut self,
+        key: &RoomKey,
+        note: &[u8],
+        quality: heimdall_proto::moderation::VoiceQuality,
+    ) -> u32 {
+        self.ask_to_talk(key, note, quality).await;
+        match recv_room(&mut self.ws).await {
+            RoomEvent::TalkGranted { stream, .. } => stream,
+            other => panic!("expected a grant, got {other:?}"),
+        }
+    }
+
+    /// Asks for the floor, saying the talk goes at `quality`.
+    async fn ask_to_talk(
+        &mut self,
+        key: &RoomKey,
+        note: &[u8],
+        quality: heimdall_proto::moderation::VoiceQuality,
+    ) {
         send_room(
             &mut self.ws,
             RoomRequest::TalkStart {
                 room: key.id(),
                 note: note.to_vec(),
+                quality,
                 admin: None,
                 owner: None,
             },
         )
         .await;
-        match recv_room(&mut self.ws).await {
-            RoomEvent::TalkGranted { stream, .. } => stream,
-            other => panic!("expected a grant, got {other:?}"),
-        }
     }
 }
 
@@ -2816,6 +2838,7 @@ async fn talk_reaches_the_room_one_at_a_time() {
         RoomRequest::TalkStart {
             room: key.id(),
             note: b"sealed: sam".to_vec(),
+            quality: heimdall_proto::moderation::VoiceQuality::High,
             admin: None,
             owner: None,
         },
@@ -2847,6 +2870,7 @@ async fn talk_reaches_the_room_one_at_a_time() {
         RoomRequest::TalkStart {
             room: elsewhere.id(),
             note: vec![],
+            quality: heimdall_proto::moderation::VoiceQuality::High,
             admin: None,
             owner: None,
         },
@@ -2951,7 +2975,13 @@ async fn a_talk_is_held_to_the_servers_highest_voice_quality() {
         VoiceQuality::VeryLow.most_sound_a_second() as usize * 2 / 120,
         41
     );
-    sam.talk_start(&key, b"").await;
+    // A talk that says it goes at High is refused now.
+    sam.ask_to_talk(&key, b"", VoiceQuality::High).await;
+    assert!(matches!(
+        recv_room(&mut sam.ws).await,
+        RoomEvent::Error { message, .. } if message.contains("above the highest allowed here: very-low")
+    ));
+    sam.talk_at(&key, b"", VoiceQuality::VeryLow).await;
     recv_room(&mut kim.ws).await;
     recv_room(&mut ana.ws).await;
     send_sound(&mut sam.ws, 100, 165).await;
@@ -2972,12 +3002,96 @@ async fn a_talk_is_held_to_the_servers_highest_voice_quality() {
     // A talk at Very low itself is whole: 33 packets of 165 bytes are
     // two seconds of it. (Each carries the packet before it too: 120
     // bytes of sound.)
-    ana.talk_start(&key, b"").await;
+    ana.talk_at(&key, b"", VoiceQuality::VeryLow).await;
     recv_room(&mut kim.ws).await;
     send_sound(&mut ana.ws, 33, 165).await;
     for seq in 0..33 {
         assert_eq!(recv_audio(&mut kim.ws).await.seq, seq);
     }
+}
+
+/// The highest voice quality is a limit on quality, not only on data:
+/// where Medium is the highest, a talk that says Standard is refused,
+/// whatever its packets, though Standard in 40 ms packets is less data
+/// than Medium. A channel's rules set a lower highest the same way.
+#[tokio::test]
+async fn a_quality_cap_refuses_a_higher_quality_at_any_packet_length() {
+    use heimdall_proto::moderation::{Policy, QualityRange, VoiceQuality};
+    assert!(
+        VoiceQuality::Standard.most_sound_a_second() <= VoiceQuality::Medium.most_sound_a_second()
+    );
+    let server = start().await;
+    server.db.set_owner("Kim", true).await.unwrap();
+    let mut kim = connect(&server.url, "Kim").await;
+    let key = RoomKey::random();
+    kim.open(&key).await;
+    send(
+        &mut kim.ws,
+        ClientMessage::Admin(AdminRequest::SetSettings {
+            change: SettingsChange {
+                voice_quality: Some(VoiceQuality::Medium),
+                ..Default::default()
+            },
+        }),
+    )
+    .await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::Limits { .. }
+    ));
+    let refused = |event: RoomEvent, most: &str| {
+        matches!(event, RoomEvent::Error { request: Some(request), message, .. }
+            if request == "talk_start" && message.ends_with(&format!("allowed here: {most}.")))
+    };
+    for quality in [VoiceQuality::Standard, VoiceQuality::High] {
+        kim.ask_to_talk(&key, b"", quality).await;
+        assert!(
+            refused(recv_room(&mut kim.ws).await, "medium"),
+            "{quality:?}"
+        );
+    }
+    kim.talk_at(&key, b"", VoiceQuality::Medium).await;
+    send_room(&mut kim.ws, RoomRequest::TalkEnd).await;
+
+    // A channel whose rules allow Low at most.
+    let admin = ChannelAdmin::generate();
+    send_room(
+        &mut kim.ws,
+        RoomRequest::ChannelCreate {
+            federated: false,
+            name: "Hiking".into(),
+            roster: Some(admin.first(&channel_room("Hiking"))),
+            rules: None,
+        },
+    )
+    .await;
+    recv_room(&mut kim.ws).await;
+    let channel = RoomKey::for_channel("Hiking", "example.org", heimdall_proto::Reach::Local);
+    let room = channel.id();
+    kim.open(&channel).await;
+    send_room(
+        &mut kim.ws,
+        RoomRequest::SetPolicy {
+            room: room.clone(),
+            policy: admin.sign_policy(&Policy {
+                room: room.clone(),
+                version: 1,
+                quality: Some(QualityRange {
+                    lowest: VoiceQuality::Minimal,
+                    highest: VoiceQuality::Low,
+                }),
+                ..Policy::default()
+            }),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::ChannelChanged { .. }
+    ));
+    kim.ask_to_talk(&channel, b"", VoiceQuality::Medium).await;
+    assert!(refused(recv_room(&mut kim.ws).await, "low"));
+    kim.talk_at(&channel, b"", VoiceQuality::Low).await;
 }
 
 /// A talk's limit is the account's, kept from one talk to the next and
@@ -3020,7 +3134,7 @@ async fn a_talk_that_starts_again_does_not_start_its_limit_again() {
         kim.ws.room.clear();
         kim.ws.audio.drain(..).count()
     }
-    sam.talk_start(&key, b"").await;
+    sam.talk_at(&key, b"", VoiceQuality::VeryLow).await;
     send_sound(&mut sam.ws, 100, 165).await;
     send_room(&mut sam.ws, RoomRequest::TalkEnd).await;
     let first = heard(&mut kim).await;
@@ -3028,7 +3142,7 @@ async fn a_talk_that_starts_again_does_not_start_its_limit_again() {
     // Again at once, five times over: next to nothing more.
     let mut more = 0;
     for _ in 0..5 {
-        sam.talk_start(&key, b"").await;
+        sam.talk_at(&key, b"", VoiceQuality::VeryLow).await;
         send_sound(&mut sam.ws, 100, 165).await;
         send_room(&mut sam.ws, RoomRequest::TalkEnd).await;
         more += heard(&mut kim).await;
@@ -3037,7 +3151,7 @@ async fn a_talk_that_starts_again_does_not_start_its_limit_again() {
     // And from his other device.
     while tablet.ws.pull(Duration::from_millis(100)).await {}
     tablet.ws.room.clear();
-    tablet.talk_start(&key, b"").await;
+    tablet.talk_at(&key, b"", VoiceQuality::VeryLow).await;
     send_sound(&mut tablet.ws, 100, 165).await;
     let other = heard(&mut kim).await;
     assert!(other <= 16, "{other}");
@@ -3803,6 +3917,7 @@ async fn channels_keep_banned_accounts_out() {
         RoomRequest::TalkStart {
             room: room.clone(),
             note: vec![1],
+            quality: heimdall_proto::moderation::VoiceQuality::High,
             admin: None,
             owner: None,
         },
@@ -5622,6 +5737,7 @@ async fn channels_move_to_a_new_key() {
         RoomRequest::TalkStart {
             room: room.clone(),
             note: vec![1],
+            quality: heimdall_proto::moderation::VoiceQuality::High,
             admin: None,
             owner: None,
         },
@@ -6860,6 +6976,7 @@ async fn nobody_on_a_channels_staff_acts_on_someone_above_them() {
     let take_over = |by: &ChannelAdmin, challenge: &[u8]| RoomRequest::TalkStart {
         room: room.clone(),
         note: b"over".to_vec(),
+        quality: heimdall_proto::moderation::VoiceQuality::High,
         admin: Some(by.sign_action(challenge, &room, "talk")),
         owner: None,
     };
@@ -10153,7 +10270,13 @@ async fn public_list(person: &mut Person) -> Vec<heimdall_proto::ListedChannel> 
 
 /// What `person` is answered when asking to join `name`.
 async fn ask_to_join(person: &mut Person, name: &str) -> heimdall_proto::AskResult {
-    ask_with(person, name, None).await
+    ask_with(person, name, &same_token()).await
+}
+
+/// The token a device asks with in these tests, unless one says
+/// another: the same each time.
+fn same_token() -> heimdall_proto::RequestToken {
+    heimdall_proto::RequestToken::from_text("AAAAAAAAAAAAAAAAAAAAAA").unwrap()
 }
 
 /// What `person` is answered when asking to join `name` with `token`,
@@ -10161,13 +10284,13 @@ async fn ask_to_join(person: &mut Person, name: &str) -> heimdall_proto::AskResu
 async fn ask_with(
     person: &mut Person,
     name: &str,
-    token: Option<&heimdall_proto::RequestToken>,
+    token: &heimdall_proto::RequestToken,
 ) -> heimdall_proto::AskResult {
     send_room(
         &mut person.ws,
         RoomRequest::AskToJoin {
             name: name.into(),
-            token: token.cloned(),
+            token: token.clone(),
         },
     )
     .await;
@@ -10632,21 +10755,17 @@ async fn people_ask_to_join_a_listed_channel_and_its_admins_answer() {
     );
     let waiting_with = |token: &heimdall_proto::RequestToken| {
         [
-            ("Ana@example.org".to_string(), None),
-            ("Bo@example.org".to_string(), Some(token.clone())),
+            ("Ana@example.org".to_string(), same_token()),
+            ("Bo@example.org".to_string(), token.clone()),
         ]
     };
     let again = AskResult::Waiting;
-    assert_eq!(ask_with(&mut bo, "General", Some(&first)).await, again);
+    assert_eq!(ask_with(&mut bo, "General", &first).await, again);
     assert_eq!(tokens_told(answer(&mut kim).await), waiting_with(&first));
-    assert_eq!(ask_with(&mut bo, "General", Some(&first)).await, again);
+    assert_eq!(ask_with(&mut bo, "General", &first).await, again);
     quiet(&mut kim.ws).await;
-    assert_eq!(ask_with(&mut bo, "General", Some(&second)).await, again);
+    assert_eq!(ask_with(&mut bo, "General", &second).await, again);
     assert_eq!(tokens_told(answer(&mut kim).await), waiting_with(&second));
-    // Asking with no token, as an app of before does, keeps the one
-    // there is.
-    assert_eq!(ask_to_join(&mut bo, "General").await, again);
-    quiet(&mut kim.ws).await;
     assert_eq!(
         server
             .db
@@ -11916,7 +12035,7 @@ async fn a_guest_is_put_out_when_the_pass_ends() {
             } else {
                 &ana_keys
             };
-            let accept = accept.as_ref().expect("what the guest signed");
+            let accept = &accept;
             assert!(accept.holds(&room, &keys.identity_key()), "{accept:?}");
             assert_eq!(accept.seconds, 4);
         }
@@ -12131,6 +12250,7 @@ async fn a_listener_is_refused_the_floor_and_messages() {
     let talk = || RoomRequest::TalkStart {
         room: room.clone(),
         note: b"note".to_vec(),
+        quality: heimdall_proto::moderation::VoiceQuality::High,
         admin: None,
         owner: None,
     };

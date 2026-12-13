@@ -167,6 +167,8 @@ struct LiveRoom {
     ticket_listeners: Vec<String>,
     /// The longest turn its admins set, if shorter than the server's.
     talk_limit: Option<Duration>,
+    /// The highest voice quality its rules allow, if they say one.
+    most_quality: Option<VoiceQuality>,
     /// How much of its history is kept: the server's setting and the
     /// conversation's together.
     retention: Retention,
@@ -798,6 +800,7 @@ impl Rooms {
         live.moved = true;
         live.admins = Vec::new();
         live.talk_limit = None;
+        live.most_quality = None;
         live.retention = Retention::NONE;
         live.recording = None;
         self.broadcast(room, None, event);
@@ -833,6 +836,14 @@ impl Rooms {
         if let Some(live) = self.rooms.get_mut(room) {
             live.admins = admins;
             live.talk_limit = limit;
+        }
+    }
+
+    /// The highest voice quality a channel's rules allow, if they say
+    /// one ([`rule_quality`]).
+    pub fn set_most_quality(&mut self, room: &str, most: Option<VoiceQuality>) {
+        if let Some(live) = self.rooms.get_mut(room) {
+            live.most_quality = most;
         }
     }
 
@@ -1227,9 +1238,12 @@ impl Rooms {
     /// `takeover`: one of the channel's staff asks, at this level, and
     /// takes the floor from whoever has it, unless they are above them.
     /// `epoch`: the room's group epoch now, stored with the recording of
-    /// the turn, if voice is kept. `limits`: the highest voice quality
-    /// and the shortest voice packets the server allows now, which the
-    /// talk's sound is held to.
+    /// the turn, if voice is kept. `quality`: the voice quality the talk
+    /// says it is sent at. `limits`: the highest voice quality and the
+    /// shortest voice packets the server allows now. A talk above the
+    /// highest quality that the server or the channel's rules allow is
+    /// refused, and the talk's sound is held to what its own quality
+    /// sends.
     #[allow(clippy::too_many_arguments)]
     pub fn talk_start(
         &mut self,
@@ -1239,7 +1253,8 @@ impl Rooms {
         takeover: Option<Level>,
         epoch: Option<u64>,
         owner: Option<Vec<u8>>,
-        (quality, packet_ms): (VoiceQuality, PacketLength),
+        quality: VoiceQuality,
+        (highest, packet_ms): (VoiceQuality, PacketLength),
     ) -> Option<HashSet<String>> {
         let c = self.conns.get(&conn)?;
         let user_id = c.user_id;
@@ -1254,6 +1269,27 @@ impl Rooms {
             );
             return None;
         };
+        // The quality cap is a limit on quality, not only on data: a
+        // talk above it is refused whatever its packets.
+        let most = self
+            .rooms
+            .get(room)
+            .and_then(|live| live.most_quality)
+            .map_or(highest, |rules| rules.min(highest));
+        if quality > most {
+            self.send(
+                conn,
+                &RoomEvent::Error {
+                    room: Some(room.to_string()),
+                    request: Some("talk_start".into()),
+                    message: format!(
+                        "That voice quality is above the highest allowed here: {}.",
+                        most.name()
+                    ),
+                },
+            );
+            return None;
+        }
         if let Some((talking_in, stream, _)) = &c.talk {
             if talking_in == room {
                 let event = RoomEvent::TalkGranted {
@@ -2199,8 +2235,7 @@ async fn handle_inner(
                 {
                     return Ok(send(asked(None, Some(LookupProblem::LocalAccount))));
                 }
-                let result =
-                    ask_here(state, &from, Some(user_id), None, &name, token.as_ref()).await?;
+                let result = ask_here(state, &from, Some(user_id), None, &name, &token).await?;
                 return Ok(send(asked(Some(result), None)));
             };
             let state = state.clone();
@@ -3065,6 +3100,7 @@ async fn handle_inner(
                 if opened.is_some() {
                     rooms.set_channel(&room, admins, limit);
                     rooms.set_listeners(&room, rule_listeners(&room, &channel));
+                    rooms.set_most_quality(&room, rule_quality(&room, &channel));
                     rooms.set_retention(&room, retention, true);
                     rooms.set_moved(&room, moved.is_some());
                 }
@@ -3664,6 +3700,7 @@ async fn handle_inner(
         RoomRequest::TalkStart {
             room,
             note,
+            quality,
             admin,
             owner,
         } => {
@@ -3699,7 +3736,7 @@ async fn handle_inner(
             let listening = state
                 .rooms
                 .lock()
-                .talk_start(conn, &room, note, takeover, epoch, owner, limits);
+                .talk_start(conn, &room, note, takeover, epoch, owner, quality, limits);
             if let Some(listening) = listening {
                 // The servers that follow the room wake their own
                 // people's devices.
@@ -4810,7 +4847,7 @@ pub(crate) async fn ask_here(
     user_id: Option<i64>,
     origin: Option<&str>,
     name: &str,
-    token: Option<&heimdall_proto::RequestToken>,
+    token: &heimdall_proto::RequestToken,
 ) -> anyhow::Result<heimdall_proto::AskResult> {
     use heimdall_proto::AskResult;
     let db = &state.db;
@@ -4857,10 +4894,7 @@ pub(crate) async fn ask_here(
     // is kept, so that asking again is answered as it is for others,
     // and the channel's admins are never shown it. Whoever is banned is
     // not told here.
-    let token_before = match token {
-        Some(_) => db.request_token(&room, address).await?,
-        None => None,
-    };
+    let token_before = db.request_token(&room, address).await?;
     let result = db
         .ask_to_join(
             &room,
@@ -4874,8 +4908,7 @@ pub(crate) async fn ask_here(
     // A request that waits may have a new token, from another of the
     // asker's devices: its admins are told again, so that their devices
     // answer with the one that is kept.
-    let new_token =
-        result == AskResult::Waiting && token.is_some_and(|t| token_before.as_ref() != Some(t));
+    let new_token = result == AskResult::Waiting && token_before.as_ref() != Some(token);
     if (result == AskResult::Sent || new_token) && rules.allows(address) {
         tell_admins_of_requests(state, &room).await?;
     }
@@ -4983,6 +5016,17 @@ fn channel_rules(room: &str, channel: &Option<ChannelState>) -> (Vec<Admin>, Opt
 }
 
 /// The Listeners a channel's rules list, as the server holds them.
+/// The highest voice quality a channel's rules allow, if they set a
+/// range: its highest, or its lowest where the range is upside down,
+/// as the apps keep to it ([`heimdall_proto::moderation::QualityRange::keep`]).
+fn rule_quality(room: &str, channel: &Option<ChannelState>) -> Option<VoiceQuality> {
+    channel
+        .as_ref()
+        .and_then(|c| server_rules(c, room))
+        .and_then(|p| p.quality)
+        .map(|range| range.keep(VoiceQuality::High))
+}
+
 fn rule_listeners(room: &str, channel: &Option<ChannelState>) -> Vec<String> {
     channel
         .as_ref()
@@ -5486,9 +5530,11 @@ fn channel_changed(state: &AppState, room: &str, channel: ChannelState) {
         .history
         .min(history::channel_retention(room, Some(&channel)));
     let listeners = rule_listeners(room, &Some(channel.clone()));
+    let most_quality = rule_quality(room, &Some(channel.clone()));
     let mut rooms = state.rooms.lock();
     rooms.set_channel(room, admins, limit);
     rooms.set_listeners(room, listeners);
+    rooms.set_most_quality(room, most_quality);
     rooms.set_retention(room, retention, false);
     rooms.broadcast_all(
         room,

@@ -542,7 +542,7 @@ CREATE TABLE join_requests (
     -- The asker's token for the request, as it is written
     -- (heimdall_proto::RequestToken): shown to the channel's Admins
     -- with the request, for their devices to put into the answer.
-    token      TEXT,
+    token      TEXT NOT NULL,
     PRIMARY KEY (room, asker)
 );
 

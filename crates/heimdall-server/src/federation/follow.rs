@@ -850,8 +850,32 @@ async fn for_hub(
             pass(RoomRequest::LeaveChannel { room: room.clone() });
             federation.follow.state.lock().drop_open(conn, &room, hub);
         }
-        RoomRequest::TalkStart { ref room, .. } => {
+        RoomRequest::TalkStart {
+            ref room, quality, ..
+        } => {
             let key = hub_key(room, hub);
+            // Above what the hub allows: refused here as there, and
+            // nothing waits for the voice link.
+            let highest = federation
+                .follow
+                .state
+                .lock()
+                .limits
+                .get(&key)
+                .map(|(highest, _)| *highest);
+            if let Some(highest) = highest
+                && quality > highest
+            {
+                send(RoomEvent::Error {
+                    room: Some(room.clone()),
+                    request: Some("talk_start".into()),
+                    message: format!(
+                        "That voice quality is above the highest allowed here: {}.",
+                        highest.name()
+                    ),
+                });
+                return Ok(());
+            }
             // Audio crosses on the voice link only: with none, nobody
             // there would hear a word.
             let voice = federation

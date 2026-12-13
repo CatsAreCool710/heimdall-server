@@ -380,7 +380,7 @@ impl Federation {
         from: &str,
         name: &str,
         domain: &str,
-        token: Option<heimdall_proto::RequestToken>,
+        token: heimdall_proto::RequestToken,
     ) -> Result<heimdall_proto::AskResult, LookupProblem> {
         if !self.allows(domain) {
             return Err(LookupProblem::NotFederating);
