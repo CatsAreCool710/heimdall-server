@@ -671,11 +671,18 @@ async fn account_view(state: &AppState, s: &TokenUse, name: &str, f: Flash) -> R
         Err(e) => return internal(e),
     };
     let address = format!("{}@{}", account.username, state.config().domain);
-    let (restricted, earlier) =
+    let (restricted, mut earlier) =
         match tokio::try_join!(db.is_restricted(account.id), db.audit_about(&address, 50)) {
             Ok(both) => both,
             Err(e) => return internal(e),
         };
+    // A report about the viewer is not shown to them, and so not what
+    // the staff did with it either: that there was one, and who
+    // handled it.
+    if heimdall_proto::user_key(&s.account.username) == heimdall_proto::user_key(&account.username)
+    {
+        earlier.retain(|entry| entry.report.is_none());
+    }
     let now = heimdall_server::history::now();
     let pool = match tokio::try_join!(
         db.channels_made(account.id),

@@ -1002,6 +1002,14 @@ async fn a_report_about_a_staff_member_is_not_on_their_pages() {
     assert_eq!(res.status(), StatusCode::OK);
     let kept = site.db.report(&id).await.unwrap().unwrap();
     assert_eq!(kept.report.state, heimdall_proto::ReportState::Resolved);
+    // The Moderator's own account page says what the staff did about
+    // the account, and nothing about the report: not that there was
+    // one, nor who handled it. The Owner's view of that page has it.
+    let (status, own) = site.get("/admin/accounts/Mod", Some(&moderator)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!own.contains(&id) && !own.contains("(report"), "{own}");
+    let (_, theirs) = site.get("/admin/accounts/Mod", Some(&root)).await;
+    assert!(theirs.contains(&id), "{theirs}");
 }
 
 #[tokio::test]
