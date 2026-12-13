@@ -674,7 +674,7 @@ async fn account_view(state: &AppState, s: &TokenUse, name: &str, f: Flash) -> R
         ),
         Err(e) => return internal(e),
     };
-    let action = format!("/admin/accounts/{}", account.username);
+    let action = account_path(&account.username);
     page(
         &format!("Account {}", account.username),
         Some(s),
@@ -733,6 +733,18 @@ async fn account_view(state: &AppState, s: &TokenUse, name: &str, f: Flash) -> R
         },
     )
     .into_response()
+}
+
+/// The path of the page about account `name`: the name as one path
+/// segment, whatever is in it. An account's name may hold `?`, `#`, `/`
+/// and `%`, which mean something in a path when written as they are,
+/// so `url` writes the segment.
+pub(crate) fn account_path(name: &str) -> String {
+    let mut url = url::Url::parse("http://x/admin/accounts").expect("a valid URL");
+    url.path_segments_mut()
+        .expect("an http URL has path segments")
+        .push(name);
+    url.path().to_string()
 }
 
 /// `POST /admin/accounts/NAME`: warns or suspends the account, keeps it

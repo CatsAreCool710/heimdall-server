@@ -625,6 +625,69 @@ async fn record(site: &Site) -> Vec<(String, String, String)> {
         .collect()
 }
 
+/// An account's name may hold `?`, `#`, `/` and `%`. The link to its
+/// page and the page's form name that account, and no other: written
+/// as they are, `/admin/accounts/a?b` is the page of the account `a`.
+#[tokio::test]
+async fn an_account_page_is_for_that_account_whatever_is_in_its_name() {
+    let site = start().await;
+    let names = [
+        ("a?b", "/admin/accounts/a%3Fb"),
+        ("c#d", "/admin/accounts/c%23d"),
+        ("e/f", "/admin/accounts/e%2Ff"),
+        ("100%", "/admin/accounts/100%25"),
+    ];
+    for name in ["a", "c", "e"]
+        .into_iter()
+        .chain(names.map(|(name, _)| name))
+    {
+        site.db.create_user(name, PASSWORD).await.unwrap();
+    }
+    let root = site.log_in("Root").await;
+    let (status, admin) = site.get("/admin", Some(&root)).await;
+    assert_eq!(status, StatusCode::OK);
+    for (name, path) in names {
+        assert!(
+            admin.contains(&format!("href=\"{path}\"")),
+            "{name}: {admin}"
+        );
+        let (status, page) = site.get(path, Some(&root)).await;
+        assert_eq!(status, StatusCode::OK, "{name}");
+        assert!(
+            page.contains(&format!("action=\"{path}\"")),
+            "{name}: {page}"
+        );
+        let res = site
+            .post(
+                path,
+                Some(&root),
+                &[
+                    ("csrf", &root.csrf),
+                    ("action", "warn"),
+                    ("text", "Mind the rules."),
+                ],
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::OK, "{name}");
+    }
+    // Each warning went to the account its page is for.
+    let warned: Vec<String> = site
+        .db
+        .audit_list(0)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.about.to_lowercase())
+        .collect();
+    let is = |about: &str, name: &str| about == name || about == format!("{name}@example.org");
+    for (name, _) in names {
+        assert!(warned.iter().any(|t| is(t, name)), "{name}: {warned:?}");
+    }
+    for name in ["a", "c", "e"] {
+        assert!(!warned.iter().any(|t| is(t, name)), "{name}: {warned:?}");
+    }
+}
+
 #[tokio::test]
 async fn the_reports_pages_are_for_staff_and_show_what_a_report_holds() {
     let site = start().await;

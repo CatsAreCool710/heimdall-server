@@ -1422,7 +1422,7 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
                                 @if a.local_locked { ", local to this server, set by the admins" } @else if a.local { ", local to this server" }
                                 ". "
                             }
-                            a href={ "/admin/accounts/" (a.name) } { "Warn, suspend or restrict " (a.name) }
+                            a href=(crate::reports::account_path(&a.name)) { "Warn, suspend or restrict " (a.name) }
                             @if a.bot {
                                 (action_form("reject_bot", &a.name, format!("Remove bot label from {}", a.name), "compact"))
                             }
