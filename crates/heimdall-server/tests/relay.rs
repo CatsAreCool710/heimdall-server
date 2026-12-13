@@ -11315,6 +11315,87 @@ async fn only_an_owner_gives_a_public_channel_another_name() {
     assert_eq!(server.db.list_channels().await.unwrap(), ["Foyer"]);
 }
 
+/// A move brings a whole new set of rules. They are held to what rules
+/// set in place are held to: nobody keeps out one of the staff of
+/// their own rank or above, and whoever the new rules keep out is no
+/// member of the new room.
+#[tokio::test]
+async fn the_rules_of_a_move_ban_nobody_of_the_movers_rank() {
+    use heimdall_proto::moderation::{Level, Policy};
+    let server = start().await;
+    let mut kim = connect(&server.url, "Kim").await;
+    let mut ana = connect(&server.url, "Ana").await;
+    let mut sam = connect(&server.url, "Sam").await;
+    server.db.create_user("Bo", PASSWORD).await.unwrap();
+    let (kim_key, ana_key, bo_key) = (
+        ChannelAdmin::generate(),
+        ChannelAdmin::generate(),
+        ChannelAdmin::generate(),
+    );
+    let key = RoomKey::random();
+    let room = key.id();
+    let roster = heimdall_proto::moderation::NextRoster::first(&room).roster(vec![
+        staff(&kim_key, "kim", Level::Owner),
+        staff(&ana_key, "ana", Level::Admin),
+        staff(&bo_key, "bo", Level::Admin),
+    ]);
+    send_room(
+        &mut kim.ws,
+        RoomRequest::PrivateChannelCreate {
+            federated: false,
+            room: room.clone(),
+            roster: kim_key.0.sign_roster(&roster),
+            rules: None,
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::PrivateChannel { room: room.clone() }
+    );
+    let opened = |event: RoomEvent| matches!(event, RoomEvent::Opened { .. });
+    assert!(opened(open_with(&mut kim, &key, None).await));
+    start_group(&mut kim, &key).await;
+    assert!(opened(open_with(&mut ana, &key, None).await));
+    // Sam is a member, and not on the staff.
+    let sam_id = server.db.find_user("Sam").await.unwrap().unwrap().id;
+    server.db.note_member(&room, sam_id).await.unwrap();
+
+    let moving = |challenge: &[u8], to: &RoomKey, banned: &str| {
+        let mut request = move_request(challenge, &ana_key, &room, to, None, 1, 0, b"x");
+        if let RoomRequest::MoveChannel { policy, .. } = &mut request {
+            *policy = ana_key.sign_policy(&Policy {
+                room: to.id(),
+                version: 1,
+                private: true,
+                banned: vec![banned.into()],
+                ..Policy::default()
+            });
+        }
+        request
+    };
+    // Ana and Bo are both admins: her move does not keep him out. Nor
+    // does it keep out their whole server, and with it the owner.
+    let new = RoomKey::random();
+    for (banned, says) in [
+        ("bo@example.org", "the same or a higher role"),
+        ("@example.org", "a higher role than the signer"),
+    ] {
+        send_room(&mut ana.ws, moving(&ana.challenge, &new, banned)).await;
+        move_refused(&mut ana.ws, says).await;
+    }
+    assert!(server.db.channel_by_room(&room).await.unwrap().is_some());
+
+    // Sam is below her. The move is taken, and he is no member of the
+    // new room.
+    send_room(&mut ana.ws, moving(&ana.challenge, &new, "sam@example.org")).await;
+    wait_room(&mut ana.ws, |e| matches!(e, RoomEvent::Moved { .. })).await;
+    assert!(!server.db.is_member(&new.id(), sam_id).await.unwrap());
+    let ana_id = server.db.find_user("Ana").await.unwrap().unwrap().id;
+    assert!(server.db.is_member(&new.id(), ana_id).await.unwrap());
+    quiet(&mut sam.ws).await;
+}
+
 /// Waits for a move to be refused with words that hold `says`,
 /// whatever else the room is told meanwhile.
 async fn move_refused(ws: &mut Ws, says: &str) {

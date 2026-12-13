@@ -4346,6 +4346,12 @@ async fn handle_inner(
             if opens && let Some(message) = local_on_staff(state, &admins.roster.admins).await? {
                 return Ok(send(err(message)));
             }
+            // As with rules set in place: they keep out nobody of the
+            // signer's rank or above whom the channel's rules let in.
+            let before = server_rules(&current, &room);
+            if bans_a_peer(&admins.roster.admins, &policy.by, before.as_ref(), &rules) {
+                return Ok(send(err(BAN_REFUSED.into())));
+            }
             let key = policy.by.clone();
             // A move of an invite-only channel to a new key, which
             // keeps it as it is, is an admin's or an owner's: after a
@@ -4424,6 +4430,14 @@ async fn handle_inner(
             };
             if !took_over && db.room_is_local(&new_room).await? {
                 shut_to_other_servers(state, &new_room).await?;
+            }
+            // The memberships went along. Whoever the new rules keep
+            // out is no member, and holds none of the channel's places.
+            if !rules.banned.is_empty() || !rules.servers.is_empty() {
+                db.forget_members(&new_room, &state.config.domain, &|address| {
+                    rules.allows(address)
+                })
+                .await?;
             }
             {
                 let mut rooms = state.rooms.lock();
