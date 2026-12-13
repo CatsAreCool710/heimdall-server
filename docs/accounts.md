@@ -27,11 +27,21 @@ again."
 ## Names and passwords
 
 - An account name is 1 to 32 characters: letters and digits of any
-  script and the usual punctuation, with no spaces and no `@`. A name is
-  kept as typed and compared without regard to case, so `Kim` and `kim`
-  are one account. A person's address is their name, `@`, and the
-  server's domain: `kim@example.org`. The name Echo is kept for the apps'
-  test contact, and so is a name that reads as Echo, such as `Ech0`.
+  script and the usual punctuation, with no spaces and no `@`. A name
+  does not start with `-`, which would read as an option to
+  `heimdall-server`. A name is kept as typed and compared without regard
+  to case, so `Kim` and `kim` are one account. A person's address is
+  their name, `@`, and the server's domain: `kim@example.org`. The name
+  Echo is kept for the apps' test contact, and so is a name that reads
+  as Echo, such as `Ech0`.
+- Some names are reserved, for accounts and channels alike, so that
+  nobody seems to speak for the server or its staff: `admin`,
+  `administrator`, `owner`, `moderator`, `mod`, `support`, `staff`,
+  `system`, `root`, `hermod`, `heimdall` and `server`. They are reserved
+  in any letter case, as names are compared, and in what looks like
+  them, such as `R00T`. A person who asks for one is told: "The name
+  Admin is reserved. Choose another name." A channel name that starts
+  with `-` is refused too.
 - A new account gets no name that looks like the name of an account on
   this server: `Kirn` beside `Kim`, a Cyrillic letter for a Latin one,
   a capital I for a small l. The apps, the sign-up page and

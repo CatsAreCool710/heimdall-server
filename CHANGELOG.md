@@ -16,7 +16,8 @@ Start with an empty database and a configuration file that `heimdall-server conf
 - One logged-in connection per device for the account and its conversations, end-to-end encrypted: the server knows who is in which channel, so bans hold, but never what is said.
 - The server needs apps of the same release. Until version 1.0, the protocol changes between releases while its version on the wire stays 1, so apps of another release may be refused, or work only in part.
 - A new account gets no name that looks like the name of an account the server has: `Kirn` beside `Kim`, a Cyrillic letter for a Latin one. Sign-up and `heimdall-server user add` say "That name looks too much like Kim, which already exists."
-- Account names and channel names cannot start with `#` or `&`. A name with a full-width or small `@`, `#` or `&` is refused where the sign itself is, so no account can be named to look like someone on another server.
+- The names admin, administrator, owner, moderator, mod, support, staff, system, root, hermod, heimdall and server are reserved for accounts and channels, in any letter case and in what looks like them: "The name Admin is reserved. Choose another name."
+- Account names and channel names cannot start with `#`, `&` or `-`. A name with a full-width or small `@`, `#` or `&` is refused where the sign itself is, so no account can be named to look like someone on another server.
 - Where sign-up is closed, the server says that a name is taken only to someone with a good invitation, so nobody can ask which names exist.
 - Changing the password does not log out the device that changed it.
 - A Heimdall app's login through the browser becomes one of the account's devices and is used up once logged in with, as a login link is, so a first device sets up its keys and stays logged in.

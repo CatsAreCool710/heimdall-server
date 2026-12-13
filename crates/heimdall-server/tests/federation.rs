@@ -3164,14 +3164,14 @@ async fn a_channels_staff_act_from_another_server() {
     // names are example.org's, and its own accounts give them out. The
     // answer is the same for a name a channel on that server only has
     // and for a name nothing has.
-    let staff_room = RoomKey::for_channel("Staff", ORG, heimdall_proto::Reach::Local).id();
+    let staff_room = RoomKey::for_channel("Crew", ORG, heimdall_proto::Reach::Local).id();
     let staff = kim_secret.sign_roster(&NextRoster::first(&staff_room).roster(vec![Admin {
         address: kim.address.clone(),
         key: kim_secret.identity_key(),
         level: Level::Owner,
     }]));
     kim.ask(RoomRequest::ChannelCreate {
-        name: "Staff".into(),
+        name: "Crew".into(),
         roster: Some(staff),
         rules: None,
         federated: false,
@@ -3181,7 +3181,7 @@ async fn a_channels_staff_act_from_another_server() {
         .await;
     let mut answers = Vec::new();
     // The name itself, one that looks like it, and one nothing has.
-    for name in ["Staff", "Sta\u{444}f", "Nothing"] {
+    for name in ["Crew", "Cr\u{435}w", "Nothing"] {
         let named = RoomKey::for_channel(name, ORG, heimdall_proto::Reach::Federated);
         let public = rules(&named.id(), 5, &[&format!("@{EDU}")]);
         sam.ask(RoomRequest::MoveChannel {
@@ -8194,7 +8194,7 @@ async fn another_servers_account_cannot_tell_a_local_channel_from_no_channel() {
     let all = servers(&[ORG, NET], |_, _| {}).await;
     let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
     let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
-    let key = RoomKey::for_channel("Staff", ORG, Reach::Local);
+    let key = RoomKey::for_channel("Crew", ORG, Reach::Local);
     let room = key.id();
     let followers = async |room: &str| all[0].db.room_followers(room).await.unwrap();
 
@@ -8209,14 +8209,14 @@ async fn another_servers_account_cannot_tell_a_local_channel_from_no_channel() {
         assert!(all[0].db.room(&key.id()).await.unwrap().is_none());
     }
 
-    // Kim makes &Staff, and talks in it.
+    // Kim makes &Crew, and talks in it.
     let roster = kim_secret.sign_roster(&NextRoster::first(&room).roster(vec![Admin {
         address: kim.address.clone(),
         key: kim_secret.identity_key(),
         level: Level::Owner,
     }]));
     kim.ask(RoomRequest::ChannelCreate {
-        name: "Staff".into(),
+        name: "Crew".into(),
         roster: Some(roster),
         rules: None,
         federated: false,

@@ -76,9 +76,9 @@ impl Db {
         domain: &str,
         description: Option<&str>,
     ) -> anyhow::Result<Result<Listing, String>> {
-        let name = match heimdall_proto::validate_channel_name(name) {
+        let name = match super::check_channel_name(name) {
             Ok(name) => name,
-            Err(e) => return Ok(Err(format!("Invalid channel name: {e}."))),
+            Err(e) => return Ok(Err(e)),
         };
         // A name on the list is kept by the room it gives a channel
         // that lives on this server only, whatever the reach of the
@@ -467,9 +467,9 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
-        db.block_name("Staff").await.unwrap().unwrap();
+        db.block_name("Crew").await.unwrap().unwrap();
         assert_eq!(
-            db.list_channel("den", "staff", ORG, None).await.unwrap(),
+            db.list_channel("den", "crew", ORG, None).await.unwrap(),
             Err(crate::db::BLOCKED_NAME.into())
         );
 

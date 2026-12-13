@@ -2334,9 +2334,9 @@ impl Db {
         by: Option<Maker>,
         reach: Reach,
     ) -> anyhow::Result<Result<Option<NewChannel>, String>> {
-        let name = match heimdall_proto::validate_channel_name(name) {
+        let name = match check_channel_name(name) {
             Ok(name) => name,
-            Err(e) => return Ok(Err(format!("Invalid channel name: {e}."))),
+            Err(e) => return Ok(Err(e)),
         };
         let room = heimdall_proto::channel_room_id(&name, domain, reach);
         let [local_room, open_room] = name_rooms(&name, domain);
@@ -3256,14 +3256,36 @@ pub(crate) fn opaque_credential(name: &str) -> Vec<u8> {
 pub fn check_username(raw: &str) -> Result<String, AuthError> {
     let username = heimdall_proto::validate_username(raw).map_err(AuthError::Invalid)?;
     // Echo, and a name that reads as Echo: it would show up in a
-    // search for people as the test contact every server has.
+    // search for people as the test contact every server has. And the
+    // names that read as the server or its staff speaking.
     let like = heimdall_proto::account_skeleton;
-    if heimdall_proto::is_echo(&username) || like(&username) == like(heimdall_proto::ECHO) {
-        return Err(AuthError::Invalid(format!(
-            "The username {username} is reserved."
-        )));
+    if heimdall_proto::is_echo(&username)
+        || like(&username) == like(heimdall_proto::ECHO)
+        || heimdall_proto::reserved_name(&username, false)
+    {
+        return Err(AuthError::Invalid(reserved(&username)));
     }
     Ok(username)
+}
+
+/// What a person is told of a name nobody may take.
+fn reserved(name: &str) -> String {
+    format!("The name {name} is reserved. Choose another name.")
+}
+
+/// A name for a new channel, or one a channel takes on the public
+/// list or in a move, checked against the channel name rules
+/// ([`heimdall_proto::validate_channel_name`], which also gives its
+/// stored form) and the names nobody may take
+/// ([`heimdall_proto::reserved_name`]). The error is what the person
+/// is told.
+pub fn check_channel_name(raw: &str) -> Result<String, String> {
+    let name = heimdall_proto::validate_channel_name(raw)
+        .map_err(|e| format!("Invalid channel name: {e}."))?;
+    if heimdall_proto::reserved_name(&name, true) {
+        return Err(reserved(&name));
+    }
+    Ok(name)
 }
 
 /// Database connections, unless the config says otherwise.
@@ -3272,6 +3294,34 @@ pub const DATABASE_CONNECTIONS: u32 = 8;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reserved_names_and_a_leading_dash_are_refused_with_a_clear_message() {
+        for taken in ["Admin", "ROOT", "Heimdall", "hermod", "R00T", "Mod"] {
+            match check_username(taken) {
+                Err(AuthError::Invalid(why)) => assert_eq!(
+                    why,
+                    format!("The name {taken} is reserved. Choose another name.")
+                ),
+                other => panic!("{taken}: {other:?}"),
+            }
+            assert_eq!(
+                check_channel_name(taken),
+                Err(format!(
+                    "The name {taken} is reserved. Choose another name."
+                ))
+            );
+        }
+        assert!(
+            matches!(check_username("-kim"), Err(AuthError::Invalid(why)) if why.contains("cannot start with -"))
+        );
+        assert_eq!(
+            check_channel_name("-General"),
+            Err("Invalid channel name: name cannot start with -.".into())
+        );
+        assert_eq!(check_username("Admins").unwrap(), "Admins");
+        assert_eq!(check_channel_name("Server room").unwrap(), "Server room");
+    }
 
     #[test]
     fn echo_and_what_looks_like_it_are_no_names_for_an_account() {
@@ -4095,8 +4145,8 @@ mod tests {
         let db = Db::open_in_memory().await.unwrap();
         let root = db
             .create_account(
-                "Root",
-                "root password",
+                "Ingrid",
+                "ingrid password",
                 NewAccount::Active { admin: true },
                 false,
             )
@@ -4980,7 +5030,7 @@ mod tests {
         let db = Db::open_in_memory().await.unwrap();
         let kim = db.create_user("Kim", "kim password").await.unwrap();
         let state = new_channel_state(1);
-        let [local, open] = name_rooms("Staff", "example.org");
+        let [local, open] = name_rooms("Crew", "example.org");
         for room in [&local, &open, &"p0".to_string(), &"p1".to_string()] {
             assert_eq!(
                 db.create_private_channel(room, &state, maker(kim.id), Reach::Local)
@@ -4995,7 +5045,7 @@ mod tests {
         }
         // Another invite-only channel is listed by the name.
         assert!(
-            db.list_channel("p0", "Staff", "example.org", None)
+            db.list_channel("p0", "Crew", "example.org", None)
                 .await
                 .unwrap()
                 .is_ok()
@@ -5003,24 +5053,24 @@ mod tests {
         db.unlist_channel("p0").await.unwrap();
         // And one is made public under it, in either of its rooms.
         assert_eq!(
-            try_move(&db, "p1", &open, Some("Staff"), &state).await,
+            try_move(&db, "p1", &open, Some("Crew"), &state).await,
             Ok(true)
         );
-        assert!(db.delete_channel("Staff", "example.org").await.unwrap());
+        assert!(db.delete_channel("Crew", "example.org").await.unwrap());
         // The one in the room for a channel on this server only is
         // still there, and gives the room back to a channel made with
         // the name.
         assert!(db.channel_by_room(&local).await.unwrap().is_some());
         let made = db
-            .create_channel("Staff", "example.org", None, None, Reach::Federated)
+            .create_channel("Crew", "example.org", None, None, Reach::Federated)
             .await
             .unwrap()
             .unwrap()
             .expect("the name is free");
         assert!(!made.took_over);
-        assert!(db.delete_channel("Staff", "example.org").await.unwrap());
+        assert!(db.delete_channel("Crew", "example.org").await.unwrap());
         let made = db
-            .create_channel("Staff", "example.org", None, None, Reach::Local)
+            .create_channel("Crew", "example.org", None, None, Reach::Local)
             .await
             .unwrap()
             .unwrap()

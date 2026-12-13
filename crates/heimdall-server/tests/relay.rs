@@ -3687,6 +3687,46 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
     ));
 }
 
+/// Nobody makes a channel with a reserved name, or one that starts
+/// with `-`, and is told why.
+#[tokio::test]
+async fn a_reserved_channel_name_is_refused_with_a_clear_message() {
+    let server = start().await;
+    let mut kim = connect(&server.url, "Kim").await;
+    let admin = ChannelAdmin::generate();
+    for (name, told) in [
+        ("Admin", "The name Admin is reserved. Choose another name."),
+        (
+            "Supp0rt",
+            "The name Supp0rt is reserved. Choose another name.",
+        ),
+        (
+            "-General",
+            "Invalid channel name: name cannot start with -.",
+        ),
+    ] {
+        send_room(
+            &mut kim.ws,
+            RoomRequest::ChannelCreate {
+                federated: false,
+                name: name.into(),
+                roster: Some(admin.first(&channel_room(name))),
+                rules: None,
+            },
+        )
+        .await;
+        assert_eq!(
+            recv_room(&mut kim.ws).await,
+            RoomEvent::Error {
+                room: None,
+                request: None,
+                message: told.into(),
+            },
+            "{name}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn only_the_channel_admins_moderate() {
     use heimdall_proto::moderation::Policy;

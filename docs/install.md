@@ -17,7 +17,7 @@ yourself as the server's Owner (see [Accounts and staff](accounts.md)).
 - A domain for people's addresses, such as `example.org` in
   `kim@example.org`, and a host name for the server itself, which may be
   the same or another, such as `heimdall.example.org`.
-- To build it: Rust 1.91 or later, git and a C compiler.
+- To build it: Rust 1.95 or later, git and a C compiler.
   - Arch: `pacman -S rust git base-devel`
   - Debian or Ubuntu: `apt install cargo git build-essential pkg-config`
 

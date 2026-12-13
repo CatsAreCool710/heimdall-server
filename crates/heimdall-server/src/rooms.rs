@@ -2313,13 +2313,13 @@ async fn handle_inner(
                     }));
                 }
             };
-            let name = match heimdall_proto::validate_channel_name(&name) {
+            let name = match crate::db::check_channel_name(&name) {
                 Ok(name) => name,
-                Err(e) => {
+                Err(message) => {
                     return Ok(send(RoomEvent::Error {
                         room: None,
                         request: None,
-                        message: format!("Invalid channel name: {e}."),
+                        message,
                     }));
                 }
             };
@@ -4400,11 +4400,11 @@ async fn handle_inner(
                     let name = match state
                         .config
                         .local_channel(&name)
-                        .and_then(|n| heimdall_proto::validate_channel_name(&n))
+                        .and_then(|n| crate::db::check_channel_name(&n))
                     {
                         Ok(name) => name,
                         Err(e) => {
-                            return Ok(send(err(format!("Invalid channel name: {e}."))));
+                            return Ok(send(err(e)));
                         }
                     };
                     if heimdall_proto::channel_room_id(&name, &state.config.domain, reach)
