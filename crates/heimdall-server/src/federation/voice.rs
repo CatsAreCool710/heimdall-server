@@ -330,7 +330,10 @@ pub(crate) async fn accept(
             && let Some((room_conn, user_id)) = federation.host.talker(&origin, conn)
             && state.throttle.frame(user_id)
         {
-            state.rooms.lock().audio(room_conn, frame);
+            state
+                .rooms
+                .lock()
+                .audio(room_conn, frame, std::time::Instant::now());
         }
         true
     };

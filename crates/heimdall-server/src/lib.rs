@@ -46,7 +46,7 @@ use std::sync::atomic::Ordering;
 // No lock poisoning: a panic in one connection must not take the hub
 // down for every other.
 use parking_lot::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
@@ -54,6 +54,7 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use axum::routing::get;
+use axum::serve::ListenerExt;
 use db::{Account, Db, TokenKind};
 use futures_util::{SinkExt, StreamExt};
 use heimdall_proto::{
@@ -552,8 +553,14 @@ pub async fn serve_until(
     }
     // Once stopping, the listeners take nothing new.
     let stopping = state.stop.stopping.clone();
+    // Messages go out as they are written: a floor asked for or given,
+    // and audio where it travels over the WebSocket, do not wait for
+    // more to fill a packet (Nagle's algorithm).
+    let no_delay = |stream: &mut tokio::net::TcpStream| {
+        let _ = stream.set_nodelay(true);
+    };
     let main = axum::serve(
-        listener,
+        listener.tap_io(no_delay),
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(stopping.clone().cancelled_owned());
@@ -940,7 +947,7 @@ async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
         while let Some(Ok(msg)) = stream.next().await {
             let item = match msg {
                 Message::Text(text) => Inbound::Text(text.to_string()),
-                Message::Binary(bytes) => Inbound::Binary(bytes.to_vec()),
+                Message::Binary(bytes) => Inbound::Binary(bytes.to_vec(), Instant::now()),
                 Message::Close(_) => break,
                 Message::Ping(_) | Message::Pong(_) => Inbound::Alive,
             };
@@ -958,7 +965,8 @@ async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
 /// when the connection does.
 pub(crate) enum Inbound {
     Text(String),
-    Binary(Vec<u8>),
+    /// Audio, and when it was read off the connection.
+    Binary(Vec<u8>, Instant),
     /// A ping or pong: the peer is still there.
     Alive,
 }
@@ -1132,7 +1140,7 @@ pub(crate) async fn run_session(
                     },
                 ),
             },
-            Inbound::Binary(bytes) => {
+            Inbound::Binary(bytes, read) => {
                 // Faster than anyone talks: dropped. A burst after a
                 // stall, as the network hands over what it held, is not.
                 if state.throttle.frame(user_id)
@@ -1142,7 +1150,7 @@ pub(crate) async fn run_session(
                         .as_ref()
                         .is_some_and(|f| f.audio(&state, room_conn, &bytes))
                 {
-                    state.rooms.lock().audio(room_conn, &bytes);
+                    state.rooms.lock().audio(room_conn, &bytes, read);
                 }
             }
             Inbound::Alive => {}

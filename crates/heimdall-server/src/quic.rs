@@ -337,7 +337,7 @@ fn inbound(frame: &[u8]) -> Option<Inbound> {
     let (&kind, body) = frame.split_first()?;
     match kind {
         FRAME_TEXT => String::from_utf8(body.to_vec()).ok().map(Inbound::Text),
-        FRAME_BINARY => Some(Inbound::Binary(body.to_vec())),
+        FRAME_BINARY => Some(Inbound::Binary(body.to_vec(), std::time::Instant::now())),
         _ => None,
     }
 }
@@ -525,7 +525,7 @@ async fn connection(state: AppState, incoming: quinn::Incoming, addr: String, sl
                 // turn is sent after its audio, and must not overtake it.
                 biased;
                 d = conn.read_datagram() => match d {
-                    Ok(audio) => Inbound::Binary(audio.to_vec()),
+                    Ok(audio) => Inbound::Binary(audio.to_vec(), std::time::Instant::now()),
                     Err(_) => break,
                 },
                 f = frames.next() => match f.and_then(Result::ok).as_deref().and_then(inbound) {
@@ -574,7 +574,7 @@ mod tests {
         let f = frame(FRAME_TEXT, b"{}");
         assert!(matches!(inbound(&f), Some(Inbound::Text(t)) if t == "{}"));
         let f = frame(FRAME_BINARY, &[1, 2]);
-        assert!(matches!(inbound(&f), Some(Inbound::Binary(b)) if b == [1, 2]));
+        assert!(matches!(inbound(&f), Some(Inbound::Binary(b, _)) if b == [1, 2]));
         assert!(inbound(&[9, 1]).is_none());
         assert!(inbound(&[]).is_none());
     }

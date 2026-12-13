@@ -129,6 +129,8 @@ struct RoomConn {
     /// How much sound its talk may send
     /// ([`crate::throttle::voice_limit`]), set as the talk starts.
     voice_limit: Option<governor::DefaultDirectRateLimiter>,
+    /// How its talk's sound has passed through, for the log.
+    voice_timing: VoiceTiming,
     /// When the server last cut this connection's turn for its length.
     cut_at: Option<Instant>,
     /// The account is invisible: the room's other connections are not
@@ -354,6 +356,7 @@ impl Rooms {
                 keys: HashMap::new(),
                 talk: None,
                 voice_limit: None,
+                voice_timing: VoiceTiming::default(),
                 cut_at: None,
                 hidden: false,
             },
@@ -1288,6 +1291,7 @@ impl Rooms {
         let c = self.conns.get_mut(&conn)?;
         c.talk = Some((room.to_string(), stream, Instant::now()));
         c.voice_limit = Some(crate::throttle::voice_limit(quality));
+        c.voice_timing = VoiceTiming::default();
         self.send(
             conn,
             &RoomEvent::TalkGranted {
@@ -1311,9 +1315,13 @@ impl Rooms {
     /// Ends `conn`'s talk turn if it has one. With a `reason`, the server
     /// ended it, and the talker is told too.
     pub fn talk_end(&mut self, conn: RoomConnId, reason: Option<&str>) {
-        let Some((room, stream, _)) = self.conns.get_mut(&conn).and_then(|c| c.talk.take()) else {
+        let Some(c) = self.conns.get_mut(&conn) else {
             return;
         };
+        let Some((room, stream, _)) = c.talk.take() else {
+            return;
+        };
+        std::mem::take(&mut c.voice_timing).log(stream);
         if let Some(live) = self.rooms.get_mut(&room)
             && live.talker.as_ref().is_some_and(|(c, _, _)| *c == conn)
         {
@@ -1337,7 +1345,9 @@ impl Rooms {
         }
     }
 
-    pub fn audio(&mut self, conn: RoomConnId, bytes: &[u8]) {
+    /// A packet of a talk's sound, read off its connection at `read`:
+    /// handed on to everyone else in the room.
+    pub fn audio(&mut self, conn: RoomConnId, bytes: &[u8], read: Instant) {
         let Ok(up) = AudioUp::decode(bytes) else {
             return;
         };
@@ -1352,8 +1362,13 @@ impl Rooms {
         if let Some(limit) = &c.voice_limit
             && !crate::throttle::voice_fits(limit, up.payload.len())
         {
+            if let Some(c) = self.conns.get_mut(&conn) {
+                c.voice_timing.dropped += 1;
+            }
             return;
         }
+        let stream = *stream;
+        let bytes = up.payload.len();
         let Some(live) = self.rooms.get_mut(room) else {
             return;
         };
@@ -1361,7 +1376,7 @@ impl Rooms {
             recording.add(&up.payload);
         }
         let frame = AudioDown {
-            stream: *stream,
+            stream,
             seq: up.seq,
             payload: up.payload,
         }
@@ -1388,6 +1403,9 @@ impl Rooms {
                 }
                 _ => {}
             }
+        }
+        if let Some(c) = self.conns.get_mut(&conn) {
+            c.voice_timing.passed(read, bytes);
         }
     }
 
@@ -4879,6 +4897,60 @@ fn rule_listeners(room: &str, channel: &Option<ChannelState>) -> Vec<String> {
         .and_then(|c| server_rules(c, room))
         .map(|p| p.listeners)
         .unwrap_or_default()
+}
+
+/// How one talk's sound passed through the server, for one line in the
+/// log when the talk ends. It holds counts and times only: nothing of
+/// who talked, where, or what was said.
+#[derive(Default)]
+struct VoiceTiming {
+    /// Packets handed on, and their sealed bytes.
+    packets: u64,
+    bytes: u64,
+    /// Packets dropped for being more than the highest voice quality
+    /// sends.
+    dropped: u64,
+    /// From a packet being read off the talker's connection to its
+    /// being handed to every listener's connection: all of them
+    /// together, and the longest.
+    held: Duration,
+    longest: Duration,
+    /// When the last packet was read, and the longest wait between two.
+    last: Option<Instant>,
+    gap: Duration,
+}
+
+impl VoiceTiming {
+    fn passed(&mut self, read: Instant, bytes: usize) {
+        let held = read.elapsed();
+        self.packets += 1;
+        self.bytes += bytes as u64;
+        self.held += held;
+        self.longest = self.longest.max(held);
+        if let Some(last) = self.last.replace(read) {
+            self.gap = self.gap.max(read.saturating_duration_since(last));
+        }
+    }
+
+    /// One line at debug, under a target of its own, so that it can be
+    /// turned on alone: `RUST_LOG=info,heimdall_server::voice_timing=debug`.
+    fn log(self, stream: u32) {
+        if self.packets + self.dropped == 0 {
+            return;
+        }
+        let mean = self.held.as_micros() / u128::from(self.packets.max(1));
+        tracing::debug!(
+            target: "heimdall_server::voice_timing",
+            stream,
+            packets = self.packets,
+            dropped = self.dropped,
+            bytes = self.bytes,
+            mean_us = mean as u64,
+            longest_us = self.longest.as_micros() as u64,
+            longest_gap_ms = self.gap.as_millis() as u64,
+            "a talk's sound, from read to handed on"
+        );
+    }
 }
 
 /// The longest turn in seconds, given the admins' limit.

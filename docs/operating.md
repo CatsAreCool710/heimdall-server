@@ -109,6 +109,20 @@ What each level holds:
   request did, when each person starts and stops talking, and dropped
   audio. Use it to find a bug, then go back to `info`: logs outlast what
   the server otherwise remembers about who did what.
+
+  One `debug` line can be turned on alone, to see how long the server
+  holds sound: set `RUST_LOG=info,heimdall_server::voice_timing=debug`.
+  When a talk in a conversation ends, the server then writes "a talk's
+  sound, from read to handed on" with the talk's stream number, how
+  many packets it passed on (`packets`) and dropped for being more than
+  the highest voice quality sends (`dropped`), their sealed size
+  (`bytes`), the time from reading a packet off the talker's connection
+  to handing it to every listener's connection, as the mean and the
+  longest in microseconds (`mean_us`, `longest_us`), and the longest
+  wait between two packets from the talker in milliseconds
+  (`longest_gap_ms`). The line names no account and no conversation.
+  The time a packet then waits to be written to each listener's
+  connection is not in it.
 - `trace`: also the detail of the libraries underneath (the database,
   QUIC, HTTP). Very large. The WebSocket library stays at `info` whatever
   the level, since its trace lines would hold whole messages.
