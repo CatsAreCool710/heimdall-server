@@ -111,7 +111,9 @@ impl ChannelAdmin {
         self.0.sign_move(from, to, version)
     }
 
-    /// Signs rules under the channel's first roster.
+    /// Signs rules under the channel's first roster. The servers in
+    /// these tests talk to no other, so every channel lives on its
+    /// server only and its rules say so.
     fn sign_policy(
         &self,
         policy: &heimdall_proto::moderation::Policy,
@@ -126,6 +128,7 @@ impl ChannelAdmin {
     ) -> heimdall_proto::moderation::SignedPolicy {
         let mut policy = policy.clone();
         policy.roster = roster;
+        policy.local_to.get_or_insert_with(|| "example.org".into());
         self.0.sign_policy(&policy)
     }
 }
@@ -10541,6 +10544,7 @@ async fn people_ask_to_join_a_listed_channel_and_its_admins_answer() {
         private: true,
         banned: vec!["eve@example.org".into()],
         no_join_requests,
+        local_to: Some("example.org".into()),
         ..Policy::default()
     };
     let set_rules = |policy: Policy| RoomRequest::SetPolicy {
@@ -11799,8 +11803,8 @@ async fn a_listener_is_refused_the_floor_and_messages() {
         .await,
         RoomEvent::Error { .. }
     ));
-    // An address in place of its mark, as apps from before wrote the
-    // list, and a mark of the wrong length are refused.
+    // An address in place of its mark and a mark of the wrong length
+    // are refused.
     for bad in ["ana@example.org", "AAAA"] {
         send_room(
             &mut kim.ws,
@@ -11816,6 +11820,25 @@ async fn a_listener_is_refused_the_floor_and_messages() {
             }
             _ => unreachable!(),
         }
+    }
+    // So are rules that do not say the channel lives on this server
+    // only: this server talks to no other.
+    send_room(
+        &mut kim.ws,
+        RoomRequest::SetPolicy {
+            room: room.clone(),
+            policy: admin.0.sign_policy(&Policy {
+                roster: 1,
+                ..rules(1, &[])
+            }),
+        },
+    )
+    .await;
+    match wait_room(&mut kim.ws, |e| matches!(e, RoomEvent::Error { .. })).await {
+        RoomEvent::Error { message, .. } => {
+            assert!(message.contains("lives on this server only"), "{message}");
+        }
+        _ => unreachable!(),
     }
     let stored = |server: &Server| {
         let (db, room) = (server.db.clone(), room.clone());

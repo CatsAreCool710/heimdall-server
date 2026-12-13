@@ -5070,12 +5070,13 @@ impl Signer<'_> {
     }
 }
 
+/// Said when rules list as a Listener something that is no mark, or too
+/// many.
+const LISTENERS_NOT_WHOLE: &str =
+    "A channel's rules list at most 1,000 Listeners, each as a mark of 22 characters.";
+
 /// Said when rules ban something that is not a whole address or a whole
 /// server.
-/// Said when rules list as a Listener something that is no whole
-/// address, or too many.
-const LISTENERS_NOT_WHOLE: &str = "A channel has at most 1,000 Listeners, and its list is in the form that current apps write. Update your app.";
-
 const BANS_NOT_WHOLE: &str =
     "A ban names a whole address, like kim@example.org, or a whole server, like @example.org.";
 
@@ -5098,9 +5099,8 @@ pub(crate) const NOT_FROM_YOUR_SERVER: &str = "This channel does not take people
 /// server out.
 ///
 /// Rules that name one server as the only one the channel lives on are
-/// for a channel that does, on this server. Such a channel may still
-/// have rules that do not say it: those signed before channels had a
-/// reach.
+/// for a channel that does, on this server, and such a channel has no
+/// other rules.
 fn unfit(
     rules: &heimdall_proto::moderation::Policy,
     domain: &str,
@@ -5114,6 +5114,9 @@ fn unfit(
         } else {
             RULES_FOR_ANOTHER_SERVER
         });
+    }
+    if rules.local_to.is_none() && reach == Reach::Local {
+        return Some(RULES_FOR_MANY_SERVERS);
     }
     if !rules.bans_are_whole() {
         Some(BANS_NOT_WHOLE)
@@ -5146,6 +5149,8 @@ const NO_OTHER_SERVERS: &str =
     "This server does not talk to other servers, so its channels live on it only.";
 const RULES_FOR_ONE_SERVER: &str =
     "Those rules are for a channel on one server only, and other servers can reach this one.";
+const RULES_FOR_MANY_SERVERS: &str =
+    "Those rules do not say that the channel lives on this server only, and it does.";
 const RULES_FOR_ANOTHER_SERVER: &str =
     "Those rules name another server as the only one the channel lives on.";
 

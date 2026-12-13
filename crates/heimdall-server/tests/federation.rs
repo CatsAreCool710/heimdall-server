@@ -7056,7 +7056,8 @@ async fn a_channel_on_one_server_only_is_not_there_for_another_server() {
     );
     // Rules that say a channel is on one server only are not ones a
     // channel for other servers starts with, and the server they name
-    // is this one.
+    // is this one. A channel on this server only starts with no rules
+    // that leave it out.
     let rules = |room: &str, version: u64, local_to: Option<&str>| Policy {
         room: room.into(),
         version,
@@ -7078,18 +7079,21 @@ async fn a_channel_on_one_server_only_is_not_there_for_another_server() {
             .contains("first staff list or rules")
     );
     let shed = RoomKey::for_channel("Shed", ORG, Reach::Local);
-    kim.ask(RoomRequest::ChannelCreate {
-        name: "Shed".into(),
-        roster: Some(staff(&shed.id())),
-        rules: Some(kim_secret.sign_policy(&rules(&shed.id(), 1, Some(NET)))),
-        federated: false,
-    })
-    .await;
-    assert!(
-        refused(&mut kim)
-            .await
-            .contains("first staff list or rules")
-    );
+    for local_to in [Some(NET), None] {
+        kim.ask(RoomRequest::ChannelCreate {
+            name: "Shed".into(),
+            roster: Some(staff(&shed.id())),
+            rules: Some(kim_secret.sign_policy(&rules(&shed.id(), 1, local_to))),
+            federated: false,
+        })
+        .await;
+        assert!(
+            refused(&mut kim)
+                .await
+                .contains("first staff list or rules"),
+            "{local_to:?}"
+        );
+    }
 
     // A server has one public channel of a name, whichever it is.
     let open_den = RoomKey::for_channel("Den", ORG, Reach::Federated);

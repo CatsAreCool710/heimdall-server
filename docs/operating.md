@@ -991,8 +991,8 @@ the floor and their messages, as it did.
 - Rules list at most 1,000 Listeners, each as a mark of 22 characters.
   That many take about 25 KiB of the 64 KiB a channel's rules can have.
   Your server refuses rules that list more, or anything that is not a
-  mark, such as an address: "A channel has at most 1,000 Listeners, and
-  its list is in the form that current apps write. Update your app."
+  mark, such as an address: "A channel's rules list at most 1,000
+  Listeners, each as a mark of 22 characters."
 - There is no setting and no operator command for Listeners. Server
   staff cannot make anyone a Listener. Nothing about one is written to
   the log or the audit record.
