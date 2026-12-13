@@ -196,10 +196,10 @@ fn admin_commands() {
             .starts_with("Hiking now takes people on other servers only from example.net.")
     );
     assert!(allow("example.net").contains("is on Hiking's list already"));
-    assert!(allow("example.edu").starts_with("Hiking takes people from example.edu too."));
+    assert!(allow("example.com").starts_with("Hiking takes people from example.com too."));
     assert!(
         ok(&config, &["channel", "servers", "Hiking"], None)
-            .contains("Hiking takes people on other servers only from: example.edu, example.net.")
+            .contains("Hiking takes people on other servers only from: example.com, example.net.")
     );
     assert!(
         fails(
@@ -219,11 +219,11 @@ fn admin_commands() {
             None,
         )
     };
-    assert!(remove("example.edu").contains("Its people are put out of Hiking."));
+    assert!(remove("example.com").contains("Its people are put out of Hiking."));
     assert!(
         fails(
             &config,
-            &["channel", "remove-server", "Hiking", "example.edu"]
+            &["channel", "remove-server", "Hiking", "example.com"]
         )
         .contains("is not on Hiking's list")
     );

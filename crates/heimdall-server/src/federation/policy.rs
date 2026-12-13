@@ -134,7 +134,7 @@ mod tests {
         let listed = load(&db, &section).await.unwrap();
         assert!(listed.allows("example.net"));
         assert!(listed.allows("example.com"));
-        assert!(!listed.allows("example.edu"));
+        assert!(!listed.allows("unlisted.test"));
         // Blocked in one list, allowed in another: blocked.
         assert!(!listed.allows("bad.example"));
     }

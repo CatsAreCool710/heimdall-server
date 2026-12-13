@@ -1275,7 +1275,7 @@ mod tests {
         copy.origin_id = Some(&theirs);
         db.add_report(&copy).await.unwrap();
         assert!(
-            !db.withdraw_passed_on("example.edu", &theirs, 300)
+            !db.withdraw_passed_on("example.com", &theirs, 300)
                 .await
                 .unwrap()
         );
