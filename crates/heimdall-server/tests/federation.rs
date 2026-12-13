@@ -2358,6 +2358,7 @@ async fn a_hub_gives_the_floor_only_to_a_device_that_asked() {
             others: Vec::new(),
             talk_limit: 60,
             quality: heimdall_proto::moderation::VoiceQuality::High,
+            packet_ms: heimdall_proto::moderation::PacketLength::Ms10,
             channel: None,
             retention: heimdall_proto::Retention::ANY,
             last: 0,
