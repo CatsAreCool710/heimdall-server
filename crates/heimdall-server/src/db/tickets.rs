@@ -322,9 +322,12 @@ impl Db {
     /// taken in one statement: of two that come for the last use, one
     /// gets it.
     ///
-    /// A guest pass lets one account in once. Its time counts from
-    /// joining, so a pass with uses left would otherwise give the same
-    /// guest that time again each time it ended.
+    /// A ticket lets one account in once. An account that is no member
+    /// any more, because it left, was kicked, or its guest pass ended,
+    /// comes back only with a ticket it has not used: a kick from an
+    /// invite-only channel would otherwise end nothing for whoever
+    /// joined with a link that still has uses, and a guest pass would
+    /// give the same guest its time again each time it ended.
     ///
     /// `agreed` is asked what the ticket makes of its holder before
     /// anything is kept: where it says no, the answer is
@@ -358,20 +361,17 @@ impl Db {
             // Dropped with the use it took.
             return Ok(Err(TicketRefusal::Terms));
         }
-        if pass.guest.is_some() {
-            let first =
-                sqlx::query("INSERT OR IGNORE INTO ticket_uses (ticket, who) VALUES (?, ?)")
-                    .bind(id)
-                    .bind(heimdall_proto::account_key(who))
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected()
-                    > 0;
-            if !first {
-                // Dropped with the use it took: the pass keeps it for
-                // someone else.
-                return Ok(Err(TicketRefusal::UsedUp));
-            }
+        let first = sqlx::query("INSERT OR IGNORE INTO ticket_uses (ticket, who) VALUES (?, ?)")
+            .bind(id)
+            .bind(heimdall_proto::account_key(who))
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            > 0;
+        if !first {
+            // Dropped with the use it took: the ticket keeps it for
+            // someone else.
+            return Ok(Err(TicketRefusal::UsedUp));
         }
         tx.commit().await?;
         Ok(Ok(pass))

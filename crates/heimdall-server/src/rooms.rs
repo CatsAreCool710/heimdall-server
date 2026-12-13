@@ -868,21 +868,15 @@ impl Rooms {
             .map(|a| a.level)
     }
 
-    /// The level of the account whose connection is number `sub` in the
-    /// room, if it is on the channel's staff.
-    pub fn level_of_sub(&self, room: &str, sub: u32) -> Option<Level> {
-        let conn = *self.rooms.get(room)?.subs.get(&sub)?;
-        self.level_of(room, conn)
-    }
-
-    /// Whether the connection that is number `sub` in the room is of
-    /// the same account as connection `conn`.
-    pub fn same_account(&self, room: &str, sub: u32, conn: RoomConnId) -> bool {
-        let other = self.rooms.get(room).and_then(|l| l.subs.get(&sub));
-        match (other.and_then(|c| self.conns.get(c)), self.conns.get(&conn)) {
-            (Some(a), Some(b)) => heimdall_proto::same_address(&a.account, &b.account),
-            _ => false,
-        }
+    /// The level of the account at address `account` in the room, if
+    /// it is on the channel's staff, connected or not.
+    pub fn level_of_account(&self, room: &str, account: &str) -> Option<Level> {
+        self.rooms
+            .get(room)?
+            .admins
+            .iter()
+            .find(|a| heimdall_proto::same_address(&a.address, account))
+            .map(|a| a.level)
     }
 
     /// How many connections have the room open, not counting hidden ones.
@@ -1136,19 +1130,39 @@ impl Rooms {
         self.broadcast(room, Some(except), event);
     }
 
-    /// Puts connection number `sub` out of `room`. False if there is none.
-    pub fn kick(&mut self, room: &str, sub: u32) -> bool {
-        let Some(conn) = self.rooms.get(room).and_then(|l| l.subs.get(&sub)).copied() else {
-            return false;
+    /// Puts every connection of the account at address `account` out
+    /// of `room`, and tells each. Returns the push watches those
+    /// connections listened with, to be deleted: a kicked account is
+    /// not woken about the room.
+    #[must_use]
+    pub fn kick(&mut self, room: &str, account: &str) -> Vec<String> {
+        let Some(live) = self.rooms.get(room) else {
+            return Vec::new();
         };
-        self.leave(conn, room);
-        self.send(
-            conn,
-            &RoomEvent::Kicked {
-                room: room.to_string(),
-            },
-        );
-        true
+        let out: Vec<RoomConnId> = live
+            .subs
+            .values()
+            .copied()
+            .filter(|c| {
+                self.conns
+                    .get(c)
+                    .is_some_and(|c| heimdall_proto::same_address(&c.account, account))
+            })
+            .collect();
+        let watches = out
+            .iter()
+            .filter_map(|c| live.watching.get(c).cloned())
+            .collect();
+        for conn in out {
+            self.leave(conn, room);
+            self.send(
+                conn,
+                &RoomEvent::Kicked {
+                    room: room.to_string(),
+                },
+            );
+        }
+        watches
     }
 
     /// `takeover`: one of the channel's staff asks, at this level, and
@@ -2965,10 +2979,13 @@ async fn handle_inner(
             // The ticket this account joined with, as its maker signed
             // it: its devices put it into their changes to the
             // encrypted group, where the members' devices check it.
-            let ticket = if is_channel {
-                db.join_of(&room, user_id).await?.and_then(|(_, t)| t)
-            } else {
-                None
+            // With it, what the account signed to join: the device
+            // shows both, and the members' devices check both.
+            let (ticket, accept) = match db.join_of(&room, user_id).await? {
+                Some((accept, Some(ticket))) if is_channel => {
+                    (Some(ticket), Some(Box::new(accept)))
+                }
+                _ => (None, None),
             };
             send(RoomEvent::Opened {
                 room: room.clone(),
@@ -2980,6 +2997,7 @@ async fn handle_inner(
                 retention,
                 last,
                 ticket,
+                accept,
             });
             if is_channel {
                 // Every copy kept: the device takes the one the rules pin.
@@ -3567,7 +3585,7 @@ async fn handle_inner(
         RoomRequest::TalkEnd => state.rooms.lock().talk_end(conn, None),
         RoomRequest::Kick {
             room,
-            sub,
+            account,
             signature,
         } => {
             if !open(&room) {
@@ -3578,8 +3596,10 @@ async fn handle_inner(
                 });
                 return Ok(());
             }
-            let Some(level) = signer_level(state, by, &room, &format!("kick {sub}"), &signature)
-            else {
+            // Signed over the address as addresses are compared, so
+            // that one account is one thing to sign for.
+            let action = format!("kick {}", heimdall_proto::account_key(&account));
+            let Some(level) = signer_level(state, by, &room, &action, &signature) else {
                 send(RoomEvent::Error {
                     room: None,
                     request: None,
@@ -3587,21 +3607,50 @@ async fn handle_inner(
                 });
                 return Ok(());
             };
-            let mut rooms = state.rooms.lock();
+            // Held as an open of the room holds it: the place is taken
+            // away before anyone else is counted for it, and not while
+            // the account is being let in.
+            let _writing = state.room_locks.lock(&room).await;
             // Nobody acts on someone above them, or of their own rank:
-            // only on those below. Their own other device is theirs to
-            // put out.
-            if rooms.level_of_sub(&room, sub).is_some_and(|l| l >= level)
-                && !rooms.same_account(&room, sub, conn)
-            {
-                drop(rooms);
+            // only on those below.
+            let watches = {
+                let mut rooms = state.rooms.lock();
+                if rooms
+                    .level_of_account(&room, &account)
+                    .is_some_and(|l| l >= level)
+                {
+                    None
+                } else {
+                    Some(rooms.kick(&room, &account))
+                }
+            };
+            let Some(watches) = watches else {
                 return Ok(send(RoomEvent::Error {
                     room: Some(room),
                     request: Some("kick".into()),
                     message: KICK_REFUSED.into(),
                 }));
+            };
+            for watch in watches {
+                db.unwatch(&room, &watch).await?;
             }
-            rooms.kick(&room, sub);
+            // In an invite-only channel a kick ends the membership,
+            // whether or not the account was connected, and with it
+            // the tickets the account made: the account comes back
+            // only with a ticket it has not used before. The members'
+            // devices take nobody into the encrypted group without
+            // one, so a member this server still counted would be put
+            // out by them at once. A public channel takes anyone, and
+            // a kick there ends nothing.
+            if let Some((None, _)) = db.channel_by_room(&room).await? {
+                db.forget_members(&room, &state.config.domain, &|address| {
+                    !heimdall_proto::same_address(address, &account)
+                })
+                .await?;
+                // A server whose last account in the channel was put
+                // out has nobody to follow it for.
+                drop_emptied(state, &room).await?;
+            }
         }
         RoomRequest::SetPolicy { room, policy } => {
             if !open(&room) {

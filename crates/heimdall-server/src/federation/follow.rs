@@ -1362,6 +1362,7 @@ async fn pass_event(
             channel,
             retention,
             ticket,
+            accept,
             ..
         } => {
             let key = hub_key(&room, hub);
@@ -1482,6 +1483,7 @@ async fn pass_event(
                             retention: kept,
                             last,
                             ticket: ticket.clone(),
+                            accept: accept.clone(),
                         },
                     );
                     for (from, to) in gaps {

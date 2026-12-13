@@ -2041,6 +2041,7 @@ async fn a_hub_that_is_not_what_it_should_be_is_not_believed() {
             retention: heimdall_proto::Retention::ANY,
             last: 0,
             ticket: None,
+            accept: None,
         }),
     )
     .await;
@@ -2252,6 +2253,7 @@ async fn opens_at_the_hub(
                 retention: heimdall_proto::Retention::ANY,
                 last: 0,
                 ticket: None,
+                accept: None,
             },
         },
     )
@@ -2613,7 +2615,7 @@ async fn a_channels_staff_act_from_another_server() {
     kim.find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
         .await;
     sam.open(&key, Some(ORG)).await;
-    let (ana_sub, _, _) = ana.open(&key, Some(ORG)).await;
+    ana.open(&key, Some(ORG)).await;
     for person in [&mut kim, &mut sam, &mut ana] {
         while person.pull(Duration::from_millis(200)).await {}
         person.room.clear();
@@ -2796,21 +2798,25 @@ async fn a_channels_staff_act_from_another_server() {
     // Kicked from another server, she can come back.
     sam.ask(RoomRequest::Kick {
         room: room.clone(),
-        sub: ana_sub,
-        signature: sam_secret.sign_admin_action(&sam.challenge, &room, &format!("kick {ana_sub}")),
+        account: ana.address.clone(),
+        signature: sam_secret.sign_admin_action(
+            &sam.challenge,
+            &room,
+            &format!("kick {}", ana.address),
+        ),
     })
     .await;
     refused(&mut sam).await;
     sam.ask(RoomRequest::Kick {
         room: room.clone(),
-        sub: ana_sub,
+        account: ana.address.clone(),
         signature: staff_signs(
             &sam,
             &sam_secret,
             &room,
             ORG,
             unix_now(),
-            &format!("kick {ana_sub}"),
+            &format!("kick {}", ana.address),
         ),
     })
     .await;
@@ -3021,7 +3027,7 @@ async fn staff_on_another_server_do_not_act_on_those_above_them() {
     .await;
     kim.find(|e| matches!(e, RoomEvent::Channel { created: true, .. }).then_some(()))
         .await;
-    let (kim_sub, _, _) = kim.open(&key, None).await;
+    kim.open(&key, None).await;
     kim.ask(RoomRequest::Create {
         room: room.clone(),
         group_info: b"info 0".to_vec(),
@@ -3030,8 +3036,8 @@ async fn staff_on_another_server_do_not_act_on_those_above_them() {
     .await;
     kim.find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
         .await;
-    let (sam_sub, _, _) = sam.open(&key, Some(ORG)).await;
-    let (ana_sub, _, _) = ana.open(&key, Some(ORG)).await;
+    sam.open(&key, Some(ORG)).await;
+    ana.open(&key, Some(ORG)).await;
     for person in [&mut kim, &mut sam, &mut ana] {
         while person.pull(Duration::from_millis(200)).await {}
         person.room.clear();
@@ -3039,10 +3045,10 @@ async fn staff_on_another_server_do_not_act_on_those_above_them() {
 
     // The moderator signs as he should, for this hub and now, and is
     // still refused: the owner and the admin are above him.
-    for above in [kim_sub, ana_sub] {
+    for above in [kim.address.clone(), ana.address.clone()] {
         sam.ask(RoomRequest::Kick {
             room: room.clone(),
-            sub: above,
+            account: above.clone(),
             signature: staff_signs(
                 &sam,
                 &sam_secret,
@@ -3097,14 +3103,14 @@ async fn staff_on_another_server_do_not_act_on_those_above_them() {
     // The admin, on her server, does act on the moderator below her.
     ana.ask(RoomRequest::Kick {
         room: room.clone(),
-        sub: sam_sub,
+        account: sam.address.clone(),
         signature: staff_signs(
             &ana,
             &ana_secret,
             &room,
             ORG,
             unix_now(),
-            &format!("kick {sam_sub}"),
+            &format!("kick {}", sam.address),
         ),
     })
     .await;
@@ -3154,6 +3160,7 @@ async fn a_follower_keeps_its_own_people_to_a_channels_bans() {
             retention: heimdall_proto::Retention::ANY,
             last: 0,
             ticket: None,
+            accept: None,
         },
     };
     let mut sam = Person::login(&all[0], "Sam", "sam-device").await;
@@ -4905,6 +4912,7 @@ async fn a_hub_does_not_speak_for_another_servers_staff() {
             retention: heimdall_proto::Retention::ANY,
             last: 0,
             ticket: None,
+            accept: None,
         },
     };
 
@@ -5561,7 +5569,7 @@ async fn staff_on_another_server_do_not_act_on_those_of_their_own_rank() {
     kim.find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
         .await;
     sam.open(&key, Some(ORG)).await;
-    let (ana_sub, _, _) = ana.open(&key, Some(ORG)).await;
+    ana.open(&key, Some(ORG)).await;
     for person in [&mut kim, &mut sam, &mut ana] {
         while person.pull(Duration::from_millis(200)).await {}
         person.room.clear();
@@ -5578,14 +5586,14 @@ async fn staff_on_another_server_do_not_act_on_those_of_their_own_rank() {
     // refused: the other admin is not below him.
     sam.ask(RoomRequest::Kick {
         room: room.clone(),
-        sub: ana_sub,
+        account: ana.address.clone(),
         signature: staff_signs(
             &sam,
             &sam_secret,
             &room,
             ORG,
             unix_now(),
-            &format!("kick {ana_sub}"),
+            &format!("kick {}", ana.address),
         ),
     })
     .await;

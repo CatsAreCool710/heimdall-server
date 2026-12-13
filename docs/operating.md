@@ -802,22 +802,30 @@ the signed link with the hash.
   no use of the link is counted. A server clock that is more than 5
   minutes off refuses every join with a link.
 - Your server hands the signed link to the account that joined with
-  it, each time one of its devices opens the channel. The device shows
-  it to the channel's members inside the encrypted group. Your server
-  sends what the account signed along with that account's changes to
-  the group. The members' apps check the two against each other and
-  against the maker's key, and take out of the group an account whose
-  link does not check out. Your server cannot read what the device
-  shows in the group, and its word alone lets nobody stay.
+  it, and what the account signed for it, each time one of its devices
+  opens the channel. The device shows both to the channel's members
+  inside the encrypted group, in the change that brings it into the
+  group. Your server cannot read that, and cannot leave it out. The
+  members' apps check the link against its maker's key, and take out
+  of the group an account that shows no link, or one whose link does
+  not check out. Only an account that already has a device in the
+  group, or is on the channel's staff, comes in without a link. So
+  your server's word alone lets nobody stay, and the channel's key
+  alone gets nobody in.
 - A link ends with its maker's place in the channel. Your server
   revokes the links of an account that leaves the channel, that the
-  channel's rules ban, or that your staff block from it. A kick ends no
-  link.
+  channel's staff kick from it, that the channel's rules ban, or that
+  your staff block from it.
+- A link lets one account in once. An account that left the channel or
+  was kicked from it does not come back with the link it joined with.
+  The person's app says "This invite link has been used up."
 
 An account that opened the channel in the last 365 days is a member and
-opens it again without a link. So does an account on the channel's
-staff. Anyone else needs a link that has not ended, has a use left and
-has not been revoked. A channel has at most 100 open links.
+opens it again without a link, unless the channel's staff kicked it
+since. So does an account on the channel's staff. Anyone else needs a
+link that has not ended, has a use left, has not been revoked, and
+that the account has not joined with before. A channel has at most 100
+open links.
 
 An account makes at most 20 links at once, and 60 an hour after that,
 invite links and contact links counted together. Past that the app

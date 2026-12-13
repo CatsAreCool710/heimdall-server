@@ -227,7 +227,9 @@ own keys; see [channel moderation](../protocol/docs/encryption.md#channel-modera
 
 - A channel's Moderators kick someone from the conversation, delete a
   text or voice message for everyone, nudge the whole channel, and
-  interrupt someone who is talking.
+  interrupt someone who is talking. A kick from a public channel puts
+  the person out for the moment. A kick from an invite-only channel
+  ends their membership: they need a new invite link to come back.
 - Its Admins also ban people, change the channel's settings (its talk time
   limit, history, voice quality and welcome message) and choose its
   Moderators.

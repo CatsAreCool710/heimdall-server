@@ -3290,7 +3290,7 @@ async fn only_the_channel_admins_moderate() {
     let channel = RoomKey::for_channel("Hiking", "example.org", heimdall_proto::Reach::Local);
     let room = channel.id();
     kim.open(&channel).await;
-    let sam_sub = sam.open(&channel).await;
+    sam.open(&channel).await;
     recv_room(&mut kim.ws).await; // Sam joined
 
     // Not an admin: nothing happens.
@@ -3299,8 +3299,8 @@ async fn only_the_channel_admins_moderate() {
         &mut sam.ws,
         RoomRequest::Kick {
             room: room.clone(),
-            sub: sam_sub,
-            signature: eve.sign_action(&sam.challenge, &room, &format!("kick {sam_sub}")),
+            account: "sam@example.org".into(),
+            signature: eve.sign_action(&sam.challenge, &room, "kick sam@example.org"),
         },
     )
     .await;
@@ -3330,8 +3330,8 @@ async fn only_the_channel_admins_moderate() {
         &mut sam.ws,
         RoomRequest::Kick {
             room: room.clone(),
-            sub: sam_sub,
-            signature: admin.sign_action(&kim.challenge, &room, &format!("kick {sam_sub}")),
+            account: "sam@example.org".into(),
+            signature: admin.sign_action(&kim.challenge, &room, "kick sam@example.org"),
         },
     )
     .await;
@@ -3386,8 +3386,8 @@ async fn only_the_channel_admins_moderate() {
         &mut kim.ws,
         RoomRequest::Kick {
             room: room.clone(),
-            sub: sam_sub,
-            signature: admin.sign_action(&kim.challenge, &room, &format!("kick {sam_sub}")),
+            account: "sam@example.org".into(),
+            signature: admin.sign_action(&kim.challenge, &room, "kick sam@example.org"),
         },
     )
     .await;
@@ -6521,20 +6521,29 @@ async fn nobody_on_a_channels_staff_acts_on_someone_above_them() {
     let mut sam = connect(&server.url, "Sam").await;
     let mut ana = connect(&server.url, "Ana").await;
     let mut bo = connect(&server.url, "Bo").await;
-    let kim_sub = kim.open(&channel).await;
+    kim.open(&channel).await;
     sam.open(&channel).await;
     ana.open(&channel).await;
-    let bo_sub = bo.open(&channel).await;
+    bo.open(&channel).await;
 
     // The moderator cannot put the owner out, but puts out a member.
-    let kick = |by: &ChannelAdmin, challenge: &[u8], sub: u32| RoomRequest::Kick {
+    let kick = |by: &ChannelAdmin, challenge: &[u8], who: &str| RoomRequest::Kick {
         room: room.clone(),
-        sub,
-        signature: by.sign_action(challenge, &room, &format!("kick {sub}")),
+        account: who.into(),
+        signature: by.sign_action(challenge, &room, &format!("kick {who}")),
     };
-    send_room(&mut sam.ws, kick(&sam_key, &sam.challenge, kim_sub)).await;
+    send_room(
+        &mut sam.ws,
+        kick(&sam_key, &sam.challenge, "kim@example.org"),
+    )
+    .await;
     room_error(&mut sam.ws, "higher role").await;
-    send_room(&mut sam.ws, kick(&sam_key, &sam.challenge, bo_sub)).await;
+    // The address is taken as addresses are compared.
+    send_room(
+        &mut sam.ws,
+        kick(&sam_key, &sam.challenge, "bo@example.org"),
+    )
+    .await;
     assert_eq!(
         next_room_news(&mut bo.ws).await,
         RoomEvent::Kicked { room: room.clone() }
@@ -8042,55 +8051,68 @@ async fn a_channels_staff_act_only_on_those_below_them() {
     let mut sam = connect(&server.url, "Sam").await;
     let mut ana = connect(&server.url, "Ana").await;
     let mut bo = connect(&server.url, "Bo").await;
-    let kim_sub = kim.open(&channel).await;
-    let root_sub = root.open(&channel).await;
-    let sam_sub = sam.open(&channel).await;
-    let ana_sub = ana.open(&channel).await;
-    let bo_sub = bo.open(&channel).await;
-    let kick = |by: &ChannelAdmin, challenge: &[u8], sub: u32| RoomRequest::Kick {
+    kim.open(&channel).await;
+    root.open(&channel).await;
+    sam.open(&channel).await;
+    ana.open(&channel).await;
+    bo.open(&channel).await;
+    let kick = |by: &ChannelAdmin, challenge: &[u8], who: &str| RoomRequest::Kick {
         room: room.clone(),
-        sub,
-        signature: by.sign_action(challenge, &room, &format!("kick {sub}")),
+        account: who.into(),
+        signature: by.sign_action(challenge, &room, &format!("kick {who}")),
     };
     let refused = "You cannot kick someone with the same or a higher role in this channel.";
 
     // An admin does not put out another admin, or an owner.
-    for sub in [ana_sub, kim_sub] {
-        send_room(&mut sam.ws, kick(sam_key, &sam.challenge, sub)).await;
+    for who in ["ana@example.org", "kim@example.org"] {
+        send_room(&mut sam.ws, kick(sam_key, &sam.challenge, who)).await;
         room_error(&mut sam.ws, refused).await;
     }
     // Nor an owner another owner, or a moderator an admin.
-    send_room(&mut kim.ws, kick(kim_key, &kim.challenge, root_sub)).await;
+    send_room(
+        &mut kim.ws,
+        kick(kim_key, &kim.challenge, "root@example.org"),
+    )
+    .await;
     room_error(&mut kim.ws, refused).await;
-    send_room(&mut bo.ws, kick(bo_key, &bo.challenge, sam_sub)).await;
+    send_room(&mut bo.ws, kick(bo_key, &bo.challenge, "sam@example.org")).await;
     room_error(&mut bo.ws, refused).await;
     // Nobody was put out by any of it.
     for ws in [&mut kim.ws, &mut root.ws, &mut sam.ws, &mut ana.ws] {
         drain(ws).await;
     }
-    // Someone's own other device is theirs to put out.
-    let (mut second, _) = login_as(&server.url, "Sam", "sam-second").await;
+    // Nor does anyone put out their own account, which is of their
+    // own level: a kick names an account, every device of it.
+    send_room(
+        &mut sam.ws,
+        kick(sam_key, &sam.challenge, "sam@example.org"),
+    )
+    .await;
+    room_error(&mut sam.ws, refused).await;
+    // A kick puts out every device of the account.
+    let (mut second, _) = login_as(&server.url, "Bo", "bo-second").await;
     let second_challenge = challenge(&mut second).await;
     let mut second = Person {
         ws: second,
         challenge: second_challenge,
-        name: "Sam".into(),
-        secret: sam.secret.clone(),
+        name: "Bo".into(),
+        secret: bo.secret.clone(),
     };
-    let second_sub = second.open(&channel).await;
-    send_room(&mut sam.ws, kick(sam_key, &sam.challenge, second_sub)).await;
-    assert_eq!(
-        next_room_news(&mut second.ws).await,
-        RoomEvent::Kicked { room: room.clone() }
-    );
+    second.open(&channel).await;
     // Those below: the admin puts out the moderator, the owner the
     // admin.
-    send_room(&mut sam.ws, kick(sam_key, &sam.challenge, bo_sub)).await;
-    assert_eq!(
-        next_room_news(&mut bo.ws).await,
-        RoomEvent::Kicked { room: room.clone() }
-    );
-    send_room(&mut kim.ws, kick(kim_key, &kim.challenge, ana_sub)).await;
+    send_room(&mut sam.ws, kick(sam_key, &sam.challenge, "Bo@Example.Org")).await;
+    for ws in [&mut bo.ws, &mut second.ws] {
+        assert_eq!(
+            next_room_news(ws).await,
+            RoomEvent::Kicked { room: room.clone() }
+        );
+    }
+    send_room(
+        &mut kim.ws,
+        kick(kim_key, &kim.challenge, "ana@example.org"),
+    )
+    .await;
     assert_eq!(
         next_room_news(&mut ana.ws).await,
         RoomEvent::Kicked { room: room.clone() }
@@ -9542,6 +9564,117 @@ async fn the_last_use_of_a_ticket_lets_one_account_in() {
             }
         );
     }
+}
+
+#[tokio::test]
+async fn a_kick_from_an_invite_only_channel_ends_the_membership() {
+    use heimdall_proto::{JoinTicket, TicketRefusal};
+    let server = start().await;
+    server.db.create_user("Bo", PASSWORD).await.unwrap();
+    let mut kim = connect(&server.url, "Kim").await;
+    let mut sam = connect(&server.url, "Sam").await;
+    let mut ana = connect(&server.url, "Ana").await;
+    let mut bo = connect(&server.url, "Bo").await;
+    let admin = ChannelAdmin::generate();
+    let key = RoomKey::random();
+    let room = key.id();
+    private_channel(&mut kim, &key, &admin).await;
+    kim.open(&key).await;
+    let opened = |event: &RoomEvent| matches!(event, RoomEvent::Opened { .. });
+    let refused_as = |why| RoomEvent::TicketRefused {
+        room: room.clone(),
+        why,
+    };
+    let link = |uses| {
+        let ticket = JoinTicket::random();
+        let request = staff_signed(
+            &admin,
+            "kim@example.org",
+            create_ticket(&key, &ticket, Some(uses), None),
+        );
+        (ticket, request)
+    };
+    let challenge = kim.challenge.clone();
+    let kick = |who: &str| RoomRequest::Kick {
+        room: room.clone(),
+        account: who.into(),
+        signature: admin.sign_action(&challenge, &room, &format!("kick {}", who.to_lowercase())),
+    };
+
+    // A link for many. Sam and Ana join with it, and each is handed
+    // the ticket and what its own account signed for it.
+    let (many, request) = link(10);
+    send_room(&mut kim.ws, request).await;
+    assert!(matches!(
+        answer(&mut kim).await,
+        RoomEvent::TicketCreated { .. }
+    ));
+    match open_with(&mut sam, &key, Some(&many)).await {
+        RoomEvent::Opened {
+            ticket: Some(record),
+            accept: Some(accept),
+            ..
+        } => {
+            assert!(record.fits(&accept));
+            assert_eq!(accept.address, sam.address());
+        }
+        other => panic!("expected opened with a ticket, got {other:?}"),
+    }
+    assert!(opened(&open_with(&mut ana, &key, Some(&many)).await));
+    // Sam makes a link of his own.
+    let sams = JoinTicket::random();
+    send_room(&mut sam.ws, create_ticket(&key, &sams, Some(10), None)).await;
+    assert!(matches!(
+        answer(&mut sam).await,
+        RoomEvent::TicketCreated { .. }
+    ));
+
+    // Kim kicks Sam, who is connected: he is put out, and is no member.
+    send_room(&mut kim.ws, kick("sam@example.org")).await;
+    assert_eq!(
+        next_room_news(&mut sam.ws).await,
+        RoomEvent::Kicked { room: room.clone() }
+    );
+    assert_eq!(
+        open_with(&mut sam, &key, None).await,
+        refused_as(TicketRefusal::Needed)
+    );
+    // The link he joined with lets him in no more, though it has uses
+    // left, and takes no use for it.
+    assert_eq!(
+        open_with(&mut sam, &key, Some(&many)).await,
+        refused_as(TicketRefusal::UsedUp)
+    );
+    // The link he made ended with his place.
+    assert_eq!(
+        open_with(&mut bo, &key, Some(&sams)).await,
+        refused_as(TicketRefusal::Unknown)
+    );
+    // The first link still lets someone new in.
+    assert!(opened(&open_with(&mut bo, &key, Some(&many)).await));
+
+    // Ana is not connected to the channel when she is kicked. She is
+    // no member either when she comes back.
+    send_room(&mut ana.ws, RoomRequest::Leave { room: room.clone() }).await;
+    drain(&mut kim.ws).await;
+    send_room(&mut kim.ws, kick("Ana@Example.Org")).await;
+    // Kicking whoever is not there is no error.
+    send_room(&mut kim.ws, kick("nobody@example.org")).await;
+    drain(&mut kim.ws).await;
+    assert_eq!(
+        open_with(&mut ana, &key, None).await,
+        refused_as(TicketRefusal::Needed)
+    );
+
+    // A new link lets Sam back in.
+    let (new, request) = link(1);
+    send_room(&mut kim.ws, request).await;
+    assert!(matches!(
+        answer(&mut kim).await,
+        RoomEvent::TicketCreated { .. }
+    ));
+    assert!(opened(&open_with(&mut sam, &key, Some(&new)).await));
+    assert!(opened(&open_with(&mut sam, &key, None).await));
 }
 
 /// Like [`refused`], past what is said of others coming and going.
