@@ -73,7 +73,6 @@ socket2 = "0.6.5"
 # and federation/keys.rs, behind this server's own types, so another
 # crate could take its place there.
 httpsig-hyper = "=0.0.27"
-httpsig = "=0.0.27"
 http = "1"
 http-body-util = "0.1"
 # The live link to another server, as its client: the upgrade itself is

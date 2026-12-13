@@ -2233,7 +2233,6 @@ dependencies = [
  "hex",
  "http",
  "http-body-util",
- "httpsig",
  "httpsig-hyper",
  "ipnet",
  "jiff 1.1.1",
