@@ -36,17 +36,8 @@ pub(crate) async fn sweeper(state: AppState) {
 /// and is then written down again by that open as a member whose time
 /// does not end.
 async fn end_over(state: &AppState) -> anyhow::Result<()> {
-    // A membership that ends is deleted by the time on the wall clock,
-    // as history is. A clock that jumped ahead would end every pass at
-    // once, for good: it waits as every delete by time does.
-    if !crate::clock::may_delete_by_time() {
-        return Ok(());
-    }
-    let over = state
-        .db
-        .guests(None, Some(history::now()), &state.config.domain)
-        .await?;
-    let rooms: std::collections::BTreeSet<String> = over.into_iter().map(|g| g.room).collect();
+    let by_time = crate::clock::may_delete_by_time();
+    let rooms = rooms_due(&state.db, &state.config.domain, history::now(), by_time).await?;
     for room in rooms {
         let _writing = state.room_locks.lock(&room).await;
         if end_guests(state, Some(&room)).await? {
@@ -57,6 +48,26 @@ async fn end_over(state: &AppState) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The rooms with a guest pass that was over by `now`, for the sweeper
+/// to end: none while the clock is not trusted to delete by
+/// (`by_time`, from [`crate::clock::may_delete_by_time`]).
+///
+/// A membership that ends is deleted by the time on the wall clock, as
+/// history is. A clock that jumped ahead would end every pass at once,
+/// for good: it waits as every delete by time does.
+async fn rooms_due(
+    db: &crate::Db,
+    domain: &str,
+    now: i64,
+    by_time: bool,
+) -> anyhow::Result<std::collections::BTreeSet<String>> {
+    if !by_time {
+        return Ok(std::collections::BTreeSet::new());
+    }
+    let over = db.guests(None, Some(now), domain).await?;
+    Ok(over.into_iter().map(|g| g.room).collect())
 }
 
 /// What the members of `room` are told of those who joined with a
@@ -203,4 +214,39 @@ async fn tell_key_moves(state: &AppState) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Db;
+
+    /// While the clock is not trusted to delete by, the sweeper ends no
+    /// guest pass, however long it reads the pass as over: a clock that
+    /// jumped a year ahead would otherwise put every guest out for
+    /// good. Once the clock is trusted again, the passes that are over
+    /// are ended.
+    #[tokio::test]
+    async fn no_guest_pass_is_ended_by_a_clock_that_is_not_trusted() {
+        const ORG: &str = "example.org";
+        let db = Db::open_in_memory().await.unwrap();
+        let sam = db.create_user("Sam", "a password").await.unwrap().id;
+        let ana = db.create_user("Ana", "a password").await.unwrap().id;
+        for (room, user, until) in [("den", sam, 1_000), ("cave", ana, 5_000)] {
+            db.note_member(room, user).await.unwrap();
+            db.set_guest(room, user, until).await.unwrap();
+        }
+        // The clock reads a year on, and is not trusted.
+        let jumped = 1_000 + 31_536_000;
+        assert!(rooms_due(&db, ORG, jumped, false).await.unwrap().is_empty());
+        // Both are guests still, with their passes as they were.
+        let guests = db.guests(None, None, ORG).await.unwrap();
+        assert_eq!(guests.len(), 2);
+        for (room, user) in [("den", sam), ("cave", ana)] {
+            assert!(db.is_member(room, user).await.unwrap());
+        }
+        // Trusted, the clock ends the pass that is over, and only that.
+        let due = rooms_due(&db, ORG, 2_000, true).await.unwrap();
+        assert_eq!(due.into_iter().collect::<Vec<_>>(), ["den"]);
+    }
 }

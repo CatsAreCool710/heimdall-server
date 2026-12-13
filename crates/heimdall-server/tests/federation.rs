@@ -5708,6 +5708,212 @@ async fn a_report_taken_back_is_withdrawn_where_it_was_passed_on() {
     );
 }
 
+/// A line to a server that can be slow: it passes on what is sent to
+/// the server as it comes, and holds what the server answers for as
+/// long as it is told to. A server whose `federation.endpoint` is this
+/// line's address is reached through it by the others.
+struct SlowLine {
+    addr: std::net::SocketAddr,
+    to: std::sync::Arc<std::sync::OnceLock<std::net::SocketAddr>>,
+    held: tokio::sync::watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for SlowLine {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl SlowLine {
+    async fn start() -> SlowLine {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let to = std::sync::Arc::new(std::sync::OnceLock::new());
+        let (held, _) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn({
+            let (to, held) = (to.clone(), held.clone());
+            async move {
+                while let Ok((client, _)) = listener.accept().await {
+                    let Some(server) = to.get().copied() else {
+                        continue;
+                    };
+                    let mut held = held.subscribe();
+                    tokio::spawn(async move {
+                        let Ok(server) = TcpStream::connect(server).await else {
+                            return;
+                        };
+                        let (mut from_client, mut to_client) = client.into_split();
+                        let (mut from_server, mut to_server) = server.into_split();
+                        tokio::spawn(async move {
+                            let _ = tokio::io::copy(&mut from_client, &mut to_server).await;
+                        });
+                        let mut answer = vec![0; 16 * 1024];
+                        while let Ok(n) = from_server.read(&mut answer).await {
+                            if n == 0 || held.wait_for(|held| !held).await.is_err() {
+                                break;
+                            }
+                            if to_client.write_all(&answer[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            }
+        });
+        SlowLine {
+            addr,
+            to,
+            held,
+            task,
+        }
+    }
+
+    /// The `federation.endpoint` of the server behind the line.
+    fn endpoint(&self) -> String {
+        format!("http://{}/s2s/1", self.addr)
+    }
+
+    /// Says which server is behind the line.
+    fn leads_to(&self, server: &Server) {
+        let addr = server
+            .url
+            .trim_start_matches("ws://")
+            .trim_end_matches("/ws")
+            .parse()
+            .unwrap();
+        self.to.set(addr).unwrap();
+    }
+
+    /// Holds what the server answers, or lets it through again.
+    fn hold(&self, held: bool) {
+        self.held.send_replace(held);
+    }
+}
+
+/// A reporter takes a report back in the moment their server's staff
+/// pass it on: the other server has its copy, and has not answered
+/// yet. When the answer comes, the reporter's server finds the report
+/// withdrawn, tells the staff member so, and has the other server
+/// withdraw its copy. Nothing of the report stays on either.
+#[tokio::test]
+async fn a_report_taken_back_while_it_is_passed_on_is_withdrawn_at_the_other_server() {
+    use heimdall_proto::{AdminRequest, NewReport, ReportState};
+    let line = SlowLine::start().await;
+    let all = servers(&[ORG, NET], |domain, federation| {
+        if domain == NET {
+            federation.endpoint = Some(line.endpoint());
+        }
+    })
+    .await;
+    let (org, net) = (&all[0], &all[1]);
+    line.leads_to(net);
+    accounts_are_not_new(org).await;
+    org.db.set_moderator("Sam", true).await.unwrap();
+    let mut kim = Person::login(org, "Kim", "kim-device").await;
+    let mut staff = Person::login(org, "Sam", "sam-device").await;
+    let sam_net = at("sam", NET);
+    let report = |about: &str| NewReport {
+        note: "Every day.".into(),
+        items: vec![
+            said(&sam_net, "the words"),
+            recorded(&sam_net, b"OggS what the reporter's device played"),
+        ],
+        forward: true,
+        forward_with_name: true,
+        forward_note: true,
+        ..report_about(about)
+    };
+    let there = || async { net.db.reports(true).await.unwrap() };
+    // One report goes over first, so the two servers know each other's
+    // keys before the line is slow.
+    let first = reported(&mut kim, report(&at("ana", NET))).await;
+    let said = staff_asks(
+        &mut staff,
+        AdminRequest::ForwardReport { id: first.clone() },
+    )
+    .await;
+    assert!(
+        said.starts_with(&format!("Passed report {first} on")),
+        "{said}"
+    );
+    settles("the first report did not arrive", || async {
+        there().await.len() == 1
+    })
+    .await;
+
+    // The second is passed on, and the answer is held on the way back.
+    let second = reported(&mut kim, report(&sam_net)).await;
+    line.hold(true);
+    staff
+        .send(ClientMessage::Admin(AdminRequest::ForwardReport {
+            id: second.clone(),
+        }))
+        .await;
+    settles("the second report did not arrive", || async {
+        there().await.len() == 2
+    })
+    .await;
+    let copy = there()
+        .await
+        .into_iter()
+        .find(|k| k.report.about == report_about(&sam_net).about)
+        .expect("no copy of the second report");
+    assert!(copy.contents && copy.report.state == ReportState::Open);
+
+    // Kim takes it back while her server waits for the answer. Her
+    // server owes the other nothing yet: it does not know that the
+    // report got there.
+    kim.send(ClientMessage::ReportWithdraw { id: second.clone() })
+        .await;
+    kim.wait(|m| (m == ServerMessage::ReportWithdrawn { id: second.clone() }).then_some(()))
+        .await;
+    assert!(org.db.withdrawals_owed(10).await.unwrap().is_empty());
+    let still = net
+        .db
+        .report_with_audio(&copy.report.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(still.contents && still.report.state == ReportState::Open);
+
+    // The answer comes. The staff member is told what happened, and the
+    // other server's copy is withdrawn with nothing left in it.
+    line.hold(false);
+    assert_eq!(
+        staff_told(&mut staff).await,
+        format!(
+            "Report {second} was taken back by its reporter while it was passed on. {NET} is told to withdraw its copy."
+        )
+    );
+    settles("the copy that was passed on is still open", || async {
+        let copy = net.db.report_with_audio(&copy.report.id).await.unwrap();
+        copy.is_some_and(|k| k.report.state == ReportState::Withdrawn && !k.contents)
+    })
+    .await;
+    let gone = net
+        .db
+        .report_with_audio(&copy.report.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(gone.report.note.is_empty() && gone.report.items.is_empty());
+    settles("the withdrawal is still to be sent", || async {
+        org.db.withdrawals_owed(10).await.unwrap().is_empty()
+    })
+    .await;
+    // The first report is as it was on both servers.
+    let other = there()
+        .await
+        .into_iter()
+        .find(|k| k.report.id != copy.report.id)
+        .unwrap();
+    assert!(other.contents && other.report.state == ReportState::Open);
+    let here = org.db.report_with_audio(&first).await.unwrap().unwrap();
+    assert_eq!(here.report.state, ReportState::Open);
+}
+
 /// An account's pool of invite-only channels is its own server's: one
 /// from another server makes none here, joining a channel uses no slot,
 /// and a channel on another server is not one of its own on this one.
