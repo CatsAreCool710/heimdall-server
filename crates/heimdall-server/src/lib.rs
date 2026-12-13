@@ -1230,6 +1230,8 @@ fn app_may(msg: &ClientMessage) -> bool {
         | ClientMessage::LinkAnswer { .. }
         | ClientMessage::SetKeep { .. }
         | ClientMessage::SetLocalAccount { .. }
+        // Who may send the account a contact request is the account's.
+        | ClientMessage::ContactTickets { .. }
         | ClientMessage::SetProfile { .. }
         | ClientMessage::Block { .. }
         | ClientMessage::BotRequest { .. }
@@ -1400,6 +1402,52 @@ async fn handle_inner(
             if was == on {
                 send(ServerMessage::LocalAccount { on, locked: false });
             }
+        }
+        ClientMessage::ContactTickets { request } => {
+            use heimdall_proto::{ContactTicketAnswer, ContactTicketRequest};
+            let scope = db::contact_scope(user_id);
+            let answer = match request {
+                ContactTicketRequest::Create {
+                    hash,
+                    label,
+                    expires_in,
+                    uses,
+                } => {
+                    let Some((label, expires_at)) =
+                        db::ticket_terms(&hash, label, expires_in, uses)
+                    else {
+                        return Ok(send(error("That contact link cannot be made.")));
+                    };
+                    let by = format!("{}@{}", name.to_lowercase(), state.config.domain);
+                    let made = db
+                        .create_ticket(&scope, &hash, &by, label.as_deref(), expires_at, uses)
+                        .await?;
+                    match made {
+                        Some(id) => ContactTicketAnswer::Created { id, hash },
+                        None => {
+                            return Ok(send(error(&format!(
+                                "You have {} open contact links, the most an account can have. Revoke one first.",
+                                heimdall_proto::MOST_CONTACT_TICKETS
+                            ))));
+                        }
+                    }
+                }
+                ContactTicketRequest::List => ContactTicketAnswer::List {
+                    tickets: db.tickets(&scope, None).await?,
+                },
+                ContactTicketRequest::Revoke { id: Some(id) } => ContactTicketAnswer::Revoked {
+                    count: u32::from(db.revoke_ticket(&scope, id, None).await?),
+                },
+                ContactTicketRequest::Revoke { id: None } => ContactTicketAnswer::Revoked {
+                    count: db.revoke_tickets(&scope).await?,
+                },
+                // The ticket is seen here once, and goes nowhere.
+                ContactTicketRequest::Use { ticket, from } => ContactTicketAnswer::Checked {
+                    refused: db.use_contact_ticket(user_id, &ticket, &from).await?.err(),
+                    from,
+                },
+            };
+            send(ServerMessage::ContactTickets { answer });
         }
         ClientMessage::EchoEnd => {
             if let Some(playback) = state.hub.lock().echo_end(conn, None) {

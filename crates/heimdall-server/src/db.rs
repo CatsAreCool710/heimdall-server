@@ -42,6 +42,7 @@ pub use security::{
     BACKUP_CODES, Grant, GrantKind, GrantState, LoginRecord, StoredPasskey, TotpSecret,
     normalize_user_code,
 };
+pub use tickets::{contact_scope, ticket_terms};
 
 /// The schema, as sqlx migrations in `migrations/`, built into the program.
 /// Each runs once, in order, and is checksummed: a released migration must

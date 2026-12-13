@@ -2694,21 +2694,11 @@ async fn handle_inner(
                     "Only this channel's staff can invite people to it.",
                 )));
             }
-            let label = label
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty());
-            if hash.len() != 32
-                || label.as_ref().is_some_and(|l| {
-                    l.chars().count() > heimdall_proto::MAX_TICKET_LABEL
-                        || l.chars().any(char::is_control)
-                })
-                || expires_in.is_some_and(|s| s == 0 || s > heimdall_proto::MOST_TICKET_SECONDS)
-                || uses.is_some_and(|n| n == 0 || n > heimdall_proto::MOST_TICKET_USES)
-            {
+            let Some((label, expires_at)) = crate::db::ticket_terms(&hash, label, expires_in, uses)
+            else {
                 return Ok(send(err("That invite link cannot be made.")));
-            }
+            };
             let account = state.rooms.lock().account(conn);
-            let expires_at = expires_in.map(|s| history::now() + i64::from(s));
             let made = db
                 .create_ticket(&room, &hash, &account, label.as_deref(), expires_at, uses)
                 .await?;

@@ -9595,3 +9595,171 @@ async fn new_accounts_start_local_where_the_operator_says_so() {
         (true, true)
     );
 }
+
+/// The next answer about the account's contact tickets.
+async fn contact_tickets(ws: &mut Ws) -> heimdall_proto::ContactTicketAnswer {
+    loop {
+        match recv(ws).await {
+            ServerMessage::ContactTickets { answer } => return answer,
+            ServerMessage::Error { message } => panic!("refused: {message}"),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_account_makes_lists_checks_and_revokes_its_contact_tickets() {
+    use heimdall_proto::{ContactTicketAnswer, ContactTicketRequest, JoinTicket, TicketRefusal};
+    let server = start().await;
+    let mut kim = login(&server.url, "Kim").await;
+    let mut sam = login(&server.url, "Sam").await;
+    let ask = |request| ClientMessage::ContactTickets { request };
+    let create = |ticket: &JoinTicket, label: Option<&str>, uses| {
+        ask(ContactTicketRequest::Create {
+            hash: ticket.hash().to_vec(),
+            label: label.map(str::to_string),
+            expires_in: Some(3600),
+            uses,
+        })
+    };
+    let check = |ticket: &JoinTicket, from: &str| {
+        ask(ContactTicketRequest::Use {
+            ticket: ticket.clone(),
+            from: from.into(),
+        })
+    };
+
+    // Kim makes one for one person, with a label.
+    let ticket = JoinTicket::random();
+    send(&mut kim, create(&ticket, Some(" Choir "), Some(1))).await;
+    let ContactTicketAnswer::Created { id, hash } = contact_tickets(&mut kim).await else {
+        panic!("not created");
+    };
+    assert_eq!(hash, ticket.hash().to_vec());
+    send(&mut kim, ask(ContactTicketRequest::List)).await;
+    let ContactTicketAnswer::List { tickets } = contact_tickets(&mut kim).await else {
+        panic!("not listed");
+    };
+    assert_eq!(tickets.len(), 1);
+    assert_eq!(tickets[0].id, id);
+    assert_eq!(tickets[0].by, "kim@example.org");
+    assert_eq!(tickets[0].label.as_deref(), Some("Choir"));
+    assert_eq!((tickets[0].uses_left, tickets[0].used), (Some(1), 0));
+    assert!(tickets[0].expires_at.is_some());
+    // The table holds the hash, never the ticket.
+    assert!(!format!("{tickets:?}").contains(&ticket.to_text()));
+
+    // It is Kim's: Sam's server-side list has none, and for Sam it is
+    // no ticket at all.
+    send(&mut sam, ask(ContactTicketRequest::List)).await;
+    assert_eq!(
+        contact_tickets(&mut sam).await,
+        ContactTicketAnswer::List { tickets: vec![] }
+    );
+    send(&mut sam, check(&ticket, "ana@example.net")).await;
+    assert_eq!(
+        contact_tickets(&mut sam).await,
+        ContactTicketAnswer::Checked {
+            from: "ana@example.net".into(),
+            refused: Some(TicketRefusal::Unknown)
+        }
+    );
+
+    // It lets one sender through, asked about twice, and nobody after.
+    for _ in 0..2 {
+        send(&mut kim, check(&ticket, "ana@example.net")).await;
+        assert_eq!(
+            contact_tickets(&mut kim).await,
+            ContactTicketAnswer::Checked {
+                from: "ana@example.net".into(),
+                refused: None
+            }
+        );
+    }
+    send(&mut kim, check(&ticket, "bo@example.net")).await;
+    assert_eq!(
+        contact_tickets(&mut kim).await,
+        ContactTicketAnswer::Checked {
+            from: "bo@example.net".into(),
+            refused: Some(TicketRefusal::UsedUp)
+        }
+    );
+    // One nobody made.
+    send(&mut kim, check(&JoinTicket::random(), "bo@example.net")).await;
+    assert_eq!(
+        contact_tickets(&mut kim).await,
+        ContactTicketAnswer::Checked {
+            from: "bo@example.net".into(),
+            refused: Some(TicketRefusal::Unknown)
+        }
+    );
+
+    // Revoking one, then all.
+    let (second, third) = (JoinTicket::random(), JoinTicket::random());
+    send(&mut kim, create(&second, None, None)).await;
+    let ContactTicketAnswer::Created { id: second_id, .. } = contact_tickets(&mut kim).await else {
+        panic!("not created");
+    };
+    send(&mut kim, create(&third, None, None)).await;
+    contact_tickets(&mut kim).await;
+    send(
+        &mut kim,
+        ask(ContactTicketRequest::Revoke {
+            id: Some(second_id),
+        }),
+    )
+    .await;
+    assert_eq!(
+        contact_tickets(&mut kim).await,
+        ContactTicketAnswer::Revoked { count: 1 }
+    );
+    send(&mut kim, check(&second, "bo@example.net")).await;
+    assert_eq!(
+        contact_tickets(&mut kim).await,
+        ContactTicketAnswer::Checked {
+            from: "bo@example.net".into(),
+            refused: Some(TicketRefusal::Unknown)
+        }
+    );
+    send(&mut kim, ask(ContactTicketRequest::Revoke { id: None })).await;
+    assert_eq!(
+        contact_tickets(&mut kim).await,
+        ContactTicketAnswer::Revoked { count: 1 }
+    );
+    send(&mut kim, ask(ContactTicketRequest::List)).await;
+    assert_eq!(
+        contact_tickets(&mut kim).await,
+        ContactTicketAnswer::List { tickets: vec![] }
+    );
+
+    // Terms no ticket can have are refused, and the same hash twice.
+    for request in [
+        ContactTicketRequest::Create {
+            hash: vec![1; 31],
+            label: None,
+            expires_in: None,
+            uses: None,
+        },
+        ContactTicketRequest::Create {
+            hash: third.hash().to_vec(),
+            label: None,
+            expires_in: Some(heimdall_proto::MOST_TICKET_SECONDS + 1),
+            uses: None,
+        },
+        ContactTicketRequest::Create {
+            hash: third.hash().to_vec(),
+            label: None,
+            expires_in: None,
+            uses: Some(0),
+        },
+    ] {
+        send(&mut kim, ask(request)).await;
+        let reply = recv(&mut kim).await;
+        assert_eq!(
+            reply,
+            ServerMessage::Error {
+                message: "That contact link cannot be made.".into()
+            }
+        );
+    }
+}

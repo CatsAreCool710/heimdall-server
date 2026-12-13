@@ -783,6 +783,18 @@ Revoking links does not put anyone out. To close a channel, see
 made before your server had join tickets hold a key and no ticket, and
 let nobody new in. Members share new links.
 
+### Contact links
+
+A person can share a contact link, which lets whoever holds it send
+them a contact request even when they take requests from nobody new.
+Their app makes the link's ticket, and your server keeps only its hash,
+in the same table as the join tickets, with when it ends and how many
+uses it has left. An account has at most 100 open contact links. There
+is no setting and no operator command for them: the person lists and
+revokes their own links in their app. Nothing about a contact link is
+written to the log or the audit record. See
+[what the server stores](privacy-for-operators.md).
+
 ### What an invite-only channel with a widely shared link is
 
 An invite-only channel whose link is posted where anyone can find it

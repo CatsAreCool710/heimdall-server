@@ -51,6 +51,15 @@ intends, not as a guarantee.
   channel's key or the ticket. When an account joins with a link, the
   server sees the ticket once, and learns that this account joined that
   room with that link. A link that ended is forgotten 30 days later.
+- **Contact links**: for each link an account made, a hash of its
+  ticket, the account, the label as the person wrote it, when it ends,
+  how many uses it has left and how many it gave, and the addresses of
+  the people whose contact requests it let through. Not the link or the
+  ticket. A contact link lets its holder send that account a contact
+  request whatever requests the account takes otherwise. The ticket
+  travels inside the sealed request, so the server sees it once, when
+  the account's app asks whether it holds, with the sender's address.
+  A link that ended is forgotten 30 days later, with those addresses.
 - **Who created each channel**, for the owners' limit on channels per
   account, and **which accounts opened each channel in the last 30
   days**, with the last time only, for the limit on members per channel

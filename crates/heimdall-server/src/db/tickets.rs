@@ -1,5 +1,10 @@
 //! Join tickets: what lets a new member into an invite-only channel,
 //! with its key. The table has a ticket's hash and never the ticket.
+//!
+//! Tickets of other kinds are kept the same way, in the same table:
+//! what a ticket is for is its `room`, which for a channel's join
+//! ticket is the room's id and for an account's contact ticket is
+//! [`contact_scope`].
 
 use heimdall_proto::{JoinTicket, MOST_JOIN_TICKETS, TicketInfo, TicketRefusal};
 use sqlx::Row;
@@ -17,6 +22,39 @@ const OPEN: &str =
 
 fn open_at(sql: &str, now_parameter: &str) -> String {
     sql.replace("{open}", &OPEN.replace("?now", now_parameter))
+}
+
+/// What the contact tickets of account `user_id` are kept under. A
+/// room's id is base64url, so it never reads like this.
+pub fn contact_scope(user_id: i64) -> String {
+    format!("contact:{user_id}")
+}
+
+// One limit is kept for every kind.
+const _: () = assert!(heimdall_proto::MOST_CONTACT_TICKETS == MOST_JOIN_TICKETS);
+
+/// A new ticket's terms as they are kept, if they are ones a ticket can
+/// have: its label, trimmed, and when it ends.
+pub fn ticket_terms(
+    hash: &[u8],
+    label: Option<String>,
+    expires_in: Option<u32>,
+    uses: Option<u32>,
+) -> Option<(Option<String>, Option<i64>)> {
+    let label = label
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty());
+    if hash.len() != 32
+        || label.as_ref().is_some_and(|l| {
+            l.chars().count() > heimdall_proto::MAX_TICKET_LABEL || l.chars().any(char::is_control)
+        })
+        || expires_in.is_some_and(|s| s == 0 || s > heimdall_proto::MOST_TICKET_SECONDS)
+        || uses.is_some_and(|n| n == 0 || n > heimdall_proto::MOST_TICKET_USES)
+    {
+        return None;
+    }
+    let expires_at = expires_in.map(|s| crate::history::now() + i64::from(s));
+    Some((label, expires_at))
 }
 
 impl Db {
@@ -157,6 +195,52 @@ impl Db {
         room: &str,
         ticket: &JoinTicket,
     ) -> anyhow::Result<Result<(), TicketRefusal>> {
+        let Some(id) = self.find_ticket(room, ticket).await? else {
+            return Ok(Err(TicketRefusal::Unknown));
+        };
+        let mut tx = self.pool.begin().await?;
+        let took = Self::take_use(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(took)
+    }
+
+    /// Whether `ticket`, a contact ticket of account `user_id`, lets
+    /// the account at address `from` send a contact request: one use
+    /// is counted for each sender, however often it is asked about.
+    pub async fn use_contact_ticket(
+        &self,
+        user_id: i64,
+        ticket: &JoinTicket,
+        from: &str,
+    ) -> anyhow::Result<Result<(), TicketRefusal>> {
+        let Some(id) = self.find_ticket(&contact_scope(user_id), ticket).await? else {
+            return Ok(Err(TicketRefusal::Unknown));
+        };
+        let from = from.trim().to_lowercase();
+        let mut tx = self.pool.begin().await?;
+        // Noted first, in the same transaction as the use: of two
+        // devices that ask at once about one sender, one counts it.
+        let new = sqlx::query("INSERT OR IGNORE INTO ticket_uses (ticket, who) VALUES (?, ?)")
+            .bind(id)
+            .bind(&from)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            > 0;
+        if !new {
+            return Ok(Ok(()));
+        }
+        let took = Self::take_use(&mut tx, id).await?;
+        if took.is_ok() {
+            tx.commit().await?;
+        }
+        Ok(took)
+    }
+
+    /// The number of the ticket kept for `room` that `ticket` is, if it
+    /// is one: compared by its hash with every one the room has, each
+    /// in constant time.
+    async fn find_ticket(&self, room: &str, ticket: &JoinTicket) -> anyhow::Result<Option<i64>> {
         let hash = ticket.hash();
         let rows = sqlx::query("SELECT id, hash FROM join_tickets WHERE room = ?")
             .bind(room)
@@ -169,9 +253,15 @@ impl Db {
                 found = Some(row.get::<i64, _>("id"));
             }
         }
-        let Some(id) = found else {
-            return Ok(Err(TicketRefusal::Unknown));
-        };
+        Ok(found)
+    }
+
+    /// Takes one use of ticket `id`, in one statement, or says why it
+    /// has none to give.
+    async fn take_use(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        id: i64,
+    ) -> anyhow::Result<Result<(), TicketRefusal>> {
         let now = crate::history::now();
         let done = sqlx::query(&open_at(
             "UPDATE join_tickets
@@ -181,14 +271,14 @@ impl Db {
         ))
         .bind(id)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut **tx)
         .await?;
         if done.rows_affected() > 0 {
             return Ok(Ok(()));
         }
         let row = sqlx::query("SELECT expires_at FROM join_tickets WHERE id = ?")
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut **tx)
             .await?;
         Ok(Err(match row {
             // Revoked since it was found.
@@ -201,18 +291,25 @@ impl Db {
     }
 
     /// Forgets the tickets that ended [`ENDED_TICKET_DAYS`] days ago or
-    /// longer, and those of rooms that are no channel any more.
+    /// longer, those of rooms that are no channel any more, and those
+    /// of accounts that are gone.
     pub(crate) async fn sweep_tickets(&self) -> anyhow::Result<()> {
         let before = crate::history::now() - ENDED_TICKET_DAYS * 86_400;
         sqlx::query(
             "DELETE FROM join_tickets
               WHERE (expires_at IS NOT NULL AND expires_at < ?1)
                  OR (uses_left = 0 AND COALESCE(last_used_at, created_at) < ?1)
-                 OR room NOT IN (SELECT room_id FROM channels WHERE room_id IS NOT NULL)",
+                 OR (room LIKE 'contact:%'
+                     AND room NOT IN (SELECT 'contact:' || id FROM users))
+                 OR (room NOT LIKE 'contact:%'
+                     AND room NOT IN (SELECT room_id FROM channels WHERE room_id IS NOT NULL))",
         )
         .bind(before)
         .execute(&self.pool)
         .await?;
+        sqlx::query("DELETE FROM ticket_uses WHERE ticket NOT IN (SELECT id FROM join_tickets)")
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 }
@@ -223,6 +320,164 @@ mod tests {
 
     async fn db() -> Db {
         Db::open_in_memory().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_contact_ticket_counts_one_use_for_each_sender() {
+        let db = db().await;
+        let ticket = JoinTicket::random();
+        let scope = contact_scope(7);
+        let id = db
+            .create_ticket(
+                &scope,
+                &ticket.hash(),
+                "kim@example.org",
+                None,
+                None,
+                Some(2),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let used = |db: &Db| {
+            let db = db.clone();
+            let scope = scope.clone();
+            async move { db.tickets(&scope, None).await.unwrap()[0].used }
+        };
+        // Asked about one sender three times, in whatever case their
+        // address is written: one use.
+        for from in ["sam@example.net", "Sam@Example.NET", "sam@example.net"] {
+            assert_eq!(
+                db.use_contact_ticket(7, &ticket, from).await.unwrap(),
+                Ok(())
+            );
+        }
+        assert_eq!(used(&db).await, 1);
+        assert_eq!(
+            db.use_contact_ticket(7, &ticket, "ana@example.net")
+                .await
+                .unwrap(),
+            Ok(())
+        );
+        // Used up: nobody new, and those it let through still pass.
+        assert_eq!(
+            db.use_contact_ticket(7, &ticket, "bo@example.net")
+                .await
+                .unwrap(),
+            Err(TicketRefusal::UsedUp)
+        );
+        assert_eq!(
+            db.use_contact_ticket(7, &ticket, "sam@example.net")
+                .await
+                .unwrap(),
+            Ok(())
+        );
+        // A refusal is not kept as a use: with a use to give, the same
+        // sender would get it.
+        let uses: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ticket_uses WHERE ticket = ?")
+            .bind(i64::try_from(id).unwrap())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(uses, 2);
+        // Another account's ticket, a channel's ticket and one nobody
+        // made are not known.
+        assert_eq!(
+            db.use_contact_ticket(8, &ticket, "sam@example.net")
+                .await
+                .unwrap(),
+            Err(TicketRefusal::Unknown)
+        );
+        assert_eq!(
+            db.use_ticket("r", &ticket).await.unwrap(),
+            Err(TicketRefusal::Unknown)
+        );
+        assert_eq!(
+            db.use_contact_ticket(7, &JoinTicket::random(), "sam@example.net")
+                .await
+                .unwrap(),
+            Err(TicketRefusal::Unknown)
+        );
+        // Revoked: it lets nobody through, those from before included.
+        // It is used up, so it is not one that revoking by number
+        // finds; revoking all takes it away.
+        assert!(!db.revoke_ticket(&scope, id, None).await.unwrap());
+        assert_eq!(db.revoke_tickets(&scope).await.unwrap(), 0);
+        assert_eq!(
+            db.use_contact_ticket(7, &ticket, "sam@example.net")
+                .await
+                .unwrap(),
+            Err(TicketRefusal::Unknown)
+        );
+
+        // One that ended.
+        let ended = JoinTicket::random();
+        db.create_ticket(
+            &scope,
+            &ended.hash(),
+            "kim@example.org",
+            None,
+            Some(crate::history::now() - 1),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            db.use_contact_ticket(7, &ended, "sam@example.net")
+                .await
+                .unwrap(),
+            Err(TicketRefusal::Expired)
+        );
+    }
+
+    #[test]
+    fn a_tickets_terms_are_held_to_their_limits() {
+        let hash = [0u8; 32];
+        assert_eq!(
+            ticket_terms(&hash, Some("  Choir  ".into()), None, Some(1)),
+            Some((Some("Choir".into()), None))
+        );
+        assert_eq!(
+            ticket_terms(&hash, Some("  ".into()), None, None),
+            Some((None, None))
+        );
+        let ends = ticket_terms(&hash, None, Some(60), None)
+            .unwrap()
+            .1
+            .unwrap();
+        assert!((ends - crate::history::now() - 60).abs() <= 1);
+        assert_eq!(ticket_terms(&[0u8; 31], None, None, None), None);
+        assert_eq!(ticket_terms(&hash, Some("a\nb".into()), None, None), None);
+        assert_eq!(
+            ticket_terms(
+                &hash,
+                Some("x".repeat(heimdall_proto::MAX_TICKET_LABEL + 1)),
+                None,
+                None
+            ),
+            None
+        );
+        assert_eq!(ticket_terms(&hash, None, Some(0), None), None);
+        assert_eq!(
+            ticket_terms(
+                &hash,
+                None,
+                Some(heimdall_proto::MOST_TICKET_SECONDS + 1),
+                None
+            ),
+            None
+        );
+        assert_eq!(ticket_terms(&hash, None, None, Some(0)), None);
+        assert_eq!(
+            ticket_terms(
+                &hash,
+                None,
+                None,
+                Some(heimdall_proto::MOST_TICKET_USES + 1)
+            ),
+            None
+        );
     }
 
     #[tokio::test]
