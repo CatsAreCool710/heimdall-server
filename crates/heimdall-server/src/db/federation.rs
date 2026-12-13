@@ -241,12 +241,11 @@ impl Db {
     /// command line said of it before.
     pub async fn set_federation_policy(&self, domain: &str, block: bool) -> anyhow::Result<()> {
         sqlx::query(
-            "INSERT INTO federation_policy (domain, action, at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(domain) DO UPDATE SET action = excluded.action, at = excluded.at",
+            "INSERT INTO federation_policy (domain, action) VALUES (?1, ?2)
+             ON CONFLICT(domain) DO UPDATE SET action = excluded.action",
         )
         .bind(domain)
         .bind(if block { "block" } else { "allow" })
-        .bind(crate::history::now())
         .execute(&self.pool)
         .await?;
         self.bump_federation().await
@@ -257,12 +256,11 @@ impl Db {
     /// the running server has not read yet. False if it is blocked.
     pub async fn allow_unless_blocked(&self, domain: &str) -> anyhow::Result<bool> {
         let done = sqlx::query(
-            "INSERT INTO federation_policy (domain, action, at) VALUES (?1, 'allow', ?2)
-             ON CONFLICT(domain) DO UPDATE SET action = excluded.action, at = excluded.at
+            "INSERT INTO federation_policy (domain, action) VALUES (?1, 'allow')
+             ON CONFLICT(domain) DO UPDATE SET action = excluded.action
               WHERE federation_policy.action <> 'block'",
         )
         .bind(domain)
-        .bind(crate::history::now())
         .execute(&self.pool)
         .await?;
         if done.rows_affected() == 0 {
@@ -310,11 +308,8 @@ impl Db {
         blocked: bool,
     ) -> anyhow::Result<bool> {
         let done = if blocked {
-            sqlx::query(
-                "INSERT OR IGNORE INTO federation_blocked_accounts (address, at) VALUES (?, ?)",
-            )
-            .bind(address)
-            .bind(crate::history::now())
+            sqlx::query("INSERT OR IGNORE INTO federation_blocked_accounts (address) VALUES (?)")
+                .bind(address)
         } else {
             sqlx::query("DELETE FROM federation_blocked_accounts WHERE address = ?").bind(address)
         }
@@ -495,7 +490,6 @@ impl Db {
         person: bool,
         value: &str,
         blocked: bool,
-        now: i64,
     ) -> anyhow::Result<bool> {
         let kind = if person { "person" } else { "domain" };
         if !blocked {
@@ -511,8 +505,8 @@ impl Db {
         }
         // Counting and adding in one statement, so the cap holds.
         let done = sqlx::query(
-            "INSERT INTO account_blocks (user_id, kind, value, at) SELECT ?1, ?2, ?3, ?4
-             WHERE (SELECT COUNT(*) FROM account_blocks WHERE user_id = ?1) < ?5
+            "INSERT INTO account_blocks (user_id, kind, value) SELECT ?1, ?2, ?3
+             WHERE (SELECT COUNT(*) FROM account_blocks WHERE user_id = ?1) < ?4
                 OR EXISTS (SELECT 1 FROM account_blocks
                            WHERE user_id = ?1 AND kind = ?2 AND value = ?3)
              ON CONFLICT DO NOTHING",
@@ -520,7 +514,6 @@ impl Db {
         .bind(user_id)
         .bind(kind)
         .bind(value)
-        .bind(now)
         .bind(heimdall_proto::MAX_BLOCKED as i64)
         .execute(&self.pool)
         .await?;

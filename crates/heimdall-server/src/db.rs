@@ -2694,7 +2694,7 @@ impl Db {
         let accept = accept.map(serde_json::to_string).transpose()?;
         let mut tx = self.pool.begin().await?;
         let done = sqlx::query(
-            "UPDATE rooms SET epoch = epoch + 1, group_info = ?, updated_at = unixepoch()
+            "UPDATE rooms SET epoch = epoch + 1, group_info = ?
               WHERE id = ?2 AND epoch = ?3 AND NOT EXISTS (SELECT 1 FROM moved_rooms WHERE room = ?2)",
         )
         .bind(group_info)

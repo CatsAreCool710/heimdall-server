@@ -149,9 +149,8 @@ impl Db {
     ) -> anyhow::Result<bool> {
         let address = heimdall_proto::account_key(address);
         let done = if restricted {
-            sqlx::query("INSERT OR IGNORE INTO restricted_remote (address, at) VALUES (?, ?)")
+            sqlx::query("INSERT OR IGNORE INTO restricted_remote (address) VALUES (?)")
                 .bind(&address)
-                .bind(crate::history::now())
                 .execute(&self.pool)
                 .await?
         } else {

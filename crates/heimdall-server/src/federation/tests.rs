@@ -1667,10 +1667,9 @@ async fn a_blocked_sender_is_answered_like_any_other_and_dropped() {
     let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
     let (kim, _) = account(&net, "Kim", 1).await;
     let (ana, _) = account(&net, "Ana", 1).await;
-    let at = crate::history::now();
     let sam = heimdall_proto::address_key("Sam", ORG);
-    assert!(net.db.set_blocked(kim, true, &sam, true, at).await.unwrap());
-    assert!(net.db.set_blocked(ana, false, ORG, true, at).await.unwrap());
+    assert!(net.db.set_blocked(kim, true, &sam, true).await.unwrap());
+    assert!(net.db.set_blocked(ana, false, ORG, true).await.unwrap());
     let fed = org.federation().await;
     let leave = |from: &'static str, to: &'static str| {
         let fed = fed.clone();
@@ -1688,12 +1687,7 @@ async fn a_blocked_sender_is_answered_like_any_other_and_dropped() {
     leave("Bo", "Ana").await.unwrap();
     assert!(net.db.inbox(ana).await.unwrap().is_empty());
     // Taken off the list, Sam's notes arrive again.
-    assert!(
-        net.db
-            .set_blocked(kim, true, &sam, false, at)
-            .await
-            .unwrap()
-    );
+    assert!(net.db.set_blocked(kim, true, &sam, false).await.unwrap());
     leave("Sam", "Kim").await.unwrap();
     assert_eq!(net.db.inbox(kim).await.unwrap().len(), 2);
 
@@ -1714,11 +1708,11 @@ async fn a_blocked_sender_is_answered_like_any_other_and_dropped() {
     for n in 0..heimdall_proto::MAX_BLOCKED {
         let who = format!("p{n}@{ORG}");
         assert!(
-            net.db.set_blocked(ana, true, &who, true, at).await.unwrap() == (n < 499),
+            net.db.set_blocked(ana, true, &who, true).await.unwrap() == (n < 499),
             "{n}"
         );
     }
-    assert!(net.db.set_blocked(ana, false, ORG, true, at).await.unwrap());
+    assert!(net.db.set_blocked(ana, false, ORG, true).await.unwrap());
     let (people, domains) = net.db.blocked(ana).await.unwrap();
     assert_eq!((people.len(), domains.len()), (499, 1));
 }

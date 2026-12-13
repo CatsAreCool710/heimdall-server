@@ -148,8 +148,7 @@ CREATE TABLE push_subscriptions (
     token_id   INTEGER PRIMARY KEY REFERENCES tokens(id) ON DELETE CASCADE,
     endpoint   TEXT NOT NULL,
     p256dh     BLOB NOT NULL,
-    auth       BLOB NOT NULL,
-    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    auth       BLOB NOT NULL
 );
 
 -- Each app install: its id, the device token keeping it logged in,
@@ -243,7 +242,6 @@ CREATE TABLE device_grants (
     -- waiting, approved or denied; who approved it.
     status      TEXT NOT NULL DEFAULT 'waiting',
     user_id     INTEGER REFERENCES users(id) ON DELETE CASCADE,
-    created_at  INTEGER NOT NULL DEFAULT (unixepoch()),
     expires_at  INTEGER NOT NULL,
     -- When the app last asked, so one asking too often is told to slow
     -- down.
@@ -257,7 +255,6 @@ CREATE TABLE account_blocks (
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     kind    TEXT NOT NULL CHECK (kind IN ('person', 'domain')),
     value   TEXT NOT NULL,
-    at      INTEGER NOT NULL,
     PRIMARY KEY (user_id, kind, value)
 ) WITHOUT ROWID;
 
@@ -291,8 +288,7 @@ CREATE TABLE rooms (
     epoch      INTEGER NOT NULL,
     group_info BLOB NOT NULL,
     -- Rooms of two contacts may be closed by either; channels' may not.
-    closable   INTEGER NOT NULL DEFAULT 0,
-    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+    closable   INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE room_commits (
     room_id    TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
@@ -483,7 +479,6 @@ END;
 CREATE TABLE channel_removals (
     room    TEXT NOT NULL,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    at      INTEGER NOT NULL DEFAULT (unixepoch()),
     PRIMARY KEY (room, user_id)
 ) WITHOUT ROWID;
 
@@ -493,7 +488,6 @@ CREATE TABLE channel_removals (
 CREATE TABLE channel_removals_remote (
     room    TEXT NOT NULL,
     address TEXT NOT NULL,
-    at      INTEGER NOT NULL DEFAULT (unixepoch()),
     PRIMARY KEY (room, address)
 ) WITHOUT ROWID;
 
@@ -501,8 +495,7 @@ CREATE TABLE channel_removals_remote (
 -- (heimdall_proto::channel_key), with the name as an Admin typed it.
 CREATE TABLE blocked_names (
     name_key TEXT PRIMARY KEY,
-    name     TEXT NOT NULL,
-    at       INTEGER NOT NULL DEFAULT (unixepoch())
+    name     TEXT NOT NULL
 ) WITHOUT ROWID;
 
 -- The servers a channel's own server takes people from, as its operator
@@ -699,9 +692,8 @@ CREATE INDEX admin_actions_by_time ON admin_actions(at);
 -- server hosts. `address` is in the form addresses are compared in
 -- (heimdall_proto::account_key).
 CREATE TABLE restricted_remote (
-    address TEXT PRIMARY KEY,
-    at      INTEGER NOT NULL
-);
+    address TEXT PRIMARY KEY
+) WITHOUT ROWID;
 
 -- Other servers --------------------------------------------------------
 
@@ -744,8 +736,7 @@ CREATE TABLE federation_peers (
 -- those in the config file.
 CREATE TABLE federation_policy (
     domain TEXT PRIMARY KEY,
-    action TEXT NOT NULL CHECK (action IN ('allow', 'block')),
-    at     INTEGER NOT NULL
+    action TEXT NOT NULL CHECK (action IN ('allow', 'block'))
 ) WITHOUT ROWID;
 
 -- What other servers publish of the accounts looked up on them: answers
@@ -775,8 +766,7 @@ CREATE INDEX federation_directory_by_domain ON federation_directory(domain);
 -- server's people are dropped, and they open no conversation this
 -- server hosts. `address` is in the form addresses are compared in.
 CREATE TABLE federation_blocked_accounts (
-    address TEXT PRIMARY KEY,
-    at      INTEGER NOT NULL
+    address TEXT PRIMARY KEY
 ) WITHOUT ROWID;
 
 -- Accounts on other servers with a room open here, by their address:

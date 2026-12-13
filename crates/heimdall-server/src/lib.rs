@@ -1354,10 +1354,7 @@ async fn handle_inner(
                     (false, domain)
                 }
             };
-            if !db
-                .set_blocked(user_id, person, &value, blocked, history::now())
-                .await?
-            {
+            if !db.set_blocked(user_id, person, &value, blocked).await? {
                 return Ok(send(error(&format!(
                     "You can block at most {} people and servers.",
                     heimdall_proto::MAX_BLOCKED
