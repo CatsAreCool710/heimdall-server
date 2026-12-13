@@ -699,8 +699,17 @@ impl Db {
     /// The migrations this version of the server has that the database has
     /// not run yet, oldest first: their numbers and what they are called.
     pub async fn pending_migrations(&self) -> anyhow::Result<Vec<(i64, String)>> {
+        self.pending_of(&MIGRATOR).await
+    }
+
+    /// The migrations of `migrator` that the database has not run yet,
+    /// oldest first.
+    async fn pending_of(
+        &self,
+        migrator: &sqlx::migrate::Migrator,
+    ) -> anyhow::Result<Vec<(i64, String)>> {
         let applied = self.applied_migrations().await?;
-        Ok(MIGRATOR
+        Ok(migrator
             .iter()
             .filter(|m| !m.migration_type.is_down_migration() && !applied.contains(&m.version))
             .map(|m| (m.version, m.description.to_string()))
@@ -729,10 +738,19 @@ impl Db {
     /// all but the newest copies. A new database has nothing to keep.
     /// Gives the copy made, if one was.
     async fn backup_before_migrating(&self, path: &Path) -> anyhow::Result<Option<PathBuf>> {
+        self.backup_before(path, &MIGRATOR).await
+    }
+
+    /// [`Db::backup_before_migrating`], for the migrations of `migrator`.
+    async fn backup_before(
+        &self,
+        path: &Path,
+        migrator: &sqlx::migrate::Migrator,
+    ) -> anyhow::Result<Option<PathBuf>> {
         if self.applied_migrations().await?.is_empty() {
             return Ok(None);
         }
-        let Some((first, _)) = self.pending_migrations().await?.into_iter().next() else {
+        let Some((first, _)) = self.pending_of(migrator).await?.into_iter().next() else {
             return Ok(None);
         };
         let copy = backup_path(path, first);
@@ -801,31 +819,6 @@ impl Db {
         Ok(db)
     }
 
-    /// A database in memory with the migrations up to number `last`
-    /// run, as a server of before left it: for tests of what a later
-    /// migration does with what it finds. [`Db::migrate`] runs the rest.
-    #[cfg(test)]
-    pub(crate) async fn open_at_migration(last: i64) -> anyhow::Result<Self> {
-        let options = SqliteConnectOptions::from_str("sqlite::memory:")?;
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await?;
-        let earlier = sqlx::migrate::Migrator {
-            migrations: MIGRATOR
-                .iter()
-                .filter(|m| m.version <= last)
-                .cloned()
-                .collect::<Vec<_>>()
-                .into(),
-            ignore_missing: false,
-            locking: true,
-            no_tx: false,
-        };
-        earlier.run(&pool).await?;
-        Ok(Db { pool })
-    }
-
     pub(crate) async fn migrate(&self) -> anyhow::Result<()> {
         // A database a newer server has migrated has migrations this one
         // does not know, and sqlx refuses it rather than guess.
@@ -833,73 +826,6 @@ impl Db {
             .run(&self.pool)
             .await
             .context("updating the database schema (is the server older than the database?)")?;
-        self.rekey_remote_accounts().await
-    }
-
-    /// Rewrites the addresses of other servers' accounts that the staff
-    /// keep out of public channels or out of one channel to the form
-    /// they are looked up in ([`heimdall_proto::account_key`]), where
-    /// migration 0046 noted that it is due: once, in one transaction.
-    /// The form needs the rules for account names, which SQL does not
-    /// have. Two rows that come to one account become one.
-    async fn rekey_remote_accounts(&self) -> anyhow::Result<()> {
-        const WHAT: &str = "remote_account_keys";
-        let mut tx = self.begin_write().await?;
-        let due: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM rewrites_due WHERE what = ?)")
-                .bind(WHAT)
-                .fetch_one(&mut *tx)
-                .await?;
-        if !due {
-            return Ok(());
-        }
-        let restricted: Vec<(String, i64)> =
-            sqlx::query_as("SELECT address, at FROM restricted_remote")
-                .fetch_all(&mut *tx)
-                .await?;
-        for (address, at) in restricted {
-            let key = heimdall_proto::account_key(&address);
-            if key == address {
-                continue;
-            }
-            sqlx::query("INSERT OR IGNORE INTO restricted_remote (address, at) VALUES (?, ?)")
-                .bind(&key)
-                .bind(at)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("DELETE FROM restricted_remote WHERE address = ?")
-                .bind(&address)
-                .execute(&mut *tx)
-                .await?;
-        }
-        let removed: Vec<(String, String, i64)> =
-            sqlx::query_as("SELECT room, address, at FROM channel_removals_remote")
-                .fetch_all(&mut *tx)
-                .await?;
-        for (room, address, at) in removed {
-            let key = heimdall_proto::account_key(&address);
-            if key == address {
-                continue;
-            }
-            sqlx::query(
-                "INSERT OR IGNORE INTO channel_removals_remote (room, address, at) VALUES (?, ?, ?)",
-            )
-            .bind(&room)
-            .bind(&key)
-            .bind(at)
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query("DELETE FROM channel_removals_remote WHERE room = ? AND address = ?")
-                .bind(&room)
-                .bind(&address)
-                .execute(&mut *tx)
-                .await?;
-        }
-        sqlx::query("DELETE FROM rewrites_due WHERE what = ?")
-            .bind(WHAT)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
         Ok(())
     }
 
@@ -3384,19 +3310,27 @@ mod tests {
         }
     }
 
-    /// Makes the database at `path` look one migration behind, as before
-    /// an update, and gives that migration's number.
-    async fn forget_last_migration(db: &Db) -> i64 {
-        let (last,): (i64,) = sqlx::query_as("SELECT MAX(version) FROM _sqlx_migrations")
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-        sqlx::query("DELETE FROM _sqlx_migrations WHERE version = ?")
-            .bind(last)
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        last
+    /// The server's migrations and one more, numbered `next`, as a
+    /// later version of the server would have them. The number leaves
+    /// room below it for the copies of earlier updates that the test
+    /// makes up.
+    fn migrations_and_one_more() -> (sqlx::migrate::Migrator, i64) {
+        let next = MIGRATOR.iter().map(|m| m.version).max().unwrap() + 4;
+        let mut migrations = MIGRATOR.iter().cloned().collect::<Vec<_>>();
+        migrations.push(sqlx::migrate::Migration::new(
+            next,
+            "next".into(),
+            sqlx::migrate::MigrationType::Simple,
+            "CREATE TABLE next (id INTEGER PRIMARY KEY)".into(),
+            false,
+        ));
+        let later = sqlx::migrate::Migrator {
+            migrations: migrations.into(),
+            ignore_missing: false,
+            locking: true,
+            no_tx: false,
+        };
+        (later, next)
     }
 
     #[tokio::test]
@@ -3411,41 +3345,45 @@ mod tests {
         assert_eq!(db.backup_before_migrating(&path).await.unwrap(), None);
         db.create_user("Kim", "correct horse").await.unwrap();
 
+        // The next version of the server has one migration more.
+        let (later, next) = migrations_and_one_more();
         // Copies from earlier updates, and something that is not one.
-        for n in 1..=3 {
+        for n in next - 3..next {
             std::fs::write(backup_path(&path, n), b"old").unwrap();
         }
         std::fs::write(dir.path().join("heimdall.db.before-notes"), b"mine").unwrap();
 
-        let last = forget_last_migration(&db).await;
-        let pending = db.pending_migrations().await.unwrap();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].0, last);
+        let pending = db.pending_of(&later).await.unwrap();
+        assert_eq!(pending, [(next, "next".to_string())]);
         let copy = db
-            .backup_before_migrating(&path)
+            .backup_before(&path, &later)
             .await
             .unwrap()
             .expect("a copy");
-        assert_eq!(copy, backup_path(&path, last));
+        assert_eq!(copy, backup_path(&path, next));
         assert_eq!(
             copy.file_name().unwrap().to_string_lossy(),
-            format!("heimdall.db.before-{last:04}")
+            format!("heimdall.db.before-{next:04}")
         );
         // The newest three stay; what is not a copy is left alone.
         assert_eq!(
             backups(&path),
-            vec![backup_path(&path, 2), backup_path(&path, 3), copy.clone()]
+            vec![
+                backup_path(&path, next - 2),
+                backup_path(&path, next - 1),
+                copy.clone()
+            ]
         );
         assert!(dir.path().join("heimdall.db.before-notes").exists());
 
         // The copy is a whole database, as it was.
         let copied = Db::open_read_only(&copy).await.unwrap();
         assert!(copied.find_user("kim").await.unwrap().is_some());
-        assert_eq!(copied.pending_migrations().await.unwrap().len(), 1);
+        assert_eq!(copied.pending_of(&later).await.unwrap().len(), 1);
         copied.close().await;
 
         // A copy left by an update that did not finish is replaced.
-        db.backup_before_migrating(&path).await.unwrap();
+        db.backup_before(&path, &later).await.unwrap();
         assert_eq!(backups(&path).len(), 3);
         db.close().await;
     }

@@ -402,6 +402,10 @@ a database a newer one has updated, with "updating the database schema
 (is the server older than the database?)". To go back to an older
 version, restore a copy made before the upgrade.
 
+The program refuses a database that a development build made, with the
+same message. Data from development builds is not supported: start with
+a new database.
+
 The apps check the protocol version in the discovery document, and refuse
 a server whose version is not theirs, saying which one needs updating.
 
@@ -410,7 +414,7 @@ a server whose version is not theirs, saying which one needs updating.
 Before it runs migrations on a database that already holds something,
 the server copies the database beside it as `heimdall.db.before-NUMBER`,
 where NUMBER is the first migration about to run, such as
-`/var/lib/heimdall/heimdall.db.before-0018`. The copy is one whole file,
+`/var/lib/heimdall/heimdall.db.before-0002`. The copy is one whole file,
 made with SQLite's `VACUUM INTO`, so it is consistent even while the
 server runs. Only the last three copies are kept; older ones are deleted.
 If the copy cannot be made, on a full disk for example, the update does
@@ -937,21 +941,15 @@ until when.
 - There is no setting and no operator command for guest passes. Nothing
   about one is written to the log or the audit record.
 
-Migration 0039 adds `join_tickets.guest`, `channel_members.guest_until`
-and the table `guest_key_moves`. Migration 0042 adds what a guest
-signed. Migration 0043 keeps that for every join with a link, as
-`channel_members.join_accept`, and adds `join_tickets.record`, the link
-as its maker signed it, and `channel_members.join_ticket`, the signed
-link a member joined with. Migration 0044 adds `room_commits.accept`,
-what a member signed, kept with that member's changes to the encrypted
-group.
-
-Migration 0043 also puts out what came before the signatures. It
-revokes every invite link to a channel. It ends the membership of every
-guest, and of everyone who joined with a listen-only link, whose app
-signed nothing when it joined. For each channel that had such a guest
-it marks a move to a new key as due, so the channel's Admins and Owners
-are told. See Upgrading in the [changelog](../CHANGELOG.md).
+In the database, `join_tickets.guest` is the number of seconds a guest
+pass gives, and `channel_members.guest_until` is when a guest's
+membership ends. The table `guest_key_moves` says which channels are
+due a move to a new key. For every join with a link your server keeps
+`join_tickets.record`, the link as its maker signed it,
+`channel_members.join_ticket`, the signed link a member joined with,
+and `channel_members.join_accept`, what the member's app signed to
+join. `room_commits.accept` is what a member signed, kept with that
+member's changes to the encrypted group.
 
 ### Listeners
 
@@ -999,8 +997,8 @@ the floor and their messages, as it did.
   staff cannot make anyone a Listener. Nothing about one is written to
   the log or the audit record.
 
-Migration 0040 adds `join_tickets.listener` and
-`channel_members.listener`.
+In the database, `join_tickets.listener` marks a listen-only link and
+`channel_members.listener` marks a member who joined with one.
 
 ### Contact links
 

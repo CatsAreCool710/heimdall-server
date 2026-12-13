@@ -589,7 +589,7 @@ async fn open_db(config_path: &Path) -> anyhow::Result<Db> {
     .await
 }
 
-/// "16 (profiles)", as `server status` and `server migrate` list them.
+/// "1 (initial)", as `server status` and `server migrate` list them.
 fn migration_lines(migrations: &[(i64, String)]) -> String {
     migrations
         .iter()
