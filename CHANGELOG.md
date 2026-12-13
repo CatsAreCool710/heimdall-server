@@ -116,6 +116,7 @@ What changed in each release of the Heimdall server. Each version starts with Br
 - Making an invite-only channel public, or a public channel invite-only, now follows `[channels] public` and `[channels] private`, and counts the channel with its new kind for the account that created it. Before, a channel Owner who could not create a public channel could create an invite-only one and make it public.
 - The message at the limit of channels per account now reads "You have 5 public channels, the most this server allows one account. Deleting one frees a slot.", and says "invite-only" for the other kind.
 - The waits between tries to reach another server have a random part: each is as long as before plus up to as long again. Servers that lost the same server at the same moment no longer all come back at the same moment.
+- A kick does not free the kicked account's place in the channel and ends no invite link the account made, as before, and the documentation now says why: a kick is for the moment and a Moderator can kick, while taking a place away for good is a ban, which only an Admin or Owner signs.
 - A channel's staff kick and ban only those with a lower role than their own. The server now refuses a kick of someone with the same role as the one who asks, and rules that newly ban such a person or keep them out by a list of servers. Before, only someone with a higher role was protected. This holds for staff on other servers too. An Owner who wants another Owner out first changes the staff list.
 
 ### Fixed

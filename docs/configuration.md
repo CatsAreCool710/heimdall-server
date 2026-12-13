@@ -310,8 +310,12 @@ A member's place is free again in these cases:
   put out to make room.
 - The account does not open the channel for 30 days.
 
-Kicking someone does not free their place: a kicked account opens the
-channel again.
+Kicking someone does not free their place, and ends no invite link
+they made: a kicked account opens the channel again. A kick takes
+someone out of the conversation for the moment, and a Moderator can
+kick. Taking a place away for good is what a ban does, and only an
+Admin or Owner bans. If a kick freed the place, a Moderator's kick in
+a full channel would work as a ban until someone else left.
 
 The accounts of one other server hold at most half of a channel's
 places, rounded up: 500 of 1,000, 50 of 100, 2 of 3. This keeps one
