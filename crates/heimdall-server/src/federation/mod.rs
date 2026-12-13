@@ -1200,7 +1200,7 @@ fn refused(domain: &str, status: StatusCode, retry_after: Option<u64>, answer: &
         // Another server's words go to the log and to an operator's
         // terminal: on one line, with nothing that moves the cursor
         // or turns the text around.
-        reason: crate::report_words::plain(&reason)
+        reason: heimdall_proto::text::plain(&reason)
             .chars()
             .take(200)
             .collect(),

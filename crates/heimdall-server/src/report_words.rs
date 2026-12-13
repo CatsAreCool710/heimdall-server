@@ -14,20 +14,11 @@ use crate::reports::{did, outcome_words};
 /// Text made safe for one line on the operator's terminal, or in a
 /// page. What a report holds was written by other people, some of them
 /// on other servers. A control character in it could move the cursor or
-/// change what the terminal shows, a mark that reverses the way text
+/// change what the terminal shows, a mark that changes the way text
 /// reads could hide what it says, and a line break could start a line
 /// that passes for one of this server's own, such as "Resolved". The
 /// first two are left out, and a line break or a tab becomes a space.
-pub fn plain(text: &str) -> String {
-    text.chars()
-        .filter_map(|c| match c {
-            '\n' | '\t' | '\u{2028}' | '\u{2029}' => Some(' '),
-            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => None,
-            c if c.is_control() => None,
-            c => Some(c),
-        })
-        .collect()
-}
+pub use heimdall_proto::text::plain;
 
 /// Said with every report shown.
 pub const NOT_PROOF: &str =
