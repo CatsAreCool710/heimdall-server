@@ -401,9 +401,8 @@ fn admin_commands() {
         )
         .await
         .unwrap();
-        let by = format!("kim@{}", file.server.domain);
         let listed = db
-            .list_channel(&den, "Den", &file.server.domain, Some("For the choir"), &by)
+            .list_channel(&den, "Den", &file.server.domain, Some("For the choir"))
             .await
             .unwrap();
         assert!(listed.is_ok(), "{listed:?}");

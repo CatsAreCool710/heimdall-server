@@ -2014,15 +2014,8 @@ async fn handle_inner(
                 Ok(name) => name,
                 Err(message) => return Ok(send(err(message))),
             };
-            let by_address = state.rooms.lock().account(conn);
             let listed = db
-                .list_channel(
-                    &room,
-                    &name,
-                    &state.config.domain,
-                    description.as_deref(),
-                    &by_address,
-                )
+                .list_channel(&room, &name, &state.config.domain, description.as_deref())
                 .await?;
             match listed {
                 Ok(listing) => state.rooms.lock().broadcast_all(

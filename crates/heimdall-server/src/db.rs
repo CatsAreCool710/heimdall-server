@@ -4667,7 +4667,7 @@ mod tests {
         let list = |room: &'static str, name: &'static str| {
             let db = db.clone();
             async move {
-                db.list_channel(room, name, ORG, None, "kim@example.org")
+                db.list_channel(room, name, ORG, None)
                     .await
                     .unwrap()
                     .map(|l| l.name)

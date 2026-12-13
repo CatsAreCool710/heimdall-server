@@ -75,7 +75,6 @@ impl Db {
         name: &str,
         domain: &str,
         description: Option<&str>,
-        by: &str,
     ) -> anyhow::Result<Result<Listing, String>> {
         let name = match heimdall_proto::validate_channel_name(name) {
             Ok(name) => name,
@@ -135,18 +134,16 @@ impl Db {
         }
         sqlx::query(
             "INSERT INTO channel_listings
-                 (room, name, name_room, description, listed_by, listed_at, skeleton)
-             VALUES (?1, ?2, ?3, ?4, ?5, unixepoch(), ?6)
+                 (room, name, name_room, description, skeleton)
+             VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT (room) DO UPDATE SET name = excluded.name,
                  name_room = excluded.name_room, description = excluded.description,
-                 listed_by = excluded.listed_by, listed_at = excluded.listed_at,
                  skeleton = excluded.skeleton",
         )
         .bind(room)
         .bind(&name)
         .bind(&name_room)
         .bind(description)
-        .bind(by)
         .bind(heimdall_proto::channel_skeleton(&name))
         .execute(&mut *tx)
         .await?;
@@ -421,7 +418,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let listed = db
-            .list_channel("den", "General", ORG, Some("Plans"), "kim@example.org")
+            .list_channel("den", "General", ORG, Some("Plans"))
             .await
             .unwrap()
             .unwrap();
@@ -434,9 +431,7 @@ mod tests {
         // A public channel's name is taken, in any letter case; so is
         // the listed name for a new public channel and another listing.
         assert_eq!(
-            db.list_channel("den", "lobby", ORG, None, "kim@example.org")
-                .await
-                .unwrap(),
+            db.list_channel("den", "lobby", ORG, None).await.unwrap(),
             Err(NAME_LISTED.into())
         );
         assert_eq!(
@@ -450,14 +445,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            db.list_channel("cave", "GENERAL", ORG, None, "sam@example.org")
-                .await
-                .unwrap(),
+            db.list_channel("cave", "GENERAL", ORG, None).await.unwrap(),
             Err(NAME_LISTED.into())
         );
         // Its own listing changes: a new description, another name.
         let again = db
-            .list_channel("den", "General chat", ORG, None, "kim@example.org")
+            .list_channel("den", "General chat", ORG, None)
             .await
             .unwrap()
             .unwrap();
@@ -467,16 +460,14 @@ mod tests {
         // the operator blocked.
         let lobby = heimdall_proto::channel_room_id("Lobby", ORG, heimdall_proto::Reach::Local);
         assert!(
-            db.list_channel(&lobby, "Other", ORG, None, "kim@example.org")
+            db.list_channel(&lobby, "Other", ORG, None)
                 .await
                 .unwrap()
                 .is_err()
         );
         db.block_name("Staff").await.unwrap().unwrap();
         assert_eq!(
-            db.list_channel("den", "staff", ORG, None, "kim@example.org")
-                .await
-                .unwrap(),
+            db.list_channel("den", "staff", ORG, None).await.unwrap(),
             Err(crate::db::BLOCKED_NAME.into())
         );
 
@@ -645,7 +636,7 @@ mod tests {
             AskResult::TooMany
         );
         // Off the list, its requests go.
-        db.list_channel("den", "General", ORG, None, "kim@example.org")
+        db.list_channel("den", "General", ORG, None)
             .await
             .unwrap()
             .unwrap();
