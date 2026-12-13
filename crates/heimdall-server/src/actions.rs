@@ -829,6 +829,38 @@ async fn put_out_local(state: &AppState, local: &[i64]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Puts the accounts that are local to this server out of `room`, which
+/// a server follows from now on: one of its accounts opened the room.
+/// Each device is told why, as when it asks to open such a room.
+pub(crate) async fn put_local_out_of(state: &AppState, room: &str) -> anyhow::Result<()> {
+    let inside = state.rooms.lock().users_in(room);
+    if inside.is_empty() {
+        return Ok(());
+    }
+    let local: Vec<i64> = state
+        .db
+        .local_accounts_among(&inside)
+        .await?
+        .into_keys()
+        .collect();
+    if local.is_empty() {
+        return Ok(());
+    }
+    let event = RoomEvent::Unreachable {
+        room: room.to_string(),
+        hub: state.config.domain.clone(),
+        problem: heimdall_proto::LookupProblem::LocalAccount,
+    };
+    let watches = state
+        .rooms
+        .lock()
+        .put_out_restricted(room, &local, &[], &event);
+    for watch in watches {
+        state.db.unwatch(room, &watch).await?;
+    }
+    Ok(())
+}
+
 /// Makes one of this server's accounts local to it, or lets it reach
 /// other servers again, for the server's admins and the command line.
 /// Set this way, the person cannot change it themself.

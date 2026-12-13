@@ -1770,6 +1770,40 @@ async fn put_out(
                 following.drop_open(conn, &room, &hub);
                 told.push((conn, room, hub));
             }
+            if public_only {
+                continue;
+            }
+            // An account that became local has nothing left at another
+            // server: what it asked to open and has no answer to yet
+            // is dropped too, on a link that is up, down or still
+            // being opened, and each hub forgets the connection.
+            for (hub, link) in &mut following.links {
+                let mut asked: Vec<String> = link
+                    .opening
+                    .iter()
+                    .chain(&link.waiting)
+                    .filter(|(c, _)| *c == conn)
+                    .map(|(_, room)| room.clone())
+                    .collect();
+                link.opening.retain(|(c, _)| *c != conn);
+                link.waiting.retain(|(c, _)| *c != conn);
+                if let LinkState::Dialing(asks) = &mut link.state {
+                    asks.retain(|ask| {
+                        if ask.conn != conn {
+                            return true;
+                        }
+                        if let RoomRequest::Open { room, .. } = &ask.request {
+                            asked.push(room.clone());
+                        }
+                        false
+                    });
+                }
+                if link.told.remove(&conn) {
+                    link.send(&LinkFrame::Gone { conn });
+                }
+                link.went_idle();
+                told.extend(asked.into_iter().map(|room| (conn, room, hub.clone())));
+            }
         }
     }
     for (conn, room, hub) in told {

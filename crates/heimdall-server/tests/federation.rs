@@ -7463,6 +7463,24 @@ async fn an_account_local_to_its_server_reaches_no_other_server() {
     assert_eq!(kim.hears().await.1, b"still here");
     kim.say(&den, b"in the den", b"t2").await;
     assert_eq!(kim.history(&den).await.len(), 1);
+    // Until someone of another server comes into a conversation she
+    // is in: from then on that server reaches it, and she is put out
+    // of it, as she would be refused if she asked to open it.
+    let together = RoomKey::random();
+    start_room(&mut ana, &together).await;
+    kim.open(&together, None).await;
+    sam.open(&together, Some(ORG)).await;
+    assert_eq!(
+        out_of_reach(&mut kim).await,
+        (together.id(), ORG.to_string(), local)
+    );
+    ana.say(&together, b"where did she go", b"t3").await;
+    assert_eq!(sam.hears().await.1, b"where did she go");
+    kim.ask_open(&together, None).await;
+    assert_eq!(
+        out_of_reach(&mut kim).await,
+        (together.id(), ORG.to_string(), local)
+    );
 
     // Nothing of hers goes to another server: a lookup, a note, a
     // channel looked for, a public list, a request to join.
@@ -7551,6 +7569,29 @@ async fn an_account_local_to_its_server_reaches_no_other_server() {
     })
     .await;
     assert_eq!(refused(&mut kim).await, no_reach);
+    // Nor is she put on the staff of one by someone else: the staff
+    // list goes to the servers that reach the channel, and names her.
+    let not_on_staff = format!(
+        "The account of Kim is local to {ORG}, so it cannot be on the staff of a channel that other servers can reach."
+    );
+    ana.ask(RoomRequest::ChannelCreate {
+        federated: true,
+        name: "Plaza".into(),
+        roster: Some(owner(
+            &RoomKey::for_channel("Plaza", ORG, Reach::Federated).id(),
+        )),
+        rules: None,
+    })
+    .await;
+    assert_eq!(refused(&mut ana).await, not_on_staff);
+    ana.ask(RoomRequest::PrivateChannelCreate {
+        federated: true,
+        room: private.id(),
+        roster: owner(&private.id()),
+        rules: None,
+    })
+    .await;
+    assert_eq!(refused(&mut ana).await, not_on_staff);
     // An invite-only channel for this server's people is hers to make.
     kim.ask(RoomRequest::PrivateChannelCreate {
         federated: false,

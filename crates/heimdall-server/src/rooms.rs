@@ -905,6 +905,19 @@ impl Rooms {
         rooms
     }
 
+    /// This server's accounts that have `room` open.
+    pub fn users_in(&self, room: &str) -> Vec<i64> {
+        let mut users: Vec<i64> = self
+            .conns
+            .values()
+            .filter(|c| c.user_id > 0 && c.rooms.contains_key(room))
+            .map(|c| c.user_id)
+            .collect();
+        users.sort_unstable();
+        users.dedup();
+        users
+    }
+
     /// The connections of this server's accounts `users`.
     pub fn conns_of_users(&self, users: &[i64]) -> Vec<RoomConnId> {
         self.conns
@@ -1553,6 +1566,29 @@ fn local_account_refusal(domain: &str) -> String {
     )
 }
 
+/// Someone on the staff list `admins` whose account is local to this
+/// server, for a channel that other servers can reach: the list goes to
+/// those servers, and such an account is named to none of them. What
+/// the one who asked is told.
+async fn local_on_staff(state: &AppState, admins: &[Admin]) -> anyhow::Result<Option<String>> {
+    let domain = &state.config.domain;
+    for admin in admins {
+        let (name, at) = heimdall_proto::split_address(&admin.address);
+        if !heimdall_proto::is_own_domain(at, domain) {
+            continue;
+        }
+        if let Some(account) = state.db.find_user(name).await?
+            && account.local
+        {
+            return Ok(Some(format!(
+                "The account of {} is local to {domain}, so it cannot be on the staff of a channel that other servers can reach.",
+                account.username
+            )));
+        }
+    }
+    Ok(None)
+}
+
 /// Said when a room has as many push watches as it may.
 pub(crate) const NO_MORE_WATCHES: &str =
     "That conversation cannot take more notification subscriptions.";
@@ -2196,6 +2232,16 @@ async fn handle_inner(
                     }
                 }
             };
+            if reach == Reach::Federated
+                && let Some(admins) = first.as_ref().and_then(|f| f.admins(None))
+                && let Some(message) = local_on_staff(state, &admins.roster.admins).await?
+            {
+                return Ok(send(RoomEvent::Error {
+                    room: None,
+                    request: None,
+                    message,
+                }));
+            }
             let role = who.role(state).await?;
             if !state.settings().channels.public.allow(role) {
                 return Ok(send(RoomEvent::Error {
@@ -2286,6 +2332,16 @@ async fn handle_inner(
                     message: "Those are not this channel's first staff list or rules.".into(),
                 }));
             };
+            if federated
+                && let Some(admins) = first.admins(None)
+                && let Some(message) = local_on_staff(state, &admins.roster.admins).await?
+            {
+                return Ok(send(RoomEvent::Error {
+                    room: None,
+                    request: None,
+                    message,
+                }));
+            }
             if !valid_room(&room) {
                 return Ok(send(RoomEvent::Error {
                     room: None,
@@ -2859,7 +2915,16 @@ async fn handle_inner(
                 // from before the device is in the room, so that nothing
                 // kept between the two is missed there.
                 let account = state.rooms.lock().account(conn);
+                let first = !is_channel && db.room_followers(&room).await?.is_empty();
                 federation.follow(&room, &account).await?;
+                // Another server reaches the room from now on. The
+                // accounts in it that are local to this server are put
+                // out, as when they ask to open such a room. A channel
+                // has none in it: it is open to other servers or it is
+                // not, from the start.
+                if first {
+                    crate::actions::put_local_out_of(state, &room).await?;
+                }
             }
             let watched = watch.clone();
             let opened = {
@@ -3741,6 +3806,12 @@ async fn handle_inner(
             if let Some(message) = unfit(&rules, &state.config.domain, reach) {
                 return Ok(send(err(message)));
             }
+            if reach == Reach::Federated
+                && let Some(admins) = &admins
+                && let Some(message) = local_on_staff(state, &admins.roster.admins).await?
+            {
+                return Ok(send(err(&message)));
+            }
             if rules.version <= version {
                 return Ok(send(err("Those rules are older than the channel's.")));
             }
@@ -4179,6 +4250,9 @@ async fn handle_inner(
             };
             if let Some(message) = unfit(&rules, &state.config.domain, reach) {
                 return Ok(send(err(message.into())));
+            }
+            if opens && let Some(message) = local_on_staff(state, &admins.roster.admins).await? {
+                return Ok(send(err(message)));
             }
             let key = policy.by.clone();
             // A move that keeps the channel as it is, to a new key, is
