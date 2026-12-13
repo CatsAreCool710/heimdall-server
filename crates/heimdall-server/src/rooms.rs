@@ -2664,6 +2664,7 @@ async fn handle_inner(
                 }
             }
             let is_channel = found.is_some();
+            let public_channel = found.as_ref().is_some_and(|(name, _)| name.is_some());
             if is_channel {
                 let refuse = |message: &str| RoomEvent::Error {
                     room: Some(room.clone()),
@@ -2860,6 +2861,7 @@ async fn handle_inner(
                 let account = state.rooms.lock().account(conn);
                 federation.follow(&room, &account).await?;
             }
+            let watched = watch.clone();
             let opened = {
                 let mut rooms = state.rooms.lock();
                 let most = state.config.limits.rooms_per_connection;
@@ -2879,6 +2881,20 @@ async fn handle_inner(
                     message: "Too many conversations open.".into(),
                 }));
             };
+            // What the staff decide is written down before they look
+            // for who has the room open. This open looked before it was
+            // in the room, so it looks once more now that it is: one of
+            // the two sees the other, and nobody the staff keep out
+            // stays in until the next look round.
+            if let Some(event) =
+                kept_out_since(state, conn, user_id, &room, is_channel, public_channel).await?
+            {
+                state.rooms.lock().leave(conn, &room);
+                if let Some(watch) = &watched {
+                    db.unwatch(&room, watch).await?;
+                }
+                return Ok(send(event));
+            }
             if is_channel {
                 db.note_member(&room, user_id).await?;
             }
@@ -4353,6 +4369,67 @@ async fn person_window(
     }))
 }
 
+/// What an account is told that the staff keep out of `room`, or that
+/// may not be in it, asked once the account has the room open: the
+/// channel is suspended, the account is kept out of it or of public
+/// channels, or the account is local to this server and other servers
+/// reach the room.
+async fn kept_out_since(
+    state: &AppState,
+    conn: RoomConnId,
+    user_id: i64,
+    room: &str,
+    is_channel: bool,
+    public: bool,
+) -> anyhow::Result<Option<RoomEvent>> {
+    let db = &state.db;
+    let server = || state.config.domain.clone();
+    let room = room.to_string();
+    if user_id > 0
+        && db.local_account(user_id).await?.0
+        && ((is_channel && !db.room_is_local(&room).await?)
+            || !db.room_followers(&room).await?.is_empty())
+    {
+        return Ok(Some(RoomEvent::Unreachable {
+            room,
+            hub: server(),
+            problem: LookupProblem::LocalAccount,
+        }));
+    }
+    if !is_channel {
+        return Ok(None);
+    }
+    if db.channel_suspended(&room).await? {
+        return Ok(Some(RoomEvent::ChannelSuspended {
+            room,
+            server: server(),
+        }));
+    }
+    let account = state.rooms.lock().account(conn);
+    let removed = if user_id > 0 {
+        db.removed_from(&room, user_id).await?
+    } else {
+        db.remote_removed_from(&room, &account).await?
+    };
+    if removed {
+        return Ok(Some(RoomEvent::Error {
+            room: Some(room),
+            request: Some("open".into()),
+            message: "Server staff have blocked you from this channel.".into(),
+        }));
+    }
+    let restricted = public
+        && if user_id > 0 {
+            db.is_restricted(user_id).await?
+        } else {
+            db.is_restricted_remote(&account).await?
+        };
+    Ok(restricted.then(|| RoomEvent::Restricted {
+        room,
+        server: server(),
+    }))
+}
+
 /// The room of a request refused in a room a channel moved away from, and
 /// whether it changes the group (refused with `Rejected`, which the device
 /// waits for, rather than an error).
@@ -5118,5 +5195,70 @@ mod tests {
             drop(locks.lock(&format!("room {i}")).await);
         }
         assert!(locks.len() <= 128, "{} kept", locks.len());
+    }
+
+    /// An open looks for what keeps an account out before it is in the
+    /// room, and the staff look for who is in a room after they wrote
+    /// down what they decided. What is decided between the two is
+    /// found by the look an open takes once it is in the room.
+    #[tokio::test]
+    async fn an_open_looks_again_for_what_was_decided_while_it_opened() {
+        let config = crate::Config {
+            domain: "example.org".into(),
+            ..crate::Config::default()
+        };
+        let db = crate::Db::open_in_memory().await.unwrap();
+        let state = AppState::open(Arc::new(config), db, false).await.unwrap();
+        let db = &state.db;
+        let kim = db.create_user("Kim", "a password").await.unwrap().id;
+        let look = |room: &'static str, is_channel, public| {
+            let state = state.clone();
+            async move {
+                kept_out_since(&state, 1, kim, room, is_channel, public)
+                    .await
+                    .unwrap()
+            }
+        };
+        let server = || "example.org".to_string();
+        // Nothing was decided: the account stays, in a channel and in
+        // a conversation.
+        assert_eq!(look("lobby", true, true).await, None);
+        assert_eq!(look("den", true, false).await, None);
+        assert_eq!(look("chat", false, false).await, None);
+        // Kept out of public channels: out of those, and no other.
+        assert!(db.set_restricted("Kim", true).await.unwrap());
+        assert_eq!(
+            look("lobby", true, true).await,
+            Some(RoomEvent::Restricted {
+                room: "lobby".into(),
+                server: server(),
+            })
+        );
+        assert_eq!(look("den", true, false).await, None);
+        assert!(db.set_restricted("Kim", false).await.unwrap());
+        // Kept out of one channel: out of that one.
+        assert!(db.remove_from_channel("den", kim).await.unwrap());
+        assert!(matches!(
+            look("den", true, false).await,
+            Some(RoomEvent::Error { message, .. })
+                if message == "Server staff have blocked you from this channel."
+        ));
+        assert_eq!(look("lobby", true, true).await, None);
+        // Made local to the server: out of what other servers reach,
+        // a conversation one follows and a channel open to them.
+        db.set_local_account(kim, true, true).await.unwrap();
+        assert_eq!(look("chat", false, false).await, None);
+        db.follow_room("chat", "example.net", history::now())
+            .await
+            .unwrap();
+        let local = |room: &str| {
+            Some(RoomEvent::Unreachable {
+                room: room.into(),
+                hub: server(),
+                problem: LookupProblem::LocalAccount,
+            })
+        };
+        assert_eq!(look("chat", false, false).await, local("chat"));
+        assert_eq!(look("lobby", true, true).await, local("lobby"));
     }
 }

@@ -1496,6 +1496,50 @@ async fn pass_event(
                         );
                     }
                 }
+                // What keeps an account out is written down before the
+                // open rooms are looked through for it. This room was
+                // not among them until now, so it is looked at once
+                // more: an account made local to this server, or kept
+                // out of public channels, while the hub answered.
+                let Some(id) = user_id.filter(|id| *id > 0) else {
+                    continue;
+                };
+                let out = if db.local_account(id).await?.0 {
+                    Some(RoomEvent::Unreachable {
+                        room: room.clone(),
+                        hub: hub.to_string(),
+                        problem: LookupProblem::LocalAccount,
+                    })
+                } else if public && db.is_restricted(id).await? {
+                    Some(RoomEvent::Restricted {
+                        room: room.clone(),
+                        server: state.config.domain.clone(),
+                    })
+                } else {
+                    None
+                };
+                if let Some(event) = out {
+                    let watch = {
+                        let mut following = follow.state.lock();
+                        if let Some(link) = following.links.get(hub) {
+                            link.send(&LinkFrame::Request {
+                                conn,
+                                request: RoomRequest::Leave { room: room.clone() },
+                            });
+                        }
+                        let watch = following
+                            .watching
+                            .get(&conn)
+                            .and_then(|w| w.get(&key))
+                            .cloned();
+                        following.drop_open(conn, &room, hub);
+                        watch
+                    };
+                    state.rooms.lock().send(conn, &event);
+                    if let Some(watch) = watch {
+                        db.unwatch(&key, &watch).await?;
+                    }
+                }
             }
         }
         RoomEvent::Removed { room, seq } => {
