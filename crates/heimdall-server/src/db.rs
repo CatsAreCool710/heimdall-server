@@ -830,6 +830,73 @@ impl Db {
             .run(&self.pool)
             .await
             .context("updating the database schema (is the server older than the database?)")?;
+        self.rekey_remote_accounts().await
+    }
+
+    /// Rewrites the addresses of other servers' accounts that the staff
+    /// keep out of public channels or out of one channel to the form
+    /// they are looked up in ([`heimdall_proto::account_key`]), where
+    /// migration 0046 noted that it is due: once, in one transaction.
+    /// The form needs the rules for account names, which SQL does not
+    /// have. Two rows that come to one account become one.
+    async fn rekey_remote_accounts(&self) -> anyhow::Result<()> {
+        const WHAT: &str = "remote_account_keys";
+        let mut tx = self.begin_write().await?;
+        let due: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM rewrites_due WHERE what = ?)")
+                .bind(WHAT)
+                .fetch_one(&mut *tx)
+                .await?;
+        if !due {
+            return Ok(());
+        }
+        let restricted: Vec<(String, i64)> =
+            sqlx::query_as("SELECT address, at FROM restricted_remote")
+                .fetch_all(&mut *tx)
+                .await?;
+        for (address, at) in restricted {
+            let key = heimdall_proto::account_key(&address);
+            if key == address {
+                continue;
+            }
+            sqlx::query("INSERT OR IGNORE INTO restricted_remote (address, at) VALUES (?, ?)")
+                .bind(&key)
+                .bind(at)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM restricted_remote WHERE address = ?")
+                .bind(&address)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let removed: Vec<(String, String, i64)> =
+            sqlx::query_as("SELECT room, address, at FROM channel_removals_remote")
+                .fetch_all(&mut *tx)
+                .await?;
+        for (room, address, at) in removed {
+            let key = heimdall_proto::account_key(&address);
+            if key == address {
+                continue;
+            }
+            sqlx::query(
+                "INSERT OR IGNORE INTO channel_removals_remote (room, address, at) VALUES (?, ?, ?)",
+            )
+            .bind(&room)
+            .bind(&key)
+            .bind(at)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("DELETE FROM channel_removals_remote WHERE room = ? AND address = ?")
+                .bind(&room)
+                .bind(&address)
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query("DELETE FROM rewrites_due WHERE what = ?")
+            .bind(WHAT)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 
