@@ -300,7 +300,8 @@ conversation the two share, each frame in a packet of its own.
   another server" with the reason, or "opening a voice link to another
   server took too long". Your server tries again after 1 second, then 2,
   up to once a minute, for as long as the WebSocket to that server is
-  open.
+  open. Each wait is that long plus a random part of up to as long
+  again.
 
 ### When QUIC is not used
 

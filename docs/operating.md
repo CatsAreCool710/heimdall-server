@@ -1340,7 +1340,10 @@ conversations your server hosts.
 - **When the hosting server cannot be reached**, your people cannot send
   in that conversation, and their apps say so. Your server tries again
   after 1 second, then 2, and so on up to every minute, for as long as
-  one of your people has the app open on that conversation. No other
+  one of your people has the app open on that conversation. Each wait
+  is that long plus a random part of up to as long again, so that
+  servers which lost a server at the same moment do not all come back
+  at the same moment. No other
   server takes over: one server orders each conversation, so its group
   cannot split.
 

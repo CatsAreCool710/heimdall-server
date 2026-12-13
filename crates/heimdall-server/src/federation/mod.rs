@@ -1225,13 +1225,18 @@ async fn read_capped(response: reqwest::Response, max: usize) -> Option<Bytes> {
 }
 
 /// The waits between tries to reach another server: `first`, then twice
-/// as long each time, at most `longest`. It never gives up.
+/// as long each time, at most `longest`, and on top of each a random
+/// part of up to as much again (backon's jitter). Servers that lost
+/// one peer at the same moment then do not all come back to it at the
+/// same moment. A wait is so at most twice `longest`. It never gives
+/// up.
 pub(crate) fn pauses(first: Duration, longest: Duration) -> impl Iterator<Item = Duration> {
     use backon::BackoffBuilder;
     backon::ExponentialBuilder::default()
         .with_min_delay(first)
         .with_max_delay(longest)
         .with_factor(2.0)
+        .with_jitter()
         .without_max_times()
         .build()
 }

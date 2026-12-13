@@ -167,11 +167,21 @@ fn a_link_is_let_only_so_many_strikes() {
 
 #[test]
 fn the_waits_between_tries_double_up_to_the_longest() {
-    let waits: Vec<u64> = super::pauses(Duration::from_secs(2), Duration::from_secs(10))
-        .take(6)
-        .map(|wait| wait.as_secs())
-        .collect();
-    assert_eq!(waits, [2, 4, 8, 10, 10, 10]);
+    // Each wait is its base and a random part of up to as much again.
+    let bases = [2, 4, 8, 10, 10, 10].map(Duration::from_secs);
+    let mut differed = false;
+    for _ in 0..20 {
+        let waits: Vec<Duration> = super::pauses(Duration::from_secs(2), Duration::from_secs(10))
+            .take(6)
+            .collect();
+        for (wait, base) in waits.iter().zip(bases) {
+            assert!(*wait >= base && *wait <= base * 2, "{wait:?} for {base:?}");
+        }
+        differed |= waits.iter().zip(bases).any(|(wait, base)| *wait != base);
+    }
+    // Twenty runs of six waits that all came out as the base are no
+    // random part at all.
+    assert!(differed);
     // It never gives up.
     assert!(
         super::pauses(Duration::from_secs(1), Duration::from_secs(60))
