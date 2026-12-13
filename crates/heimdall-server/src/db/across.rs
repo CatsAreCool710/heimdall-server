@@ -341,7 +341,8 @@ impl Db {
     }
 
     /// The highest number this server gave a delivery, or was told to
-    /// number from.
+    /// number from, for tests.
+    #[cfg(test)]
     pub async fn newest_delivery(&self) -> anyhow::Result<u64> {
         Ok(sqlx::query_scalar::<_, i64>(
             "SELECT seq FROM sqlite_sequence WHERE name = 'federation_outbox'",

@@ -24,7 +24,10 @@ pub struct Guest {
 }
 
 impl Db {
-    /// Makes member `user_id` of `room` a guest until `until`.
+    /// Makes member `user_id` of `room` a guest until `until`, for
+    /// tests: a join with a ticket writes the end of a guest pass with
+    /// the membership ([`Db::join_with_ticket`]).
+    #[cfg(test)]
     pub async fn set_guest(&self, room: &str, user_id: i64, until: i64) -> anyhow::Result<()> {
         sqlx::query("UPDATE channel_members SET guest_until = ? WHERE room = ? AND user_id = ?")
             .bind(until)
