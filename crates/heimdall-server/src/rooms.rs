@@ -4347,11 +4347,14 @@ async fn handle_inner(
                 return Ok(send(err(message)));
             }
             let key = policy.by.clone();
-            // A move that keeps the channel as it is, to a new key, is
-            // an admin's or an owner's: after a ban, or when a guest
-            // pass ended. One that makes the channel public or
-            // invite-only, or opens it to other servers, is an owner's.
-            let (least, refusal) = if opens || old_name.is_some() != name.is_some() {
+            // A move of an invite-only channel to a new key, which
+            // keeps it as it is, is an admin's or an owner's: after a
+            // ban, or when a guest pass ended. Any move with a public
+            // name in it is an owner's: one that makes the channel
+            // public or invite-only, one that opens it to other
+            // servers, and one from a public room to another, which
+            // gives the channel another name and frees the one it had.
+            let (least, refusal) = if opens || old_name.is_some() || name.is_some() {
                 (Level::Owner, "Only a channel owner can do that.")
             } else {
                 (Level::Admin, KEY_MOVE_REFUSED)

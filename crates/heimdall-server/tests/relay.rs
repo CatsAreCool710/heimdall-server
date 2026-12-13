@@ -11266,6 +11266,55 @@ async fn an_admin_moves_a_channel_to_a_new_key_after_a_guest_pass() {
     );
 }
 
+/// A public channel's room follows from its name, so a move of one to
+/// another public room gives it another name, and frees the one it
+/// had for whoever makes a channel next. That is an owner's alone: an
+/// admin's move is for a new key, which only an invite-only channel
+/// has.
+#[tokio::test]
+async fn only_an_owner_gives_a_public_channel_another_name() {
+    use heimdall_proto::moderation::Level;
+    let server = start().await;
+    let mut kim = connect(&server.url, "Kim").await;
+    let mut ana = connect(&server.url, "Ana").await;
+    let (kim_key, ana_key) = (ChannelAdmin::generate(), ChannelAdmin::generate());
+    let lobby = RoomKey::for_channel("Lobby", "example.org", heimdall_proto::Reach::Local);
+    let room = lobby.id();
+    let roster = heimdall_proto::moderation::NextRoster::first(&room).roster(vec![
+        staff(&kim_key, "kim", Level::Owner),
+        staff(&ana_key, "ana", Level::Admin),
+    ]);
+    send_room(
+        &mut kim.ws,
+        RoomRequest::ChannelCreate {
+            federated: false,
+            name: "Lobby".into(),
+            roster: Some(kim_key.0.sign_roster(&roster)),
+            rules: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::Channel { created: true, .. }
+    ));
+    kim.open(&lobby).await;
+    start_group(&mut kim, &lobby).await;
+    ana.open(&lobby).await;
+
+    let foyer = RoomKey::for_channel("Foyer", "example.org", heimdall_proto::Reach::Local);
+    let rename = |challenge: &[u8], by: &ChannelAdmin| {
+        move_request(challenge, by, &room, &foyer, Some("Foyer"), 1, 0, b"x")
+    };
+    send_room(&mut ana.ws, rename(&ana.challenge, &ana_key)).await;
+    move_refused(&mut ana.ws, "Only a channel owner can do that.").await;
+    assert_eq!(server.db.list_channels().await.unwrap(), ["Lobby"]);
+
+    send_room(&mut kim.ws, rename(&kim.challenge, &kim_key)).await;
+    wait_room(&mut kim.ws, |e| matches!(e, RoomEvent::Moved { .. })).await;
+    assert_eq!(server.db.list_channels().await.unwrap(), ["Foyer"]);
+}
+
 /// Waits for a move to be refused with words that hold `says`,
 /// whatever else the room is told meanwhile.
 async fn move_refused(ws: &mut Ws, says: &str) {
