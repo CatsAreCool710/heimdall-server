@@ -2240,6 +2240,27 @@ impl Db {
         .await?)
     }
 
+    /// Whether `room` is not there for the accounts of other servers:
+    /// one that is closed to them ([`Db::room_is_local`]), or one this
+    /// server has nothing of. Each part is looked up whatever the
+    /// others say, and none reads more than whether a row is there, so
+    /// the answer takes as long for a channel on this server only as
+    /// for a room that does not exist.
+    pub async fn hidden_from_other_servers(&self, room: &str) -> anyhow::Result<bool> {
+        let (local, moved_local, group, channel, moved): (bool, bool, bool, bool, bool) =
+            sqlx::query_as(
+                "SELECT EXISTS (SELECT 1 FROM channels WHERE room_id = ?1 AND local != 0),
+                        EXISTS (SELECT 1 FROM moved_rooms WHERE room = ?1 AND local != 0),
+                        EXISTS (SELECT 1 FROM rooms WHERE id = ?1),
+                        EXISTS (SELECT 1 FROM channels WHERE room_id = ?1),
+                        EXISTS (SELECT 1 FROM moved_rooms WHERE room = ?1)",
+            )
+            .bind(room)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(local | moved_local | !(group | channel | moved))
+    }
+
     /// The address of the channel in `room`, called `name`, as it is
     /// shown: `&General` for one that lives on this server only,
     /// `#General@example.org` for one that other servers can reach.
@@ -4880,6 +4901,56 @@ mod tests {
             .unwrap();
         let moved = try_move(&db, &at, "q2", None, &state).await;
         assert_eq!(moved, Ok(false));
+    }
+
+    /// What is not there for the accounts of other servers: a channel
+    /// on this server only, the room one moved away from, and a room
+    /// the server has nothing of.
+    #[tokio::test]
+    async fn rooms_hidden_from_other_servers() {
+        use heimdall_proto::Reach;
+        let db = Db::open_in_memory().await.unwrap();
+        let state = new_channel_state(1);
+        let room = |name: &str, reach| heimdall_proto::channel_room_id(name, "example.org", reach);
+        for (name, reach) in [
+            ("Den", Reach::Local),
+            ("Shed", Reach::Local),
+            ("Hall", Reach::Federated),
+        ] {
+            db.create_channel(name, "example.org", Some(&state), None, reach)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            db.create_room(&room(name, reach), &[1], &[1], false, None)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        db.create_room("plain", &[1], &[1], true, None)
+            .await
+            .unwrap()
+            .unwrap();
+        // Shed is made invite-only: the room it had says where it went.
+        assert_eq!(
+            try_move(&db, &room("Shed", Reach::Local), "p0", None, &state).await,
+            Ok(false)
+        );
+        for (room, hidden) in [
+            (room("Den", Reach::Local), true),
+            (room("Shed", Reach::Local), true),
+            ("p0".to_string(), true),
+            ("nothing".to_string(), true),
+            (room("Den", Reach::Federated), true),
+            (room("Hall", Reach::Federated), false),
+            ("plain".to_string(), false),
+        ] {
+            assert_eq!(
+                db.hidden_from_other_servers(&room).await.unwrap(),
+                hidden,
+                "{room}"
+            );
+        }
     }
 
     /// A name gives two rooms, one for each reach, and anyone can work

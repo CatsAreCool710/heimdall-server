@@ -2652,9 +2652,6 @@ async fn handle_inner(
                 });
                 return Ok(());
             }
-            // The id is a hash of the auth key, so a key that fits the id
-            // is the room's own, whether or not the room exists yet.
-            let stored = db.room(&room).await?;
             // Said as it is: a wrong clock is the device's to set, and
             // "no access" would send its owner looking elsewhere.
             let now = u64::try_from(history::now()).unwrap_or(0);
@@ -2666,6 +2663,26 @@ async fn handle_inner(
                 });
                 return Ok(());
             }
+            // A room that is not there for an account of another
+            // server is answered before anything of it is read: its
+            // group, its channel's rules and the wait for its lock
+            // would make the answer for a channel on this server only
+            // take longer than the one for a room that does not exist,
+            // and the room of such a channel follows from its name.
+            // The same is looked up again once the room is held.
+            if who.remote
+                && (room_id(&auth_key) != room || db.hidden_from_other_servers(&room).await?)
+            {
+                send(RoomEvent::Error {
+                    room: None,
+                    request: None,
+                    message: NO_ACCESS.into(),
+                });
+                return Ok(());
+            }
+            // The id is a hash of the auth key, so a key that fits the id
+            // is the room's own, whether or not the room exists yet.
+            let stored = db.room(&room).await?;
             let proved = if who.remote {
                 remote_proof(
                     state,
@@ -2686,7 +2703,7 @@ async fn handle_inner(
                 send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "You do not have access to that conversation.".into(),
+                    message: NO_ACCESS.into(),
                 });
                 return Ok(());
             }
@@ -2753,7 +2770,7 @@ async fn handle_inner(
                 send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "You do not have access to that conversation.".into(),
+                    message: NO_ACCESS.into(),
                 });
                 return Ok(());
             }
@@ -5105,6 +5122,10 @@ impl Signer<'_> {
             && federation.fresh_proof(signature, at)
     }
 }
+
+/// Said to whoever opens a room without its key, and to an account of
+/// another server about a room that is not there for it.
+const NO_ACCESS: &str = "You do not have access to that conversation.";
 
 /// Said when rules list as a Listener something that is no mark, or too
 /// many.
