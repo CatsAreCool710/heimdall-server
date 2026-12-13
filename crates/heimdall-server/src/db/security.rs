@@ -22,9 +22,8 @@ const OPAQUE_KEY_SETTING: &str = "opaque_server_key";
 #[derive(Debug, Clone)]
 pub struct LoginRecord {
     pub account: Account,
-    /// The OPAQUE registration record; `None` until a password is set
-    /// (accounts from before OPAQUE, until `heimdall-server user passwd`).
-    pub record: Option<Vec<u8>>,
+    /// The OPAQUE registration record.
+    pub record: Vec<u8>,
     /// Still waiting for an admin to approve it.
     pub pending: bool,
 }

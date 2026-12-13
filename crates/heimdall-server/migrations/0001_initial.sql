@@ -32,7 +32,7 @@ CREATE TABLE users (
     signup_note   TEXT NOT NULL DEFAULT '',
     -- The OPAQUE (RFC 9807) registration record. The server cannot
     -- learn the password from it.
-    opaque_record BLOB,
+    opaque_record BLOB NOT NULL,
     -- Moves on whenever the account's logins must all end: its password
     -- changes, it logs out everywhere, or it is disabled. A running
     -- connection remembers the value it logged in with, and the server

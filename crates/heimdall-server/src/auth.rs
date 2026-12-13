@@ -187,9 +187,8 @@ pub struct TotpSetup {
 impl AppState {
     /// The first step of a password login from client address `addr`:
     /// the OPAQUE answer, and the id to finish with. An account that does
-    /// not exist, or has no password set, gets a made-up answer that looks
-    /// the same; its login fails at the next step, as a wrong password
-    /// does.
+    /// not exist gets a made-up answer that looks the same; its login
+    /// fails at the next step, as a wrong password does.
     pub async fn password_login_start(
         &self,
         addr: &str,
@@ -219,7 +218,7 @@ impl AppState {
             return Err(e);
         }
         let found = self.db.login_record(&name).await?;
-        let record = found.as_ref().and_then(|f| f.record.clone());
+        let record = found.as_ref().map(|f| f.record.clone());
         // Each start lets the client try one password, whether or not it
         // finishes (it learns a wrong one without asking again): counted
         // now, and taken back if it turns out right.

@@ -237,9 +237,7 @@ enum UserCommand {
         #[arg(long)]
         password_stdin: bool,
     },
-    /// Set a new password, as `add` does. Asks for it. Accounts from
-    /// before OPAQUE logins need this once before they can log in with a
-    /// password.
+    /// Set a new password, as `add` does. Asks for it.
     Passwd {
         name: String,
         #[arg(long)]

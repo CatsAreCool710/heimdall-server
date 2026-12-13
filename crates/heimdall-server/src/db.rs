@@ -1021,7 +1021,7 @@ impl Db {
     pub async fn verify(&self, username: &str, password: &str) -> Result<Account, AuthError> {
         let key = self.opaque_key().await?;
         let found = self.login_record(username).await?;
-        let record = found.as_ref().and_then(|f| f.record.clone());
+        let record = found.as_ref().map(|f| f.record.clone());
         let (password, id) = (password.to_string(), crate::db::opaque_credential(username));
         let ok = tokio::task::spawn_blocking(move || {
             let (client, request) = heimdall_opaque::login_start(&password)?;

@@ -93,11 +93,6 @@ its OPAQUE key differs. Compare the fingerprint `config check` shows with
 the one from before. Restore the right database, or set every password
 again with `user passwd`.
 
-### An older account cannot log in with its password
-
-Accounts made before passwords were checked with OPAQUE need
-`heimdall-server user passwd NAME` once.
-
 ### Wrong passwords, and then no more tries
 
 After 10 wrong passwords for one name from one address within 15

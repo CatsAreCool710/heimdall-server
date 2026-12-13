@@ -276,7 +276,7 @@ pub async fn change_password_start(
         .login_record(name)
         .await
         .map_err(PasswordError::Internal)?;
-    let record = found.and_then(|f| f.record);
+    let record = found.map(|f| f.record);
     let credential = crate::db::opaque_credential(name);
     // Counted now, as a login is, and taken back if the password is right.
     state.throttle.login_failed(name, addr);
