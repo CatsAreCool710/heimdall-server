@@ -176,7 +176,13 @@ intends, not as a guarantee.
   account is invisible, as it does for its own accounts. Voice passes
   through it, encrypted. It does not see the IP
   addresses, the push addresses or the history requests of people on
-  other servers: those stay with their own server. Each server keeps the
+  other servers: those stay with their own server. When an account
+  joins an invite-only channel on another server with an invite link,
+  the account's own server passes the link's join ticket, and what the
+  app signed to join, to the server that hosts the channel. It sees
+  the ticket in passing, and neither keeps nor logs it. A ticket alone
+  opens nothing: the channel's key is in the link, and no server is
+  sent the link. Each server keeps the
   stored messages and voice messages for its own people, encrypted. The
   hosting server holds them, encrypted, for a server it cannot reach
   for up to 24 hours, then deletes them. Every server with people in a
