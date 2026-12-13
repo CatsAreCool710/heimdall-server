@@ -1317,8 +1317,9 @@ conversations your server hosts.
   audio frame to the hosting server and, at the same moment, to its own
   other people in the conversation. The hosting server sends one copy
   to each other server with people in the conversation, however many
-  listen there: about 24 kbit/s for each such server while someone
-  talks. No server keeps frames back: each is passed on as it arrives.
+  listen there: about 42 kbit/s of sealed sound for each such server
+  while someone talks at standard quality, and about 66 kbit/s at
+  high. No server keeps frames back: each is passed on as it arrives.
   The audio stays end-to-end encrypted, and no server can hear it.
 - **The voice link.** Audio between two servers never goes over the
   WebSocket. It goes over a QUIC connection beside it, to the UDP port
@@ -1723,11 +1724,16 @@ restarts. The ones that depend on the server's size are in
 The defaults suit a few thousand people on a small machine: 2 cores and
 2 GB of memory. What grows with a server:
 
-- **Bandwidth, mostly.** Audio is about 60 kbit/s for each person
-  listening to someone talk, with all overheads. The server sends each
-  listener their own copy, so one person talking in a channel of 500 sends
-  about 30 Mbit/s. Outgoing bandwidth is usually the first limit reached;
-  CPU and memory barely move with audio.
+- **Bandwidth, mostly.** Audio at standard quality is about 67 kbit/s
+  for each person listening to someone talk, with all overheads, and
+  about 91 kbit/s at high quality. The server sends each listener their
+  own copy, so one person talking at standard quality in a channel of
+  500 sends about 34 Mbit/s. Outgoing bandwidth is usually the first
+  limit reached; CPU and memory barely move with audio. The highest
+  voice quality (`quality` under `[talk]`, or the Owners' server
+  settings in the apps) lowers it: at `low`, a talk is about 26 kbit/s
+  for each listener with all overheads, and at `ultra-low` about
+  10 kbit/s. [Configuration](configuration.md) has the table.
 - **Memory.** Each connection costs little while it keeps up. What can
   grow is what waits to go out to slow clients, which
   `total_send_queue_mb` caps. Keep that well under the service's memory
