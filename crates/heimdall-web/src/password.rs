@@ -281,7 +281,7 @@ pub(crate) fn signup_problem(e: SignupError) -> Response {
             let field = match field {
                 Some(SignupField::Username) => Some("username"),
                 Some(SignupField::Invite) => Some("invite"),
-                _ => None,
+                None => None,
             };
             problem(StatusCode::BAD_REQUEST, &message, field)
         }

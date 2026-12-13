@@ -27,7 +27,6 @@ pub enum Signed {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignupField {
     Username,
-    Password,
     Invite,
 }
 
