@@ -38,8 +38,8 @@ use bytes::Bytes;
 use governor::clock::{Clock, DefaultClock};
 use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use heimdall_proto::federation::{
-    FederationInfo, LINK_PATH, MAX_SIGNATURE_AGE, MAX_SIGNATURE_AHEAD, PAIR_ANSWER_TAG, PAIR_PATH,
-    PairAnswer, PairRequest, PairingTicket, Ping, Pong, REVOKED_LISTED, Refusal, S2S_PATH, refusal,
+    FederationInfo, LINK_PATH, MAX_SIGNATURE_AGE, PAIR_ANSWER_TAG, PAIR_PATH, PairAnswer,
+    PairRequest, PairingTicket, Ping, Pong, REVOKED_LISTED, Refusal, S2S_PATH, refusal,
 };
 use http::StatusCode;
 use parking_lot::{Mutex, RwLock};
@@ -78,6 +78,88 @@ const WITHDRAWALS_EVERY: Duration = Duration::from_secs(300);
 /// The most nonces remembered from every server together: what a crowd
 /// of servers, each within its own limits, can make this one keep.
 const MAX_NONCES: usize = 500_000;
+
+/// The most of them that servers first seen in the last day hold
+/// together. A crowd of new servers costs one machine and one wildcard
+/// name. Without a share of their own they could fill the table, and
+/// with it full no server's request is taken.
+const MAX_NEW_NONCES: usize = MAX_NONCES / 4;
+
+/// The nonces of the requests taken, by domain, each until its
+/// signature is too old to be taken again.
+#[derive(Default)]
+struct Nonces {
+    /// When each may be forgotten, and whether a server first seen in
+    /// the last day sent it.
+    kept: HashMap<(String, String), (i64, bool)>,
+    /// How many of them servers first seen in the last day sent.
+    new: usize,
+    /// When it was last logged that there is no room.
+    said: Option<Instant>,
+}
+
+/// Why a nonce is not taken.
+#[derive(Debug, PartialEq, Eq)]
+enum NonceRefusal {
+    Replayed,
+    Full,
+}
+
+impl Nonces {
+    /// Remembers the nonce `key` of a request signed at `created` and
+    /// taken at `at`, from a server first seen in the last day if
+    /// `new`. With as many remembered as there is room for, nothing
+    /// new is taken until the oldest may be forgotten.
+    fn take(
+        &mut self,
+        key: (String, String),
+        created: i64,
+        new: bool,
+        at: i64,
+    ) -> Result<(), NonceRefusal> {
+        if self.kept.contains_key(&key) {
+            return Err(NonceRefusal::Replayed);
+        }
+        let full = |nonces: &Nonces| {
+            nonces.kept.len() >= MAX_NONCES || (new && nonces.new >= MAX_NEW_NONCES)
+        };
+        if full(self) {
+            self.forget(at);
+            if full(self) {
+                if self
+                    .said
+                    .is_none_or(|said| said.elapsed() >= Duration::from_secs(60))
+                {
+                    self.said = Some(Instant::now());
+                    tracing::warn!(
+                        kept = self.kept.len(),
+                        from_new_servers = self.new,
+                        "no room to remember another request from another server: requests are refused until the oldest are forgotten"
+                    );
+                }
+                return Err(NonceRefusal::Full);
+            }
+        }
+        // A signature is taken until it is `MAX_SIGNATURE_AGE` old
+        // ([`sign::check_age`]), and not after.
+        self.kept
+            .insert(key, (created + MAX_SIGNATURE_AGE + 1, new));
+        self.new += usize::from(new);
+        Ok(())
+    }
+
+    /// Forgets those whose signature is too old at `at` to be taken
+    /// again.
+    fn forget(&mut self, at: i64) {
+        let mut new = 0;
+        self.kept.retain(|_, (forget_at, from_new)| {
+            let keep = at < *forget_at;
+            new += usize::from(keep && *from_new);
+            keep
+        });
+        self.new = new;
+    }
+}
 
 /// The fewest accounts not seen before that a server may name on its
 /// link in an hour, however few it may have connected at once.
@@ -342,7 +424,7 @@ pub struct Federation {
     policy: RwLock<policy::Policy>,
     peers: peers::Peers,
     /// Nonces seen, by domain, and when each may be forgotten.
-    nonces: Mutex<HashMap<(String, String), i64>>,
+    nonces: Mutex<Nonces>,
     limits: Limits,
     lookups: remote::Lookups,
     /// Traffic not yet written down, by domain.
@@ -581,7 +663,7 @@ impl Federation {
         // The limit before the nonce is kept: a server over its limit
         // must not grow what this one remembers.
         self.limited(origin, self.limits.requests.check(&claim.origin, 1, new))?;
-        if let Err(reason) = self.take_nonce(&claim) {
+        if let Err(reason) = self.take_nonce(&claim, new) {
             return Err(self.refuse(origin, reason));
         }
         self.count(origin, |t| t.requests_in += 1);
@@ -690,26 +772,22 @@ impl Federation {
     /// every other way, and within its server's limits, uses it up. With
     /// as many remembered as there is room for, nothing new is taken
     /// until the oldest may be forgotten.
-    fn take_nonce(&self, claim: &sign::Claim) -> Result<(), Refused> {
-        let forget_at = claim.created + MAX_SIGNATURE_AGE + MAX_SIGNATURE_AHEAD;
-        let mut nonces = self.nonces.lock();
+    ///
+    /// The servers first seen in the last day (`new`) hold a share of
+    /// the room together, so a crowd of them cannot take it all.
+    fn take_nonce(&self, claim: &sign::Claim, new: bool) -> Result<(), Refused> {
         let key = (claim.origin.clone(), claim.nonce.clone());
-        if nonces.contains_key(&key) {
-            return Err(Refused::unsigned(refusal::REPLAYED));
-        }
-        if nonces.len() >= MAX_NONCES {
-            let at = now();
-            nonces.retain(|_, forget_at| at < *forget_at);
-            if nonces.len() >= MAX_NONCES {
-                return Err(Refused {
+        self.nonces
+            .lock()
+            .take(key, claim.created, new, now())
+            .map_err(|refusal| match refusal {
+                NonceRefusal::Replayed => Refused::unsigned(refusal::REPLAYED),
+                NonceRefusal::Full => Refused {
                     status: StatusCode::SERVICE_UNAVAILABLE,
                     reason: OVER_LIMIT,
                     retry_after: Some(60),
-                });
-            }
-        }
-        nonces.insert(key, forget_at);
-        Ok(())
+                },
+            })
     }
 
     /// The sender of an accepted request said its keys changed: fetch its
@@ -1201,7 +1279,7 @@ impl Federation {
                 Err(e) => tracing::warn!("reading federation's settings: {e:#}"),
             }
             let at = now();
-            self.nonces.lock().retain(|_, forget_at| at < *forget_at);
+            self.nonces.lock().forget(at);
             if counted.elapsed() >= COUNT_EVERY {
                 counted = Instant::now();
                 self.flush_counts().await;

@@ -3268,7 +3268,46 @@ async fn a_server_over_its_limit_leaves_no_nonces_behind() {
     }
     assert!(refused > 0, "the limit never held");
     // Only what was let in is remembered.
-    assert_eq!(net_fed.nonces.lock().len(), taken);
+    assert_eq!(net_fed.nonces.lock().kept.len(), taken);
+}
+
+/// Servers first seen in the last day hold a quarter of the room for
+/// nonces together: with that full, a server known for longer is still
+/// taken, and each nonce is kept until its signature is too old.
+#[test]
+fn new_servers_do_not_fill_the_room_for_nonces() {
+    use super::{MAX_NEW_NONCES, NonceRefusal, Nonces};
+    use heimdall_proto::federation::MAX_SIGNATURE_AGE;
+    let mut nonces = Nonces::default();
+    let key = |n: usize| (format!("s{}.example", n % 300), n.to_string());
+    for n in 0..MAX_NEW_NONCES {
+        assert_eq!(nonces.take(key(n), 1_000, true, 1_000), Ok(()));
+    }
+    assert_eq!(
+        nonces.take(key(MAX_NEW_NONCES), 1_000, true, 1_000),
+        Err(NonceRefusal::Full)
+    );
+    assert_eq!(
+        nonces.take(("old.example".into(), "a".into()), 1_000, false, 1_000),
+        Ok(())
+    );
+    assert_eq!(
+        nonces.take(("old.example".into(), "a".into()), 1_000, false, 1_000),
+        Err(NonceRefusal::Replayed)
+    );
+    // Still remembered while the signature can be taken, and no longer.
+    let last = 1_000 + MAX_SIGNATURE_AGE;
+    assert!(sign::check_age(1_000, last).is_ok());
+    assert_eq!(
+        nonces.take(key(MAX_NEW_NONCES), 1_000, true, last),
+        Err(NonceRefusal::Full)
+    );
+    assert!(sign::check_age(1_000, last + 1).is_err());
+    assert_eq!(
+        nonces.take(key(MAX_NEW_NONCES), last + 1, true, last + 1),
+        Ok(())
+    );
+    assert_eq!((nonces.kept.len(), nonces.new), (1, 1));
 }
 
 /// Opens `room` at ORG for the account `account` of NET, as connection
