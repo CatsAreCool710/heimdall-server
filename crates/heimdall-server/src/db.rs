@@ -3808,6 +3808,26 @@ mod tests {
         assert_eq!(db.directory("kim").await.unwrap(), None);
     }
 
+    /// Every way of making an account goes through `check_username`,
+    /// which refuses a wide or small form of a sign that addresses keep
+    /// for themselves: stored, it would be the sign.
+    #[test]
+    fn no_account_is_named_like_an_address_on_another_server() {
+        for name in [
+            "kim@example.net",
+            "kim\u{ff20}example.net",
+            "kim\u{fe6b}example.net",
+            "\u{ff03}General",
+            "\u{ff06}General",
+        ] {
+            assert!(
+                matches!(check_username(name), Err(AuthError::Invalid(_))),
+                "{name:?}"
+            );
+        }
+        assert_eq!(check_username(" Kim ").ok().as_deref(), Some("Kim"));
+    }
+
     #[tokio::test]
     async fn signups_wait_for_approval() {
         let db = Db::open_in_memory().await.unwrap();
