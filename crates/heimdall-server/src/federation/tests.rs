@@ -1494,6 +1494,14 @@ async fn reports_from_another_server_are_checked_before_they_are_kept() {
             },
             "the reporter is not an account of yours",
         ),
+        // A name holds no `@`.
+        (
+            ForwardedReport {
+                from: Some(format!("sam@{NET}@{ORG}")),
+                ..report(person(&sam))
+            },
+            "the reporter is not an account of yours",
+        ),
         (
             ForwardedReport {
                 channel: Some(format!("#General@{COM}")),

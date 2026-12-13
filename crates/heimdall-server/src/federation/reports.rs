@@ -301,12 +301,8 @@ pub(crate) async fn report(
         ));
     }
     // A server speaks only for its own accounts and its own channels.
-    let of_sender = |address: &str| {
-        let (name, domain) = split_address(address);
-        !name.is_empty()
-            && address.len() <= MAX_ADDRESS
-            && domain.is_some_and(|d| d.eq_ignore_ascii_case(&signed.origin))
-    };
+    let of_sender =
+        |address: &str| heimdall_proto::account_of_server(address, &signed.origin).is_some();
     if report.from.as_deref().is_some_and(|from| !of_sender(from)) {
         return Err(bad_request("the reporter is not an account of yours"));
     }
