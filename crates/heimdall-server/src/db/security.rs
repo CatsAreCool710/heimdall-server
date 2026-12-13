@@ -234,15 +234,6 @@ impl Db {
         }))
     }
 
-    /// Notes that an account logged in.
-    pub async fn record_login(&self, user_id: i64) -> anyhow::Result<()> {
-        sqlx::query("UPDATE users SET last_login_at = unixepoch() WHERE id = ?")
-            .bind(user_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
     // --- second factors ---------------------------------------------------
 
     /// What an account has turned on.

@@ -277,7 +277,6 @@ impl AppState {
         }
         let status = self.db.security_status(found.account.id).await?;
         if !status.second_factor() {
-            self.db.record_login(found.account.id).await?;
             return Ok(LoginStep::Done(found.account));
         }
         let id = self.auth.put(Step::Code {
@@ -313,13 +312,7 @@ impl AppState {
             Err(e) => return Err(CodeError::Failed(AuthError::Internal(e))),
         }
         match self.check_code(&account, code).await {
-            Ok(true) => {
-                self.db
-                    .record_login(account.id)
-                    .await
-                    .map_err(|e| CodeError::Failed(e.into()))?;
-                Ok(account)
-            }
+            Ok(true) => Ok(account),
             Ok(false) => {
                 self.throttle.login_failed(&account.username, addr);
                 tracing::warn!(

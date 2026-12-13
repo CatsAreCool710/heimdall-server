@@ -558,9 +558,6 @@ pub(crate) async fn app_login_continue(
                 Ok(_) => return start_over(&form.next),
                 Err(e) => return internal(e),
             };
-            if let Err(e) = state.db().record_login(account.id).await {
-                return internal(e);
-            }
             logged_in(
                 &state,
                 &addr,

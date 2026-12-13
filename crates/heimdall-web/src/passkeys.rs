@@ -369,9 +369,6 @@ pub(crate) async fn login_finish(
         Ok(token) => token,
         Err(e) => return server_error(format!("{e:#}")),
     };
-    if let Err(e) = state.db().record_login(account.id).await {
-        return server_error(format!("{e:#}"));
-    }
     tracing::info!(
         user = heimdall_server::who!(&account.username),
         addr = state.config().log_addr(&addr, false),

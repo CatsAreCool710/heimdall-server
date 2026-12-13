@@ -21,7 +21,6 @@ CREATE TABLE users (
     -- no name whose skeleton an account has. Made in the program.
     skeleton      TEXT,
     created_at    INTEGER NOT NULL DEFAULT (unixepoch()),
-    last_login_at INTEGER,
     disabled      INTEGER NOT NULL DEFAULT 0,
     -- The account's role is Owner if `owner`, else Admin if `admin`,
     -- else Moderator if `moderator`.
