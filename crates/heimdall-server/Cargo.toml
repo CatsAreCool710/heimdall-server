@@ -60,6 +60,18 @@ bytes = "1"
 parking_lot = "0.12.5"
 scopeguard = "1.2.0"
 socket2 = "0.6.5"
+# HTTP Message Signatures (RFC 9421) between servers. Kept, and kept at
+# one version. It is the one crate on crates.io that signs and checks
+# RFC 9421 over `http` and hyper types with Ed25519 under a license
+# cargo-deny lets in, and it is looked after: 0.0.27 is its newest
+# release, the fifth in a year. The others are for the older draft the
+# RFC replaced, one of them under AGPL and one without a release in
+# over a year, or for one profile of the RFC, signed requests from
+# bots. Cargo takes each 0.0.x as a breaking release, so `=` asks for
+# nothing a bare "0.0.27" would not: it says that a newer one is read
+# and tested before it is taken. All use of it is in federation/sign.rs
+# and federation/keys.rs, behind this server's own types, so another
+# crate could take its place there.
 httpsig-hyper = "=0.0.27"
 httpsig = "=0.0.27"
 http = "1"
