@@ -23,7 +23,7 @@ root=$stage/$name
 mkdir -p "$root/scripts" "$root/packaging"
 install -m 755 "$target/release/heimdall-server" "$root/"
 install -m 755 scripts/install.sh "$root/scripts/"
-cp -r packaging/systemd packaging/nginx.conf packaging/certbot-deploy-hook.sh "$root/packaging/"
+cp -R packaging/systemd packaging/nginx.conf packaging/certbot-deploy-hook.sh "$root/packaging/"
 cp README.md CHANGELOG.md LICENSE "$root/"
 
 mkdir -p dist
