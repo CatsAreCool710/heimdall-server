@@ -3388,6 +3388,50 @@ mod tests {
         db.close().await;
     }
 
+    /// The number of a deleted account, login or note is never given
+    /// out again. A connection that outlives its account for a moment
+    /// is known by those numbers, and must not become the next
+    /// account's; a late acknowledgement of a note must not delete a
+    /// newer one.
+    #[tokio::test]
+    async fn the_number_of_what_was_deleted_is_not_given_out_again() {
+        let db = Db::open_in_memory().await.unwrap();
+        let kim = db.create_user("Kim", "kim password").await.unwrap();
+        let sam = db.create_user("Sam", "sam password").await.unwrap();
+        let sams = db
+            .issue_token(sam.id, TokenKind::Device, "Phone")
+            .await
+            .unwrap();
+        let sams = db
+            .use_token(&sams, TokenKind::Device)
+            .await
+            .unwrap()
+            .unwrap()
+            .token_id;
+        assert!(db.delete_user("Sam").await.unwrap());
+        // The newest account went, and the newest login with it.
+        let bo = db.create_user("Bo", "bo password").await.unwrap();
+        assert_ne!(bo.id, sam.id);
+        let bos = db
+            .issue_token(bo.id, TokenKind::Device, "Phone")
+            .await
+            .unwrap();
+        let bos = db
+            .use_token(&bos, TokenKind::Device)
+            .await
+            .unwrap()
+            .unwrap()
+            .token_id;
+        assert_ne!(bos, sams);
+        // The same for a note that was taken out of the inbox.
+        let first = db.deliver_to(kim.id, b"one", None).await.unwrap().unwrap();
+        db.ack_inbox(kim.id, first.id).await.unwrap();
+        let second = db.deliver_to(kim.id, b"two", None).await.unwrap().unwrap();
+        assert_ne!(second.id, first.id);
+        db.ack_inbox(kim.id, first.id).await.unwrap();
+        assert_eq!(db.inbox(kim.id).await.unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn a_database_from_a_newer_server_is_refused() {
         let dir = tempfile::tempdir().unwrap();

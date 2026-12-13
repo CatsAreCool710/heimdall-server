@@ -2,11 +2,15 @@
 -- one with `sqlx migrate add NAME` (see CONTRIBUTING.md).
 --
 -- Times are Unix seconds. What is sealed, the server cannot open.
+--
+-- AUTOINCREMENT is on the ids that something outside the database
+-- remembers: a number that was deleted is then never given out again.
 
 -- Accounts ------------------------------------------------------------
 
 CREATE TABLE users (
-    id            INTEGER PRIMARY KEY,
+    -- Running connections know their account by this number.
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
     username      TEXT NOT NULL UNIQUE COLLATE NOCASE,
     -- The name as account names are compared (PRECIS, RFC 8265: lower
     -- case, normalized), so two spellings of one name are one account
@@ -124,7 +128,8 @@ CREATE TABLE oauth_codes (
 
 -- What keeps an app or a browser logged in. Only hashes are kept.
 CREATE TABLE tokens (
-    id           INTEGER PRIMARY KEY,
+    -- Running connections know their login by this number.
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
     hash         BLOB NOT NULL UNIQUE,
     user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     kind         TEXT NOT NULL,
@@ -175,7 +180,8 @@ CREATE TABLE recovery (
 
 -- Sealed notes left for an account. Who left them is not known.
 CREATE TABLE inbox (
-    id         INTEGER PRIMARY KEY,
+    -- A device says that it has a note by this number.
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     data       BLOB NOT NULL,
     created_at INTEGER NOT NULL DEFAULT (unixepoch()),
