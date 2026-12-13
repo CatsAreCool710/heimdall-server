@@ -1677,12 +1677,13 @@ async fn handle_inner(
                 admin::broadcast_state(state).await;
             }
             Ok(admin::Answer::State) => {
-                let role = db
-                    .account_by_id(user_id)
-                    .await?
+                let account = db.account_by_id(user_id).await?;
+                let role = account
+                    .as_ref()
                     .and_then(|a| a.role)
                     .unwrap_or(heimdall_proto::ServerRole::Moderator);
-                send(admin::admin_state(state, role).await?)
+                let name = account.map(|a| a.username).unwrap_or_default();
+                send(admin::admin_state(state, role, &name).await?)
             }
             Ok(admin::Answer::Channels(channels)) => {
                 send(ServerMessage::ServerChannels { channels })
@@ -2379,7 +2380,7 @@ async fn login(
         _ => None,
     };
     if let Some(role) = account.role {
-        match admin::admin_state(state, role).await {
+        match admin::admin_state(state, role, &account.username).await {
             Ok(msg) => {
                 let waiting = matches!(&msg, ServerMessage::AdminState { pending, .. } if !pending.is_empty());
                 let mut hub = state.hub.lock();

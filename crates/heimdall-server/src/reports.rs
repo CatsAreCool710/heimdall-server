@@ -40,6 +40,54 @@ pub mod did {
 
 const NO_VALID_ID: &str = "That report has no valid id.";
 
+/// What a member of the staff is told who tries to resolve, delete or
+/// pass on a report about their own account.
+pub const ABOUT_YOU: &str =
+    "That report is about your own account. Someone else on the staff handles it.";
+
+/// The name of the account of this server, `domain`, that a report
+/// about a person names, if the person is on this server.
+fn local_person<'a>(about: &'a ReportAbout, domain: &str) -> Option<&'a str> {
+    let (name, at) = split_address(about.person()?);
+    at.is_none_or(|d| d.eq_ignore_ascii_case(domain))
+        .then_some(name)
+}
+
+/// Whether a report about `about` is about the account named `name`
+/// on this server, `domain`. Such a report is not shown to that
+/// account, whatever its place on the staff: it names its reporter.
+pub fn is_about(about: &ReportAbout, name: &str, domain: &str) -> bool {
+    local_person(about, domain)
+        .is_some_and(|person| heimdall_proto::user_key(person) == heimdall_proto::user_key(name))
+}
+
+/// Whether staff member `actor` may resolve, delete or pass on a
+/// report about `about`, and why not otherwise. Nobody handles a
+/// report about themselves. A report about one of the staff is for
+/// the staff above them, as acting on their account is
+/// ([`crate::actions::below`]); one about an Owner is for the other
+/// Owners, and for the operator on the command line.
+pub async fn may_handle(
+    db: &crate::Db,
+    actor: &crate::db::Account,
+    about: &ReportAbout,
+    domain: &str,
+) -> anyhow::Result<Result<(), String>> {
+    let Some(name) = local_person(about, domain) else {
+        return Ok(Ok(()));
+    };
+    if is_about(about, &actor.username, domain) {
+        return Ok(Err(ABOUT_YOU.into()));
+    }
+    let Some(account) = db.find_user(name).await? else {
+        return Ok(Ok(()));
+    };
+    if account.role.is_none() || actor.role == Some(ServerRole::Owner) {
+        return Ok(Ok(()));
+    }
+    Ok(crate::actions::below(actor, &account))
+}
+
 /// Whether `address` is a full address, `name@domain`.
 pub(crate) fn full_address(address: &str) -> bool {
     let (name, domain) = split_address(address);

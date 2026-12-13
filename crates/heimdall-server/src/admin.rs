@@ -79,6 +79,22 @@ pub(crate) async fn apply(
     result
 }
 
+/// Refuses staff member `actor` a report that is not theirs to resolve,
+/// delete or pass on ([`crate::reports::may_handle`]). A report that
+/// does not exist is left to the caller to say.
+async fn may_handle(state: &AppState, actor: &Account, id: &str) -> Result<(), String> {
+    let failed = |e: anyhow::Error| {
+        tracing::error!("admin request: {e:#}");
+        "server error".to_string()
+    };
+    let Some(kept) = state.db.report(id).await.map_err(failed)? else {
+        return Ok(());
+    };
+    crate::reports::may_handle(&state.db, actor, &kept.report.about, &state.config.domain)
+        .await
+        .map_err(failed)?
+}
+
 async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result<Answer, String> {
     let db = &state.db;
     let internal = |e: anyhow::Error| {
@@ -167,6 +183,7 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
             format!("A channel named {} can be created again.", name.trim())
         }
         AdminRequest::ResolveReport { id, outcome } => {
+            may_handle(state, actor, &id).await?;
             let by = format!("{}@{}", actor.username, state.config.domain);
             crate::reports::resolve(state, &by, &id, outcome)
                 .await
@@ -176,6 +193,7 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
             let Some(kept) = db.report(&id).await.map_err(internal)? else {
                 return Err(format!("There is no report {id}."));
             };
+            may_handle(state, actor, &id).await?;
             db.delete_report(&id).await.map_err(internal)?;
             let by = format!("{}@{}", actor.username, state.config.domain);
             db.audit(
@@ -195,6 +213,7 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
                     "Federation is off on this server, so a report cannot be passed on.".into(),
                 );
             };
+            may_handle(state, actor, &id).await?;
             let by = format!("{}@{}", actor.username, state.config.domain);
             federation
                 .forward_report(&id, &by)
@@ -449,17 +468,25 @@ pub fn describe(mode: SignupMode) -> &'static str {
 
 /// The state staff with `role` see: moderators get the settings, reports
 /// and blocked names, admins and owners the accounts, sign-ups and bot
-/// requests too.
+/// requests too. `viewer` is the name of the account it is for, which
+/// is not sent the reports about itself: a report names its reporter.
+/// An empty name leaves none out.
 pub(crate) async fn admin_state(
     state: &AppState,
     role: ServerRole,
+    viewer: &str,
 ) -> anyhow::Result<ServerMessage> {
     let (settings, open, blocked_names) = tokio::try_join!(
         state.reload_settings(),
         state.db.reports(false),
         state.db.blocked_names()
     )?;
-    let (reports, more_reports) = that_fit(open.into_iter().map(|kept| kept.report));
+    let domain = &state.config.domain;
+    let (reports, more_reports) = that_fit(
+        open.into_iter()
+            .map(|kept| kept.report)
+            .filter(|report| !crate::reports::is_about(&report.about, viewer, domain)),
+    );
     let (pending, accounts, bots) = if role >= ServerRole::Admin {
         tokio::try_join!(
             state.db.pending_signups(),
@@ -521,7 +548,7 @@ pub(crate) async fn broadcast_state(state: &AppState) {
         } else {
             ServerRole::Moderator
         };
-        match admin_state(state, role).await {
+        match admin_state(state, role, "").await {
             Ok(msg) => made.push((full, msg)),
             Err(e) => {
                 tracing::error!("admin state: {e:#}");
@@ -531,10 +558,33 @@ pub(crate) async fn broadcast_state(state: &AppState) {
     }
     let mut hub = state.hub.lock();
     for (conn, role) in conns {
-        if let Some((_, msg)) = made.iter().find(|(f, _)| *f == (role >= ServerRole::Admin)) {
-            hub.send(conn, msg);
-        }
+        let Some((_, msg)) = made.iter().find(|(f, _)| *f == (role >= ServerRole::Admin)) else {
+            continue;
+        };
+        // Whoever a report is about is not sent it.
+        let own = hub
+            .name_of(conn)
+            .and_then(|name| without_own(msg, &name, &state.config.domain));
+        hub.send(conn, own.as_ref().unwrap_or(msg));
     }
+}
+
+/// `state` without the reports about the account named `name`, if it
+/// holds any.
+fn without_own(state: &ServerMessage, name: &str, domain: &str) -> Option<ServerMessage> {
+    let about_them =
+        |report: &heimdall_proto::Report| crate::reports::is_about(&report.about, name, domain);
+    let ServerMessage::AdminState { reports, .. } = state else {
+        return None;
+    };
+    if !reports.iter().any(about_them) {
+        return None;
+    }
+    let mut own = state.clone();
+    if let ServerMessage::AdminState { reports, .. } = &mut own {
+        reports.retain(|report| !about_them(report));
+    }
+    Some(own)
 }
 
 /// Tells online staff with at least role `least` something.

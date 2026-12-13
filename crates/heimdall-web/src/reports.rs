@@ -90,11 +90,22 @@ pub(crate) async fn list(
     list_view(&state, &s, query.all.is_some(), Flash::None).await
 }
 
+/// Whether the report is about the logged-in staff member's own
+/// account. Such a report is not shown to them: it names its reporter.
+fn about_viewer(state: &AppState, s: &TokenUse, kept: &KeptReport) -> bool {
+    heimdall_server::reports::is_about(
+        &kept.report.about,
+        &s.account.username,
+        &state.config().domain,
+    )
+}
+
 async fn list_view(state: &AppState, s: &TokenUse, all: bool, f: Flash) -> Response {
-    let reports = match state.db().reports(all).await {
+    let mut reports = match state.db().reports(all).await {
         Ok(reports) => reports,
         Err(e) => return internal(e),
     };
+    reports.retain(|kept| !about_viewer(state, s, kept));
     let domain = &state.config().domain;
     let open = reports
         .iter()
@@ -166,8 +177,8 @@ async fn show_view(state: &AppState, s: &TokenUse, id: &str, f: Flash, opened: b
     }
     let db = state.db();
     let kept = match db.report(id).await {
-        Ok(Some(kept)) => kept,
-        Ok(None) => return no_report(),
+        Ok(Some(kept)) if !about_viewer(state, s, &kept) => kept,
+        Ok(_) => return no_report(),
         Err(e) => return internal(e),
     };
     let domain = state.config().domain.clone();
@@ -504,8 +515,8 @@ pub(crate) async fn act(
         return no_report();
     }
     let kept: KeptReport = match state.db().report(&id).await {
-        Ok(Some(kept)) => kept,
-        Ok(None) => return no_report(),
+        Ok(Some(kept)) if !about_viewer(&state, &s, &kept) => kept,
+        Ok(_) => return no_report(),
         Err(e) => return internal(e),
     };
     let id = kept.report.id.clone();
@@ -570,8 +581,8 @@ pub(crate) async fn recording(
         return no_report();
     }
     let kept = match state.db().report_with_audio(&id).await {
-        Ok(Some(kept)) => kept,
-        Ok(None) => return no_report(),
+        Ok(Some(kept)) if !about_viewer(&state, &s, &kept) => kept,
+        Ok(_) => return no_report(),
         Err(e) => return internal(e),
     };
     let audio = item

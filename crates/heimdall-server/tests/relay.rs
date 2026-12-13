@@ -6835,6 +6835,118 @@ impl std::io::Write for LogBuf {
     }
 }
 
+/// A report about one of the staff is not shown to them, and is not
+/// theirs to resolve or delete. It is for the staff above them, and one
+/// about an Owner for another Owner.
+#[tokio::test]
+async fn a_report_about_one_of_the_staff_is_for_the_staff_above_them() {
+    use heimdall_proto::ReportOutcome;
+    let server = start().await;
+    for name in ["Bo", "Cy", "Dee", "Eve"] {
+        server.db.create_user(name, PASSWORD).await.unwrap();
+    }
+    server.db.set_owner("Kim", true).await.unwrap();
+    server.db.set_owner("Eve", true).await.unwrap();
+    server.db.set_admin("Ana", true).await.unwrap();
+    server.db.set_moderator("Sam", true).await.unwrap();
+    let mut kim = login(&server.url, "Kim").await;
+    let mut eve = login(&server.url, "Eve").await;
+    let mut ana = login(&server.url, "Ana").await;
+    let mut sam = login(&server.url, "Sam").await;
+    // Three people report the Moderator, the Admin and an Owner.
+    for (reporter, about) in [("Bo", "sam"), ("Cy", "Ana"), ("Dee", "kim")] {
+        let mut ws = login(&server.url, reporter).await;
+        send(
+            &mut ws,
+            ClientMessage::Report {
+                report: heimdall_proto::NewReport {
+                    id: uuid::Uuid::now_v7().as_hyphenated().to_string(),
+                    about: heimdall_proto::ReportAbout::Person {
+                        address: format!("{about}@example.org"),
+                    },
+                    category: heimdall_proto::ReportCategory::Harassment,
+                    note: "rude".into(),
+                    items: Vec::new(),
+                    room: None,
+                    hub: None,
+                    forward: false,
+                    forward_with_name: false,
+                    forward_note: false,
+                },
+            },
+        )
+        .await;
+        wait_for(&mut ws, |m| {
+            matches!(m, ServerMessage::ReportSent { .. }).then_some(())
+        })
+        .await;
+    }
+    let kept = server.db.reports(false).await.unwrap();
+    let id_of = |about: &str| {
+        kept.iter()
+            .find(|k| k.report.about.name().eq_ignore_ascii_case(about))
+            .map(|k| k.report.id.clone())
+            .unwrap()
+    };
+    let (about_sam, about_ana, about_kim) = (
+        id_of("sam@example.org"),
+        id_of("ana@example.org"),
+        id_of("kim@example.org"),
+    );
+    // Each of the staff is sent the reports about the others, and never
+    // the one about themselves, which names who reported them.
+    async fn sees(ws: &mut Ws, ids: &[&String]) {
+        wait_for(ws, |m| match m {
+            ServerMessage::AdminState { reports, .. } => {
+                let mut got: Vec<&String> = reports.iter().map(|r| &r.id).collect();
+                let mut want = ids.to_vec();
+                got.sort();
+                want.sort();
+                (got == want).then_some(())
+            }
+            _ => None,
+        })
+        .await;
+    }
+    sees(&mut sam, &[&about_ana, &about_kim]).await;
+    sees(&mut ana, &[&about_sam, &about_kim]).await;
+    sees(&mut kim, &[&about_sam, &about_ana]).await;
+    sees(&mut eve, &[&about_sam, &about_ana, &about_kim]).await;
+    // Asking for the state anew leaves it out too.
+    send(&mut sam, ClientMessage::Admin(AdminRequest::State)).await;
+    sees(&mut sam, &[&about_ana, &about_kim]).await;
+
+    // Nobody resolves or deletes the report about themselves, though
+    // they know its id.
+    let resolve = |id: &String| AdminRequest::ResolveReport {
+        id: id.clone(),
+        outcome: ReportOutcome::False,
+    };
+    let delete = |id: &String| AdminRequest::DeleteReport { id: id.clone() };
+    let own = "That report is about your own account. Someone else on the staff handles it.";
+    admin_says_no(&mut sam, resolve(&about_sam), own).await;
+    admin_says_no(&mut sam, delete(&about_sam), own).await;
+    admin_says_no(&mut ana, delete(&about_ana), own).await;
+    admin_says_no(&mut kim, resolve(&about_kim), own).await;
+    // Nor one about the staff at their level or above.
+    let above = "is one of the server's staff at your level or above";
+    admin_says_no(&mut sam, delete(&about_ana), above).await;
+    admin_says_no(&mut sam, resolve(&about_kim), above).await;
+    admin_says_no(&mut ana, resolve(&about_kim), above).await;
+    assert_eq!(server.db.reports(false).await.unwrap().len(), 3);
+
+    // The Admin resolves the report about the Moderator, an Owner the
+    // one about the Admin, and the other Owner deletes the one about
+    // the first.
+    send(&mut ana, ClientMessage::Admin(resolve(&about_sam))).await;
+    sees(&mut ana, &[&about_kim]).await;
+    send(&mut kim, ClientMessage::Admin(resolve(&about_ana))).await;
+    sees(&mut kim, &[]).await;
+    send(&mut eve, ClientMessage::Admin(delete(&about_kim))).await;
+    sees(&mut eve, &[]).await;
+    assert!(server.db.reports(false).await.unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn reports_reach_moderators_and_stay_out_of_logs() {
     let logs = LogBuf::default();

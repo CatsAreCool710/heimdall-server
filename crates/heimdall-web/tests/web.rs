@@ -932,6 +932,78 @@ async fn a_suspended_staff_member_has_no_web_session() {
     assert_eq!(status, StatusCode::OK);
 }
 
+/// A report about a member of the staff is not on the pages they see,
+/// and they cannot act on it from there. Another member of the staff
+/// above them sees it and handles it.
+#[tokio::test]
+async fn a_report_about_a_staff_member_is_not_on_their_pages() {
+    let site = start().await;
+    site.db.create_user("Mod", PASSWORD).await.unwrap();
+    site.db.set_moderator("Mod", true).await.unwrap();
+    let id = report_about(
+        &site,
+        "019b0f5e-7c3a-7abc-8def-0123456789ac",
+        "MOD@example.org",
+        "",
+    )
+    .await;
+    let one = format!("/admin/reports/{id}");
+    let moderator = site.log_in("Mod").await;
+    let root = site.log_in("Root").await;
+    // The list has no report for the Moderator, and the report's own
+    // page and its recordings are answered as for a report that does
+    // not exist.
+    let (status, page) = site.get("/admin/reports", Some(&moderator)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("0 open reports"), "{page}");
+    assert!(!page.contains(&id), "{page}");
+    for path in [one.clone(), format!("{one}/recording/1")] {
+        let (status, page) = site.get(&path, Some(&moderator)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        assert!(page.contains("No such report"), "{page}");
+    }
+    for form in [
+        vec![("action", "resolve"), ("outcome", "false")],
+        vec![("action", "delete"), ("sure", "yes")],
+    ] {
+        let mut all = vec![("csrf", moderator.csrf.as_str())];
+        all.extend(form);
+        let res = site.post(&one, Some(&moderator), &all).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+    let kept = site.db.report(&id).await.unwrap().unwrap();
+    assert_eq!(kept.report.state, heimdall_proto::ReportState::Open);
+    // Nothing of it is written to the record in the Moderator's name.
+    assert!(
+        site.db
+            .audit_list(0)
+            .await
+            .unwrap()
+            .iter()
+            .all(|e| e.admin != "Mod@example.org")
+    );
+
+    // An Owner sees it and resolves it.
+    let (_, page) = site.get("/admin/reports", Some(&root)).await;
+    assert!(page.contains("1 open report"), "{page}");
+    let (status, _) = site.get(&one, Some(&root)).await;
+    assert_eq!(status, StatusCode::OK);
+    let res = site
+        .post(
+            &one,
+            Some(&root),
+            &[
+                ("csrf", root.csrf.as_str()),
+                ("action", "resolve"),
+                ("outcome", "false"),
+            ],
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let kept = site.db.report(&id).await.unwrap().unwrap();
+    assert_eq!(kept.report.state, heimdall_proto::ReportState::Resolved);
+}
+
 #[tokio::test]
 async fn staff_act_on_a_report_and_an_account_from_the_web_pages() {
     let site = start().await;

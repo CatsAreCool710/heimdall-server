@@ -655,6 +655,11 @@ impl Hub {
 
     /// Connections of staff who are online with at least role `least`,
     /// and the role of each.
+    /// The name of the account a connection is logged in to.
+    pub fn name_of(&self, conn: ConnId) -> Option<String> {
+        self.users.get(&conn).map(|u| u.name.clone())
+    }
+
     pub fn staff_conns(&self, least: ServerRole) -> Vec<(ConnId, ServerRole)> {
         self.users
             .iter()

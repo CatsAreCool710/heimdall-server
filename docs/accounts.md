@@ -362,6 +362,27 @@ recording there. See [the pages](web-pages-and-oauth.md#the-pages).
 A deleted account's report says "a deleted account" in place of the
 reporter.
 
+#### Reports about the staff
+
+A report names its reporter, so a member of the staff is never shown a
+report about their own account. It is not in the list in their apps or
+on their `/admin/reports` page, and the report's own page and its
+recordings are answered "No such report" for them. The command line
+shows every report.
+
+- Nobody resolves, deletes or passes on a report about their own
+  account. The apps say "That report is about your own account. Someone
+  else on the staff handles it."
+- A report about one of the staff is for the staff above them: an Admin
+  or Owner handles a report about a Moderator, and an Owner handles one
+  about an Admin. Staff at the same level or below see the report and
+  are refused with "Sam is one of the server's staff at your level or
+  above. Ask an owner."
+- A report about an Owner is for the other Owners. On a server with one
+  Owner, the operator handles it from the command line.
+- Warning, suspending or restricting the reported account from a report
+  follows the same order, as it does without a report.
+
 #### Resolving, withdrawing and deleting
 
 - `heimdall-server report resolve ID OUTCOME` says what came of a
