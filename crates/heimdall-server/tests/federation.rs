@@ -1519,18 +1519,18 @@ async fn a_server_holds_its_own_people_to_what_a_rooms_server_allows() {
                 _ => None,
             })
             .await;
-        assert_eq!(limits, (VoiceQuality::VeryLow, PacketLength::Short));
+        assert_eq!(limits, (VoiceQuality::VeryLow, PacketLength::Ms10));
     }
 
     // Sam, on the second server, sends two seconds of high quality at
-    // once: 100 packets of 164 bytes. Very low may send 26 of them.
-    let most = VoiceQuality::VeryLow.most_bytes_a_second(PacketLength::Short) as usize * 2 / 164;
-    assert_eq!(most, 26);
+    // once: 100 packets of 165 bytes. Very low may send 20 of them.
+    let most = VoiceQuality::VeryLow.most_sound_a_second() as usize * 2 / 120;
+    assert_eq!(most, 20);
     let sound = async |person: &mut Person| {
         for seq in 0..100 {
             let frame = AudioUp {
                 seq,
-                payload: vec![7; 164],
+                payload: vec![7; 165],
             };
             person
                 .ws
@@ -2127,7 +2127,7 @@ async fn a_hub_that_is_not_what_it_should_be_is_not_believed() {
             others: vec![2],
             talk_limit: 60,
             quality: heimdall_proto::moderation::VoiceQuality::High,
-            packet_ms: heimdall_proto::moderation::PacketLength::Short,
+            packet_ms: heimdall_proto::moderation::PacketLength::Ms10,
             channel: None,
             retention: heimdall_proto::Retention::ANY,
             last: 0,
@@ -2460,7 +2460,7 @@ async fn opens_at_the_hub(
                 others: Vec::new(),
                 talk_limit: 60,
                 quality: heimdall_proto::moderation::VoiceQuality::High,
-                packet_ms: heimdall_proto::moderation::PacketLength::Short,
+                packet_ms: heimdall_proto::moderation::PacketLength::Ms10,
                 channel: None,
                 retention: heimdall_proto::Retention::ANY,
                 last: 0,
@@ -3369,7 +3369,7 @@ async fn a_follower_keeps_its_own_people_to_a_channels_bans() {
             others: Vec::new(),
             talk_limit: 60,
             quality: heimdall_proto::moderation::VoiceQuality::High,
-            packet_ms: heimdall_proto::moderation::PacketLength::Short,
+            packet_ms: heimdall_proto::moderation::PacketLength::Ms10,
             channel: Some(channel),
             retention: heimdall_proto::Retention::ANY,
             last: 0,
@@ -5123,7 +5123,7 @@ async fn a_hub_does_not_speak_for_another_servers_staff() {
             others: Vec::new(),
             talk_limit: 60,
             quality: heimdall_proto::moderation::VoiceQuality::High,
-            packet_ms: heimdall_proto::moderation::PacketLength::Short,
+            packet_ms: heimdall_proto::moderation::PacketLength::Ms10,
             channel: Some(channel),
             retention: heimdall_proto::Retention::ANY,
             last: 0,

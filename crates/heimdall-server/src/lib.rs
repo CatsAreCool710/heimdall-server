@@ -138,7 +138,7 @@ pub struct Config {
     pub max_talk: Duration,
     /// The highest voice quality in the conversations this server hosts.
     pub voice_quality: heimdall_proto::moderation::VoiceQuality,
-    /// The shortest packets of standard and high quality voice in the
+    /// The shortest packets of voice in the
     /// conversations this server hosts.
     pub voice_packet_ms: heimdall_proto::moderation::PacketLength,
     /// Where clients connect, as published in the discovery document, for
@@ -219,7 +219,7 @@ impl Default for Config {
             domain: "localhost".into(),
             max_talk: Duration::from_secs(heimdall_proto::DEFAULT_TALK_SECONDS),
             voice_quality: heimdall_proto::moderation::VoiceQuality::High,
-            voice_packet_ms: heimdall_proto::moderation::PacketLength::Short,
+            voice_packet_ms: heimdall_proto::moderation::PacketLength::Ms10,
             websocket_url: None,
             push_enabled: true,
             push_contact: None,

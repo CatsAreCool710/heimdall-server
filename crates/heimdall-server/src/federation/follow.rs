@@ -64,7 +64,7 @@ const SPARE_STREAMS: usize = 16;
 
 /// What a talk may send in a room whose hub has not said what it
 /// allows: the most there is.
-const ANY_VOICE: (VoiceQuality, PacketLength) = (VoiceQuality::High, PacketLength::Short);
+const ANY_VOICE: (VoiceQuality, PacketLength) = (VoiceQuality::High, PacketLength::Ms10);
 
 /// The least time between two pushes about talk in one room another
 /// server hosts.

@@ -314,11 +314,11 @@ mod tests {
             name: Some("Hilltop".into()),
             talk_seconds: Some(600),
             voice_quality: Some(VoiceQuality::VeryLow),
-            voice_packet_ms: Some(PacketLength::Long),
+            voice_packet_ms: Some(PacketLength::Ms20),
             ..Default::default()
         };
         let next = first.changed(&change).unwrap();
-        assert_eq!(first.voice_packet_ms, PacketLength::Short);
+        assert_eq!(first.voice_packet_ms, PacketLength::Ms10);
         save(&db, &change, &next).await.unwrap();
         assert_eq!(load(&db, &config).await.unwrap(), next);
         assert!(describe(&first, &next).contains("called Hilltop"));
@@ -328,7 +328,7 @@ mod tests {
         // config's.
         db.set_setting(VOICE_PACKET_MS, "15").await.unwrap();
         let back = load(&db, &config).await.unwrap();
-        assert_eq!(back.voice_packet_ms, PacketLength::Short);
+        assert_eq!(back.voice_packet_ms, PacketLength::Ms10);
         db.set_setting(VOICE_PACKET_MS, "20").await.unwrap();
         // A quality set by hand that is none: the config's.
         db.set_setting(VOICE_QUALITY, "best").await.unwrap();

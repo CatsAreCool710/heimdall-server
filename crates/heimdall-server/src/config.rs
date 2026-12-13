@@ -726,7 +726,7 @@ pub struct TalkSection {
     /// The highest voice quality, by name.
     #[serde(default = "default_quality")]
     pub quality: String,
-    /// The shortest packets of standard and high quality voice, in ms.
+    /// The shortest packets of voice, in ms: 10, 20, 40 or 60.
     #[serde(default = "default_packet_ms")]
     pub packet_ms: u32,
 }
@@ -973,7 +973,7 @@ impl FileConfig {
             );
         }
         if PacketLength::of_ms(config.talk.packet_ms).is_none() {
-            bail!("talk.packet_ms must be 10 or 20");
+            bail!("talk.packet_ms must be 10, 20, 40 or 60");
         }
         tracing_subscriber::EnvFilter::try_new(&config.logging.level)
             .map_err(|e| anyhow::anyhow!("logging.level: {e}"))?;
@@ -1120,7 +1120,7 @@ max_seconds = {max}
 # hosts: ultra-low, very-low, low, medium, standard or high. A lower one
 # takes less of the server's network.
 quality = "high"
-# The shortest packets of standard and high quality voice, in ms: 10 or 20.
+# The shortest packets of voice, in ms: 10, 20, 40 or 60.
 # With 10, voice is heard 10 ms sooner and takes about 43 kbit/s more for
 # the talker and for each person listening.
 packet_ms = 10
@@ -1584,16 +1584,24 @@ domain = \"example.org\"
             refused.contains("talk.quality must be one of ultra-low"),
             "{refused}"
         );
-        assert_eq!(c.runtime().voice_packet_ms, PacketLength::Short);
+        assert_eq!(c.runtime().voice_packet_ms, PacketLength::Ms10);
         let long = sample("ptt.example.org", false).replace("packet_ms = 10", "packet_ms = 20");
         assert_eq!(
             FileConfig::parse(&long).unwrap().runtime().voice_packet_ms,
-            PacketLength::Long
+            PacketLength::Ms20
+        );
+        let longest = sample("ptt.example.org", false).replace("packet_ms = 10", "packet_ms = 60");
+        assert_eq!(
+            FileConfig::parse(&longest)
+                .unwrap()
+                .runtime()
+                .voice_packet_ms,
+            PacketLength::Ms60
         );
         let none = sample("ptt.example.org", false).replace("packet_ms = 10", "packet_ms = 15");
         let refused = FileConfig::parse(&none).unwrap_err().to_string();
         assert!(
-            refused.contains("talk.packet_ms must be 10 or 20"),
+            refused.contains("talk.packet_ms must be 10, 20, 40 or 60"),
             "{refused}"
         );
         assert_eq!(c.logging.format, LogFormat::Text);

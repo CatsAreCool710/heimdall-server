@@ -2891,10 +2891,10 @@ async fn a_talk_is_held_to_the_servers_highest_voice_quality() {
     recv_room(&mut sam.ws).await;
 
     // At High, a talk at the highest quality gets through whole: 100
-    // packets of 164 bytes are two seconds of it.
+    // packets of 165 bytes are two seconds of it.
     kim.talk_start(&key, b"").await;
     recv_room(&mut sam.ws).await;
-    send_sound(&mut kim.ws, 100, 164).await;
+    send_sound(&mut kim.ws, 100, 165).await;
     for seq in 0..100 {
         assert_eq!(recv_audio(&mut sam.ws).await.seq, seq);
     }
@@ -2920,7 +2920,7 @@ async fn a_talk_is_held_to_the_servers_highest_voice_quality() {
         room: key.id(),
         talk_limit: 60,
         quality: VoiceQuality::VeryLow,
-        packet_ms: PacketLength::Short,
+        packet_ms: PacketLength::Ms10,
     };
     assert_eq!(recv_room(&mut kim.ws).await, limits);
     assert_eq!(recv_room(&mut sam.ws).await, limits);
@@ -2942,14 +2942,14 @@ async fn a_talk_is_held_to_the_servers_highest_voice_quality() {
     ));
 
     // The same talk at the highest quality now: what Very low sends in
-    // two seconds gets through, 26 packets of the 100, and the rest is
-    // dropped.
-    let most = VoiceQuality::VeryLow.most_bytes_a_second(PacketLength::Short) as usize * 2;
-    assert_eq!(most / 164, 26);
+    // two seconds gets through, 20 packets of the 100 (each holds 120
+    // bytes of sound), and the rest is dropped.
+    let most = VoiceQuality::VeryLow.most_sound_a_second() as usize * 2;
+    assert_eq!(most / 120, 20);
     sam.talk_start(&key, b"").await;
     recv_room(&mut kim.ws).await;
     recv_room(&mut ana.ws).await;
-    send_sound(&mut sam.ws, 100, 164).await;
+    send_sound(&mut sam.ws, 100, 165).await;
     send_room(&mut sam.ws, RoomRequest::TalkEnd).await;
     recv_room(&mut kim.ws).await;
     recv_room(&mut ana.ws).await;
@@ -2961,15 +2961,15 @@ async fn a_talk_is_held_to_the_servers_highest_voice_quality() {
         .drain(..)
         .map(|frame| AudioDown::decode(&frame).unwrap().seq)
         .collect();
-    assert!((26..=29).contains(&heard.len()), "{}", heard.len());
-    assert_eq!(heard[..26], (0..26).collect::<Vec<u32>>());
+    assert!((20..=23).contains(&heard.len()), "{}", heard.len());
+    assert_eq!(heard[..20], (0..20).collect::<Vec<u32>>());
 
-    // A talk at Very low itself is whole: 34 packets of 104 bytes are
+    // A talk at Very low itself is whole: 33 packets of 105 bytes are
     // two seconds of it.
     ana.talk_start(&key, b"").await;
     recv_room(&mut kim.ws).await;
-    send_sound(&mut ana.ws, 34, 104).await;
-    for seq in 0..34 {
+    send_sound(&mut ana.ws, 33, 105).await;
+    for seq in 0..33 {
         assert_eq!(recv_audio(&mut kim.ws).await.seq, seq);
     }
 }
@@ -2980,7 +2980,7 @@ async fn a_talk_is_held_to_the_servers_highest_voice_quality() {
 /// worth through each time.
 #[tokio::test]
 async fn a_talk_that_starts_again_does_not_start_its_limit_again() {
-    use heimdall_proto::moderation::{PacketLength, VoiceQuality};
+    use heimdall_proto::moderation::VoiceQuality;
     let server = start().await;
     server.db.set_owner("Kim", true).await.unwrap();
     let mut kim = connect(&server.url, "Kim").await;
@@ -3006,15 +3006,15 @@ async fn a_talk_that_starts_again_does_not_start_its_limit_again() {
     for ws in [&mut kim.ws, &mut sam.ws, &mut tablet.ws] {
         assert!(matches!(recv_room(ws).await, RoomEvent::Limits { .. }));
     }
-    let most = VoiceQuality::VeryLow.most_bytes_a_second(PacketLength::Short) as usize * 2 / 164;
-    // What Kim hears of 100 packets of 164 bytes, sent at once.
+    let most = VoiceQuality::VeryLow.most_sound_a_second() as usize * 2 / 120;
+    // What Kim hears of 100 packets of 165 bytes, sent at once.
     async fn heard(kim: &mut Person) -> usize {
         while kim.ws.pull(Duration::from_millis(300)).await {}
         kim.ws.room.clear();
         kim.ws.audio.drain(..).count()
     }
     sam.talk_start(&key, b"").await;
-    send_sound(&mut sam.ws, 100, 164).await;
+    send_sound(&mut sam.ws, 100, 165).await;
     send_room(&mut sam.ws, RoomRequest::TalkEnd).await;
     let first = heard(&mut kim).await;
     assert!((most..=most + 3).contains(&first), "{first}");
@@ -3022,7 +3022,7 @@ async fn a_talk_that_starts_again_does_not_start_its_limit_again() {
     let mut more = 0;
     for _ in 0..5 {
         sam.talk_start(&key, b"").await;
-        send_sound(&mut sam.ws, 100, 164).await;
+        send_sound(&mut sam.ws, 100, 165).await;
         send_room(&mut sam.ws, RoomRequest::TalkEnd).await;
         more += heard(&mut kim).await;
     }
@@ -3031,7 +3031,7 @@ async fn a_talk_that_starts_again_does_not_start_its_limit_again() {
     while tablet.ws.pull(Duration::from_millis(100)).await {}
     tablet.ws.room.clear();
     tablet.talk_start(&key, b"").await;
-    send_sound(&mut tablet.ws, 100, 164).await;
+    send_sound(&mut tablet.ws, 100, 165).await;
     let other = heard(&mut kim).await;
     assert!(other <= 8, "{other}");
 }
@@ -3055,7 +3055,7 @@ async fn a_talk_is_held_to_the_servers_shortest_voice_packets() {
     let RoomEvent::Opened { packet_ms, .. } = recv_room(&mut kim.ws).await else {
         panic!("not opened")
     };
-    assert_eq!(packet_ms, PacketLength::Short);
+    assert_eq!(packet_ms, PacketLength::Ms10);
     sam.open(&key).await;
     recv_room(&mut kim.ws).await;
     let mut ana = connect(&server.url, "Ana").await;
@@ -3063,10 +3063,10 @@ async fn a_talk_is_held_to_the_servers_shortest_voice_packets() {
     recv_room(&mut kim.ws).await;
     recv_room(&mut sam.ws).await;
 
-    // High quality in 10 ms packets: 200 of 104 bytes are two seconds.
+    // High quality in 10 ms packets: 200 of 105 bytes are two seconds.
     kim.talk_start(&key, b"").await;
     recv_room(&mut sam.ws).await;
-    send_sound(&mut kim.ws, 200, 104).await;
+    send_sound(&mut kim.ws, 200, 105).await;
     for seq in 0..200 {
         assert_eq!(recv_audio(&mut sam.ws).await.seq, seq);
     }
@@ -3080,7 +3080,7 @@ async fn a_talk_is_held_to_the_servers_shortest_voice_packets() {
         &mut kim.ws,
         ClientMessage::Admin(AdminRequest::SetSettings {
             change: SettingsChange {
-                voice_packet_ms: Some(PacketLength::Long),
+                voice_packet_ms: Some(PacketLength::Ms20),
                 ..Default::default()
             },
         }),
@@ -3090,7 +3090,7 @@ async fn a_talk_is_held_to_the_servers_shortest_voice_packets() {
         room: key.id(),
         talk_limit: 60,
         quality: VoiceQuality::High,
-        packet_ms: PacketLength::Long,
+        packet_ms: PacketLength::Ms20,
     };
     assert_eq!(recv_room(&mut kim.ws).await, limits);
     assert_eq!(recv_room(&mut sam.ws).await, limits);
@@ -3110,18 +3110,18 @@ async fn a_talk_is_held_to_the_servers_shortest_voice_packets() {
     assert!(matches!(
         recv_room(&mut sam.ws).await,
         RoomEvent::Opened {
-            packet_ms: PacketLength::Long,
+            packet_ms: PacketLength::Ms20,
             ..
         }
     ));
 
-    // Standard quality in 10 ms packets, 74 bytes each, is well within
-    // the bytes high quality may send. Of 200 at once, the 100 that two
+    // Standard quality in 10 ms packets, 75 bytes each, is well within
+    // the sound high quality may send. Of 200 at once, the 100 that two
     // seconds of 20 ms packets make get through.
     sam.talk_start(&key, b"").await;
     recv_room(&mut kim.ws).await;
     recv_room(&mut ana.ws).await;
-    send_sound(&mut sam.ws, 200, 74).await;
+    send_sound(&mut sam.ws, 200, 75).await;
     send_room(&mut sam.ws, RoomRequest::TalkEnd).await;
     recv_room(&mut kim.ws).await;
     recv_room(&mut ana.ws).await;
@@ -3136,10 +3136,10 @@ async fn a_talk_is_held_to_the_servers_shortest_voice_packets() {
     assert!((100..=130).contains(&heard.len()), "{}", heard.len());
     assert_eq!(heard[..100], (0..100).collect::<Vec<u32>>());
 
-    // High quality in 20 ms packets is whole: 100 of 164 bytes.
+    // High quality in 20 ms packets is whole: 100 of 165 bytes.
     ana.talk_start(&key, b"").await;
     recv_room(&mut kim.ws).await;
-    send_sound(&mut ana.ws, 100, 164).await;
+    send_sound(&mut ana.ws, 100, 165).await;
     for seq in 0..100 {
         assert_eq!(recv_audio(&mut kim.ws).await.seq, seq);
     }

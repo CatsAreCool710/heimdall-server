@@ -1699,8 +1699,8 @@ restarts. The ones that depend on the server's size are in
   connection.
 - **Anything sent**: 600 messages a minute per account, from all its
   connections together. Audio: 150 packets a second after a burst of
-  200, also per account. Each talk is also held to the packets and the
-  bytes that the `[talk]` settings allow.
+  200, also per account. Each account's talks are also held to the
+  packets and the sound that the `[talk]` settings allow.
 - **Logging in and signing up**: 10 tries a minute per address (an IPv6
   /64), and 30 per IPv6 /48. After 10 wrong passwords for one name from
   one address within 15 minutes, that name cannot log in with a password
@@ -1756,6 +1756,9 @@ The defaults suit a few thousand people on a small machine: 2 cores and
   apps, lower it. With `packet_ms = 20`, standard quality is about
   68 kbit/s for each listener and high quality about 92 kbit/s, so the
   channel of 500 takes about 34 Mbit/s, and voice is heard 10 ms later.
+  With `packet_ms = 60` it is about 39 kbit/s and about 63 kbit/s, and
+  voice is heard 50 ms later. An app whose connection does badly
+  sends longer packets by itself, unless its person chose a length.
   A lower `quality` lowers it further: at `low`, a talk is about
   27 kbit/s for each listener with all overheads, and at `ultra-low`
   about 11 kbit/s. [Configuration](configuration.md) has the table.
