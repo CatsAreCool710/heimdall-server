@@ -555,8 +555,19 @@ mod tests {
     async fn who_joined_with_a_ticket_and_signed_for_nothing_is_put_out_once() {
         let db = Db::open_at_migration(42).await.unwrap();
         let mut ids = Vec::new();
+        // Written as accounts were at that migration: the program
+        // makes them with columns that came later.
         for name in ["Kim", "Sam", "Ana", "Bo", "Eve"] {
-            ids.push(db.create_user(name, "a password").await.unwrap().id);
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO users (username, name_key, opaque_record)
+                 VALUES (?, ?, x'00') RETURNING id",
+            )
+            .bind(name)
+            .bind(heimdall_proto::user_key(name))
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            ids.push(id);
         }
         let [kim, sam, ana, bo, eve] = ids[..] else {
             unreachable!()

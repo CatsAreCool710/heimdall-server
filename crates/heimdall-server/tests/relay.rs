@@ -5573,6 +5573,23 @@ async fn a_closed_server_tells_only_the_invited_that_a_name_is_taken() {
     let (_, taken) =
         first_reply(&server.url, signup("Kim", PASSWORD, Some(&invitation.code))).await;
     assert!(format!("{taken:?}").contains("is taken"), "{taken:?}");
+    // The same for a name that looks like an account's: r and n for
+    // the m of Kim, or a Cyrillic letter for the K.
+    for name in ["Kirn", "\u{41a}im"] {
+        let (_, alike) =
+            first_reply(&server.url, signup(name, PASSWORD, Some(no_invitation))).await;
+        assert_eq!(alike, free, "{name}");
+        let (_, alike) =
+            first_reply(&server.url, signup(name, PASSWORD, Some(&invitation.code))).await;
+        assert!(
+            matches!(&alike, ServerMessage::Error { message }
+                if message == "That name looks too much like Kim, which already exists."),
+            "{name}: {alike:?}"
+        );
+        assert!(server.db.find_user(name).await.unwrap().is_none());
+    }
+    // The invitation is still good for a name that is free.
+    assert!(server.db.invite_valid(&invitation.code).await.unwrap());
 }
 
 /// Waits for the server to close a connection, with what it said last.

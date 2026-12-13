@@ -590,6 +590,9 @@ pub enum AuthError {
     Pending,
     #[error("The username {0} is taken.")]
     Taken(String),
+    /// The name looks like the one given, which an account has.
+    #[error("That name looks too much like {0}, which already exists.")]
+    LooksLike(String),
     #[error("{0}")]
     Invalid(String),
     #[error("The server is busy. Try again in a moment.")]
@@ -988,16 +991,44 @@ impl Db {
                 return Err(AuthError::BadInvite);
             }
         }
-        let result = sqlx::query("INSERT INTO users (username, name_key, opaque_record, admin, pending, signup_note, local_only) VALUES (?, ?, ?, ?, ?, ?, ?)")
-            .bind(&username)
-            .bind(heimdall_proto::user_key(&username))
-            .bind(record)
-            .bind(admin as i64)
-            .bind(pending as i64)
-            .bind(note)
-            .bind(local as i64)
-            .execute(&mut *tx)
-            .await;
+        // One statement, so that two sign-ups at once cannot both take
+        // names that look alike: the account is made only if no other
+        // account's name has its skeleton. The same name written
+        // another way is left to the unique key, which says "taken".
+        let name_key = heimdall_proto::user_key(&username);
+        let skeleton = heimdall_proto::account_skeleton(&username);
+        let result = sqlx::query(
+            "INSERT INTO users
+                 (username, name_key, opaque_record, admin, pending, signup_note, local_only,
+                  skeleton)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+              WHERE NOT EXISTS
+                    (SELECT 1 FROM users WHERE skeleton = ?8 AND name_key != ?2)",
+        )
+        .bind(&username)
+        .bind(&name_key)
+        .bind(record)
+        .bind(admin as i64)
+        .bind(pending as i64)
+        .bind(note)
+        .bind(local as i64)
+        .bind(&skeleton)
+        .execute(&mut *tx)
+        .await;
+        if let Ok(done) = &result
+            && done.rows_affected() == 0
+        {
+            // Dropping the transaction gives a used invitation back.
+            let other: Option<String> = sqlx::query_scalar(
+                "SELECT username FROM users WHERE skeleton = ? AND name_key != ? LIMIT 1",
+            )
+            .bind(&skeleton)
+            .bind(&name_key)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(anyhow::Error::from)?;
+            return Err(AuthError::LooksLike(other.unwrap_or_default()));
+        }
         let result = match result {
             Ok(done) => tx.commit().await.map(|()| done),
             Err(e) => Err(e),
@@ -1030,6 +1061,19 @@ impl Db {
             .fetch_optional(&self.pool)
             .await?;
         Ok(found.is_some())
+    }
+
+    /// The name of an account that `name` looks like
+    /// ([`heimdall_proto::account_skeleton`]) and is not: a new account
+    /// cannot have such a name.
+    pub async fn account_looks_like(&self, name: &str) -> anyhow::Result<Option<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT username FROM users WHERE skeleton = ? AND name_key != ? LIMIT 1",
+        )
+        .bind(heimdall_proto::account_skeleton(name))
+        .bind(heimdall_proto::user_key(name))
+        .fetch_optional(&self.pool)
+        .await?)
     }
 
     /// Whether a server invitation's code is still good, without using it.
@@ -2344,8 +2388,22 @@ impl Db {
 
     /// Fills in what each public and listed name looks like
     /// ([`heimdall_proto::channel_skeleton`]) where it is missing: for
-    /// the names that were there before skeletons were kept.
+    /// the names that were there before skeletons were kept. The same
+    /// for the names of accounts
+    /// ([`heimdall_proto::account_skeleton`]).
     async fn fill_name_skeletons(&self) -> anyhow::Result<()> {
+        let rows = sqlx::query("SELECT id, username FROM users WHERE skeleton IS NULL")
+            .fetch_all(&self.pool)
+            .await?;
+        for row in rows {
+            sqlx::query("UPDATE users SET skeleton = ? WHERE id = ?")
+                .bind(heimdall_proto::account_skeleton(
+                    &row.get::<String, _>("username"),
+                ))
+                .bind(row.get::<i64, _>("id"))
+                .execute(&self.pool)
+                .await?;
+        }
         for (table, key) in [("channels", "id"), ("channel_listings", "rowid")] {
             let rows = sqlx::query(&format!(
                 "SELECT {key} AS k, name FROM {table} WHERE name IS NOT NULL AND skeleton IS NULL"
@@ -3414,6 +3472,79 @@ mod tests {
             format!("{err:#}").contains("older than the database"),
             "{err:#}"
         );
+    }
+
+    /// A new account gets no name that looks like an account's: the
+    /// letters r and n for an m, a Cyrillic letter for a Latin one. The
+    /// same name written another way is "taken", as before, and
+    /// accounts that looked alike before the server compared them are
+    /// kept and filled in.
+    #[tokio::test]
+    async fn a_new_account_gets_no_name_that_looks_like_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("heimdall.db");
+        let db = Db::open(&path).await.unwrap();
+        db.create_user("Kim", "correct horse").await.unwrap();
+        for other in ["Kirn", "\u{41a}im", "K\u{456}m"] {
+            match db.create_user(other, "correct horse").await {
+                Err(AuthError::LooksLike(name)) => assert_eq!(name, "Kim", "{other}"),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(
+                db.account_looks_like(other).await.unwrap().as_deref(),
+                Some("Kim")
+            );
+        }
+        assert!(matches!(
+            db.create_user("KIM", "correct horse").await,
+            Err(AuthError::Taken(_))
+        ));
+        assert_eq!(db.account_looks_like("kim").await.unwrap(), None);
+        assert_eq!(db.account_looks_like("Kimi").await.unwrap(), None);
+        db.create_user("Kimi", "correct horse").await.unwrap();
+
+        // An invitation is not used up by a name that is refused.
+        let code = db.create_invite(None, 1, 1).await.unwrap().code;
+        let record = b"record";
+        assert!(matches!(
+            db.create_account_with_record(
+                "Kirn",
+                record,
+                NewAccount::Active { admin: false },
+                Some(&code),
+                false
+            )
+            .await,
+            Err(AuthError::LooksLike(_))
+        ));
+        assert!(db.invite_valid(&code).await.unwrap());
+
+        // Two accounts that looked alike before skeletons were kept
+        // both stay, and both are filled in when the server starts.
+        sqlx::query("UPDATE users SET skeleton = NULL")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO users (username, name_key, opaque_record) VALUES ('Kirn', 'kirn', x'00')",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        drop(db);
+        let db = Db::open(&path).await.unwrap();
+        db.fill_channel_rooms("example.org").await.unwrap();
+        let filled: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM users WHERE skeleton IS NOT NULL")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(filled, 3);
+        assert!(db.verify("Kim", "correct horse").await.is_ok());
+        assert!(matches!(
+            db.create_user("K\u{456}m", "correct horse").await,
+            Err(AuthError::LooksLike(_))
+        ));
     }
 
     #[tokio::test]

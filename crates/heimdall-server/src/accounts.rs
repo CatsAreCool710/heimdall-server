@@ -119,6 +119,19 @@ pub async fn signup_start(
             AuthError::Taken(name).to_string(),
         ));
     }
+    // Or one that looks like it: Kirn for Kim, a Cyrillic letter for
+    // a Latin one.
+    if let Some(other) = state
+        .db
+        .account_looks_like(&name)
+        .await
+        .map_err(SignupError::Internal)?
+    {
+        return Err(problem(
+            Some(SignupField::Username),
+            AuthError::LooksLike(other).to_string(),
+        ));
+    }
     let kind = if invite.is_none() && mode == SignupMode::Approval {
         NewAccount::Pending {
             note: s.note.trim().to_string(),
@@ -177,7 +190,9 @@ pub async fn signup_finish(
         Err(AuthError::Internal(e)) => return Err(SignupError::Internal(e)),
         Err(e) => {
             let field = match &e {
-                AuthError::Invalid(_) | AuthError::Taken(_) => Some(SignupField::Username),
+                AuthError::Invalid(_) | AuthError::Taken(_) | AuthError::LooksLike(_) => {
+                    Some(SignupField::Username)
+                }
                 AuthError::BadInvite => Some(SignupField::Invite),
                 _ => None,
             };
