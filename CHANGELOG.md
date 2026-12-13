@@ -129,6 +129,7 @@ What changed in each release of the Heimdall server. Each version starts with Br
 ### Fixed
 
 - With `federation.test_peers` set, the server writes a warning to its log each time it starts. The setting is for tests and works in every build.
+- What the server remembers in memory of other servers is bounded: the documents of 4,096 servers, 10,000 channels found lately, and 500,000 proofs of accounts that were taken once. Past the last, an open with a new proof is refused until older ones are forgotten.
 - Where sign-up is closed, the server says that a name is taken only to someone with a good invitation. Before, it checked the name first, so anyone could ask which names exist.
 - A room that a channel moved away from says "The channel moved. Open it again." only to those who have it open. Before, anyone who sent a request for the room was told so, with the room open or not.
 - A channel on this server only, asked for by another server: looking it up by name, asking to join it and opening it with an invite link take the same lookups as for a name or a room that nothing has, so the time the answer takes does not tell the two apart.
