@@ -313,7 +313,7 @@ CREATE TABLE room_watches (
     endpoint     TEXT NOT NULL,
     p256dh       BLOB NOT NULL,
     auth         BLOB NOT NULL,
-    refreshed_at INTEGER NOT NULL DEFAULT 0,
+    refreshed_at INTEGER NOT NULL,
     PRIMARY KEY (room_id, watch)
 );
 
@@ -387,13 +387,15 @@ CREATE TABLE moved_rooms (
     moved_at   INTEGER NOT NULL,
     -- Whether the room keeps its channel's name from being taken (see
     -- Db::move_channel).
-    holds_name INTEGER NOT NULL DEFAULT 1,
-    version    INTEGER NOT NULL DEFAULT 0,
-    signature  BLOB NOT NULL DEFAULT x'',
+    holds_name INTEGER NOT NULL,
+    -- The version and signature of the channel's signed state that the
+    -- move went with.
+    version    INTEGER NOT NULL,
+    signature  BLOB NOT NULL,
     -- A room a channel moved away from while it lived on this server
     -- only stays closed to other servers' accounts, who were never in
     -- it.
-    local      INTEGER NOT NULL DEFAULT 1
+    local      INTEGER NOT NULL
 );
 CREATE INDEX moved_rooms_by_new_room ON moved_rooms(new_room);
 
