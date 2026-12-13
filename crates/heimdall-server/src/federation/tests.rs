@@ -2128,7 +2128,12 @@ async fn a_hub_whose_numbers_fell_behind_still_delivers() {
         kept().await == 1
     })
     .await;
-    assert!(net.db.delivered_through(ORG).await.unwrap() > ahead);
+    // The follower keeps the item first and writes down how far it has
+    // taken deliveries after it, so the number follows a moment later.
+    eventually("the follower counts from the new number", || async {
+        net.db.delivered_through(ORG).await.unwrap() > ahead
+    })
+    .await;
     eventually("the hub knows it arrived", || async {
         org.db.waiting_deliveries(NET, 10).await.unwrap().is_empty()
     })
@@ -2145,7 +2150,10 @@ async fn a_hub_whose_numbers_fell_behind_still_delivers() {
         kept().await == 3
     })
     .await;
-    assert!(net.db.delivered_through(ORG).await.unwrap() > ahead + 1);
+    eventually("the follower counts from the new numbers", || async {
+        net.db.delivered_through(ORG).await.unwrap() > ahead + 1
+    })
+    .await;
 
     // A follower cannot push the numbers to their end: one that says
     // it has deliveries from the future is not believed, and what
