@@ -185,12 +185,16 @@ impl Db {
     /// How many accounts of the server `domain`, another than this one,
     /// opened channel `room` in the last [`ACTIVE_MEMBER_DAYS`] days:
     /// what counts against that server's share of the channel's places.
+    /// As in [`Db::member_status`], an account this server's staff
+    /// block from the channel holds no place while it is blocked.
     pub async fn members_of_server(&self, room: &str, domain: &str) -> anyhow::Result<u32> {
         let members: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM channel_members m
                JOIN remote_members r ON r.id = -m.user_id
               WHERE m.room = ?1 AND m.user_id < 0 AND m.last_open >= ?2
-                AND lower(substr(r.address, instr(r.address, '@') + 1)) = ?3",
+                AND lower(substr(r.address, instr(r.address, '@') + 1)) = ?3
+                AND NOT EXISTS (SELECT 1 FROM channel_removals_remote x
+                                 WHERE x.room = m.room AND x.address = r.address)",
         )
         .bind(room)
         .bind(members_since())
@@ -555,6 +559,11 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(members(db.clone()).await, 3);
+        // Nor does Bo count against his server's share of the places.
+        assert_eq!(
+            db.members_of_server("room", "example.net").await.unwrap(),
+            1
+        );
         assert!(db.allow_in_channel("room", local[2]).await.unwrap());
         assert!(
             db.allow_remote_in_channel("room", "bo@example.net")
@@ -562,6 +571,10 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(members(db.clone()).await, 5);
+        assert_eq!(
+            db.members_of_server("room", "example.net").await.unwrap(),
+            2
+        );
 
         // The channel's rules ban Kim and all of example.net.
         let gone = db
