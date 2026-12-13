@@ -120,6 +120,7 @@ What changed in each release of the Heimdall server. Each version starts with Br
 
 ### Fixed
 
+- A member who is made a Listener while talking loses the floor at once and is told "you are a Listener in this channel now". Before, the talk went on until its end.
 - A report that its reporter took back, or that was deleted, while the staff were passing it on to another server is withdrawn on that server too. Before, the other server kept its copy: the withdrawal found no server to tell, and the report was marked as passed on a moment later.
 - An address on another server is compared in one way everywhere: in a restriction, a removal from a channel, a contact link's count of senders and the record of what the staff did. A name with letters outside ASCII, written in another letter case, was taken for another account in some of these.
 - The public list is read a page at a time, 200 channels each, until the 500 that one answer holds are found. Before, every request for the list read every public and listed channel the server has.

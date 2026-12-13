@@ -11440,6 +11440,10 @@ async fn a_listener_is_refused_the_floor_and_messages() {
     // Kim, the owner, makes Ana a Listener in the rules, and lists Sam
     // and herself too. The rules say it for Sam from here on, so the
     // server forgets his ticket. Kim is on the staff, and no Listener.
+    // Ana is talking as it happens: she loses the floor at once, and
+    // is told why.
+    send_room(&mut ana.ws, talk()).await;
+    wait_room(&mut ana.ws, granted).await;
     send_room(
         &mut kim.ws,
         RoomRequest::SetPolicy {
@@ -11451,6 +11455,13 @@ async fn a_listener_is_refused_the_floor_and_messages() {
         },
     )
     .await;
+    match wait_room(&mut ana.ws, |e| matches!(e, RoomEvent::TalkEnded { .. })).await {
+        RoomEvent::TalkEnded { reason, .. } => assert_eq!(
+            reason.as_deref(),
+            Some("you are a Listener in this channel now")
+        ),
+        _ => unreachable!(),
+    }
     for person in [&mut kim, &mut ana, &mut sam] {
         wait_room(&mut person.ws, |e| {
             matches!(e, RoomEvent::ChannelChanged { .. })

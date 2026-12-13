@@ -804,6 +804,22 @@ impl Rooms {
         if let Some(live) = self.rooms.get_mut(room) {
             live.listeners = listeners;
         }
+        self.silence_listener(room);
+    }
+
+    /// Ends the talking of whoever talks in `room` and is a Listener
+    /// there now: one named a Listener while talking does not keep the
+    /// floor until they let go of it.
+    fn silence_listener(&mut self, room: &str) {
+        let talker = self
+            .rooms
+            .get(room)
+            .and_then(|live| live.talker.as_ref().map(|(conn, _, _)| *conn));
+        if let Some(talker) = talker
+            && self.listens_only(room, talker)
+        {
+            self.talk_end(talker, Some("you are a Listener in this channel now"));
+        }
     }
 
     /// Those who joined a channel with a listen-only ticket, as the
@@ -812,6 +828,7 @@ impl Rooms {
         if let Some(live) = self.rooms.get_mut(room) {
             live.ticket_listeners = listeners;
         }
+        self.silence_listener(room);
     }
 
     /// Whether the account whose connection is `conn` is a Listener in
