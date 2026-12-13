@@ -1367,7 +1367,9 @@ fn federation_is_off_until_turned_on() {
     for needs_it in [
         vec!["federation", "ping", "example.net"],
         vec!["federation", "rotate-key"],
-        vec!["federation", "revoke-key", "abc"],
+        // A key's id is base64url: about one in 64 starts with a dash, and
+        // is still an id, not an option.
+        vec!["federation", "revoke-key", "-Zabc"],
         vec!["federation", "pair", "create"],
         vec!["federation", "pair", "use"],
         vec!["federation", "pair", "list"],

@@ -72,6 +72,8 @@ pub enum FederationCommand {
     /// Every server talked to in the last 30 days is told.
     RevokeKey {
         /// The key's id, as `federation list` shows it.
+        // An id is base64url, so one in 64 starts with `-`.
+        #[arg(allow_hyphen_values = true)]
         id: String,
     },
     /// Send another server a signed request and check its signed-for
