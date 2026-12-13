@@ -2834,6 +2834,26 @@ async fn handle_inner(
             if guest.is_some_and(|s| s == 0 || s > heimdall_proto::MOST_GUEST_SECONDS) {
                 return Ok(send(err("A guest pass lasts 30 days at most.")));
             }
+            // A pass gives no more than its holder has. A guest's own
+            // link would outlast the guest: it would let them back in
+            // when their time ends, for good. A Listener's would let in
+            // someone who talks.
+            let (listens, member) = {
+                let rooms = state.rooms.lock();
+                (rooms.listens_only(&room, conn), rooms.user_id(conn))
+            };
+            if listens && !listener {
+                return Ok(send(err(
+                    "You listen in this channel, so an invite link you make is listen-only.",
+                )));
+            }
+            if let Some(member) = member
+                && db.is_guest(&room, member).await?
+            {
+                return Ok(send(err(
+                    "You are a guest of this channel. Guests cannot invite people to it.",
+                )));
+            }
             let account = state.rooms.lock().account(conn);
             let made = db
                 .create_pass(

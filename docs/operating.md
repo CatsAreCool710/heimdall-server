@@ -812,6 +812,9 @@ until when.
 - An admin or owner of the channel can make a guest a member whose time
   does not end. Someone on the channel's staff is never put out as a
   guest.
+- A guest makes no invite links: one would let the guest back in for
+  good when the pass ends. Your server refuses with "You are a guest of
+  this channel. Guests cannot invite people to it."
 - A guest counts as a member for the limit on members.
 - There is no setting and no operator command for guest passes. Nothing
   about one is written to the log or the audit record.
@@ -831,6 +834,9 @@ of the channel clears it.
 
 - Your server refuses a Listener the floor, messages and nudges. The
   person's app is told, and says so.
+- An invite link that a Listener makes is listen-only. Your server
+  refuses any other from a Listener: "You listen in this channel, so an
+  invite link you make is listen-only."
 - Someone on the channel's staff is never a Listener, whatever the
   rules list.
 - A Listener counts as a member for the limit on members, and receives

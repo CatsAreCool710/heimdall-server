@@ -10029,6 +10029,15 @@ async fn a_guest_is_put_out_when_the_pass_ends() {
         }
     }
 
+    // A guest makes no link of their own: one would let them back in
+    // when their time ends, for good.
+    let own = JoinTicket::random();
+    send_room(&mut sam.ws, pass_for(&own, None)).await;
+    refused(&mut sam.ws, &room, "create_ticket", "Guests cannot invite").await;
+    send_room(&mut sam.ws, pass_for(&own, Some(4))).await;
+    refused(&mut sam.ws, &room, "create_ticket", "Guests cannot invite").await;
+    assert_eq!(server.db.tickets(&room, None).await.unwrap().len(), 1);
+
     // Only the channel's admins and owners make a guest a member: not
     // the guest, not with a signature for someone else, and nobody who
     // is no guest.
@@ -10265,6 +10274,23 @@ async fn a_listener_is_refused_the_floor_and_messages() {
         send_room(&mut sam.ws, request).await;
         assert_eq!(answer(&mut sam).await, listen_only(&room));
     }
+    // A link Sam makes is listen-only too: one that lets its holder
+    // talk is refused.
+    let (talks, hears) = (JoinTicket::random(), JoinTicket::random());
+    send_room(&mut sam.ws, ticket_for(&talks, false)).await;
+    assert!(matches!(
+        answer(&mut sam).await,
+        RoomEvent::Error { message, .. } if message.contains("is listen-only")
+    ));
+    send_room(&mut sam.ws, ticket_for(&hears, true)).await;
+    assert!(created(&answer(&mut sam).await));
+    let made = server
+        .db
+        .tickets(&room, Some("sam@example.org"))
+        .await
+        .unwrap();
+    assert_eq!(made.len(), 1);
+    assert!(made[0].listener);
     // Ana, a member, talks and writes, and Sam hears and reads it.
     send_room(&mut ana.ws, talk()).await;
     wait_room(&mut ana.ws, granted).await;

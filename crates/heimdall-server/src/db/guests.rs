@@ -33,6 +33,19 @@ impl Db {
         Ok(())
     }
 
+    /// Whether member `user_id` of `room` is a guest: its time there ends.
+    pub async fn is_guest(&self, room: &str, user_id: i64) -> anyhow::Result<bool> {
+        let found: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM channel_members
+              WHERE room = ? AND user_id = ? AND guest_until IS NOT NULL",
+        )
+        .bind(room)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(found.is_some())
+    }
+
     /// The guests of `room`, or of every room: those whose passes ended
     /// by `over_by`, if it is given. `domain` is this server's, for the
     /// addresses of its own accounts.
