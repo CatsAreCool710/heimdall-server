@@ -387,6 +387,50 @@ pub async fn serve_with(
         .map(|_| ())
 }
 
+impl AppState {
+    /// What the connections and the tasks beside them share, around
+    /// `db`: nothing runs yet.
+    async fn open(config: Arc<Config>, db: Db, web_login: bool) -> anyhow::Result<AppState> {
+        let push = if config.push_enabled {
+            Some(Arc::new(push::Push::load(&db, &config).await?))
+        } else {
+            None
+        };
+        // Channels made before their room id was stored, or under another
+        // domain, get theirs now.
+        db.fill_channel_rooms(&config.domain).await?;
+        // Made the first time the server starts, and kept in the database.
+        let auth = Arc::new(auth::Auth::new(db.opaque_key().await?));
+        let settings = settings::load(&db, &config).await?;
+        // Its first signing key is made the first time federation is on.
+        let federation = if config.federation.enabled {
+            Some(federation::Federation::open(&db, &config).await?)
+        } else {
+            None
+        };
+        Ok(AppState {
+            federation,
+            settings: Arc::new(parking_lot::RwLock::new(settings)),
+            auth,
+            push,
+            hub: Arc::new(Mutex::new(Hub::default())),
+            rooms: Arc::new(Mutex::new(Rooms::default())),
+            db,
+            limits: Arc::default(),
+            web_login,
+            throttle: Arc::new(throttle::Throttle::new(&config.reports)),
+            room_locks: Arc::default(),
+            announce_now: Arc::default(),
+            quic: Arc::default(),
+            send_budget: hub::SendBudget::new(config.total_send_budget),
+            stop: Arc::default(),
+            restart: Arc::default(),
+            restart_now: Arc::default(),
+            config,
+        })
+    }
+}
+
 /// As [`serve_with`], until `stop` resolves; then the server stops
 /// gracefully. It takes no new connections, tells every connection it is
 /// restarting ([`ServerMessage::Restarting`]), ends talk turns in progress
@@ -403,43 +447,7 @@ pub async fn serve_until(
     stop: impl Future<Output = ()> + Send,
 ) -> anyhow::Result<Stopped> {
     let config = Arc::new(config);
-    let push = if config.push_enabled {
-        Some(Arc::new(push::Push::load(&db, &config).await?))
-    } else {
-        None
-    };
-    // Channels made before their room id was stored, or under another
-    // domain, get theirs now.
-    db.fill_channel_rooms(&config.domain).await?;
-    // Made the first time the server starts, and kept in the database.
-    let auth = Arc::new(auth::Auth::new(db.opaque_key().await?));
-    let settings = settings::load(&db, &config).await?;
-    // Its first signing key is made the first time federation is on.
-    let federation = if config.federation.enabled {
-        Some(federation::Federation::open(&db, &config).await?)
-    } else {
-        None
-    };
-    let state = AppState {
-        federation,
-        settings: Arc::new(parking_lot::RwLock::new(settings)),
-        auth,
-        push,
-        hub: Arc::new(Mutex::new(Hub::default())),
-        rooms: Arc::new(Mutex::new(Rooms::default())),
-        db,
-        config: config.clone(),
-        limits: Arc::default(),
-        web_login: web.is_some(),
-        throttle: Arc::new(throttle::Throttle::new(&config.reports)),
-        room_locks: Arc::default(),
-        announce_now: Arc::default(),
-        quic: Arc::default(),
-        send_budget: hub::SendBudget::new(config.total_send_budget),
-        stop: Arc::default(),
-        restart: Arc::default(),
-        restart_now: Arc::default(),
-    };
+    let state = AppState::open(config.clone(), db, web.is_some()).await?;
     // What runs beside the connections, ended when the server stops.
     let mut background = tokio::task::JoinSet::new();
     let recorder = history::start_recorder(&state);

@@ -2758,7 +2758,9 @@ async fn handle_inner(
                     }
                 }
                 // A guest whose pass is over is no member any more,
-                // whether or not the clock has come round to it.
+                // whether or not the sweeper has come round to it. As
+                // there, nobody is put out while the clock is not
+                // trusted.
                 if private {
                     guests_out = crate::guests::end_guests(state, Some(&room)).await?;
                 }

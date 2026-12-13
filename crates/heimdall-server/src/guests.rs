@@ -36,11 +36,16 @@ pub(crate) async fn sweeper(state: AppState) {
 /// and is then written down again by that open as a member whose time
 /// does not end.
 async fn end_over(state: &AppState) -> anyhow::Result<()> {
-    let by_time = crate::clock::may_delete_by_time();
-    let rooms = rooms_due(&state.db, &state.config.domain, history::now(), by_time).await?;
+    end_over_at(state, history::now(), crate::clock::may_delete_by_time()).await
+}
+
+/// [`end_over`] at `now`, with whether the clock is trusted to delete
+/// by.
+async fn end_over_at(state: &AppState, now: i64, by_time: bool) -> anyhow::Result<()> {
+    let rooms = rooms_due(&state.db, &state.config.domain, now, by_time).await?;
     for room in rooms {
         let _writing = state.room_locks.lock(&room).await;
-        if end_guests(state, Some(&room)).await? {
+        if end_guests_at(state, Some(&room), now, by_time).await? {
             // A server whose only people in the channel were guests
             // has nobody left in it: nothing more of the room goes
             // there.
@@ -134,8 +139,33 @@ pub(crate) async fn settle_listeners(
 /// caller then looks whether the guest's server still has anyone in
 /// the channel ([`crate::rooms::drop_emptied`]), once it has written
 /// down whoever it is letting in.
+///
+/// Nobody is put out while the clock is not trusted to delete by
+/// ([`crate::clock::may_delete_by_time`]). That holds for the sweeper
+/// and for an open of the room alike: a pass that is ended is ended
+/// for good, and a clock that jumped ahead would end every one of
+/// them.
 pub(crate) async fn end_guests(state: &AppState, room: Option<&str>) -> anyhow::Result<bool> {
-    let now = history::now();
+    end_guests_at(
+        state,
+        room,
+        history::now(),
+        crate::clock::may_delete_by_time(),
+    )
+    .await
+}
+
+/// [`end_guests`] at `now`, with whether the clock is trusted to delete
+/// by.
+async fn end_guests_at(
+    state: &AppState,
+    room: Option<&str>,
+    now: i64,
+    by_time: bool,
+) -> anyhow::Result<bool> {
+    if !by_time {
+        return Ok(false);
+    }
     let domain = &state.config.domain;
     let over = state.db.guests(room, Some(now), domain).await?;
     if over.is_empty() {
@@ -248,5 +278,70 @@ mod tests {
         // Trusted, the clock ends the pass that is over, and only that.
         let due = rooms_due(&db, ORG, 2_000, true).await.unwrap();
         assert_eq!(due.into_iter().collect::<Vec<_>>(), ["den"]);
+    }
+
+    /// The same for what the sweeper does with the rooms that are due,
+    /// and for an open of the room, which ends the room's passes too:
+    /// neither puts a guest out while the clock is not trusted, and
+    /// both do once it is.
+    #[tokio::test]
+    async fn neither_the_sweeper_nor_an_open_ends_a_pass_by_a_clock_that_is_not_trusted() {
+        let db = Db::open_in_memory().await.unwrap();
+        let config = crate::Config {
+            domain: "example.org".into(),
+            ..crate::Config::default()
+        };
+        let state = AppState::open(std::sync::Arc::new(config), db, false)
+            .await
+            .unwrap();
+        let db = &state.db;
+        let sam = db.create_user("Sam", "a password").await.unwrap().id;
+        let ana = db.create_user("Ana", "a password").await.unwrap().id;
+        for (room, user, until) in [("den", sam, 1_000), ("cave", ana, 5_000)] {
+            db.note_member(room, user).await.unwrap();
+            db.set_guest(room, user, until).await.unwrap();
+        }
+        let guests = || async {
+            let mut rooms: Vec<String> = db
+                .guests(None, None, "example.org")
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|g| g.room)
+                .collect();
+            rooms.sort();
+            rooms
+        };
+        // The clock reads a year on, and is not trusted. The sweeper
+        // ends nothing, and neither does an open of either room, nor
+        // the look over every room.
+        let jumped = 1_000 + 31_536_000;
+        end_over_at(&state, jumped, false).await.unwrap();
+        for room in [Some("den"), Some("cave"), None] {
+            assert!(!end_guests_at(&state, room, jumped, false).await.unwrap());
+        }
+        assert_eq!(guests().await, ["cave", "den"]);
+        assert!(db.is_member("den", sam).await.unwrap());
+        assert!(db.is_member("cave", ana).await.unwrap());
+        // Trusted, an open of a room ends the pass that is over there,
+        // and no other.
+        assert!(
+            !end_guests_at(&state, Some("cave"), 2_000, true)
+                .await
+                .unwrap()
+        );
+        assert!(
+            end_guests_at(&state, Some("den"), 2_000, true)
+                .await
+                .unwrap()
+        );
+        assert_eq!(guests().await, ["cave"]);
+        assert!(!db.is_member("den", sam).await.unwrap());
+        // And the sweeper ends the other when its time comes.
+        end_over_at(&state, 4_000, true).await.unwrap();
+        assert_eq!(guests().await, ["cave"]);
+        end_over_at(&state, 6_000, true).await.unwrap();
+        assert!(guests().await.is_empty());
+        assert!(!db.is_member("cave", ana).await.unwrap());
     }
 }
