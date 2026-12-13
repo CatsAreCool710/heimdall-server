@@ -127,6 +127,7 @@ What changed in each release of the Heimdall server. Each version starts with Br
 
 ### Fixed
 
+- Reports from other servers: when the reports kept are at their most, the server that has the most kept here loses its oldest. Before, the oldest report of any server went, so servers that sent many put out the reports of a server that sent few. What is left of a report that another server took back is kept up to 100 for each server. Before, there was no limit on those.
 - A device whose account is local to the server is told so once when it logs in. Before, a device that logged in while the server told every device, as it does after a change by the staff, could be told twice.
 - A member who is made a Listener while talking loses the floor at once and is told "you are a Listener in this channel now". Before, the talk went on until its end.
 - A report that is added to an open report of the same reporter about the same person or channel counts against `[reports] max_bytes` together with what the open report holds. Before, adding was a way past the limit.

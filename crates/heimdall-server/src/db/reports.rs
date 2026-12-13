@@ -307,11 +307,17 @@ impl Db {
         .execute(&mut *tx)
         .await?;
         // Then open ones: what other servers passed on before what
-        // this server's own people reported.
+        // this server's own people reported, and of those the oldest
+        // of the server that has the most kept here. Many servers
+        // together fill the whole, and by age alone each new report
+        // would put out one of whichever server sent the least lately.
         sqlx::query(
             "DELETE FROM reports WHERE id IN
-                 (SELECT id FROM reports WHERE contents = 1
-                   ORDER BY forwarded_by IS NULL, rowid
+                 (SELECT id FROM reports AS r WHERE contents = 1
+                   ORDER BY forwarded_by IS NULL,
+                            (SELECT COUNT(*) FROM reports AS o
+                              WHERE o.contents = 1 AND o.forwarded_by = r.forwarded_by) DESC,
+                            rowid
                    LIMIT MAX(0, (SELECT COUNT(*) FROM reports WHERE contents = 1) - ?))",
         )
         .bind(MAX_REPORTS)
@@ -627,6 +633,19 @@ impl Db {
             .bind(&id)
             .execute(&mut *tx)
             .await?;
+        // What is left of a report is kept for a year, and a server
+        // that passes reports on and takes them back makes one such
+        // row each time: of those too, only so many of one server's
+        // are kept.
+        sqlx::query(
+            "DELETE FROM reports WHERE contents = 0 AND forwarded_by = ?1 AND id NOT IN
+                 (SELECT id FROM reports WHERE contents = 0 AND forwarded_by = ?1
+                   ORDER BY rowid DESC LIMIT ?2)",
+        )
+        .bind(origin)
+        .bind(MAX_REPORTS_PASSED_ON)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -1155,6 +1174,8 @@ mod tests {
         assert_eq!(kept[0].report.at, 0);
         assert_eq!(kept[1].report.at, 1);
         assert_eq!(kept[2].report.at, 120, "its own oldest went");
+        // A server that passes on one report only.
+        add(9_000, Some("few.test")).await;
         // Many servers together fill the whole: the one the staff are
         // done with goes before the open one.
         let servers: Vec<&'static str> = (0..MAX_REPORTS / MAX_REPORTS_PASSED_ON)
@@ -1171,11 +1192,19 @@ mod tests {
         assert_eq!(kept.len() as i64, MAX_REPORTS);
         assert!(
             kept.iter().all(|k| k.report.at != 0),
-            "the resolved one stayed"
+            "the resolved one went"
         );
         assert!(
             kept.iter().any(|k| k.report.at == 1),
-            "the open one made here went"
+            "the open one made here stayed"
+        );
+        // The servers with the most kept here lost their oldest. The
+        // server with a single report kept it, though it was older
+        // than all of theirs.
+        assert!(
+            kept.iter()
+                .any(|k| k.report.forwarded_by.as_deref() == Some("few.test")),
+            "the one report of a server with one went"
         );
     }
 
@@ -1308,6 +1337,44 @@ mod tests {
         assert_eq!(sent[0].state, ReportState::Withdrawn);
         assert!(db.reviewed_untold(None).await.unwrap().is_empty());
         assert!(db.sent_reports(ana).await.unwrap().is_empty());
+    }
+
+    /// A server that passes reports on and takes each back leaves a
+    /// row behind each time, kept for a year. Only so many of one
+    /// server's are kept, and no other server's go for them.
+    #[tokio::test]
+    async fn what_is_left_of_reports_taken_back_by_another_server_is_kept_up_to_the_most() {
+        let db = Db::open_in_memory().await.unwrap();
+        let about = sam();
+        let left = |server: &'static str| {
+            let db = db.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM reports WHERE contents = 0 AND forwarded_by = ?",
+                )
+                .bind(server)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap()
+            }
+        };
+        let pass_and_take_back = |n: i64, server: &'static str| {
+            let (db, about) = (db.clone(), about.clone());
+            async move {
+                let (id, theirs) = (id(n), id(100_000 + n));
+                let mut report = row(&id, None, &about, &[]);
+                report.forwarded_by = Some(server);
+                report.origin_id = Some(&theirs);
+                assert!(db.add_report(&report).await.unwrap());
+                assert!(db.withdraw_passed_on(server, &theirs, 200).await.unwrap());
+            }
+        };
+        pass_and_take_back(1, "example.com").await;
+        for n in 0..MAX_REPORTS_PASSED_ON + 20 {
+            pass_and_take_back(10 + n, "example.net").await;
+        }
+        assert_eq!(left("example.net").await, MAX_REPORTS_PASSED_ON);
+        assert_eq!(left("example.com").await, 1);
     }
 
     #[tokio::test]
