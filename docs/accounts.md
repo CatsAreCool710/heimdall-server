@@ -544,6 +544,18 @@ once, and takes at most
 server. A report that was passed on to your server is not
 passed on again.
 
+Your server answers the other server before it keeps the report. It
+looks up afterwards whether it has the account or the channel that the
+report is about, and drops a report about one it does not have. So
+the other server cannot learn from the answer, or from how long the
+answer takes, whether an account or a channel is there. Reports and
+withdrawals from other servers wait in one line and are worked in the
+order they came. At most 256 wait. While that many wait, your server
+answers status 503, and the staff member on the other server is told
+"Report ID was not passed on", with that status. A report that cannot be kept is
+logged at the `error` level as "a report from another server", with
+the reason and never with what the report says.
+
 When you do not want a report passed on, or it was not allowed, you can
 still act on your own server: `heimdall-server federation block-account
 ADDRESS` cuts one account on another server off, and

@@ -367,6 +367,12 @@ pub struct Federation {
     follow: follow::Follow,
     /// Where this server takes voice links, once its QUIC is up.
     quic: std::sync::OnceLock<heimdall_proto::federation::FederationQuic>,
+    /// The reports other servers passed on, and their withdrawals,
+    /// waiting to be worked on in the order they came
+    /// ([`reports::work`]), and the other end until the worker takes
+    /// it.
+    report_jobs: tokio::sync::mpsc::Sender<reports::Job>,
+    report_jobs_out: Mutex<Option<tokio::sync::mpsc::Receiver<reports::Job>>>,
 }
 
 /// The host of a URL, with its port if it names one.
@@ -408,7 +414,10 @@ impl Federation {
         {
             names.insert(0, authority);
         }
+        let (report_jobs, report_jobs_out) = tokio::sync::mpsc::channel(reports::JOBS_WAITING);
         Ok(Arc::new(Federation {
+            report_jobs,
+            report_jobs_out: Mutex::new(Some(report_jobs_out)),
             domain: config.domain.clone(),
             keys: RwLock::new(keys::load(db, &section, now()).await?),
             policy: RwLock::new(policy::load(db, &section).await?),

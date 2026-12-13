@@ -173,32 +173,100 @@ impl Federation {
     }
 }
 
+/// A report another server passed on, or the withdrawal of one, for
+/// [`work`].
+pub(crate) enum Job {
+    Keep {
+        origin: String,
+        report: Box<ForwardedReport>,
+        /// This server hosts the room the report names.
+        hosted: bool,
+    },
+    Withdraw {
+        origin: String,
+        id: String,
+    },
+}
+
+/// The most reports and withdrawals that wait for [`work`]. A server
+/// that sends more while these wait is told to try again.
+pub(crate) const JOBS_WAITING: usize = 256;
+
+/// Keeps the reports other servers pass on, and withdraws the ones
+/// they take back, one after the other in the order they came, for as
+/// long as the server runs.
+///
+/// The server that sent one has its answer by then. How long that
+/// answer takes so says nothing of whether the account or the channel
+/// a report is about is there: keeping a report writes it down and
+/// tells the staff, and dropping one does neither. One line for both
+/// kinds keeps their order: a withdrawal that comes right behind its
+/// report finds the report kept. What cannot be done is in this
+/// server's log, and the sender is not told.
+pub(crate) async fn work(state: AppState, mut jobs: tokio::sync::mpsc::Receiver<Job>) {
+    while let Some(job) = jobs.recv().await {
+        let done = match job {
+            Job::Keep {
+                origin,
+                report,
+                hosted,
+            } => keep(&state, &origin, *report, hosted).await,
+            Job::Withdraw { origin, id } => withdrawn(&state, &origin, &id).await,
+        };
+        if let Err(e) = done {
+            tracing::error!("a report from another server: {e:#}");
+        }
+    }
+}
+
+/// Puts `job` in the line for [`work`], or says why not.
+fn queue(federation: &Federation, job: Job) -> Result<(), Response> {
+    use tokio::sync::mpsc::error::TrySendError;
+    federation.report_jobs.try_send(job).map_err(|e| match e {
+        TrySendError::Full(_) => http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        TrySendError::Closed(_) => http::StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    })
+}
+
 /// `POST /s2s/1/report/withdraw`: the reporter took back a report that
 /// the sending server's staff passed on to this server's. What this
 /// server's copy held is deleted, if the copy is still open. The answer
-/// is the same whether or not there is such a report.
+/// is the same whether or not there is such a report, and is given
+/// before the copy is looked for.
 pub(crate) async fn withdraw(
     State(state): State<AppState>,
     signed: Signed,
 ) -> Result<axum::Json<serde_json::Value>, Response> {
     let body: WithdrawnReport = signed.json()?;
-    if state.federation.is_none() {
+    let Some(federation) = &state.federation else {
         return Err(http::StatusCode::NOT_FOUND.into_response());
-    }
+    };
     if !heimdall_proto::report::valid_report_id(&body.id) {
         return Err(bad_request("the report has no valid id"));
     }
-    // By the server that signed: it withdraws only what it passed on.
-    let withdrawn = state
-        .db
-        .withdraw_passed_on(&signed.origin, &body.id, crate::history::now())
-        .await
-        .map_err(|e| failed("a withdrawal from another server", &e))?;
-    if withdrawn {
-        tracing::info!(peer = %signed.origin, "another server withdrew a report it passed on");
-        crate::admin::broadcast_state(&state).await;
-    }
+    queue(
+        federation,
+        Job::Withdraw {
+            origin: signed.origin.clone(),
+            id: body.id,
+        },
+    )?;
     Ok(axum::Json(serde_json::json!({})))
+}
+
+/// Withdraws this server's copy of the report that the server `origin`
+/// passed on under its id `id`. By the server that signed: it
+/// withdraws only what it passed on.
+async fn withdrawn(state: &AppState, origin: &str, id: &str) -> anyhow::Result<()> {
+    if state
+        .db
+        .withdraw_passed_on(origin, id, crate::history::now())
+        .await?
+    {
+        tracing::info!(peer = %origin, "another server withdrew a report it passed on");
+        crate::admin::broadcast_state(state).await;
+    }
+    Ok(())
 }
 
 /// `POST /s2s/1/report`: another server's staff pass a report on to this
@@ -264,43 +332,65 @@ pub(crate) async fn report(
     let failed = |e: anyhow::Error| failed("a report from another server", &e);
     // A channel that lives on this server only is, to another server,
     // not there: its room is answered like one this server does not
-    // have.
+    // have. Both are looked up whatever the first says, so the answer
+    // takes as long for the one as for the other.
     let hosts = async |room: &str| -> Result<bool, Response> {
-        Ok(state.db.room(room).await.map_err(failed)?.is_some()
-            && !state.db.room_is_local(room).await.map_err(failed)?)
+        let kept = state.db.room(room).await.map_err(failed)?.is_some();
+        let local = state.db.room_is_local(room).await.map_err(failed)?;
+        Ok(kept && !local)
     };
-    // The conversation it happened in, if this server hosts it, with
-    // its name if it is a public channel.
+    // The conversation it happened in, if this server hosts it.
     let hosted = match &report.room {
-        Some(room) if hosts(room).await? => {
-            let name = state
-                .db
-                .channel_by_room(room)
-                .await
-                .map_err(failed)?
-                .and_then(|(name, _)| name);
-            Some((room.as_str(), name))
-        }
-        _ => None,
+        Some(room) => hosts(room).await?,
+        None => false,
     };
-    let done = axum::Json(serde_json::json!({}));
-    // What it is about: one of this server's accounts, one of its
-    // channels, or something in a room it hosts. A report about an
-    // account or a channel it does not have is dropped, and answered
-    // like one that was kept.
+    // What it is about: an account or a channel with this server's
+    // domain, or something in a room this server hosts. Whether there
+    // is such an account or channel is not looked up here: the sender
+    // is answered first, and the same for one that is there and one
+    // that is not.
     let ours = |address: &str| {
         split_address(address)
             .1
             .is_some_and(|d| heimdall_proto::same_domain(d, &state.config.domain))
     };
+    let about_here = match &report.about {
+        ReportAbout::Person { address } | ReportAbout::Channel { address } if ours(address) => true,
+        ReportAbout::PrivateChannel { room } => hosts(room).await?,
+        _ => hosted,
+    };
+    if !about_here {
+        return Err(bad_request(refusal::NOT_ABOUT_HERE));
+    }
+    // Kept after the answer ([`work`]).
+    queue(
+        federation,
+        Job::Keep {
+            origin: signed.origin.clone(),
+            report: Box::new(report),
+            hosted,
+        },
+    )?;
+    Ok(axum::Json(serde_json::json!({})))
+}
+
+/// Keeps a report that the server `origin` passed on, for this
+/// server's staff. One about an account or a channel this server does
+/// not have, in no room it hosts, is dropped. `hosted` says this server
+/// hosts the room the report names.
+async fn keep(
+    state: &AppState,
+    origin: &str,
+    report: ForwardedReport,
+    hosted: bool,
+) -> anyhow::Result<()> {
     let known = match &report.about {
-        ReportAbout::Person { address } if ours(address) => state
+        ReportAbout::Person { address } => state
             .db
             .find_user(split_address(address).0)
-            .await
-            .map_err(failed)?
+            .await?
             .is_some(),
-        ReportAbout::Channel { address } if ours(address) => {
+        ReportAbout::Channel { address } => {
             let name = heimdall_proto::split_channel(address).map_or("", |(name, _)| name);
             // One that other servers can reach: a channel that lives
             // on this server only is, to another, not there.
@@ -311,35 +401,35 @@ pub(crate) async fn report(
                     &state.config.domain,
                     Some(heimdall_proto::Reach::Federated),
                 )
-                .await
-                .map_err(failed)?
+                .await?
                 .is_some()
         }
-        ReportAbout::PrivateChannel { room } => {
-            if !hosts(room).await? {
-                return Err(bad_request(refusal::NOT_ABOUT_HERE));
-            }
-            true
-        }
-        _ if hosted.is_some() => true,
-        _ => return Err(bad_request(refusal::NOT_ABOUT_HERE)),
+        // In a room this server hosts, or the handler had refused it.
+        _ => true,
     };
-    if !known && hosted.is_none() {
-        return Ok(done);
+    if !known && !hosted {
+        return Ok(());
     }
     // One sent twice is kept once.
-    if state
-        .db
-        .has_passed_on_report(&signed.origin, &report.id)
-        .await
-        .map_err(failed)?
-    {
-        return Ok(done);
+    if state.db.has_passed_on_report(origin, &report.id).await? {
+        return Ok(());
     }
-    let (room, channel) = match &hosted {
-        Some((room, name)) => (Some(*room), name.as_deref()),
-        None => (None, report.channel.as_deref()),
+    // The conversation it happened in, with its name if it is a public
+    // channel.
+    let name = match &report.room {
+        Some(room) if hosted => state
+            .db
+            .channel_by_room(room)
+            .await?
+            .and_then(|(name, _)| name),
+        _ => None,
     };
+    let (room, channel) = if hosted {
+        (report.room.as_deref(), name.as_deref())
+    } else {
+        (None, report.channel.as_deref())
+    };
+    let note = report.note.as_deref().map(str::trim).unwrap_or_default();
     let now = crate::history::now();
     let items = with_sane_times(report.items, now);
     // Its id here is this server's own: the sender chose the other.
@@ -360,19 +450,18 @@ pub(crate) async fn report(
             forward: false,
             forward_with_name: false,
             forward_note: false,
-            forwarded_by: Some(&signed.origin),
+            forwarded_by: Some(origin),
             origin_id: Some(&report.id),
             at: report.at.clamp(0, now),
         })
-        .await
-        .map_err(failed)?;
+        .await?;
     // Nobody named, and nothing it says.
-    tracing::info!(peer = %signed.origin, "another server passed on a report");
+    tracing::info!(peer = %origin, "another server passed on a report");
     crate::admin::tell_staff(
-        &state,
+        state,
         ServerRole::Moderator,
-        format!("A new report is waiting, passed on by {}.", signed.origin),
+        format!("A new report is waiting, passed on by {origin}."),
     );
-    crate::admin::broadcast_state(&state).await;
-    Ok(done)
+    crate::admin::broadcast_state(state).await;
+    Ok(())
 }

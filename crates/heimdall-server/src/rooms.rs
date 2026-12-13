@@ -2598,8 +2598,19 @@ async fn handle_inner(
             // A channel that lives on this server only is not there for
             // an account of another, nor is a room it moved away from:
             // the answer is the one for a room it holds no key to,
-            // whatever it holds.
-            if who.remote && db.room_is_local(&room).await? {
+            // whatever it holds. A room this server has nothing of
+            // gets the same answer, so the account cannot tell a name
+            // such a channel has from a name nothing has: the room of a
+            // public channel follows from its name. This server starts
+            // no room for another server's account, and follows none.
+            // All of it is looked up whatever the first says, so the
+            // answer takes as long for the one as for the other.
+            let hidden = who.remote && {
+                let local = db.room_is_local(&room).await?;
+                let moved = db.moved_room(&room).await?.is_some();
+                local || (stored.is_none() && found.is_none() && !moved)
+            };
+            if hidden {
                 send(RoomEvent::Error {
                     room: None,
                     request: None,
@@ -4039,6 +4050,18 @@ async fn handle_inner(
                 return Ok(send(err(local_account_refusal(&state.config.domain))));
             }
             let reach = crate::db::reach_of(was_local && !opens);
+            // A name is one of this server's names, and its own
+            // accounts give them out, as with the public list. An
+            // account of another server is refused before the name is
+            // looked at: what it would be told of a name that is taken,
+            // or that looks like one, would say which names channels on
+            // this server only have.
+            if who.remote && name.is_some() {
+                return Ok(send(err(format!(
+                    "Only an account of {} can make a channel public there.",
+                    state.config.domain
+                ))));
+            }
             // Made public, its room must be the one its name gives.
             let name = match name {
                 None => None,

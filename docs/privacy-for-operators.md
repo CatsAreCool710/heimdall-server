@@ -26,12 +26,11 @@ intends, not as a guarantee.
 - **Whether each channel is on this server only or open to other
   servers.** New channels are on this server only. Other servers are
   told nothing of such a channel: not its name, not that it exists, and
-  nothing that happens in it. One limit: the room of a public channel
-  comes from its name, so another server that guesses the name of a
-  public channel on this server only, and runs changed software, can
-  learn from the refusal that a channel of that name exists. It learns
-  nothing else, and it cannot do this for an invite-only channel, whose
-  room comes from a random key.
+  nothing that happens in it. The room of a public channel comes from
+  its name, so another server that runs changed software can ask for
+  the room of a name it guesses. The server answers that as it answers
+  for a name that no channel has, after the same lookups, so the other
+  server does not learn whether a channel of that name exists.
 - **Invite-only channels**: that they exist, their staff, rules and bans,
   and who is in them while connected, but not their names.
 - **Invite-only channels on the public list**: an Owner can put an

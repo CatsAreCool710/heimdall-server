@@ -1086,6 +1086,55 @@ async fn signed_post(
     send(&to.base, path, headers, body).await
 }
 
+/// Waits until `to` has worked through every report `from` passed on
+/// and every withdrawal it sent, up to now. A server answers those
+/// before it keeps or withdraws anything, one after the other in the
+/// order they came. So this puts a report of `from`'s straight into
+/// `to`'s database, has `from` take it back, waits for that to show
+/// and deletes what is left of it: whatever came before is done by
+/// then, also what left no trace.
+async fn reports_worked(from: &Server, to: &Server) {
+    use heimdall_proto::federation::WithdrawnReport;
+    use heimdall_proto::{ReportAbout, ReportCategory, ReportState};
+    let id = uuid::Uuid::now_v7().as_hyphenated().to_string();
+    let theirs = uuid::Uuid::now_v7().as_hyphenated().to_string();
+    let about = ReportAbout::Person {
+        address: format!("nobody@{}", to.config.domain),
+    };
+    let added = to
+        .db
+        .add_report(&crate::db::NewReportRow {
+            id: &id,
+            reporter: None,
+            from: "",
+            about: &about,
+            category: ReportCategory::Spam,
+            note: "",
+            items: &[],
+            room: None,
+            channel: None,
+            hub: None,
+            forward: false,
+            forward_with_name: false,
+            forward_note: false,
+            forwarded_by: Some(&from.config.domain),
+            origin_id: Some(&theirs),
+            at: crate::history::now() - 60,
+        })
+        .await
+        .unwrap();
+    assert!(added);
+    let body = WithdrawnReport { id: theirs };
+    let (status, said) = signed_post(from, to, "/report/withdraw", &body).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    eventually("the server worked through its reports", || async {
+        let kept = to.db.report(&id).await.unwrap().unwrap();
+        kept.report.state == ReportState::Withdrawn
+    })
+    .await;
+    assert!(to.db.delete_report(&id).await.unwrap());
+}
+
 #[tokio::test]
 async fn lookups_from_another_server_are_bounded() {
     let (org, net) = two(|_, section| {
@@ -1376,7 +1425,13 @@ async fn reports_from_another_server_are_checked_before_they_are_kept() {
     let pass = |report: ForwardedReport| {
         let (org, net) = (&org, &net);
         sent.fetch_add(1, Ordering::Relaxed);
-        async move { signed_post(org, net, "/report", &report).await }
+        async move {
+            let answer = signed_post(org, net, "/report", &report).await;
+            if answer.0 == StatusCode::OK {
+                reports_worked(org, net).await;
+            }
+            answer
+        }
     };
     let kept = || async { net.db.reports(false).await.unwrap() };
 
@@ -1678,6 +1733,17 @@ async fn say(link: &mut Link, frame: &LinkFrame) {
         .unwrap();
 }
 
+/// Starts `key`'s room at `hub`, as one of its own accounts' devices
+/// would: a hub starts no room for an account of another server.
+async fn started(hub: &Server, key: &RoomKey) {
+    let made = hub
+        .db
+        .create_room(&key.id(), &key.auth_key(), b"group", true, None)
+        .await
+        .unwrap();
+    assert_eq!(made, Ok(true));
+}
+
 /// The next frame the hub sends, or `None` once it closed the link.
 async fn heard(link: &mut Link) -> Option<LinkFrame> {
     use futures_util::StreamExt;
@@ -1742,8 +1808,9 @@ const NO_ACCESS: &str = "You do not have access to that conversation.";
 
 #[tokio::test]
 async fn a_follower_is_held_to_its_own_accounts_and_fresh_proofs() {
-    let (_org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
+    let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
     let key = RoomKey::random();
+    started(&org, &key).await;
     let challenge = vec![7u8; 32];
     let sam = heimdall_proto::address_key("Sam", NET);
     let intro = |conn: u64, account: &str| LinkFrame::Conn {
@@ -2584,6 +2651,7 @@ async fn an_account_the_operator_cut_off_leaves_no_notes_and_opens_no_rooms() {
     .await;
     let (kim, _) = account(&org, "Kim", 1).await;
     let key = RoomKey::random();
+    started(&org, &key).await;
     let challenge = vec![7u8; 32];
     let sam = heimdall_proto::address_key("Sam", NET);
     let ana = heimdall_proto::address_key("Ana", NET);
@@ -2728,6 +2796,7 @@ async fn an_account_the_operator_cut_off_leaves_no_notes_and_opens_no_rooms() {
 async fn blocking_a_server_closes_its_link_and_drops_what_waited_for_it() {
     let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
     let key = RoomKey::random();
+    started(&org, &key).await;
     let challenge = vec![7u8; 32];
     let sam = heimdall_proto::address_key("Sam", NET);
     let mut follower = link(&net, ORG).await;
@@ -2824,8 +2893,9 @@ async fn hears<T>(link: &mut Link, mut pick: impl FnMut(LinkFrame) -> Option<T>)
 
 #[tokio::test]
 async fn a_follower_is_held_to_the_floor_and_the_frame_rate() {
-    let (_org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
+    let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
     let key = RoomKey::random();
+    started(&org, &key).await;
     let room = key.id();
     let challenge = vec![7u8; 32];
     let sam = heimdall_proto::address_key("Sam", NET);
@@ -2861,29 +2931,6 @@ async fn a_follower_is_held_to_the_floor_and_the_frame_rate() {
         })
         .await;
     }
-    say(
-        &mut hostile,
-        &LinkFrame::Request {
-            conn: 1,
-            request: RoomRequest::Create {
-                room: room.clone(),
-                group_info: b"info".to_vec(),
-                closable: true,
-            },
-        },
-    )
-    .await;
-    hears(&mut hostile, |frame| {
-        matches!(
-            frame,
-            LinkFrame::Events {
-                event: RoomEvent::Accepted { .. },
-                ..
-            }
-        )
-        .then_some(())
-    })
-    .await;
 
     // Audio before anyone has the floor goes nowhere.
     say_audio(&voice, 2, 0, 9);
@@ -3229,6 +3276,7 @@ async fn open_as(link: &mut Link, conn: u64, account: &str, key: &RoomKey) {
 async fn a_server_has_one_link_and_a_block_reaches_it() {
     let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
     let key = RoomKey::random();
+    started(&org, &key).await;
     let sam = heimdall_proto::address_key("Sam", NET);
     let kim = heimdall_proto::address_key("Kim", NET);
     // A hostile server opens a link, puts a device in a room, and opens
@@ -3252,6 +3300,7 @@ async fn a_server_has_one_link_and_a_block_reaches_it() {
 async fn an_account_cut_off_while_connected_leaves_its_rooms() {
     let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
     let key = RoomKey::random();
+    started(&org, &key).await;
     let sam = heimdall_proto::address_key("Sam", NET);
     let kim = heimdall_proto::address_key("Kim", NET);
     let mut follower = link(&net, ORG).await;
@@ -3599,6 +3648,7 @@ async fn a_report_from_another_server_is_no_larger_than_one_made_here() {
     assert!(net.db.reports(false).await.unwrap().is_empty());
     let (status, _) = signed_post(&org, &net, "/report", &report(4_000)).await;
     assert_eq!(status, StatusCode::OK);
+    reports_worked(&org, &net).await;
     assert_eq!(net.db.reports(false).await.unwrap().len(), 1);
 }
 
@@ -3830,6 +3880,7 @@ async fn a_server_withdraws_only_the_reports_it_passed_on() {
             StatusCode::OK
         );
     }
+    reports_worked(&org, &net).await;
     // One that a third server passed on, under the same id as the
     // first: a server's ids are its own.
     let other = uuid::Uuid::now_v7().as_hyphenated().to_string();
@@ -3875,7 +3926,13 @@ async fn a_server_withdraws_only_the_reports_it_passed_on() {
     let withdraw = |id: &str| {
         let (org, net) = (&org, &net);
         let body = WithdrawnReport { id: id.into() };
-        async move { signed_post(org, net, "/report/withdraw", &body).await }
+        async move {
+            let answer = signed_post(org, net, "/report/withdraw", &body).await;
+            if answer.0 == StatusCode::OK {
+                reports_worked(org, net).await;
+            }
+            answer
+        }
     };
 
     // What is no id is refused. One this server never got is answered

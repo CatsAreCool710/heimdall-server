@@ -541,12 +541,15 @@ A channel is on this server only, or open to other servers.
   tries to open it is answered "You do not have access to that
   conversation.", as for a room it has no key to. Nothing about the
   channel crosses a link to another server. A room's id follows from a
-  public channel's name, so another server can open the room before
-  the channel is there. When the channel is made, your server closes
-  the room for that server's accounts and stops sending it what the
-  room keeps. A report from another server that names the channel's
-  room is refused like one that names a room your server does not
-  have.
+  public channel's name, so another server can ask for the room of a
+  name it guesses. It gets the same answer, "You do not have access to
+  that conversation.", for a channel on this server only, for a name
+  that no channel has and for a wrong key, and your server looks up
+  the same things before each of those answers. Your server starts no
+  room for an account of another server: such an account opens only a
+  room that one of your accounts started. A report from another server
+  that names the channel's room is refused like one that names a room
+  your server does not have.
 - A channel that is open to other servers is written with `#` in front
   and the server after it: `#General@example.org`. Accounts of the
   servers yours talks to can find it and join it.
@@ -557,6 +560,11 @@ channel can open it to other servers as they create it, and one of the
 channel's Owners can open it later, from an app. Opening a channel moves
 it to a new room and changes its address from `&General` to
 `#General@example.org`. Links to it that were made before stop working.
+Only an account of your server gives a channel that your server hosts a
+public name. An Owner of the channel on another server who tries is
+told "Only an account of example.org can make a channel public there.",
+whatever the name is, so the answer does not say which names your
+channels have.
 There is no command for opening a channel on the server, and nothing
 makes an open channel local again.
 

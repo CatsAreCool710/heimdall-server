@@ -247,6 +247,10 @@ impl Federation {
         for domain in state.db.delivery_domains().await? {
             federation.kick(state, &domain, false);
         }
+        // The reports other servers pass on, one after the other.
+        if let Some(jobs) = federation.report_jobs_out.lock().take() {
+            background.spawn(super::reports::work(state.clone(), jobs));
+        }
         let state = state.clone();
         background.spawn(async move {
             while let Some(kept) = rx.recv().await {

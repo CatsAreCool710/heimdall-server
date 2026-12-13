@@ -2900,6 +2900,59 @@ async fn a_channels_staff_act_from_another_server() {
     kim.open(&new_key, None).await;
     sam.open(&new_key, Some(ORG)).await;
 
+    // An owner on another server gives the channel no public name:
+    // names are example.org's, and its own accounts give them out. The
+    // answer is the same for a name a channel on that server only has
+    // and for a name nothing has.
+    let staff_room = RoomKey::for_channel("Staff", ORG, heimdall_proto::Reach::Local).id();
+    let staff = kim_secret.sign_roster(&NextRoster::first(&staff_room).roster(vec![Admin {
+        address: kim.address.clone(),
+        key: kim_secret.identity_key(),
+        level: Level::Owner,
+    }]));
+    kim.ask(RoomRequest::ChannelCreate {
+        name: "Staff".into(),
+        roster: Some(staff),
+        rules: None,
+        federated: false,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::Channel { created: true, .. }).then_some(()))
+        .await;
+    let mut answers = Vec::new();
+    // The name itself, one that looks like it, and one nothing has.
+    for name in ["Staff", "Sta\u{444}f", "Nothing"] {
+        let named = RoomKey::for_channel(name, ORG, heimdall_proto::Reach::Federated);
+        let public = rules(&named.id(), 5, &[&format!("@{EDU}")]);
+        sam.ask(RoomRequest::MoveChannel {
+            open: false,
+            room: new_room.clone(),
+            new_room: named.id(),
+            auth_key: named.auth_key(),
+            name: Some(name.into()),
+            policy: sam_secret.sign_policy(&public),
+            version: 5,
+            move_signature: sam_secret.sign_move(&new_room, &named.id(), 5),
+            epoch: 0,
+            data: b"sealed move note".to_vec(),
+            signature: staff_signs(
+                &sam,
+                &sam_secret,
+                &new_room,
+                ORG,
+                unix_now(),
+                &format!("move {}", named.id()),
+            ),
+        })
+        .await;
+        answers.push(refused(&mut sam).await);
+    }
+    assert_eq!(
+        answers[0],
+        format!("Only an account of {ORG} can make a channel public there.")
+    );
+    assert!(answers.iter().all(|a| *a == answers[0]), "{answers:?}");
+
     // And deletes it for everyone.
     sam.ask(RoomRequest::CloseChannel {
         room: new_room.clone(),
@@ -3227,6 +3280,11 @@ async fn a_follower_keeps_its_own_people_to_a_channels_bans() {
 /// Asks as server staff, and gives what the server said was done.
 async fn staff_asks(person: &mut Person, request: heimdall_proto::AdminRequest) -> String {
     person.send(ClientMessage::Admin(request)).await;
+    staff_told(person).await
+}
+
+/// What the server says was done with what a member of its staff asked.
+async fn staff_told(person: &mut Person) -> String {
     loop {
         match person.next().await {
             // Staff are told of each new report as it comes.
@@ -5591,8 +5649,12 @@ async fn a_report_taken_back_is_withdrawn_where_it_was_passed_on() {
         );
     }
     let there = || async { net.db.reports(true).await.unwrap() };
+    // The other server answers first and keeps a report after.
+    settles("the reports did not arrive", || async {
+        there().await.len() == 2
+    })
+    .await;
     let copies = there().await;
-    assert_eq!(copies.len(), 2);
     assert!(
         copies.iter().all(|k| k.contents
             && k.report.state == ReportState::Open
@@ -7545,31 +7607,37 @@ async fn an_owner_makes_a_pairing_ticket_in_an_app() {
     assert!(quiet.db.audit_list(0).await.unwrap().is_empty());
 }
 
-/// A room's id follows from a public channel's name, so another server
-/// can open the room of a channel on one server only before the channel
-/// is there, while nothing is in it. When the channel is made, that
-/// server's accounts are put out of the room and it follows the room no
-/// more: nothing the channel keeps goes to it.
+/// A room's id follows from a public channel's name, so an account of
+/// another server can ask for the room of a channel on one server only
+/// by guessing the name. It is told the same whether the channel is
+/// there or not, and the same as for a room it holds no key to: this
+/// server starts no room for another server's account. Nor does that
+/// account's server follow the room, before the channel is made or
+/// after.
 #[tokio::test]
-async fn a_room_opened_ahead_of_a_local_channel_is_closed_to_the_other_server() {
+async fn another_servers_account_cannot_tell_a_local_channel_from_no_channel() {
     use heimdall_proto::Reach;
     use heimdall_proto::moderation::{Admin, Level, NextRoster};
+    const NO_ACCESS: &str = "You do not have access to that conversation.";
     let all = servers(&[ORG, NET], |_, _| {}).await;
     let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
     let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
     let key = RoomKey::for_channel("Staff", ORG, Reach::Local);
     let room = key.id();
-    let followers = || async { all[0].db.room_followers(&room).await.unwrap() };
+    let followers = async |room: &str| all[0].db.room_followers(room).await.unwrap();
 
-    // Sam's server opens the room at example.org ahead of the channel.
-    assert_eq!(let_in(&mut sam, &key, Some(ORG)).await, Ok(()));
-    settles("example.net follows the room", || async {
-        followers().await == [NET]
-    })
-    .await;
+    // Nothing has the name yet, and nothing has this other one.
+    let nothing = RoomKey::for_channel("Cellar", ORG, Reach::Local);
+    for key in [&key, &nothing, &RoomKey::random()] {
+        assert_eq!(
+            let_in(&mut sam, key, Some(ORG)).await,
+            Err(NO_ACCESS.into())
+        );
+        assert!(followers(&key.id()).await.is_empty());
+        assert!(all[0].db.room(&key.id()).await.unwrap().is_none());
+    }
 
-    // Kim makes &Staff. Sam is told the room closed, and example.net
-    // follows it no more.
+    // Kim makes &Staff, and talks in it.
     let roster = kim_secret.sign_roster(&NextRoster::first(&room).roster(vec![Admin {
         address: kim.address.clone(),
         key: kim_secret.identity_key(),
@@ -7584,24 +7652,22 @@ async fn a_room_opened_ahead_of_a_local_channel_is_closed_to_the_other_server() 
     .await;
     kim.find(|e| matches!(e, RoomEvent::Channel { created: true, .. }).then_some(()))
         .await;
-    sam.find(|e| matches!(e, RoomEvent::Closed { .. }).then_some(()))
-        .await;
-    settles("no server follows the room", || async {
-        followers().await.is_empty()
-    })
-    .await;
-
-    // What the channel keeps from here on waits for no server, and Sam
-    // does not get in again.
     kim.open(&key, None).await;
     kim.say(&key, b"sealed", b"token").await;
     kim.find(|e| matches!(e, RoomEvent::Message { .. }).then_some(()))
         .await;
-    assert_eq!(
-        let_in(&mut sam, &key, Some(ORG)).await,
-        Err("You do not have access to that conversation.".into())
-    );
-    assert!(followers().await.is_empty());
+
+    // Sam is told what he was told before, for the name a channel has
+    // and for the name nothing has.
+    for key in [&key, &nothing] {
+        assert_eq!(
+            let_in(&mut sam, key, Some(ORG)).await,
+            Err(NO_ACCESS.into())
+        );
+        assert!(followers(&key.id()).await.is_empty());
+    }
+    // Kim's own server opens a room nothing has for her, as before.
+    assert_eq!(let_in(&mut kim, &RoomKey::random(), None).await, Ok(()));
 }
 
 /// When a guest's pass ends, the guest's server follows the channel no
