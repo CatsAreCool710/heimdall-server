@@ -320,7 +320,7 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
                     "{name} is a server owner. Owners can only be disabled from the server's command line."
                 ));
             }
-            crate::actions::below(&actor, &account)?;
+            crate::actions::below(actor, &account)?;
             db.set_disabled(&account.username, true)
                 .await
                 .map_err(internal)?;
@@ -352,7 +352,7 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
                     "{name} is a server owner. Owners can only be enabled from the server's command line."
                 ));
             }
-            crate::actions::below(&actor, &account)?;
+            crate::actions::below(actor, &account)?;
             db.set_disabled(&account.username, false)
                 .await
                 .map_err(internal)?;
