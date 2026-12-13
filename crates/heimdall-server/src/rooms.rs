@@ -2632,7 +2632,6 @@ async fn handle_inner(
             auth_key,
             proof,
             watch,
-            ticket,
             accept,
         } => {
             // Push watches stay with a device's own server.
@@ -2701,8 +2700,8 @@ async fn handle_inner(
             // Not for an account of another server and a channel that
             // is on this server only: asking its server would take
             // longer than the answer for a room that is not there.
-            let guest_key = match (&accept, &ticket) {
-                (Some(_), Some(_))
+            let guest_key = match &accept {
+                Some(_)
                     if matches!(db.channel_by_room(&room).await?, Some((None, _)))
                         && !(who.remote && db.room_is_local(&room).await?)
                         && !db.is_member(&room, user_id).await? =>
@@ -2863,12 +2862,13 @@ async fn handle_inner(
                         // alone gets the answer it gets when there is
                         // room.
                         if private && !on_staff(&found, &state.rooms.lock().account(conn)) {
-                            let why = match &ticket {
+                            let why = match &accept {
                                 None => Some(heimdall_proto::TicketRefusal::Needed),
-                                Some(ticket) if !db.is_ticket(&room, ticket).await? => {
-                                    Some(heimdall_proto::TicketRefusal::Unknown)
+                                Some(accept) => {
+                                    let record = db.ticket_record(&room, &accept.ticket).await?;
+                                    (!record.is_some_and(|r| r.taken_with(&room, accept)))
+                                        .then_some(heimdall_proto::TicketRefusal::Unknown)
                                 }
-                                Some(_) => None,
                             };
                             if let Some(why) = why {
                                 return Ok(send(RoomEvent::TicketRefused { room, why }));
@@ -2894,30 +2894,38 @@ async fn handle_inner(
                 if private && !db.is_member(&room, user_id).await? {
                     let account = state.rooms.lock().account(conn);
                     if !on_staff(&found, &account) {
-                        // A ticket is taken only with the account's
-                        // own signature for it: for this ticket, with
-                        // what it makes of its holder. The device signs
-                        // what the link says, and a link that says
-                        // other than the ticket was changed on the way.
+                        // A ticket is never sent. The account's device
+                        // signs for it twice. With the ticket's own
+                        // key: it holds the ticket, which knowing the
+                        // hash does not show. With the account's key:
+                        // for this ticket, with what it makes of its
+                        // holder. The device signs what the link says,
+                        // and a link that says other than the ticket
+                        // was changed on the way.
                         let now = u64::try_from(history::now()).unwrap_or(0);
                         let mut record = None;
-                        let pass = match &ticket {
+                        let pass = match &accept {
                             None => Err(heimdall_proto::TicketRefusal::Needed),
-                            Some(ticket) => {
-                                let hash = ticket.hash();
-                                record = db.ticket_record(&room, ticket).await?;
-                                let agreed = |pass: crate::db::TicketPass| {
-                                    accept.as_ref().is_some_and(|accept| {
+                            Some(accept) => {
+                                record = db.ticket_record(&room, &accept.ticket).await?;
+                                let held = record
+                                    .as_ref()
+                                    .is_some_and(|r| accept.proved(&room, &r.key));
+                                if held {
+                                    let agreed = |pass: crate::db::TicketPass| {
                                         join_signed(
                                             accept,
                                             guest_key.as_deref(),
                                             (&room, &account),
-                                            (&hash, pass),
+                                            pass,
                                             now,
                                         )
-                                    })
-                                };
-                                db.use_ticket(&room, ticket, &account, &agreed).await?
+                                    };
+                                    db.use_ticket(&room, &accept.ticket, &account, &agreed)
+                                        .await?
+                                } else {
+                                    Err(heimdall_proto::TicketRefusal::Unknown)
+                                }
                             }
                         };
                         let pass = match pass {
@@ -3116,6 +3124,7 @@ async fn handle_inner(
         RoomRequest::CreateTicket {
             room,
             hash,
+            key,
             label,
             expires_in,
             uses,
@@ -3143,26 +3152,24 @@ async fn handle_inner(
                 listener,
             };
             let terms = match terms.checked() {
-                Ok(terms) if hash.len() == 32 => terms,
+                // A hash, an Ed25519 key and an Ed25519 signature: what
+                // is kept for the members' devices is of a known size.
+                Ok(terms) if hash.len() == 32 && key.len() == 32 && signature.len() == 64 => terms,
                 Ok(_) => return Ok(send(err("That invite link cannot be made."))),
                 Err(why) => return Ok(send(err(&why.to_string()))),
             };
-            // The maker's device signs the hash and every term, with
-            // the room, the maker and the time. No ticket is taken
-            // without, so a server that passes the request on changes
-            // nothing of it. One from the channel's staff is checked
+            // The maker's device signs the hash, the ticket's key and
+            // every term, with the room, the maker and the time, so a
+            // server that passes the request on changes nothing of
+            // it. One from the channel's staff is checked
             // here against the signed staff list. A member's is kept
             // as it came: the key that counts for it is the one in the
             // member's credentials in the encrypted group, which this
             // server does not see, and the members' devices check it.
             let account = state.rooms.lock().account(conn);
-            let Some(signature) = signature else {
-                return Ok(send(err(
-                    "This app is too old to make invite links on this server. Update it.",
-                )));
-            };
             let record = heimdall_proto::TicketRecord {
                 hash: hash.clone(),
+                key,
                 label: terms.label.clone(),
                 expires_in: terms.expires_in,
                 uses: terms.uses,
@@ -4987,18 +4994,17 @@ async fn published_key(
 }
 
 /// Whether `accept` is the signature of the account at `account` for
-/// joining `room` with a ticket: the ticket of hash `hash`, with what
-/// that ticket makes of its holder, signed just now by the key the
-/// account publishes.
+/// joining `room` with the ticket it names: with what that ticket
+/// makes of its holder, signed just now by the key the account
+/// publishes.
 fn join_signed(
     accept: &heimdall_proto::JoinAccept,
     key: Option<&[u8]>,
     (room, account): (&str, &str),
-    (hash, pass): (&[u8], crate::db::TicketPass),
+    pass: crate::db::TicketPass,
     now: u64,
 ) -> bool {
     heimdall_proto::same_address(&accept.address, account)
-        && accept.ticket == hash
         && accept.seconds == pass.guest.unwrap_or(0)
         && accept.listener == pass.listener
         && accept.at.abs_diff(now) <= heimdall_proto::GUEST_ACCEPT_SKEW

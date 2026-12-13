@@ -400,7 +400,6 @@ pub(crate) async fn route(
             auth_key,
             proof,
             watch,
-            ticket,
             accept,
         } if !heimdall_proto::same_domain(&hub, &state.config.domain) => {
             // An account that is local to this server opens nothing at
@@ -428,7 +427,6 @@ pub(crate) async fn route(
                 auth_key,
                 proof,
                 watch,
-                ticket,
                 accept,
             };
             open(state, &federation, conn, challenge, wanted);
@@ -508,11 +506,9 @@ struct Wanted {
     /// The push watch the device listens with. It stays here: the hub
     /// never learns of it.
     watch: Option<String>,
-    /// The join ticket the device sent, for the hub to check: passed
-    /// on with the request and kept nowhere here.
-    ticket: Option<heimdall_proto::JoinTicket>,
-    /// What the device signed for a guest pass, for the hub to check
-    /// and keep: passed on as it came.
+    /// What the device signed to join with a join ticket, for the hub
+    /// to check and keep: passed on as it came. The ticket itself is
+    /// sent to no server.
     accept: Option<heimdall_proto::JoinAccept>,
 }
 
@@ -531,7 +527,6 @@ fn open(
         auth_key,
         proof,
         watch,
-        ticket,
         accept,
     } = wanted;
     let send = |event: RoomEvent| state.rooms.lock().send(conn, &event);
@@ -591,7 +586,6 @@ fn open(
         auth_key,
         proof,
         watch: None,
-        ticket,
         accept,
     };
     let intro = LinkFrame::Conn {

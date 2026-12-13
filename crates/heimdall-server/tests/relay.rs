@@ -205,14 +205,15 @@ fn member_signed(request: RoomRequest) -> RoomRequest {
         RoomRequest::CreateTicket {
             room,
             hash,
+            key,
             label,
             expires_in,
             uses,
             guest,
             listener,
             made: 0,
-            signature: None,
-        } => {
+            signature,
+        } if signature.is_empty() => {
             let terms = heimdall_proto::TicketTerms {
                 label: label.clone(),
                 expires_in,
@@ -224,20 +225,21 @@ fn member_signed(request: RoomRequest) -> RoomRequest {
             let record = AccountSecret::generate().sign_ticket(
                 &room,
                 "member@example.org",
-                &hash,
+                (&hash, &key),
                 &terms,
                 made,
             );
             RoomRequest::CreateTicket {
                 room,
                 hash,
+                key,
                 label,
                 expires_in,
                 uses,
                 guest,
                 listener,
                 made,
-                signature: Some(record.signature),
+                signature: record.signature,
             }
         }
         other => other,
@@ -454,7 +456,6 @@ impl Person {
             auth_key: key.auth_key(),
             proof: key.prove(&self.challenge),
             watch: watch.map(Into::into),
-            ticket: Some(test_ticket(key)),
             accept: self.accept(key, &test_ticket(key), 0, false),
         }
     }
@@ -477,14 +478,7 @@ impl Person {
     ) -> Option<heimdall_proto::JoinAccept> {
         let at = u64::try_from(heimdall_server::history::now()).unwrap();
         self.secret.as_ref().map(|secret| {
-            secret.sign_join_accept(
-                &key.id(),
-                &self.address(),
-                &ticket.hash(),
-                seconds,
-                listener,
-                at,
-            )
+            secret.sign_join_accept(&key.id(), &self.address(), ticket, seconds, listener, at)
         })
     }
 
@@ -501,7 +495,7 @@ impl Person {
             && matches!(
                 event,
                 RoomEvent::TicketRefused {
-                    why: heimdall_proto::TicketRefusal::Terms,
+                    why: heimdall_proto::TicketRefusal::Needed,
                     ..
                 }
             )
@@ -2271,7 +2265,6 @@ async fn rooms_open_only_with_their_key() {
         auth_key: other.auth_key(),
         proof: other.prove(&kim.challenge),
         watch: None,
-        ticket: None,
         accept: None,
     };
     send_room(&mut kim.ws, squat).await;
@@ -3844,7 +3837,6 @@ async fn sleeping_devices_get_encrypted_push() {
         proof: room.prove(&challenge),
         // Watched only once open, below: that counts as listening too.
         watch: None,
-        ticket: None,
         accept: None,
     };
     send_room(&mut phone, open).await;
@@ -4606,13 +4598,14 @@ fn let_in_request(key: &RoomKey) -> RoomRequest {
     RoomRequest::CreateTicket {
         room: key.id(),
         hash: test_ticket(key).hash().to_vec(),
+        key: test_ticket(key).key(),
         label: None,
         expires_in: None,
         uses: None,
         guest: None,
         listener: false,
         made: 0,
-        signature: None,
+        signature: Vec::new(),
     }
 }
 
@@ -6868,6 +6861,10 @@ async fn a_full_channel_takes_no_new_members_not_even_staff() {
     let mut ana = connect(&server.url, "Ana").await;
     // Full: she is told how many members it has, not let in.
     async fn full(person: &mut Person, key: &RoomKey, members: u32) {
+        // Told only to one who holds a ticket, and signs for it.
+        if person.secret.is_none() {
+            with_identity(person).await;
+        }
         let open = person.open_request(key, None);
         send_room(&mut person.ws, open).await;
         assert_eq!(
@@ -8909,7 +8906,7 @@ async fn open_with(
         }
         None => None,
     };
-    open_signed(person, key, ticket, accept).await
+    open_signed(person, key, accept).await
 }
 
 /// What a guest's device signs to join the room of `key` with guest
@@ -8923,7 +8920,7 @@ fn guest_accept(
     seconds: u32,
 ) -> heimdall_proto::JoinAccept {
     let at = u64::try_from(heimdall_server::history::now()).unwrap();
-    secret.sign_join_accept(&key.id(), address, &ticket.hash(), seconds, false, at)
+    secret.sign_join_accept(&key.id(), address, ticket, seconds, false, at)
 }
 
 /// Opens the room of `key` with guest pass `ticket`, signed for as the
@@ -8936,7 +8933,7 @@ async fn open_as_guest(
     seconds: u32,
 ) -> RoomEvent {
     let accept = guest_accept(key, ticket, secret, address, seconds);
-    open_signed(person, key, Some(ticket), Some(accept)).await
+    open_signed(person, key, Some(accept)).await
 }
 
 /// Opens the room of `key` with listen-only `ticket`, signed for as
@@ -8950,7 +8947,7 @@ async fn open_to_listen(
         with_identity(person).await;
     }
     let accept = person.accept(key, ticket, 0, true);
-    open_signed(person, key, Some(ticket), accept).await
+    open_signed(person, key, accept).await
 }
 
 /// Publishes an identity key for `person`'s account, and gives its
@@ -8982,6 +8979,7 @@ fn staff_signed(admin: &ChannelAdmin, by: &str, request: RoomRequest) -> RoomReq
     let RoomRequest::CreateTicket {
         room,
         hash,
+        key,
         label,
         expires_in,
         uses,
@@ -9002,12 +9000,13 @@ fn staff_signed(admin: &ChannelAdmin, by: &str, request: RoomRequest) -> RoomReq
     // Terms no ticket can have are refused whatever signs them.
     let terms = terms.clone().checked().unwrap_or(terms);
     let made = u64::try_from(heimdall_server::history::now()).unwrap();
-    let record = admin.0.sign_ticket(&room, by, &hash, &terms, made);
+    let record = admin.0.sign_ticket(&room, by, (&hash, &key), &terms, made);
     RoomRequest::CreateTicket {
         made,
-        signature: Some(record.signature),
+        signature: record.signature,
         room,
         hash,
+        key,
         label,
         expires_in,
         uses,
@@ -9021,7 +9020,6 @@ fn staff_signed(admin: &ChannelAdmin, by: &str, request: RoomRequest) -> RoomReq
 async fn open_signed(
     person: &mut Person,
     key: &RoomKey,
-    ticket: Option<&heimdall_proto::JoinTicket>,
     accept: Option<heimdall_proto::JoinAccept>,
 ) -> RoomEvent {
     send_room(
@@ -9033,7 +9031,6 @@ async fn open_signed(
             auth_key: key.auth_key(),
             proof: key.prove(&person.challenge),
             watch: None,
-            ticket: ticket.cloned(),
             accept,
         },
     )
@@ -9060,12 +9057,13 @@ fn create_ticket(
     signed: Option<(u64, Vec<u8>)>,
 ) -> RoomRequest {
     let (made, signature) = match signed {
-        Some((made, signature)) => (made, Some(signature)),
-        None => (0, None),
+        Some((made, signature)) => (made, signature),
+        None => (0, Vec::new()),
     };
     RoomRequest::CreateTicket {
         room: key.id(),
         hash: ticket.hash().to_vec(),
+        key: ticket.key(),
         label: None,
         expires_in: None,
         uses,
@@ -9120,13 +9118,14 @@ async fn an_invite_only_channel_takes_new_members_only_with_a_ticket() {
         RoomRequest::CreateTicket {
             room: room.clone(),
             hash: one.hash().to_vec(),
+            key: one.key(),
             label: Some(" Choir ".into()),
             expires_in: Some(3600),
             uses: Some(1),
             guest: None,
             listener: false,
             made: 0,
-            signature: None,
+            signature: Vec::new(),
         },
     )
     .await;
@@ -9137,19 +9136,56 @@ async fn an_invite_only_channel_takes_new_members_only_with_a_ticket() {
         panic!("no ticket");
     };
     assert_eq!(hash, one.hash());
+    // The ticket's hash is not the ticket. Whoever knows the hash, as
+    // every server on the way does, and signs for it with the account's
+    // own key, is not let in: the second signature is the ticket's, and
+    // only the ticket makes it. No use is counted.
+    let bo_keys = with_identity(&mut bo).await;
+    let now = u64::try_from(heimdall_server::history::now()).unwrap();
+    let guessed = JoinTicket::random();
+    let signed = bo_keys.sign_join_accept(&room, "bo@example.org", &guessed, 0, false, now);
+    for forged in [
+        // Proved with another ticket.
+        heimdall_proto::JoinAccept {
+            ticket: one.hash().to_vec(),
+            ..signed.clone()
+        },
+        // The account's own signature, twice.
+        heimdall_proto::JoinAccept {
+            ticket: one.hash().to_vec(),
+            proof: signed.signature.clone(),
+            ..signed.clone()
+        },
+        // No proof at all.
+        heimdall_proto::JoinAccept {
+            ticket: one.hash().to_vec(),
+            proof: Vec::new(),
+            ..signed.clone()
+        },
+    ] {
+        assert_eq!(
+            open_signed(&mut bo, &key, Some(forged)).await,
+            refused_as(TicketRefusal::Unknown)
+        );
+    }
+    assert_eq!(
+        server.db.tickets(&room, None).await.unwrap()[0].uses_left,
+        Some(1)
+    );
     // What is no ticket is refused: a hash of the wrong length, no uses,
     // no time, a label that is too long or has a line break.
     let other = JoinTicket::random();
     let shaped = |hash: Vec<u8>, label: Option<&str>, expires_in, uses| RoomRequest::CreateTicket {
         room: room.clone(),
         hash,
+        key: other.key(),
         label: label.map(str::to_string),
         expires_in,
         uses,
         guest: None,
         listener: false,
         made: 0,
-        signature: None,
+        signature: Vec::new(),
     };
     let long = "x".repeat(65);
     // Each is refused with what is wrong with it.
@@ -9219,15 +9255,26 @@ async fn an_invite_only_channel_takes_new_members_only_with_a_ticket() {
         .unwrap()
         .as_secs() as i64
         - 1;
+    // Written as the server keeps a ticket it took: with the record
+    // its maker signed, which has the ticket's key.
+    let record = AccountSecret::generate().sign_ticket(
+        &room,
+        "kim@example.org",
+        (&late.hash(), &late.key()),
+        &heimdall_proto::TicketTerms::default(),
+        0,
+    );
     server
         .db
-        .create_ticket(
+        .create_pass(
             &room,
             &late.hash(),
             "kim@example.org",
             None,
             Some(past),
             None,
+            heimdall_server::db::TicketPass::default(),
+            Some(&record),
         )
         .await
         .unwrap()
@@ -9392,16 +9439,9 @@ async fn an_invite_only_channel_takes_new_members_only_with_a_ticket() {
         "Only this channel's staff",
     )
     .await;
-    // A ticket nobody signed is from an app of before, and is refused
-    // whoever sends it.
+    // A ticket nobody signed is refused whoever sends it.
     send_room_as_is(&mut kim.ws, create_ticket(&key, &staff_only, None, None)).await;
-    refused(
-        &mut kim.ws,
-        &room,
-        "create_ticket",
-        "too old to make invite links",
-    )
-    .await;
+    refused(&mut kim.ws, &room, "create_ticket", "cannot be made").await;
     // Signed by the staff's key for another ticket, it is no staff
     // member's signature for this one. Nor is one for this ticket with
     // other terms, in another account's name, or made at another time:
@@ -9413,7 +9453,10 @@ async fn an_invite_only_channel_takes_new_members_only_with_a_ticket() {
     };
     let now = u64::try_from(heimdall_server::history::now()).unwrap();
     let sign = |by: &str, hash: &[u8], terms: &heimdall_proto::TicketTerms, made: u64| {
-        admin.0.sign_ticket(&room, by, hash, terms, made).signature
+        admin
+            .0
+            .sign_ticket(&room, by, (hash, &staff_only.key()), terms, made)
+            .signature
     };
     let kim_is = "kim@example.org";
     let only_staff = "Only this channel's staff";
@@ -11117,13 +11160,14 @@ async fn an_admin_moves_a_channel_to_a_new_key_after_a_guest_pass() {
     let ticket_for = |ticket: &JoinTicket, guest| RoomRequest::CreateTicket {
         room: room.clone(),
         hash: ticket.hash().to_vec(),
+        key: ticket.key(),
         label: None,
         expires_in: None,
         uses: Some(1),
         guest,
         listener: false,
         made: 0,
-        signature: None,
+        signature: Vec::new(),
     };
     // Ana, an admin, and Bo, a moderator, are on the staff and need no
     // ticket. Sam joins for two seconds.
@@ -11275,13 +11319,14 @@ async fn a_guest_is_put_out_when_the_pass_ends() {
     let pass_for = |ticket: &JoinTicket, guest| RoomRequest::CreateTicket {
         room: room.clone(),
         hash: ticket.hash().to_vec(),
+        key: ticket.key(),
         label: None,
         expires_in: None,
         uses: Some(3),
         guest,
         listener: false,
         made: 0,
-        signature: None,
+        signature: Vec::new(),
     };
 
     // A pass lasts 30 days at most, and not no time at all.
@@ -11301,13 +11346,7 @@ async fn a_guest_is_put_out_when_the_pass_ends() {
     // good.
     let not_signed = "not the one a member of the channel's staff signed";
     send_room_as_is(&mut kim.ws, pass_for(&pass, Some(4))).await;
-    refused(
-        &mut kim.ws,
-        &room,
-        "create_ticket",
-        "too old to make invite links",
-    )
-    .await;
+    refused(&mut kim.ws, &room, "create_ticket", "cannot be made").await;
     // Signed with a key that is not hers on the staff list, it is not
     // hers.
     send_room(&mut kim.ws, pass_for(&pass, Some(4))).await;
@@ -11323,6 +11362,7 @@ async fn a_guest_is_put_out_when_the_pass_ends() {
         RoomRequest::CreateTicket {
             room: room.clone(),
             hash: pass.hash().to_vec(),
+            key: pass.key(),
             label: None,
             expires_in: None,
             uses: Some(3),
@@ -11383,15 +11423,12 @@ async fn a_guest_is_put_out_when_the_pass_ends() {
     let old = sam_keys.sign_join_accept(
         &room,
         "sam@example.org",
-        &pass.hash(),
+        &pass,
         4,
         false,
         u64::try_from(heimdall_server::history::now()).unwrap() - 3600,
     );
-    assert_eq!(
-        open_signed(&mut sam, &key, Some(&pass), Some(old)).await,
-        terms
-    );
+    assert_eq!(open_signed(&mut sam, &key, Some(old)).await, terms);
     assert_eq!(
         server.db.tickets(&room, None).await.unwrap()[0].uses_left,
         Some(3)
@@ -11399,7 +11436,7 @@ async fn a_guest_is_put_out_when_the_pass_ends() {
     let before = heimdall_server::history::now();
     let sam_signed = guest_accept(&key, &pass, &sam_keys, "sam@example.org", 4);
     assert!(opened(
-        open_signed(&mut sam, &key, Some(&pass), Some(sam_signed.clone())).await
+        open_signed(&mut sam, &key, Some(sam_signed.clone())).await
     ));
     assert!(opened(
         open_as_guest(&mut ana, &key, &pass, (&ana_keys, "ana@example.org"), 4).await
@@ -11628,13 +11665,14 @@ async fn a_listener_is_refused_the_floor_and_messages() {
     let ticket_for = |ticket: &JoinTicket, listener| RoomRequest::CreateTicket {
         room: room.clone(),
         hash: ticket.hash().to_vec(),
+        key: ticket.key(),
         label: None,
         expires_in: None,
         uses: Some(1),
         guest: None,
         listener,
         made: 0,
-        signature: None,
+        signature: Vec::new(),
     };
     let created = |e: &RoomEvent| matches!(e, RoomEvent::TicketCreated { .. });
     let listen_only = |room: &str| RoomEvent::ListenOnly {

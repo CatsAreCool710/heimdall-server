@@ -336,6 +336,7 @@ mod tests {
             listener: true,
             at: 1_000,
             signature: vec![2; 64],
+            proof: vec![5; 64],
         };
         assert!(!db.is_member("r", sam).await.unwrap());
         db.join_with_ticket("r", sam, &accept, None, Some(4_600), true)
@@ -358,6 +359,7 @@ mod tests {
             listener: false,
             at: 2_000,
             signature: vec![4; 64],
+            proof: vec![6; 64],
         };
         db.join_with_ticket("r", sam, &plain, None, None, false)
             .await

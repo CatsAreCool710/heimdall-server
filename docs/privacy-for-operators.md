@@ -46,12 +46,13 @@ intends, not as a guarantee.
   Owners, and deletes each after 30 days, or 24 hours after it was
   answered. It is not told whether a request was accepted or declined.
 - **Invite links to invite-only channels**: for each link, a hash of its
-  join ticket, the room it is for, the address of the account that made
-  it, its label as that person wrote it, when it ends, how many uses it
-  has left and how many accounts joined with it. Not the link, the
-  channel's key or the ticket. When an account joins with a link, the
-  server sees the ticket once, and learns that this account joined that
-  room with that link. A link that ended is forgotten 30 days later,
+  join ticket, the public half of the ticket's key, the room it is for,
+  the address of the account that made it, its label as that person
+  wrote it, when it ends, how many uses it has left and how many
+  accounts joined with it. Not the link, the channel's key or the
+  ticket: the server never sees a ticket. When an account joins with a
+  link, the server learns that this account joined that room with that
+  link. A link that ended is forgotten 30 days later,
   or sooner when the channel has more than 200 that ended. With each
   link the server keeps what its maker's app signed: the same facts,
   the time and the signature. For each member who joined with a link,
@@ -178,11 +179,11 @@ intends, not as a guarantee.
   addresses, the push addresses or the history requests of people on
   other servers: those stay with their own server. When an account
   joins an invite-only channel on another server with an invite link,
-  the account's own server passes the link's join ticket, and what the
-  app signed to join, to the server that hosts the channel. It sees
-  the ticket in passing, and neither keeps nor logs it. A ticket alone
-  opens nothing: the channel's key is in the link, and no server is
-  sent the link. Each server keeps the
+  the account's own server passes what the app signed to join to the
+  server that hosts the channel. That names the link's join ticket by
+  its hash. Neither server is sent the ticket or the channel's key:
+  both are in the link, and no server is sent the link. Each server
+  keeps the
   stored messages and voice messages for its own people, encrypted. The
   hosting server holds them, encrypted, for a server it cannot reach
   for up to 24 hours, then deletes them. Every server with people in a

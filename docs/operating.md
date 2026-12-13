@@ -787,14 +787,20 @@ use. It does not write tickets or their hashes to the log or to `audit
 list`.
 
 The app that makes a link signs it with its account's key: the room,
-the maker's address, the hash of the ticket, how long the link lasts,
-how many accounts it lets in, whether it is a guest pass and for how
-long, whether it is listen-only, its label, and the time. Your server
-refuses a link with no signature: "This app is too old to make invite
-links on this server. Update it." It refuses one signed more than 5
-minutes from its own clock: "That invite link was signed at another
-time than this server has. Check the clock of your device." It keeps
-the signed link with the hash.
+the maker's address, the hash of the ticket, the public half of the
+ticket's key, how long the link lasts, how many accounts it lets in,
+whether it is a guest pass and for how long, whether it is
+listen-only, its label, and the time. Your server refuses a link with
+no signature: "That invite link cannot be made." It refuses one signed
+more than 5 minutes from its own clock: "That invite link was signed
+at another time than this server has. Check the clock of your device."
+It keeps the signed link with the hash.
+
+Your server never sees a ticket. The app of whoever joins with a link
+signs for it twice: with the account's key, and with the ticket's key.
+Your server checks the second signature against the public half that
+the link's maker signed. So a copy of your database lets nobody into
+an invite-only channel.
 
 - From someone on the channel's staff, your server takes a link only if
   the signature is by a key on the channel's signed staff list, and

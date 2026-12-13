@@ -149,6 +149,7 @@ fn staff_signed(secret: &AccountSecret, by: &str, request: RoomRequest) -> RoomR
     let RoomRequest::CreateTicket {
         room,
         hash,
+        key,
         label,
         expires_in,
         uses,
@@ -171,12 +172,13 @@ fn staff_signed(secret: &AccountSecret, by: &str, request: RoomRequest) -> RoomR
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let record = secret.sign_ticket(&room, by, &hash, &terms, made);
+    let record = secret.sign_ticket(&room, by, (&hash, &key), &terms, made);
     RoomRequest::CreateTicket {
         made,
-        signature: Some(record.signature),
+        signature: record.signature,
         room,
         hash,
+        key,
         label,
         expires_in,
         uses,
@@ -189,13 +191,14 @@ fn let_in_request(key: &RoomKey) -> RoomRequest {
     RoomRequest::CreateTicket {
         room: key.id(),
         hash: test_ticket(key).hash().to_vec(),
+        key: test_ticket(key).key(),
         label: None,
         expires_in: None,
         uses: None,
         guest: None,
         listener: false,
         made: 0,
-        signature: None,
+        signature: Vec::new(),
     }
 }
 
@@ -276,14 +279,7 @@ impl Person {
             .unwrap()
             .as_secs();
         self.secret.as_ref().map(|secret| {
-            secret.sign_join_accept(
-                &key.id(),
-                &self.address,
-                &ticket.hash(),
-                seconds,
-                listener,
-                at,
-            )
+            secret.sign_join_accept(&key.id(), &self.address, ticket, seconds, listener, at)
         })
     }
 
@@ -302,9 +298,9 @@ impl Person {
         let request = match request {
             RoomRequest::CreateTicket {
                 made: 0,
-                signature: None,
+                ref signature,
                 ..
-            } => {
+            } if signature.is_empty() => {
                 let secret = self.secret.clone().unwrap_or_else(AccountSecret::generate);
                 staff_signed(&secret, &self.address, request)
             }
@@ -577,7 +573,6 @@ impl Person {
                 auth_key: key.auth_key(),
                 proof: key.prove(&self.challenge),
                 watch: None,
-                ticket: Some(ticket.clone()),
                 accept: self.accept(key, ticket, 0, false),
             },
             Some(hub) => {
@@ -589,7 +584,6 @@ impl Person {
                     auth_key: key.auth_key(),
                     proof: key.prove_remote(&self.challenge, hub, &self.address, at),
                     watch: None,
-                    ticket: Some(ticket.clone()),
                     accept: self.accept(key, ticket, 0, false),
                 }
             }
@@ -1394,7 +1388,6 @@ async fn a_device_is_told_when_the_hub_cannot_be_asked() {
         auth_key: key.auth_key(),
         proof,
         watch: None,
-        ticket: None,
         accept: None,
     };
     let challenge = sam.challenge.clone();
@@ -5438,13 +5431,14 @@ async fn a_server_with_nobody_left_in_a_channel_follows_it_no_more() {
         RoomRequest::CreateTicket {
             room: room.clone(),
             hash: again.hash().to_vec(),
+            key: again.key(),
             label: None,
             expires_in: None,
             uses: None,
             guest: None,
             listener: false,
             made: 0,
-            signature: None,
+            signature: Vec::new(),
         },
     );
     kim.ask(request).await;
@@ -6360,7 +6354,6 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
                 auth_key: key.auth_key(),
                 proof: key.prove_remote(&person.challenge, ORG, &person.address, at),
                 watch: None,
-                ticket: ticket.cloned(),
                 // Without one from the test, the device signs for a
                 // ticket that is no guest pass and not listen-only, if
                 // the account has keys.
@@ -6395,13 +6388,14 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
         RoomRequest::CreateTicket {
             room: room.clone(),
             hash: ticket.hash().to_vec(),
+            key: ticket.key(),
             label: None,
             expires_in: None,
             uses: Some(1),
             guest: None,
             listener: false,
             made: 0,
-            signature: None,
+            signature: Vec::new(),
         },
     ))
     .await;
@@ -6429,13 +6423,14 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
     sam.ask(RoomRequest::CreateTicket {
         room: room.clone(),
         hash: sams.hash().to_vec(),
+        key: sams.key(),
         label: Some("From Sam".into()),
         expires_in: Some(3600),
         uses: None,
         guest: None,
         listener: false,
         made: 0,
-        signature: None,
+        signature: Vec::new(),
     })
     .await;
     sam.find(|e| matches!(e, RoomEvent::TicketCreated { .. }).then_some(()))
@@ -6462,13 +6457,14 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
         RoomRequest::CreateTicket {
             room: room.clone(),
             hash: pass.hash().to_vec(),
+            key: pass.key(),
             label: None,
             expires_in: None,
             uses: Some(1),
             guest: Some(2),
             listener: false,
             made: 0,
-            signature: None,
+            signature: Vec::new(),
         },
     ))
     .await;
@@ -6489,7 +6485,7 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
         try_open(&mut bo, &key, Some(&pass), None).await,
         Err(TicketRefusal::Terms)
     );
-    let signed = bo_secret.sign_join_accept(&room, &bo_address, &pass.hash(), 2, false, clock());
+    let signed = bo_secret.sign_join_accept(&room, &bo_address, &pass, 2, false, clock());
     assert_eq!(
         try_open(&mut bo, &key, Some(&pass), Some(signed.clone())).await,
         Ok(())
@@ -6546,13 +6542,14 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
         RoomRequest::CreateTicket {
             room: room.clone(),
             hash: listen.hash().to_vec(),
+            key: listen.key(),
             label: None,
             expires_in: None,
             uses: Some(1),
             guest: None,
             listener: true,
             made: 0,
-            signature: None,
+            signature: Vec::new(),
         },
     ))
     .await;
@@ -6564,7 +6561,7 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
         try_open(&mut bo, &key, Some(&listen), None).await,
         Err(TicketRefusal::Terms)
     );
-    let listens = bo_secret.sign_join_accept(&room, &bo_address, &listen.hash(), 0, true, clock());
+    let listens = bo_secret.sign_join_accept(&room, &bo_address, &listen, 0, true, clock());
     assert_eq!(
         try_open(&mut bo, &key, Some(&listen), Some(listens.clone())).await,
         Ok(())
@@ -8037,13 +8034,14 @@ async fn a_guests_server_follows_the_channel_no_more_when_the_pass_ends() {
         RoomRequest::CreateTicket {
             room: room.clone(),
             hash: pass.hash().to_vec(),
+            key: pass.key(),
             label: None,
             expires_in: None,
             uses: Some(1),
             guest: Some(2),
             listener: false,
             made: 0,
-            signature: None,
+            signature: Vec::new(),
         },
     ))
     .await;
@@ -8064,7 +8062,7 @@ async fn a_guests_server_follows_the_channel_no_more_when_the_pass_ends() {
             bo_secret.sign_join_accept(
                 &room,
                 &bo.address,
-                &pass.hash(),
+                &pass,
                 2,
                 false,
                 std::time::SystemTime::now()
@@ -8073,7 +8071,6 @@ async fn a_guests_server_follows_the_channel_no_more_when_the_pass_ends() {
                     .as_secs(),
             ),
         ),
-        ticket: Some(pass),
     })
     .await;
     bo.find(|e| matches!(e, RoomEvent::Opened { .. }).then_some(()))

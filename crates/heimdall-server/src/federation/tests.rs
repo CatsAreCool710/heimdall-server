@@ -1838,7 +1838,6 @@ async fn a_follower_is_held_to_its_own_accounts_and_fresh_proofs() {
             auth_key: key.auth_key(),
             proof: key.prove_remote(&challenge, ORG, account, at),
             watch: Some("a watch the hub must never keep".into()),
-            ticket: None,
             accept: None,
         },
     };
@@ -1879,7 +1878,6 @@ async fn a_follower_is_held_to_its_own_accounts_and_fresh_proofs() {
                 auth_key: key.auth_key(),
                 proof: key.prove(&challenge),
                 watch: None,
-                ticket: None,
                 accept: None,
             },
         },
@@ -2720,7 +2718,6 @@ async fn an_account_the_operator_cut_off_leaves_no_notes_and_opens_no_rooms() {
                 auth_key: key.auth_key(),
                 proof: key.prove_remote(&challenge, ORG, account, at),
                 watch: None,
-                ticket: None,
                 accept: None,
             },
         }
@@ -2870,7 +2867,6 @@ async fn blocking_a_server_closes_its_link_and_drops_what_waited_for_it() {
                 auth_key: key.auth_key(),
                 proof: key.prove_remote(&challenge, ORG, &sam, at),
                 watch: None,
-                ticket: None,
                 accept: None,
             },
         },
@@ -2969,7 +2965,6 @@ async fn a_follower_is_held_to_the_floor_and_the_frame_rate() {
             auth_key: key.auth_key(),
             proof: key.prove_remote(&challenge, ORG, account, at),
             watch: None,
-            ticket: None,
             accept: None,
         };
         say(&mut hostile, &LinkFrame::Request { conn, request }).await;
@@ -3308,7 +3303,6 @@ async fn open_as(link: &mut Link, conn: u64, account: &str, key: &RoomKey) {
                 auth_key: key.auth_key(),
                 proof: key.prove_remote(&challenge, ORG, account, at),
                 watch: None,
-                ticket: None,
                 accept: None,
             },
         },
