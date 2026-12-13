@@ -103,8 +103,11 @@ impl Db {
             return Ok(Err(super::BLOCKED_NAME.into()));
         }
         // A public channel of the name, or another channel listed by it.
+        // An invite-only channel made in one of the name's rooms does
+        // not have the name.
         let taken: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM channels WHERE room_id IN (?1, ?3))
+            "SELECT EXISTS (SELECT 1 FROM channels
+                             WHERE room_id IN (?1, ?3) AND name IS NOT NULL)
                  OR EXISTS (SELECT 1 FROM channel_listings WHERE name_room = ?1 AND room != ?2)",
         )
         .bind(&name_room)

@@ -2358,9 +2358,12 @@ impl Db {
         // Another spelling of a name that is taken gives the same room.
         // So does the name of an invite-only channel on the public list.
         // And a channel of the name with the other reach: a server has
-        // one public channel of a name.
+        // one public channel of a name. An invite-only channel that
+        // someone made in the name's other room is none, and does not
+        // keep the name.
         let taken: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM channels WHERE room_id IN (?1, ?2))
+            "SELECT EXISTS (SELECT 1 FROM channels
+                             WHERE room_id IN (?1, ?2) AND name IS NOT NULL)
                  OR EXISTS (SELECT 1 FROM channel_listings WHERE name_room = ?1)",
         )
         .bind(&local_room)
@@ -2903,11 +2906,14 @@ impl Db {
             // A public channel of the name, or another channel that is
             // on the public list by it.
             // The name is taken whatever the reach of the channel that
-            // has it, and however it is spelled.
+            // has it, and however it is spelled. An invite-only
+            // channel made in one of the name's rooms does not have
+            // it.
             let [local_room, open_room] = name_rooms(name, m.domain);
             let taken: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM channels
-                                 WHERE (name = ?1 OR room_id IN (?3, ?4)) AND room_id IS NOT ?2)
+                                 WHERE name IS NOT NULL
+                                   AND (name = ?1 OR room_id IN (?3, ?4)) AND room_id IS NOT ?2)
                      OR EXISTS (SELECT 1 FROM channel_listings
                                  WHERE name_room = ?3 AND room != ?2)",
             )
@@ -4874,6 +4880,64 @@ mod tests {
             .unwrap();
         let moved = try_move(&db, &at, "q2", None, &state).await;
         assert_eq!(moved, Ok(false));
+    }
+
+    /// A name gives two rooms, one for each reach, and anyone can work
+    /// both out. Invite-only channels made in them do not keep the
+    /// name from a public channel: the one in the room the channel
+    /// takes gives it back, and the one in the other does not count.
+    #[tokio::test]
+    async fn invite_only_channels_in_a_names_rooms_do_not_hold_the_name() {
+        use heimdall_proto::Reach;
+        let db = Db::open_in_memory().await.unwrap();
+        let kim = db.create_user("Kim", "kim password").await.unwrap();
+        let state = new_channel_state(1);
+        let [local, open] = name_rooms("Staff", "example.org");
+        for room in [&local, &open, &"p0".to_string(), &"p1".to_string()] {
+            assert_eq!(
+                db.create_private_channel(room, &state, maker(kim.id), Reach::Local)
+                    .await
+                    .unwrap(),
+                Ok(true)
+            );
+            db.create_room(room, &[1], &[1], false, None)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        // Another invite-only channel is listed by the name.
+        assert!(
+            db.list_channel("p0", "Staff", "example.org", None)
+                .await
+                .unwrap()
+                .is_ok()
+        );
+        db.unlist_channel("p0").await.unwrap();
+        // And one is made public under it, in either of its rooms.
+        assert_eq!(
+            try_move(&db, "p1", &open, Some("Staff"), &state).await,
+            Ok(true)
+        );
+        assert!(db.delete_channel("Staff", "example.org").await.unwrap());
+        // The one in the room for a channel on this server only is
+        // still there, and gives the room back to a channel made with
+        // the name.
+        assert!(db.channel_by_room(&local).await.unwrap().is_some());
+        let made = db
+            .create_channel("Staff", "example.org", None, None, Reach::Federated)
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("the name is free");
+        assert!(!made.took_over);
+        assert!(db.delete_channel("Staff", "example.org").await.unwrap());
+        let made = db
+            .create_channel("Staff", "example.org", None, None, Reach::Local)
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("the name is free");
+        assert!(made.took_over);
     }
 
     #[tokio::test]
