@@ -7630,6 +7630,11 @@ async fn an_account_kept_out_of_public_channels_opens_and_creates_none() {
     // A conversation between two people, which is not a channel.
     let talk = RoomKey::random();
     sam.open(&talk).await;
+    // And an invite-only channel of his own.
+    let den = RoomKey::random();
+    let den_owner = ChannelAdmin::generate();
+    private_channel(&mut sam, &den, &den_owner).await;
+    sam.open(&den).await;
 
     let restrict = |name: &str| AdminRequest::Restrict {
         name: name.into(),
@@ -7676,6 +7681,33 @@ async fn an_account_kept_out_of_public_channels_opens_and_creates_none() {
             .await
             .unwrap()
             .is_none()
+    );
+    // Nor does he make the invite-only channel he has a public one.
+    let mine = RoomKey::for_channel("Mine", "example.org", heimdall_proto::Reach::Local);
+    let public = move_request(
+        &sam.challenge,
+        &den_owner,
+        &den.id(),
+        &mine,
+        Some("Mine"),
+        1,
+        0,
+        b"sealed note",
+    );
+    send_room(&mut sam.ws, public).await;
+    assert!(matches!(
+        recv_room(&mut sam.ws).await,
+        RoomEvent::Error { message, .. }
+            if message == "An admin of example.org keeps your account out of public channels."
+    ));
+    assert_eq!(
+        server
+            .db
+            .channel_by_room(&den.id())
+            .await
+            .unwrap()
+            .map(|(name, _)| name),
+        Some(None)
     );
     // Conversations are untouched: the one he has stays open, and
     // another opens.

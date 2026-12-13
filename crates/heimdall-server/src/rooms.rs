@@ -4130,6 +4130,13 @@ async fn handle_inner(
                     return Ok(send(err(makers_refusal(makers, kind))));
                 }
             }
+            // An account the staff keep out of public channels makes
+            // none, and makes none of the one it has either.
+            if name.is_some() && old_name.is_none() && db.is_restricted(user_id).await? {
+                return Ok(send(err(crate::actions::restricted_words(
+                    &state.config.domain,
+                ))));
+            }
             // The rules for the new room, signed by one of the admins:
             // the same admin signs the request and the move itself.
             let Some(rules) = policy.as_signed(&admins.roster.admins, admins.roster.index) else {
