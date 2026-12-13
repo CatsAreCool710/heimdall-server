@@ -155,6 +155,10 @@ struct LiveRoom {
     /// For a channel with staff: each one's address, identity key and
     /// level, from its newest roster.
     admins: Vec<Admin>,
+    /// The channel's Listeners by its rules, as addresses.
+    listeners: Vec<String>,
+    /// Those who joined with a listen-only ticket, as addresses.
+    ticket_listeners: Vec<String>,
     /// The longest turn its admins set, if shorter than the server's.
     talk_limit: Option<Duration>,
     /// How much of its history is kept: the server's setting and the
@@ -783,6 +787,35 @@ impl Rooms {
             live.admins = admins;
             live.talk_limit = limit;
         }
+    }
+
+    /// A channel's Listeners, as its rules list them.
+    pub fn set_listeners(&mut self, room: &str, listeners: Vec<String>) {
+        if let Some(live) = self.rooms.get_mut(room) {
+            live.listeners = listeners;
+        }
+    }
+
+    /// Those who joined a channel with a listen-only ticket, as the
+    /// database has them.
+    pub fn set_ticket_listeners(&mut self, room: &str, listeners: Vec<String>) {
+        if let Some(live) = self.rooms.get_mut(room) {
+            live.ticket_listeners = listeners;
+        }
+    }
+
+    /// Whether the account whose connection is `conn` is a Listener in
+    /// `room`: the channel's rules list it, or it joined with a
+    /// listen-only ticket, and it is not on the channel's staff.
+    pub fn listens_only(&self, room: &str, conn: RoomConnId) -> bool {
+        let (Some(live), Some(c)) = (self.rooms.get(room), self.conns.get(&conn)) else {
+            return false;
+        };
+        live.listeners
+            .iter()
+            .chain(&live.ticket_listeners)
+            .any(|l| heimdall_proto::same_address(l, &c.account))
+            && self.level_of(room, conn).is_none()
     }
 
     /// The staff of a channel's room.
@@ -1551,6 +1584,7 @@ fn not_for_remote(request: &RoomRequest) -> Option<&'static str> {
         | R::RevokeTicket { .. }
         | R::RevokeTickets { .. }
         | R::KeepGuest { .. }
+        | R::ClearListener { .. }
         | R::ListChannel { .. }
         | R::UnlistChannel { .. }
         | R::AnswerJoinRequest { .. } => None,
@@ -2650,6 +2684,10 @@ async fn handle_inner(
                                 .await?;
                             new_pass = true;
                         }
+                        if pass.listener {
+                            db.set_listener(&room, user_id, true).await?;
+                            new_pass = true;
+                        }
                     }
                 }
             }
@@ -2675,6 +2713,7 @@ async fn handle_inner(
                 let opened = rooms.open(conn, &room, auth_key, watch, most);
                 if opened.is_some() {
                     rooms.set_channel(&room, admins, limit);
+                    rooms.set_listeners(&room, rule_listeners(&room, &channel));
                     rooms.set_retention(&room, retention, true);
                     rooms.set_moved(&room, moved.is_some());
                 }
@@ -2714,14 +2753,15 @@ async fn handle_inner(
                 if !who.remote && !db.channel_is_local(&room).await? {
                     send(RoomEvent::ChannelOpen { room: room.clone() });
                 }
-                // Who is here on a guest pass, and until when: to the
-                // room, when this account just joined with one.
-                let guests = db.guest_infos(&room, &state.config.domain).await?;
-                if !guests.is_empty() {
-                    let passes = RoomEvent::Passes {
-                        room: room.clone(),
-                        guests,
-                    };
+                // Who is here on a guest pass, and until when, and who
+                // joined with a listen-only ticket: to the room, when
+                // this account just joined with either.
+                let passes = crate::guests::passes(state, &room).await?;
+                if let RoomEvent::Passes {
+                    guests, listeners, ..
+                } = &passes
+                    && !(guests.is_empty() && listeners.is_empty())
+                {
                     if new_pass {
                         state.rooms.lock().broadcast_all(&room, &passes);
                     } else {
@@ -2767,6 +2807,7 @@ async fn handle_inner(
             expires_in,
             uses,
             guest,
+            listener,
             signature,
         } => {
             let err = |message: &str| RoomEvent::Error {
@@ -2802,7 +2843,7 @@ async fn handle_inner(
                     label.as_deref(),
                     expires_at,
                     uses,
-                    crate::db::TicketPass { guest },
+                    crate::db::TicketPass { guest, listener },
                 )
                 .await?;
             match made {
@@ -2910,14 +2951,39 @@ async fn handle_inner(
             if !kept {
                 return Ok(send(err("That account is not a guest of this channel.")));
             }
-            let guests = db.guest_infos(&room, domain).await?;
-            state.rooms.lock().broadcast_all(
-                &room,
-                &RoomEvent::Passes {
-                    room: room.clone(),
-                    guests,
-                },
-            );
+            let passes = crate::guests::passes(state, &room).await?;
+            state.rooms.lock().broadcast_all(&room, &passes);
+        }
+        RoomRequest::ClearListener {
+            room,
+            who,
+            signature,
+        } => {
+            let err = |message: &str| RoomEvent::Error {
+                room: Some(room.clone()),
+                request: Some("clear_listener".into()),
+                message: message.into(),
+            };
+            if ticket_rules(state, conn, &room).await?.is_none() {
+                return Ok(send(err(TICKETS_NOT_HERE)));
+            }
+            let (name, domain) = heimdall_proto::split_address(&who);
+            let who = heimdall_proto::address_key(name, domain.unwrap_or(&state.config.domain));
+            let action = heimdall_proto::listener_clear_action(&who);
+            if signer_level(state, by, &room, &action, &signature) < Some(Level::Admin) {
+                return Ok(send(err(
+                    "Only the channel's admins and owners can make a Listener a member.",
+                )));
+            }
+            for (user_id, address) in db.ticket_listeners(&room, &state.config.domain).await? {
+                if heimdall_proto::same_address(&address, &who) {
+                    db.set_listener(&room, user_id, false).await?;
+                }
+            }
+            // Told whether or not it changed anything: the rules may
+            // still list the account.
+            let passes = crate::guests::passes(state, &room).await?;
+            state.rooms.lock().broadcast_all(&room, &passes);
         }
         RoomRequest::Leave { room } => state.rooms.lock().leave(conn, &room),
         RoomRequest::Visibility { hidden } => state.rooms.lock().set_hidden(conn, hidden),
@@ -3111,6 +3177,9 @@ async fn handle_inner(
             admin,
             owner,
         } => {
+            if state.rooms.lock().listens_only(&room, conn) {
+                return Ok(send(RoomEvent::ListenOnly { room }));
+            }
             let owner = owner.filter(|o| o.len() == OWNER_LEN);
             let takeover = admin.and_then(|sig| signer_level(state, by, &room, "talk", &sig));
             if note.len() > MAX_NOTE {
@@ -3307,6 +3376,7 @@ async fn handle_inner(
             }
             let ruled = current.clone();
             channel_changed(state, &room, current);
+            crate::guests::settle_listeners(state, &room, &rules).await?;
             let watches = state.rooms.lock().rule_out(&room, &ruled);
             for watch in watches {
                 db.unwatch(&room, &watch).await?;
@@ -3393,6 +3463,7 @@ async fn handle_inner(
             }
             let ruled = current.clone();
             channel_changed(state, &room, current);
+            crate::guests::settle_listeners(state, &room, &rules).await?;
             let watches = state.rooms.lock().rule_out(&room, &ruled);
             for watch in watches {
                 db.unwatch(&room, &watch).await?;
@@ -3448,6 +3519,9 @@ async fn handle_inner(
                     request: None,
                     message: "Open the conversation first.".into(),
                 }));
+            }
+            if state.rooms.lock().listens_only(&room, conn) {
+                return Ok(send(RoomEvent::ListenOnly { room }));
             }
             if data.len() > MAX_NOTE {
                 return Ok(send(RoomEvent::Error {
@@ -3510,6 +3584,9 @@ async fn handle_inner(
                     request: None,
                     message: "That message is too long.".into(),
                 }));
+            }
+            if state.rooms.lock().listens_only(&room, conn) {
+                return Ok(send(RoomEvent::ListenOnly { room }));
             }
             if !state.throttle.message(user_id) {
                 return Ok(send(RoomEvent::Error {
@@ -4186,6 +4263,15 @@ fn channel_rules(room: &str, channel: &Option<ChannelState>) -> (Vec<Admin>, Opt
     (admins, limit)
 }
 
+/// The Listeners a channel's rules list, as the server holds them.
+fn rule_listeners(room: &str, channel: &Option<ChannelState>) -> Vec<String> {
+    channel
+        .as_ref()
+        .and_then(|c| server_rules(c, room))
+        .map(|p| p.listeners)
+        .unwrap_or_default()
+}
+
 /// The longest turn in seconds, given the admins' limit.
 fn effective_limit(state: &AppState, limit: Option<Duration>) -> u32 {
     let max = state.max_talk();
@@ -4264,6 +4350,11 @@ impl Signer<'_> {
 
 /// Said when rules ban something that is not a whole address or a whole
 /// server.
+/// Said when rules list as a Listener something that is no whole
+/// address, or too many.
+const LISTENERS_NOT_WHOLE: &str =
+    "A Listener is named by a whole address, like kim@example.org, and a channel has at most 1000.";
+
 const BANS_NOT_WHOLE: &str =
     "A ban names a whole address, like kim@example.org, or a whole server, like @example.org.";
 
@@ -4305,6 +4396,8 @@ fn unfit(
     }
     if !rules.bans_are_whole() {
         Some(BANS_NOT_WHOLE)
+    } else if !rules.listeners_are_whole() {
+        Some(LISTENERS_NOT_WHOLE)
     } else if !rules.servers_are_domains() {
         Some(SERVERS_NOT_DOMAINS)
     } else if !rules.servers.is_empty()
@@ -4526,8 +4619,10 @@ fn channel_changed(state: &AppState, room: &str, channel: ChannelState) {
         .config
         .history
         .min(history::channel_retention(room, Some(&channel)));
+    let listeners = rule_listeners(room, &Some(channel.clone()));
     let mut rooms = state.rooms.lock();
     rooms.set_channel(room, admins, limit);
+    rooms.set_listeners(room, listeners);
     rooms.set_retention(room, retention, false);
     rooms.broadcast_all(
         room,

@@ -62,6 +62,8 @@ pub fn ticket_terms(
 pub struct TicketPass {
     /// A guest, for this many seconds from joining.
     pub guest: Option<u32>,
+    /// A Listener, who hears and reads and does not talk or write.
+    pub listener: bool,
 }
 
 impl Db {
@@ -130,8 +132,9 @@ impl Db {
         }
         let id = sqlx::query(
             "INSERT INTO join_tickets
-                    (room, hash, maker, label, created_at, expires_at, uses_left, guest)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (room, hash, maker, label, created_at, expires_at, uses_left, guest,
+                     listener)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(room)
         .bind(hash)
@@ -141,6 +144,7 @@ impl Db {
         .bind(expires_at)
         .bind(uses)
         .bind(pass.guest)
+        .bind(pass.listener)
         .execute(&mut *tx)
         .await?
         .last_insert_rowid();
@@ -152,7 +156,7 @@ impl Db {
     /// those the account at address `by` made, or all of them.
     pub async fn tickets(&self, room: &str, by: Option<&str>) -> anyhow::Result<Vec<TicketInfo>> {
         let rows = sqlx::query(&open_at(
-            "SELECT id, maker, label, created_at, expires_at, uses_left, used, guest
+            "SELECT id, maker, label, created_at, expires_at, uses_left, used, guest, listener
                FROM join_tickets
               WHERE room = ?1 AND {open} AND (?3 IS NULL OR maker = ?3) ORDER BY id",
             "?2",
@@ -178,6 +182,7 @@ impl Db {
                 guest: row
                     .get::<Option<i64>, _>("guest")
                     .and_then(|s| u32::try_from(s).ok()),
+                listener: row.get("listener"),
             })
             .collect())
     }
@@ -240,7 +245,7 @@ impl Db {
         let mut tx = self.pool.begin().await?;
         let took = match Self::take_use(&mut tx, id).await? {
             Ok(()) => {
-                let row = sqlx::query("SELECT guest FROM join_tickets WHERE id = ?")
+                let row = sqlx::query("SELECT guest, listener FROM join_tickets WHERE id = ?")
                     .bind(id)
                     .fetch_one(&mut *tx)
                     .await?;
@@ -248,6 +253,7 @@ impl Db {
                     guest: row
                         .get::<Option<i64>, _>("guest")
                         .and_then(|s| u32::try_from(s).ok()),
+                    listener: row.get("listener"),
                 })
             }
             Err(why) => Err(why),
@@ -706,16 +712,23 @@ mod tests {
                 None,
                 None,
                 Some(2),
-                TicketPass { guest: Some(3600) },
+                TicketPass {
+                    guest: Some(3600),
+                    listener: true,
+                },
             )
             .await
             .unwrap()
             .unwrap();
         let listed = db.tickets("r", None).await.unwrap();
         assert_eq!((listed[0].id, listed[0].guest), (id, Some(3600)));
+        assert!(listed[0].listener);
         assert_eq!(
             db.use_ticket("r", &pass).await.unwrap(),
-            Ok(TicketPass { guest: Some(3600) })
+            Ok(TicketPass {
+                guest: Some(3600),
+                listener: true,
+            })
         );
         // A ticket that is no guest pass makes a member.
         let plain = JoinTicket::random();
@@ -727,7 +740,8 @@ mod tests {
             db.use_ticket("r", &plain).await.unwrap(),
             Ok(TicketPass::default())
         );
-        assert_eq!(db.tickets("r", None).await.unwrap()[1].guest, None);
+        let plain = &db.tickets("r", None).await.unwrap()[1];
+        assert_eq!((plain.guest, plain.listener), (None, false));
     }
 
     #[tokio::test]

@@ -813,6 +813,31 @@ until when.
 Migration 0039 adds `join_tickets.guest`, `channel_members.guest_until`
 and the table `guest_key_moves`.
 
+### Listeners
+
+A Listener is a member of a channel who hears and reads, and does not
+talk, write or react. A channel's admins and owners list its Listeners
+in the channel's signed rules, which your server keeps and checks as it
+does bans. A join ticket can also be listen-only: whoever joins with it
+is a Listener from the first moment, and your server keeps that with
+the membership until the rules list the account or an admin or owner
+of the channel clears it.
+
+- Your server refuses a Listener the floor, messages and nudges. The
+  person's app is told, and says so.
+- Someone on the channel's staff is never a Listener, whatever the
+  rules list.
+- A Listener counts as a member for the limit on members, and receives
+  what the channel's members receive.
+- Rules name a Listener by a whole address, as in `kim@example.org`,
+  and list at most 1000. Your server refuses rules that do not.
+- There is no setting and no operator command for Listeners. Server
+  staff cannot make anyone a Listener. Nothing about one is written to
+  the log or the audit record.
+
+Migration 0040 adds `join_tickets.listener` and
+`channel_members.listener`.
+
 ### Contact links
 
 A person can share a contact link, which lets whoever holds it send

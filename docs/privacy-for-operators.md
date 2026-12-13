@@ -57,6 +57,11 @@ intends, not as a guarantee.
   guests, whether a move to a new key is due, when its key last moved,
   and when its admins were last told. The channel's members are told
   the addresses of its guests and when each pass ends.
+- **Listeners**: a channel's signed rules list the addresses of its
+  Listeners, and the server keeps the rules. For a join ticket that is
+  listen-only, that it is. For each member who joined with one, that
+  they did, until the rules list them or an admin or owner of the
+  channel clears it. The channel's members are told those addresses.
 - **Contact links**: for each link an account made, a hash of its
   ticket, the account, the label as the person wrote it, when it ends,
   how many uses it has left and how many it gave, and the addresses of

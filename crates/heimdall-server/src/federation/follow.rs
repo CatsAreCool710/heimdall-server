@@ -299,6 +299,7 @@ fn room_of(request: &RoomRequest) -> Option<&str> {
         | R::RevokeTicket { room, .. }
         | R::RevokeTickets { room, .. }
         | R::KeepGuest { room, .. }
+        | R::ClearListener { room, .. }
         | R::ListChannel { room, .. }
         | R::UnlistChannel { room, .. }
         | R::AnswerJoinRequest { room, .. }
@@ -337,6 +338,7 @@ fn event_room(event: &RoomEvent) -> Result<Option<&str>, ()> {
         | E::GuestsEnded { room, .. }
         | E::GuestEnded { room }
         | E::KeyMoveDue { room }
+        | E::ListenOnly { room }
         | E::ChannelListed { room, .. }
         | E::JoinRequests { room, .. }
         | E::Kicked { room }

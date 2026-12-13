@@ -145,6 +145,7 @@ fn let_in_request(key: &RoomKey) -> RoomRequest {
         expires_in: None,
         uses: None,
         guest: None,
+        listener: false,
         signature: None,
     }
 }
@@ -5763,6 +5764,7 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
         expires_in: None,
         uses: Some(1),
         guest: None,
+        listener: false,
         signature: None,
     })
     .await;
@@ -5794,6 +5796,7 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
         expires_in: Some(3600),
         uses: None,
         guest: None,
+        listener: false,
         signature: None,
     })
     .await;
@@ -5822,6 +5825,7 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
         expires_in: None,
         uses: Some(1),
         guest: Some(2),
+        listener: false,
         signature: None,
     })
     .await;
@@ -5872,6 +5876,77 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
         try_open(&mut bo, &key, Some(&pass)).await,
         Err(TicketRefusal::UsedUp)
     );
+
+    // A listen-only ticket makes someone on another server a Listener
+    // as it does one of the hub's own: Bo comes back with one, the
+    // members here and there are told, and the hub refuses him the
+    // floor and messages through his own server.
+    let listen = JoinTicket::random();
+    kim.ask(RoomRequest::CreateTicket {
+        room: room.clone(),
+        hash: listen.hash().to_vec(),
+        label: None,
+        expires_in: None,
+        uses: Some(1),
+        guest: None,
+        listener: true,
+        signature: None,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::TicketCreated { .. }).then_some(()))
+        .await;
+    assert_eq!(try_open(&mut bo, &key, Some(&listen)).await, Ok(()));
+    let listeners = |e: RoomEvent| match e {
+        RoomEvent::Passes { listeners, .. } if !listeners.is_empty() => Some(listeners),
+        _ => None,
+    };
+    for person in [&mut kim, &mut sam, &mut bo] {
+        assert_eq!(
+            person.find(listeners).await,
+            std::slice::from_ref(&bo_address)
+        );
+    }
+    let talk = || RoomRequest::TalkStart {
+        room: room.clone(),
+        note: b"note".to_vec(),
+        admin: None,
+        owner: None,
+    };
+    let write = || RoomRequest::Message {
+        room: room.clone(),
+        data: b"text".to_vec(),
+        owner: None,
+    };
+    let refused = |e: RoomEvent| matches!(e, RoomEvent::ListenOnly { .. }).then_some(());
+    for request in [talk(), write()] {
+        bo.ask(request).await;
+        bo.find(refused).await;
+    }
+    // Sam, a member on the same server, talks.
+    sam.ask(talk()).await;
+    sam.find(|e| matches!(e, RoomEvent::TalkGranted { .. }).then_some(()))
+        .await;
+    sam.ask(RoomRequest::TalkEnd).await;
+    // The owner lists Sam as a Listener in the signed rules: the hub
+    // holds him to them from another server too.
+    kim.ask(RoomRequest::SetPolicy {
+        room: room.clone(),
+        policy: kim_secret.sign_policy(&heimdall_proto::moderation::Policy {
+            room: room.clone(),
+            version: 1,
+            roster: 1,
+            private: true,
+            listeners: vec![sam.address.clone()],
+            ..Default::default()
+        }),
+    })
+    .await;
+    sam.find(|e| matches!(e, RoomEvent::ChannelChanged { .. }).then_some(()))
+        .await;
+    for request in [talk(), write()] {
+        sam.ask(request).await;
+        sam.find(refused).await;
+    }
     // Nothing of it is in either server's record of staff actions.
     for server in &all {
         assert!(server.db.audit_list(0).await.unwrap().is_empty());

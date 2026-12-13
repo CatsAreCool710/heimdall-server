@@ -1,5 +1,6 @@
 //! Guest passes: members of an invite-only channel whose membership
-//! ends, and the move to a new key that is due once one has left.
+//! ends, and the move to a new key that is due once one has left. And
+//! the members who joined with a listen-only ticket.
 
 use heimdall_proto::{GUEST_KEY_MOVE_SECONDS, GuestInfo, address_key};
 use sqlx::Row;
@@ -129,6 +130,54 @@ impl Db {
         .execute(&self.pool)
         .await?;
         Ok(done.rows_affected() > 0)
+    }
+
+    /// Notes that member `user_id` of `room` joined with a listen-only
+    /// ticket, or forgets it. Says whether that changed anything.
+    pub async fn set_listener(&self, room: &str, user_id: i64, on: bool) -> anyhow::Result<bool> {
+        let done = sqlx::query(
+            "UPDATE channel_members SET listener = ?1
+              WHERE room = ?2 AND user_id = ?3 AND listener != ?1",
+        )
+        .bind(on)
+        .bind(room)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// The members of `room` who joined with a listen-only ticket: each
+    /// one's number and address. `domain` is this server's, for the
+    /// addresses of its own accounts.
+    pub async fn ticket_listeners(
+        &self,
+        room: &str,
+        domain: &str,
+    ) -> anyhow::Result<Vec<(i64, String)>> {
+        let rows = sqlx::query(
+            "SELECT m.user_id, u.username, r.address
+               FROM channel_members m
+               LEFT JOIN users u ON u.id = m.user_id
+               LEFT JOIN remote_members r ON r.id = -m.user_id
+              WHERE m.room = ? AND m.listener = 1
+              ORDER BY m.user_id",
+        )
+        .bind(room)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let user_id: i64 = row.get("user_id");
+                let address = if user_id > 0 {
+                    address_key(&row.get::<Option<String>, _>("username")?, domain)
+                } else {
+                    row.get::<Option<String>, _>("address")?
+                };
+                Some((user_id, address))
+            })
+            .collect())
     }
 
     /// Whether `room` is due a move to a new key at `now`: a guest left
@@ -295,6 +344,46 @@ mod tests {
         // A room that is no channel is forgotten.
         db.sweep_key_moves().await.unwrap();
         assert!(!db.key_move_due("r", 1_000 + hour).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn those_who_joined_with_a_listen_only_ticket_are_kept_with_the_members() {
+        let db = db().await;
+        let kim = db.create_user("Kim", "kim password").await.unwrap().id;
+        let sam = db.create_user("Sam", "sam password").await.unwrap().id;
+        for user in [kim, sam] {
+            db.note_member("r", user).await.unwrap();
+        }
+        assert!(
+            db.ticket_listeners("r", "example.org")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(db.set_listener("r", sam, true).await.unwrap());
+        assert!(!db.set_listener("r", sam, true).await.unwrap());
+        // Opening the channel again changes nothing of it.
+        db.note_member("r", sam).await.unwrap();
+        assert_eq!(
+            db.ticket_listeners("r", "example.org").await.unwrap(),
+            [(sam, "sam@example.org".to_string())]
+        );
+        assert!(
+            db.ticket_listeners("other", "example.org")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(db.set_listener("r", sam, false).await.unwrap());
+        assert!(!db.set_listener("r", sam, false).await.unwrap());
+        assert!(
+            db.ticket_listeners("r", "example.org")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Nobody who is no member.
+        assert!(!db.set_listener("other", sam, true).await.unwrap());
     }
 
     #[tokio::test]

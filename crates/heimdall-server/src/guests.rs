@@ -1,7 +1,8 @@
 //! Guest passes: the server puts a guest out of an invite-only channel
 //! when the pass ends, and tells the channel's admins and owners when
 //! the channel is due a move to a new key, which the guests who left
-//! still hold.
+//! still hold. And what the room is told of its guests and of those
+//! who joined with a listen-only ticket.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -27,6 +28,56 @@ pub(crate) async fn sweeper(state: AppState) {
             tracing::error!("telling of key moves that are due: {e:#}");
         }
     }
+}
+
+/// What the members of `room` are told of those who joined with a
+/// special ticket: who is a guest until when, and who joined with a
+/// listen-only ticket. The room holds its connections to the second,
+/// so it is given them here too.
+pub(crate) async fn passes(state: &AppState, room: &str) -> anyhow::Result<RoomEvent> {
+    let domain = &state.config.domain;
+    let guests = state.db.guest_infos(room, domain).await?;
+    let listeners: Vec<String> = state
+        .db
+        .ticket_listeners(room, domain)
+        .await?
+        .into_iter()
+        .map(|(_, address)| address)
+        .collect();
+    state
+        .rooms
+        .lock()
+        .set_ticket_listeners(room, listeners.clone());
+    Ok(RoomEvent::Passes {
+        room: room.to_string(),
+        guests,
+        listeners,
+    })
+}
+
+/// Forgets, for the members of `room` the channel's rules now list as
+/// Listeners, that they joined with a listen-only ticket: the rules say
+/// it from here on. Tells the room if that changed anything.
+pub(crate) async fn settle_listeners(
+    state: &AppState,
+    room: &str,
+    rules: &heimdall_proto::moderation::Policy,
+) -> anyhow::Result<()> {
+    let mut changed = false;
+    for (user_id, address) in state
+        .db
+        .ticket_listeners(room, &state.config.domain)
+        .await?
+    {
+        if rules.lists_listener(&address) {
+            changed |= state.db.set_listener(room, user_id, false).await?;
+        }
+    }
+    if changed {
+        let passes = passes(state, room).await?;
+        state.rooms.lock().broadcast_all(room, &passes);
+    }
+    Ok(())
 }
 
 /// Ends the guest passes that are over, in `room` only if one is given:
@@ -71,7 +122,7 @@ pub(crate) async fn end_guests(state: &AppState, room: Option<&str>) -> anyhow::
         ended.entry(guest.room).or_default().push(guest.address);
     }
     for (room, who) in ended {
-        let guests = state.db.guest_infos(&room, domain).await?;
+        let passes = passes(state, &room).await?;
         let rooms = state.rooms.lock();
         if !who.is_empty() {
             rooms.broadcast_all(
@@ -82,13 +133,7 @@ pub(crate) async fn end_guests(state: &AppState, room: Option<&str>) -> anyhow::
                 },
             );
         }
-        rooms.broadcast_all(
-            &room,
-            &RoomEvent::Passes {
-                room: room.clone(),
-                guests,
-            },
-        );
+        rooms.broadcast_all(&room, &passes);
     }
     for (room, watch) in unwatch {
         state.db.unwatch(&room, &watch).await?;

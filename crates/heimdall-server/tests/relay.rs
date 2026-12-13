@@ -4357,6 +4357,7 @@ fn let_in_request(key: &RoomKey) -> RoomRequest {
         expires_in: None,
         uses: None,
         guest: None,
+        listener: false,
         signature: None,
     }
 }
@@ -8249,6 +8250,7 @@ fn create_ticket(
         expires_in: None,
         uses,
         guest: None,
+        listener: false,
         signature,
     }
 }
@@ -8301,6 +8303,7 @@ async fn an_invite_only_channel_takes_new_members_only_with_a_ticket() {
             expires_in: Some(3600),
             uses: Some(1),
             guest: None,
+            listener: false,
             signature: None,
         },
     )
@@ -8322,6 +8325,7 @@ async fn an_invite_only_channel_takes_new_members_only_with_a_ticket() {
         expires_in,
         uses,
         guest: None,
+        listener: false,
         signature: None,
     };
     let long = "x".repeat(65);
@@ -9832,6 +9836,7 @@ async fn a_guest_is_put_out_when_the_pass_ends() {
         expires_in: None,
         uses: Some(2),
         guest,
+        listener: false,
         signature: None,
     };
 
@@ -10010,4 +10015,287 @@ async fn a_guest_is_put_out_when_the_pass_ends() {
     let guests = guests_of(wait_room(&mut sam.ws, |e| matches!(e, RoomEvent::Passes { .. })).await);
     assert_eq!(guests.len(), 1);
     assert_eq!(guests[0].address, "sam@example.org");
+}
+
+/// A Listener hears and reads, and is refused the floor, messages and
+/// nudges. The channel's signed rules list its Listeners, and a
+/// listen-only ticket makes one from the moment of joining. Only the
+/// channel's admins and owners change who is one, and nobody on its
+/// staff is one.
+#[tokio::test]
+async fn a_listener_is_refused_the_floor_and_messages() {
+    use heimdall_proto::JoinTicket;
+    use heimdall_proto::moderation::Policy;
+    let server = start().await;
+    server.db.create_user("Bo", PASSWORD).await.unwrap();
+    let mut kim = connect(&server.url, "Kim").await;
+    let mut sam = connect(&server.url, "Sam").await;
+    let mut ana = connect(&server.url, "Ana").await;
+    let mut bo = connect(&server.url, "Bo").await;
+    let admin = ChannelAdmin::generate();
+    let key = RoomKey::random();
+    let room = key.id();
+    // Kim is the channel's owner, under her own address.
+    let roster = heimdall_proto::moderation::NextRoster::first(&room).roster(vec![
+        heimdall_proto::moderation::Admin {
+            address: "kim@example.org".into(),
+            ..admin.admin()
+        },
+    ]);
+    send_room(
+        &mut kim.ws,
+        RoomRequest::PrivateChannelCreate {
+            federated: false,
+            room: room.clone(),
+            roster: admin.0.sign_roster(&roster),
+            rules: None,
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::PrivateChannel { room: room.clone() }
+    );
+    let opened = |event: RoomEvent| matches!(event, RoomEvent::Opened { .. });
+    assert!(opened(open_with(&mut kim, &key, None).await));
+    let ticket_for = |ticket: &JoinTicket, listener| RoomRequest::CreateTicket {
+        room: room.clone(),
+        hash: ticket.hash().to_vec(),
+        label: None,
+        expires_in: None,
+        uses: Some(1),
+        guest: None,
+        listener,
+        signature: None,
+    };
+    let created = |e: &RoomEvent| matches!(e, RoomEvent::TicketCreated { .. });
+    let listen_only = |room: &str| RoomEvent::ListenOnly {
+        room: room.to_string(),
+    };
+    let talk = || RoomRequest::TalkStart {
+        room: room.clone(),
+        note: b"note".to_vec(),
+        admin: None,
+        owner: None,
+    };
+    let write = || RoomRequest::Message {
+        room: room.clone(),
+        data: b"text".to_vec(),
+        owner: None,
+    };
+    let nudge = || RoomRequest::Nudge {
+        room: room.clone(),
+        data: vec![1],
+        admin: None,
+    };
+    let listeners_of = |event: RoomEvent| match event {
+        RoomEvent::Passes { listeners, .. } => listeners,
+        other => panic!("expected passes, got {other:?}"),
+    };
+    let passes = |e: &RoomEvent| matches!(e, RoomEvent::Passes { .. });
+    let granted = |e: &RoomEvent| matches!(e, RoomEvent::TalkGranted { .. });
+
+    // A ticket for a member, and a listen-only one. The list tells
+    // them apart.
+    let (plain, listen) = (JoinTicket::random(), JoinTicket::random());
+    for (ticket, listener) in [(&plain, false), (&listen, true)] {
+        send_room(&mut kim.ws, ticket_for(ticket, listener)).await;
+        wait_room(&mut kim.ws, created).await;
+    }
+    let listed = server.db.tickets(&room, None).await.unwrap();
+    assert_eq!(
+        listed.iter().map(|t| t.listener).collect::<Vec<_>>(),
+        [false, true]
+    );
+    assert!(opened(open_with(&mut ana, &key, Some(&plain)).await));
+    assert!(opened(open_with(&mut sam, &key, Some(&listen)).await));
+    // Everyone in the room is told that Sam joined to listen.
+    for person in [&mut kim, &mut ana, &mut sam] {
+        assert_eq!(
+            listeners_of(wait_room(&mut person.ws, passes).await),
+            ["sam@example.org"]
+        );
+    }
+
+    // Sam gets no floor, and posts no message and no nudge.
+    for request in [talk(), write(), nudge()] {
+        send_room(&mut sam.ws, request).await;
+        assert_eq!(answer(&mut sam).await, listen_only(&room));
+    }
+    // Ana, a member, talks and writes, and Sam hears and reads it.
+    send_room(&mut ana.ws, talk()).await;
+    wait_room(&mut ana.ws, granted).await;
+    wait_room(&mut sam.ws, |e| matches!(e, RoomEvent::TalkStarted { .. })).await;
+    send_room(&mut ana.ws, RoomRequest::TalkEnd).await;
+    send_room(&mut ana.ws, write()).await;
+    wait_room(&mut sam.ws, |e| matches!(e, RoomEvent::Message { .. })).await;
+
+    // Rules that someone who is not on the staff signed make nobody a
+    // Listener, and a Listener is named by a whole address.
+    let rules = |version, listeners: &[&str]| Policy {
+        room: room.clone(),
+        version,
+        private: true,
+        listeners: listeners.iter().map(|l| l.to_string()).collect(),
+        ..Policy::default()
+    };
+    let forger = ChannelAdmin::generate();
+    send_room(
+        &mut ana.ws,
+        RoomRequest::SetPolicy {
+            room: room.clone(),
+            policy: forger.sign_policy(&rules(1, &["kim@example.org", "sam@example.org"])),
+        },
+    )
+    .await;
+    assert!(matches!(
+        wait_room(&mut ana.ws, |e| !matches!(
+            e,
+            RoomEvent::TalkEnded { .. } | RoomEvent::Message { .. } | RoomEvent::TalkStarted { .. }
+        ))
+        .await,
+        RoomEvent::Error { .. }
+    ));
+    for bad in ["ana", "@example.org"] {
+        send_room(
+            &mut kim.ws,
+            RoomRequest::SetPolicy {
+                room: room.clone(),
+                policy: admin.sign_policy(&rules(1, &[bad])),
+            },
+        )
+        .await;
+        match wait_room(&mut kim.ws, |e| matches!(e, RoomEvent::Error { .. })).await {
+            RoomEvent::Error { message, .. } => {
+                assert!(message.contains("whole address"), "{message}");
+            }
+            _ => unreachable!(),
+        }
+    }
+    let stored = |server: &Server| {
+        let (db, room) = (server.db.clone(), room.clone());
+        async move {
+            let (_, state) = db.channel_by_room(&room).await.unwrap().unwrap();
+            state
+                .and_then(|c| c.rules_for(&room, None))
+                .map(|p| p.listeners)
+                .unwrap_or_default()
+        }
+    };
+    assert!(stored(&server).await.is_empty());
+
+    // Kim, the owner, makes Ana a Listener in the rules, and lists Sam
+    // and herself too. The rules say it for Sam from here on, so the
+    // server forgets his ticket. Kim is on the staff, and no Listener.
+    send_room(
+        &mut kim.ws,
+        RoomRequest::SetPolicy {
+            room: room.clone(),
+            policy: admin.sign_policy(&rules(
+                1,
+                &["Ana@example.org", "sam@example.org", "kim@example.org"],
+            )),
+        },
+    )
+    .await;
+    for person in [&mut kim, &mut ana, &mut sam] {
+        wait_room(&mut person.ws, |e| {
+            matches!(e, RoomEvent::ChannelChanged { .. })
+        })
+        .await;
+        assert!(listeners_of(wait_room(&mut person.ws, passes).await).is_empty());
+    }
+    assert_eq!(stored(&server).await.len(), 3);
+    for person in [&mut ana, &mut sam] {
+        for request in [talk(), write(), nudge()] {
+            send_room(&mut person.ws, request).await;
+            assert_eq!(answer(person).await, listen_only(&room));
+        }
+    }
+    send_room(&mut kim.ws, talk()).await;
+    wait_room(&mut kim.ws, granted).await;
+    send_room(&mut kim.ws, RoomRequest::TalkEnd).await;
+
+    // Kim makes Sam a member again: he talks and writes. Ana stays a
+    // Listener.
+    send_room(
+        &mut kim.ws,
+        RoomRequest::SetPolicy {
+            room: room.clone(),
+            policy: admin.sign_policy(&rules(2, &["ana@example.org"])),
+        },
+    )
+    .await;
+    wait_room(&mut sam.ws, |e| {
+        matches!(e, RoomEvent::ChannelChanged { .. })
+    })
+    .await;
+    send_room(&mut sam.ws, talk()).await;
+    wait_room(&mut sam.ws, granted).await;
+    send_room(&mut sam.ws, RoomRequest::TalkEnd).await;
+    send_room(&mut sam.ws, write()).await;
+    wait_room(&mut sam.ws, |e| matches!(e, RoomEvent::Message { .. })).await;
+    send_room(&mut ana.ws, talk()).await;
+    assert_eq!(
+        wait_room(&mut ana.ws, |e| matches!(e, RoomEvent::ListenOnly { .. })).await,
+        listen_only(&room)
+    );
+
+    // Bo joins with a listen-only ticket. Only an admin or owner makes
+    // him a member: not Bo, and not a signature that names someone
+    // else.
+    let late = JoinTicket::random();
+    send_room(&mut kim.ws, ticket_for(&late, true)).await;
+    wait_room(&mut kim.ws, created).await;
+    assert!(opened(open_with(&mut bo, &key, Some(&late)).await));
+    assert_eq!(
+        listeners_of(wait_room(&mut bo.ws, passes).await),
+        ["bo@example.org"]
+    );
+    send_room(&mut bo.ws, talk()).await;
+    assert_eq!(answer(&mut bo).await, listen_only(&room));
+    let clear = |who: &str, signature: Vec<u8>| RoomRequest::ClearListener {
+        room: room.clone(),
+        who: who.into(),
+        signature,
+    };
+    let action = heimdall_proto::listener_clear_action("bo@example.org");
+    send_room(
+        &mut bo.ws,
+        clear(
+            "bo@example.org",
+            forger.sign_action(&bo.challenge, &room, &action),
+        ),
+    )
+    .await;
+    refused(
+        &mut bo.ws,
+        &room,
+        "clear_listener",
+        "Only the channel's admins",
+    )
+    .await;
+    send_room(
+        &mut kim.ws,
+        clear(
+            "bo@example.org",
+            admin.sign_action(
+                &kim.challenge,
+                &room,
+                &heimdall_proto::listener_clear_action("sam@example.org"),
+            ),
+        ),
+    )
+    .await;
+    wait_room(&mut kim.ws, |e| matches!(e, RoomEvent::Error { .. })).await;
+    send_room(&mut bo.ws, talk()).await;
+    assert_eq!(answer(&mut bo).await, listen_only(&room));
+    send_room(
+        &mut kim.ws,
+        clear("Bo", admin.sign_action(&kim.challenge, &room, &action)),
+    )
+    .await;
+    assert!(listeners_of(wait_room(&mut bo.ws, passes).await).is_empty());
+    send_room(&mut bo.ws, talk()).await;
+    wait_room(&mut bo.ws, granted).await;
 }
