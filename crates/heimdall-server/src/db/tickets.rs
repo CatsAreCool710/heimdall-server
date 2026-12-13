@@ -336,7 +336,23 @@ impl Db {
             .rows_affected()
             > 0;
         if !new {
-            return Ok(Ok(()));
+            // A sender it let through before passes again, so that each
+            // of the account's devices gets the same answer, but only
+            // while the ticket lasts: a link that ended lets nobody
+            // through, those from before included.
+            let ended: bool = sqlx::query_scalar(
+                "SELECT expires_at IS NOT NULL AND expires_at <= ? FROM join_tickets WHERE id = ?",
+            )
+            .bind(crate::history::now())
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .unwrap_or(true);
+            return Ok(if ended {
+                Err(TicketRefusal::Expired)
+            } else {
+                Ok(())
+            });
         }
         let took = Self::take_use(&mut tx, id).await?;
         if took.is_ok() {
@@ -518,6 +534,42 @@ mod tests {
                 .await
                 .unwrap(),
             Err(TicketRefusal::Unknown)
+        );
+
+        // One that ends: the sender it let through passes while it
+        // lasts, and not after.
+        let short = JoinTicket::random();
+        let short_id = db
+            .create_ticket(
+                &scope,
+                &short.hash(),
+                "kim@example.org",
+                None,
+                Some(crate::history::now() + 60),
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                db.use_contact_ticket(7, &short, "sam@example.net")
+                    .await
+                    .unwrap(),
+                Ok(())
+            );
+        }
+        sqlx::query("UPDATE join_tickets SET expires_at = ? WHERE id = ?")
+            .bind(crate::history::now() - 1)
+            .bind(i64::try_from(short_id).unwrap())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.use_contact_ticket(7, &short, "sam@example.net")
+                .await
+                .unwrap(),
+            Err(TicketRefusal::Expired)
         );
 
         // One that ended.

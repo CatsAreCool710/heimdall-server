@@ -862,7 +862,11 @@ A person can share a contact link, which lets whoever holds it send
 them a contact request even when they take requests from nobody new.
 Their app makes the link's ticket, and your server keeps only its hash,
 in the same table as the join tickets, with when it ends and how many
-uses it has left. An account has at most 100 open contact links. There
+uses it has left. An account has at most 100 open contact links. Your
+server keeps the address of each sender a link let through, so that it
+counts one use for each sender. It takes only a whole address, at most
+320 bytes long. A link that ended lets nobody through, the senders it
+let through before included. There
 is no setting and no operator command for them: the person lists and
 revokes their own links in their app. Nothing about a contact link is
 written to the log or the audit record. See

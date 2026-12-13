@@ -9835,6 +9835,31 @@ async fn an_account_makes_lists_checks_and_revokes_its_contact_tickets() {
             refused: Some(TicketRefusal::UsedUp)
         }
     );
+    // The sender is kept with the ticket, so it is an address and no
+    // longer than one: megabytes sent in its place are refused and
+    // nothing is kept.
+    let unlimited = JoinTicket::random();
+    send(&mut kim, create(&unlimited, None, None)).await;
+    contact_tickets(&mut kim).await;
+    for bad in ["x".repeat(100_000), "bo".into(), "@example.net".into()] {
+        send(&mut kim, check(&unlimited, &bad)).await;
+        admin_refused(&mut kim, "not the address of a sender").await;
+    }
+    send(&mut kim, ask(ContactTicketRequest::List)).await;
+    let ContactTicketAnswer::List { tickets } = contact_tickets(&mut kim).await else {
+        panic!("not listed");
+    };
+    // The first is used up and no longer listed; this one took no use.
+    assert_eq!(tickets.len(), 1);
+    assert_eq!(tickets[0].used, 0);
+    send(
+        &mut kim,
+        ask(ContactTicketRequest::Revoke {
+            id: Some(tickets[0].id),
+        }),
+    )
+    .await;
+    contact_tickets(&mut kim).await;
     // One nobody made.
     send(&mut kim, check(&JoinTicket::random(), "bo@example.net")).await;
     assert_eq!(

@@ -1443,11 +1443,19 @@ async fn handle_inner(
                 ContactTicketRequest::Revoke { id: None } => ContactTicketAnswer::Revoked {
                     count: db.revoke_tickets(&scope).await?,
                 },
-                // The ticket is seen here once, and goes nowhere.
-                ContactTicketRequest::Use { ticket, from } => ContactTicketAnswer::Checked {
-                    refused: db.use_contact_ticket(user_id, &ticket, &from).await?.err(),
-                    from,
-                },
+                // The ticket is seen here once, and goes nowhere. The
+                // sender is kept with it, so it is an address and no
+                // longer than one: an account cannot fill the table
+                // with whatever it sends in its place.
+                ContactTicketRequest::Use { ticket, from } => {
+                    if !sender_address(&from) {
+                        return Ok(send(error("That is not the address of a sender.")));
+                    }
+                    ContactTicketAnswer::Checked {
+                        refused: db.use_contact_ticket(user_id, &ticket, &from).await?.err(),
+                        from,
+                    }
+                }
             };
             send(ServerMessage::ContactTickets { answer });
         }
@@ -2397,6 +2405,36 @@ async fn login(
         may_admin,
         first_party,
     })
+}
+
+/// The longest address a contact ticket's sender is kept under, in
+/// bytes: the most a name and a domain come to, with room to spare.
+const MAX_SENDER_ADDRESS: usize = 320;
+
+/// Whether `from` can be the address of whoever sent a contact request:
+/// a whole address, `name@domain`, no longer than an address is.
+fn sender_address(from: &str) -> bool {
+    let from = from.trim();
+    let (name, domain) = heimdall_proto::split_address(from);
+    from.len() <= MAX_SENDER_ADDRESS
+        && !name.is_empty()
+        && domain.is_some_and(|d| heimdall_proto::validate_domain(d).is_ok())
+}
+
+#[cfg(test)]
+mod sender_address_tests {
+    use super::sender_address;
+
+    #[test]
+    fn a_contact_tickets_sender_is_a_whole_address_of_an_addresss_length() {
+        assert!(sender_address("ana@example.net"));
+        assert!(sender_address(" Ana@Example.NET "));
+        for bad in ["", "ana", "@example.net", "ana@", "ana@not a domain"] {
+            assert!(!sender_address(bad), "{bad}");
+        }
+        let long = format!("{}@example.net", "a".repeat(400));
+        assert!(!sender_address(&long));
+    }
 }
 
 #[cfg(test)]
