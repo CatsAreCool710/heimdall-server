@@ -11396,6 +11396,119 @@ async fn the_rules_of_a_move_ban_nobody_of_the_movers_rank() {
     quiet(&mut sam.ws).await;
 }
 
+/// A device's push watch names no account, so it is not found when
+/// the account is put out of a channel while the device is away. The
+/// device names it when it comes back to open the room: turned away,
+/// it is not woken about the room any more.
+#[tokio::test]
+async fn a_device_that_is_turned_away_is_woken_no_more() {
+    use heimdall_proto::moderation::Level;
+    let server = start().await;
+    let mut kim = connect(&server.url, "Kim").await;
+    let mut ana = connect(&server.url, "Ana").await;
+    let watch_request = |room: &str, watch: &str| {
+        use base64::Engine;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use web_push_native::p256;
+        use web_push_native::p256::elliptic_curve::sec1::ToSec1Point;
+        let secret = p256::SecretKey::from_slice(&[7u8; 32]).unwrap();
+        RoomRequest::Watch {
+            room: room.into(),
+            watch: watch.into(),
+            endpoint: format!("https://push.example.org/up/{watch}"),
+            p256dh: URL_SAFE_NO_PAD.encode(secret.public_key().to_sec1_point(false).as_bytes()),
+            auth: URL_SAFE_NO_PAD.encode([9u8; 16]),
+        }
+    };
+    let watches = |room: &str, most: usize| {
+        let (db, room) = (server.db.clone(), room.to_string());
+        async move {
+            for _ in 0..250 {
+                if db.watches(&room).await.unwrap().len() == most {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            false
+        }
+    };
+
+    // Server staff block Ana from a public channel while her phone is
+    // not connected.
+    let hiking = plain_channel(&mut kim, "Hiking").await;
+    start_group(&mut kim, &hiking).await;
+    ana.open(&hiking).await;
+    send_room(&mut ana.ws, watch_request(&hiking.id(), "ana-watch")).await;
+    assert!(watches(&hiking.id(), 1).await, "the watch was not kept");
+    drop(ana);
+    let ana_id = server.db.find_user("Ana").await.unwrap().unwrap().id;
+    assert!(
+        server
+            .db
+            .remove_from_channel(&hiking.id(), ana_id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(server.db.watches(&hiking.id()).await.unwrap().len(), 1);
+    let mut ana = connect(&server.url, "Ana").await;
+    let open = ana.open_request(&hiking, Some("ana-watch"));
+    send_room(&mut ana.ws, open).await;
+    error_saying(&mut ana.ws, "blocked you from this channel").await;
+    assert!(server.db.watches(&hiking.id()).await.unwrap().is_empty());
+
+    // Ana is put out of an invite-only channel: without a ticket she
+    // is not let in again.
+    let mut sam = connect(&server.url, "Sam").await;
+    let owner = ChannelAdmin::generate();
+    let key = RoomKey::random();
+    let room = key.id();
+    let roster = heimdall_proto::moderation::NextRoster::first(&room).roster(vec![staff(
+        &owner,
+        "kim",
+        Level::Owner,
+    )]);
+    send_room(
+        &mut sam.ws,
+        RoomRequest::PrivateChannelCreate {
+            federated: false,
+            room: room.clone(),
+            roster: owner.0.sign_roster(&roster),
+            rules: None,
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_room(&mut sam.ws).await,
+        RoomEvent::PrivateChannel { room: room.clone() }
+    );
+    assert!(matches!(
+        open_with(&mut sam, &key, None).await,
+        RoomEvent::Opened { .. }
+    ));
+    start_group(&mut sam, &key).await;
+    server.db.note_member(&room, ana_id).await.unwrap();
+    assert!(matches!(
+        open_with(&mut ana, &key, None).await,
+        RoomEvent::Opened { .. }
+    ));
+    send_room(&mut ana.ws, watch_request(&room, "ana-watch")).await;
+    assert!(watches(&room, 1).await, "the watch was not kept");
+    drop(ana);
+    assert!(server.db.forget_member(&room, ana_id).await.unwrap());
+    let mut ana = connect(&server.url, "Ana").await;
+    let open = ana.open_request(&key, Some("ana-watch"));
+    send_room(&mut ana.ws, open).await;
+    assert!(matches!(
+        wait_room(&mut ana.ws, |e| matches!(
+            e,
+            RoomEvent::TicketRefused { .. }
+        ))
+        .await,
+        RoomEvent::TicketRefused { .. }
+    ));
+    assert!(server.db.watches(&room).await.unwrap().is_empty());
+}
+
 /// Waits for a move to be refused with words that hold `says`,
 /// whatever else the room is told meanwhile.
 async fn move_refused(ws: &mut Ws, says: &str) {

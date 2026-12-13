@@ -2794,6 +2794,12 @@ async fn handle_inner(
                     db.remote_removed_from(&room, &account).await?
                 };
                 if kept_out {
+                    // Nor woken about it: the watch names no account,
+                    // so it was not found when the account was blocked
+                    // while this device was away.
+                    if let Some(watch) = &watch {
+                        db.unwatch(&room, watch).await?;
+                    }
                     return Ok(send(refuse(
                         "Server staff have blocked you from this channel.",
                     )));
@@ -2828,6 +2834,9 @@ async fn handle_inner(
                         None => true,
                     };
                     if !listed {
+                        if let Some(watch) = &watch {
+                            db.unwatch(&room, watch).await?;
+                        }
                         return Ok(send(refuse(NOT_FROM_YOUR_SERVER)));
                     }
                 }
@@ -2856,6 +2865,10 @@ async fn handle_inner(
                         None
                     };
                     if !counted && (members >= most || of_server.is_some()) {
+                        // No member, so not woken about the channel.
+                        if let Some(watch) = &watch {
+                            db.unwatch(&room, watch).await?;
+                        }
                         // How many members an invite-only channel has is
                         // for those who could join it: its staff, and
                         // whoever holds one of its tickets. Its key
@@ -2928,6 +2941,12 @@ async fn handle_inner(
                             Err(why) => {
                                 if guests_out {
                                     drop_emptied(state, &room).await?;
+                                }
+                                // Put out while this device was away,
+                                // or a guest whose pass ended: not
+                                // woken about the channel any more.
+                                if let Some(watch) = &watch {
+                                    db.unwatch(&room, watch).await?;
                                 }
                                 return Ok(send(RoomEvent::TicketRefused { room, why }));
                             }
