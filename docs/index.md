@@ -17,7 +17,7 @@ before relying on it.
   Linux, building by hand, the `heimdall` user, where files go, the
   service and the ports to open.
 - [Configuration](configuration.md): every section and key of
-  `heimdall.toml`, with its default, and what owners change from the apps.
+  `heimdall.toml`, with its default, and what Owners change from the apps.
 - [TLS and the reverse proxy](tls-and-nginx.md): nginx in front for the
   WebSocket and the web pages, the discovery document, QUIC on its own UDP
   port, and its certificate.

@@ -145,7 +145,7 @@ at `/login/app`, or the apps.
 
 ### The sign-up mode cannot be changed on the admin page
 
-Only owners can change who can sign up. Make the account an owner with
+Only Owners can change who can sign up. Make the account an Owner with
 `heimdall-server user make-owner NAME`, or use `heimdall-server signups`.
 
 ## Changes from the command line do not take effect at once

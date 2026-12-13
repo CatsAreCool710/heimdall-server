@@ -7,7 +7,7 @@ are for Linux.
 
 However you install it, you then need nginx in front for TLS (see
 [TLS and the reverse proxy](tls-and-nginx.md)) and an account for
-yourself as the server's owner (see [Accounts and staff](accounts.md)).
+yourself as the server's Owner (see [Accounts and staff](accounts.md)).
 
 ## What you need
 
@@ -66,7 +66,7 @@ After installing, the package prints the first steps:
 
 1. Set your domain in `/etc/heimdall/heimdall.toml`, then run
    `heimdall-server config check`.
-2. Add yourself as an admin, as the server's own user:
+2. Add yourself as an Admin, as the server's own user:
    `sudo -u heimdall heimdall-server user add yourname --admin`
 3. `sudo systemctl enable --now heimdall`
 4. Put nginx in front for TLS, from
@@ -74,7 +74,7 @@ After installing, the package prints the first steps:
 5. Open UDP port 7373 for QUIC, and set up the certbot deploy hook for
    your certificate.
 
-In step 2, use `--owner` instead of `--admin` to be the server's owner,
+In step 2, use `--owner` instead of `--admin` to be the server's Owner,
 who also changes its settings and chooses its staff from the apps. See
 [server roles](accounts.md#server-roles).
 

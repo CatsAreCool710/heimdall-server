@@ -303,14 +303,14 @@ of its own:
 - Channels: the names of public ones, signed rules and staff lists, bans,
   and the groups' encrypted state; stored text and voice messages,
   encrypted; who created each channel, which accounts opened each in the
-  last 30 days, whom the server's moderators blocked from each, and
+  last 30 days, whom the server's Moderators blocked from each, and
   the servers you let into each with `channel allow-server`.
 - The public list: for each invite-only channel on it, the name and
-  description its owner wrote, who listed it and when. And the requests
+  description its Owner wrote, who listed it and when. And the requests
   to join each: the asker's address, when they asked and, for 24 hours
   after, when it was answered.
-- The server's settings as owners set them, the message of the day as
-  admins set it, and announcements waiting to be delivered.
+- The server's settings as Owners set them, the message of the day as
+  Admins set it, and announcements waiting to be delivered.
 - Blocked channel names.
 - The reports people sent the admins, readable: whom or what each is
   about, what happened, the note, the items the reporter chose as plain
@@ -437,7 +437,7 @@ migrate, look, start.
 
 The server keeps conversations' text and voice messages for members who
 were offline, encrypted: it stores the bytes but cannot read or play
-them, and does not store who sent each one. It also keeps admins'
+them, and does not store who sent each one. It also keeps Admins'
 announcements for people who were not logged in.
 
 ### How much is kept
@@ -446,10 +446,10 @@ Each conversation's history is limited at four levels. Each level can
 only keep less than the one above, down to nothing:
 
 1. **The server**, in [`[history]`](configuration.md#history), or as an
-   owner set it: to start with, 30 days and 10,000 text messages, and 24
+   Owner set it: to start with, 30 days and 10,000 text messages, and 24
    hours and 50 voice messages, per conversation, with at most 1,024 MiB
    of voice and 1,024 MiB of text in all. Past those, the oldest go first.
-2. **The conversation.** A channel's admins set it in the channel's signed
+2. **The conversation.** A channel's Admins set it in the channel's signed
    rules. In a contact conversation each of the two people chooses, and
    the shorter choice counts for both.
 3. **The person.** Each person can ask their server to give them less of
@@ -478,7 +478,7 @@ is stored.
 - When a member deletes their own message for everyone, or a channel's
   staff delete one.
 - When a contact conversation is closed.
-- When a channel is deleted, by its owners, by the server's staff, or with
+- When a channel is deleted, by its Owners, by the server's staff, or with
   `channel delete`; or its history is purged with `channel purge` or
   `room purge`.
 - When a channel moves to a new room, which gives it a new key: the old
@@ -490,7 +490,7 @@ Nothing is deleted by age while the server's clock cannot be trusted; see
 
 ## Announcements and the message of the day
 
-Announcements go from the server's admins to everyone with an account.
+Announcements go from the server's Admins to everyone with an account.
 They come from the server, not from a person in a conversation, so they
 are not end-to-end encrypted. Each is at most 2,000 characters.
 
@@ -500,13 +500,13 @@ heimdall-server announce "Maintenance tonight from 22:00."
 
 It answers "Announced. Users logged in hear it within a minute; the
 others when they log in in the next 7 days.", with the days as
-`[announcements] keep_days` says, or as an owner set it.
+`[announcements] keep_days` says, or as an Owner set it.
 
 The message of the day is sent at login: what the server is for, its
 rules, who runs it. The apps show it at login only when it has changed
 since that device last showed it, and at once when it changes, and people
 can ask their app to read it again. It comes from `[server] motd` or
-`motd_file` in the config, and admins can change it while the server
+`motd_file` in the config, and Admins can change it while the server
 runs:
 
 ```sh
@@ -528,7 +528,7 @@ from the apps.
 ## Channels and rooms
 
 The server knows public channels by name. An invite-only channel has no
-name on the server, only a room id, unless its owner puts it on
+name on the server, only a room id, unless its Owner puts it on
 [the public list](#the-public-list).
 
 A channel is on this server only, or open to other servers.
@@ -581,7 +581,7 @@ name and fills it in, as it starts, for the names it had before. Names
 that look alike and were both there before this change are both kept.
 Invite-only channels that are not on the public list are not compared:
 the server does not know their names. To keep one name from being
-used at all, a server admin blocks it from an app: `server block NAME`
+used at all, a server Admin blocks it from an app: `server block NAME`
 in the terminal clients.
 
 A person's address has no sign in front: `kim@example.org`. Where a
@@ -619,7 +619,7 @@ looks like kim@example.org."
   line counts the rest: "N invite-only, not listed." With none, "No
   channels yet."
 - `channel list --rooms`: lists every channel on one line each, with its
-  room id, its owners, how many members it has and, if it is suspended,
+  room id, its Owners, how many members it has and, if it is suspended,
   "suspended". A public channel starts with its address, such as
   "&General: room ROOM, owned by kim@example.org, 12 members". An
   invite-only channel starts with "Invite-only, this server only: room
@@ -643,15 +643,15 @@ looks like kim@example.org."
   the room altogether.
 
 `channel delete` needs a name, so it cannot delete an invite-only
-channel; the server's moderators can, from the apps. `channel reset-room`
+channel; the server's Moderators can, from the apps. `channel reset-room`
 and `room purge` work on one by room id.
 
 ### The public list
 
 Every account on your server can ask it for its public list of
 channels. The list has every public channel, by name. It also has the
-invite-only channels that their owners put there, each with the name
-and the short description its owner wrote.
+invite-only channels that their Owners put there, each with the name
+and the short description its Owner wrote.
 
 An invite-only channel on the list is still invite-only. Its key is
 random and your server does not have it, what is said in it is
@@ -659,7 +659,7 @@ end-to-end encrypted, it counts under `private_members` and
 `private_per_account`, and it takes a new member only with an invite
 link. Listing shows your server, and everyone who can see the list,
 the name and the description, which your server otherwise does not
-have. The apps say so before the owner lists a channel.
+have. The apps say so before the Owner lists a channel.
 
 Who can list a channel follows `[channels] public`. With `"staff"`,
 which is what a new server starts with, only your staff (Owners, Admins
@@ -744,11 +744,11 @@ channel its own number, larger or smaller.
 `NAME` is a public channel's name, or an invite-only channel's room id,
 which `channel list --rooms` shows. For an invite-only channel the
 answers start with "That invite-only channel" in place of a name. The
-number stays with the channel when its owner moves it, makes it public
+number stays with the channel when its Owner moves it, makes it public
 or makes it invite-only. Those who are members already stay, whatever the
 number: a lower number only keeps new members out. Each change is in
 `audit list`, as "operator set how many members there can be in
-#General@example.org: 40." Admins and owners can do the same under
+#General@example.org: 40." Admins and Owners can do the same under
 **Members per channel** on the `/admin` web page. There is no command
 that shows who a channel's members are.
 
@@ -769,8 +769,8 @@ opens it again without a link. So does an account on the channel's
 staff. Anyone else needs a link that has not ended, has a use left and
 has not been revoked. A channel has at most 100 open links.
 
-The channel's own admins and owners manage its links from their apps.
-Any member can make a link unless the channel's admins keep that to the
+The channel's own Admins and Owners manage its links from their apps.
+Any member can make a link unless the channel's Admins keep that to the
 channel's staff. You can list and revoke links from the command line:
 
 - `channel link list ROOM` lists the open links, one a line, as in "12:
@@ -873,7 +873,7 @@ the group, one of the channel's staff kicks or bans the account.
 ### Listeners
 
 A Listener is a member of a channel who hears and reads, and does not
-talk, write or react. A channel's admins and owners list its Listeners
+talk, write or react. A channel's Admins and Owners list its Listeners
 in the channel's signed rules, which your server keeps and checks as it
 does bans. A join ticket can also be listen-only: whoever joins with it
 is a Listener from the first moment, and your server keeps that with
@@ -929,7 +929,7 @@ server does not know its name and cannot read or hear anything in it.
 You cannot moderate what is said there. Its moderation rests on four
 things:
 
-- The channel's own admins and owners, who remove and ban people, set
+- The channel's own Admins and Owners, who remove and ban people, set
   its rules, and revoke its links.
 - Reports from its members, to the channel's staff and to you. A report
   shows you only what the reporter chose to include.
@@ -959,7 +959,7 @@ the answers start with "That invite-only channel" in place of a name.
 
 While a channel is suspended:
 
-- The server opens it for nobody: not its members, not its owners and
+- The server opens it for nobody: not its members, not its Owners and
   not your staff. This is the same for public and invite-only channels.
 - Everyone who has it open is put out and told "An admin of example.org
   suspended General. Nobody can open it until the suspension is lifted.
@@ -1028,7 +1028,7 @@ channels your server hosts. Two lists decide which servers a channel
 takes people from. A channel with neither list takes people from every
 server yours talks to.
 
-- **The staff's list.** An owner or admin of a channel sets it from the
+- **The staff's list.** An Owner or Admin of a channel sets it from the
   app. It is part of the channel's signed rules, so every server and
   every member's app holds people to it, your own server's people too.
   The list always names the channel's own server.
@@ -1066,7 +1066,7 @@ banned person is told.
 A running server follows each of these within 5 seconds, without a
 restart. The commands need the channel's name, so they work on public
 channels only. The staff of an invite-only channel set its list from
-the app. Your list moves with a channel that its owner moves to a new
+the app. Your list moves with a channel that its Owner moves to a new
 key, and goes when the channel is deleted. Neither list lets in a
 server that yours does not talk to: see
 [which servers yours talks to](#which-servers-yours-talks-to).
@@ -1166,7 +1166,7 @@ Other servers can look up the accounts and public channels on yours:
 each account's public keys, device certificates, signed device list and
 encrypted profile, and each public channel's name. That is what your
 own people get from the directory. An invite-only channel is not shown
-to them unless its owner put it on [the public list](#the-public-list).
+to them unless its Owner put it on [the public list](#the-public-list).
 
 A server yours talks to can ask for your server's public list. It is
 given the public channels by name and the listed invite-only channels

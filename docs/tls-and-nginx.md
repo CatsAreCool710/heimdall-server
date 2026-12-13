@@ -26,7 +26,7 @@ says where to connect. Its fields:
 - `protocol`: the protocol version. The apps refuse a server whose version
   is not theirs.
 - `server`: the server program's name and version.
-- `name`: the server's name, as its owners set it in the apps, or null.
+- `name`: the server's name, as its Owners set it in the apps, or null.
 - `signups`: who can sign up: `closed`, `approval` or `open`.
 - `push_key`: the server's VAPID public key, when push is on, or null.
 - `web`: where the web pages are, or null when they are off.

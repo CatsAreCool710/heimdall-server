@@ -43,7 +43,7 @@ ignores `[web]`.
 
 Each page's title is in bold. The pages are plain HTML forms. Every page
 has links to **Home**, and either **Your account** (and **Admin**, for
-admins and owners) or **Log in** and **Sign up**.
+Admins and Owners) or **Log in** and **Sign up**.
 
 - `/`, **Heimdall for** and the domain: says which server this is, and
   links to log in and, as the sign-up mode allows, to **Sign up** or **Ask
@@ -76,9 +76,9 @@ admins and owners) or **Log in** and **Sign up**.
   Runs a script.
 - `/device`, **Allow an app**: allowing an app that shows a code; see
   [the device grant](#the-device-grant).
-- `/admin`, **Server admin**, for the server's admins and owners only;
-  moderators use the apps and the reports pages. Its sections:
-  - **Sign-ups**: the mode, and for owners, **Who can sign up**: **Admins
+- `/admin`, **Server admin**, for the server's Admins and Owners only;
+  Moderators use the apps and the reports pages. Its sections:
+  - **Sign-ups**: the mode, and for Owners, **Who can sign up**: **Admins
     only (invites still work)**, **Anyone, with admin approval** or
     **Anyone**, then **Save**.
   - **Announcement**: **Send to everyone**.
@@ -90,7 +90,7 @@ admins and owners) or **Log in** and **Sign up**.
   - **Members per channel**: the server's numbers, then one form.
     **Channel** lists every channel with how many members it has and can
     have, as in "#General@example.org: 12 members, at most 1000". An
-    invite-only channel is listed by when it was created and its owners,
+    invite-only channel is listed by when it was created and its Owners,
     since the server does not know its name. **Most members this channel
     can have** takes a number, with 0 for no limit; leave it empty to
     follow the server's number for its kind. Then **Set the most
@@ -100,8 +100,8 @@ admins and owners) or **Log in** and **Sign up**.
     **Disable** or **Enable** followed by the name (not for your own
     account), **Remove bot label from NAME** for bots, and the link
     **Warn, suspend or restrict NAME** to the account's page.
-- `/admin/reports`, **Reports**, for the server's owners, admins and
-  moderators. The site header shows **Reports** to them. It lists the
+- `/admin/reports`, **Reports**, for the server's Owners, Admins and
+  Moderators. The site header shows **Reports** to them. It lists the
   open reports, grouped by whom or what they are about, as
   `heimdall-server report list` does: a line that sums up each group,
   then a link for each report that says who sent it, what kind of thing
@@ -132,26 +132,26 @@ admins and owners) or **Log in** and **Sign up**.
   channels it has created and may have), lists what the
   staff did about it before, and has these forms:
   - **Warning for NAME**, then **Send the warning**.
-  - **Suspend NAME**, for admins and owners: **For how long**, **Unit**
+  - **Suspend NAME**, for Admins and Owners: **For how long**, **Unit**
     (**Minutes**, **Hours** or **Days**, 7 days to start with) and
     **Reason, told to them (optional)**, then **Suspend NAME**. **Lift
     the suspension of NAME** ends it early.
   - **Reason for keeping NAME out of public channels, for the record
     (optional)**, then **Keep NAME out of public channels**. **Let NAME
     into public channels again** undoes it.
-  - **Make NAME local to this server**, for admins and owners: other
+  - **Make NAME local to this server**, for Admins and Owners: other
     servers get the answer for an account that does not exist, the
     account reaches no other server, and the person cannot undo it.
     **Let NAME reach other servers again** undoes it. See
     [local accounts](accounts.md#local-accounts).
-  - **Invite-only channels NAME can have**, for admins and owners: a
+  - **Invite-only channels NAME can have**, for Admins and Owners: a
     number, with 0 for no limit, then **Set the number of invite-only
     channels**. Leave the field empty to put the account back on the
     server's number, `[channels] private_per_account`.
 
 The reports pages and the account page run no script. They do what the
 apps' Admin menu and the `report` and `user` commands do, through the
-same checks: a moderator who sends the form to suspend an account is
+same checks: a Moderator who sends the form to suspend an account is
 told "Only server admins and owners can do that." Staff act on nobody
 at their own role or above, and not on themselves. See
 [reports](accounts.md#reports) and
@@ -245,7 +245,7 @@ An app that only does this registers with no redirect URIs.
 ### Scopes
 
 - `read`: `GET /api/v1/accounts/verify_credentials`, the account's name,
-  address, and whether it is an admin.
+  address, and whether it is an Admin.
 - `talk`: logging in to the WebSocket with the token and using
   conversations, Echo and push. Unlike the Heimdall apps' own logins, such
   an app cannot change the account: its keys, devices, saved data, key

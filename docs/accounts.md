@@ -1,6 +1,6 @@
 # Accounts and staff
 
-Admins decide who gets an account on the server, and moderators handle
+Admins decide who gets an account on the server, and Moderators handle
 reports and channels. No command, page or menu lets the server's staff,
 or anyone else, see someone's contacts or channels, join their
 conversations or listen in: the server does not have that to show. See
@@ -48,8 +48,8 @@ Who can sign up is one of three modes. It is **Closed** to start with.
 
 | Mode | Command | Who gets an account |
 |------|---------|---------------------|
-| Closed | `heimdall-server signups close` | Only those an admin creates with `user add`, and those with a server invite. |
-| By approval | `heimdall-server signups require-approval` | Anyone can ask, on the sign-up page or in the apps, with a note to the admins. The account works once an admin approves it. |
+| Closed | `heimdall-server signups close` | Only those an Admin creates with `user add`, and those with a server invite. |
+| By approval | `heimdall-server signups require-approval` | Anyone can ask, on the sign-up page or in the apps, with a note to the Admins. The account works once an Admin approves it. |
 | Open | `heimdall-server signups open` | Anyone can sign up and use the account at once. |
 
 Each command answers with the new mode, such as "Sign-ups: closed: only
@@ -66,7 +66,7 @@ check the password's length, since the server never sees it.
 
 ### Requests waiting for approval
 
-Admins and owners who are online hear about each request at once.
+Admins and Owners who are online hear about each request at once.
 
 ```sh
 heimdall-server signups list
@@ -96,7 +96,7 @@ heimdall-server invite revoke ID
   of the code, with how many people it still lets in and when it ends.
   `--uses` is how many people it lets in, 1 to start with, at most 1,000.
   `--days` is how long it lasts, from 1 to 365; without it, the invite
-  lasts as `[invites] days` says, 7 to start with, or as an owner set it.
+  lasts as `[invites] days` says, 7 to start with, or as an Owner set it.
 - `invite list` shows the unused invites, each with its number, the uses
   left and used, when it ends and who created it ("the command line" for
   these), or "No unused invites."
@@ -117,8 +117,8 @@ at most `[invites] per_member` unused at once, 5 to start with. See
 
 A program built on Heimdall, such as a bridge to another service or a
 voice assistant, can ask for the bot label, saying what it does and who
-runs it. The label shows only once an admin approves it; people then see
-that the account is a program, not a person. Admins and owners who are
+runs it. The label shows only once an Admin approves it; people then see
+that the account is a program, not a person. Admins and Owners who are
 online hear about each request at once.
 
 ```sh
@@ -144,7 +144,7 @@ The server's staff each have one of three roles: **Owner**, **Admin** and
 **Moderator**. Each role can do everything the roles below it can. Staff
 act from the apps: **Server staff** in the Android app, the **Admin** menu
 in the desktop app, and the `server` commands in the terminal apps. Admins
-and owners also have the `/admin` web page, and whoever runs the server
+and Owners also have the `/admin` web page, and whoever runs the server
 has the commands here.
 
 Moderators keep order:
@@ -152,14 +152,14 @@ Moderators keep order:
 - Read the reports people send, say what came of each, and delete one;
   see [reports](#reports).
 - List the server's channels: each public one's name, when it was
-  created, its owners, how many accounts opened it in the last 30 days,
+  created, its Owners, how many accounts opened it in the last 30 days,
   how many connections are in it now (not counting invisible ones), and
   who is blocked from it. Never what is said in it.
 - **Delete channel**: its conversation, history, rules and members are
   deleted for everyone, and those in it are told. A public channel's name
   can be used again afterward, unless it is blocked.
 - Block an account from a channel: its connections there are removed at
-  once, and it cannot open the channel again until a moderator lets it
+  once, and it cannot open the channel again until a Moderator lets it
   back in. The channel's own members still hold it in their encrypted
   group until one of the channel's staff bans it.
 - Warn an account, and keep an account out of public channels or let it
@@ -172,7 +172,7 @@ Admins also look after accounts:
 - Approve or reject bot requests, and remove bot labels.
 - Disable and enable accounts. Disabling logs the account out everywhere
   at once. Nobody can disable or enable their own account this way, or
-  the account of someone at their own role or above, and an owner can be
+  the account of someone at their own role or above, and an Owner can be
   disabled or enabled only with `heimdall-server user disable` and
   `heimdall-server user enable`.
 - Suspend an account for a time, and end a suspension early.
@@ -194,10 +194,10 @@ Owners also run the server itself:
   most ten minutes), the history kept per conversation, the invite rules,
   how long announcements are kept, and the channel rules. Each starts as
   the config file has it; see
-  [what owners change from the apps](configuration.md#what-owners-change-from-the-apps).
-- Make accounts moderators or admins from the apps, or take their role
-  away. Owners are made only with `heimdall-server`, and an owner's role
-  cannot be changed from the apps: take away their owner role here first.
+  [what Owners change from the apps](configuration.md#what-owners-change-from-the-apps).
+- Make accounts Moderators or Admins from the apps, or take their role
+  away. Owners are made only with `heimdall-server`, and an Owner's role
+  cannot be changed from the apps: take away their Owner role here first.
 - Schedule a restart, or cancel it; see
   [restarting with a warning](operating.md#restarting-with-a-warning).
 
@@ -208,8 +208,8 @@ taken here, within 30 seconds. Each request is checked against the
 account's role at that moment. Someone without the role is told, for
 example, "Only server owners can do that."
 
-Staff hear what their role can act on: moderators and up hear of each new
-report, admins and owners of sign-up and bot requests.
+Staff hear what their role can act on: Moderators and up hear of each new
+report, Admins and Owners of sign-up and bot requests.
 
 ### Channel staff
 
@@ -218,32 +218,32 @@ tools above. A channel's staff are on its signed staff list, each as its
 **Owner**, **Admin** or **Moderator**, and sign what they do with their
 own keys; see [channel moderation](../protocol/docs/encryption.md#channel-moderation).
 
-- A channel's moderators kick someone from the conversation, delete a
+- A channel's Moderators kick someone from the conversation, delete a
   text or voice message for everyone, nudge the whole channel, and
   interrupt someone who is talking.
-- Its admins also ban people, change the channel's settings (its talk time
+- Its Admins also ban people, change the channel's settings (its talk time
   limit, history, voice quality and welcome message) and choose its
-  moderators.
-- Its owners also choose its admins and owners, make it invite-only or
+  Moderators.
+- Its Owners also choose its Admins and Owners, make it invite-only or
   public, which gives it a new key, and **Delete channel** for everyone.
 
 Nobody on a channel's staff kicks or bans someone with the same role or
-a higher one, only someone with a lower role or none. An admin cannot
-kick or ban another admin or an owner, and an owner cannot kick or ban
-another owner. The server refuses such a kick with "You cannot kick
+a higher one, only someone with a lower role or none. An Admin cannot
+kick or ban another Admin or an Owner, and an Owner cannot kick or ban
+another Owner. The server refuses such a kick with "You cannot kick
 someone with the same or a higher role in this channel." It refuses
 rules that newly keep such a person out, by a ban of the person, a ban
 of their server or a list of servers, with "You cannot ban someone with
 the same or a higher role in this channel." This holds for staff on
 other servers too, when federation is on. Someone who was banned before
 they joined the staff, or before they reached that role, stays banned
-until someone lifts the ban. An owner who wants another owner out first
+until someone lifts the ban. An Owner who wants another Owner out first
 takes them off the staff list or gives them a lower role, which only an
-owner can do.
+Owner can do.
 
 The server also refuses an interruption of someone higher on the staff
 list than the one who signed it. Every staff list keeps at least one
-owner.
+Owner.
 
 ### Reports
 
@@ -323,7 +323,7 @@ whether or not the server is running.
 
 When the web pages are on, the `/admin/reports` web page shows the
 same list and the same reports, and has forms for the same actions. It
-is for owners, admins and moderators, who can also download each
+is for Owners, Admins and Moderators, who can also download each
 recording there. See [the pages](web-pages-and-oauth.md#the-pages).
 
 - `heimdall-server report list` shows the open reports. For each person
@@ -490,7 +490,7 @@ the app:
   it on."
 - "Passed on to example.net."
 
-A moderator passes a report on from the apps, or you run
+A Moderator passes a report on from the apps, or you run
 `heimdall-server report forward ID` while the server is running. It
 goes to the server the reported person or channel is on. If that is
 your server, it goes to the server that hosts the conversation. The
@@ -552,11 +552,11 @@ None of them shows the staff anything the person said. The commands
 for the three are `warn`, `suspend` and `restrict`.
 
 - A staff member acts on nobody at their own role or above, and not on
-  their own account. A moderator acts on accounts with no role, an admin
-  on moderators and accounts with no role. Someone refused is told, for
+  their own account. A Moderator acts on accounts with no role, an Admin
+  on Moderators and accounts with no role. Someone refused is told, for
   example, "Kim is one of the server's staff at your level or above. Ask
   an owner."
-- An owner is acted on only from the command line: "Kim is a server
+- An Owner is acted on only from the command line: "Kim is a server
   owner. Owners are acted on only from the server's command line." The
   command line acts on any account.
 - Each action can name the report it answers, with `--report ID` on the
@@ -575,7 +575,7 @@ account back in.
 #### Warnings
 
 A warning is text a staff member writes, at most 1,000 characters. A
-moderator can send one. The person's apps show and speak it once:
+Moderator can send one. The person's apps show and speak it once:
 "Warning from example.org's admins: TEXT". It reaches the person now if
 one of their apps is logged in, and at their next login otherwise.
 
@@ -599,7 +599,7 @@ otherwise."
 #### Suspensions
 
 A suspension keeps an account from logging in for a time, and ends by
-itself. An admin can suspend an account; a moderator cannot.
+itself. An Admin can suspend an account; a Moderator cannot.
 
 - It lasts from one minute to five years. Anything else is refused: "A
   suspension lasts from one minute to five years. Disable the account to
@@ -647,7 +647,7 @@ gives no reason; see [account commands](#account-commands).
 
 #### Keeping an account out of public channels
 
-A moderator can keep an account out of public channels. The account
+A Moderator can keep an account out of public channels. The account
 opens no public channel and creates no public channel. Its contacts, its
 group conversations and the invite-only channels it is in are not
 touched. It lasts until a staff member lets the account back in.
@@ -728,13 +728,13 @@ Who sets it:
   desktop app it is under File > Account > Privacy. In the terminal apps
   it is `settings set local-account on`. They can turn it off again the
   same way.
-- An admin or owner, on the account's web page with **Make NAME local
+- An Admin or Owner, on the account's web page with **Make NAME local
   to this server**, or with `heimdall-server user local NAME`. Set this
   way, the person cannot turn it off. Their app says that the server's
-  admins set it. **Let NAME reach other servers again**, or
+  Admins set it. **Let NAME reach other servers again**, or
   `heimdall-server user federated NAME`, undoes it and gives the choice
   back to the person. Staff act on nobody at their own role or above,
-  and not on themselves: an admin changes their own account in their
+  and not on themselves: an Admin changes their own account in their
   app. Moderators cannot set it.
 - The server, for new accounts, with `[federation] new_accounts =
   "local"` in the configuration file. See
@@ -748,7 +748,7 @@ server runs. When the account can reach other servers again, its
 contacts on other servers work again. It has to join again the channels
 it left.
 
-Each change by an admin or from the command line is in `audit list`, as
+Each change by an Admin or from the command line is in `audit list`, as
 "made local to this server" or "let reach other servers". A change the
 person makes is not recorded there.
 
@@ -775,8 +775,8 @@ Every `heimdall-server user` command:
 
 - `user add NAME`: creates an account, asking for its password twice
   ("New password:", then "Confirm password:"). Add `--owner` to make it
-  an owner, and so an admin; `--admin` to make it an admin; or
-  `--moderator` to make it a moderator, which cannot go with the other
+  an Owner, and so an Admin; `--admin` to make it an Admin; or
+  `--moderator` to make it a Moderator, which cannot go with the other
   two. It answers "Created NAME." with the role, such as "Created Kim, the
   server's owner."
 - `user passwd NAME`: sets a new password, asking for it twice, and logs
@@ -791,17 +791,17 @@ Every `heimdall-server user` command:
   this server's public channels, such as "sam@example.net (on another
   server, kept out of this server's public channels)". With none: "No
   accounts yet. Add one with: heimdall-server user add NAME".
-- `user make-owner NAME`: makes the account an owner, and an admin.
-- `user remove-owner NAME`: takes away the owner role; the account stays
-  an admin.
-- `user make-admin NAME`: makes the account an admin.
-- `user remove-admin NAME`: takes away the admin role. It refuses an
-  owner: "remove their owner role first with user remove-owner".
-- `user make-moderator NAME`: makes the account a moderator.
-- `user remove-moderator NAME`: takes away the moderator role. An admin or
-  owner stays one.
+- `user make-owner NAME`: makes the account an Owner, and an Admin.
+- `user remove-owner NAME`: takes away the Owner role; the account stays
+  an Admin.
+- `user make-admin NAME`: makes the account an Admin.
+- `user remove-admin NAME`: takes away the Admin role. It refuses an
+  Owner: "remove their owner role first with user remove-owner".
+- `user make-moderator NAME`: makes the account a Moderator.
+- `user remove-moderator NAME`: takes away the Moderator role. An Admin or
+  Owner stays one.
 - `user disable NAME`: stops the account logging in, without deleting it,
-  and logs out its devices. This works on owners too.
+  and logs out its devices. This works on Owners too.
 - `user enable NAME`: lets a disabled account log in again.
 - `user warn NAME TEXT [--report ID]`: sends the account a warning from
   the server's admins; see [warnings](#warnings).
@@ -826,7 +826,7 @@ Every `heimdall-server user` command:
   server's number: "Kim can have as many invite-only channels as the
   server allows everyone." `N` is at most 100,000. The account must be one
   of this server; an account of another server creates no channels here.
-  Each change is in `audit list`. Admins and owners can do the same on
+  Each change is in `audit list`. Admins and Owners can do the same on
   the account's web page.
 - `user delete NAME`: deletes the account, its keys, its saved data and
   its inbox. This cannot be undone.

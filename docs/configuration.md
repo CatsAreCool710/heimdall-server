@@ -69,19 +69,19 @@ caught here instead of when the server starts. The error names the key.
   it starts with federation on."
 - **Talk time limit**, **Log level** and **Log files**.
 
-The talk time limit shown is the config file's. An owner may have set
+The talk time limit shown is the config file's. An Owner may have set
 another from an app (below).
 
 `config init` and `config check` do not need the server's user, and may be
 run as root.
 
-## What owners change from the apps
+## What Owners change from the apps
 
-The server's owners change some settings from the apps, in **Server
+The server's Owners change some settings from the apps, in **Server
 settings**: the server's name, who can sign up, the talk time limit, the
 history kept per conversation, the invite rules, how long announcements
-are kept, and the channel rules. What an owner sets is kept in the
-database and counts instead of this file. Until an owner sets one, the
+are kept, and the channel rules. What an Owner sets is kept in the
+database and counts instead of this file. Until an Owner sets one, the
 file's value counts, and a change to the file still takes effect. Each is
 marked "Owners can change this from the apps" below.
 
@@ -152,7 +152,7 @@ counts instead of `motd` and `motd_file` until `heimdall-server motd
 
 - `max_seconds` (`60` to start with): the talk time limit, how long one
   person can talk at a time, in seconds, from 1 to 600. The server stops
-  anyone who talks longer. A channel's admins can set a shorter limit for
+  anyone who talks longer. A channel's Admins can set a shorter limit for
   their channel. Owners can change this from the apps.
 
 ## `[push]`
@@ -204,7 +204,7 @@ from the apps.
 - `days` (`7` to start with): days an invite lasts unless its creator
   says otherwise, from 1 to 365. Also the most a member's invite can last.
 - `per_member` (`5` to start with): unused invites one member, not an
-  admin, can have at once, at most 1,000.
+  Admin, can have at once, at most 1,000.
 
 ## `[reports]`
 
@@ -216,7 +216,7 @@ section can be left out.
   keeps what a resolved report held, its note, items and recordings,
   after it is resolved. With `0` they are deleted within a minute.
 - `open_days` (`180` to start with, from 1 to 3,650): days an open
-  report waits for a moderator. After that it ends as no action and
+  report waits for a Moderator. After that it ends as no action and
   what it held is deleted.
 - `summary_days` (`365` to start with, from 1 to 3,650): days the
   server keeps a report's summary after it is resolved or withdrawn:
@@ -242,7 +242,7 @@ The server reads these when it starts.
 ## `[channels]`
 
 Who may create channels, how many and how big, and which channels everyone
-joins. "Staff" here are the server's moderators, admins and owners; see
+joins. "Staff" here are the server's Moderators, Admins and Owners; see
 [server roles](accounts.md#server-roles). Owners can change these from the
 apps.
 
@@ -268,7 +268,7 @@ apps.
   `0` is no limit. It does not count public channels. Staff are not
   limited. Deleting a channel frees its slot. At the limit, the person
   reads "You have 25 invite-only channels, the most this server allows
-  one account. Deleting one frees a slot." An admin can give one account
+  one account. Deleting one frees a slot." An Admin can give one account
   its own number with `heimdall-server user channels NAME N`; see
   [account commands](accounts.md#account-commands).
 
@@ -320,7 +320,7 @@ has that many members in a channel, another of its accounts does not
 get in, and its app says "General on example.org takes no more
 members from example.net: it has 500 members from there, the most it
 allows one other server." Your own server's accounts are not held to a share, and a
-channel with no member limit has none. An admin can give one channel its own number with
+channel with no member limit has none. An Admin can give one channel its own number with
 `heimdall-server channel max-members NAME N`, or on the `/admin` web
 page; see [a channel's own member limit](operating.md#a-channels-own-member-limit).
 
@@ -482,7 +482,7 @@ turn it on: it says what other servers learn, and what to add to nginx.
   federation is on. `"local"`: the account is local to this server. Other
   servers get the answer for an account that does not exist, and the
   account reaches no other server. The person can change this in their
-  app, with **Local to this server**, unless an admin set it. The setting changes new accounts only: the accounts that
+  app, with **Local to this server**, unless an Admin set it. The setting changes new accounts only: the accounts that
   exist stay as they are. See
   [local accounts](accounts.md#local-accounts).
 - `test_peers` (empty to start with): for tests only. It maps a test

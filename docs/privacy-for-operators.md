@@ -34,9 +34,9 @@ intends, not as a guarantee.
   room comes from a random key.
 - **Invite-only channels**: that they exist, their staff, rules and bans,
   and who is in them while connected, but not their names.
-- **Invite-only channels on the public list**: an owner can put an
+- **Invite-only channels on the public list**: an Owner can put an
   invite-only channel on the server's public list. The server then has
-  the name and the short description the owner wrote, and shows them to
+  the name and the short description the Owner wrote, and shows them to
   every account and, with federation on, to the servers it talks to. It
   also keeps who listed the channel and when. The channel's key and what
   is said in it stay unknown to the server.
@@ -60,13 +60,13 @@ intends, not as a guarantee.
   the pass ends or an Admin of the channel makes the guest a member,
   and it is handed to the channel's members. For each invite-only channel that had
   guests, whether a move to a new key is due, when its key last moved,
-  and when its admins were last told. The channel's members are told
+  and when its Admins were last told. The channel's members are told
   the addresses of its guests and when each pass ends.
 - **Listeners**: a channel's signed rules list the addresses of its
   Listeners, each with the time it was listed, and of the guests an
   Admin made members, each with the time. The server keeps the rules. For a join ticket that is
   listen-only, that it is. For each member who joined with one, that
-  they did, until the rules list them or an admin or owner of the
+  they did, until the rules list them or an Admin or Owner of the
   channel clears it. The channel's members are told those addresses.
 - **Pairing tickets**: for each ticket, a hash of it, who made it, when
   it was made, when it ends and whether it was used. Not the ticket. A
@@ -82,7 +82,7 @@ intends, not as a guarantee.
   travels inside the sealed request, so the server sees it once, when
   the account's app asks whether it holds, with the sender's address.
   A link that ended is forgotten 30 days later, with those addresses.
-- **Who created each channel**, for the owners' limit on channels per
+- **Who created each channel**, for the Owners' limit on channels per
   account, and **which accounts opened each channel in the last 30
   days**, with the last time only, for the limit on members per channel
   and for the staff's list of channels. Older ones are forgotten. For
@@ -90,7 +90,7 @@ intends, not as a guarantee.
   who was away opens it again without a new invite link. When someone
   leaves a channel in their app, or the channel's rules ban them, the
   server forgets that they were a member.
-- **Accounts blocked from a channel** by the server's moderators, and
+- **Accounts blocked from a channel** by the server's Moderators, and
   **blocked channel names**. An account of another server that is
   blocked from a channel is kept by its full address.
 - **The servers a channel takes people from**: the domains its staff
@@ -122,7 +122,7 @@ intends, not as a guarantee.
   names the conversation only to the server that hosts it. The other
   server learns which server passed it on.
 - **Local accounts**: the server keeps, for each account, whether it is
-  local to this server and whether the admins set that. Other servers
+  local to this server and whether the Admins set that. Other servers
   are told nothing about a local account, not even that it exists. See
   [local accounts](accounts.md#local-accounts).
 - **Warnings, suspensions and accounts kept out of public channels**:
@@ -139,10 +139,10 @@ intends, not as a guarantee.
 - **Stored history**: when each stored text or voice message was sent and
   how big it is, for as long as it is kept, but not who sent it or what it
   says.
-- **Announcements** that admins send, which are not end-to-end encrypted:
+- **Announcements** that Admins send, which are not end-to-end encrypted:
   the server is their sender.
 - **Sign-up notes and bot descriptions**: the note someone writes with a
-  sign-up request, and what a bot says it does, which admins read.
+  sign-up request, and what a bot says it does, which Admins read.
 
 - **Whom each account blocks**: the addresses and the servers whose
   contact requests and channel invites it does not take. The server
