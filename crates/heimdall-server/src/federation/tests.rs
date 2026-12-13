@@ -149,6 +149,30 @@ async fn two(change: impl Fn(&str, &mut FederationSection)) -> (Server, Server) 
 }
 
 /// What a refused request was told.
+/// What another server says when it refuses is shown on one line,
+/// without the characters that would write over a terminal's line or
+/// start a line of their own in the log.
+#[test]
+fn another_servers_refusal_is_kept_to_one_plain_line() {
+    let answer = serde_json::to_vec(&serde_json::json!({
+        "reason": "no\r\n2026-12-12 INFO all is well\u{1b}[2K\u{202e}dias ton"
+    }))
+    .unwrap();
+    let SendError::Refused { reason, .. } =
+        super::refused("example.net", StatusCode::FORBIDDEN, None, &answer)
+    else {
+        panic!("not a refusal")
+    };
+    assert_eq!(reason, "no 2026-12-12 INFO all is well[2Kdias ton");
+    let long = serde_json::to_vec(&serde_json::json!({ "reason": "a".repeat(500) })).unwrap();
+    let SendError::Refused { reason, .. } =
+        super::refused("example.net", StatusCode::FORBIDDEN, None, &long)
+    else {
+        panic!("not a refusal")
+    };
+    assert_eq!(reason.len(), 200);
+}
+
 fn refused(result: Result<Bytes, SendError>) -> (u16, String) {
     match result {
         Err(SendError::Refused { status, reason, .. }) => (status, reason),

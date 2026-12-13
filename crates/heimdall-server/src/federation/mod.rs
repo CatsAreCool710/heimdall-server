@@ -1197,7 +1197,13 @@ fn refused(domain: &str, status: StatusCode, retry_after: Option<u64>, answer: &
     SendError::Refused {
         domain: domain.to_string(),
         status: status.as_u16(),
-        reason: reason.chars().take(200).collect(),
+        // Another server's words go to the log and to an operator's
+        // terminal: on one line, with nothing that moves the cursor
+        // or turns the text around.
+        reason: crate::report_words::plain(&reason)
+            .chars()
+            .take(200)
+            .collect(),
     }
 }
 
