@@ -31,9 +31,20 @@ const MIN_AGE: u64 = 60;
 const RETRY_AFTER: i64 = 60;
 
 /// Documents fetched a second for domains never fetched before, after a
-/// burst: anyone can name any domain in an unsigned request.
+/// burst: anyone can name any domain in an unsigned request. Counted
+/// apart for the domains that requests to this server name and for
+/// those this server itself turns to, so that requests nobody signed
+/// cannot keep the people here from a server they have not met.
 const NEW_PER_SECOND: u32 = 5;
 const NEW_BURST: u32 = 50;
+
+/// The longest contact line a discovery document may have, in bytes:
+/// it is kept with the server and shown to the operator.
+const MAX_CONTACT: usize = 256;
+
+/// The longest id of a revoked key, in bytes. A key's own id has 22
+/// characters.
+const MAX_KEY_ID: usize = 64;
 
 /// Why nothing is known of a server whose discovery document says it
 /// talks to no other server.
@@ -72,7 +83,15 @@ pub(crate) struct Peers {
     /// Fetching again for a key id the cached document does not list:
     /// once a minute for each domain.
     again: DefaultKeyedRateLimiter<String>,
+    /// First fetches for domains this server itself turns to.
     new: DefaultDirectRateLimiter,
+    /// First fetches for domains that requests to this server name.
+    new_named: DefaultDirectRateLimiter,
+}
+
+fn new_quota() -> Quota {
+    Quota::per_second(NonZeroU32::new(NEW_PER_SECOND).expect("not zero"))
+        .allow_burst(NonZeroU32::new(NEW_BURST).expect("not zero"))
 }
 
 /// The most servers whose documents are held in memory at once.
@@ -122,10 +141,8 @@ impl Peers {
             cached: moka::sync::Cache::new(MAX_CACHED),
             failed: Mutex::default(),
             again: RateLimiter::keyed(Quota::per_minute(NonZeroU32::MIN)),
-            new: RateLimiter::direct(
-                Quota::per_second(NonZeroU32::new(NEW_PER_SECOND).expect("not zero"))
-                    .allow_burst(NonZeroU32::new(NEW_BURST).expect("not zero")),
-            ),
+            new: RateLimiter::direct(new_quota()),
+            new_named: RateLimiter::direct(new_quota()),
         })
     }
 
@@ -157,6 +174,16 @@ impl Peers {
     /// is used for as long as its keys may be trusted. An error says why
     /// nothing is known.
     pub(crate) async fn get(&self, domain: &str) -> Result<Arc<Peer>, String> {
+        self.get_as(domain, false).await
+    }
+
+    /// As [`Peers::get`], for a domain that a request to this server
+    /// names as its sender, before its signature is checked.
+    pub(crate) async fn named(&self, domain: &str) -> Result<Arc<Peer>, String> {
+        self.get_as(domain, true).await
+    }
+
+    async fn get_as(&self, domain: &str, named: bool) -> Result<Arc<Peer>, String> {
         let now = crate::history::now();
         let mut known = self.cached.get(domain);
         if let Some(peer) = &known
@@ -167,7 +194,7 @@ impl Peers {
         if known.is_none() {
             known = self.stored(domain).await;
         }
-        match self.fetch(domain, known.as_deref(), now).await {
+        match self.fetch(domain, known.as_deref(), now, named).await {
             Ok(peer) => Ok(peer),
             Err(why) => match known {
                 Some(old) if now < old.fetched_at + MAX_KEY_AGE => {
@@ -200,9 +227,17 @@ impl Peers {
     pub(crate) async fn refetch(&self, domain: &str) -> Option<Arc<Peer>> {
         let known = self.cached.get(domain);
         self.failed.lock().remove(domain);
-        self.fetch(domain, known.as_deref(), crate::history::now())
+        self.fetch(domain, known.as_deref(), crate::history::now(), false)
             .await
             .ok()
+    }
+
+    /// Whether the document of one more domain never fetched before
+    /// may be fetched now: one a request names as its sender (`named`),
+    /// or one this server turns to.
+    fn may_meet(&self, named: bool) -> bool {
+        let limit = if named { &self.new_named } else { &self.new };
+        limit.check().is_ok()
     }
 
     /// Forgets everything cached, so it is read or fetched again.
@@ -238,13 +273,14 @@ impl Peers {
         domain: &str,
         known: Option<&Peer>,
         now: i64,
+        named: bool,
     ) -> Result<Arc<Peer>, String> {
         if let Some((at, why)) = self.failed.lock().get(domain)
             && now < *at + RETRY_AFTER
         {
             return Err(why.clone());
         }
-        if known.is_none() && self.new.check().is_err() {
+        if known.is_none() && !self.may_meet(named) {
             return Err("too many new servers at once; try again in a moment".into());
         }
         let fetched = tokio::time::timeout(FETCH_TIMEOUT, self.fetch_document(domain))
@@ -406,6 +442,31 @@ fn check(info: &FederationInfo, test: bool) -> Result<(), String> {
     {
         return Err(invalid());
     }
+    // What is kept with the server and shown to its operator, or put
+    // in a log line, is no longer than it need be and is what it says.
+    if info
+        .contact
+        .as_ref()
+        .is_some_and(|c| c.len() > MAX_CONTACT || c.chars().any(char::is_control))
+        || info.revoked.iter().any(|r| r.id.len() > MAX_KEY_ID)
+    {
+        return Err(invalid());
+    }
+    if let Some(quic) = &info.quic {
+        let host_ok = quic
+            .host
+            .as_ref()
+            .is_none_or(|host| host.len() <= 253 && url::Host::parse(host).is_ok());
+        let cert_ok = quic.cert_sha256.as_ref().is_none_or(|sha256| {
+            sha256.len() == 64
+                && sha256
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        });
+        if !host_ok || !cert_ok {
+            return Err(invalid());
+        }
+    }
     // An id is fixed by its key, so a server cannot list one key under
     // an id another key had.
     if info
@@ -438,6 +499,31 @@ mod tests {
         }
     }
 
+    fn quic(
+        host: Option<&str>,
+        cert_sha256: Option<&str>,
+    ) -> heimdall_proto::federation::FederationQuic {
+        heimdall_proto::federation::FederationQuic {
+            port: 7374,
+            host: host.map(str::to_string),
+            cert_sha256: cert_sha256.map(str::to_string),
+        }
+    }
+
+    /// Requests nobody signed name any domain they like. They use up
+    /// their own count of servers not met before, and leave this
+    /// server's own first contacts theirs.
+    #[tokio::test]
+    async fn named_domains_do_not_use_up_this_servers_own_first_contacts() {
+        let db = Db::open_in_memory().await.unwrap();
+        let peers = Peers::new("example.org", db, BTreeMap::new()).unwrap();
+        for _ in 0..NEW_BURST {
+            assert!(peers.may_meet(true));
+        }
+        assert!(!peers.may_meet(true));
+        assert!(peers.may_meet(false));
+    }
+
     #[test]
     fn only_sound_federation_objects_are_taken() {
         assert!(check(&info(), false).is_ok());
@@ -460,8 +546,28 @@ mod tests {
             with(|i| i.keys[0].id = "another".into()),
             with(|i| i.keys[0].key = vec![7; 31]),
             with(|i| i.keys = vec![i.keys[0].clone(); MAX_SERVER_KEYS + 1]),
+            // What is kept and shown is short, and a host is a host.
+            with(|i| i.contact = Some("x".repeat(MAX_CONTACT + 1))),
+            with(|i| i.contact = Some("ops@example.net\nrefused a request".into())),
+            with(|i| {
+                i.revoked = vec![heimdall_proto::federation::RevokedKey {
+                    id: "x".repeat(MAX_KEY_ID + 1),
+                    at: 0,
+                }]
+            }),
+            with(|i| i.quic = Some(quic(Some("voice.example.net\nfrom kim"), None))),
+            with(|i| i.quic = Some(quic(Some("voice example net"), None))),
+            with(|i| i.quic = Some(quic(None, Some("AB12")))),
+            with(|i| i.quic = Some(quic(None, Some(&"G".repeat(64))))),
         ] {
             assert!(check(&bad, false).is_err(), "{bad:?}");
+        }
+        for good in [
+            with(|i| i.contact = Some("ops@example.net".into())),
+            with(|i| i.quic = Some(quic(Some("voice.example.net"), Some(&"0a".repeat(32))))),
+            with(|i| i.quic = Some(quic(Some("192.0.2.7"), None))),
+        ] {
+            assert!(check(&good, false).is_ok(), "{good:?}");
         }
         // Plain HTTP is for test peers only.
         let plain = with(|i| i.endpoint = "http://127.0.0.1:7373/s2s/1".into());

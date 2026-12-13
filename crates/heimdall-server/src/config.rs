@@ -272,6 +272,14 @@ impl FederationSection {
         {
             bail!("federation.contact must be a mailto: or https:// URL");
         }
+        // Other servers take no discovery document with a longer one.
+        if self
+            .contact
+            .as_ref()
+            .is_some_and(|c| c.len() > 256 || c.chars().any(char::is_control))
+        {
+            bail!("federation.contact must be at most 256 bytes long, on one line");
+        }
         if self.key_days == 0 || self.key_days > 3650 {
             bail!("federation.key_days must be between 1 and 3650");
         }
@@ -1519,6 +1527,9 @@ domain = \"example.org\"
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+        // A contact line longer than other servers take.
+        let long = format!("contact = \"mailto:{}@example.org\"", "a".repeat(250));
+        assert!(parse(&long).is_err());
         // Test names may be given a place, and a test server plain HTTP.
         let c = parse("test_peers = { \"example.net.heimdall.test\" = \"http://127.0.0.1:7474\" }")
             .unwrap();

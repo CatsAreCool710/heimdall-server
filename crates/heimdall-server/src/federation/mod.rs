@@ -751,7 +751,7 @@ impl Federation {
         let at = now();
         let mut peer = self
             .peers
-            .get(origin)
+            .named(origin)
             .await
             .map_err(|_| refusal::UNREACHABLE)?;
         if peer.info.key(&claim.key_id, at).is_none() {

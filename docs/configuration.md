@@ -510,8 +510,8 @@ turn it on: it says what other servers learn, and what to add to nginx.
   set, it is `/s2s/1` on the host of `[server] websocket_url`, or on the
   domain when that is not set either.
 - `contact` (not set to start with): a `mailto:` or `https://` address
-  where the operators of other servers can write to you. It is published
-  in the discovery document.
+  where the operators of other servers can write to you, at most 256
+  bytes long. It is published in the discovery document.
 - `key_days` (`365` to start with, from 1 to 3,650): the days a signing
   key is used before the server replaces it.
 - `key_overlap_days` (`7` to start with, from 1 to 30): the days a
