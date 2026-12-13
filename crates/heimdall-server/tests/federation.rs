@@ -2219,6 +2219,125 @@ async fn a_hub_that_is_not_what_it_should_be_is_not_believed() {
     ));
 }
 
+/// A hub gives the floor to a device that asked it for the floor, and
+/// to no other: a grant nobody asked for would take the audio of a
+/// device that is talking in another conversation, and the end of its
+/// talking with it.
+#[tokio::test]
+async fn a_hub_gives_the_floor_only_to_a_device_that_asked() {
+    let (base, mut links, mut voices) = hostile_hub().await;
+    let all = servers(&[NET], |_, federation| {
+        federation.test_peers.insert(EDU.into(), base.clone());
+    })
+    .await;
+    let key = RoomKey::random();
+    let room = key.id();
+    let mut sam = Person::login(&all[0], "Sam", "sam-device").await;
+    let mut kim = Person::login(&all[0], "Kim", "kim-device").await;
+    // A conversation on their own server.
+    let local = RoomKey::random();
+    start_room(&mut kim, &local).await;
+    sam.open(&local, None).await;
+    // Sam has a room open at the hub too.
+    sam.ask_open(&key, Some(EDU)).await;
+    let mut hub = tokio::time::timeout(WAIT, links.recv())
+        .await
+        .expect("no link was opened")
+        .unwrap();
+    let _voice = tokio::time::timeout(WAIT, voices.recv())
+        .await
+        .expect("no voice link was opened")
+        .unwrap();
+    let Some(LinkFrame::Conn { conn, .. }) = hub_hears(&mut hub).await else {
+        panic!("no connection was named");
+    };
+    assert!(matches!(
+        hub_hears(&mut hub).await,
+        Some(LinkFrame::Request {
+            request: RoomRequest::Open { .. },
+            ..
+        })
+    ));
+    let to_sam = |event: RoomEvent| LinkFrame::Events {
+        to: vec![conn],
+        event,
+    };
+    hub_says(
+        &mut hub,
+        &to_sam(RoomEvent::Opened {
+            room: room.clone(),
+            sub: 1,
+            exists: true,
+            others: Vec::new(),
+            talk_limit: 60,
+            quality: heimdall_proto::moderation::VoiceQuality::High,
+            channel: None,
+            retention: heimdall_proto::Retention::ANY,
+            last: 0,
+            ticket: None,
+            accept: None,
+        }),
+    )
+    .await;
+    sam.find(|e| matches!(e, RoomEvent::Opened { .. }).then_some(()))
+        .await;
+
+    // Sam talks in the conversation on his own server. The hub says he
+    // has the floor in its room, which he did not ask for.
+    let stream = sam.talk(&local, b"note", b"token").await;
+    kim.started().await;
+    hub_says(
+        &mut hub,
+        &to_sam(RoomEvent::TalkGranted {
+            room: room.clone(),
+            stream: 1,
+        }),
+    )
+    .await;
+    sam.quiet().await;
+    // Kim still hears him, and the end of his talking.
+    sam.frames(0..3, 7).await;
+    kim.hears_frames(stream, 0..3, 7).await;
+    sam.ask(RoomRequest::TalkEnd).await;
+    assert_eq!(kim.ended().await.0, stream);
+
+    // He asks the hub for the floor: now its grant is his.
+    sam.ask(RoomRequest::TalkStart {
+        room: room.clone(),
+        note: b"note".to_vec(),
+        admin: None,
+        owner: None,
+    })
+    .await;
+    assert!(matches!(
+        hub_hears(&mut hub).await,
+        Some(LinkFrame::Request {
+            request: RoomRequest::TalkStart { .. },
+            ..
+        })
+    ));
+    hub_says(
+        &mut hub,
+        &to_sam(RoomEvent::TalkGranted {
+            room: room.clone(),
+            stream: 2,
+        }),
+    )
+    .await;
+    sam.find(|e| matches!(e, RoomEvent::TalkGranted { .. }).then_some(()))
+        .await;
+    // Asked once, granted once: a second grant is not his.
+    hub_says(
+        &mut hub,
+        &to_sam(RoomEvent::TalkGranted {
+            room: room.clone(),
+            stream: 3,
+        }),
+    )
+    .await;
+    sam.quiet().await;
+}
+
 /// Sam of `server` opens a room at the hostile hub: the hub's end of
 /// the link, the number of Sam's connection on it, and the room.
 async fn opens_at_the_hub(

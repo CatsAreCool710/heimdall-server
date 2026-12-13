@@ -94,6 +94,11 @@ struct Following {
     links: HashMap<Arc<str>, Uplink>,
     /// The device connections that hold the floor at another server.
     talking: HashMap<RoomConnId, Talking>,
+    /// The floor each device connection asked another server for and
+    /// has no answer about yet: the hub, and the room by the name it
+    /// is filed under here. A hub's grant counts only for a connection
+    /// that asked it, once.
+    asked: HashMap<RoomConnId, (Arc<str>, String)>,
     /// The push watch each connection listens with, by the name the
     /// room is filed under here: not pushed to while it has the room
     /// open.
@@ -189,6 +194,13 @@ impl Following {
         }
         if self.talking.get(&conn).is_some_and(|t| t.key == key) {
             self.talking.remove(&conn);
+        }
+        if self
+            .asked
+            .get(&conn)
+            .is_some_and(|(_, asked)| *asked == key)
+        {
+            self.asked.remove(&conn);
         }
         if let Some(watching) = self.watching.get_mut(&conn) {
             watching.remove(&key);
@@ -450,6 +462,10 @@ pub(crate) async fn route(
             // the floor at, if it holds one there.
             if let Some(federation) = &federation {
                 let mut following = federation.follow.state.lock();
+                // A floor it asked a hub for and gave up on before the
+                // answer came: the hub hears that too, and a grant that
+                // comes later is not taken.
+                let asked = following.asked.remove(&conn);
                 if let Some(talk) = following.talking.remove(&conn) {
                     if let Some(link) = following.links.get(&talk.hub) {
                         link.send(&LinkFrame::Request {
@@ -458,6 +474,14 @@ pub(crate) async fn route(
                         });
                     }
                     return None;
+                }
+                if let Some((hub, _)) = asked
+                    && let Some(link) = following.links.get(&hub)
+                {
+                    link.send(&LinkFrame::Request {
+                        conn,
+                        request: RoomRequest::TalkEnd,
+                    });
                 }
             }
             Some(RoomRequest::TalkEnd)
@@ -469,6 +493,11 @@ pub(crate) async fn route(
             let hub = room_of(&request)
                 .and_then(|room| federation.follow.state.lock().hub_of(conn, room));
             let Some(hub) = hub else {
+                // It asks for the floor in a room on this server: it
+                // waits for no hub's floor any more.
+                if matches!(request, RoomRequest::TalkStart { .. }) {
+                    federation.follow.state.lock().asked.remove(&conn);
+                }
                 return Some(request);
             };
             if let RoomRequest::Open { room, .. } = &request {
@@ -806,7 +835,8 @@ async fn for_hub(
             pass(RoomRequest::LeaveChannel { room: room.clone() });
             federation.follow.state.lock().drop_open(conn, &room, hub);
         }
-        RoomRequest::TalkStart { .. } => {
+        RoomRequest::TalkStart { ref room, .. } => {
+            let key = hub_key(room, hub);
             // Audio crosses on the voice link only: with none, nobody
             // there would hear a word.
             let voice = federation
@@ -821,6 +851,14 @@ async fn for_hub(
                 None => false,
             };
             if up {
+                // Noted before it is sent: the hub's grant counts only
+                // for a connection that asked.
+                federation
+                    .follow
+                    .state
+                    .lock()
+                    .asked
+                    .insert(conn, (hub.clone(), key));
                 pass(request);
             } else {
                 send(RoomEvent::Error {
@@ -841,6 +879,7 @@ impl Federation {
     pub(crate) fn left(&self, conn: RoomConnId) {
         let mut following = self.follow.state.lock();
         following.talking.remove(&conn);
+        following.asked.remove(&conn);
         following.watching.remove(&conn);
         if let Some(opens) = following.opens.remove(&conn) {
             for (room, hub) in opens {
@@ -1102,6 +1141,7 @@ async fn run_uplink(state: AppState, federation: Arc<Federation>, hub: Arc<str>)
                 following.drop_open(*conn, room, &hub);
             }
             following.talking.retain(|_, talk| talk.hub != hub);
+            following.asked.retain(|_, (asked, _)| *asked != hub);
             told.extend(open);
         }
         {
@@ -1643,7 +1683,37 @@ async fn pass_event(
                     if !known {
                         continue;
                     }
+                    // The hub's answer that someone else has the floor:
+                    // the connection waits for it no more.
+                    if let RoomEvent::Busy { room, .. } = &event {
+                        let key = hub_key(room, hub);
+                        if following
+                            .asked
+                            .get(&conn)
+                            .is_some_and(|(asked, room)| asked == hub && *room == key)
+                        {
+                            following.asked.remove(&conn);
+                        }
+                    }
                     if let (Some(key), RoomEvent::TalkGranted { stream, .. }) = (&granted, &event) {
+                        // The floor is this connection's only if it
+                        // asked this hub for it, in this room, and has
+                        // no answer yet. A grant nobody asked for would
+                        // take the audio of a device that talks in
+                        // another conversation, and the end of its
+                        // talking with it.
+                        let asked = following
+                            .asked
+                            .get(&conn)
+                            .is_some_and(|(asked, room)| asked == hub && room == key);
+                        if !asked {
+                            tracing::warn!(
+                                peer = %hub,
+                                "a hub gave the floor to a device that did not ask for it"
+                            );
+                            continue;
+                        }
+                        following.asked.remove(&conn);
                         following.talking.insert(
                             conn,
                             Talking {
