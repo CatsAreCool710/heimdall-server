@@ -65,6 +65,8 @@ systemd Linux, building by hand, and each of these steps are in
 
 ## Tests
 
+The server builds with Rust 1.95 or later.
+
 ```sh
 cargo test --workspace
 ```
