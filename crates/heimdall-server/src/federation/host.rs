@@ -55,6 +55,12 @@ pub(crate) const LINK_IDLE: Duration = Duration::from_secs(70);
 /// How long one write to a link may take.
 pub(crate) const LINK_WRITE: Duration = Duration::from_secs(20);
 
+/// The most proofs of other servers' accounts that are remembered at
+/// once, as ones that were taken and could still be sent again. A
+/// proof is good for four minutes, so this is far more than the links
+/// let through in that time.
+const MAX_PROOFS: usize = 500_000;
+
 /// How long a follower has to say that a batch sent over the link
 /// arrived.
 const ACK_WAIT: Duration = Duration::from_secs(15);
@@ -321,11 +327,24 @@ impl Federation {
     /// Whether `proof`, made at `at`, opens a room for the first time:
     /// each is taken once, and remembered for as long as it could be
     /// sent again.
+    ///
+    /// Kept by hand: a cache that drops entries to make room would let
+    /// a proof that fell out be taken a second time. This one takes no
+    /// new proof when it is full of ones that could still be sent
+    /// again, and the open is refused.
     pub(crate) fn fresh_proof(&self, proof: &[u8], at: u64) -> bool {
         use sha2::Digest;
         let seen: [u8; 32] = sha2::Sha256::digest(proof).into();
         let forget_at = at + 2 * heimdall_proto::REMOTE_PROOF_SECONDS;
-        self.proofs.lock().insert(seen, forget_at).is_none()
+        let mut proofs = self.proofs.lock();
+        if proofs.len() >= MAX_PROOFS && !proofs.contains_key(&seen) {
+            let now = u64::try_from(now()).unwrap_or(0);
+            proofs.retain(|_, forget_at| now < *forget_at);
+            if proofs.len() >= MAX_PROOFS {
+                return false;
+            }
+        }
+        proofs.insert(seen, forget_at).is_none()
     }
 
     /// Counts a conversation that `account`, on another server, starts

@@ -63,7 +63,10 @@ pub(crate) struct Peers {
     /// For live links, and the same for test peers.
     link_http: reqwest::Client,
     test_link_http: reqwest::Client,
-    cached: Mutex<HashMap<String, Arc<Peer>>>,
+    /// What each server publishes, as last read: the newest of
+    /// [`MAX_CACHED`] servers. One that falls out is read again from
+    /// the database, where every one of them is kept.
+    cached: moka::sync::Cache<String, Arc<Peer>>,
     /// Domains whose document could not be fetched: when, and why.
     failed: Mutex<HashMap<String, (i64, String)>>,
     /// Fetching again for a key id the cached document does not list:
@@ -71,6 +74,9 @@ pub(crate) struct Peers {
     again: DefaultKeyedRateLimiter<String>,
     new: DefaultDirectRateLimiter,
 }
+
+/// The most servers whose documents are held in memory at once.
+const MAX_CACHED: u64 = 4096;
 
 /// An HTTP client for talking to other servers: no proxy, no redirects,
 /// and only public addresses over HTTPS, unless `local` (test peers).
@@ -113,7 +119,7 @@ impl Peers {
             test_http: client(true)?,
             link_http: link_client(false)?,
             test_link_http: link_client(true)?,
-            cached: Mutex::default(),
+            cached: moka::sync::Cache::new(MAX_CACHED),
             failed: Mutex::default(),
             again: RateLimiter::keyed(Quota::per_minute(NonZeroU32::MIN)),
             new: RateLimiter::direct(
@@ -152,7 +158,7 @@ impl Peers {
     /// nothing is known.
     pub(crate) async fn get(&self, domain: &str) -> Result<Arc<Peer>, String> {
         let now = crate::history::now();
-        let mut known = self.cached.lock().get(domain).cloned();
+        let mut known = self.cached.get(domain);
         if let Some(peer) = &known
             && now < peer.fresh_until
         {
@@ -173,7 +179,7 @@ impl Peers {
                         fresh_until: now + RETRY_AFTER,
                         first_seen: old.first_seen,
                     });
-                    self.cached.lock().insert(domain.to_string(), peer.clone());
+                    self.cached.insert(domain.to_string(), peer.clone());
                     Ok(peer)
                 }
                 _ => Err(why),
@@ -192,7 +198,7 @@ impl Peers {
     /// Fetches `domain`'s document again whatever is cached: it said its
     /// keys changed.
     pub(crate) async fn refetch(&self, domain: &str) -> Option<Arc<Peer>> {
-        let known = self.cached.lock().get(domain).cloned();
+        let known = self.cached.get(domain);
         self.failed.lock().remove(domain);
         self.fetch(domain, known.as_deref(), crate::history::now())
             .await
@@ -201,7 +207,7 @@ impl Peers {
 
     /// Forgets everything cached, so it is read or fetched again.
     pub(crate) fn clear(&self) {
-        self.cached.lock().clear();
+        self.cached.invalidate_all();
         self.failed.lock().clear();
     }
 
@@ -268,7 +274,7 @@ impl Peers {
             fresh_until: now + i64::try_from(age).unwrap_or(0),
             first_seen: known.map_or(now, |k| k.first_seen),
         });
-        self.cached.lock().insert(domain.to_string(), peer.clone());
+        self.cached.insert(domain.to_string(), peer.clone());
         Ok(peer)
     }
 

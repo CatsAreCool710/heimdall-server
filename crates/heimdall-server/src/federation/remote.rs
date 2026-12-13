@@ -52,30 +52,41 @@ type Waiting = Vec<(String, oneshot::Sender<Asked>)>;
 /// on that server's public list.
 type Found = (i64, Option<(String, bool)>);
 
+/// The most channels found lately that are remembered: what this
+/// server's own accounts asked about in the last [`LOOKUP_FRESH`]
+/// seconds, the newest of them.
+const MAX_CHANNELS_FOUND: u64 = 10_000;
+
 /// Lookups on their way, and channels found lately.
-#[derive(Default)]
 pub(crate) struct Lookups {
     /// By domain: the names asked about and who waits for each.
     waiting: Mutex<HashMap<String, Waiting>>,
     /// By domain and the room a channel's name gives: when it was asked,
-    /// and the name as spelled, if there is such a channel.
-    channels: Mutex<HashMap<(String, String), Found>>,
+    /// and the name as spelled, if there is such a channel. moka
+    /// forgets each once it is too old to be used again.
+    channels: moka::sync::Cache<(String, String), Found>,
+}
+
+impl Default for Lookups {
+    fn default() -> Self {
+        Self {
+            waiting: Mutex::default(),
+            channels: moka::sync::Cache::builder()
+                .max_capacity(MAX_CHANNELS_FOUND)
+                .time_to_live(std::time::Duration::from_secs(LOOKUP_FRESH as u64))
+                .build(),
+        }
+    }
 }
 
 impl Lookups {
-    /// Forgets channels asked about too long ago to be used again.
-    pub(crate) fn tidy(&self) {
-        let at = now();
-        self.channels
-            .lock()
-            .retain(|_, (asked, _)| at < *asked + LOOKUP_FRESH);
-    }
-
     /// Forgets the channels of servers this server no longer talks to.
     pub(crate) fn keep_only(&self, allowed: impl Fn(&str) -> bool) {
-        self.channels
-            .lock()
-            .retain(|(domain, _), _| allowed(domain));
+        for (key, _) in &self.channels {
+            if !allowed(&key.0) {
+                self.channels.invalidate(&*key);
+            }
+        }
     }
 }
 
@@ -412,10 +423,10 @@ impl Federation {
         // Another server's channel is one that other servers can reach.
         let room = heimdall_proto::channel_room_id(name, domain, Reach::Federated);
         let key = (domain.to_string(), room.clone());
-        if let Some((asked, found)) = self.lookups.channels.lock().get(&key)
-            && now() < *asked + LOOKUP_FRESH
+        if let Some((asked, found)) = self.lookups.channels.get(&key)
+            && now() < asked + LOOKUP_FRESH
         {
-            return Ok(found.clone());
+            return Ok(found);
         }
         let query = ChannelQuery {
             name: name.trim().to_string(),
@@ -433,10 +444,7 @@ impl Federation {
             return Err(LookupProblem::Unreachable);
         }
         let found = answer.name.map(|name| (name, answer.invite_only));
-        self.lookups
-            .channels
-            .lock()
-            .insert(key, (now(), found.clone()));
+        self.lookups.channels.insert(key, (now(), found.clone()));
         Ok(found)
     }
 
@@ -488,7 +496,6 @@ impl Federation {
     /// Forgets the accounts on other servers nobody here asked about for
     /// a long time.
     pub(crate) async fn tidy_remote(&self) {
-        self.lookups.tidy();
         if let Err(e) = self.db.tidy_remote_accounts(now() - REMEMBER).await {
             tracing::warn!("forgetting other servers' accounts: {e:#}");
         }
