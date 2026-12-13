@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use heimdall_proto::moderation::VoiceQuality;
+use heimdall_proto::moderation::{PacketLength, VoiceQuality};
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -726,6 +726,9 @@ pub struct TalkSection {
     /// The highest voice quality, by name.
     #[serde(default = "default_quality")]
     pub quality: String,
+    /// The shortest packets of standard and high quality voice, in ms.
+    #[serde(default = "default_packet_ms")]
+    pub packet_ms: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -850,6 +853,9 @@ fn default_max_seconds() -> u64 {
 fn default_quality() -> String {
     VoiceQuality::High.name().into()
 }
+fn default_packet_ms() -> u32 {
+    PacketLength::default().ms()
+}
 fn default_level() -> String {
     "info".into()
 }
@@ -867,6 +873,7 @@ impl Default for TalkSection {
         TalkSection {
             max_seconds: default_max_seconds(),
             quality: default_quality(),
+            packet_ms: default_packet_ms(),
         }
     }
 }
@@ -965,6 +972,9 @@ impl FileConfig {
                 VoiceQuality::ALL.map(VoiceQuality::name).join(", ")
             );
         }
+        if PacketLength::of_ms(config.talk.packet_ms).is_none() {
+            bail!("talk.packet_ms must be 10 or 20");
+        }
         tracing_subscriber::EnvFilter::try_new(&config.logging.level)
             .map_err(|e| anyhow::anyhow!("logging.level: {e}"))?;
         config.limits.check()?;
@@ -1011,6 +1021,7 @@ impl FileConfig {
             domain: self.server.domain.clone(),
             max_talk: Duration::from_secs(self.talk.max_seconds),
             voice_quality: VoiceQuality::named(&self.talk.quality).unwrap_or(VoiceQuality::High),
+            voice_packet_ms: PacketLength::of_ms(self.talk.packet_ms).unwrap_or_default(),
             websocket_url: self.server.websocket_url.clone(),
             push_enabled: self.push.enabled,
             push_contact: self.push.contact.clone(),
@@ -1109,6 +1120,10 @@ max_seconds = {max}
 # hosts: ultra-low, very-low, low, medium, standard or high. A lower one
 # takes less of the server's network.
 quality = "high"
+# The shortest packets of standard and high quality voice, in ms: 10 or 20.
+# With 10, voice is heard 10 ms sooner and takes about 43 kbit/s more for
+# the talker and for each person listening.
+packet_ms = 10
 
 [push]
 # Push notifications (UnifiedPush / Web Push) for phones that are not
@@ -1567,6 +1582,18 @@ domain = \"example.org\"
         let refused = FileConfig::parse(&none).unwrap_err().to_string();
         assert!(
             refused.contains("talk.quality must be one of ultra-low"),
+            "{refused}"
+        );
+        assert_eq!(c.runtime().voice_packet_ms, PacketLength::Short);
+        let long = sample("ptt.example.org", false).replace("packet_ms = 10", "packet_ms = 20");
+        assert_eq!(
+            FileConfig::parse(&long).unwrap().runtime().voice_packet_ms,
+            PacketLength::Long
+        );
+        let none = sample("ptt.example.org", false).replace("packet_ms = 10", "packet_ms = 15");
+        let refused = FileConfig::parse(&none).unwrap_err().to_string();
+        assert!(
+            refused.contains("talk.packet_ms must be 10 or 20"),
             "{refused}"
         );
         assert_eq!(c.logging.format, LogFormat::Text);

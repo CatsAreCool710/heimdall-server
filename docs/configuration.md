@@ -170,24 +170,50 @@ counts instead of `motd` and `motd_file` until `heimdall-server motd
   | `very-low` | Opus, 8 kbit/s | 60 ms | about 14 kbit/s |
   | `low` | Opus, 12 kbit/s | 60 ms | about 18 kbit/s |
   | `medium` | Opus, 16 kbit/s | 40 ms | about 25 kbit/s |
+  | `standard` | Opus, 24 kbit/s | 10 ms | about 59 kbit/s |
   | `standard` | Opus, 24 kbit/s | 20 ms | about 42 kbit/s |
+  | `high` | Opus, 48 kbit/s | 10 ms | about 83 kbit/s |
   | `high` | Opus, 48 kbit/s | 20 ms | about 66 kbit/s |
 
   The last column is the sound with what sealing adds to each packet.
-  The network's own headers come on top.
+  The network's own headers come on top: about 67 bytes for each
+  packet over QUIC and IPv4, which is 4 kbit/s at 120 ms, 9 kbit/s at
+  60 ms, 13 kbit/s at 40 ms, 27 kbit/s at 20 ms and 54 kbit/s at 10 ms.
 
   The apps keep to the limit themselves: a device talks at its own
   choice, brought within the channel's range and then down to the
   server's limit. The server cannot hear the sound, which is sealed, so
   it counts it. It lets a talk send what the highest quality sends in a
-  second and half as much again, after two seconds' worth at once, and
-  drops the sound past that. An app that keeps to the limit never
-  reaches it.
+  second in the shortest packets the server allows, and a quarter as
+  much again, after two seconds' worth at once, and drops the sound
+  past that. An app that keeps to the limit never reaches it. The
+  count sees a talk above the highest quality when its packets are as
+  short as the server allows. A talk at `high` in 20 ms packets sends
+  less than a talk at `standard` in 10 ms packets may, so a server
+  that allows 10 ms packets and `standard` lets it through.
 
   When an Owner changes the limit, the server tells every device in
   every open conversation at once. A talk that is already on goes on
   as it started. For a channel that another server hosts, that server's
   limit counts.
+- `packet_ms` (`10` to start with): the shortest packets of voice
+  anyone sends at `standard` and `high` quality in the conversations
+  this server hosts, in milliseconds. It is `10` or `20`. Each person
+  chooses 10 ms or 20 ms packets in their app, and 10 ms is the default
+  there. With `10`, voice is heard 10 ms sooner than with `20`. It
+  takes twice as many packets, so about 43 kbit/s more for the talker
+  and about 44 kbit/s more for each person listening, with all
+  overheads. Set `20` on a server with little outgoing bandwidth. The
+  lower qualities have one packet length each, and this setting does
+  not change them. Owners can change this from the apps.
+
+  The apps keep to it themselves. The server cannot see how long a
+  sealed packet is, so it counts packets. A talk may send as many
+  packets as the shortest allowed make in a second and half as many
+  again, which is 150 with `10` and 75 with `20`, after two seconds'
+  worth at once. The server drops the packets past that. When an Owner
+  changes it, the server tells every device in every open conversation
+  at once, and a talk that is already on goes on as it started.
 
 ## `[push]`
 
@@ -672,6 +698,7 @@ backup_before_migrate = true
 [talk]
 max_seconds = 60
 quality = "high"
+packet_ms = 10
 
 [push]
 enabled = true

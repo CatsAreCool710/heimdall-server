@@ -11,11 +11,12 @@ use heimdall_proto::{
 };
 
 use crate::{Config, Db};
-use heimdall_proto::moderation::VoiceQuality;
+use heimdall_proto::moderation::{PacketLength, VoiceQuality};
 
 const NAME: &str = "server_name";
 const TALK: &str = "talk_seconds";
 const VOICE_QUALITY: &str = "voice_quality";
+const VOICE_PACKET_MS: &str = "voice_packet_ms";
 const HISTORY: &str = "history";
 const INVITES: &str = "invites";
 const ANNOUNCEMENT_DAYS: &str = "announcement_days";
@@ -30,6 +31,7 @@ pub fn from_config(config: &Config) -> ServerSettings {
         signups: Default::default(),
         talk_seconds: config.max_talk.as_secs() as u32,
         voice_quality: config.voice_quality,
+        voice_packet_ms: config.voice_packet_ms,
         history: config.history,
         invites: InviteRules {
             members: config.invites.members,
@@ -55,6 +57,13 @@ pub async fn load(db: &Db, config: &Config) -> anyhow::Result<ServerSettings> {
     }
     if let Some(v) = db.setting(VOICE_QUALITY).await? {
         s.voice_quality = VoiceQuality::named(&v).unwrap_or(first.voice_quality);
+    }
+    if let Some(v) = db.setting(VOICE_PACKET_MS).await? {
+        s.voice_packet_ms = v
+            .parse()
+            .ok()
+            .and_then(PacketLength::of_ms)
+            .unwrap_or(first.voice_packet_ms);
     }
     if let Some(v) = db.setting(HISTORY).await? {
         s.history = serde_json::from_str::<Retention>(&v).unwrap_or(first.history);
@@ -125,6 +134,10 @@ pub async fn save(db: &Db, change: &SettingsChange, next: &ServerSettings) -> an
         db.set_setting(VOICE_QUALITY, next.voice_quality.name())
             .await?;
     }
+    if change.voice_packet_ms.is_some() {
+        db.set_setting(VOICE_PACKET_MS, &next.voice_packet_ms.ms().to_string())
+            .await?;
+    }
     if change.history() {
         db.set_setting(HISTORY, &serde_json::to_string(&next.history)?)
             .await?;
@@ -169,6 +182,12 @@ pub fn describe(before: &ServerSettings, after: &ServerSettings) -> String {
         said.push(format!(
             "Highest voice quality is now {}.",
             after.voice_quality.name().replace('-', " ")
+        ));
+    }
+    if before.voice_packet_ms != after.voice_packet_ms {
+        said.push(format!(
+            "Shortest voice packets are now {} ms.",
+            after.voice_packet_ms.ms()
         ));
     }
     if before.history != after.history {
@@ -295,13 +314,22 @@ mod tests {
             name: Some("Hilltop".into()),
             talk_seconds: Some(600),
             voice_quality: Some(VoiceQuality::VeryLow),
+            voice_packet_ms: Some(PacketLength::Long),
             ..Default::default()
         };
         let next = first.changed(&change).unwrap();
+        assert_eq!(first.voice_packet_ms, PacketLength::Short);
         save(&db, &change, &next).await.unwrap();
         assert_eq!(load(&db, &config).await.unwrap(), next);
         assert!(describe(&first, &next).contains("called Hilltop"));
         assert!(describe(&first, &next).contains("Highest voice quality is now very low."));
+        assert!(describe(&first, &next).contains("Shortest voice packets are now 20 ms."));
+        // A length set by hand that packets do not come in: the
+        // config's.
+        db.set_setting(VOICE_PACKET_MS, "15").await.unwrap();
+        let back = load(&db, &config).await.unwrap();
+        assert_eq!(back.voice_packet_ms, PacketLength::Short);
+        db.set_setting(VOICE_PACKET_MS, "20").await.unwrap();
         // A quality set by hand that is none: the config's.
         db.set_setting(VOICE_QUALITY, "best").await.unwrap();
         let back = load(&db, &config).await.unwrap();

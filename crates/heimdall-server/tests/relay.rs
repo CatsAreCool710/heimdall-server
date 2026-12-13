@@ -2864,7 +2864,7 @@ async fn talk_reaches_the_room_one_at_a_time() {
 /// only count it.
 #[tokio::test]
 async fn a_talk_is_held_to_the_servers_highest_voice_quality() {
-    use heimdall_proto::moderation::VoiceQuality;
+    use heimdall_proto::moderation::{PacketLength, VoiceQuality};
     let server = start().await;
     server.db.set_owner("Kim", true).await.unwrap();
     let mut kim = connect(&server.url, "Kim").await;
@@ -2920,6 +2920,7 @@ async fn a_talk_is_held_to_the_servers_highest_voice_quality() {
         room: key.id(),
         talk_limit: 60,
         quality: VoiceQuality::VeryLow,
+        packet_ms: PacketLength::Short,
     };
     assert_eq!(recv_room(&mut kim.ws).await, limits);
     assert_eq!(recv_room(&mut sam.ws).await, limits);
@@ -2941,10 +2942,10 @@ async fn a_talk_is_held_to_the_servers_highest_voice_quality() {
     ));
 
     // The same talk at the highest quality now: what Very low sends in
-    // two seconds gets through, 31 packets of the 100, and the rest is
+    // two seconds gets through, 26 packets of the 100, and the rest is
     // dropped.
-    let most = VoiceQuality::VeryLow.most_bytes_a_second() as usize * 2;
-    assert_eq!(most / 164, 31);
+    let most = VoiceQuality::VeryLow.most_bytes_a_second(PacketLength::Short) as usize * 2;
+    assert_eq!(most / 164, 26);
     sam.talk_start(&key, b"").await;
     recv_room(&mut kim.ws).await;
     recv_room(&mut ana.ws).await;
@@ -2960,8 +2961,8 @@ async fn a_talk_is_held_to_the_servers_highest_voice_quality() {
         .drain(..)
         .map(|frame| AudioDown::decode(&frame).unwrap().seq)
         .collect();
-    assert!((31..=34).contains(&heard.len()), "{}", heard.len());
-    assert_eq!(heard[..31], (0..31).collect::<Vec<u32>>());
+    assert!((26..=29).contains(&heard.len()), "{}", heard.len());
+    assert_eq!(heard[..26], (0..26).collect::<Vec<u32>>());
 
     // A talk at Very low itself is whole: 34 packets of 104 bytes are
     // two seconds of it.
@@ -2969,6 +2970,115 @@ async fn a_talk_is_held_to_the_servers_highest_voice_quality() {
     recv_room(&mut kim.ws).await;
     send_sound(&mut ana.ws, 34, 104).await;
     for seq in 0..34 {
+        assert_eq!(recv_audio(&mut kim.ws).await.seq, seq);
+    }
+}
+
+/// A server's Owners set the shortest voice packets. A server starts
+/// with 10 ms, and two seconds of a talk at high quality in them get
+/// through whole. Held to 20 ms, every connection in a room is told, a
+/// room opened later says it, and a talk in shorter packets loses what
+/// is past the count, however little is in each: the server cannot see
+/// a packet's length, only count packets.
+#[tokio::test]
+async fn a_talk_is_held_to_the_servers_shortest_voice_packets() {
+    use heimdall_proto::moderation::{PacketLength, VoiceQuality};
+    let server = start().await;
+    server.db.set_owner("Kim", true).await.unwrap();
+    let mut kim = connect(&server.url, "Kim").await;
+    let mut sam = connect(&server.url, "Sam").await;
+    let key = RoomKey::random();
+    let open = kim.open_request(&key, None);
+    send_room(&mut kim.ws, open).await;
+    let RoomEvent::Opened { packet_ms, .. } = recv_room(&mut kim.ws).await else {
+        panic!("not opened")
+    };
+    assert_eq!(packet_ms, PacketLength::Short);
+    sam.open(&key).await;
+    recv_room(&mut kim.ws).await;
+    let mut ana = connect(&server.url, "Ana").await;
+    ana.open(&key).await;
+    recv_room(&mut kim.ws).await;
+    recv_room(&mut sam.ws).await;
+
+    // High quality in 10 ms packets: 200 of 104 bytes are two seconds.
+    kim.talk_start(&key, b"").await;
+    recv_room(&mut sam.ws).await;
+    send_sound(&mut kim.ws, 200, 104).await;
+    for seq in 0..200 {
+        assert_eq!(recv_audio(&mut sam.ws).await.seq, seq);
+    }
+    send_room(&mut kim.ws, RoomRequest::TalkEnd).await;
+    recv_room(&mut sam.ws).await;
+    recv_room(&mut ana.ws).await;
+    recv_room(&mut ana.ws).await;
+    ana.ws.audio.clear();
+
+    send(
+        &mut kim.ws,
+        ClientMessage::Admin(AdminRequest::SetSettings {
+            change: SettingsChange {
+                voice_packet_ms: Some(PacketLength::Long),
+                ..Default::default()
+            },
+        }),
+    )
+    .await;
+    let limits = RoomEvent::Limits {
+        room: key.id(),
+        talk_limit: 60,
+        quality: VoiceQuality::High,
+        packet_ms: PacketLength::Long,
+    };
+    assert_eq!(recv_room(&mut kim.ws).await, limits);
+    assert_eq!(recv_room(&mut sam.ws).await, limits);
+    assert_eq!(recv_room(&mut ana.ws).await, limits);
+    assert_eq!(
+        server
+            .db
+            .setting("voice_packet_ms")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("20")
+    );
+    let other = RoomKey::random();
+    let open = sam.open_request(&other, None);
+    send_room(&mut sam.ws, open).await;
+    assert!(matches!(
+        recv_room(&mut sam.ws).await,
+        RoomEvent::Opened {
+            packet_ms: PacketLength::Long,
+            ..
+        }
+    ));
+
+    // Standard quality in 10 ms packets, 74 bytes each, is well within
+    // the bytes high quality may send. Of 200 at once, the 100 that two
+    // seconds of 20 ms packets make get through.
+    sam.talk_start(&key, b"").await;
+    recv_room(&mut kim.ws).await;
+    recv_room(&mut ana.ws).await;
+    send_sound(&mut sam.ws, 200, 74).await;
+    send_room(&mut sam.ws, RoomRequest::TalkEnd).await;
+    recv_room(&mut kim.ws).await;
+    recv_room(&mut ana.ws).await;
+    ana.ws.audio.clear();
+    assert!(!kim.ws.pull(Duration::from_millis(300)).await);
+    let heard: Vec<u32> = kim
+        .ws
+        .audio
+        .drain(..)
+        .map(|frame| AudioDown::decode(&frame).unwrap().seq)
+        .collect();
+    assert!((100..=130).contains(&heard.len()), "{}", heard.len());
+    assert_eq!(heard[..100], (0..100).collect::<Vec<u32>>());
+
+    // High quality in 20 ms packets is whole: 100 of 164 bytes.
+    ana.talk_start(&key, b"").await;
+    recv_room(&mut kim.ws).await;
+    send_sound(&mut ana.ws, 100, 164).await;
+    for seq in 0..100 {
         assert_eq!(recv_audio(&mut kim.ws).await.seq, seq);
     }
 }

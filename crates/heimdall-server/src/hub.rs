@@ -27,11 +27,11 @@ pub const ECHO_DELAY: Duration = Duration::from_millis(400);
 /// limit first.
 const ECHO_MAX_FRAMES: usize = (ECHO_SECONDS as usize + 5) * 1000 / FRAME_MS as usize;
 
-/// Most bytes of audio one echo recording keeps: the same time at 80
+/// Most bytes of audio one echo recording keeps: the same time at 104
 /// kbit/s, more than the apps send at their highest quality: Opus at 48
-/// kbit/s in 20 ms frames, each sealed with up to 44 bytes more, is
-/// some 66 kbit/s.
-const ECHO_MAX_BYTES: usize = (ECHO_SECONDS as usize + 5) * 10_000;
+/// kbit/s in 10 ms frames, each sealed with up to 44 bytes more, is
+/// some 83 kbit/s.
+const ECHO_MAX_BYTES: usize = (ECHO_SECONDS as usize + 5) * 13_000;
 
 /// How long a new device waits to be linked.
 pub const LINK_WAIT: Duration = Duration::from_secs(10 * 60);

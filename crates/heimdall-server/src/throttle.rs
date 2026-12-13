@@ -9,7 +9,7 @@ use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
 use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
-use heimdall_proto::moderation::VoiceQuality;
+use heimdall_proto::moderation::{PacketLength, VoiceQuality};
 use parking_lot::Mutex;
 
 use crate::db::AuthError;
@@ -39,13 +39,14 @@ const WATCH_BURST: u32 = 600;
 pub(crate) const REQUESTS_PER_MINUTE: u32 = 600;
 
 /// Audio frames one account may send per second, from all its
-/// connections together: 20 ms frames make 50, and a little more is room
-/// for uneven sending.
-pub(crate) const FRAMES_PER_SECOND: u32 = 75;
+/// connections together: the shortest packets, 10 ms, make 100, and
+/// half as many again is room for uneven sending. A talk is held to
+/// what the server's own settings allow besides ([`talk_limit`]).
+pub(crate) const FRAMES_PER_SECOND: u32 = 150;
 
 /// Audio frames one account may send at once, beyond the steady rate: two
 /// seconds' worth, the network handing over what it held after a stall.
-pub(crate) const FRAME_BURST: u32 = 100;
+pub(crate) const FRAME_BURST: u32 = 200;
 
 /// Text messages one account may send per minute.
 pub(crate) const MESSAGES_PER_MINUTE: u32 = 30;
@@ -106,23 +107,42 @@ pub(crate) fn frame_limit() -> governor::DefaultDirectRateLimiter {
     RateLimiter::direct(Quota::per_second(nz(FRAMES_PER_SECOND)).allow_burst(nz(FRAME_BURST)))
 }
 
-/// A limit for one talk's sound, in bytes: what the highest voice
-/// quality the server allows sends in a second and half as much again
-/// ([`VoiceQuality::most_bytes_a_second`]), after two seconds' worth at
-/// once, for what a device held while it waited for the floor and what
-/// a network hands over after a stall. Sound is sealed, so how much of
-/// it there is is all the server sees of its quality.
-pub(crate) fn voice_limit(highest: VoiceQuality) -> governor::DefaultDirectRateLimiter {
-    let rate = highest.most_bytes_a_second();
-    RateLimiter::direct(Quota::per_second(nz(rate)).allow_burst(nz(rate * 2)))
+/// What one talk may send: so many bytes of sound, in so many packets.
+pub(crate) struct TalkLimit {
+    bytes: governor::DefaultDirectRateLimiter,
+    packets: governor::DefaultDirectRateLimiter,
 }
 
-/// Whether `bytes` more of a talk's sound are within its limit.
-pub(crate) fn voice_fits(limit: &governor::DefaultDirectRateLimiter, bytes: usize) -> bool {
-    u32::try_from(bytes)
-        .ok()
-        .and_then(NonZeroU32::new)
-        .is_none_or(|n| matches!(limit.check_n(n), Ok(Ok(()))))
+/// A limit for one talk's sound. In bytes: what the highest voice
+/// quality the server allows sends in a second, in the shortest packets
+/// it allows, and a quarter as much again
+/// ([`VoiceQuality::most_bytes_a_second`]). In packets: as many as
+/// there are of the shortest it allows in a second, and half as many
+/// again. Both after two seconds' worth at once, for what a device held
+/// while it waited for the floor and what a network hands over after a
+/// stall. Sound is sealed, so how much of it there is, and in how many
+/// packets, is all the server sees of its quality.
+pub(crate) fn talk_limit(highest: VoiceQuality, shortest: PacketLength) -> TalkLimit {
+    let rate = highest.most_bytes_a_second(shortest);
+    let packets = 1000 / shortest.ms();
+    TalkLimit {
+        bytes: RateLimiter::direct(Quota::per_second(nz(rate)).allow_burst(nz(rate * 2))),
+        packets: RateLimiter::direct(
+            Quota::per_second(nz(packets * 3 / 2)).allow_burst(nz(packets * 2)),
+        ),
+    }
+}
+
+impl TalkLimit {
+    /// Whether one more packet of `bytes` of the talk's sound is
+    /// within its limit.
+    pub(crate) fn fits(&self, bytes: usize) -> bool {
+        self.packets.check().is_ok()
+            && u32::try_from(bytes)
+                .ok()
+                .and_then(NonZeroU32::new)
+                .is_none_or(|n| matches!(self.bytes.check_n(n), Ok(Ok(()))))
+    }
 }
 
 fn nz(n: u32) -> NonZeroU32 {
@@ -436,16 +456,22 @@ mod tests {
         assert!(t.request(2));
         // A talk's sound, by the highest quality: two seconds' worth at
         // once, and no more until time has passed.
-        let limit = voice_limit(VoiceQuality::UltraLow);
-        let most = VoiceQuality::UltraLow.most_bytes_a_second() as usize * 2;
-        let through = (0..100).filter(|_| voice_fits(&limit, 100)).count();
+        let (short, long) = (PacketLength::Short, PacketLength::Long);
+        let limit = talk_limit(VoiceQuality::UltraLow, short);
+        let most = VoiceQuality::UltraLow.most_bytes_a_second(short) as usize * 2;
+        let through = (0..100).filter(|_| limit.fits(100)).count();
         assert_eq!(through, most / 100);
-        assert!(voice_fits(&limit, 0));
-        let limit = voice_limit(VoiceQuality::High);
-        assert!(
-            (0..100).all(|_| voice_fits(&limit, 208)),
-            "two seconds at high"
-        );
+        // Two seconds at high, in either packets, sealed: 120 bytes and
+        // 44 every 20 ms, or 60 and 44 every 10.
+        let limit = talk_limit(VoiceQuality::High, long);
+        assert!((0..100).all(|_| limit.fits(164)), "two seconds at high");
+        let limit = talk_limit(VoiceQuality::High, short);
+        assert!((0..200).all(|_| limit.fits(104)), "two seconds at high");
+        // Where only long packets are allowed, short ones are too many,
+        // however little is in them.
+        let limit = talk_limit(VoiceQuality::High, long);
+        let through = (0..200).filter(|_| limit.fits(74)).count();
+        assert_eq!(through, 100);
         let frames = (0..FRAME_BURST * 3).filter(|_| t.frame(1)).count();
         assert_eq!(frames as u32, FRAME_BURST);
         assert!(t.frame(2));

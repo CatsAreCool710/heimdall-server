@@ -1337,9 +1337,10 @@ conversations your server hosts.
   audio frame to the hosting server and, at the same moment, to its own
   other people in the conversation. The hosting server sends one copy
   to each other server with people in the conversation, however many
-  listen there: about 42 kbit/s of sealed sound for each such server
-  while someone talks at standard quality, and about 66 kbit/s at
-  high. No server keeps frames back: each is passed on as it arrives.
+  listen there: about 59 kbit/s of sealed sound for each such server
+  while someone talks at standard quality in 10 ms packets, and about
+  83 kbit/s at high. In 20 ms packets it is about 42 kbit/s and about
+  66 kbit/s. No server keeps frames back: each is passed on as it arrives.
   The audio stays end-to-end encrypted, and no server can hear it.
 - **The voice link.** Audio between two servers never goes over the
   WebSocket. It goes over a QUIC connection beside it, to the UDP port
@@ -1697,8 +1698,9 @@ restarts. The ones that depend on the server's size are in
 - **Connections**: 20 per account, and 500 open conversations per
   connection.
 - **Anything sent**: 600 messages a minute per account, from all its
-  connections together. Audio: 75 frames a second after a burst of 100,
-  also per account.
+  connections together. Audio: 150 packets a second after a burst of
+  200, also per account. Each talk is also held to the packets and the
+  bytes that the `[talk]` settings allow.
 - **Logging in and signing up**: 10 tries a minute per address (an IPv6
   /64), and 30 per IPv6 /48. After 10 wrong passwords for one name from
   one address within 15 minutes, that name cannot log in with a password
@@ -1744,16 +1746,19 @@ restarts. The ones that depend on the server's size are in
 The defaults suit a few thousand people on a small machine: 2 cores and
 2 GB of memory. What grows with a server:
 
-- **Bandwidth, mostly.** Audio at standard quality is about 67 kbit/s
-  for each person listening to someone talk, with all overheads, and
-  about 91 kbit/s at high quality. The server sends each listener their
-  own copy, so one person talking at standard quality in a channel of
-  500 sends about 34 Mbit/s. Outgoing bandwidth is usually the first
-  limit reached; CPU and memory barely move with audio. The highest
-  voice quality (`quality` under `[talk]`, or the Owners' server
-  settings in the apps) lowers it: at `low`, a talk is about 26 kbit/s
-  for each listener with all overheads, and at `ultra-low` about
-  10 kbit/s. [Configuration](configuration.md) has the table.
+- **Bandwidth, mostly.** Audio at standard quality in 10 ms packets is
+  about 113 kbit/s for each person listening to someone talk, with all
+  overheads, and about 137 kbit/s at high quality. The server sends
+  each listener their own copy, so one person talking at standard
+  quality in a channel of 500 sends about 56 Mbit/s. Outgoing bandwidth
+  is usually the first limit reached; CPU and memory barely move with
+  audio. Two settings under `[talk]`, which Owners also change in the
+  apps, lower it. With `packet_ms = 20`, standard quality is about
+  68 kbit/s for each listener and high quality about 92 kbit/s, so the
+  channel of 500 takes about 34 Mbit/s, and voice is heard 10 ms later.
+  A lower `quality` lowers it further: at `low`, a talk is about
+  27 kbit/s for each listener with all overheads, and at `ultra-low`
+  about 11 kbit/s. [Configuration](configuration.md) has the table.
 - **Memory.** Each connection costs little while it keeps up. What can
   grow is what waits to go out to slow clients, which
   `total_send_queue_mb` caps. Keep that well under the service's memory

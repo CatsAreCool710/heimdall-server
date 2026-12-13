@@ -20,8 +20,8 @@ use heimdall_proto::{
 };
 
 use heimdall_proto::federation::{DeliveryItem, LinkFrame, federation_domain};
-use heimdall_proto::moderation::VoiceQuality;
 use heimdall_proto::moderation::{Admin, ChannelState, Level};
+use heimdall_proto::moderation::{PacketLength, VoiceQuality};
 
 use crate::AppState;
 use crate::db::{MAX_FETCH_COMMITS, Window};
@@ -127,8 +127,8 @@ struct RoomConn {
     /// The room this connection talks in, and its stream.
     talk: Option<(String, u32, Instant)>,
     /// How much sound its talk may send
-    /// ([`crate::throttle::voice_limit`]), set as the talk starts.
-    voice_limit: Option<governor::DefaultDirectRateLimiter>,
+    /// ([`crate::throttle::talk_limit`]), set as the talk starts.
+    voice_limit: Option<crate::throttle::TalkLimit>,
     /// How its talk's sound has passed through, for the log.
     voice_timing: VoiceTiming,
     /// When the server last cut this connection's turn for its length.
@@ -1134,16 +1134,22 @@ impl Rooms {
         self.broadcast(room, None, event);
     }
 
-    /// The server's talk time limit or its highest voice quality
-    /// changed: every connection in every open room is told what holds
-    /// there now.
-    pub fn limits_changed(&self, max_talk: Duration, quality: VoiceQuality) {
+    /// The server's talk time limit, its highest voice quality or its
+    /// shortest voice packets changed: every connection in every open
+    /// room is told what holds there now.
+    pub fn limits_changed(
+        &self,
+        max_talk: Duration,
+        quality: VoiceQuality,
+        packet_ms: PacketLength,
+    ) {
         for (room, live) in &self.rooms {
             let limit = live.talk_limit.map_or(max_talk, |l| l.min(max_talk));
             let event = RoomEvent::Limits {
                 room: room.clone(),
                 talk_limit: limit.as_secs() as u32,
                 quality,
+                packet_ms,
             };
             self.broadcast(room, None, &event);
         }
@@ -1191,8 +1197,9 @@ impl Rooms {
     /// `takeover`: one of the channel's staff asks, at this level, and
     /// takes the floor from whoever has it, unless they are above them.
     /// `epoch`: the room's group epoch now, stored with the recording of
-    /// the turn, if voice is kept. `quality`: the highest voice quality
-    /// the server allows now, which the talk's sound is held to.
+    /// the turn, if voice is kept. `limits`: the highest voice quality
+    /// and the shortest voice packets the server allows now, which the
+    /// talk's sound is held to.
     #[allow(clippy::too_many_arguments)]
     pub fn talk_start(
         &mut self,
@@ -1202,7 +1209,7 @@ impl Rooms {
         takeover: Option<Level>,
         epoch: Option<u64>,
         owner: Option<Vec<u8>>,
-        quality: VoiceQuality,
+        (quality, packet_ms): (VoiceQuality, PacketLength),
     ) -> Option<HashSet<String>> {
         let c = self.conns.get(&conn)?;
         let user_id = c.user_id;
@@ -1290,7 +1297,7 @@ impl Rooms {
         let listening: HashSet<String> = live.watching.values().cloned().collect();
         let c = self.conns.get_mut(&conn)?;
         c.talk = Some((room.to_string(), stream, Instant::now()));
-        c.voice_limit = Some(crate::throttle::voice_limit(quality));
+        c.voice_limit = Some(crate::throttle::talk_limit(quality, packet_ms));
         c.voice_timing = VoiceTiming::default();
         self.send(
             conn,
@@ -1358,9 +1365,10 @@ impl Rooms {
         let Some((room, stream, _)) = c.talk.as_ref() else {
             return;
         };
-        // More sound than the highest quality sends: dropped.
+        // More sound than the highest quality sends, or in more
+        // packets than the shortest allowed make: dropped.
         if let Some(limit) = &c.voice_limit
-            && !crate::throttle::voice_fits(limit, up.payload.len())
+            && !limit.fits(up.payload.len())
         {
             if let Some(c) = self.conns.get_mut(&conn) {
                 c.voice_timing.dropped += 1;
@@ -3079,6 +3087,7 @@ async fn handle_inner(
                 others,
                 talk_limit,
                 quality: state.settings.read().voice_quality,
+                packet_ms: state.settings.read().voice_packet_ms,
                 channel,
                 retention,
                 last,
@@ -3652,11 +3661,14 @@ async fn handle_inner(
             } else {
                 None
             };
-            let quality = state.settings.read().voice_quality;
+            let limits = {
+                let settings = state.settings.read();
+                (settings.voice_quality, settings.voice_packet_ms)
+            };
             let listening = state
                 .rooms
                 .lock()
-                .talk_start(conn, &room, note, takeover, epoch, owner, quality);
+                .talk_start(conn, &room, note, takeover, epoch, owner, limits);
             if let Some(listening) = listening {
                 // The servers that follow the room wake their own
                 // people's devices.

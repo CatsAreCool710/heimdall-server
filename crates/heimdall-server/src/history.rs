@@ -17,7 +17,7 @@ use crate::AppState;
 /// The most frames one recording keeps, a turn at the longest allowed
 /// with frames shorter than the apps send; frames past it are relayed but
 /// not kept. Bytes are capped by [`MAX_STORED_TURN`].
-pub(crate) const MAX_TURN_FRAMES: usize = 75 * 60 * 10;
+pub(crate) const MAX_TURN_FRAMES: usize = crate::throttle::FRAMES_PER_SECOND as usize * 60 * 10;
 
 /// Room for everything else in a `Turn` answer: the JSON around it and the
 /// room id.
