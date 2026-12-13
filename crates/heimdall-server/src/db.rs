@@ -3255,7 +3255,10 @@ pub(crate) fn opaque_credential(name: &str) -> Vec<u8> {
 /// goes through this.
 pub fn check_username(raw: &str) -> Result<String, AuthError> {
     let username = heimdall_proto::validate_username(raw).map_err(AuthError::Invalid)?;
-    if heimdall_proto::is_echo(&username) {
+    // Echo, and a name that reads as Echo: it would show up in a
+    // search for people as the test contact every server has.
+    let like = heimdall_proto::account_skeleton;
+    if heimdall_proto::is_echo(&username) || like(&username) == like(heimdall_proto::ECHO) {
         return Err(AuthError::Invalid(format!(
             "The username {username} is reserved."
         )));
@@ -3269,6 +3272,20 @@ pub const DATABASE_CONNECTIONS: u32 = 8;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn echo_and_what_looks_like_it_are_no_names_for_an_account() {
+        // The second has a zero, the third a Cyrillic es.
+        for taken in ["Echo", "echo", "ECHO", "Ech0", "E\u{441}ho"] {
+            assert!(
+                matches!(check_username(taken), Err(AuthError::Invalid(why)) if why.contains("reserved")),
+                "{taken}"
+            );
+        }
+        for free in ["Echoes", "Kim", "Ecko"] {
+            assert_eq!(check_username(free).unwrap(), free);
+        }
+    }
 
     /// A channel's state as the database keeps it: it never reads it.
     fn new_channel_state(tag: u8) -> ChannelState {
