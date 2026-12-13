@@ -130,12 +130,87 @@ impl Db {
         Ok(done.rows_affected() > 0)
     }
 
+    /// Forgets that account `user_id` is a member of channel `room`:
+    /// it left, and its place is free. True if it was one.
+    pub async fn forget_member(&self, room: &str, user_id: i64) -> anyhow::Result<bool> {
+        let done = sqlx::query("DELETE FROM channel_members WHERE room = ? AND user_id = ?")
+            .bind(room)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Forgets the members of channel `room` whose address `allowed`
+    /// says no to: the channel's rules ban them, and a banned account
+    /// holds no place. `domain` is this server's, for the addresses of
+    /// its own accounts. Says how many went.
+    pub async fn forget_members(
+        &self,
+        room: &str,
+        domain: &str,
+        allowed: &(dyn Fn(&str) -> bool + Sync),
+    ) -> anyhow::Result<u64> {
+        let rows = sqlx::query(
+            "SELECT m.user_id, u.username, r.address
+               FROM channel_members m
+               LEFT JOIN users u ON u.id = m.user_id
+               LEFT JOIN remote_members r ON r.id = -m.user_id
+              WHERE m.room = ?",
+        )
+        .bind(room)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut gone = 0;
+        for row in rows {
+            let user_id: i64 = row.get("user_id");
+            let address = if user_id > 0 {
+                row.get::<Option<String>, _>("username")
+                    .map(|name| heimdall_proto::address_key(&name, domain))
+            } else {
+                row.get::<Option<String>, _>("address")
+            };
+            if address.is_some_and(|address| !allowed(&address))
+                && self.forget_member(room, user_id).await?
+            {
+                gone += 1;
+            }
+        }
+        Ok(gone)
+    }
+
+    /// How many accounts of the server `domain`, another than this one,
+    /// opened channel `room` in the last [`ACTIVE_MEMBER_DAYS`] days:
+    /// what counts against that server's share of the channel's places.
+    pub async fn members_of_server(&self, room: &str, domain: &str) -> anyhow::Result<u32> {
+        let members: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM channel_members m
+               JOIN remote_members r ON r.id = -m.user_id
+              WHERE m.room = ?1 AND m.user_id < 0 AND m.last_open >= ?2
+                AND lower(substr(r.address, instr(r.address, '@') + 1)) = ?3",
+        )
+        .bind(room)
+        .bind(members_since())
+        .bind(domain.to_lowercase())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(u32::try_from(members).unwrap_or(u32::MAX))
+    }
+
     /// How many accounts opened channel `room` in the last
     /// [`ACTIVE_MEMBER_DAYS`] days, and whether `user_id` is one of them.
+    /// An account this server's staff block from the channel holds no
+    /// place while it is blocked.
     pub async fn member_status(&self, room: &str, user_id: i64) -> anyhow::Result<(u32, bool)> {
         let row = sqlx::query(
-            "SELECT COUNT(*) AS members, COALESCE(SUM(user_id = ?2), 0) AS me
-               FROM channel_members WHERE room = ?1 AND last_open >= ?3",
+            "SELECT COUNT(*) AS members, COALESCE(SUM(m.user_id = ?2), 0) AS me
+               FROM channel_members m
+               LEFT JOIN remote_members r ON r.id = -m.user_id
+              WHERE m.room = ?1 AND m.last_open >= ?3
+                AND NOT EXISTS (SELECT 1 FROM channel_removals x
+                                 WHERE x.room = m.room AND x.user_id = m.user_id)
+                AND NOT EXISTS (SELECT 1 FROM channel_removals_remote x
+                                 WHERE x.room = m.room AND x.address = lower(r.address))",
         )
         .bind(room)
         .bind(user_id)
@@ -415,6 +490,94 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A place in a channel is given up when its holder leaves, when
+    /// the channel's rules ban them, and for as long as this server's
+    /// staff block them from the channel. The accounts of each other
+    /// server are counted apart.
+    #[tokio::test]
+    async fn a_members_place_is_given_up() {
+        let db = Db::open_in_memory().await.unwrap();
+        let mut local = Vec::new();
+        for name in ["Kim", "Sam", "Ana"] {
+            local.push(db.create_user(name, "a long password").await.unwrap().id);
+        }
+        let mut remote = Vec::new();
+        for address in ["bo@example.net", "eve@example.net", "dan@example.com"] {
+            remote.push(
+                -db.remote_member(address, 1, || true)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        for id in local.iter().chain(&remote) {
+            db.note_member("room", *id).await.unwrap();
+        }
+        let members = |db: Db| async move { db.member_status("room", 0).await.unwrap().0 };
+        assert_eq!(members(db.clone()).await, 6);
+        assert_eq!(
+            db.members_of_server("room", "Example.NET").await.unwrap(),
+            2
+        );
+        assert_eq!(
+            db.members_of_server("room", "example.com").await.unwrap(),
+            1
+        );
+        assert_eq!(
+            db.members_of_server("room", "example.org").await.unwrap(),
+            0
+        );
+        assert_eq!(
+            db.members_of_server("other", "example.net").await.unwrap(),
+            0
+        );
+
+        // Sam leaves for good.
+        assert!(db.forget_member("room", local[1]).await.unwrap());
+        assert!(!db.forget_member("room", local[1]).await.unwrap());
+        assert_eq!(members(db.clone()).await, 5);
+        assert_eq!(
+            db.member_status("room", local[1]).await.unwrap(),
+            (5, false)
+        );
+        assert_eq!(db.member_status("room", local[0]).await.unwrap(), (5, true));
+
+        // The staff block Ana and Bo from the channel: neither holds a
+        // place meanwhile, and both do again when let back in.
+        assert!(db.remove_from_channel("room", local[2]).await.unwrap());
+        assert!(
+            db.remove_remote_from_channel("room", "Bo@Example.net")
+                .await
+                .unwrap()
+        );
+        assert_eq!(members(db.clone()).await, 3);
+        assert!(db.allow_in_channel("room", local[2]).await.unwrap());
+        assert!(
+            db.allow_remote_in_channel("room", "bo@example.net")
+                .await
+                .unwrap()
+        );
+        assert_eq!(members(db.clone()).await, 5);
+
+        // The channel's rules ban Kim and all of example.net.
+        let gone = db
+            .forget_members("room", "example.org", &|address| {
+                address != "kim@example.org" && !address.ends_with("@example.net")
+            })
+            .await
+            .unwrap();
+        assert_eq!(gone, 3);
+        assert_eq!(members(db.clone()).await, 2);
+        assert_eq!(
+            db.members_of_server("room", "example.net").await.unwrap(),
+            0
+        );
+        assert!(db.is_member("room", local[2]).await.unwrap());
+        assert!(!db.is_member("room", local[0]).await.unwrap());
+        assert!(!db.is_member("room", remote[0]).await.unwrap());
+        assert!(db.is_member("room", remote[2]).await.unwrap());
+    }
 
     #[tokio::test]
     async fn blocked_names_compare_as_channel_names_do() {

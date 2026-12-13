@@ -297,7 +297,30 @@ allows." For an invite-only channel, only someone who holds one of its
 join tickets, or is on its staff, is told so: its key alone is answered
 as it is when there is room, with a request for a ticket. Those who are
 members already keep opening it. Lowering a number
-puts nobody out. An admin can give one channel its own number with
+puts nobody out.
+
+A member's place is free again in these cases:
+
+- The person leaves the channel in their app. Closing the channel, or
+  disconnecting it, is not leaving.
+- The channel's rules ban the account, or its whole server.
+- Your staff block the account from the channel. It holds no place
+  while it is blocked. When it is let back in it is a member again,
+  even if the channel then has more members than its number: nobody is
+  put out to make room.
+- The account does not open the channel for 30 days.
+
+Kicking someone does not free their place: a kicked account opens the
+channel again.
+
+The accounts of one other server hold at most half of a channel's
+places, rounded up: 500 of 1,000, 50 of 100, 2 of 3. This keeps one
+server from filling a channel with accounts it made up. When a server
+has that many members in a channel, another of its accounts does not
+get in, and its app says "General on example.org takes no more
+members from example.net: it has 500 members from there, the most it
+allows one other server." Your own server's accounts are not held to a share, and a
+channel with no member limit has none. An admin can give one channel its own number with
 `heimdall-server channel max-members NAME N`, or on the `/admin` web
 page; see [a channel's own member limit](operating.md#a-channels-own-member-limit).
 

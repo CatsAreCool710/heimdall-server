@@ -690,7 +690,9 @@ server does not learn which it was: it is told only that the request
 was answered, and stops showing it. This is how requests are kept:
 
 - One account has at most one request waiting for one channel, and a
-  channel has at most 100 waiting.
+  channel has at most 100 waiting. At most 25 of them are from the
+  accounts of any one other server, so one server cannot fill a
+  channel's list. Your own server's accounts are not held to that.
 - A request waits for 30 days and is then deleted.
 - After a request is answered, the same account cannot ask that channel
   again for 24 hours.
@@ -698,7 +700,9 @@ was answered, and stops showing it. This is how requests are kept:
   asks one channel 6 times a minute after a burst of 20, and leaves 60
   notes a minute in all after a burst of 100.
 - A request from an account the channel banned is answered like any
-  other and is not kept.
+  other, the first time and when the account asks again. Your server
+  keeps it as it keeps the others and never shows it to the channel's
+  Admins. It does not count toward the channel's 100.
 - The channel's Admins can turn requests off in the channel's rules. The
   list then shows the channel without a way to ask.
 

@@ -1561,6 +1561,7 @@ fn not_for_remote(request: &RoomRequest) -> Option<&'static str> {
     match request {
         R::Open { .. }
         | R::Leave { .. }
+        | R::LeaveChannel { .. }
         | R::Visibility { .. }
         | R::Close { .. }
         | R::Fetch { .. }
@@ -2667,7 +2668,20 @@ async fn handle_inner(
                 };
                 if most > 0 {
                     let (members, counted) = db.member_status(&room, user_id).await?;
-                    if !counted && members >= most {
+                    // The accounts of one other server hold only a share
+                    // of the places, so that no one server fills a
+                    // channel with accounts it made up.
+                    let of_server = if who.remote && !counted && members < most {
+                        let account = state.rooms.lock().account(conn);
+                        match heimdall_proto::split_address(&account).1 {
+                            Some(domain) => Some(db.members_of_server(&room, domain).await?)
+                                .filter(|n| *n >= heimdall_proto::server_share(most)),
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if !counted && (members >= most || of_server.is_some()) {
                         // How many members an invite-only channel has is
                         // for those who could join it: its staff, and
                         // whoever holds one of its tickets. Its key
@@ -2685,7 +2699,11 @@ async fn handle_inner(
                                 return Ok(send(RoomEvent::TicketRefused { room, why }));
                             }
                         }
-                        return Ok(send(RoomEvent::ChannelFull { room, members }));
+                        return Ok(send(RoomEvent::ChannelFull {
+                            room,
+                            members: of_server.unwrap_or(members),
+                            from_server: of_server.is_some(),
+                        }));
                     }
                 }
                 // A guest whose pass is over is no member any more,
@@ -2851,7 +2869,7 @@ async fn handle_inner(
                         listing: Some(listing),
                     });
                     if state.rooms.lock().level_of(&room, conn) >= Some(Level::Admin) {
-                        let waiting = db.join_requests(&room, history::now()).await?;
+                        let waiting = shown_requests(state, &room).await?;
                         if !waiting.is_empty() {
                             send(RoomEvent::JoinRequests { room, waiting });
                         }
@@ -3099,6 +3117,20 @@ async fn handle_inner(
             state.rooms.lock().broadcast_all(&room, &passes);
         }
         RoomRequest::Leave { room } => state.rooms.lock().leave(conn, &room),
+        RoomRequest::LeaveChannel { room } => {
+            if !valid_room(&room) {
+                return Ok(());
+            }
+            // Held as an open of the room holds it: the place is given
+            // up before anyone else is counted for it.
+            let _writing = state.room_locks.lock(&room).await;
+            state.rooms.lock().leave(conn, &room);
+            if is_channel_room(db, &room).await? && db.forget_member(&room, user_id).await? {
+                // A server whose last account in the channel left has
+                // nobody to follow it for.
+                drop_emptied(state, &room).await?;
+            }
+        }
         RoomRequest::Visibility { hidden } => state.rooms.lock().set_hidden(conn, hidden),
         RoomRequest::Close { room } => {
             if !open(&room) {
@@ -3490,6 +3522,14 @@ async fn handle_inner(
             let ruled = current.clone();
             channel_changed(state, &room, current);
             crate::guests::settle_listeners(state, &room, &rules).await?;
+            // Whoever the rules now keep out is no member, and holds
+            // none of the channel's places.
+            if !rules.banned.is_empty() || !rules.servers.is_empty() {
+                db.forget_members(&room, &state.config.domain, &|address| {
+                    rules.allows(address)
+                })
+                .await?;
+            }
             let watches = state.rooms.lock().rule_out(&room, &ruled);
             for watch in watches {
                 db.unwatch(&room, &watch).await?;
@@ -3577,6 +3617,14 @@ async fn handle_inner(
             let ruled = current.clone();
             channel_changed(state, &room, current);
             crate::guests::settle_listeners(state, &room, &rules).await?;
+            // Whoever the rules now keep out is no member, and holds
+            // none of the channel's places.
+            if !rules.banned.is_empty() || !rules.servers.is_empty() {
+                db.forget_members(&room, &state.config.domain, &|address| {
+                    rules.allows(address)
+                })
+                .await?;
+            }
             let watches = state.rooms.lock().rule_out(&room, &ruled);
             for watch in watches {
                 db.unwatch(&room, &watch).await?;
@@ -4296,22 +4344,46 @@ pub(crate) async fn ask_here(
     if member {
         return Ok(AskResult::Member);
     }
-    // Someone the channel banned is answered like anyone, and the
-    // request is dropped: whoever is banned is not told here.
-    if !rules.allows(address) {
-        return Ok(AskResult::Sent);
-    }
-    let result = db.ask_to_join(&room, address, history::now()).await?;
-    if result == AskResult::Sent {
+    // Someone the channel banned is answered like anyone: the request
+    // is kept, so that asking again is answered as it is for others,
+    // and the channel's admins are never shown it. Whoever is banned is
+    // not told here.
+    let result = db
+        .ask_to_join(
+            &room,
+            address,
+            history::now(),
+            &state.config.domain,
+            &|from| rules.allows(from),
+        )
+        .await?;
+    if result == AskResult::Sent && rules.allows(address) {
         tell_admins_of_requests(state, &room).await?;
     }
     Ok(result)
 }
 
+/// The requests to join the channel in `room` that wait and that its
+/// admins are shown: not those of accounts its rules ban.
+async fn shown_requests(
+    state: &AppState,
+    room: &str,
+) -> anyhow::Result<Vec<heimdall_proto::JoinRequest>> {
+    let rules = state
+        .db
+        .channel_by_room(room)
+        .await?
+        .and_then(|(_, channel)| channel)
+        .and_then(|c| server_rules(&c, room));
+    let mut waiting = state.db.join_requests(room, history::now()).await?;
+    waiting.retain(|request| rules.as_ref().is_none_or(|r| r.allows(&request.from)));
+    Ok(waiting)
+}
+
 /// Tells the channel's admins and owners who have `room` open which
 /// requests to join it wait now.
 async fn tell_admins_of_requests(state: &AppState, room: &str) -> anyhow::Result<()> {
-    let waiting = state.db.join_requests(room, history::now()).await?;
+    let waiting = shown_requests(state, room).await?;
     state.rooms.lock().send_to_staff(
         room,
         Level::Admin,

@@ -5709,6 +5709,90 @@ async fn an_account_of_another_server_uses_none_of_this_servers_channels() {
 /// The server that hosts a channel holds it to its own number of
 /// members, counting those of other servers, whatever number the
 /// servers they come from have.
+/// The accounts of one other server hold at most half of a channel's
+/// places, so no one server fills a channel with accounts it made up.
+/// A place is free again when its holder leaves the channel for good,
+/// which reaches the hosting server through the account's own.
+#[tokio::test]
+async fn one_other_server_holds_half_of_a_channels_places() {
+    use heimdall_proto::{AdminRequest, SettingsChange};
+    let all = servers(&[ORG, NET], |_, _| {}).await;
+    all[0].db.set_owner("Ana", true).await.unwrap();
+    let mut owner = Person::login(&all[0], "Ana", "owner-device").await;
+    owner
+        .send(ClientMessage::Admin(AdminRequest::SetSettings {
+            change: SettingsChange {
+                public_members_per_channel: Some(4),
+                ..Default::default()
+            },
+        }))
+        .await;
+    owner
+        .wait(|m| matches!(m, ServerMessage::AdminState { .. }).then_some(()))
+        .await;
+    all[1].db.create_user("Bo", PASSWORD).await.unwrap();
+    let mut kim = Person::login(&all[0], "Kim", "kim-device").await;
+    let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
+    let mut ana = Person::login(&all[1], "Ana", "ana-device").await;
+    let mut bo = Person::login(&all[1], "Bo", "bo-device").await;
+    let key = RoomKey::for_channel("Lobby", ORG, heimdall_proto::Reach::Federated);
+    let room = key.id();
+    kim.ask(RoomRequest::ChannelCreate {
+        federated: true,
+        name: "Lobby".into(),
+        roster: None,
+        rules: None,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::Channel { created: true, .. }).then_some(()))
+        .await;
+    kim.open(&key, None).await;
+    kim.ask(RoomRequest::Create {
+        room: room.clone(),
+        group_info: b"info 0".to_vec(),
+        closable: false,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
+        .await;
+    // Two of example.net's accounts come in: half of the four places.
+    sam.open(&key, Some(ORG)).await;
+    ana.open(&key, Some(ORG)).await;
+    // A third is told that its server has its share, and how many that
+    // is, though the channel has a place left.
+    async fn share(person: &mut Person, key: &RoomKey) -> u32 {
+        person.ask_open(key, Some(ORG)).await;
+        person
+            .find(|e| match e {
+                RoomEvent::ChannelFull {
+                    members,
+                    from_server: true,
+                    ..
+                } => Some(members),
+                _ => None,
+            })
+            .await
+    }
+    assert_eq!(share(&mut bo, &key).await, 2);
+    assert_eq!(all[0].db.member_status(&room, 0).await.unwrap().0, 3);
+    // Those who are members come back.
+    sam.ask(RoomRequest::Leave { room: room.clone() }).await;
+    sam.open(&key, Some(ORG)).await;
+    // The hosting server's own accounts are not held to a share.
+    let mut here = Person::login(&all[0], "Sam", "here-device").await;
+    here.open(&key, None).await;
+    // Sam leaves the channel for good. His place is free on
+    // example.org, and Bo takes it.
+    sam.ask(RoomRequest::LeaveChannel { room: room.clone() })
+        .await;
+    settles("example.org forgot that Sam was a member", || async {
+        all[0].db.members_of_server(&room, NET).await.unwrap() == 1
+    })
+    .await;
+    bo.open(&key, Some(ORG)).await;
+    assert_eq!(all[0].db.members_of_server(&room, NET).await.unwrap(), 2);
+}
+
 #[tokio::test]
 async fn the_hosting_server_counts_members_of_every_server() {
     use heimdall_proto::{AdminRequest, SettingsChange};
@@ -5759,7 +5843,11 @@ async fn the_hosting_server_counts_members_of_every_server() {
         person.ask_open(key, hub).await;
         person
             .find(|e| match e {
-                RoomEvent::ChannelFull { room, members } => {
+                RoomEvent::ChannelFull {
+                    room,
+                    members,
+                    from_server: false,
+                } => {
                     assert_eq!(room, key.id());
                     Some(members)
                 }

@@ -4,6 +4,7 @@
 
 use heimdall_proto::{
     ASK_AGAIN_SECONDS, AskResult, JOIN_REQUEST_DAYS, JoinRequest, Listing, MOST_JOIN_REQUESTS,
+    MOST_JOIN_REQUESTS_OF_SERVER,
 };
 use sqlx::Row;
 
@@ -229,11 +230,21 @@ impl Db {
     /// channel in `room`. `Sent` if it is new, `Waiting` if it waits
     /// already, `TooMany` if as many wait as may or the account's last
     /// one was dealt with less than a day ago.
+    ///
+    /// `shown` says whether the channel's admins are shown a request
+    /// from an address: one the channel bans is kept like any other,
+    /// so that the asker is answered as anyone is, and holds none of
+    /// the channel's [`MOST_JOIN_REQUESTS`] places. The accounts of one
+    /// other server than `own`, this one, hold at most
+    /// [`MOST_JOIN_REQUESTS_OF_SERVER`] at a time, shown or not, so no
+    /// one server fills a channel's list.
     pub async fn ask_to_join(
         &self,
         room: &str,
         address: &str,
         now: i64,
+        own: &str,
+        shown: &(dyn Fn(&str) -> bool + Sync),
     ) -> anyhow::Result<AskResult> {
         let asker = asker_key(address);
         let mut tx = self.begin_write().await?;
@@ -250,16 +261,32 @@ impl Db {
             }
             _ => {}
         }
-        let waiting: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM join_requests
+        let others: Vec<(String, String)> = sqlx::query_as(
+            "SELECT asker, address FROM join_requests
               WHERE room = ? AND handled_at IS NULL AND at > ? AND asker != ?",
         )
         .bind(room)
         .bind(now - WAITS)
         .bind(&asker)
-        .fetch_one(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
-        if waiting >= i64::from(MOST_JOIN_REQUESTS) {
+        let server_of = |key: &str| {
+            heimdall_proto::split_address(key)
+                .1
+                .map(str::to_ascii_lowercase)
+        };
+        let server = server_of(&asker);
+        let elsewhere = server
+            .as_deref()
+            .is_some_and(|server| !server.eq_ignore_ascii_case(own));
+        let of_server = others
+            .iter()
+            .filter(|(key, _)| server_of(key) == server)
+            .count();
+        let waiting = others.iter().filter(|(_, address)| shown(address)).count();
+        if waiting >= MOST_JOIN_REQUESTS as usize
+            || (elsewhere && of_server >= MOST_JOIN_REQUESTS_OF_SERVER as usize)
+        {
             return Ok(AskResult::TooMany);
         }
         sqlx::query(
@@ -426,18 +453,101 @@ mod tests {
         assert_eq!(db.public_list().await.unwrap().len(), 1);
     }
 
+    /// Asks to join `den` as `address`, on a server whose own domain
+    /// is example.org, for a channel that bans nobody.
+    async fn ask(db: &Db, address: &str, now: i64) -> AskResult {
+        db.ask_to_join("den", address, now, ORG, &|_| true)
+            .await
+            .unwrap()
+    }
+
+    /// The accounts of one other server hold at most a quarter of the
+    /// places a channel has for requests, and this server's own are
+    /// not held to that. A request from an account the channel bans is
+    /// kept and answered like any other, and takes none of the hundred
+    /// places.
+    #[tokio::test]
+    async fn one_server_does_not_fill_a_channels_requests() {
+        let db = with_private("den").await;
+        let now = 1_000_000;
+        for n in 0..MOST_JOIN_REQUESTS_OF_SERVER {
+            assert_eq!(
+                ask(&db, &format!("p{n}@example.net"), now).await,
+                AskResult::Sent
+            );
+        }
+        assert_eq!(ask(&db, "more@Example.NET", now).await, AskResult::TooMany);
+        // One of them who asks again is told the request waits.
+        assert_eq!(ask(&db, "P0@example.net", now).await, AskResult::Waiting);
+        // Another server's accounts ask, and this server's own, of
+        // which more than a quarter may wait.
+        assert_eq!(ask(&db, "ana@example.com", now).await, AskResult::Sent);
+        for n in 0..MOST_JOIN_REQUESTS_OF_SERVER + 5 {
+            assert_eq!(
+                ask(&db, &format!("own{n}@example.org"), now).await,
+                AskResult::Sent
+            );
+        }
+        // When one of that server's is dealt with, another may ask.
+        assert!(
+            db.answer_join_request("den", "p1@example.net", now)
+                .await
+                .unwrap()
+        );
+        assert_eq!(ask(&db, "more@example.net", now).await, AskResult::Sent);
+
+        // The channel bans a whole server. Its accounts are answered as
+        // anyone is, first and when they ask again, and the same share
+        // holds for them.
+        let banned = |from: &str| !from.ends_with("@banned.example");
+        let ask_as = |address: String| {
+            let db = db.clone();
+            async move {
+                db.ask_to_join("den", &address, now, ORG, &banned)
+                    .await
+                    .unwrap()
+            }
+        };
+        for n in 0..MOST_JOIN_REQUESTS_OF_SERVER {
+            assert_eq!(
+                ask_as(format!("b{n}@banned.example")).await,
+                AskResult::Sent
+            );
+        }
+        assert_eq!(ask_as("b0@banned.example".into()).await, AskResult::Waiting);
+        assert_eq!(
+            ask_as("more@banned.example".into()).await,
+            AskResult::TooMany
+        );
+        // They hold none of the channel's hundred places: 56 wait that
+        // its admins are shown (25 of example.net, 30 of this server
+        // and 1 of example.com), and 44 more are taken.
+        let shown = 2 * MOST_JOIN_REQUESTS_OF_SERVER + 5 + 1;
+        for n in 0..MOST_JOIN_REQUESTS - shown {
+            assert_eq!(
+                ask_as(format!("q{n}@s{}.example", n % 4)).await,
+                AskResult::Sent,
+                "{n}"
+            );
+        }
+        assert_eq!(
+            ask_as("late@other.example".into()).await,
+            AskResult::TooMany
+        );
+        // A banned account is told the same when the list is full.
+        assert_eq!(
+            ask_as("late@banned2.example".into()).await,
+            AskResult::TooMany
+        );
+    }
+
     #[tokio::test]
     async fn requests_to_join_wait_once_each_and_not_too_many() {
         let db = with_private("den").await;
         let now = 1_000_000;
+        assert_eq!(ask(&db, "Kim@Example.NET", now).await, AskResult::Sent);
         assert_eq!(
-            db.ask_to_join("den", "Kim@Example.NET", now).await.unwrap(),
-            AskResult::Sent
-        );
-        assert_eq!(
-            db.ask_to_join("den", "kim@example.net", now + 5)
-                .await
-                .unwrap(),
+            ask(&db, "kim@example.net", now + 5).await,
             AskResult::Waiting
         );
         let waiting = db.join_requests("den", now + 5).await.unwrap();
@@ -462,39 +572,26 @@ mod tests {
         );
         assert!(db.join_requests("den", now + 11).await.unwrap().is_empty());
         assert_eq!(
-            db.ask_to_join("den", "kim@example.net", now + 3600)
-                .await
-                .unwrap(),
+            ask(&db, "kim@example.net", now + 3600).await,
             AskResult::TooMany
         );
         assert_eq!(
-            db.ask_to_join("den", "kim@example.net", now + 10 + 86_400)
-                .await
-                .unwrap(),
+            ask(&db, "kim@example.net", now + 10 + 86_400).await,
             AskResult::Sent
         );
         // A request waits 30 days, then the account can ask anew.
         let later = now + 10 + 86_400 + WAITS;
         assert!(db.join_requests("den", later).await.unwrap().is_empty());
-        assert_eq!(
-            db.ask_to_join("den", "kim@example.net", later)
-                .await
-                .unwrap(),
-            AskResult::Sent
-        );
+        assert_eq!(ask(&db, "kim@example.net", later).await, AskResult::Sent);
         // A channel has at most 100 waiting.
         for n in 0..MOST_JOIN_REQUESTS - 1 {
             assert_eq!(
-                db.ask_to_join("den", &format!("p{n}@example.net"), later)
-                    .await
-                    .unwrap(),
+                ask(&db, &format!("p{n}@s{}.example", n % 5), later).await,
                 AskResult::Sent
             );
         }
         assert_eq!(
-            db.ask_to_join("den", "one-more@example.net", later)
-                .await
-                .unwrap(),
+            ask(&db, "one-more@example.net", later).await,
             AskResult::TooMany
         );
         // Off the list, its requests go.

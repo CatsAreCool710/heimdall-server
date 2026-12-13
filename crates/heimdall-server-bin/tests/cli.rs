@@ -408,7 +408,13 @@ fn admin_commands() {
             .unwrap();
         assert!(listed.is_ok(), "{listed:?}");
         let asked = db
-            .ask_to_join(&den, &format!("sam@{}", file.server.domain), 1)
+            .ask_to_join(
+                &den,
+                &format!("sam@{}", file.server.domain),
+                1,
+                &file.server.domain,
+                &|_| true,
+            )
             .await
             .unwrap();
         assert_eq!(asked, heimdall_proto::AskResult::Sent);

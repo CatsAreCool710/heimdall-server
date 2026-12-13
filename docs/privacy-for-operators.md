@@ -87,7 +87,9 @@ intends, not as a guarantee.
   days**, with the last time only, for the limit on members per channel
   and for the staff's list of channels. Older ones are forgotten. For
   an invite-only channel they are kept for 365 days, so that a member
-  who was away opens it again without a new invite link.
+  who was away opens it again without a new invite link. When someone
+  leaves a channel in their app, or the channel's rules ban them, the
+  server forgets that they were a member.
 - **Accounts blocked from a channel** by the server's moderators, and
   **blocked channel names**. An account of another server that is
   blocked from a channel is kept by its full address.

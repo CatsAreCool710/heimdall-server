@@ -6575,7 +6575,8 @@ async fn a_full_channel_takes_no_new_members_not_even_staff() {
             recv_room(&mut person.ws).await,
             RoomEvent::ChannelFull {
                 room: key.id(),
-                members
+                members,
+                from_server: false,
             }
         );
     }
@@ -6583,6 +6584,49 @@ async fn a_full_channel_takes_no_new_members_not_even_staff() {
     // Those counted already come back.
     send_room(&mut sam.ws, RoomRequest::Leave { room: club.id() }).await;
     sam.open(&club).await;
+    // Sam leaves the channel for good: his place is free, and Ana
+    // takes it. Sam, who is no member now, finds it full.
+    async fn members(server: &Server, key: &RoomKey, most: u32) {
+        for _ in 0..200 {
+            if server.db.member_status(&key.id(), 0).await.unwrap().0 == most {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the channel never had {most} members");
+    }
+    send_room(&mut sam.ws, RoomRequest::LeaveChannel { room: club.id() }).await;
+    members(&server, &club, 1).await;
+    ana.open(&club).await;
+    send_room(&mut ana.ws, RoomRequest::Leave { room: club.id() }).await;
+    full(&mut sam, &club, 2).await;
+    // The staff block Ana from the channel: she holds no place while
+    // she is blocked, and Sam comes in.
+    admin_done(
+        &mut kim.ws,
+        AdminRequest::RemoveFromChannel {
+            room: club.id(),
+            name: "Ana".into(),
+        },
+    )
+    .await;
+    sam.open(&club).await;
+    // Let back in, she is a member as before, and the channel has one
+    // more than its number: nobody is put out for her.
+    admin_done(
+        &mut kim.ws,
+        AdminRequest::AllowInChannel {
+            room: club.id(),
+            name: "Ana".into(),
+        },
+    )
+    .await;
+    members(&server, &club, 3).await;
+    // She leaves for good, without having the channel open, and is
+    // one too many when she comes again.
+    send_room(&mut ana.ws, RoomRequest::LeaveChannel { room: club.id() }).await;
+    members(&server, &club, 2).await;
+    full(&mut ana, &club, 2).await;
 
     // Invite-only channels have a number of their own: the two public
     // members allowed do not hold for one, and its one does not hold
