@@ -123,6 +123,7 @@ What changed in each release of the Heimdall server. Each version starts with Br
 
 ### Changed
 
+- The operating guide says how someone who joined with a listen-only link stays a Listener after the channel changes its key: the app of the Admin or Owner who changes it writes them into the new room's signed rules. Nothing in the server changes.
 - The server turns off Nagle's algorithm on the connections it accepts (`TCP_NODELAY`). A message is sent as it is written, where it could wait up to 40 ms for more to fill a packet: asking for the floor and being given it, and sound where it goes over the WebSocket.
 - A `debug` line that can be turned on alone, `heimdall_server::voice_timing`, says how long the server held each talk's sound between reading it and handing it on, how many packets it passed and dropped, and the longest wait between two. It names no account and no conversation.
 - `channel link list` writes times as the other commands do, as in "2026-12-12 09:30 UTC", where it wrote "2026-12-12T09:30:00Z". Scripts that read its output need the new form.

@@ -959,7 +959,12 @@ what that account signed when it joined, which your server hands them.
 They hold the account to listening until the channel's signed rules say
 that an Admin or Owner cleared it. Your server's word alone frees
 nobody: an app that has the signature keeps to it while the channel is
-open, even if your server stops listing the account.
+open, even if your server stops listing the account. What the account
+signed names the room the channel was in. When the channel changes its
+key, the Admin's or Owner's app that changes it writes these accounts
+into the new room's signed rules as Listeners, so the members' apps
+hold them to listening there too. Your server goes on refusing them
+the floor and their messages, as it did.
 
 - Your server refuses a Listener the floor, messages and nudges. The
   person's app is told, and says so.
