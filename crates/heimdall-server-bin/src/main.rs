@@ -145,7 +145,10 @@ enum RoomCommand {
     /// Delete everything a conversation has stored (its text and voice
     /// messages), by room id. For a channel in the directory, `channel
     /// purge` takes its name; an invite-only channel has only its room id.
-    Purge { room: String },
+    Purge {
+        #[arg(allow_hyphen_values = true)]
+        room: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -365,16 +368,28 @@ enum LinkCommand {
     /// made it, its label, when it ends, and how many uses it has left.
     /// ROOM is the invite-only channel's room id, which `channel list
     /// --rooms` shows.
-    List { room: String },
+    List {
+        #[arg(allow_hyphen_values = true)]
+        room: String,
+    },
     /// Revoke one invite link, by the number `channel link list` shows.
     /// Nobody can join with it afterwards. Those who joined with it
     /// stay.
-    Revoke { room: String, id: u64 },
+    Revoke {
+        #[arg(allow_hyphen_values = true)]
+        room: String,
+        id: u64,
+    },
     /// Revoke every invite link of the channel. Its key does not
     /// change, nobody is banned, and its members stay.
-    RevokeAll { room: String },
+    RevokeAll {
+        #[arg(allow_hyphen_values = true)]
+        room: String,
+    },
 }
 
+// A room id is base64url, so one in 64 starts with `-`: every NAME and
+// ROOM below is taken as it is written.
 #[derive(Subcommand)]
 enum ChannelCommand {
     /// List channel names, and count invite-only channels, which have none.
@@ -389,6 +404,7 @@ enum ChannelCommand {
     /// those in it are put out. Nothing in it is deleted. NAME is a
     /// public channel's name, or an invite-only channel's room id.
     Suspend {
+        #[arg(allow_hyphen_values = true)]
         name: String,
         /// Why, for the record of what the staff did. At most 500
         /// characters.
@@ -396,12 +412,18 @@ enum ChannelCommand {
         reason: Option<String>,
     },
     /// Lift a channel's suspension.
-    Unsuspend { name: String },
+    Unsuspend {
+        #[arg(allow_hyphen_values = true)]
+        name: String,
+    },
     /// Take an invite-only channel off the server's public list. NAME
     /// is the name it is listed under, or its room id. Requests to join
     /// it that waited are dropped. Its owners can list it again: to
     /// keep it off the list, suspend the channel.
-    Unlist { name: String },
+    Unlist {
+        #[arg(allow_hyphen_values = true)]
+        name: String,
+    },
     /// The invite links of an invite-only channel: list those that
     /// still let someone in, or revoke them. The server never has a
     /// link itself, so it cannot make or show one.
@@ -415,6 +437,7 @@ enum ChannelCommand {
     /// a number, with 0 for no limit, or `default` to follow the
     /// server's number again.
     MaxMembers {
+        #[arg(allow_hyphen_values = true)]
         name: String,
         /// A number, or `default`.
         #[arg(value_name = "N", value_parser = pool_size)]
@@ -425,32 +448,56 @@ enum ChannelCommand {
     /// name, or an invite-only channel's room id. ACCOUNT is the name of
     /// an account here, or a full address on another server, such as
     /// kim@example.net.
-    Block { name: String, account: String },
+    Block {
+        #[arg(allow_hyphen_values = true)]
+        name: String,
+        account: String,
+    },
     /// Let an account you blocked from a channel open it again.
-    Unblock { name: String, account: String },
+    Unblock {
+        #[arg(allow_hyphen_values = true)]
+        name: String,
+        account: String,
+    },
     /// Take a channel out of the directory, and delete its conversation
     /// and stored history. Those in it are removed from the conversation;
     /// a channel created later with the name starts a new one.
-    Delete { name: String },
+    Delete {
+        #[arg(allow_hyphen_values = true)]
+        name: String,
+    },
     /// Start a channel's conversation over with a fresh group, for one
     /// that was broken or taken over. Members join the new one the next
     /// time they connect.
-    Reset { name: String },
+    Reset {
+        #[arg(allow_hyphen_values = true)]
+        name: String,
+    },
     /// Like `reset`, by room id: for an invite-only channel, whose name the
     /// server does not know.
-    ResetRoom { room: String },
+    ResetRoom {
+        #[arg(allow_hyphen_values = true)]
+        room: String,
+    },
     /// Delete everything a channel's conversation has stored: its text
     /// and voice messages.
-    Purge { name: String },
+    Purge {
+        #[arg(allow_hyphen_values = true)]
+        name: String,
+    },
     /// Show which other servers a public channel takes people from: the
     /// list set here, and the list in the rules its staff signed.
-    Servers { name: String },
+    Servers {
+        #[arg(allow_hyphen_values = true)]
+        name: String,
+    },
     /// Take people from another server in a public channel. The first
     /// server allowed starts the channel's list: from then on, people on
     /// other servers get in only from the servers on it. This server's
     /// own people are not held to the list. Takes effect within seconds,
     /// without a restart.
     AllowServer {
+        #[arg(allow_hyphen_values = true)]
         name: String,
         /// The server's domain, such as example.net.
         domain: String,
@@ -459,13 +506,17 @@ enum ChannelCommand {
     /// of the channel. Taking the last server off leaves no list, so the
     /// channel takes people from any server again.
     RemoveServer {
+        #[arg(allow_hyphen_values = true)]
         name: String,
         /// The server's domain, such as example.net.
         domain: String,
     },
     /// Delete a public channel's list of servers: it takes people from
     /// any server again.
-    AnyServer { name: String },
+    AnyServer {
+        #[arg(allow_hyphen_values = true)]
+        name: String,
+    },
 }
 
 #[tokio::main]

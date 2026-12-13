@@ -1132,6 +1132,53 @@ fn channels_on_this_server_only_from_the_command_line() {
     );
 }
 
+/// A room id is base64url: about one in 64 starts with a dash, and is
+/// still a room id, not an option. An invite-only channel has no other
+/// name to go by.
+#[test]
+fn a_room_id_that_starts_with_a_dash_is_taken_as_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("heimdall.toml");
+    ok(
+        &config,
+        &["config", "init", "--domain", "example.org"],
+        None,
+    );
+    for command in [
+        vec!["room", "purge", "-Zabc"],
+        vec!["channel", "suspend", "-Zabc"],
+        vec!["channel", "suspend", "-Zabc", "--reason", "spam"],
+        vec!["channel", "unsuspend", "-Zabc"],
+        vec!["channel", "unlist", "-Zabc"],
+        vec!["channel", "link", "list", "-Zabc"],
+        vec!["channel", "link", "revoke", "-Zabc", "1"],
+        vec!["channel", "link", "revoke-all", "-Zabc"],
+        vec!["channel", "max-members", "-Zabc", "5"],
+        vec!["channel", "block", "-Zabc", "kim"],
+        vec!["channel", "unblock", "-Zabc", "kim"],
+        vec!["channel", "delete", "-Zabc"],
+        vec!["channel", "reset", "-Zabc"],
+        vec!["channel", "reset-room", "-Zabc"],
+        vec!["channel", "purge", "-Zabc"],
+        vec!["channel", "servers", "-Zabc"],
+        vec!["channel", "allow-server", "-Zabc", "example.net"],
+        vec!["channel", "remove-server", "-Zabc", "example.net"],
+        vec!["channel", "any-server", "-Zabc"],
+    ] {
+        let out = run(&config, &command, None);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !said.contains("unexpected argument") && !said.contains("Usage:"),
+            "{command:?}: {said}"
+        );
+    }
+    // Nor is one that begins like `-h` or `-c FILE` read as those.
+    for id in ["-hAbc", "-cAbc"] {
+        let said = fails(&config, &["channel", "suspend", id]);
+        assert!(said.contains(&format!("No channel named {id}.")), "{said}");
+    }
+}
+
 #[test]
 fn bad_config_is_reported() {
     let dir = tempfile::tempdir().unwrap();
