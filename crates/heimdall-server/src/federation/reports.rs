@@ -32,7 +32,14 @@ impl Federation {
         let Some(kept) = self.db.report_with_audio(id).await? else {
             return Ok(Err(format!("There is no report {id}.")));
         };
-        let report = kept.report;
+        let mut report = kept.report;
+        // An account that is local to this server is not named to
+        // another, whatever it allowed when it sent the report.
+        if let Some(reporter) = kept.reporter
+            && self.db.is_local_account(reporter).await?
+        {
+            report.forward_with_name = false;
+        }
         if let Some(from) = &report.forwarded_by {
             return Ok(Err(format!(
                 "Report {id} was passed on to this server by {from}. It is not passed on again."

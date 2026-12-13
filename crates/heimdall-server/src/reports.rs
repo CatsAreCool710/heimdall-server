@@ -165,11 +165,27 @@ pub(crate) async fn make(
             "You have sent many reports recently. Try again later.".into()
         ));
     }
-    let channel = match &report.room {
-        Some(room) if hub.is_none() => state.db.channel_by_room(room).await?.and_then(|(n, _)| n),
+    // The channel as it is shown: `&General` for one on this server
+    // only, which is never named to another server, and
+    // `#General@example.org` for one that other servers can reach.
+    let named = match &report.room {
+        Some(room) if hub.is_none() => state
+            .db
+            .channel_by_room(room)
+            .await?
+            .and_then(|(n, _)| n)
+            .map(|name| (room, name)),
         _ => None,
-    }
-    .map(|name| heimdall_proto::channel_address(&name, &state.config.domain));
+    };
+    let channel = match named {
+        Some((room, name)) => Some(
+            state
+                .db
+                .shown_address(room, &name, &state.config.domain)
+                .await?,
+        ),
+        None => None,
+    };
     let from = format!("{name}@{}", state.config.domain);
     let items = with_sane_times(report.items, now);
     // A second report about the same person or channel within a day

@@ -3466,6 +3466,69 @@ async fn a_report_is_passed_on_only_as_its_reporter_allows() {
     );
 }
 
+/// What stays on one server is not told to another in a report that is
+/// passed on: the name of a channel on this server only, and the name
+/// of a reporter whose account is local to it.
+#[tokio::test]
+async fn a_report_passed_on_names_no_local_channel_and_no_local_account() {
+    use heimdall_proto::report::THE_REPORTER;
+    use heimdall_proto::{AdminRequest, NewReport, Reach};
+    let all = servers(&[ORG, NET], |_, _| {}).await;
+    let (org, net) = (&all[0], &all[1]);
+    accounts_are_not_new(org).await;
+    org.db.set_moderator("Sam", true).await.unwrap();
+    let mut kim = Person::login(org, "Kim", "kim-device").await;
+    let mut staff = Person::login(org, "Sam", "sam-device").await;
+    // A channel on example.org only.
+    let cellar = RoomKey::for_channel("Cellar", ORG, Reach::Local);
+    org.db
+        .create_channel("Cellar", ORG, None, None, Reach::Local)
+        .await
+        .unwrap()
+        .unwrap();
+    // Kim reports someone on example.net for what was said there, and
+    // lets the staff pass it on with her name.
+    let ana_net = at("ana", NET);
+    let id = reported(
+        &mut kim,
+        NewReport {
+            note: "Every day.".into(),
+            items: vec![
+                said(&ana_net, "the words"),
+                said(&at("kim", ORG), "stop it"),
+            ],
+            room: Some(cellar.id()),
+            forward: true,
+            forward_with_name: true,
+            forward_note: true,
+            ..report_about(&ana_net)
+        },
+    )
+    .await;
+    // The staff here read where it was said, as the channel is written.
+    let kept = org.db.report(&id).await.unwrap().unwrap();
+    assert_eq!(kept.report.channel.as_deref(), Some("&Cellar"));
+    // Since then the admins made Kim's account local to example.org.
+    let kim_id = org.db.find_user("Kim").await.unwrap().unwrap().id;
+    org.db.set_local_account(kim_id, true, true).await.unwrap();
+
+    assert_eq!(
+        staff_asks(&mut staff, AdminRequest::ForwardReport { id: id.clone() }).await,
+        format!("Passed report {id} on to {NET}, without the reporter's name and with their note.")
+    );
+    let there = net.db.reports(true).await.unwrap();
+    assert_eq!(there.len(), 1);
+    let got = &there[0].report;
+    assert_eq!((got.channel.as_deref(), got.room.as_deref()), (None, None));
+    let from: Vec<&str> = got.items.iter().map(|i| i.from.as_str()).collect();
+    assert_eq!(from, [ana_net.as_str(), THE_REPORTER]);
+    let all_of_it = format!("{got:?}").to_lowercase();
+    assert!(
+        !all_of_it.contains("cellar") && !all_of_it.contains("kim"),
+        "{all_of_it}"
+    );
+}
+
 #[tokio::test]
 async fn a_report_is_kept_for_the_staff_withdrawn_and_resolved() {
     use heimdall_proto::{
@@ -6154,6 +6217,30 @@ async fn the_public_list_and_requests_to_join_cross_servers() {
     assert_eq!(ask(&mut sam, &general_at).await, Ok(AskResult::Sent));
     assert_eq!(waiting(&mut kim).await, [sams.as_str()]);
     assert_eq!(ask(&mut sam, &general_at).await, Ok(AskResult::Waiting));
+    // An account that is local to example.org asks to join no channel
+    // that other servers can reach, on its own server either: the
+    // channel's admins, one of them on example.net, are told who asks.
+    all[0].db.create_user("Bo", PASSWORD).await.unwrap();
+    let bo_id = all[0].db.find_user("Bo").await.unwrap().unwrap().id;
+    all[0]
+        .db
+        .set_local_account(bo_id, true, true)
+        .await
+        .unwrap();
+    let mut bo = Person::login(&all[0], "Bo", "bo-device").await;
+    assert_eq!(
+        ask(&mut bo, "General").await,
+        Err(LookupProblem::LocalAccount)
+    );
+    let asked: Vec<String> = all[0]
+        .db
+        .join_requests(&room, heimdall_server::history::now())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|w| w.from)
+        .collect();
+    assert_eq!(asked, [sams.as_str()]);
     // What takes nobody from example.net, what is public and what is
     // not there are all answered alike.
     for name in ["Members", "Lobby", "Locals", "Nowhere"] {

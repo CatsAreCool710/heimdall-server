@@ -2020,6 +2020,16 @@ async fn handle_inner(
             };
             let from = format!("{}@{}", asker.username, state.config.domain);
             let Some(domain) = domain else {
+                // An account that is local to this server asks to join
+                // no channel that other servers can reach, here as
+                // elsewhere: the request, with its address, goes to the
+                // channel's admins, who may be on another server.
+                if who.local
+                    && let Some((room, _)) = db.listed_room(&name, &state.config.domain).await?
+                    && !db.room_is_local(&room).await?
+                {
+                    return Ok(send(asked(None, Some(LookupProblem::LocalAccount))));
+                }
                 let result = ask_here(state, &from, Some(user_id), None, &name).await?;
                 return Ok(send(asked(Some(result), None)));
             };

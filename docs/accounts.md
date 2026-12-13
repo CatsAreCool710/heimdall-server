@@ -485,13 +485,15 @@ included. Before your server sends it, it takes out:
 
 - The reporter's address, unless they chose to be named. The
   reporter's own items then say "The reporter" in place of the
-  address.
+  address. A reporter whose account is
+  [local to your server](#local-accounts) is never named.
 - Everyone else's address. An item from anyone but the reporter and
   the reported person says "Another member", whatever the reporter
   chose.
 - The note, unless the reporter chose to send it.
 - The conversation, unless the other server hosts it. A public channel
-  on your server is named by its name.
+  on your server that other servers can reach is named by its name. A
+  channel on your server only (`&Name`) is not named.
 
 A report never carries a signed message, so it proves nothing on the
 other server either.
@@ -677,7 +679,9 @@ What a local account is to other servers:
 - A contact request, invitation or any other note from another server
   for the account is refused with the answer for a name that no account
   has. Nothing is kept.
-- Nothing the account does goes to another server.
+- Nothing the account does goes to another server. A report of its
+  that the staff pass on to another server goes without its name,
+  whatever it allowed when it sent the report.
 
 What a local account cannot do:
 
@@ -686,9 +690,10 @@ What a local account cannot do:
   cannot reach kim@example.net."
 - It cannot find, list, ask to join or open a channel that another
   server hosts.
-- It cannot open or create a channel that other servers can reach, on
-  this server either: a channel written `#Name@example.org`, or an
-  invite-only channel that takes people from other servers. The server
+- It cannot open, create or ask to join a channel that other servers
+  can reach, on this server either: a channel written
+  `#Name@example.org`, or an invite-only channel that takes people from
+  other servers. The server
   says: "Your account is local to example.org, so it cannot be in a
   channel that other servers can reach."
 

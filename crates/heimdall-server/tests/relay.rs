@@ -6870,7 +6870,8 @@ async fn reports_reach_moderators_and_stay_out_of_logs() {
     let kept = &reports[0];
     assert_eq!(kept.from, "Kim@example.org");
     assert_eq!(kept.about.name(), "ana@example.org");
-    assert_eq!(kept.channel.as_deref(), Some("#Club@example.org"));
+    // The channel is on this server only, and is written so.
+    assert_eq!(kept.channel.as_deref(), Some("&Club"));
     assert_eq!(kept.note, "a secret reason");
     assert_eq!(kept.items, [words("the very secret words")]);
 
