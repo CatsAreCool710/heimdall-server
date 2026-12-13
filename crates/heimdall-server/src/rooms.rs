@@ -3519,7 +3519,7 @@ async fn handle_inner(
             // Signed by one of the channel's admins, under its newest
             // roster.
             let before = server_rules(&current, &room);
-            let Some(rules) = policy.open(&admins.roster.admins, admins.roster.index) else {
+            let Some(rules) = policy.as_signed(&admins.roster.admins, admins.roster.index) else {
                 // Signed under a roster that has been replaced since:
                 // another admin changed the admins first. Send what the
                 // channel has now, for the change to be made again on top.
@@ -3665,7 +3665,7 @@ async fn handle_inner(
             let admins = current.admins(None);
             let rules = admins
                 .as_ref()
-                .and_then(|a| policy.open(&a.roster.admins, a.roster.index));
+                .and_then(|a| policy.as_signed(&a.roster.admins, a.roster.index));
             let Some(rules) = rules else {
                 return Ok(send(err(
                     "Those rules are not signed by an admin or owner in the new staff list, or they keep out someone with a higher role than the signer.",
@@ -4092,7 +4092,7 @@ async fn handle_inner(
             }
             // The rules for the new room, signed by one of the admins:
             // the same admin signs the request and the move itself.
-            let Some(rules) = policy.open(&admins.roster.admins, admins.roster.index) else {
+            let Some(rules) = policy.as_signed(&admins.roster.admins, admins.roster.index) else {
                 return Ok(send(err(RULES_REFUSED.into())));
             };
             if let Some(message) = unfit(&rules, &state.config.domain, reach) {
