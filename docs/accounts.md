@@ -409,6 +409,12 @@ shows every report.
   server answers, for as long as your server keeps the report's
   summary. A copy that the other server's staff resolved already stays
   as they left it.
+- A report that its reporter takes back while your staff are passing
+  it on is withdrawn on the other server as well. The staff member is
+  told "Report ID was taken back by its reporter while it was passed
+  on. example.net is told to withdraw its copy." A report that is
+  deleted in that moment is withdrawn there with one try, and the
+  staff member is told whether the other server could be told.
 - In the same way, a report that another server passed on to yours is
   withdrawn here when that server says its reporter took it back. Your
   staff then see "It is withdrawn by its reporter." A server can

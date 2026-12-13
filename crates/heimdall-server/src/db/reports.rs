@@ -81,6 +81,19 @@ pub struct Standing {
     pub withdrawn: u32,
 }
 
+/// How a report stood when it was noted as passed on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Passed {
+    /// It is open, or the staff resolved it meanwhile.
+    Noted,
+    /// Its reporter took it back while it was on its way: the other
+    /// server is owed a withdrawal ([`Db::withdrawals_owed`]).
+    Withdrawn,
+    /// It was deleted while it was on its way, so nothing is kept that
+    /// could be owed.
+    Gone,
+}
+
 /// What became of a request to take a report back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Withdrawn {
@@ -616,13 +629,25 @@ impl Db {
     }
 
     /// Notes that a report was passed on to the server of `domain`.
-    pub async fn report_passed(&self, id: &str, domain: &str) -> anyhow::Result<()> {
-        sqlx::query("UPDATE reports SET passed_to = ? WHERE id = ?")
-            .bind(domain)
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+    /// Sending it takes a while, and its reporter may have taken it
+    /// back meanwhile, when there was no other server to tell yet: the
+    /// withdrawal is owed from now.
+    pub async fn report_passed(&self, id: &str, domain: &str) -> anyhow::Result<Passed> {
+        let state: Option<String> = sqlx::query_scalar(
+            "UPDATE reports
+                SET passed_to = ?1,
+                    withdraw_owed = CASE WHEN state = 'withdrawn' THEN 1 ELSE withdraw_owed END
+              WHERE id = ?2 RETURNING state",
+        )
+        .bind(domain)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(match state.as_deref() {
+            None => Passed::Gone,
+            Some("withdrawn") => Passed::Withdrawn,
+            Some(_) => Passed::Noted,
+        })
     }
 
     /// The reports account `reporter` made that the server still knows
@@ -1082,9 +1107,40 @@ mod tests {
                 .await
                 .unwrap();
         }
-        db.report_passed(&passed, "example.net").await.unwrap();
-        db.report_passed(&open, "example.net").await.unwrap();
+        for id in [&passed, &open] {
+            assert_eq!(
+                db.report_passed(id, "example.net").await.unwrap(),
+                Passed::Noted
+            );
+        }
         assert!(db.withdrawals_owed(10).await.unwrap().is_empty());
+        // One that was taken back, or deleted, while it was on its way
+        // to the other server: the first is owed from when it arrived.
+        let (raced, deleted) = (id(4), id(5));
+        for id in [&raced, &deleted] {
+            db.add_report(&row(id, Some(kim), &about, &items))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            db.withdraw_report(&raced, kim, 150).await.unwrap(),
+            Withdrawn::Done
+        );
+        assert!(db.withdrawals_owed(10).await.unwrap().is_empty());
+        assert_eq!(
+            db.report_passed(&raced, "example.com").await.unwrap(),
+            Passed::Withdrawn
+        );
+        assert_eq!(
+            db.withdrawals_owed(10).await.unwrap(),
+            [(raced.clone(), "example.com".to_string())]
+        );
+        db.withdrawal_told(&raced).await.unwrap();
+        assert!(db.delete_report(&deleted).await.unwrap());
+        assert_eq!(
+            db.report_passed(&deleted, "example.com").await.unwrap(),
+            Passed::Gone
+        );
         // Only one that was passed on, and only once it is withdrawn.
         for id in [&kept_here, &passed] {
             assert_eq!(

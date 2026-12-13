@@ -87,7 +87,7 @@ impl Federation {
             .await
         {
             Ok(_) => {
-                self.db.report_passed(id, &to).await?;
+                let passed = self.db.report_passed(id, &to).await?;
                 self.db
                     .audit(
                         by,
@@ -98,6 +98,29 @@ impl Federation {
                     )
                     .await?;
                 tracing::info!(peer = %to, "a report was passed on to another server");
+                // Its reporter took it back, or it was deleted, while
+                // it was on its way: the other server's copy goes too.
+                match passed {
+                    crate::db::Passed::Noted => {}
+                    crate::db::Passed::Withdrawn => {
+                        self.send_withdrawals().await;
+                        return Ok(Err(format!(
+                            "Report {id} was taken back by its reporter while it was passed on. {to} is told to withdraw its copy."
+                        )));
+                    }
+                    crate::db::Passed::Gone => {
+                        // Nothing is kept to try again from: once, now.
+                        let body = WithdrawnReport { id: id.to_string() };
+                        let told = self
+                            .post::<_, serde_json::Value>(&to, "/report/withdraw", &body)
+                            .await
+                            .is_ok();
+                        return Ok(Err(format!(
+                            "Report {id} was deleted while it was passed on. {to} {} to withdraw its copy.",
+                            if told { "is told" } else { "could not be told" }
+                        )));
+                    }
+                }
                 Ok(Ok(format!(
                     "Passed report {id} on to {to}, {} the reporter's name and {} their note.",
                     if body.from.is_some() {
