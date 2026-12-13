@@ -628,6 +628,19 @@ impl Federation {
         )
     }
 
+    /// Counts the bytes of a batch of deliveries that `origin`, a hub,
+    /// posts: against the same limit as what it sends on its link, so
+    /// that a hub with no link open is held to it too.
+    pub(crate) fn may_deliver(&self, origin: &str, bytes: usize) -> Result<(), Refused> {
+        let bytes = u32::try_from(bytes).unwrap_or(u32::MAX);
+        self.limited(
+            origin,
+            self.limits
+                .hub_bytes
+                .check(&origin.to_string(), bytes, false),
+        )
+    }
+
     /// Notes a refusal for the operator, who is the one to act on it.
     fn refuse(&self, origin: &str, refused: Refused) -> Refused {
         tracing::info!(

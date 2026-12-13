@@ -125,6 +125,7 @@ What changed in each release of the Heimdall server. Each version starts with Br
 - An account that the staff keep out of public channels can no longer make its invite-only channel public.
 - Deleting an account withdraws its open reports that the staff passed on to another server: that server is told to withdraw its copy. Before, the other server kept the copy.
 - Joining with an invite link writes the membership, the end of a guest pass and listen-only in one step. Before, they were written one after the other, and a server that stopped in between left a guest as a member with no end, or a Listener as a full member.
+- What a server that hosts conversations sends while no link is open counts against `hub_kilobytes_per_second`, as what it sends over the link does.
 - A report that its reporter took back, or that was deleted, while the staff were passing it on to another server is withdrawn on that server too. Before, the other server kept its copy: the withdrawal found no server to tell, and the report was marked as passed on a moment later.
 - An address on another server is compared in one way everywhere: in a restriction, a removal from a channel, a contact link's count of senders and the record of what the staff did. A name with letters outside ASCII, written in another letter case, was taken for another account in some of these.
 - The public list is read a page at a time, 200 channels each, until the 500 that one answer holds are found. Before, every request for the list read every public and listed channel the server has.

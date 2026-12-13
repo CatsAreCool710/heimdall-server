@@ -1093,6 +1093,13 @@ pub(crate) async fn deliver(State(state): State<AppState>, signed: Signed) -> Re
     if deliveries.deliveries.len() > MAX_DELIVERIES {
         return bad_request("too many deliveries at once");
     }
+    // What a hub may send in a second counts here as on its link. A
+    // batch over it is not taken: the hub keeps it and sends it again.
+    if let Some(federation) = &state.federation
+        && let Err(refused) = federation.may_deliver(&signed.origin, signed.body.len())
+    {
+        return refused.into_response();
+    }
     match super::follow::deliveries(&state, &signed.origin, deliveries.deliveries).await {
         Ok(through) => axum::Json(DeliveriesAnswer { through }).into_response(),
         Err(e) => {

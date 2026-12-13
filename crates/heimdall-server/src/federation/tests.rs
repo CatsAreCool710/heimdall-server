@@ -2186,6 +2186,44 @@ async fn a_hub_delivers_no_more_in_a_minute_than_it_may() {
     assert_eq!(net.db.hub_items(&room, ORG).await.unwrap(), 3);
 }
 
+/// What a hub posts counts against `hub_kilobytes_per_second` as what
+/// it sends on its link does: a batch over it is not taken, and the
+/// hub is told when to send it again.
+#[tokio::test]
+async fn a_hub_posts_no_more_bytes_than_it_may() {
+    let (org, net) = two(|_, section| section.limits.hub_kilobytes_per_second = 1).await;
+    let room = RoomKey::random().id();
+    let at = crate::history::now();
+    net.db.opened_hub_room(&room, ORG, at).await.unwrap();
+    let deliver = |id: u64| {
+        let (org, room) = (&org, room.clone());
+        async move {
+            let deliveries = vec![Delivery {
+                id,
+                room,
+                at,
+                item: DeliveryItem::Message {
+                    seq: id,
+                    data: vec![7; 4096],
+                },
+            }];
+            let federation = org.federation().await;
+            federation
+                .post::<_, DeliveriesAnswer>(NET, "/deliver", &Deliveries { deliveries })
+                .await
+        }
+    };
+    // Ten seconds' worth at once is the most: the first batch is
+    // within it, and the second, right behind it, is over.
+    assert_eq!(deliver(1).await.unwrap().through, 1);
+    assert!(
+        matches!(deliver(2).await, Err(SendError::Busy { seconds, .. }) if seconds >= 1),
+        "a batch over the limit was taken"
+    );
+    assert_eq!(net.db.hub_items(&room, ORG).await.unwrap(), 1);
+    assert_eq!(net.db.delivered_through(ORG).await.unwrap(), 1);
+}
+
 #[tokio::test]
 async fn what_waits_too_long_for_a_follower_is_dropped_and_noted() {
     let db = Db::open_in_memory().await.unwrap();

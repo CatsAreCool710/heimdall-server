@@ -586,7 +586,10 @@ the rate of one voice.
 - `hub_kilobytes_per_second` (`1024` to start with, from 1 to 100,000):
   the kilobytes that server may send a second over the link, after a
   burst of ten seconds' worth. Stored messages that do not fit are not
-  taken: that server keeps them and sends them again after a wait. If
+  taken: that server keeps them and sends them again after a wait.
+  Stored messages that it sends while no link is open count against
+  the same number, and a batch that does not fit is refused with
+  status 429. If
   it sends stored messages that do not fit more than 20 times in a
   minute, or a room event that does not fit, your server closes the
   link and opens it again after a minute.
