@@ -2102,23 +2102,6 @@ impl Db {
         Ok(Err(self.vault(user_id).await?))
     }
 
-    /// Leaves a sealed note in an account's inbox. Returns the account's id
-    /// and the item, or `None` if there is no such account in use or its
-    /// inbox is full.
-    pub async fn deliver(
-        &self,
-        name: &str,
-        data: &[u8],
-    ) -> anyhow::Result<Option<(i64, InboxItem)>> {
-        let Some(user_id) = self.inbox_owner(name).await? else {
-            return Ok(None);
-        };
-        Ok(self
-            .deliver_to(user_id, data, None)
-            .await?
-            .map(|item| (user_id, item)))
-    }
-
     /// What another server is told of an account: as
     /// [`Db::directory`], but nothing of an account that is local to
     /// this server, with the same work done as for a name no account
@@ -3956,8 +3939,12 @@ mod tests {
         );
         assert_eq!(db.put_vault(kim.id, 1, b"two").await.unwrap(), Ok(2));
 
-        let (user, item) = db.deliver("kim", b"sealed").await.unwrap().unwrap();
-        assert_eq!(user, kim.id);
+        assert_eq!(db.inbox_owner("kim").await.unwrap(), Some(kim.id));
+        let item = db
+            .deliver_to(kim.id, b"sealed", None)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(db.inbox(kim.id).await.unwrap(), std::slice::from_ref(&item));
         db.ack_inbox(sam.id, item.id).await.unwrap();
         assert_eq!(
@@ -3967,9 +3954,9 @@ mod tests {
         );
         db.ack_inbox(kim.id, item.id).await.unwrap();
         assert!(db.inbox(kim.id).await.unwrap().is_empty());
-        assert!(db.deliver("nobody", b"x").await.unwrap().is_none());
+        assert_eq!(db.inbox_owner("nobody").await.unwrap(), None);
         db.set_disabled("Kim", true).await.unwrap();
-        assert!(db.deliver("kim", b"x").await.unwrap().is_none());
+        assert_eq!(db.inbox_owner("kim").await.unwrap(), None);
         assert_eq!(db.directory("kim").await.unwrap(), None);
     }
 
