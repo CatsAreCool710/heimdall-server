@@ -281,7 +281,7 @@ impl Db {
             let first =
                 sqlx::query("INSERT OR IGNORE INTO ticket_uses (ticket, who) VALUES (?, ?)")
                     .bind(id)
-                    .bind(who.trim().to_lowercase())
+                    .bind(heimdall_proto::account_key(who))
                     .execute(&mut *tx)
                     .await?
                     .rows_affected()
@@ -334,7 +334,7 @@ impl Db {
         let Some(id) = self.find_ticket(&contact_scope(user_id), ticket).await? else {
             return Ok(Err(TicketRefusal::Unknown));
         };
-        let from = from.trim().to_lowercase();
+        let from = heimdall_proto::account_key(from);
         let mut tx = self.pool.begin().await?;
         // Noted first, in the same transaction as the use: of two
         // devices that ask at once about one sender, one counts it.

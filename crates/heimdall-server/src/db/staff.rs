@@ -210,7 +210,7 @@ impl Db {
                 AND NOT EXISTS (SELECT 1 FROM channel_removals x
                                  WHERE x.room = m.room AND x.user_id = m.user_id)
                 AND NOT EXISTS (SELECT 1 FROM channel_removals_remote x
-                                 WHERE x.room = m.room AND x.address = lower(r.address))",
+                                 WHERE x.room = m.room AND x.address = r.address)",
         )
         .bind(room)
         .bind(user_id)
@@ -259,7 +259,7 @@ impl Db {
             "INSERT OR IGNORE INTO channel_removals_remote (room, address) VALUES (?, ?)",
         )
         .bind(room)
-        .bind(address.to_lowercase())
+        .bind(heimdall_proto::account_key(address))
         .execute(&self.pool)
         .await?;
         Ok(done.rows_affected() > 0)
@@ -271,7 +271,7 @@ impl Db {
         let done =
             sqlx::query("DELETE FROM channel_removals_remote WHERE room = ? AND address = ?")
                 .bind(room)
-                .bind(address.to_lowercase())
+                .bind(heimdall_proto::account_key(address))
                 .execute(&self.pool)
                 .await?;
         Ok(done.rows_affected() > 0)
@@ -284,7 +284,7 @@ impl Db {
             "SELECT EXISTS (SELECT 1 FROM channel_removals_remote WHERE room = ? AND address = ?)",
         )
         .bind(room)
-        .bind(address.to_lowercase())
+        .bind(heimdall_proto::account_key(address))
         .fetch_one(&self.pool)
         .await?)
     }

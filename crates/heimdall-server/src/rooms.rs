@@ -139,7 +139,7 @@ fn restricted(conn: &RoomConn, local: &[i64], remote: &[String]) -> bool {
     if conn.user_id > 0 {
         local.contains(&conn.user_id)
     } else {
-        remote.contains(&conn.account.to_lowercase())
+        remote.contains(&heimdall_proto::account_key(&conn.account))
     }
 }
 
@@ -1014,9 +1014,9 @@ impl Rooms {
             .values()
             .copied()
             .filter(|c| {
-                self.conns
-                    .get(c)
-                    .is_some_and(|c| c.user_id < 0 && c.account.eq_ignore_ascii_case(address))
+                self.conns.get(c).is_some_and(|c| {
+                    c.user_id < 0 && heimdall_proto::same_address(&c.account, address)
+                })
             })
             .collect();
         for conn in out {

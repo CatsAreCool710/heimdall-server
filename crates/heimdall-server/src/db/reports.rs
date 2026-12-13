@@ -348,7 +348,7 @@ impl Db {
         // same item, with or without its recording.
         let same = |a: &ReportedItem, b: &ReportedItem| {
             a.at == b.at
-                && a.from.eq_ignore_ascii_case(&b.from)
+                && heimdall_proto::same_address(&a.from, &b.from)
                 && match (&a.kind, &b.kind) {
                     (ReportedKind::Text { text: a }, ReportedKind::Text { text: b })
                     | (ReportedKind::Welcome { text: a }, ReportedKind::Welcome { text: b }) => {

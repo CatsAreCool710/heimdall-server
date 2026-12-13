@@ -147,7 +147,7 @@ impl Db {
         address: &str,
         restricted: bool,
     ) -> anyhow::Result<bool> {
-        let address = address.to_lowercase();
+        let address = heimdall_proto::account_key(address);
         let done = if restricted {
             sqlx::query("INSERT OR IGNORE INTO restricted_remote (address, at) VALUES (?, ?)")
                 .bind(&address)
@@ -168,7 +168,7 @@ impl Db {
     pub async fn is_restricted_remote(&self, address: &str) -> anyhow::Result<bool> {
         Ok(
             sqlx::query_scalar::<_, i64>("SELECT 1 FROM restricted_remote WHERE address = ?")
-                .bind(address.to_lowercase())
+                .bind(heimdall_proto::account_key(address))
                 .fetch_optional(&self.pool)
                 .await?
                 .is_some(),
@@ -253,7 +253,7 @@ impl Db {
         most: u32,
     ) -> anyhow::Result<Vec<super::AuditEntry>> {
         let mut all = self.audit_list(0).await?;
-        all.retain(|e| e.about.eq_ignore_ascii_case(about));
+        all.retain(|e| heimdall_proto::same_address(&e.about, about));
         all.reverse();
         all.truncate(most as usize);
         Ok(all)

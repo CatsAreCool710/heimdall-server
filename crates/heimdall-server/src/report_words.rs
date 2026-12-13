@@ -193,7 +193,7 @@ pub fn reporters(reports: &[&KeptReport]) -> usize {
         seen.insert(match &r.forwarded_by {
             Some(by) => format!("{by} {}", r.at.div_euclid(86_400)),
             None if r.from.is_empty() => format!("deleted {}", r.id),
-            None => r.from.to_lowercase(),
+            None => heimdall_proto::account_key(&r.from),
         });
     }
     seen.len()

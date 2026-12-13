@@ -329,7 +329,7 @@ async fn whom(db: &Db, by: By<'_>, name: &str) -> anyhow::Result<Result<Whom, St
         Some(_) if !crate::reports::full_address(name) => Ok(Err(format!(
             "{name} is not an address. Write it as name@server."
         ))),
-        Some(_) => Ok(Ok(Whom::Remote(name.to_lowercase()))),
+        Some(_) => Ok(Ok(Whom::Remote(heimdall_proto::account_key(name)))),
         None => Ok(db
             .find_user(local)
             .await?
