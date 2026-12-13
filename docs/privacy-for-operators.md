@@ -50,7 +50,8 @@ intends, not as a guarantee.
   has left and how many accounts joined with it. Not the link, the
   channel's key or the ticket. When an account joins with a link, the
   server sees the ticket once, and learns that this account joined that
-  room with that link. A link that ended is forgotten 30 days later.
+  room with that link. A link that ended is forgotten 30 days later,
+  or sooner when the channel has more than 200 that ended.
 - **Guest passes**: for a join ticket that is a guest pass, how long it
   makes its holder a member, and the addresses of the accounts that
   joined with it, until the ticket is forgotten. For each guest of an
@@ -81,7 +82,8 @@ intends, not as a guarantee.
   request whatever requests the account takes otherwise. The ticket
   travels inside the sealed request, so the server sees it once, when
   the account's app asks whether it holds, with the sender's address.
-  A link that ended is forgotten 30 days later, with those addresses.
+  A link that ended is forgotten 30 days later, with those addresses,
+  or sooner when the account has more than 200 that ended.
 - **Who created each channel**, for the Owners' limit on channels per
   account, and **which accounts opened each channel in the last 30
   days**, with the last time only, for the limit on members per channel

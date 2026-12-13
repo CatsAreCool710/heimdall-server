@@ -32,6 +32,10 @@ mod throttle;
 pub mod waiting;
 pub mod web_api;
 
+/// Said to an account that makes invite links or contact links faster
+/// than it may.
+pub(crate) const TOO_MANY_LINKS: &str = "You are making links too fast. Wait a few minutes.";
+
 pub use auth::{CodeError, LoginStep, TotpSetup};
 pub use web_api::WebPages;
 
@@ -1420,7 +1424,10 @@ async fn handle_inner(
                     else {
                         return Ok(send(error("That contact link cannot be made.")));
                     };
-                    let by = format!("{}@{}", name.to_lowercase(), state.config.domain);
+                    if !state.throttle.ticket(user_id) {
+                        return Ok(send(error(TOO_MANY_LINKS)));
+                    }
+                    let by = heimdall_proto::address_key(name, &state.config.domain);
                     let made = db
                         .create_ticket(&scope, &hash, &by, label.as_deref(), expires_at, uses)
                         .await?;

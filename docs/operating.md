@@ -769,6 +769,12 @@ opens it again without a link. So does an account on the channel's
 staff. Anyone else needs a link that has not ended, has a use left and
 has not been revoked. A channel has at most 100 open links.
 
+An account makes at most 20 links at once, and 60 an hour after that,
+invite links and contact links counted together. Past that the app
+says "You are making links too fast. Wait a few minutes." Of the links
+that ended, the server keeps the newest 200 for each channel and
+forgets the older ones at once.
+
 The channel's own Admins and Owners manage its links from their apps.
 Any member can make a link unless the channel's Admins keep that to the
 channel's staff. You can list and revoke links from the command line:
@@ -911,7 +917,8 @@ A person can share a contact link, which lets whoever holds it send
 them a contact request even when they take requests from nobody new.
 Their app makes the link's ticket, and your server keeps only its hash,
 in the same table as the join tickets, with when it ends and how many
-uses it has left. An account has at most 100 open contact links. Your
+uses it has left. An account has at most 100 open contact links, and
+the server keeps the newest 200 of an account's links that ended. Your
 server keeps the address of each sender a link let through, so that it
 counts one use for each sender. It takes only a whole address, at most
 320 bytes long. A link that ended lets nobody through, the senders it

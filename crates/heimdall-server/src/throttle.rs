@@ -66,6 +66,12 @@ const HISTORY_BURST: u32 = 600;
 const EDITS_PER_MINUTE: u32 = 60;
 const EDIT_BURST: u32 = 300;
 
+/// Invite links and contact links one account may make per hour, after
+/// a burst: more than anyone shares by hand, and too few to fill the
+/// server with links that end at once.
+const TICKETS_PER_HOUR: u32 = 60;
+const TICKET_BURST: u32 = 20;
+
 /// Kibibytes of text and voice one account may have stored per hour, after
 /// a burst. Past it, what it sends is still relayed live, but not kept.
 const STORED_KIB_PER_HOUR: u32 = 64 * 1024;
@@ -115,6 +121,7 @@ pub(crate) struct Throttle {
     channel_nudges: DefaultKeyedRateLimiter<String>,
     history: DefaultKeyedRateLimiter<i64>,
     edits: DefaultKeyedRateLimiter<i64>,
+    tickets: DefaultKeyedRateLimiter<i64>,
     stored: DefaultKeyedRateLimiter<i64>,
     /// Reports to the server's admins, per account: an hour, a day,
     /// and for an account made in the last day.
@@ -174,6 +181,9 @@ impl Throttle {
             ),
             edits: RateLimiter::keyed(
                 Quota::per_minute(nz(EDITS_PER_MINUTE)).allow_burst(nz(EDIT_BURST)),
+            ),
+            tickets: RateLimiter::keyed(
+                Quota::per_hour(nz(TICKETS_PER_HOUR)).allow_burst(nz(TICKET_BURST)),
             ),
             stored: RateLimiter::keyed(
                 Quota::per_hour(nz(STORED_KIB_PER_HOUR)).allow_burst(nz(STORED_KIB_BURST)),
@@ -250,6 +260,13 @@ impl Throttle {
     /// conversation's history setting now.
     pub(crate) fn edit(&self, user_id: i64) -> bool {
         self.edits.check_key(&user_id).is_ok()
+    }
+
+    /// Whether account `user_id` may make another invite link or
+    /// contact link now. An account of another server is counted by
+    /// the number this server gave it.
+    pub(crate) fn ticket(&self, user_id: i64) -> bool {
+        self.tickets.check_key(&user_id).is_ok()
     }
 
     /// Whether account `user_id` may send another report now. An
@@ -359,6 +376,7 @@ impl Throttle {
         self.channel_nudges.retain_recent();
         self.history.retain_recent();
         self.edits.retain_recent();
+        self.tickets.retain_recent();
         self.stored.retain_recent();
         self.reports.retain_recent();
         self.reports_a_day.retain_recent();
@@ -390,6 +408,18 @@ mod tests {
         let frames = (0..FRAME_BURST * 3).filter(|_| t.frame(1)).count();
         assert_eq!(frames as u32, FRAME_BURST);
         assert!(t.frame(2));
+    }
+
+    #[test]
+    fn links_are_limited_per_account() {
+        let t = Throttle::default();
+        for _ in 0..TICKET_BURST {
+            assert!(t.ticket(1));
+        }
+        assert!(!t.ticket(1));
+        // Another account, and one of another server, have their own.
+        assert!(t.ticket(2));
+        assert!(t.ticket(-1));
     }
 
     #[test]

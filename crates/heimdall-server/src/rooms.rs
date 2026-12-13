@@ -2904,6 +2904,7 @@ async fn handle_inner(
             let Some(rules) = ticket_rules(state, conn, &room).await? else {
                 return Ok(send(err(TICKETS_NOT_HERE)));
             };
+            if !state.throttle.ticket(user_id) {
             let terms = heimdall_proto::TicketTerms {
                 label,
                 expires_in,

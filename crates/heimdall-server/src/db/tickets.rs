@@ -16,6 +16,12 @@ use super::Db;
 /// is told how it ended.
 const ENDED_TICKET_DAYS: i64 = 30;
 
+/// The most ended tickets kept for one room, account or server: the
+/// oldest go first. Twice the open ones a room may have, so that the
+/// links of a busy channel that ended lately still say how they ended,
+/// and nobody fills the table by making links that end at once.
+const MOST_ENDED_TICKETS: u32 = 2 * MOST_JOIN_TICKETS;
+
 /// What makes a ticket one that still lets someone in, at time `?now`.
 const OPEN: &str =
     "(expires_at IS NULL OR expires_at > ?now) AND (uses_left IS NULL OR uses_left > 0)";
@@ -153,6 +159,28 @@ impl Db {
         .execute(&mut *tx)
         .await?
         .last_insert_rowid();
+        // Of those that ended, only the newest are kept.
+        let dropped = sqlx::query(&open_at(
+            "DELETE FROM join_tickets
+              WHERE room = ?1 AND NOT ({open})
+                AND id NOT IN (SELECT id FROM join_tickets
+                                WHERE room = ?1 AND NOT ({open})
+                                ORDER BY id DESC LIMIT ?3)",
+            "?2",
+        ))
+        .bind(room)
+        .bind(now)
+        .bind(MOST_ENDED_TICKETS)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if dropped > 0 {
+            sqlx::query(
+                "DELETE FROM ticket_uses WHERE ticket NOT IN (SELECT id FROM join_tickets)",
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
         Ok(u64::try_from(id).ok())
     }
@@ -752,6 +780,64 @@ mod tests {
         }
         let listed = db.tickets("r", None).await.unwrap();
         assert_eq!((listed[0].uses_left, listed[0].used), (None, 5));
+    }
+
+    #[tokio::test]
+    async fn only_the_newest_ended_tickets_are_kept() {
+        let db = db().await;
+        let rows = |db: &Db, room: &'static str| {
+            let db = db.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM join_tickets WHERE room = ?")
+                    .bind(room)
+                    .fetch_one(&db.pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        // Another room's ended ticket, and an open one of this room.
+        let before = crate::history::now() - 10;
+        for (room, ends) in [("other", Some(before)), ("r", None)] {
+            db.create_ticket(
+                room,
+                &JoinTicket::random().hash(),
+                "kim@example.org",
+                None,
+                ends,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        }
+        // Tickets that ended as they were made, more than are kept: the
+        // open ones never reach their limit, so each is taken.
+        let mut first = None;
+        for _ in 0..MOST_ENDED_TICKETS + 5 {
+            let id = db
+                .create_ticket(
+                    "r",
+                    &JoinTicket::random().hash(),
+                    "kim@example.org",
+                    None,
+                    Some(before),
+                    None,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            first.get_or_insert(id);
+        }
+        assert_eq!(rows(&db, "r").await, i64::from(MOST_ENDED_TICKETS) + 1);
+        assert_eq!(rows(&db, "other").await, 1);
+        // The open one is among them, and the oldest ended one is not.
+        assert_eq!(db.tickets("r", None).await.unwrap().len(), 1);
+        let oldest: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM join_tickets WHERE id = ?")
+            .bind(first.unwrap() as i64)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(oldest, 0);
     }
 
     #[tokio::test]
