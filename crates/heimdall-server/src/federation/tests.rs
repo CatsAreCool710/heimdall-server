@@ -3627,6 +3627,8 @@ async fn a_report_passed_on_names_items_by_the_numbers_of_the_server_it_goes_to(
         .await
         .unwrap();
     assert!(passed.is_ok(), "{passed:?}");
+    // ORG answers before it keeps the report.
+    reports_worked(&net, &org).await;
     // ORG's staff read ORG's own number for the item, and none for the
     // one NET could not name: never NET's number, which names another
     // item at ORG, or none.
