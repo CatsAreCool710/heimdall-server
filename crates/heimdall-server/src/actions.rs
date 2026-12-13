@@ -279,6 +279,9 @@ pub async fn set_private_channels(
         Ok(account) => account,
         Err(problem) => return Ok(Err(problem)),
     };
+    if let Err(problem) = by.may(&account, "set the number of invite-only channels of") {
+        return Ok(Err(problem));
+    }
     if most.is_some_and(|most| most > heimdall_proto::MOST_CHANNEL_LIMIT) {
         return Ok(Err(format!(
             "An account can have at most {} invite-only channels, or 0 for no limit.",

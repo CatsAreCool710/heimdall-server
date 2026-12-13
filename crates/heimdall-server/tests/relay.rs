@@ -8893,6 +8893,17 @@ async fn invite_only_channels_come_from_each_accounts_pool() {
         "sam@example.net is on another server.",
     )
     .await;
+    // As with every other action on an account, nobody sets it for
+    // themself or for one of the staff at their own level or above.
+    admin_says_no(
+        &mut kim.ws,
+        AdminRequest::SetPrivateChannels {
+            name: "Kim".into(),
+            most: Some(9),
+        },
+        "You cannot set the number of invite-only channels of your own account.",
+    )
+    .await;
     let record = server.db.audit_about("Sam@example.org", 10).await.unwrap();
     let steps: Vec<_> = record
         .iter()
