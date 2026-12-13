@@ -453,11 +453,6 @@ impl Federation {
         }))
     }
 
-    /// This server's domain.
-    pub fn domain(&self) -> &str {
-        &self.domain
-    }
-
     /// The `federation` object of this server's discovery document.
     pub fn info(&self) -> FederationInfo {
         let keys = self.keys.read();
