@@ -35,24 +35,38 @@ impl Db {
         Ok(())
     }
 
-    /// Keeps what the device of member `user_id` of `room` signed to
-    /// join with a ticket, and the ticket as its maker signed it.
-    pub async fn set_join(
+    /// Makes account `user_id` a member of `room` that joined with a
+    /// ticket, in one statement: with what its device signed to join
+    /// and the ticket as its maker signed it, as a guest until
+    /// `guest_until` if the ticket is a guest pass, and as a Listener
+    /// if the ticket is listen-only. Nothing between can so leave a
+    /// member without the end of its pass or without listen-only.
+    pub async fn join_with_ticket(
         &self,
         room: &str,
         user_id: i64,
         accept: &JoinAccept,
         ticket: Option<&TicketRecord>,
+        guest_until: Option<i64>,
+        listener: bool,
     ) -> anyhow::Result<()> {
         let ticket = ticket.map(serde_json::to_string).transpose()?;
         sqlx::query(
-            "UPDATE channel_members SET join_accept = ?, join_ticket = ?
-              WHERE room = ? AND user_id = ?",
+            "INSERT INTO channel_members
+                 (room, user_id, last_open, join_accept, join_ticket, guest_until, listener)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (room, user_id) DO UPDATE
+                SET last_open = ?3, join_accept = ?4, join_ticket = ?5,
+                    guest_until = COALESCE(?6, guest_until),
+                    listener = MAX(listener, ?7)",
         )
-        .bind(serde_json::to_string(accept)?)
-        .bind(ticket)
         .bind(room)
         .bind(user_id)
+        .bind(crate::history::now())
+        .bind(serde_json::to_string(accept)?)
+        .bind(ticket)
+        .bind(guest_until)
+        .bind(listener)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -306,6 +320,57 @@ mod tests {
 
     async fn db() -> Db {
         Db::open_in_memory().await.unwrap()
+    }
+
+    /// A join with a ticket writes the membership, what the device
+    /// signed, the end of a guest pass and listen-only at once. A
+    /// later join with a ticket that is neither takes neither away.
+    #[tokio::test]
+    async fn a_ticket_join_is_written_at_once() {
+        let db = db().await;
+        let sam = db.create_user("Sam", "sam password").await.unwrap().id;
+        let accept = JoinAccept {
+            address: "sam@example.org".into(),
+            ticket: vec![1; 32],
+            seconds: 3600,
+            listener: true,
+            at: 1_000,
+            signature: vec![2; 64],
+        };
+        assert!(!db.is_member("r", sam).await.unwrap());
+        db.join_with_ticket("r", sam, &accept, None, Some(4_600), true)
+            .await
+            .unwrap();
+        assert!(db.is_member("r", sam).await.unwrap());
+        assert_eq!(db.join_of("r", sam).await.unwrap(), Some((accept, None)));
+        let guests = db.guests(Some("r"), None, "example.org").await.unwrap();
+        assert_eq!(guests.len(), 1);
+        assert_eq!((guests[0].user_id, guests[0].until), (sam, 4_600));
+        let listeners = db.ticket_listeners("r", "example.org").await.unwrap();
+        assert_eq!(listeners.len(), 1);
+        assert_eq!(listeners[0].0, sam);
+        // Again with a plain ticket: the new signature is kept, and the
+        // pass and listen-only stand until the staff lift them.
+        let plain = JoinAccept {
+            address: "sam@example.org".into(),
+            ticket: vec![3; 32],
+            seconds: 0,
+            listener: false,
+            at: 2_000,
+            signature: vec![4; 64],
+        };
+        db.join_with_ticket("r", sam, &plain, None, None, false)
+            .await
+            .unwrap();
+        assert_eq!(db.join_of("r", sam).await.unwrap(), Some((plain, None)));
+        assert_eq!(
+            db.guests(Some("r"), None, "example.org").await.unwrap()[0].until,
+            4_600
+        );
+        assert_eq!(
+            db.ticket_listeners("r", "example.org").await.unwrap().len(),
+            1
+        );
     }
 
     #[tokio::test]

@@ -2804,24 +2804,33 @@ async fn handle_inner(
                             }
                         };
                         // A member from here on, whatever becomes of
-                        // this connection: the use is taken.
-                        db.note_member(&room, user_id).await?;
-                        // What the account signed, and the ticket as
-                        // its maker signed it, stay with the
-                        // membership: the account's devices show the
-                        // members' devices both.
-                        if let Some(accept) = &accept {
-                            db.set_join(&room, user_id, accept, record.as_ref()).await?;
-                        }
-                        if let Some(seconds) = pass.guest {
-                            db.set_guest(&room, user_id, history::now() + i64::from(seconds))
+                        // this connection: the use is taken. What the
+                        // account signed, and the ticket as its maker
+                        // signed it, stay with the membership: the
+                        // account's devices show the members' devices
+                        // both. The end of a guest pass and
+                        // listen-only are written with the membership
+                        // itself, so that the one is never there
+                        // without the other.
+                        let guest_until = pass
+                            .guest
+                            .map(|seconds| history::now() + i64::from(seconds));
+                        match &accept {
+                            Some(accept) => {
+                                db.join_with_ticket(
+                                    &room,
+                                    user_id,
+                                    accept,
+                                    record.as_ref(),
+                                    guest_until,
+                                    pass.listener,
+                                )
                                 .await?;
-                            new_pass = true;
+                            }
+                            // No ticket is taken without one.
+                            None => anyhow::bail!("a ticket was taken with nothing signed"),
                         }
-                        if pass.listener {
-                            db.set_listener(&room, user_id, true).await?;
-                            new_pass = true;
-                        }
+                        new_pass = guest_until.is_some() || pass.listener;
                     }
                 }
             }
