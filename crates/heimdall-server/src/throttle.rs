@@ -101,12 +101,6 @@ const NAME_GUESS_EVERY: Duration = Duration::from_secs(30);
 const KNOWN_FOR: Duration = Duration::from_secs(30 * 86_400);
 const KNOWN_PER_NAME: usize = 8;
 
-/// A limit for one talk turn's audio that comes over a link from
-/// another server: what one talking device may send.
-pub(crate) fn frame_limit() -> governor::DefaultDirectRateLimiter {
-    RateLimiter::direct(Quota::per_second(nz(FRAMES_PER_SECOND)).allow_burst(nz(FRAME_BURST)))
-}
-
 /// What one talk may send: so many bytes of sound, in so many packets.
 pub(crate) struct TalkLimit {
     bytes: governor::DefaultDirectRateLimiter,

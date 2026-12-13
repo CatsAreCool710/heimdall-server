@@ -24,6 +24,7 @@ use heimdall_proto::federation::{
     Delivery, DeliveryItem, FOLLOWER_SECONDS, LinkFrame, MAX_DELIVERIES, Wake, federation_domain,
     link_audio_up,
 };
+use heimdall_proto::moderation::{PacketLength, VoiceQuality};
 use heimdall_proto::{
     AudioDown, AudioUp, LookupProblem, MAX_FRAME, MAX_HISTORY_BATCH, MAX_MESSAGE, MAX_NOTE,
     MAX_STORED_TURN, REMOTE_PROOF_SECONDS, RoomEvent, RoomRequest, room_id, valid_room,
@@ -60,6 +61,10 @@ const ENDED_KEPT: Duration = Duration::from_secs(3);
 /// How many turns a hub may have going beyond one for each room this
 /// server's devices have open there.
 const SPARE_STREAMS: usize = 16;
+
+/// What a talk may send in a room whose hub has not said what it
+/// allows: the most there is.
+const ANY_VOICE: (VoiceQuality, PacketLength) = (VoiceQuality::High, PacketLength::Short);
 
 /// The least time between two pushes about talk in one room another
 /// server hosts.
@@ -99,6 +104,10 @@ struct Following {
     /// is filed under here. A hub's grant counts only for a connection
     /// that asked it, once.
     asked: HashMap<RoomConnId, (Arc<str>, String)>,
+    /// What each open room's hub allows a talk there: the highest
+    /// voice quality and the shortest voice packets, as its `opened`
+    /// and `limits` said. By the name the room is filed under here.
+    limits: HashMap<String, (VoiceQuality, PacketLength)>,
     /// The push watch each connection listens with, by the name the
     /// room is filed under here: not pushed to while it has the room
     /// open.
@@ -116,6 +125,10 @@ struct Talking {
     key: String,
     /// This server's number for the turn's stream.
     stream: u32,
+    /// How much sound the talk may send: what the hub allows in the
+    /// room. The hub holds what it passes on to this; this server
+    /// holds what it gives its own devices to it.
+    limit: Option<Arc<crate::throttle::TalkLimit>>,
 }
 
 /// A talk turn going on in a room another server hosts.
@@ -126,8 +139,8 @@ struct Stream {
     key: String,
     /// When the hub said it ended.
     ended: Option<Instant>,
-    /// What one talking device may send, and no more.
-    limit: governor::DefaultDirectRateLimiter,
+    /// What one talking device may send there, and no more.
+    limit: crate::throttle::TalkLimit,
 }
 
 /// This server's link to one hub.
@@ -190,6 +203,7 @@ impl Following {
             if conns.is_empty() {
                 self.rooms.remove(&key);
                 self.public.remove(&key);
+                self.limits.remove(&key);
             }
         }
         if self.talking.get(&conn).is_some_and(|t| t.key == key) {
@@ -235,13 +249,14 @@ impl Following {
             return None;
         }
         let own = state.rooms.lock().new_stream();
+        let (highest, shortest) = self.limits.get(&key).copied().unwrap_or(ANY_VOICE);
         link.streams.insert(
             theirs,
             Stream {
                 own,
                 key,
                 ended: None,
-                limit: crate::throttle::frame_limit(),
+                limit: crate::throttle::talk_limit(highest, shortest),
             },
         );
         Some(own)
@@ -888,6 +903,7 @@ impl Federation {
                     conns.remove(&conn);
                     if conns.is_empty() {
                         following.rooms.remove(&key);
+                        following.limits.remove(&key);
                     }
                 }
             }
@@ -977,6 +993,15 @@ impl Federation {
         let Ok(up) = AudioUp::decode(bytes) else {
             return true;
         };
+        // More than the hub allows in the room: dropped here, before
+        // this server's own devices get it. The hub drops it too.
+        if talk
+            .limit
+            .as_ref()
+            .is_some_and(|limit| !limit.fits(up.payload.len()))
+        {
+            return true;
+        }
         if let Some(link) = following.links.get(&talk.hub) {
             link.voice.send(link_audio_up(conn, bytes).into());
         }
@@ -1010,7 +1035,7 @@ impl Federation {
         else {
             return;
         };
-        if stream.ended.is_some() || stream.limit.check().is_err() {
+        if stream.ended.is_some() || !stream.limit.fits(down.payload.len()) {
             return;
         }
         let frame = AudioDown {
@@ -1508,6 +1533,7 @@ async fn pass_event(
                         .or_default()
                         .insert(room.clone(), hub.clone());
                     following.rooms.entry(key.clone()).or_default().insert(conn);
+                    following.limits.insert(key.clone(), (quality, packet_ms));
                     rooms.send(
                         conn,
                         &RoomEvent::Opened {
@@ -1655,6 +1681,17 @@ async fn pass_event(
                         };
                         *stream = own;
                     }
+                    RoomEvent::Limits {
+                        room,
+                        quality,
+                        packet_ms,
+                        ..
+                    } => {
+                        let key = hub_key(room, hub);
+                        if let Some(limits) = following.limits.get_mut(&key) {
+                            *limits = (*quality, *packet_ms);
+                        }
+                    }
                     RoomEvent::TalkEnded { stream, .. } => {
                         // Kept a while: the one who talked may be told
                         // after the others.
@@ -1716,12 +1753,16 @@ async fn pass_event(
                             continue;
                         }
                         following.asked.remove(&conn);
+                        let (highest, shortest) =
+                            following.limits.get(key).copied().unwrap_or(ANY_VOICE);
+                        let limit = state.rooms.lock().talk_limit(conn, highest, shortest);
                         following.talking.insert(
                             conn,
                             Talking {
                                 hub: hub.clone(),
                                 key: key.clone(),
                                 stream: *stream,
+                                limit,
                             },
                         );
                     }

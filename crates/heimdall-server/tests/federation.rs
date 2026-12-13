@@ -1488,6 +1488,92 @@ async fn three_in_a_room(all: &[Server], key: &RoomKey) -> ([Person; 4], [u32; 4
     )
 }
 
+/// A room's server sets how much a talk there may send, and it holds
+/// what it passes on to that. A talker's own server gives its other
+/// devices in the room the sound straight away, without waiting for
+/// the room's server, so it holds its own people to the same limit.
+#[tokio::test]
+async fn a_server_holds_its_own_people_to_what_a_rooms_server_allows() {
+    use heimdall_proto::moderation::{PacketLength, VoiceQuality};
+    use heimdall_proto::{AdminRequest, SettingsChange};
+    let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
+    let key = RoomKey::random();
+    let ([mut kim, mut sam, mut tablet, mut ana], _) = three_in_a_room(&all, &key).await;
+
+    // The Owner of the room's server allows very low quality and no
+    // more. Every device in the room is told, on each server.
+    all[0].db.set_owner("Kim", true).await.unwrap();
+    kim.send(ClientMessage::Admin(AdminRequest::SetSettings {
+        change: SettingsChange {
+            voice_quality: Some(VoiceQuality::VeryLow),
+            ..Default::default()
+        },
+    }))
+    .await;
+    for person in [&mut kim, &mut sam, &mut tablet, &mut ana] {
+        let limits = person
+            .find(|e| match e {
+                RoomEvent::Limits {
+                    quality, packet_ms, ..
+                } => Some((quality, packet_ms)),
+                _ => None,
+            })
+            .await;
+        assert_eq!(limits, (VoiceQuality::VeryLow, PacketLength::Short));
+    }
+
+    // Sam, on the second server, sends two seconds of high quality at
+    // once: 100 packets of 164 bytes. Very low may send 26 of them.
+    let most = VoiceQuality::VeryLow.most_bytes_a_second(PacketLength::Short) as usize * 2 / 164;
+    assert_eq!(most, 26);
+    let sound = async |person: &mut Person| {
+        for seq in 0..100 {
+            let frame = AudioUp {
+                seq,
+                payload: vec![7; 164],
+            };
+            person
+                .ws
+                .send(Message::Binary(frame.encode().into()))
+                .await
+                .unwrap();
+        }
+    };
+    let heard = async |person: &mut Person| {
+        while person.pull(Duration::from_millis(400)).await {}
+        person.room.clear();
+        person.audio.drain(..).count()
+    };
+    sam.talk(&key, b"sam's note", b"sam's token").await;
+    sound(&mut sam).await;
+    let mut at_kim = heard(&mut kim).await;
+    assert!((most..=most + 4).contains(&at_kim), "{at_kim}");
+    // He lets go and talks again at once, and then from his other
+    // device: the limit is his account's, not the talk's, so the three
+    // talks together get little more through than one may. (What a
+    // second lets through besides is 13 packets.)
+    sam.ask(RoomRequest::TalkEnd).await;
+    sam.talk(&key, b"sam's note", b"sam's token").await;
+    sound(&mut sam).await;
+    sam.ask(RoomRequest::TalkEnd).await;
+    // The room's server has let both talks end before the next asks.
+    kim.ended().await;
+    kim.ended().await;
+    tablet.talk(&key, b"sam's note", b"sam's token").await;
+    sound(&mut tablet).await;
+    // The people of the other servers hear what the room's server
+    // passed on. His other device hears his first two talks straight
+    // from his own server, which holds them to the same.
+    at_kim += heard(&mut kim).await;
+    assert!((most..=most + 20).contains(&at_kim), "{at_kim}");
+    for person in [&mut ana, &mut tablet] {
+        let heard = heard(person).await;
+        assert!((most..=most + 20).contains(&heard), "{heard}");
+    }
+    let heard = heard(&mut sam).await;
+    assert!(heard <= 20, "{heard}");
+}
+
 #[tokio::test]
 async fn people_on_three_servers_talk_in_one_room() {
     let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
