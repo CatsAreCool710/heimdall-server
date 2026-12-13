@@ -493,7 +493,10 @@ turn it on: it says what other servers learn, and what to add to nginx.
   server's domain to the address it runs at, such as
   `{ "example.net.heimdall.test" = "http://127.0.0.1:7474" }`. Only
   domains under `.test` or `.localhost` are taken. Only they are reached
-  over plain HTTP or on a local address.
+  over plain HTTP or on a local address. The setting works in every
+  build, so that two test servers can be tried with the program as it
+  ships. While it is set, the server writes a warning to its log each
+  time it starts.
 
 A domain in `allow`, `block` and the block file is a name such as
 `example.net`. It is not an IP address, and it has no port. A server

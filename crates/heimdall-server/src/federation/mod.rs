@@ -415,6 +415,18 @@ impl Federation {
             names.insert(0, authority);
         }
         let (report_jobs, report_jobs_out) = tokio::sync::mpsc::channel(reports::JOBS_WAITING);
+        // Kept in release builds on purpose: two test servers on one
+        // machine, or on a private network, are tried with the
+        // program as it ships. Only names under `.test` and
+        // `.localhost` are taken, which no real server has, and only
+        // the operator's own configuration sets it. It is said loudly
+        // so that it is not left in by mistake.
+        if !section.test_peers.is_empty() {
+            tracing::warn!(
+                servers = section.test_peers.len(),
+                "federation.test_peers is set: these test servers are reached at the addresses given, over plain HTTP where an address says so. This is for tests only"
+            );
+        }
         Ok(Arc::new(Federation {
             report_jobs,
             report_jobs_out: Mutex::new(Some(report_jobs_out)),
