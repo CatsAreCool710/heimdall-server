@@ -1574,7 +1574,8 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
             println!("{}", plain(&done));
         }
         ChannelCommand::List { rooms: false } => {
-            let listed = db.public_list().await?;
+            // The operator is shown the whole list.
+            let listed = db.public_list(0, u32::MAX).await?;
             let private = db.count_private_channels().await?;
             if listed.is_empty() && private == 0 {
                 println!("No channels yet.");

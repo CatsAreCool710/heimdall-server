@@ -174,8 +174,9 @@ impl Db {
     }
 
     /// The public list: every public channel and every listed
-    /// invite-only channel that is not suspended, by name.
-    pub async fn public_list(&self) -> anyhow::Result<Vec<Listed>> {
+    /// invite-only channel that is not suspended, by name. A page of
+    /// it: at most `most` channels, after the first `after`.
+    pub async fn public_list(&self, after: u32, most: u32) -> anyhow::Result<Vec<Listed>> {
         let rows = sqlx::query(
             "SELECT room_id AS room, name, NULL AS description, 0 AS invite_only, state, local
                FROM channels WHERE name IS NOT NULL AND suspended_at = 0
@@ -183,8 +184,11 @@ impl Db {
              SELECT l.room, l.name, l.description, 1, c.state, c.local
                FROM channel_listings l JOIN channels c ON c.room_id = l.room
               WHERE c.suspended_at = 0
-             ORDER BY 2 COLLATE NOCASE, 2",
+             ORDER BY 2 COLLATE NOCASE, 2, 1
+             LIMIT ?2 OFFSET ?1",
         )
+        .bind(after)
+        .bind(most)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows
@@ -442,15 +446,26 @@ mod tests {
             Err(crate::db::BLOCKED_NAME.into())
         );
 
-        let list = db.public_list().await.unwrap();
+        let list = db.public_list(0, 1000).await.unwrap();
         let names: Vec<(&str, bool)> = list
             .iter()
             .map(|l| (l.name.as_str(), l.invite_only))
             .collect();
         assert_eq!(names, [("General chat", true), ("Lobby", false)]);
+        // The list is read a page at a time, in the same order.
+        let page = |after| {
+            let db = db.clone();
+            async move {
+                let page = db.public_list(after, 1).await.unwrap();
+                page.into_iter().map(|l| l.name).collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(page(0).await, ["General chat"]);
+        assert_eq!(page(1).await, ["Lobby"]);
+        assert!(page(2).await.is_empty());
         assert!(db.unlist_channel("den").await.unwrap());
         assert!(!db.unlist_channel("den").await.unwrap());
-        assert_eq!(db.public_list().await.unwrap().len(), 1);
+        assert_eq!(db.public_list(0, 1000).await.unwrap().len(), 1);
     }
 
     /// Asks to join `den` as `address`, on a server whose own domain

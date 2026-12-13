@@ -2905,6 +2905,8 @@ async fn handle_inner(
                 return Ok(send(err(TICKETS_NOT_HERE)));
             };
             if !state.throttle.ticket(user_id) {
+                return Ok(send(err(crate::TOO_MANY_LINKS)));
+            }
             let terms = heimdall_proto::TicketTerms {
                 label,
                 expires_in,
@@ -4251,6 +4253,9 @@ async fn is_channel_room(db: &crate::Db, room: &str) -> anyhow::Result<bool> {
 /// on it: one the connection has not open, or no invite-only channel.
 const LIST_NOT_HERE: &str = "Only an invite-only channel you have open can be on the public list.";
 
+/// How many channels of the public list are read at a time.
+const LIST_PAGE: u32 = 200;
+
 /// The server's public list as `origin` may see it, another server's
 /// domain, or as this server's own accounts do: the channels, and
 /// whether there are more than fit. A channel that takes nobody from
@@ -4260,44 +4265,54 @@ pub(crate) async fn public_list_for(
     state: &AppState,
     origin: Option<&str>,
 ) -> anyhow::Result<(Vec<heimdall_proto::ListedChannel>, bool)> {
-    let all = state.db.public_list().await?;
     let lists = match origin {
         Some(_) => state.db.channel_server_lists().await?,
         None => Vec::new(),
     };
     let mut channels = Vec::new();
-    for listed in all {
-        let rules = listed
-            .state
-            .as_ref()
-            .and_then(|c| server_rules(c, &listed.room));
-        // Another server is told nothing of a channel that lives on
-        // this one only.
-        if origin.is_some() && listed.local {
-            continue;
-        }
-        if let Some(origin) = origin {
-            let mut own = lists
-                .iter()
-                .filter(|(room, _)| *room == listed.room)
-                .map(|(_, domain)| domain)
-                .peekable();
-            let off_list =
-                own.peek().is_some() && !own.any(|domain| domain.eq_ignore_ascii_case(origin));
-            if off_list || rules.as_ref().is_some_and(|r| !r.takes_server(origin)) {
+    // Read a page at a time: the list is cut at what one answer holds,
+    // and a server with many channels is not read whole for each asker.
+    let mut after = 0;
+    loop {
+        let page = state.db.public_list(after, LIST_PAGE).await?;
+        let last = page.len() < LIST_PAGE as usize;
+        after += page.len() as u32;
+        for listed in page {
+            let rules = listed
+                .state
+                .as_ref()
+                .and_then(|c| server_rules(c, &listed.room));
+            // Another server is told nothing of a channel that lives on
+            // this one only.
+            if origin.is_some() && listed.local {
                 continue;
             }
+            if let Some(origin) = origin {
+                let mut own = lists
+                    .iter()
+                    .filter(|(room, _)| *room == listed.room)
+                    .map(|(_, domain)| domain)
+                    .peekable();
+                let off_list =
+                    own.peek().is_some() && !own.any(|domain| domain.eq_ignore_ascii_case(origin));
+                if off_list || rules.as_ref().is_some_and(|r| !r.takes_server(origin)) {
+                    continue;
+                }
+            }
+            if channels.len() == heimdall_proto::MOST_LISTED_CHANNELS {
+                return Ok((channels, true));
+            }
+            channels.push(heimdall_proto::ListedChannel {
+                requests: listed.invite_only && !rules.is_some_and(|r| r.no_join_requests),
+                name: listed.name,
+                description: listed.description,
+                invite_only: listed.invite_only,
+                local: listed.local,
+            });
         }
-        if channels.len() == heimdall_proto::MOST_LISTED_CHANNELS {
-            return Ok((channels, true));
+        if last {
+            break;
         }
-        channels.push(heimdall_proto::ListedChannel {
-            requests: listed.invite_only && !rules.is_some_and(|r| r.no_join_requests),
-            name: listed.name,
-            description: listed.description,
-            invite_only: listed.invite_only,
-            local: listed.local,
-        });
     }
     Ok((channels, false))
 }
