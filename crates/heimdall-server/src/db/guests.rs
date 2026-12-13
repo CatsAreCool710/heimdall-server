@@ -46,11 +46,10 @@ impl Db {
         room: &str,
         user_id: i64,
         accept: &JoinAccept,
-        ticket: Option<&TicketRecord>,
+        ticket: &TicketRecord,
         guest_until: Option<i64>,
         listener: bool,
     ) -> anyhow::Result<()> {
-        let ticket = ticket.map(serde_json::to_string).transpose()?;
         sqlx::query(
             "INSERT INTO channel_members
                  (room, user_id, last_open, join_accept, join_ticket, guest_until, listener)
@@ -64,7 +63,7 @@ impl Db {
         .bind(user_id)
         .bind(crate::history::now())
         .bind(serde_json::to_string(accept)?)
-        .bind(ticket)
+        .bind(serde_json::to_string(ticket)?)
         .bind(guest_until)
         .bind(listener)
         .execute(&self.pool)
@@ -322,6 +321,22 @@ mod tests {
         Db::open_in_memory().await.unwrap()
     }
 
+    /// The ticket with hash `hash`, as some member signed it.
+    fn record(hash: u8, listener: bool) -> TicketRecord {
+        TicketRecord {
+            hash: vec![hash; 32],
+            key: vec![7; 32],
+            label: None,
+            expires_in: None,
+            uses: None,
+            guest: None,
+            listener,
+            by: "kim@example.org".into(),
+            made: 900,
+            signature: vec![8; 64],
+        }
+    }
+
     /// A join with a ticket writes the membership, what the device
     /// signed, the end of a guest pass and listen-only at once. A
     /// later join with a ticket that is neither takes neither away.
@@ -339,11 +354,14 @@ mod tests {
             proof: vec![5; 64],
         };
         assert!(!db.is_member("r", sam).await.unwrap());
-        db.join_with_ticket("r", sam, &accept, None, Some(4_600), true)
+        db.join_with_ticket("r", sam, &accept, &record(1, true), Some(4_600), true)
             .await
             .unwrap();
         assert!(db.is_member("r", sam).await.unwrap());
-        assert_eq!(db.join_of("r", sam).await.unwrap(), Some((accept, None)));
+        assert_eq!(
+            db.join_of("r", sam).await.unwrap(),
+            Some((accept, Some(record(1, true))))
+        );
         let guests = db.guests(Some("r"), None, "example.org").await.unwrap();
         assert_eq!(guests.len(), 1);
         assert_eq!((guests[0].user_id, guests[0].until), (sam, 4_600));
@@ -361,10 +379,13 @@ mod tests {
             signature: vec![4; 64],
             proof: vec![6; 64],
         };
-        db.join_with_ticket("r", sam, &plain, None, None, false)
+        db.join_with_ticket("r", sam, &plain, &record(3, false), None, false)
             .await
             .unwrap();
-        assert_eq!(db.join_of("r", sam).await.unwrap(), Some((plain, None)));
+        assert_eq!(
+            db.join_of("r", sam).await.unwrap(),
+            Some((plain, Some(record(3, false))))
+        );
         assert_eq!(
             db.guests(Some("r"), None, "example.org").await.unwrap()[0].until,
             4_600

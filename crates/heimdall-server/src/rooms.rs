@@ -2903,15 +2903,10 @@ async fn handle_inner(
                         // and a link that says other than the ticket
                         // was changed on the way.
                         let now = u64::try_from(history::now()).unwrap_or(0);
-                        let mut record = None;
-                        let pass = match &accept {
+                        let taken = match &accept {
                             None => Err(heimdall_proto::TicketRefusal::Needed),
-                            Some(accept) => {
-                                record = db.ticket_record(&room, &accept.ticket).await?;
-                                let held = record
-                                    .as_ref()
-                                    .is_some_and(|r| accept.proved(&room, &r.key));
-                                if held {
+                            Some(accept) => match db.ticket_record(&room, &accept.ticket).await? {
+                                Some(record) if accept.proved(&room, &record.key) => {
                                     let agreed = |pass: crate::db::TicketPass| {
                                         join_signed(
                                             accept,
@@ -2923,13 +2918,13 @@ async fn handle_inner(
                                     };
                                     db.use_ticket(&room, &accept.ticket, &account, &agreed)
                                         .await?
-                                } else {
-                                    Err(heimdall_proto::TicketRefusal::Unknown)
+                                        .map(|pass| (pass, accept, record))
                                 }
-                            }
+                                _ => Err(heimdall_proto::TicketRefusal::Unknown),
+                            },
                         };
-                        let pass = match pass {
-                            Ok(pass) => pass,
+                        let (pass, accept, record) = match taken {
+                            Ok(taken) => taken,
                             Err(why) => {
                                 if guests_out {
                                     drop_emptied(state, &room).await?;
@@ -2949,21 +2944,15 @@ async fn handle_inner(
                         let guest_until = pass
                             .guest
                             .map(|seconds| history::now() + i64::from(seconds));
-                        match &accept {
-                            Some(accept) => {
-                                db.join_with_ticket(
-                                    &room,
-                                    user_id,
-                                    accept,
-                                    record.as_ref(),
-                                    guest_until,
-                                    pass.listener,
-                                )
-                                .await?;
-                            }
-                            // No ticket is taken without one.
-                            None => anyhow::bail!("a ticket was taken with nothing signed"),
-                        }
+                        db.join_with_ticket(
+                            &room,
+                            user_id,
+                            accept,
+                            &record,
+                            guest_until,
+                            pass.listener,
+                        )
+                        .await?;
                         new_pass = guest_until.is_some() || pass.listener;
                     }
                 }
