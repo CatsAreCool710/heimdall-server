@@ -361,6 +361,12 @@ impl Db {
         Ok(took)
     }
 
+    /// Whether `ticket` is one kept for `room`, open or ended. It takes
+    /// no use.
+    pub async fn is_ticket(&self, room: &str, ticket: &JoinTicket) -> anyhow::Result<bool> {
+        Ok(self.find_ticket(room, ticket).await?.is_some())
+    }
+
     /// The number of the ticket kept for `room` that `ticket` is, if it
     /// is one: compared by its hash with every one the room has, each
     /// in constant time.

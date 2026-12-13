@@ -293,7 +293,10 @@ servers count too: the server that hosts a channel holds it to its own
 number, whatever number the other servers have. When a channel has that
 many members, an account that is not one of them does not get in, and
 its app says "General is full: it has 100 members, the most this server
-allows." Those who are members already keep opening it. Lowering a number
+allows." For an invite-only channel, only someone who holds one of its
+join tickets, or is on its staff, is told so: its key alone is answered
+as it is when there is room, with a request for a ticket. Those who are
+members already keep opening it. Lowering a number
 puts nobody out. An admin can give one channel its own number with
 `heimdall-server channel max-members NAME N`, or on the `/admin` web
 page; see [a channel's own member limit](operating.md#a-channels-own-member-limit).

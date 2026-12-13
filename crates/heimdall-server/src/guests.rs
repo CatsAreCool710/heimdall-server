@@ -21,13 +21,36 @@ pub(crate) async fn sweeper(state: AppState) {
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
-        if let Err(e) = end_guests(&state, None).await {
+        if let Err(e) = end_over(&state).await {
             tracing::error!("ending guest passes: {e:#}");
         }
         if let Err(e) = tell_key_moves(&state).await {
             tracing::error!("telling of key moves that are due: {e:#}");
         }
     }
+}
+
+/// Ends the passes that are over, room by room, holding each room's
+/// lock as an open of the room does. Without it, a guest who opens the
+/// room in the moment the pass ends is found a member, is put out here,
+/// and is then written down again by that open as a member whose time
+/// does not end.
+async fn end_over(state: &AppState) -> anyhow::Result<()> {
+    let over = state
+        .db
+        .guests(None, Some(history::now()), &state.config.domain)
+        .await?;
+    let rooms: std::collections::BTreeSet<String> = over.into_iter().map(|g| g.room).collect();
+    for room in rooms {
+        let _writing = state.room_locks.lock(&room).await;
+        if end_guests(state, Some(&room)).await? {
+            // A server whose only people in the channel were guests
+            // has nobody left in it: nothing more of the room goes
+            // there.
+            crate::rooms::drop_emptied(state, &room).await?;
+        }
+    }
+    Ok(())
 }
 
 /// What the members of `room` are told of those who joined with a
@@ -85,13 +108,19 @@ pub(crate) async fn settle_listeners(
 /// forgotten, and the room is told who left and who is still a guest.
 /// Someone on the channel's staff is kept, as a member whose time does
 /// not end.
-pub(crate) async fn end_guests(state: &AppState, room: Option<&str>) -> anyhow::Result<()> {
+///
+/// The caller holds the room's lock. True if a guest was put out: the
+/// caller then looks whether the guest's server still has anyone in
+/// the channel ([`crate::rooms::drop_emptied`]), once it has written
+/// down whoever it is letting in.
+pub(crate) async fn end_guests(state: &AppState, room: Option<&str>) -> anyhow::Result<bool> {
     let now = history::now();
     let domain = &state.config.domain;
     let over = state.db.guests(room, Some(now), domain).await?;
     if over.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
+    let mut out = false;
     let mut ended: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut unwatch = Vec::new();
     for guest in over {
@@ -122,6 +151,7 @@ pub(crate) async fn end_guests(state: &AppState, room: Option<&str>) -> anyhow::
         ended.entry(guest.room).or_default().push(guest.address);
     }
     for (room, who) in ended {
+        out |= !who.is_empty();
         let passes = passes(state, &room).await?;
         let rooms = state.rooms.lock();
         if !who.is_empty() {
@@ -138,7 +168,7 @@ pub(crate) async fn end_guests(state: &AppState, room: Option<&str>) -> anyhow::
     for (room, watch) in unwatch {
         state.db.unwatch(&room, &watch).await?;
     }
-    Ok(())
+    Ok(out)
 }
 
 /// Tells the connected admins and owners of each channel that is due a

@@ -2535,6 +2535,8 @@ async fn handle_inner(
             let found = db.channel_by_room(&room).await?;
             // This account joins now with a guest pass.
             let mut new_pass = false;
+            // A guest whose pass was over was put out as the room opened.
+            let mut guests_out = false;
             // An account that is local to this server opens no room that
             // other servers can reach: a channel that is not on this
             // server only, or a room a server follows.
@@ -2648,30 +2650,37 @@ async fn handle_inner(
                 if most > 0 {
                     let (members, counted) = db.member_status(&room, user_id).await?;
                     if !counted && members >= most {
+                        // How many members an invite-only channel has is
+                        // for those who could join it: its staff, and
+                        // whoever holds one of its tickets. Its key
+                        // alone gets the answer it gets when there is
+                        // room.
+                        if private && !on_staff(&found, &state.rooms.lock().account(conn)) {
+                            let why = match &ticket {
+                                None => Some(heimdall_proto::TicketRefusal::Needed),
+                                Some(ticket) if !db.is_ticket(&room, ticket).await? => {
+                                    Some(heimdall_proto::TicketRefusal::Unknown)
+                                }
+                                Some(_) => None,
+                            };
+                            if let Some(why) = why {
+                                return Ok(send(RoomEvent::TicketRefused { room, why }));
+                            }
+                        }
                         return Ok(send(RoomEvent::ChannelFull { room, members }));
                     }
                 }
                 // A guest whose pass is over is no member any more,
                 // whether or not the clock has come round to it.
                 if private {
-                    crate::guests::end_guests(state, Some(&room)).await?;
+                    guests_out = crate::guests::end_guests(state, Some(&room)).await?;
                 }
                 // An invite-only channel takes a new member only with a
                 // join ticket: its key alone lets in those who are
                 // members already, and its staff.
                 if private && !db.is_member(&room, user_id).await? {
                     let account = state.rooms.lock().account(conn);
-                    let staff = found
-                        .as_ref()
-                        .and_then(|(_, c)| c.as_ref())
-                        .and_then(|c| c.admins(None))
-                        .is_some_and(|a| {
-                            a.roster
-                                .admins
-                                .iter()
-                                .any(|a| heimdall_proto::same_address(&a.address, &account))
-                        });
-                    if !staff {
+                    if !on_staff(&found, &account) {
                         let pass = match &ticket {
                             None => Err(heimdall_proto::TicketRefusal::Needed),
                             Some(ticket) => db.use_ticket(&room, ticket, &account).await?,
@@ -2679,6 +2688,9 @@ async fn handle_inner(
                         let pass = match pass {
                             Ok(pass) => pass,
                             Err(why) => {
+                                if guests_out {
+                                    drop_emptied(state, &room).await?;
+                                }
                                 return Ok(send(RoomEvent::TicketRefused { room, why }));
                             }
                         };
@@ -2734,6 +2746,12 @@ async fn handle_inner(
             };
             if is_channel {
                 db.note_member(&room, user_id).await?;
+            }
+            // With this account written down as a member: a server
+            // whose only people in the channel were guests that were
+            // just put out has nobody left in it.
+            if guests_out {
+                drop_emptied(state, &room).await?;
             }
             send(RoomEvent::Opened {
                 room: room.clone(),
@@ -4530,6 +4548,20 @@ pub(crate) async fn drop_emptied(state: &AppState, room: &str) -> anyhow::Result
         }
     }
     Ok(())
+}
+
+/// Whether `account` is on the staff of the channel found for a room.
+fn on_staff(found: &Option<(Option<String>, Option<ChannelState>)>, account: &str) -> bool {
+    found
+        .as_ref()
+        .and_then(|(_, c)| c.as_ref())
+        .and_then(|c| c.admins(None))
+        .is_some_and(|a| {
+            a.roster
+                .admins
+                .iter()
+                .any(|a| heimdall_proto::same_address(&a.address, account))
+        })
 }
 
 /// `room` has just become the room of a channel on this server only.

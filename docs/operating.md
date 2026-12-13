@@ -822,6 +822,9 @@ until when.
   good when the pass ends. Your server refuses with "You are a guest of
   this channel. Guests cannot invite people to it."
 - A guest counts as a member for the limit on members.
+- When a guest from another server is put out, and nobody else of that
+  server is in the channel, your server stops sending that server what
+  the channel keeps.
 - There is no setting and no operator command for guest passes. Nothing
   about one is written to the log or the audit record.
 

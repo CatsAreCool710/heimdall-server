@@ -7230,3 +7230,71 @@ async fn a_room_opened_ahead_of_a_local_channel_is_closed_to_the_other_server() 
     );
     assert!(followers().await.is_empty());
 }
+
+/// When a guest's pass ends, the guest's server follows the channel no
+/// more if the guest was the only one of its people in it: it is sent
+/// nothing of what the channel keeps from then on.
+#[tokio::test]
+async fn a_guests_server_follows_the_channel_no_more_when_the_pass_ends() {
+    use heimdall_proto::JoinTicket;
+    use heimdall_proto::moderation::{Admin, Level, NextRoster};
+    let all = servers(&[ORG, NET], |_, _| {}).await;
+    let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
+    let mut bo = Person::login(&all[1], "Sam", "sam-device").await;
+    let key = RoomKey::random();
+    let room = key.id();
+    let roster = kim_secret.sign_roster(&NextRoster::first(&room).roster(vec![Admin {
+        address: kim.address.clone(),
+        key: kim_secret.identity_key(),
+        level: Level::Owner,
+    }]));
+    kim.ask(RoomRequest::PrivateChannelCreate {
+        federated: true,
+        room: room.clone(),
+        roster,
+        rules: None,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::PrivateChannel { .. }).then_some(()))
+        .await;
+    kim.open(&key, None).await;
+    let pass = JoinTicket::random();
+    kim.ask(RoomRequest::CreateTicket {
+        room: room.clone(),
+        hash: pass.hash().to_vec(),
+        label: None,
+        expires_in: None,
+        uses: Some(1),
+        guest: Some(2),
+        listener: false,
+        signature: None,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::TicketCreated { .. }).then_some(()))
+        .await;
+    let at = unix_now();
+    while bo.challenge.is_empty() {
+        assert!(bo.pull(WAIT).await, "no challenge");
+    }
+    bo.ask(RoomRequest::Open {
+        room: room.clone(),
+        hub: Some(ORG.into()),
+        at: Some(at),
+        auth_key: key.auth_key(),
+        proof: key.prove_remote(&bo.challenge, ORG, &bo.address, at),
+        watch: None,
+        ticket: Some(pass),
+    })
+    .await;
+    bo.find(|e| matches!(e, RoomEvent::Opened { .. }).then_some(()))
+        .await;
+    let followers = || async { all[0].db.room_followers(&room).await.unwrap() };
+    assert_eq!(followers().await, [NET]);
+
+    bo.find(|e| matches!(e, RoomEvent::GuestEnded { .. }).then_some(()))
+        .await;
+    settles("example.net follows the channel no more", || async {
+        followers().await.is_empty()
+    })
+    .await;
+}

@@ -6586,6 +6586,24 @@ async fn a_full_channel_takes_no_new_members_not_even_staff() {
     let_in(&mut kim, &den).await;
     send_room(&mut kim.ws, RoomRequest::Leave { room: den.id() }).await;
     full(&mut sam, &den, 1).await;
+    // How many members it has is told to someone who holds one of its
+    // tickets. Its key alone, or a ticket nobody made, gets the answer
+    // it gets when there is room.
+    for (ticket, why) in [
+        (None, heimdall_proto::TicketRefusal::Needed),
+        (
+            Some(heimdall_proto::JoinTicket::random()),
+            heimdall_proto::TicketRefusal::Unknown,
+        ),
+    ] {
+        assert_eq!(
+            open_with(&mut sam, &den, ticket.as_ref()).await,
+            RoomEvent::TicketRefused {
+                room: den.id(),
+                why
+            }
+        );
+    }
     let lobby = plain_channel(&mut kim, "Lobby").await;
     send_room(&mut kim.ws, RoomRequest::Leave { room: lobby.id() }).await;
     sam.open(&lobby).await;
