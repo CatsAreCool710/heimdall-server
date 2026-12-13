@@ -233,7 +233,10 @@ own keys; see [channel moderation](../protocol/docs/encryption.md#channel-modera
   ends their membership: they need a new invite link to come back.
 - Its Admins also ban people, change the channel's settings (its talk time
   limit, history, voice quality and welcome message) and choose its
-  Moderators.
+  Moderators. In an invite-only channel they can kick someone and
+  change the channel's key at once (**Kick and change key...** in the
+  apps), so that keeping that person out does not rest on the server
+  that hosts the channel.
 - Its Owners also choose its Admins and Owners, make it invite-only or
   public, which gives it a new key, and **Delete channel** for everyone.
 

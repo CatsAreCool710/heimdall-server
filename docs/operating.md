@@ -833,6 +833,15 @@ the signed link with the hash.
 - A link lets one account in once. An account that left the channel or
   was kicked from it does not come back with the link it joined with.
   The person's app says "This invite link has been used up."
+- Your server is the only one that counts a link's uses. The members'
+  apps cannot see that a link was used before. So after a kick, your
+  server is what keeps the kicked account from coming back with the
+  link it joined with. The channel's Admins and Owners do not have to
+  rely on that: their apps have **Kick and change key...**, which kicks
+  the account and moves the channel to a new key at once. Your server
+  sees a kick and then a move to a new room, as after a ban. The old
+  room's links are deleted with the move, and the members' apps take
+  nobody into the new room with a link for the old one.
 
 An account that opened the channel in the last 365 days is a member and
 opens it again without a link, unless the channel's staff kicked it
