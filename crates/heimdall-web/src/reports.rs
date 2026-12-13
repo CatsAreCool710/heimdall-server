@@ -211,11 +211,14 @@ async fn show_view(state: &AppState, s: &TokenUse, id: &str, f: Flash, opened: b
             _ => None,
         })
         .collect();
+    // What a report names is shown without the characters that change
+    // how a line reads: an address can hold them.
     let other = (r.forward && r.passed_to.is_none())
         .then(|| r.other_server(&domain))
-        .flatten();
+        .flatten()
+        .map(|other| plain(&other));
     page(
-        &format!("Report about {}", about_words(&r.about)),
+        &format!("Report about {}", plain(&about_words(&r.about))),
         Some(s),
         html! {
             (flash(&f))
@@ -276,7 +279,7 @@ async fn show_view(state: &AppState, s: &TokenUse, id: &str, f: Flash, opened: b
             }
             @if let Some((name, here)) = account_of(&r.about, &domain) {
                 section class="card" {
-                    h2 { "Act on " (about_words(&r.about)) }
+                    h2 { "Act on " (plain(&about_words(&r.about))) }
                     (account_forms(s, &action, &name, here))
                 }
             }
@@ -303,6 +306,8 @@ async fn show_view(state: &AppState, s: &TokenUse, id: &str, f: Flash, opened: b
 /// server: one on another server can only be kept out of the public
 /// channels this server hosts. Suspending is for admins and owners.
 fn account_forms(s: &TokenUse, action: &str, name: &str, here: bool) -> Markup {
+    // In labels and on buttons the name is shown as plain text.
+    let name = &plain(name);
     let admin = s.account.role >= Some(ServerRole::Admin);
     let hidden = |what: &'static str| {
         html! {
@@ -686,7 +691,7 @@ async fn account_view(state: &AppState, s: &TokenUse, name: &str, f: Flash) -> R
     };
     let action = account_path(&account.username);
     page(
-        &format!("Account {}", account.username),
+        &format!("Account {}", plain(&account.username)),
         Some(s),
         html! {
             (flash(&f))
