@@ -454,7 +454,7 @@ to your server's admins only. The reporter chooses three things in
 the app:
 
 - Whether your admins may pass the report on to the admins of
-  that server. This is allowed to start with.
+  that server. They may not, to start with.
 - Whether the reporter's address goes with it. It does not, to start
   with.
 - Whether the reporter's note goes with it. It does not, to start
@@ -527,9 +527,8 @@ ADDRESS` cuts one account on another server off, and
 
 Staff have three ways to act on an account, short of disabling it: a
 warning, a suspension, and keeping the account out of public channels.
-None of them shows the staff anything the person said. The proposal
-calls the three warn, suspend and restrict, and the commands have those
-names.
+None of them shows the staff anything the person said. The commands
+for the three are `warn`, `suspend` and `restrict`.
 
 - A staff member acts on nobody at their own role or above, and not on
   their own account. A moderator acts on accounts with no role, an admin
@@ -628,7 +627,7 @@ gives no reason; see [account commands](#account-commands).
 #### Keeping an account out of public channels
 
 A moderator can keep an account out of public channels. The account
-opens no public channel and creates no channel. Its contacts, its
+opens no public channel and creates no public channel. Its contacts, its
 group conversations and the invite-only channels it is in are not
 touched. It lasts until a staff member lets the account back in.
 

@@ -810,9 +810,10 @@ until when.
 - A guest who left still holds the channel's key. Your server tells the
   channel's admins and owners who are connected that the channel is due
   a move to a new key, and tells each of them who opens the channel
-  while a move is due. It does so at most once an hour after the
+  while a move is due. A move is due no sooner than an hour after the
   channel's key last moved, so guests who leave within an hour are
-  covered by one move. One of their apps moves the channel. Your server
+  covered by one move. While one is due, your server tells them again
+  every 5 minutes. One of their apps moves the channel. Your server
   cannot: it has no key. Until one of them is connected, the channel
   keeps its key.
 - An admin or owner of the channel can make a guest a member whose time
