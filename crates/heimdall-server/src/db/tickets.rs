@@ -407,6 +407,11 @@ impl Db {
     /// Whether `ticket`, a contact ticket of account `user_id`, lets
     /// the account at address `from` send a contact request: one use
     /// is counted for each sender, however often it is asked about.
+    ///
+    /// Each sender is kept with the ticket, so a ticket with no number
+    /// of uses lets through no more senders than the most uses a
+    /// ticket can be given ([`heimdall_proto::MOST_TICKET_USES`]):
+    /// what is kept for one ticket has an end.
     pub async fn use_contact_ticket(
         &self,
         user_id: i64,
@@ -448,6 +453,14 @@ impl Db {
             } else {
                 Ok(())
             });
+        }
+        let used: Option<i64> = sqlx::query_scalar("SELECT used FROM join_tickets WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if used.is_some_and(|used| used >= i64::from(heimdall_proto::MOST_TICKET_USES)) {
+            // Not committed: nothing is kept of a sender it refuses.
+            return Ok(Err(TicketRefusal::UsedUp));
         }
         let took = Self::take_use(&mut tx, id).await?;
         if took.is_ok() {
@@ -544,6 +557,60 @@ mod tests {
 
     async fn db() -> Db {
         Db::open_in_memory().await.unwrap()
+    }
+
+    /// A contact ticket with no number of uses remembers each sender
+    /// it lets through, so it lets through as many as the most uses a
+    /// ticket can be given, and no more.
+    #[tokio::test]
+    async fn a_contact_ticket_without_a_limit_remembers_no_more_senders_than_one_with() {
+        let db = db().await;
+        let ticket = JoinTicket::random();
+        let id = db
+            .create_ticket(
+                &contact_scope(7),
+                &ticket.hash(),
+                "kim@example.org",
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let id = i64::try_from(id).unwrap();
+        assert_eq!(
+            db.use_contact_ticket(7, &ticket, "sam@example.net")
+                .await
+                .unwrap(),
+            Ok(())
+        );
+        sqlx::query("UPDATE join_tickets SET used = ? WHERE id = ?")
+            .bind(heimdall_proto::MOST_TICKET_USES)
+            .bind(id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        // Nobody new, and nothing kept of who asked.
+        assert_eq!(
+            db.use_contact_ticket(7, &ticket, "ana@example.net")
+                .await
+                .unwrap(),
+            Err(TicketRefusal::UsedUp)
+        );
+        let kept: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ticket_uses WHERE ticket = ?")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(kept, 1);
+        // Those it let through still pass.
+        assert_eq!(
+            db.use_contact_ticket(7, &ticket, "sam@example.net")
+                .await
+                .unwrap(),
+            Ok(())
+        );
     }
 
     #[tokio::test]

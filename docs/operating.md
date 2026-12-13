@@ -1010,7 +1010,9 @@ uses it has left. An account has at most 100 open contact links, and
 the server keeps the newest 200 of an account's links that ended. Your
 server keeps the address of each sender a link let through, so that it
 counts one use for each sender. It takes only a whole address, at most
-320 bytes long. A link that ended lets nobody through, the senders it
+320 bytes long. A link made with no number of uses lets through 100,000
+senders, the most uses a link can be given, and then counts as used up.
+A link that ended lets nobody through, the senders it
 let through before included. There
 is no setting and no operator command for them: the person lists and
 revokes their own links in their app. Nothing about a contact link is
