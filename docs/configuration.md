@@ -166,7 +166,7 @@ counts instead of `motd` and `motd_file` until `heimdall-server motd
 
   | Quality | Sound | One packet | Sent for each listener |
   |---------|-------|------------|------------------------|
-  | `ultra-low` | Codec2, 1,600 bit/s | 120 ms | about 5 kbit/s |
+  | `ultra-low` | Codec2, 1,600 bit/s, each frame twice | 120 ms | about 6 kbit/s |
   | `very-low` | Opus, 8 kbit/s | 60 ms | about 14 kbit/s |
   | `low` | Opus, 12 kbit/s | 60 ms | about 18 kbit/s |
   | `medium` | Opus, 16 kbit/s | 40 ms | about 25 kbit/s |
