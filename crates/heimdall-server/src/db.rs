@@ -2491,8 +2491,8 @@ impl Db {
         Ok(row.map(|row| {
             let state: Option<String> = row.get("state");
             let name: Option<String> = row.get("name");
-            // Kept in an older form, or damaged: the channel is treated as
-            // having no admins rather than failing every request for it.
+            // Damaged: the channel is treated as having no admins rather
+            // than failing every request for it.
             let state = state.and_then(|s| match serde_json::from_str(&s) {
                 Ok(state) => Some(state),
                 Err(e) => {
@@ -2518,22 +2518,20 @@ impl Db {
 
     /// Takes a channel out of the directory, deletes its room's stored
     /// history and history settings, and ends its conversation (the
-    /// room's group is reset). `domain` finds the room of a channel whose
-    /// room id was not stored yet.
+    /// room's group is reset). `domain` is the server's, to find the
+    /// channel by the rooms its name has.
     pub async fn delete_channel(&self, name: &str, domain: &str) -> anyhow::Result<bool> {
         let [local_room, open_room] = name_rooms(name, domain);
-        let deleted: Option<(Option<String>, String)> =
-            sqlx::query_as("DELETE FROM channels WHERE name IS NOT NULL AND (name = ? OR room_id IN (?, ?)) RETURNING room_id, name")
+        let deleted: Option<String> =
+            sqlx::query_scalar("DELETE FROM channels WHERE name IS NOT NULL AND (name = ? OR room_id IN (?, ?)) RETURNING room_id")
                 .bind(name.trim())
                 .bind(&local_room)
                 .bind(&open_room)
                 .fetch_optional(&self.pool)
                 .await?;
-        let Some((room, name)) = deleted else {
+        let Some(room) = deleted else {
             return Ok(false);
         };
-        let room =
-            room.unwrap_or_else(|| heimdall_proto::channel_room_id(&name, domain, Reach::Local));
         // The rooms it moved away from go too: they only said where it went.
         let mut conn = self.pool.acquire().await?;
         for old in moved_from(&mut conn, &room).await? {

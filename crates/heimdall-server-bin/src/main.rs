@@ -1067,7 +1067,8 @@ async fn federation_key_state(path: &Path) -> Option<(String, String)> {
         return None;
     }
     let db = Db::open_read_only(path).await.ok()?;
-    // A database from before federation has no table for them.
+    // A file that is no database of this server's has no table for
+    // them.
     let keys = db.federation_keys().await.ok()?;
     heimdall_server::federation::signing_key(&keys, history::now()).map(|k| {
         (

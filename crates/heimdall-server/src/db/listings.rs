@@ -196,8 +196,8 @@ impl Db {
                 description: row.get("description"),
                 invite_only: row.get::<i64, _>("invite_only") != 0,
                 local: row.get::<i64, _>("local") != 0,
-                // One kept in a form this version does not read counts
-                // as having no rules, as when the channel is opened.
+                // A damaged one counts as having no rules, as when the
+                // channel is opened.
                 state: row
                     .get::<Option<String>, _>("state")
                     .and_then(|s| serde_json::from_str(&s).ok()),
