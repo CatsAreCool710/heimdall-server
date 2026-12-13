@@ -2668,7 +2668,7 @@ async fn handle_inner(
                     if !staff {
                         let pass = match &ticket {
                             None => Err(heimdall_proto::TicketRefusal::Needed),
-                            Some(ticket) => db.use_ticket(&room, ticket).await?,
+                            Some(ticket) => db.use_ticket(&room, ticket, &account).await?,
                         };
                         let pass = match pass {
                             Ok(pass) => pass,

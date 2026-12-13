@@ -9834,7 +9834,7 @@ async fn a_guest_is_put_out_when_the_pass_ends() {
         hash: ticket.hash().to_vec(),
         label: None,
         expires_in: None,
-        uses: Some(2),
+        uses: Some(3),
         guest,
         listener: false,
         signature: None,
@@ -9975,8 +9975,8 @@ async fn a_guest_is_put_out_when_the_pass_ends() {
     assert_eq!(due, RoomEvent::KeyMoveDue { room: room.clone() });
 
     // Sam is no member any more: the key alone opens nothing, and the
-    // pass has let in the two it was for. Ana stays, and comes back
-    // without a ticket.
+    // pass lets nobody in twice, though it has a use left. Ana stays,
+    // and comes back without a ticket.
     assert_eq!(
         open_with(&mut sam, &key, None).await,
         RoomEvent::TicketRefused {

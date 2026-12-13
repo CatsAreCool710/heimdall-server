@@ -797,7 +797,10 @@ until when.
 - Your server looks for passes that are over every 2 seconds. It puts
   the guest's connections out, forgets the membership, and tells the
   channel's members. The account opens the channel again only with a
-  new ticket.
+  new ticket. A guest pass lets each account in once: the same pass
+  does not let a guest whose time ended in again, even with uses left.
+  For that, your server keeps the address of each account that joined
+  with a guest pass until the pass is forgotten.
 - A guest who left still holds the channel's key. Your server tells the
   channel's admins and owners who are connected that the channel is due
   a move to a new key, and tells each of them who opens the channel

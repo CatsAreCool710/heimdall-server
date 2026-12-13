@@ -52,8 +52,9 @@ intends, not as a guarantee.
   server sees the ticket once, and learns that this account joined that
   room with that link. A link that ended is forgotten 30 days later.
 - **Guest passes**: for a join ticket that is a guest pass, how long it
-  makes its holder a member. For each guest of an invite-only channel,
-  when the membership ends. For each invite-only channel that had
+  makes its holder a member, and the addresses of the accounts that
+  joined with it, until the ticket is forgotten. For each guest of an
+  invite-only channel, when the membership ends. For each invite-only channel that had
   guests, whether a move to a new key is due, when its key last moved,
   and when its admins were last told. The channel's members are told
   the addresses of its guests and when each pass ends.
