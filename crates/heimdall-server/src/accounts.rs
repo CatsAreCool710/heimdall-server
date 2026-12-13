@@ -93,17 +93,8 @@ pub async fn signup_start(
         .map_err(|e| problem(Some(SignupField::Username), e))?;
     let name = crate::db::check_username(&name)
         .map_err(|e| problem(Some(SignupField::Username), e.to_string()))?;
-    if state
-        .db
-        .name_taken(&name)
-        .await
-        .map_err(SignupError::Internal)?
-    {
-        return Err(problem(
-            Some(SignupField::Username),
-            AuthError::Taken(name).to_string(),
-        ));
-    }
+    // The invitation before the name: where sign-up is closed, only
+    // someone with a good invitation is told whether a name is taken.
     if let Some(code) = invite
         && (!heimdall_proto::valid_invite_code(code)
             || !state
@@ -115,6 +106,17 @@ pub async fn signup_start(
         return Err(problem(
             Some(SignupField::Invite),
             AuthError::BadInvite.to_string(),
+        ));
+    }
+    if state
+        .db
+        .name_taken(&name)
+        .await
+        .map_err(SignupError::Internal)?
+    {
+        return Err(problem(
+            Some(SignupField::Username),
+            AuthError::Taken(name).to_string(),
         ));
     }
     let kind = if invite.is_none() && mode == SignupMode::Approval {

@@ -5557,6 +5557,24 @@ fn signup(name: &str, password: &str, invite: Option<&str>) -> Hello {
     }
 }
 
+/// Where sign-up is closed, a name is said to be taken only to someone
+/// who holds a good invitation: anyone else gets the answer for the
+/// invitation, the same for a name that is taken and one that is free.
+#[tokio::test]
+async fn a_closed_server_tells_only_the_invited_that_a_name_is_taken() {
+    let server = start().await;
+    assert_eq!(server.db.signup_mode().await.unwrap(), SignupMode::Closed);
+    let no_invitation = "AAAAAAAAAAAAAAAAAAAAAA";
+    let (_, taken) = first_reply(&server.url, signup("Kim", PASSWORD, Some(no_invitation))).await;
+    let (_, free) = first_reply(&server.url, signup("Lee", PASSWORD, Some(no_invitation))).await;
+    assert_eq!(taken, free);
+    assert!(!format!("{taken:?}").contains("taken"), "{taken:?}");
+    let invitation = server.db.create_invite(None, 1, 7).await.unwrap();
+    let (_, taken) =
+        first_reply(&server.url, signup("Kim", PASSWORD, Some(&invitation.code))).await;
+    assert!(format!("{taken:?}").contains("is taken"), "{taken:?}");
+}
+
 /// Waits for the server to close a connection, with what it said last.
 async fn closed(ws: &mut Ws) -> Vec<ServerMessage> {
     let mut said = Vec::new();
