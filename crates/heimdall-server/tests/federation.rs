@@ -1318,15 +1318,16 @@ async fn what_a_room_keeps_waits_for_a_server_with_nobody_connected() {
     .await;
     kim.find(|e| matches!(e, RoomEvent::Removed { .. }).then_some(()))
         .await;
-    let waiting = || async { org.db.deliveries_waiting(NET).await.unwrap().0 };
-    for _ in 0..100 {
-        if waiting().await == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    // Delivered, and so no longer held by the hub.
-    assert_eq!(waiting().await, 0);
+    // Delivered, and so no longer held by the hub. Sam's server has
+    // the two messages that are left before the hub lets go of the
+    // last of them: nothing waiting is not enough to wait for, as it
+    // is also so before the hub has put anything in line.
+    let room = key.id();
+    settles("what Kim sent did not reach the other server", || async {
+        net.db.hub_items(&room, ORG).await.unwrap() == 2
+            && org.db.deliveries_waiting(NET).await.unwrap().0 == 0
+    })
+    .await;
 
     // Sam comes back and finds them, under his server's numbers.
     let mut sam = Person::login(net, "Sam", "sam-device").await;
@@ -4625,7 +4626,11 @@ async fn a_channel_takes_people_only_from_the_servers_on_its_list() {
         at_net().await == 2
     })
     .await;
-    assert_eq!(all[0].db.deliveries_waiting(EDU).await.unwrap().0, 0);
+    // The note that put her server out may still be on its way.
+    settles("something waits for the server left out", || async {
+        all[0].db.deliveries_waiting(EDU).await.unwrap().0 == 0
+    })
+    .await;
     assert_eq!(at_edu().await, 0);
     // Nor does her server find the channel by its name.
     eve.ask(RoomRequest::ChannelFind {
