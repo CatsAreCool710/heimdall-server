@@ -116,11 +116,12 @@ what to include.
 ## License
 
 The server is free software under the GNU Affero General Public License,
-version 3 only ([LICENSE](LICENSE)). You may use, change and share it. If
+version 3 or later ([LICENSE](LICENSE)). You may use, change and share it. If
 you share a changed version, or let people use a changed server over a
 network, you must offer them its source code under the same license. The
-protocol crates, in `protocol/`, are under the Apache License, version
-2.0.
+protocol crates, in `protocol/`, are under the MIT license or the Apache
+License, version 2.0, at your choice. The server comes with no warranty of
+any kind.
 
 The documentation, in `docs/`, is under the Creative Commons Attribution
 4.0 International license ([docs/LICENSE](docs/LICENSE)): anyone may share and adapt it,

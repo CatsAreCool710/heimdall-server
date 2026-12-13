@@ -40,7 +40,7 @@ is locked.
 
 Contributions to `docs/` are under the Creative Commons Attribution 4.0
 International license, as the documentation is. Everything else is under
-the GNU Affero General Public License, version 3 only, as the server is.
+the GNU Affero General Public License, version 3 or later, as the server is.
 See the README.
 
 ## Branches

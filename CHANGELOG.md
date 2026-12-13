@@ -35,6 +35,10 @@ What changed in each release of the Heimdall server. Each version starts with Br
 - Each build's version, commit and protocol, in `heimdall-server --version`.
 - Documentation for operators, in docs/.
 
+### Changed
+
+- The server is under the GNU Affero General Public License, version 3 or later, instead of version 3 only, and the protocol crates it is built on under the MIT license or the Apache License, version 2.0, at your choice.
+
 ### Fixed
 
 - `heimdall-server user delete --help` says in plain words what is deleted, instead of "vault".
