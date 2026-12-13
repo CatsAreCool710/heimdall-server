@@ -745,6 +745,18 @@ What a local account cannot do:
   other servers. The server
   says: "Your account is local to example.org, so it cannot be in a
   channel that other servers can reach."
+- It cannot be made Owner, Admin or Moderator of a channel that other
+  servers can reach. Whoever names it is told: "The account of Kim is
+  local to example.org, so it cannot be on the staff of a channel that
+  other servers can reach." An account that is on such a channel's
+  staff when it becomes local stays on the channel's signed staff list,
+  which the server cannot change. The server takes the next staff list
+  for that channel only without it, so the channel's Owners take it off
+  with their next change.
+- It cannot stay in a conversation that an account of another server
+  opens. The server puts the local account's devices out of the
+  conversation as the other server starts to follow it, and tells each
+  of them that the account is local to this server.
 
 What a local account keeps: its contacts on this server, the channels on
 this server only (`&Name`), and the invite-only channels that take
