@@ -2295,13 +2295,12 @@ async fn login(
         .local_account(account.id)
         .await
         .unwrap_or((true, false));
-    if local {
+    if state.hub.lock().told_local(conn, local, local_locked) && local {
         welcome.push(ServerMessage::LocalAccount {
             on: true,
             locked: local_locked,
         });
     }
-    state.hub.lock().told_local(conn, local, local_locked);
     // That the staff looked at a report it made, for the person's own
     // apps.
     let reviewed = if first_party {

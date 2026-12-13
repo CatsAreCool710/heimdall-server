@@ -503,12 +503,17 @@ impl Hub {
         self.disconnect(conn);
     }
 
-    /// Notes what a connection was told at login of its account being
-    /// local to this server.
-    pub fn told_local(&mut self, conn: ConnId, on: bool, locked: bool) {
-        if self.users.contains_key(&conn) {
-            self.told_local.insert(conn, (on, locked));
+    /// Notes what a connection is told at login of its account being
+    /// local to this server, and says whether its welcome is to say
+    /// so. It is not when the connection was told since it logged in:
+    /// that waits behind the welcome and is the later word, so the
+    /// welcome would say the same thing twice, or something older.
+    pub fn told_local(&mut self, conn: ConnId, on: bool, locked: bool) -> bool {
+        if !self.users.contains_key(&conn) || self.told_local.contains_key(&conn) {
+            return false;
         }
+        self.told_local.insert(conn, (on, locked));
+        true
     }
 
     /// Tells a connection whether its account is local to this server,
@@ -886,6 +891,57 @@ mod tests {
         );
         hub.disconnect(conn);
         assert!(!hub.welcome(conn, &[welcome]), "gone");
+    }
+
+    #[tokio::test]
+    async fn a_login_is_told_once_that_its_account_is_local() {
+        let global = SendBudget::new(1 << 20);
+        let (tx, mut rx) = out_queue(1 << 20, &global);
+        let mut hub = Hub::default();
+        let conn = hub.login(
+            tx,
+            LoginInfo {
+                id: 1,
+                name: "Kim".into(),
+                role: None,
+                may_admin: false,
+                device: None,
+                auth_generation: 0,
+                first_party: true,
+            },
+        );
+        // Every connection is told while this one logs in. Its welcome
+        // then leaves it out: the word already waits behind it.
+        assert!(hub.tell_local(conn, true, false));
+        assert!(!hub.told_local(conn, true, false));
+        assert!(hub.welcome(conn, &[]));
+        let local = ServerMessage::LocalAccount {
+            on: true,
+            locked: false,
+        };
+        assert!(matches!(rx.recv().await, Some(Outbound::Text(t)) if t == local.to_json()));
+        // Nothing changed, so nothing more is said.
+        assert!(!hub.tell_local(conn, true, false));
+        hub.send_account(1, None, &ServerMessage::LinkWaiting);
+        assert!(
+            matches!(rx.recv().await, Some(Outbound::Text(t)) if t == ServerMessage::LinkWaiting.to_json())
+        );
+        // A login nobody told in between says it in its welcome.
+        hub.disconnect(conn);
+        let (tx, _rx) = out_queue(1 << 20, &global);
+        let conn = hub.login(
+            tx,
+            LoginInfo {
+                id: 1,
+                name: "Kim".into(),
+                role: None,
+                may_admin: false,
+                device: None,
+                auth_generation: 0,
+                first_party: true,
+            },
+        );
+        assert!(hub.told_local(conn, true, false));
     }
 
     #[tokio::test]

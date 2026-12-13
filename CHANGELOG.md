@@ -127,6 +127,7 @@ What changed in each release of the Heimdall server. Each version starts with Br
 
 ### Fixed
 
+- A device whose account is local to the server is told so once when it logs in. Before, a device that logged in while the server told every device, as it does after a change by the staff, could be told twice.
 - A member who is made a Listener while talking loses the floor at once and is told "you are a Listener in this channel now". Before, the talk went on until its end.
 - A report that is added to an open report of the same reporter about the same person or channel counts against `[reports] max_bytes` together with what the open report holds. Before, adding was a way past the limit.
 - An account that the staff keep out of public channels can no longer make its invite-only channel public.
