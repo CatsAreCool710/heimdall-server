@@ -5218,7 +5218,7 @@ async fn channels_move_to_a_new_key() {
     quiet(&mut kim.ws).await;
 
     // Kept for a while, then forgotten.
-    let now = chrono::Utc::now().timestamp();
+    let now = heimdall_server::history::now();
     assert_eq!(server.db.sweep_moved_rooms(now - 86400).await.unwrap(), 0);
     assert_eq!(server.db.sweep_moved_rooms(now + 1).await.unwrap(), 1);
     assert!(server.db.moved_room(&room).await.unwrap().is_none());

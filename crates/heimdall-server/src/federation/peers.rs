@@ -281,7 +281,7 @@ impl Peers {
             Some(base) => format!("{}/.well-known/heimdall", base.trim_end_matches('/')),
             None => format!("https://{domain}/.well-known/heimdall"),
         };
-        let mut response =
+        let response =
             self.http(domain).get(&url).send().await.map_err(|e| {
                 format!("its discovery document could not be fetched: {}", cause(&e))
             })?;
@@ -291,22 +291,21 @@ impl Peers {
                 response.status().as_u16()
             ));
         }
-        let max_age = response
-            .headers()
-            .get(http::header::CACHE_CONTROL)
-            .and_then(|h| h.to_str().ok())
-            .and_then(max_age);
-        let mut text = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| format!("its discovery document could not be read: {}", cause(&e)))?
-        {
-            if text.len() + chunk.len() > MAX_DOCUMENT {
+        let max_age = max_age(response.headers());
+        let body = http_body_util::Limited::new(reqwest::Body::from(response), MAX_DOCUMENT);
+        let text = match http_body_util::BodyExt::collect(body).await {
+            Ok(read) => read.to_bytes(),
+            Err(e) if e.is::<http_body_util::LengthLimitError>() => {
                 return Err("its discovery document is too large".into());
             }
-            text.extend_from_slice(&chunk);
-        }
+            Err(e) => {
+                let why = match e.downcast_ref::<reqwest::Error>() {
+                    Some(e) => cause(e),
+                    None => "the request failed".to_string(),
+                };
+                return Err(format!("its discovery document could not be read: {why}"));
+            }
+        };
         let document: serde_json::Value = serde_json::from_slice(&text)
             .map_err(|_| "its discovery document is not JSON".to_string())?;
         if document.get("domain").and_then(|d| d.as_str()) != Some(domain) {
@@ -348,19 +347,25 @@ fn cause(e: &reqwest::Error) -> String {
     }
 }
 
-/// `max-age` of a `Cache-Control` header, in seconds; zero for
+/// `max-age` of the `Cache-Control` header, in seconds; zero for
 /// `no-cache` and `no-store`.
-fn max_age(header: &str) -> Option<u64> {
-    let mut found = None;
-    for part in header.split(',').map(|p| p.trim().to_ascii_lowercase()) {
-        if part == "no-cache" || part == "no-store" {
-            return Some(0);
-        }
-        if let Some(seconds) = part.strip_prefix("max-age=") {
-            found = seconds.trim_matches('"').parse().ok();
-        }
+fn max_age(headers: &http::HeaderMap) -> Option<u64> {
+    use headers::Header;
+    // A directive's name is compared without regard to case (RFC 9111,
+    // section 5.2), and the headers crate knows them in lower case
+    // only. The values are numbers, which lowering leaves alone.
+    let lowered: Vec<http::HeaderValue> = headers
+        .get_all(http::header::CACHE_CONTROL)
+        .iter()
+        .filter_map(|value| {
+            http::HeaderValue::from_bytes(&value.as_bytes().to_ascii_lowercase()).ok()
+        })
+        .collect();
+    let control = headers::CacheControl::decode(&mut lowered.iter()).ok()?;
+    if control.no_cache() || control.no_store() {
+        return Some(0);
     }
-    found
+    control.max_age().map(|age| age.as_secs())
 }
 
 /// Whether a federation object is one to go by. `test`: of a test peer,
@@ -460,11 +465,22 @@ mod tests {
 
     #[test]
     fn cache_control_says_how_long() {
+        let max_age = |value: &'static str| {
+            let mut headers = http::HeaderMap::new();
+            headers.insert(
+                http::header::CACHE_CONTROL,
+                http::HeaderValue::from_static(value),
+            );
+            max_age(&headers)
+        };
         assert_eq!(max_age("max-age=3600"), Some(3600));
         assert_eq!(max_age("public, Max-Age=60"), Some(60));
         assert_eq!(max_age("no-store"), Some(0));
         assert_eq!(max_age("max-age=600, no-cache"), Some(0));
         assert_eq!(max_age("public"), None);
         assert_eq!(max_age("max-age=soon"), None);
+        assert_eq!(max_age("No-Store, max-age=\"60\""), Some(0));
+        assert_eq!(max_age("max-age=\"60\""), Some(60));
+        assert_eq!(super::max_age(&http::HeaderMap::new()), None);
     }
 }

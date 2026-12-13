@@ -24,19 +24,7 @@ pub use heimdall_proto::text::plain;
 pub const NOT_PROOF: &str =
     "What a report holds is what its reporter copied out. It is not proof of what was said.";
 
-/// A time for an operator to read: `2026-12-11 14:03 UTC`.
-pub fn when(at: i64) -> String {
-    chrono::DateTime::from_timestamp(at, 0)
-        .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
-        .unwrap_or_else(|| at.to_string())
-}
-
-/// A day for an operator to read: `11 December 2026`.
-pub fn day(at: i64) -> String {
-    chrono::DateTime::from_timestamp(at, 0)
-        .map(|t| t.format("%-d %B %Y").to_string())
-        .unwrap_or_else(|| at.to_string())
-}
+pub use crate::clock::{day, when};
 
 pub fn count(n: usize, one: &str, many: &str) -> String {
     match n {

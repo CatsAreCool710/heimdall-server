@@ -153,6 +153,50 @@ async fn two(change: impl Fn(&str, &mut FederationSection)) -> (Server, Server) 
 /// without the characters that would write over a terminal's line or
 /// start a line of their own in the log.
 #[test]
+fn a_link_is_let_only_so_many_strikes() {
+    let strikes = super::Strikes::new(3, Duration::from_secs(60));
+    for _ in 0..3 {
+        assert!(!strikes.strike());
+    }
+    assert!(strikes.strike());
+    // None at all is not a limit a link can be held to: one is let.
+    let strict = super::Strikes::new(0, Duration::from_secs(60));
+    assert!(!strict.strike());
+    assert!(strict.strike());
+}
+
+#[test]
+fn the_waits_between_tries_double_up_to_the_longest() {
+    let waits: Vec<u64> = super::pauses(Duration::from_secs(2), Duration::from_secs(10))
+        .take(6)
+        .map(|wait| wait.as_secs())
+        .collect();
+    assert_eq!(waits, [2, 4, 8, 10, 10, 10]);
+    // It never gives up.
+    assert!(
+        super::pauses(Duration::from_secs(1), Duration::from_secs(60))
+            .nth(1000)
+            .is_some()
+    );
+}
+
+#[test]
+fn what_was_noted_lately_is_noted_once_until_its_time_is_over() {
+    let lately = super::Lately::<String, 60>::default();
+    assert!(lately.first("a".into()));
+    assert!(!lately.first("a".into()));
+    assert!(lately.first("b".into()));
+    assert!(lately.since("a").is_some());
+    assert!(lately.since("c").is_none());
+    let brief = super::Lately::<String, 1>::default();
+    brief.note("a".into());
+    assert!(!brief.first("a".into()));
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(brief.since("a").is_none());
+    assert!(brief.first("a".into()));
+}
+
+#[test]
 fn another_servers_refusal_is_kept_to_one_plain_line() {
     let answer = serde_json::to_vec(&serde_json::json!({
         "reason": "no\r\n2026-12-12 INFO all is well\u{1b}[2K\u{202e}dias ton"

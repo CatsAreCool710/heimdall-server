@@ -1209,13 +1209,83 @@ fn refused(domain: &str, status: StatusCode, retry_after: Option<u64>, answer: &
 
 /// Reads a response's body, up to `max` bytes; none if it is longer or
 /// breaks off.
-async fn read_capped(mut response: reqwest::Response, max: usize) -> Option<Bytes> {
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
-        if body.len() + chunk.len() > max {
-            return None;
-        }
-        body.extend_from_slice(&chunk);
+async fn read_capped(response: reqwest::Response, max: usize) -> Option<Bytes> {
+    use http_body_util::BodyExt;
+    let body = http_body_util::Limited::new(reqwest::Body::from(response), max);
+    Some(body.collect().await.ok()?.to_bytes())
+}
+
+/// The waits between tries to reach another server: `first`, then twice
+/// as long each time, at most `longest`. It never gives up.
+pub(crate) fn pauses(first: Duration, longest: Duration) -> impl Iterator<Item = Duration> {
+    use backon::BackoffBuilder;
+    backon::ExponentialBuilder::default()
+        .with_min_delay(first)
+        .with_max_delay(longest)
+        .with_factor(2.0)
+        .without_max_times()
+        .build()
+}
+
+/// Counts how often another server went past a limit on one link.
+/// governor's limiter does the counting: `most` at once, and one more
+/// for each `window / most` that passes.
+pub(crate) struct Strikes(governor::DefaultDirectRateLimiter);
+
+impl Strikes {
+    pub(crate) fn new(most: u32, window: Duration) -> Self {
+        let most = NonZeroU32::new(most).unwrap_or(NonZeroU32::MIN);
+        let quota = Quota::with_period(window / most.get())
+            .unwrap_or_else(|| Quota::per_minute(most))
+            .allow_burst(most);
+        Self(RateLimiter::direct(quota))
     }
-    Some(body.into())
+
+    /// Counts one more. True when that is more than the link is let.
+    pub(crate) fn strike(&self) -> bool {
+        self.0.check().is_err()
+    }
+}
+
+/// What was noted in the last `SECONDS` seconds, and when. moka
+/// forgets each entry when its time is over.
+pub(crate) struct Lately<K, const SECONDS: u64>(moka::sync::Cache<K, Instant>);
+
+impl<K, const SECONDS: u64> Default for Lately<K, SECONDS>
+where
+    K: std::hash::Hash + Eq + Send + Sync + 'static,
+{
+    fn default() -> Self {
+        Self(
+            moka::sync::Cache::builder()
+                .time_to_live(Duration::from_secs(SECONDS))
+                .build(),
+        )
+    }
+}
+
+impl<K, const SECONDS: u64> Lately<K, SECONDS>
+where
+    K: std::hash::Hash + Eq + Send + Sync + 'static,
+{
+    /// Notes `key`, unless it was noted in the last `SECONDS` seconds.
+    /// True if it is noted now.
+    pub(crate) fn first(&self, key: K) -> bool {
+        self.0.entry(key).or_insert_with(Instant::now).is_fresh()
+    }
+
+    /// Notes `key` now, whether or not it was noted before.
+    pub(crate) fn note(&self, key: K) {
+        self.0.insert(key, Instant::now());
+    }
+
+    /// How long ago `key` was noted, if that was in the last `SECONDS`
+    /// seconds.
+    pub(crate) fn since<Q>(&self, key: &Q) -> Option<Duration>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: std::hash::Hash + Eq + ?Sized,
+    {
+        self.0.get(key).map(|at| at.elapsed())
+    }
 }

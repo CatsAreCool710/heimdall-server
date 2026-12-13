@@ -63,7 +63,7 @@ const SPARE_STREAMS: usize = 16;
 
 /// The least time between two pushes about talk in one room another
 /// server hosts.
-const WAKE_GAP: Duration = Duration::from_secs(3);
+const WAKE_GAP_SECONDS: u64 = 3;
 
 /// How long a link with no room open on it is kept. A device that
 /// leaves one room and opens another at the same server right after,
@@ -78,9 +78,9 @@ pub(crate) struct Follow {
     /// One batch of deliveries at a time from each hub, so they are
     /// taken in order.
     taking: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// When this server last pushed about talk in each room another
-    /// server hosts, by the name the room is filed under here.
-    woken: Mutex<HashMap<String, Instant>>,
+    /// The rooms other servers host about whose talk this server pushed
+    /// lately, by the name each is filed under here.
+    woken: super::Lately<String, WAKE_GAP_SECONDS>,
 }
 
 #[derive(Default)]
@@ -926,10 +926,6 @@ impl Federation {
         if let Err(e) = tidied.await {
             tracing::warn!("tidying rooms on other servers: {e:#}");
         }
-        self.follow
-            .woken
-            .lock()
-            .retain(|_, at| at.elapsed() < WAKE_GAP);
     }
 
     /// Takes a device's audio frame if its connection holds the floor
@@ -1016,12 +1012,8 @@ impl Federation {
             return Ok(());
         }
         let key = hub_key(room, hub);
-        {
-            let mut woken = self.follow.woken.lock();
-            if woken.get(&key).is_some_and(|at| at.elapsed() < WAKE_GAP) {
-                return Ok(());
-            }
-            woken.insert(key.clone(), Instant::now());
+        if !self.follow.woken.first(key.clone()) {
+            return Ok(());
         }
         let listening: HashSet<String> = {
             let following = self.follow.state.lock();
@@ -1064,7 +1056,7 @@ pub(crate) async fn wake(State(state): State<AppState>, signed: Signed) -> Respo
 /// again when it breaks, for as long as a device wants a room there.
 async fn run_uplink(state: AppState, federation: Arc<Federation>, hub: Arc<str>) {
     let stopping = state.stop.stopping.clone();
-    let mut wait = FIRST_REDIAL;
+    let mut waits = super::pauses(FIRST_REDIAL, MAX_REDIAL);
     loop {
         let dialed = tokio::select! {
             dialed = federation.open_link(&hub) => dialed,
@@ -1072,7 +1064,7 @@ async fn run_uplink(state: AppState, federation: Arc<Federation>, hub: Arc<str>)
         };
         let problem = match dialed {
             Ok(upgraded) => {
-                wait = FIRST_REDIAL;
+                waits = super::pauses(FIRST_REDIAL, MAX_REDIAL);
                 let config = WebSocketConfig::default()
                     .max_message_size(Some(MAX_FRAME))
                     .max_frame_size(Some(MAX_FRAME));
@@ -1080,7 +1072,7 @@ async fn run_uplink(state: AppState, federation: Arc<Federation>, hub: Arc<str>)
                     WebSocketStream::from_raw_socket(upgraded, Role::Client, Some(config)).await;
                 if serve_uplink(&state, &federation, &hub, socket).await {
                     // Over a limit: not at once again.
-                    wait = MAX_REDIAL;
+                    waits = super::pauses(MAX_REDIAL, MAX_REDIAL);
                 }
                 LookupProblem::Unreachable
             }
@@ -1145,10 +1137,9 @@ async fn run_uplink(state: AppState, federation: Arc<Federation>, hub: Arc<str>)
             }
         }
         tokio::select! {
-            _ = tokio::time::sleep(wait) => {}
+            _ = tokio::time::sleep(waits.next().unwrap_or(MAX_REDIAL)) => {}
             _ = stopping.cancelled() => return,
         }
-        wait = (wait * 2).min(MAX_REDIAL);
     }
 }
 
@@ -1232,8 +1223,8 @@ where
     tokio::pin!(unused);
     let mut writer_done = false;
     let hub_name = hub.to_string();
-    // Deliveries not taken for being over the byte limit, since when.
-    let mut strikes = (0u32, Instant::now());
+    // Deliveries not taken for being over the byte limit.
+    let strikes = super::Strikes::new(HUB_STRIKES, HUB_STRIKE_WINDOW);
     let why = loop {
         let msg = tokio::select! {
             msg = tokio::time::timeout(LINK_IDLE, stream.next()) => msg,
@@ -1283,11 +1274,7 @@ where
             // sending regardless loses the link.
             LinkFrame::Deliver { .. } if over => {
                 federation.count(hub, |t| t.refused += 1);
-                if strikes.1.elapsed() > HUB_STRIKE_WINDOW {
-                    strikes = (0, Instant::now());
-                }
-                strikes.0 += 1;
-                if strikes.0 > HUB_STRIKES {
+                if strikes.strike() {
                     break OVER_BYTES;
                 }
                 state.db.delivered_through(hub).await.map(|through| {

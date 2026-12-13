@@ -9,6 +9,7 @@ use std::path::Path;
 use anyhow::bail;
 use clap::Subcommand;
 use heimdall_proto::federation::{PairingTicket, federation_domain, key_fingerprint};
+use heimdall_server::clock::when;
 use heimdall_server::config::{FederationMode, FederationSection, FileConfig};
 use heimdall_server::db::{Db, PAIR_SCOPE};
 use heimdall_server::federation::{
@@ -107,13 +108,6 @@ pub enum PairCommand {
         /// The ticket's number, as `federation pair list` shows it.
         id: u64,
     },
-}
-
-/// A time for an operator to read: `2026-12-11 14:03 UTC`.
-fn when(at: i64) -> String {
-    jiff::Timestamp::from_second(at)
-        .map(|t| t.strftime("%Y-%m-%d %H:%M UTC").to_string())
-        .unwrap_or_else(|_| at.to_string())
 }
 
 /// The address of an account on another server, as addresses are

@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{OriginalUri, State};
@@ -75,11 +75,11 @@ pub(crate) struct Host {
     links: Mutex<HashMap<String, HostLink>>,
     /// What sends each server its queue.
     deliverers: Deliverers,
-    /// When each server with no link was last woken about each room.
-    woken: Mutex<HashMap<(String, String), Instant>>,
+    /// The servers with no link that were woken about a room lately.
+    woken: super::Lately<(String, String), WAKE_SECONDS>,
     /// Servers whose link was closed for sending past their limits, and
-    /// when each may open another.
-    barred: Mutex<HashMap<String, Instant>>,
+    /// may not open another yet.
+    barred: super::Lately<String, LINK_BARRED_SECONDS>,
     /// Each server's voice link, where audio for it goes.
     voices: Mutex<HashMap<String, Voice>>,
     /// The servers that were asked, since this server started, which
@@ -130,7 +130,7 @@ pub(super) const LINK_STRIKE_WINDOW: Duration = Duration::from_secs(60);
 
 /// How long a server whose link was closed for that may not open
 /// another.
-const LINK_BARRED: Duration = Duration::from_secs(300);
+const LINK_BARRED_SECONDS: u64 = 300;
 
 #[derive(Clone)]
 struct HostLink {
@@ -337,22 +337,17 @@ impl Federation {
     /// past its limits, on its live link or its voice link. How many
     /// seconds that is.
     pub(super) fn bar(&self, origin: &str) -> u64 {
-        self.host
-            .barred
-            .lock()
-            .insert(origin.to_string(), Instant::now() + LINK_BARRED);
-        LINK_BARRED.as_secs()
+        self.host.barred.note(origin.to_string());
+        LINK_BARRED_SECONDS
     }
 
     /// How many seconds `origin` must wait before it may open a link
     /// again, if its last was closed for sending past its limits.
     pub(crate) fn barred(&self, origin: &str) -> Option<u64> {
-        let mut barred = self.host.barred.lock();
-        let now = Instant::now();
-        barred.retain(|_, until| *until > now);
-        barred
-            .get(origin)
-            .map(|until| until.duration_since(now).as_secs().max(1))
+        self.host
+            .barred
+            .since(origin)
+            .map(|ago| LINK_BARRED_SECONDS.saturating_sub(ago.as_secs()).max(1))
     }
 
     /// Wakes what sends `domain` its queue, starting it if need be.
@@ -407,16 +402,8 @@ impl Federation {
                 }
                 continue;
             }
-            {
-                let mut woken = self.host.woken.lock();
-                let key = (domain.clone(), room.clone());
-                if woken
-                    .get(&key)
-                    .is_some_and(|at| at.elapsed() < Duration::from_secs(WAKE_SECONDS))
-                {
-                    continue;
-                }
-                woken.insert(key, Instant::now());
+            if !self.host.woken.first((domain.clone(), room.clone())) {
+                continue;
             }
             let (federation, room) = (self.clone(), room.clone());
             tokio::spawn(async move {
@@ -458,10 +445,6 @@ impl Federation {
     pub(crate) async fn tidy_hosting(&self, hourly: bool) {
         let at = u64::try_from(now()).unwrap_or(0);
         self.proofs.lock().retain(|_, forget_at| at < *forget_at);
-        self.host
-            .woken
-            .lock()
-            .retain(|_, at| at.elapsed() < Duration::from_secs(WAKE_SECONDS));
         self.host.tickets.tidy();
         if !hourly {
             return;
@@ -538,30 +521,29 @@ async fn run_deliverer(
     deliverer: Arc<Deliverer>,
 ) {
     let stopping = state.stop.stopping.clone();
-    let mut wait = FIRST_RETRY;
+    let mut waits = super::pauses(FIRST_RETRY, MAX_RETRY);
     loop {
         if stopping.is_cancelled() {
             return;
         }
         Deliverers::looking(&deliverer);
         match deliver_batch(&state, &federation, &domain).await {
-            Ok(true) => wait = FIRST_RETRY,
+            Ok(true) => waits = super::pauses(FIRST_RETRY, MAX_RETRY),
             Ok(false) => {
                 // Nothing waits, and nobody woke this since it looked:
                 // it ends, and is started again when something waits.
                 if federation.host.deliverers.idle(&domain, &deliverer) {
                     return;
                 }
-                wait = FIRST_RETRY;
+                waits = super::pauses(FIRST_RETRY, MAX_RETRY);
             }
             Err(e) => {
                 tracing::debug!(peer = %domain, "could not deliver to another server: {e:#}");
                 tokio::select! {
-                    _ = tokio::time::sleep(wait) => {}
+                    _ = tokio::time::sleep(waits.next().unwrap_or(MAX_RETRY)) => {}
                     _ = deliverer.retry.notified() => {}
                     _ = stopping.cancelled() => return,
                 }
-                wait = (wait * 2).min(MAX_RETRY);
             }
         }
     }
@@ -875,18 +857,16 @@ async fn serve(
             .check(&origin, bytes, new)
             .is_ok()
     };
-    let strike = |strikes: &mut (u32, Instant)| {
+    // Refusals for being over a limit.
+    let strikes = super::Strikes::new(LINK_STRIKES, LINK_STRIKE_WINDOW);
+    let strike = |kept_at_it: &mut bool| {
         federation.count(&origin, |t| t.refused += 1);
-        if strikes.1.elapsed() > LINK_STRIKE_WINDOW {
-            *strikes = (0, Instant::now());
-        }
-        strikes.0 += 1;
+        *kept_at_it |= strikes.strike();
     };
     let mut lists = federation.lists_read.load(Ordering::SeqCst);
-    // Refusals for being over a limit, since when.
-    let mut strikes = (0u32, Instant::now());
+    let mut kept_at_it = false;
     let why = loop {
-        if strikes.0 >= LINK_STRIKES {
+        if kept_at_it {
             let seconds = federation.bar(&origin);
             voice.close(b"your server kept sending past its limits");
             tracing::warn!(
@@ -963,7 +943,7 @@ async fn serve(
                     talkers.lock().remove(&conn);
                 }
                 if over {
-                    strike(&mut strikes);
+                    strike(&mut kept_at_it);
                     error(conn, TOO_FAST);
                     continue;
                 }
@@ -1040,7 +1020,7 @@ async fn serve(
                         .check(&origin, 1, new)
                         .is_err()
                 {
-                    strike(&mut strikes);
+                    strike(&mut kept_at_it);
                     error(conn, TOO_FAST);
                     continue;
                 }
@@ -1056,7 +1036,7 @@ async fn serve(
             }
             LinkFrame::Gone { conn } => {
                 if over {
-                    strike(&mut strikes);
+                    strike(&mut kept_at_it);
                 }
                 if let Some(remote) = conns.remove(&conn) {
                     state.rooms.lock().disconnect(remote.conn);
@@ -1065,7 +1045,7 @@ async fn serve(
             }
             LinkFrame::Delivered { through } => {
                 if over {
-                    strike(&mut strikes);
+                    strike(&mut kept_at_it);
                 }
                 acked.send_modify(|(answers, has)| {
                     *answers += 1;

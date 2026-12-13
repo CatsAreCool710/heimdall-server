@@ -545,13 +545,7 @@ fn check_invite(uses: u32, days: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// Unix time as a plain UTC date and time, as the command line and the
-/// web pages show it.
-pub fn when(ts: i64) -> String {
-    chrono::DateTime::from_timestamp(ts, 0)
-        .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
-        .unwrap_or_else(|| ts.to_string())
-}
+pub use crate::clock::when;
 
 /// `heimdall-server invite create|list|revoke`: does it as the server
 /// itself (an invitation from the command line has no maker) and returns

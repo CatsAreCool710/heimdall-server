@@ -40,10 +40,25 @@ static LAST: Mutex<Option<Look>> = Mutex::new(None);
 /// 2026, 14:00 UTC". The apps say times in the person's own time; the
 /// server does not know it.
 pub fn utc_words(at: i64) -> String {
-    match chrono::DateTime::from_timestamp(at, 0) {
-        Some(time) => time.format("%-d %B %Y, %H:%M UTC").to_string(),
-        None => "a time too far off to write".into(),
+    match jiff::Timestamp::from_second(at) {
+        Ok(time) => time.strftime("%-d %B %Y, %H:%M UTC").to_string(),
+        Err(_) => "a time too far off to write".into(),
     }
+}
+
+/// A time for an operator to read, on the command line and the web
+/// pages: `2026-12-11 14:03 UTC`.
+pub fn when(at: i64) -> String {
+    jiff::Timestamp::from_second(at)
+        .map(|time| time.strftime("%Y-%m-%d %H:%M UTC").to_string())
+        .unwrap_or_else(|_| at.to_string())
+}
+
+/// A day for an operator to read: `11 December 2026`.
+pub fn day(at: i64) -> String {
+    jiff::Timestamp::from_second(at)
+        .map(|time| time.strftime("%-d %B %Y").to_string())
+        .unwrap_or_else(|_| at.to_string())
 }
 
 /// The setting the last trusted wall clock time is kept under.

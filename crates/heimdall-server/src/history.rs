@@ -51,7 +51,7 @@ const MOTD_SETTING: &str = "motd";
 /// Now, in seconds since 1970, by the server's one clock (a debug build may
 /// be set off for tests).
 pub fn now() -> i64 {
-    chrono::Utc::now().timestamp() + test_clock_offset()
+    jiff::Timestamp::now().as_second() + test_clock_offset()
 }
 
 /// Tests set `HEIMDALL_TEST_CLOCK_OFFSET` (seconds) to run a server whose

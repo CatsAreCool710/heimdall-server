@@ -780,8 +780,8 @@ Any member can make a link unless the channel's Admins keep that to the
 channel's staff. You can list and revoke links from the command line:
 
 - `channel link list ROOM` lists the open links, one a line, as in "12:
-  made by kim@example.org at 2026-12-12T09:30:00Z, label Choir, ends
-  2026-12-19T09:30:00Z, 3 uses left, used 2 times." A link with no end
+  made by kim@example.org at 2026-12-12 09:30 UTC, label Choir, ends
+  2026-12-19 09:30 UTC, 3 uses left, used 2 times." A link with no end
   says "does not end", and one with no number says "any number of uses".
   With none it says "No open invite links."
 - `channel link revoke ROOM ID` revokes one link by its number: "Revoked

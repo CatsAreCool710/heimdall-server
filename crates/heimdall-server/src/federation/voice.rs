@@ -337,7 +337,7 @@ pub(crate) async fn accept(
     // Audio dropped for being over the limit, since when. It counts
     // against the server as requests past the limit do on its live
     // link: a server that keeps at it loses both links for a while.
-    let mut strikes = (0u32, Instant::now());
+    let strikes = super::Strikes::new(super::host::LINK_STRIKES, super::host::LINK_STRIKE_WINDOW);
     let why = loop {
         let within = tokio::select! {
             datagram = conn.read_datagram() => match datagram {
@@ -357,20 +357,14 @@ pub(crate) async fn accept(
             }
             _ = stopping.cancelled() => break "this server is stopping",
         };
-        if !within {
-            if strikes.1.elapsed() > super::host::LINK_STRIKE_WINDOW {
-                strikes = (0, Instant::now());
-            }
-            strikes.0 += 1;
-            if strikes.0 >= super::host::LINK_STRIKES {
-                let seconds = federation.bar(&origin);
-                tracing::warn!(
-                    peer = %origin,
-                    seconds,
-                    "closed the voice link of a server that kept sending audio past its limits; it may open a link again after that long"
-                );
-                break "your server kept sending past its limits";
-            }
+        if !within && strikes.strike() {
+            let seconds = federation.bar(&origin);
+            tracing::warn!(
+                peer = %origin,
+                seconds,
+                "closed the voice link of a server that kept sending audio past its limits; it may open a link again after that long"
+            );
+            break "your server kept sending past its limits";
         }
         if !federation.allows(&origin) {
             break "this server no longer talks to it";
@@ -386,11 +380,11 @@ pub(crate) async fn accept(
 /// it breaks. The live link's task runs it, and stops it when the live
 /// link closes.
 pub(crate) async fn run(state: AppState, federation: Arc<Federation>, hub: Arc<str>, voice: Voice) {
-    let mut wait = FIRST_REDIAL;
+    let mut waits = super::pauses(FIRST_REDIAL, MAX_REDIAL);
     loop {
         match tokio::time::timeout(DIAL_TIMEOUT, dial(&federation, &hub)).await {
             Ok(Ok(dialed)) => {
-                wait = FIRST_REDIAL;
+                waits = super::pauses(FIRST_REDIAL, MAX_REDIAL);
                 tracing::info!(peer = %hub, "opened a voice link to another server");
                 let why = serve(&state, &federation, &hub, &voice, dialed).await;
                 tracing::info!(peer = %hub, why, "the voice link to another server closed");
@@ -404,8 +398,7 @@ pub(crate) async fn run(state: AppState, federation: Arc<Federation>, hub: Arc<s
                 tracing::info!(peer = %hub, "opening a voice link to another server took too long");
             }
         }
-        tokio::time::sleep(wait).await;
-        wait = (wait * 2).min(MAX_REDIAL);
+        tokio::time::sleep(waits.next().unwrap_or(MAX_REDIAL)).await;
     }
 }
 

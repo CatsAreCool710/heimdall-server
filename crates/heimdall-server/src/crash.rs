@@ -56,7 +56,7 @@ fn report(info: &std::panic::PanicHookInfo<'_>) -> String {
 /// on disk.
 fn write(dir: &Path, report: &str) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
-    let stamp = chrono::Local::now().format("%Y-%m-%d-%H%M%S");
+    let stamp = jiff::ZonedDateTime::now().strftime("%Y-%m-%d-%H%M%S");
     // Two panics in one second: the later one gets a number.
     let mut n = 0;
     loop {

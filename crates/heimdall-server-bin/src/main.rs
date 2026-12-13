@@ -1806,12 +1806,7 @@ async fn public_channel(db: &Db, name: &str, domain: &str) -> anyhow::Result<(St
 /// of it.
 /// An invite link as `channel link list` shows it: never the link.
 fn invite_link_line(link: &heimdall_proto::TicketInfo) -> String {
-    let when = |at: u64| {
-        i64::try_from(at)
-            .ok()
-            .and_then(|at| jiff::Timestamp::from_second(at).ok())
-            .map_or_else(|| at.to_string(), |at| at.to_string())
-    };
+    let when = |at: u64| heimdall_server::clock::when(i64::try_from(at).unwrap_or(i64::MAX));
     let mut line = format!(
         "{}: made by {} at {}",
         link.id,
