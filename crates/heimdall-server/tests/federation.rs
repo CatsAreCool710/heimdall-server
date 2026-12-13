@@ -2371,14 +2371,19 @@ async fn a_hub_that_sends_more_bytes_than_it_may_waits_and_then_loses_the_link()
     hub_says(&mut hub, &batch(1)).await;
     assert_eq!(taken_through(&mut hub).await, 5);
     // A room event cannot wait. One that does not fit closes the link.
+    // It is as long as a message may be, which the link lets through
+    // after four seconds: a short one fits again some hundredths of a
+    // second after the batch, and a busy machine takes longer than
+    // that to send it.
     hub_says(
         &mut hub,
         &LinkFrame::Events {
             to: vec![conn],
-            event: RoomEvent::Nudged {
+            event: RoomEvent::Message {
                 room: room.clone(),
-                from: 1,
-                data: vec![1; 8],
+                seq: 0,
+                at: now,
+                data: vec![1; heimdall_proto::MAX_MESSAGE],
             },
         },
     )
@@ -2515,18 +2520,27 @@ async fn voice_latency_across_servers() {
     );
 }
 
-/// The time to sign with: the clock's, but never the same twice, as
-/// the apps do, so nothing signed is the same as something signed
-/// before.
+/// The time to sign with: the clock's, but never the same twice in one
+/// test, as the apps do, so nothing signed is the same as something
+/// signed before.
+///
+/// The count is the test's own: a test's body runs on its own thread.
+/// One count for all the tests ran ahead of the clock by a second for
+/// each call any of them made, and past two minutes ahead a server
+/// refuses what is signed, in whichever test asked last.
 fn unix_now() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static LAST: AtomicU64 = AtomicU64::new(0);
+    thread_local! {
+        static LAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    LAST.fetch_max(now, Ordering::SeqCst);
-    LAST.fetch_add(1, Ordering::SeqCst)
+    LAST.with(|last| {
+        let at = last.get().max(now);
+        last.set(at + 1);
+        at
+    })
 }
 
 /// What one of a channel's staff puts where a request carries their
@@ -3518,6 +3532,11 @@ async fn a_report_is_passed_on_only_as_its_reporter_allows() {
     // lines read "The reporter" and the bystander's "Another member".
     // The note stays behind unless Kim chose to send it. The room is
     // named only where that server hosts it.
+    // The other server answers first and keeps a report after.
+    settles("the reports did not arrive", || async {
+        net.db.reports(false).await.unwrap().len() == 3
+    })
+    .await;
     let there = net.db.reports(false).await.unwrap();
     assert_eq!(there.len(), 3);
     assert!(there.iter().all(|k| {
@@ -3681,6 +3700,11 @@ async fn a_report_passed_on_names_no_local_channel_and_no_local_account() {
         staff_asks(&mut staff, AdminRequest::ForwardReport { id: id.clone() }).await,
         format!("Passed report {id} on to {NET}, without the reporter's name and with their note.")
     );
+    // The other server answers first and keeps the report after.
+    settles("the report did not arrive", || async {
+        net.db.reports(true).await.unwrap().len() == 1
+    })
+    .await;
     let there = net.db.reports(true).await.unwrap();
     assert_eq!(there.len(), 1);
     let got = &there[0].report;
@@ -6261,8 +6285,7 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
         accept: Option<heimdall_proto::JoinAccept>,
     ) -> Result<(), TicketRefusal> {
         // A proof is taken once: each is made for a second of its own.
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let at = unix_now() + NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let at = unix_now();
         while person.challenge.is_empty() {
             assert!(person.pull(WAIT).await, "no challenge");
         }
