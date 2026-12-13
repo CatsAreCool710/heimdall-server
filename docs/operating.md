@@ -783,6 +783,36 @@ Revoking links does not put anyone out. To close a channel, see
 made before your server had join tickets hold a key and no ticket, and
 let nobody new in. Members share new links.
 
+### Guest passes
+
+A join ticket to an invite-only channel can be a guest pass: its maker
+gives it a length, at most 30 days, and whoever joins with it is a
+member for that long, counted from joining. Your server keeps the end
+with the membership and tells the channel's members who is a guest
+until when.
+
+- Your server looks for passes that are over every 2 seconds. It puts
+  the guest's connections out, forgets the membership, and tells the
+  channel's members. The account opens the channel again only with a
+  new ticket.
+- A guest who left still holds the channel's key. Your server tells the
+  channel's admins and owners who are connected that the channel is due
+  a move to a new key, and tells each of them who opens the channel
+  while a move is due. It does so at most once an hour after the
+  channel's key last moved, so guests who leave within an hour are
+  covered by one move. One of their apps moves the channel. Your server
+  cannot: it has no key. Until one of them is connected, the channel
+  keeps its key.
+- An admin or owner of the channel can make a guest a member whose time
+  does not end. Someone on the channel's staff is never put out as a
+  guest.
+- A guest counts as a member for the limit on members.
+- There is no setting and no operator command for guest passes. Nothing
+  about one is written to the log or the audit record.
+
+Migration 0039 adds `join_tickets.guest`, `channel_members.guest_until`
+and the table `guest_key_moves`.
+
 ### Contact links
 
 A person can share a contact link, which lets whoever holds it send

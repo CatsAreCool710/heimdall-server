@@ -324,6 +324,7 @@ async fn sweep(state: &AppState) -> anyhow::Result<()> {
     state.db.cap_voice(state.config.voice_total).await?;
     state.db.cap_text(state.config.text_total).await?;
     state.db.sweep_announcements(now).await?;
+    state.db.sweep_key_moves().await?;
     state
         .db
         .sweep_reports(state.config.reports.times(), now)

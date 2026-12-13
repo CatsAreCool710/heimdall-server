@@ -144,6 +144,7 @@ fn let_in_request(key: &RoomKey) -> RoomRequest {
         label: None,
         expires_in: None,
         uses: None,
+        guest: None,
         signature: None,
     }
 }
@@ -5761,6 +5762,7 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
         label: None,
         expires_in: None,
         uses: Some(1),
+        guest: None,
         signature: None,
     })
     .await;
@@ -5791,6 +5793,7 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
         label: Some("From Sam".into()),
         expires_in: Some(3600),
         uses: None,
+        guest: None,
         signature: None,
     })
     .await;
@@ -5802,6 +5805,73 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
     assert_eq!(listed[0].label.as_deref(), Some("From Sam"));
     assert_eq!(kept(&all[1]).await, 0);
     assert_eq!(try_open(&mut ana, &key, Some(&sams)).await, Ok(()));
+
+    // A guest pass works for someone on another server as for one of
+    // the hub's own: Bo of example.net is a guest for two seconds. He
+    // and the members here and there are told until when. Then the
+    // hub puts him out, tells him through his server, tells the
+    // members, and tells the owner that the key is due a move.
+    all[1].db.create_user("Bo", PASSWORD).await.unwrap();
+    let mut bo = Person::login(&all[1], "Bo", "bo-device").await;
+    let bo_address = bo.address.clone();
+    let pass = JoinTicket::random();
+    kim.ask(RoomRequest::CreateTicket {
+        room: room.clone(),
+        hash: pass.hash().to_vec(),
+        label: None,
+        expires_in: None,
+        uses: Some(1),
+        guest: Some(2),
+        signature: None,
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::TicketCreated { .. }).then_some(()))
+        .await;
+    // By the clock itself: `unix_now` runs ahead of it.
+    let clock = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let before = clock();
+    assert_eq!(try_open(&mut bo, &key, Some(&pass)).await, Ok(()));
+    let guests = |e: RoomEvent| match e {
+        RoomEvent::Passes { guests, .. } if !guests.is_empty() => Some(guests),
+        _ => None,
+    };
+    for person in [&mut kim, &mut sam, &mut bo] {
+        let guests = person.find(guests).await;
+        assert_eq!(guests.len(), 1, "{guests:?}");
+        assert_eq!(guests[0].address, bo_address);
+        assert!(
+            (before + 2..=before + 4).contains(&guests[0].until),
+            "{guests:?}"
+        );
+    }
+    bo.find(|e| matches!(e, RoomEvent::GuestEnded { .. }).then_some(()))
+        .await;
+    for person in [&mut kim, &mut sam] {
+        let who = person
+            .find(|e| match e {
+                RoomEvent::GuestsEnded { who, .. } => Some(who),
+                _ => None,
+            })
+            .await;
+        assert_eq!(who, std::slice::from_ref(&bo_address));
+    }
+    kim.find(|e| matches!(e, RoomEvent::KeyMoveDue { .. }).then_some(()))
+        .await;
+    assert!(clock() <= before + 6, "the pass ended late");
+    // Bo is no member any more, and the pass is used up.
+    assert_eq!(
+        try_open(&mut bo, &key, None).await,
+        Err(TicketRefusal::Needed)
+    );
+    assert_eq!(
+        try_open(&mut bo, &key, Some(&pass)).await,
+        Err(TicketRefusal::UsedUp)
+    );
     // Nothing of it is in either server's record of staff actions.
     for server in &all {
         assert!(server.db.audit_list(0).await.unwrap().is_empty());

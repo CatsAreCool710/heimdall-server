@@ -16,6 +16,7 @@ pub mod config;
 pub mod crash;
 pub mod db;
 pub mod federation;
+mod guests;
 pub mod history;
 pub mod hub;
 pub mod logging;
@@ -440,6 +441,7 @@ pub async fn serve_until(
     let recorder = history::start_recorder(&state);
     clock::load(&state.db).await?;
     background.spawn(history::sweeper(state.clone()));
+    background.spawn(guests::sweeper(state.clone()));
     background.spawn(restart::watch(state.clone()));
     if let Some(federation) = state.federation.clone() {
         federation::Federation::start_hosting(&state, &mut background).await?;

@@ -57,6 +57,13 @@ pub fn ticket_terms(
     Some((label, expires_at))
 }
 
+/// What a join ticket makes of whoever joins with it, beyond a member.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TicketPass {
+    /// A guest, for this many seconds from joining.
+    pub guest: Option<u32>,
+}
+
 impl Db {
     /// Whether account `user_id` ever opened channel `room`, as far back
     /// as members are kept.
@@ -81,6 +88,31 @@ impl Db {
         expires_at: Option<i64>,
         uses: Option<u32>,
     ) -> anyhow::Result<Option<u64>> {
+        self.create_pass(
+            room,
+            hash,
+            by,
+            label,
+            expires_at,
+            uses,
+            TicketPass::default(),
+        )
+        .await
+    }
+
+    /// As [`Db::create_ticket`], for a ticket that makes whoever joins
+    /// with it what `pass` says.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_pass(
+        &self,
+        room: &str,
+        hash: &[u8],
+        by: &str,
+        label: Option<&str>,
+        expires_at: Option<i64>,
+        uses: Option<u32>,
+        pass: TicketPass,
+    ) -> anyhow::Result<Option<u64>> {
         let now = crate::history::now();
         let mut tx = self.pool.begin().await?;
         let (open, same): (i64, i64) = sqlx::query_as(&open_at(
@@ -97,8 +129,9 @@ impl Db {
             return Ok(None);
         }
         let id = sqlx::query(
-            "INSERT INTO join_tickets (room, hash, maker, label, created_at, expires_at, uses_left)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO join_tickets
+                    (room, hash, maker, label, created_at, expires_at, uses_left, guest)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(room)
         .bind(hash)
@@ -107,6 +140,7 @@ impl Db {
         .bind(now)
         .bind(expires_at)
         .bind(uses)
+        .bind(pass.guest)
         .execute(&mut *tx)
         .await?
         .last_insert_rowid();
@@ -118,7 +152,8 @@ impl Db {
     /// those the account at address `by` made, or all of them.
     pub async fn tickets(&self, room: &str, by: Option<&str>) -> anyhow::Result<Vec<TicketInfo>> {
         let rows = sqlx::query(&open_at(
-            "SELECT id, maker, label, created_at, expires_at, uses_left, used FROM join_tickets
+            "SELECT id, maker, label, created_at, expires_at, uses_left, used, guest
+               FROM join_tickets
               WHERE room = ?1 AND {open} AND (?3 IS NULL OR maker = ?3) ORDER BY id",
             "?2",
         ))
@@ -140,6 +175,9 @@ impl Db {
                     .get::<Option<i64>, _>("uses_left")
                     .map(|n| u32::try_from(n).unwrap_or(0)),
                 used: u32::try_from(row.get::<i64, _>("used")).unwrap_or(u32::MAX),
+                guest: row
+                    .get::<Option<i64>, _>("guest")
+                    .and_then(|s| u32::try_from(s).ok()),
             })
             .collect())
     }
@@ -186,20 +224,34 @@ impl Db {
         Ok(u32::try_from(open).unwrap_or(u32::MAX))
     }
 
-    /// Takes one use of `ticket` for `room`, or says why it lets nobody
-    /// in. The ticket is compared by its hash with every one the room
-    /// has, each in constant time, and the use is taken in one
-    /// statement: of two that come for the last use, one gets it.
+    /// Takes one use of `ticket` for `room` and says what it makes of
+    /// whoever joins with it, or says why it lets nobody in. The ticket
+    /// is compared by its hash with every one the room has, each in
+    /// constant time, and the use is taken in one statement: of two
+    /// that come for the last use, one gets it.
     pub async fn use_ticket(
         &self,
         room: &str,
         ticket: &JoinTicket,
-    ) -> anyhow::Result<Result<(), TicketRefusal>> {
+    ) -> anyhow::Result<Result<TicketPass, TicketRefusal>> {
         let Some(id) = self.find_ticket(room, ticket).await? else {
             return Ok(Err(TicketRefusal::Unknown));
         };
         let mut tx = self.pool.begin().await?;
-        let took = Self::take_use(&mut tx, id).await?;
+        let took = match Self::take_use(&mut tx, id).await? {
+            Ok(()) => {
+                let row = sqlx::query("SELECT guest FROM join_tickets WHERE id = ?")
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                Ok(TicketPass {
+                    guest: row
+                        .get::<Option<i64>, _>("guest")
+                        .and_then(|s| u32::try_from(s).ok()),
+                })
+            }
+            Err(why) => Err(why),
+        };
         tx.commit().await?;
         Ok(took)
     }
@@ -518,9 +570,15 @@ mod tests {
             db.use_ticket("r", &JoinTicket::random()).await.unwrap(),
             Err(TicketRefusal::Unknown)
         );
-        assert_eq!(db.use_ticket("r", &ticket).await.unwrap(), Ok(()));
+        assert_eq!(
+            db.use_ticket("r", &ticket).await.unwrap(),
+            Ok(TicketPass::default())
+        );
         assert_eq!(db.tickets("r", None).await.unwrap()[0].uses_left, Some(1));
-        assert_eq!(db.use_ticket("r", &ticket).await.unwrap(), Ok(()));
+        assert_eq!(
+            db.use_ticket("r", &ticket).await.unwrap(),
+            Ok(TicketPass::default())
+        );
         assert_eq!(
             db.use_ticket("r", &ticket).await.unwrap(),
             Err(TicketRefusal::UsedUp)
@@ -547,7 +605,10 @@ mod tests {
             .unwrap()
             .unwrap();
         for _ in 0..5 {
-            assert_eq!(db.use_ticket("r", &open).await.unwrap(), Ok(()));
+            assert_eq!(
+                db.use_ticket("r", &open).await.unwrap(),
+                Ok(TicketPass::default())
+            );
         }
         let listed = db.tickets("r", None).await.unwrap();
         assert_eq!((listed[0].uses_left, listed[0].used), (None, 5));
@@ -619,7 +680,10 @@ mod tests {
             db.use_ticket("r", &two).await.unwrap(),
             Err(TicketRefusal::Unknown)
         );
-        assert_eq!(db.use_ticket("r", &one).await.unwrap(), Ok(()));
+        assert_eq!(
+            db.use_ticket("r", &one).await.unwrap(),
+            Ok(TicketPass::default())
+        );
         assert_eq!(db.revoke_tickets("r").await.unwrap(), 2);
         for ticket in [&one, &three] {
             assert_eq!(
@@ -628,6 +692,42 @@ mod tests {
             );
         }
         assert_eq!(db.revoke_tickets("r").await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_guest_pass_says_how_long_its_holder_stays() {
+        let db = db().await;
+        let pass = JoinTicket::random();
+        let id = db
+            .create_pass(
+                "r",
+                &pass.hash(),
+                "kim@example.org",
+                None,
+                None,
+                Some(2),
+                TicketPass { guest: Some(3600) },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let listed = db.tickets("r", None).await.unwrap();
+        assert_eq!((listed[0].id, listed[0].guest), (id, Some(3600)));
+        assert_eq!(
+            db.use_ticket("r", &pass).await.unwrap(),
+            Ok(TicketPass { guest: Some(3600) })
+        );
+        // A ticket that is no guest pass makes a member.
+        let plain = JoinTicket::random();
+        db.create_ticket("r", &plain.hash(), "kim@example.org", None, None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            db.use_ticket("r", &plain).await.unwrap(),
+            Ok(TicketPass::default())
+        );
+        assert_eq!(db.tickets("r", None).await.unwrap()[1].guest, None);
     }
 
     #[tokio::test]

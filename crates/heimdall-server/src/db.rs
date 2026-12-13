@@ -24,6 +24,7 @@ mod accounts;
 mod across;
 mod actions;
 mod federation;
+mod guests;
 mod listings;
 mod messages;
 mod reports;
@@ -34,6 +35,7 @@ pub use accounts::NewInvite;
 pub use across::{Waiting, hub_key};
 pub use actions::WaitingWarning;
 pub use federation::{RemoteAnswer, StoredKey, StoredPeer, StoredRemote, Traffic};
+pub use guests::Guest;
 pub use messages::{Kind, NewTurn, StoredTurn, Window};
 pub use reports::{
     AuditEntry, KeptReport, MAX_REPORTS, MoreReport, NewReportRow, ReportTimes, Standing, Withdrawn,
@@ -42,7 +44,7 @@ pub use security::{
     BACKUP_CODES, Grant, GrantKind, GrantState, LoginRecord, StoredPasskey, TotpSecret,
     normalize_user_code,
 };
-pub use tickets::{contact_scope, ticket_terms};
+pub use tickets::{TicketPass, contact_scope, ticket_terms};
 
 /// The schema, as sqlx migrations in `migrations/`, built into the program.
 /// Each runs once, in order, and is checksummed: a released migration must
@@ -2999,6 +3001,18 @@ impl Db {
                 .execute(&mut *tx)
                 .await?;
         }
+        // The key is new: no move is due for the guests who left, and
+        // the next is due an hour from now at the earliest.
+        sqlx::query("DELETE FROM guest_key_moves WHERE room IN (?1, ?2)")
+            .bind(m.new_room)
+            .bind(m.room)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO guest_key_moves (room, due, moved_at) VALUES (?, 0, ?)")
+            .bind(m.new_room)
+            .bind(crate::history::now())
+            .execute(&mut *tx)
+            .await?;
         // The channel's history does not move with it, and the welcome
         // message is sealed with the old room's keys.
         for sql in [

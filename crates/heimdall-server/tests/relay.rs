@@ -4356,6 +4356,7 @@ fn let_in_request(key: &RoomKey) -> RoomRequest {
         label: None,
         expires_in: None,
         uses: None,
+        guest: None,
         signature: None,
     }
 }
@@ -8247,6 +8248,7 @@ fn create_ticket(
         label: None,
         expires_in: None,
         uses,
+        guest: None,
         signature,
     }
 }
@@ -8298,6 +8300,7 @@ async fn an_invite_only_channel_takes_new_members_only_with_a_ticket() {
             label: Some(" Choir ".into()),
             expires_in: Some(3600),
             uses: Some(1),
+            guest: None,
             signature: None,
         },
     )
@@ -8318,6 +8321,7 @@ async fn an_invite_only_channel_takes_new_members_only_with_a_ticket() {
         label: label.map(str::to_string),
         expires_in,
         uses,
+        guest: None,
         signature: None,
     };
     let long = "x".repeat(65);
@@ -9762,4 +9766,248 @@ async fn an_account_makes_lists_checks_and_revokes_its_contact_tickets() {
             }
         );
     }
+}
+
+/// The next room event that `pick` takes, waited for up to ten seconds:
+/// for what the server does by its clock.
+async fn wait_room_long(ws: &mut Ws, pick: impl Fn(&RoomEvent) -> bool) -> RoomEvent {
+    let until = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match ws.room.pop_front() {
+            Some(event) if pick(&event) => return event,
+            Some(_) => {}
+            None => {
+                assert!(
+                    tokio::time::Instant::now() < until,
+                    "timed out waiting for a room event"
+                );
+                ws.pull(WAIT).await;
+            }
+        }
+    }
+}
+
+/// A guest pass makes whoever joins with it a member for a time. The
+/// room is told who is a guest until when; at the end the server puts
+/// the guest out, forgets the membership, and tells the room and the
+/// channel's admins, who move the channel to a new key. An admin can
+/// make a guest a member whose time does not end.
+#[tokio::test]
+async fn a_guest_is_put_out_when_the_pass_ends() {
+    use heimdall_proto::{GuestInfo, JoinTicket, TicketRefusal};
+    let server = start().await;
+    let mut kim = connect(&server.url, "Kim").await;
+    let mut sam = connect(&server.url, "Sam").await;
+    let mut ana = connect(&server.url, "Ana").await;
+    let admin = ChannelAdmin::generate();
+    let key = RoomKey::random();
+    let room = key.id();
+    // Kim is the channel's owner, under her own address.
+    let roster = heimdall_proto::moderation::NextRoster::first(&room).roster(vec![
+        heimdall_proto::moderation::Admin {
+            address: "kim@example.org".into(),
+            ..admin.admin()
+        },
+    ]);
+    send_room(
+        &mut kim.ws,
+        RoomRequest::PrivateChannelCreate {
+            federated: false,
+            room: room.clone(),
+            roster: admin.0.sign_roster(&roster),
+            rules: None,
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::PrivateChannel { room: room.clone() }
+    );
+    let opened = |event: RoomEvent| matches!(event, RoomEvent::Opened { .. });
+    assert!(opened(open_with(&mut kim, &key, None).await));
+    let pass_for = |ticket: &JoinTicket, guest| RoomRequest::CreateTicket {
+        room: room.clone(),
+        hash: ticket.hash().to_vec(),
+        label: None,
+        expires_in: None,
+        uses: Some(2),
+        guest,
+        signature: None,
+    };
+
+    // A pass lasts 30 days at most, and not no time at all.
+    let pass = JoinTicket::random();
+    for bad in [0, heimdall_proto::MOST_GUEST_SECONDS + 1] {
+        send_room(&mut kim.ws, pass_for(&pass, Some(bad))).await;
+        refused(&mut kim.ws, &room, "create_ticket", "30 days at most").await;
+    }
+    send_room(&mut kim.ws, pass_for(&pass, Some(4))).await;
+    assert!(matches!(
+        answer(&mut kim).await,
+        RoomEvent::TicketCreated { .. }
+    ));
+    // The list says it is a guest pass, and for how long.
+    send_room(
+        &mut kim.ws,
+        RoomRequest::ListTickets {
+            room: room.clone(),
+            signature: None,
+        },
+    )
+    .await;
+    let RoomEvent::Tickets { tickets, .. } = answer(&mut kim).await else {
+        panic!("no list");
+    };
+    assert_eq!(tickets[0].guest, Some(4));
+
+    // Sam and Ana join with it: both are guests, and everyone in the
+    // room is told until when.
+    let before = heimdall_server::history::now();
+    assert!(opened(open_with(&mut sam, &key, Some(&pass)).await));
+    assert!(opened(open_with(&mut ana, &key, Some(&pass)).await));
+    let guests_of = |event: RoomEvent| match event {
+        RoomEvent::Passes { guests, .. } => guests,
+        other => panic!("expected passes, got {other:?}"),
+    };
+    let passes = |e: &RoomEvent| matches!(e, RoomEvent::Passes { guests, .. } if guests.len() == 2);
+    for person in [&mut kim, &mut sam, &mut ana] {
+        let guests = guests_of(wait_room(&mut person.ws, passes).await);
+        let mut who: Vec<&str> = guests.iter().map(|g| g.address.as_str()).collect();
+        who.sort_unstable();
+        assert_eq!(who, ["ana@example.org", "sam@example.org"]);
+        for GuestInfo { until, .. } in &guests {
+            let until = i64::try_from(*until).unwrap();
+            assert!((before + 4..=before + 6).contains(&until), "{until}");
+        }
+    }
+
+    // Only the channel's admins and owners make a guest a member: not
+    // the guest, not with a signature for someone else, and nobody who
+    // is no guest.
+    let keep = |who: &str, signature: Vec<u8>| RoomRequest::KeepGuest {
+        room: room.clone(),
+        who: who.into(),
+        signature,
+    };
+    let signed = |challenge: &[u8], who: &str| {
+        admin.sign_action(challenge, &room, &heimdall_proto::guest_keep_action(who))
+    };
+    let other = ChannelAdmin::generate();
+    send_room(
+        &mut ana.ws,
+        keep(
+            "ana@example.org",
+            other.sign_action(
+                &ana.challenge,
+                &room,
+                &heimdall_proto::guest_keep_action("ana@example.org"),
+            ),
+        ),
+    )
+    .await;
+    refused(
+        &mut ana.ws,
+        &room,
+        "keep_guest",
+        "Only the channel's admins",
+    )
+    .await;
+    send_room(
+        &mut kim.ws,
+        keep("ana@example.org", signed(&kim.challenge, "sam@example.org")),
+    )
+    .await;
+    refused(
+        &mut kim.ws,
+        &room,
+        "keep_guest",
+        "Only the channel's admins",
+    )
+    .await;
+    send_room(
+        &mut kim.ws,
+        keep("kim@example.org", signed(&kim.challenge, "kim@example.org")),
+    )
+    .await;
+    refused(&mut kim.ws, &room, "keep_guest", "not a guest").await;
+    // Kim keeps Ana, typed as people type a name.
+    send_room(
+        &mut kim.ws,
+        keep("Ana", signed(&kim.challenge, "ana@example.org")),
+    )
+    .await;
+    for person in [&mut kim, &mut sam, &mut ana] {
+        let guests =
+            guests_of(wait_room(&mut person.ws, |e| matches!(e, RoomEvent::Passes { .. })).await);
+        assert_eq!(guests.len(), 1);
+        assert_eq!(guests[0].address, "sam@example.org");
+    }
+
+    // Sam's pass ends: Sam is told and put out, and the room is told
+    // who left. Kim, an owner, is told the key is due a move.
+    let ended = wait_room_long(&mut sam.ws, |e| matches!(e, RoomEvent::GuestEnded { .. })).await;
+    assert_eq!(ended, RoomEvent::GuestEnded { room: room.clone() });
+    let after = heimdall_server::history::now();
+    assert!(
+        (before + 4..=before + 9).contains(&after),
+        "{before} {after}"
+    );
+    for person in [&mut kim, &mut ana] {
+        let left = wait_room_long(&mut person.ws, |e| {
+            matches!(e, RoomEvent::GuestsEnded { .. })
+        })
+        .await;
+        assert_eq!(
+            left,
+            RoomEvent::GuestsEnded {
+                room: room.clone(),
+                who: vec!["sam@example.org".into()],
+            }
+        );
+        assert!(guests_of(answer(person).await).is_empty());
+    }
+    let due = wait_room_long(&mut kim.ws, |e| matches!(e, RoomEvent::KeyMoveDue { .. })).await;
+    assert_eq!(due, RoomEvent::KeyMoveDue { room: room.clone() });
+
+    // Sam is no member any more: the key alone opens nothing, and the
+    // pass has let in the two it was for. Ana stays, and comes back
+    // without a ticket.
+    assert_eq!(
+        open_with(&mut sam, &key, None).await,
+        RoomEvent::TicketRefused {
+            room: room.clone(),
+            why: TicketRefusal::Needed,
+        }
+    );
+    assert_eq!(
+        open_with(&mut sam, &key, Some(&pass)).await,
+        RoomEvent::TicketRefused {
+            room: room.clone(),
+            why: TicketRefusal::UsedUp,
+        }
+    );
+    send_room(&mut ana.ws, RoomRequest::Leave { room: room.clone() }).await;
+    assert!(opened(open_with(&mut ana, &key, None).await));
+    // Kim, who opens the channel again while the move is due, is told.
+    send_room(&mut kim.ws, RoomRequest::Leave { room: room.clone() }).await;
+    assert!(opened(open_with(&mut kim, &key, None).await));
+    assert_eq!(
+        wait_room(&mut kim.ws, |e| matches!(e, RoomEvent::KeyMoveDue { .. })).await,
+        RoomEvent::KeyMoveDue { room: room.clone() }
+    );
+    // A new pass lets Sam in again, as a guest again.
+    let again = JoinTicket::random();
+    send_room(&mut kim.ws, pass_for(&again, Some(3600))).await;
+    assert!(matches!(
+        wait_room(&mut kim.ws, |e| matches!(
+            e,
+            RoomEvent::TicketCreated { .. }
+        ))
+        .await,
+        RoomEvent::TicketCreated { .. }
+    ));
+    assert!(opened(open_with(&mut sam, &key, Some(&again)).await));
+    let guests = guests_of(wait_room(&mut sam.ws, |e| matches!(e, RoomEvent::Passes { .. })).await);
+    assert_eq!(guests.len(), 1);
+    assert_eq!(guests[0].address, "sam@example.org");
 }

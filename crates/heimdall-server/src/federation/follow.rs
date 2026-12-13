@@ -298,6 +298,7 @@ fn room_of(request: &RoomRequest) -> Option<&str> {
         | R::ListTickets { room, .. }
         | R::RevokeTicket { room, .. }
         | R::RevokeTickets { room, .. }
+        | R::KeepGuest { room, .. }
         | R::ListChannel { room, .. }
         | R::UnlistChannel { room, .. }
         | R::AnswerJoinRequest { room, .. }
@@ -332,6 +333,10 @@ fn event_room(event: &RoomEvent) -> Result<Option<&str>, ()> {
         | E::TicketCreated { room, .. }
         | E::Tickets { room, .. }
         | E::TicketsRevoked { room, .. }
+        | E::Passes { room, .. }
+        | E::GuestsEnded { room, .. }
+        | E::GuestEnded { room }
+        | E::KeyMoveDue { room }
         | E::ChannelListed { room, .. }
         | E::JoinRequests { room, .. }
         | E::Kicked { room }
@@ -1522,6 +1527,7 @@ async fn pass_event(
                     | RoomEvent::ChannelSuspended { .. }
                     | RoomEvent::ChannelFull { .. }
                     | RoomEvent::TicketRefused { .. }
+                    | RoomEvent::GuestEnded { .. }
                     | RoomEvent::Kicked { .. }
                     | RoomEvent::Closed { .. }
             );

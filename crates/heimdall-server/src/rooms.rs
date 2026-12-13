@@ -916,6 +916,60 @@ impl Rooms {
         watches
     }
 
+    /// Puts every connection of account `user_id`, whose address is
+    /// `address`, out of `room`, telling each with `event`. Returns the
+    /// push watches they listened with, to be deleted.
+    #[must_use]
+    pub fn put_out_account(
+        &mut self,
+        room: &str,
+        user_id: i64,
+        address: &str,
+        event: &RoomEvent,
+    ) -> Vec<String> {
+        let Some(live) = self.rooms.get(room) else {
+            return Vec::new();
+        };
+        let out: Vec<RoomConnId> = live
+            .subs
+            .values()
+            .copied()
+            .filter(|c| {
+                self.conns.get(c).is_some_and(|c| {
+                    c.user_id == user_id
+                        || (user_id < 0
+                            && c.user_id < 0
+                            && heimdall_proto::same_address(&c.account, address))
+                })
+            })
+            .collect();
+        let watches = out
+            .iter()
+            .filter_map(|c| live.watching.get(c).cloned())
+            .collect();
+        for conn in out {
+            self.leave(conn, room);
+            self.send(conn, event);
+        }
+        watches
+    }
+
+    /// Sends `event` to the connections in `room` of those on the
+    /// channel's staff at `level` or above. Says whether there was one.
+    pub fn tell_staff(&self, room: &str, level: Level, event: &RoomEvent) -> bool {
+        let Some(live) = self.rooms.get(room) else {
+            return false;
+        };
+        let mut told = false;
+        for conn in live.subs.values() {
+            if self.level_of(room, *conn) >= Some(level) {
+                self.send(*conn, event);
+                told = true;
+            }
+        }
+        told
+    }
+
     /// Puts every connection of the account of another server with the
     /// address `address` out of `room`, telling each it was put out.
     pub fn put_out_address(&mut self, room: &str, address: &str) {
@@ -1496,6 +1550,7 @@ fn not_for_remote(request: &RoomRequest) -> Option<&'static str> {
         | R::ListTickets { .. }
         | R::RevokeTicket { .. }
         | R::RevokeTickets { .. }
+        | R::KeepGuest { .. }
         | R::ListChannel { .. }
         | R::UnlistChannel { .. }
         | R::AnswerJoinRequest { .. } => None,
@@ -2438,6 +2493,8 @@ async fn handle_inner(
             // between checking them and opening.
             let _writing = state.room_locks.lock(&room).await;
             let found = db.channel_by_room(&room).await?;
+            // This account joins now with a guest pass.
+            let mut new_pass = false;
             // An account that is local to this server opens no room that
             // other servers can reach: a channel that is not on this
             // server only, or a room a server follows.
@@ -2554,6 +2611,11 @@ async fn handle_inner(
                         return Ok(send(RoomEvent::ChannelFull { room, members }));
                     }
                 }
+                // A guest whose pass is over is no member any more,
+                // whether or not the clock has come round to it.
+                if private {
+                    crate::guests::end_guests(state, Some(&room)).await?;
+                }
                 // An invite-only channel takes a new member only with a
                 // join ticket: its key alone lets in those who are
                 // members already, and its staff.
@@ -2570,16 +2632,24 @@ async fn handle_inner(
                                 .any(|a| heimdall_proto::same_address(&a.address, &account))
                         });
                     if !staff {
-                        let why = match &ticket {
+                        let pass = match &ticket {
                             None => Err(heimdall_proto::TicketRefusal::Needed),
                             Some(ticket) => db.use_ticket(&room, ticket).await?,
                         };
-                        if let Err(why) = why {
-                            return Ok(send(RoomEvent::TicketRefused { room, why }));
-                        }
+                        let pass = match pass {
+                            Ok(pass) => pass,
+                            Err(why) => {
+                                return Ok(send(RoomEvent::TicketRefused { room, why }));
+                            }
+                        };
                         // A member from here on, whatever becomes of
                         // this connection: the use is taken.
                         db.note_member(&room, user_id).await?;
+                        if let Some(seconds) = pass.guest {
+                            db.set_guest(&room, user_id, history::now() + i64::from(seconds))
+                                .await?;
+                            new_pass = true;
+                        }
                     }
                 }
             }
@@ -2644,6 +2714,27 @@ async fn handle_inner(
                 if !who.remote && !db.channel_is_local(&room).await? {
                     send(RoomEvent::ChannelOpen { room: room.clone() });
                 }
+                // Who is here on a guest pass, and until when: to the
+                // room, when this account just joined with one.
+                let guests = db.guest_infos(&room, &state.config.domain).await?;
+                if !guests.is_empty() {
+                    let passes = RoomEvent::Passes {
+                        room: room.clone(),
+                        guests,
+                    };
+                    if new_pass {
+                        state.rooms.lock().broadcast_all(&room, &passes);
+                    } else {
+                        send(passes);
+                    }
+                }
+                // Guests left with the key, and it is time it moved: one
+                // of the channel's admins or owners moves it.
+                if state.rooms.lock().level_of(&room, conn) >= Some(Level::Admin)
+                    && db.key_move_due(&room, history::now()).await?
+                {
+                    send(RoomEvent::KeyMoveDue { room: room.clone() });
+                }
                 // An invite-only channel on the public list: its members
                 // are told it is, and its admins who waits to be let in.
                 if let Some(listing) = db.listing(&room).await? {
@@ -2675,6 +2766,7 @@ async fn handle_inner(
             label,
             expires_in,
             uses,
+            guest,
             signature,
         } => {
             let err = |message: &str| RoomEvent::Error {
@@ -2698,9 +2790,20 @@ async fn handle_inner(
             else {
                 return Ok(send(err("That invite link cannot be made.")));
             };
+            if guest.is_some_and(|s| s == 0 || s > heimdall_proto::MOST_GUEST_SECONDS) {
+                return Ok(send(err("A guest pass lasts 30 days at most.")));
+            }
             let account = state.rooms.lock().account(conn);
             let made = db
-                .create_ticket(&room, &hash, &account, label.as_deref(), expires_at, uses)
+                .create_pass(
+                    &room,
+                    &hash,
+                    &account,
+                    label.as_deref(),
+                    expires_at,
+                    uses,
+                    crate::db::TicketPass { guest },
+                )
                 .await?;
             match made {
                 Some(id) => send(RoomEvent::TicketCreated { room, id, hash }),
@@ -2772,6 +2875,49 @@ async fn handle_inner(
             }
             let count = db.revoke_tickets(&room).await?;
             send(RoomEvent::TicketsRevoked { room, count });
+        }
+        RoomRequest::KeepGuest {
+            room,
+            who,
+            signature,
+        } => {
+            let err = |message: &str| RoomEvent::Error {
+                room: Some(room.clone()),
+                request: Some("keep_guest".into()),
+                message: message.into(),
+            };
+            if ticket_rules(state, conn, &room).await?.is_none() {
+                return Ok(send(err(TICKETS_NOT_HERE)));
+            }
+            let (name, domain) = heimdall_proto::split_address(&who);
+            let who = heimdall_proto::address_key(name, domain.unwrap_or(&state.config.domain));
+            let action = heimdall_proto::guest_keep_action(&who);
+            if signer_level(state, by, &room, &action, &signature) < Some(Level::Admin) {
+                return Ok(send(err(
+                    "Only the channel's admins and owners can make a guest a member.",
+                )));
+            }
+            let domain = &state.config.domain;
+            let guest = db
+                .guests(Some(&room), None, domain)
+                .await?
+                .into_iter()
+                .find(|g| heimdall_proto::same_address(&g.address, &who));
+            let kept = match guest {
+                Some(guest) => db.keep_guest(&room, guest.user_id).await?,
+                None => false,
+            };
+            if !kept {
+                return Ok(send(err("That account is not a guest of this channel.")));
+            }
+            let guests = db.guest_infos(&room, domain).await?;
+            state.rooms.lock().broadcast_all(
+                &room,
+                &RoomEvent::Passes {
+                    room: room.clone(),
+                    guests,
+                },
+            );
         }
         RoomRequest::Leave { room } => state.rooms.lock().leave(conn, &room),
         RoomRequest::Visibility { hidden } => state.rooms.lock().set_hidden(conn, hidden),
