@@ -210,12 +210,11 @@ pub(crate) fn answer_claim(
     {
         return Err(refusal::BAD_SIGNATURE);
     }
+    // Compared as the parsed thing it is: a component with parameters
+    // is another component, however the two are written.
     let covers = |component: &str| {
-        let quoted = format!("\"{component}\"");
-        params
-            .covered_components
-            .iter()
-            .any(|c| c.to_string() == quoted)
+        HttpMessageComponentId::try_from(component)
+            .is_ok_and(|id| params.covered_components.contains(&id))
     };
     if !ANSWER_COVERED.into_iter().all(covers) {
         return Err(refusal::BAD_SIGNATURE);
@@ -315,12 +314,11 @@ pub(crate) fn claim(received: &Received) -> Result<Claim, &'static str> {
     {
         return Err(refusal::BAD_SIGNATURE);
     }
+    // Compared as the parsed thing it is: a component with parameters
+    // is another component, however the two are written.
     let covers = |component: &str| {
-        let quoted = format!("\"{component}\"");
-        params
-            .covered_components
-            .iter()
-            .any(|c| c.to_string() == quoted)
+        HttpMessageComponentId::try_from(component)
+            .is_ok_and(|id| params.covered_components.contains(&id))
     };
     if !COVERED.into_iter().all(covers) || (!received.body.is_empty() && !covers(DIGEST)) {
         return Err(refusal::BAD_SIGNATURE);
