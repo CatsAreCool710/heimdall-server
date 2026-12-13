@@ -1463,8 +1463,11 @@ What happens between the servers:
 - The first server compares the ticket with the hashes it keeps. It
   uses the ticket up, puts the second server on its allow list at once,
   and writes the pairing to the record of what the staff did. Owners
-  who are logged in are told "This server is paired with example.net:
-  each is on the other's allow list."
+  who are logged in are told "example.net used a pairing ticket: it is
+  on this server's allow list. The pairing is complete when example.net
+  has checked this server's answer." The first server is not told
+  whether the second one took its answer, so the message says only
+  what the first server did.
 - The first server signs its answer. The second server checks that
   signature against the keys the first server publishes, and only then
   puts the first server on its own allow list and writes the pairing to

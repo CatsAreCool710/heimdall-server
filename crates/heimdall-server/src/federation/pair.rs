@@ -195,11 +195,14 @@ pub(crate) async fn pair(
     // server may send its next request right away.
     federation.reload().await.map_err(internal)?;
     tracing::info!(peer = %signed.origin, "paired with another server");
+    // Only this side is done: the other server puts this one on its
+    // list when it has checked the answer below, which this server
+    // does not hear of.
     crate::admin::tell_staff(
         &state,
         heimdall_proto::ServerRole::Owner,
         format!(
-            "This server is paired with {}: each is on the other's allow list.",
+            "{0} used a pairing ticket: it is on this server's allow list. The pairing is complete when {0} has checked this server's answer.",
             signed.origin
         ),
     );

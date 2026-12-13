@@ -7376,7 +7376,9 @@ async fn an_owner_makes_a_pairing_ticket_in_an_app() {
     assert_eq!(org.db.federation_policy().await.unwrap().0, [NET]);
     assert_eq!(net.db.federation_policy().await.unwrap().0, [ORG]);
     // The owners who are logged in are told. An admin is not.
-    let told = format!("This server is paired with {NET}: each is on the other's allow list.");
+    let told = format!(
+        "{NET} used a pairing ticket: it is on this server's allow list. The pairing is complete when {NET} has checked this server's answer."
+    );
     kim.wait(|m| matches!(m, ServerMessage::Notice { message } if message == told).then_some(()))
         .await;
     // The record names the owner, twice.
