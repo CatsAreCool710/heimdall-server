@@ -126,6 +126,9 @@ pub struct MoreReport<'a> {
     pub forward: bool,
     pub forward_with_name: bool,
     pub forward_note: bool,
+    /// The most bytes this server takes in one report
+    /// (`reports.max_bytes`): the two together stay within it too.
+    pub max_bytes: usize,
 }
 
 /// One line of what the staff did.
@@ -322,7 +325,7 @@ impl Db {
     /// sent about the same person or channel since `since`, if there is
     /// one it fits in: the same conversation and the same leave to pass
     /// it on, not passed on yet, and room left for the items, the note
-    /// and the recordings. Items it has already are not added twice.
+    /// and the recordings, within what this server takes in one report. Items it has already are not added twice.
     /// Returns that report's id, or `None` if there is none: the new
     /// report is then kept by itself.
     pub async fn add_to_open_report(
@@ -392,9 +395,19 @@ impl Db {
         .fetch_one(&mut *tx)
         .await?;
         let new_audio: usize = new.iter().map(|i| i.audio_len()).sum();
+        // As large as the two would be if they had come as one report:
+        // the items as they are written, the note, and the recordings
+        // as base64 writes them, four bytes for three.
+        let written: usize = items
+            .iter()
+            .chain(new.iter().copied())
+            .map(|item| serde_json::to_vec(&without_audio(item)).map_or(0, |json| json.len()))
+            .sum();
+        let together = written + note.len() + (kept_audio as usize + new_audio).div_ceil(3) * 4;
         if items.len() + new.len() > heimdall_proto::MAX_REPORT_ITEMS
             || note.chars().count() > heimdall_proto::MAX_REPORT_NOTE
             || kept_audio as usize + new_audio > heimdall_proto::report::MAX_REPORT_AUDIO
+            || together > more.max_bytes
         {
             return Ok(None);
         }
@@ -835,11 +848,31 @@ impl Db {
     }
 
     /// Before an account is deleted: its open reports go, and its name
-    /// goes out of the summaries of the others.
+    /// goes out of the summaries of the others. An open report that
+    /// was passed on to another server is withdrawn in place of
+    /// deleted, as if its reporter had taken it back: what it held
+    /// goes, and the other server is still to be told to withdraw its
+    /// copy ([`Db::withdrawals_owed`]).
     pub(super) async fn forget_reporter(
         tx: &mut sqlx::Transaction<'static, sqlx::Sqlite>,
         user_id: i64,
     ) -> anyhow::Result<()> {
+        const PASSED_ON: &str = "reporter = ? AND state = 'open' AND passed_to IS NOT NULL";
+        sqlx::query(&format!(
+            "DELETE FROM report_audio WHERE report IN (SELECT id FROM reports WHERE {PASSED_ON})"
+        ))
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await?;
+        sqlx::query(&format!(
+            "UPDATE reports SET state = 'withdrawn', resolved_at = ?, contents = 0, note = '',
+                                items = '[]', told = 1, withdraw_owed = 1
+              WHERE {PASSED_ON}"
+        ))
+        .bind(crate::history::now())
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await?;
         sqlx::query("DELETE FROM reports WHERE reporter = ? AND state = 'open'")
             .bind(user_id)
             .execute(&mut **tx)
@@ -965,6 +998,56 @@ mod tests {
         ReportAbout::Person {
             address: "sam@example.org".into(),
         }
+    }
+
+    /// A second report is added to the first only while the two
+    /// together stay within what this server takes in one report.
+    /// Otherwise it is kept by itself: adding is no way around the
+    /// limit.
+    #[tokio::test]
+    async fn two_reports_become_one_only_within_the_size_of_one() {
+        let db = Db::open_in_memory().await.unwrap();
+        let kim = db.create_user("Kim", "correct horse").await.unwrap().id;
+        let (about, first) = (sam(), items());
+        db.add_report(&row(ID, Some(kim), &about, &first))
+            .await
+            .unwrap();
+        let second = vec![ReportedItem {
+            seq: None,
+            from: "sam@example.org".into(),
+            at: 97,
+            kind: ReportedKind::Voice {
+                millis: 9000,
+                audio: Some(vec![7; 3000]),
+                kept_audio: 0,
+            },
+        }];
+        let more = |max_bytes| MoreReport {
+            reporter: kim,
+            about: &about,
+            note: "and again",
+            items: &second,
+            room: None,
+            hub: None,
+            forward: true,
+            forward_with_name: false,
+            forward_note: false,
+            max_bytes,
+        };
+        // The recording alone is 4,000 bytes as it is written.
+        assert_eq!(db.add_to_open_report(&more(4000), 0).await.unwrap(), None);
+        let kept = db.report_with_audio(ID).await.unwrap().unwrap();
+        assert_eq!(kept.report.items.len(), 2);
+        assert_eq!(kept.report.note, "a week of this");
+        assert_eq!(
+            db.add_to_open_report(&more(8000), 0)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(ID)
+        );
+        let kept = db.report_with_audio(ID).await.unwrap().unwrap();
+        assert_eq!(kept.report.items.len(), 3);
     }
 
     #[tokio::test]
@@ -1372,12 +1455,32 @@ mod tests {
         db.resolve_report(&resolved, ReportOutcome::Acted, "operator", 150)
             .await
             .unwrap();
+        // One more is open and was passed on to another server.
+        let passed = id(3);
+        let items = items();
+        db.add_report(&row(&passed, Some(kim), &about, &items))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.report_passed(&passed, "example.net").await.unwrap(),
+            Passed::Noted
+        );
         assert!(db.delete_user("Kim").await.unwrap());
         assert!(db.report(&open).await.unwrap().is_none());
         let kept = db.report(&resolved).await.unwrap().unwrap();
         assert_eq!(kept.reporter, None);
         assert_eq!(kept.report.from, "");
         assert!(db.reviewed_untold(None).await.unwrap().is_empty());
+        // The one passed on is withdrawn, holds nothing and names
+        // nobody, and the other server is still to be told.
+        let gone = db.report(&passed).await.unwrap().unwrap();
+        assert_eq!(gone.report.state, ReportState::Withdrawn);
+        assert!(!gone.contents && gone.report.items.is_empty());
+        assert_eq!((gone.reporter, gone.report.from.as_str()), (None, ""));
+        assert_eq!(
+            db.withdrawals_owed(10).await.unwrap(),
+            [(passed.clone(), "example.net".to_string())]
+        );
     }
 
     #[tokio::test]

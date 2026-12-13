@@ -409,6 +409,10 @@ shows every report.
   server answers, for as long as your server keeps the report's
   summary. A copy that the other server's staff resolved already stays
   as they left it.
+- When you delete an account, its open reports are deleted with it. One
+  that your staff passed on to another server is withdrawn in place of
+  deleted: what it held is deleted at once, its summary names nobody,
+  and the other server is told to withdraw its copy, as above.
 - A report that its reporter takes back while your staff are passing
   it on is withdrawn on the other server as well. The staff member is
   told "Report ID was taken back by its reporter while it was passed

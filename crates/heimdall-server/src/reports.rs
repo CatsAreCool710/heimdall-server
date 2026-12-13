@@ -251,6 +251,7 @@ pub(crate) async fn make(
                 forward: report.forward,
                 forward_with_name: report.forward && report.forward_with_name,
                 forward_note: report.forward && report.forward_note,
+                max_bytes: state.config.reports.max_bytes,
             },
             now - ADD_WITHIN,
         )
