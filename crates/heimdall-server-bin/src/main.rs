@@ -1016,6 +1016,7 @@ async fn config_command(cmd: ConfigCommand, path: &Path) -> anyhow::Result<()> {
                 println!("Federation: off");
             }
             println!("Talk time limit: {} seconds", c.talk.max_seconds);
+            println!("Highest voice quality: {}", c.talk.quality);
             println!("Log level: {}", c.logging.level);
             match &c.logging.directory {
                 Some(dir) => println!("Log files: {}", dir.display()),

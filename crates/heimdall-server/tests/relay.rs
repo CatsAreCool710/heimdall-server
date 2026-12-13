@@ -551,6 +551,20 @@ async fn send_frames(ws: &mut Ws, frames: u32, fill: u8) {
     }
 }
 
+/// Sends `packets` packets of sealed sound, each of `bytes` bytes.
+async fn send_sound(ws: &mut Ws, packets: u32, bytes: usize) {
+    for seq in 0..packets {
+        let frame = AudioUp {
+            seq,
+            payload: vec![7; bytes],
+        };
+        ws.inner
+            .send(Message::Binary(frame.encode().into()))
+            .await
+            .unwrap();
+    }
+}
+
 /// Waits for a message `pick` takes on an account connection.
 async fn wait_for<T>(ws: &mut Ws, mut pick: impl FnMut(ServerMessage) -> Option<T>) -> T {
     loop {
@@ -2846,6 +2860,121 @@ async fn talk_reaches_the_room_one_at_a_time() {
         recv_room(&mut ana.ws).await,
         RoomEvent::Error { .. }
     ));
+}
+
+/// A server's Owners set the highest voice quality. Every connection in
+/// a room is told at once, a room opened later says it, and a talk is
+/// held to what that quality sends: the server cannot hear the sound,
+/// only count it.
+#[tokio::test]
+async fn a_talk_is_held_to_the_servers_highest_voice_quality() {
+    use heimdall_proto::moderation::VoiceQuality;
+    let server = start().await;
+    server.db.set_owner("Kim", true).await.unwrap();
+    let mut kim = connect(&server.url, "Kim").await;
+    let mut sam = connect(&server.url, "Sam").await;
+    let key = RoomKey::random();
+    let open = kim.open_request(&key, None);
+    send_room(&mut kim.ws, open).await;
+    let RoomEvent::Opened {
+        quality,
+        talk_limit,
+        ..
+    } = recv_room(&mut kim.ws).await
+    else {
+        panic!("not opened")
+    };
+    assert_eq!((quality, talk_limit), (VoiceQuality::High, 60));
+    sam.open(&key).await;
+    recv_room(&mut kim.ws).await;
+    // Each talks once: an account is also held to so many packets a
+    // second, whatever is in them.
+    let mut ana = connect(&server.url, "Ana").await;
+    ana.open(&key).await;
+    recv_room(&mut kim.ws).await;
+    recv_room(&mut sam.ws).await;
+
+    // At High, a talk at the highest quality gets through whole: 100
+    // packets of 164 bytes are two seconds of it.
+    kim.talk_start(&key, b"").await;
+    recv_room(&mut sam.ws).await;
+    send_sound(&mut kim.ws, 100, 164).await;
+    for seq in 0..100 {
+        assert_eq!(recv_audio(&mut sam.ws).await.seq, seq);
+    }
+    send_room(&mut kim.ws, RoomRequest::TalkEnd).await;
+    recv_room(&mut sam.ws).await;
+    recv_room(&mut ana.ws).await;
+    recv_room(&mut ana.ws).await;
+    ana.ws.audio.clear();
+
+    // The Owner brings it down to Very low: both hear, with the talk
+    // time limit that holds in the room.
+    send(
+        &mut kim.ws,
+        ClientMessage::Admin(AdminRequest::SetSettings {
+            change: SettingsChange {
+                voice_quality: Some(VoiceQuality::VeryLow),
+                ..Default::default()
+            },
+        }),
+    )
+    .await;
+    let limits = RoomEvent::Limits {
+        room: key.id(),
+        talk_limit: 60,
+        quality: VoiceQuality::VeryLow,
+    };
+    assert_eq!(recv_room(&mut kim.ws).await, limits);
+    assert_eq!(recv_room(&mut sam.ws).await, limits);
+    assert_eq!(recv_room(&mut ana.ws).await, limits);
+    assert_eq!(
+        server.db.setting("voice_quality").await.unwrap().as_deref(),
+        Some("very-low")
+    );
+    // A room opened now says so.
+    let other = RoomKey::random();
+    let open = sam.open_request(&other, None);
+    send_room(&mut sam.ws, open).await;
+    assert!(matches!(
+        recv_room(&mut sam.ws).await,
+        RoomEvent::Opened {
+            quality: VoiceQuality::VeryLow,
+            ..
+        }
+    ));
+
+    // The same talk at the highest quality now: what Very low sends in
+    // two seconds gets through, 31 packets of the 100, and the rest is
+    // dropped.
+    let most = VoiceQuality::VeryLow.most_bytes_a_second() as usize * 2;
+    assert_eq!(most / 164, 31);
+    sam.talk_start(&key, b"").await;
+    recv_room(&mut kim.ws).await;
+    recv_room(&mut ana.ws).await;
+    send_sound(&mut sam.ws, 100, 164).await;
+    send_room(&mut sam.ws, RoomRequest::TalkEnd).await;
+    recv_room(&mut kim.ws).await;
+    recv_room(&mut ana.ws).await;
+    ana.ws.audio.clear();
+    assert!(!kim.ws.pull(Duration::from_millis(300)).await);
+    let heard: Vec<u32> = kim
+        .ws
+        .audio
+        .drain(..)
+        .map(|frame| AudioDown::decode(&frame).unwrap().seq)
+        .collect();
+    assert!((31..=34).contains(&heard.len()), "{}", heard.len());
+    assert_eq!(heard[..31], (0..31).collect::<Vec<u32>>());
+
+    // A talk at Very low itself is whole: 34 packets of 104 bytes are
+    // two seconds of it.
+    ana.talk_start(&key, b"").await;
+    recv_room(&mut kim.ws).await;
+    send_sound(&mut ana.ws, 34, 104).await;
+    for seq in 0..34 {
+        assert_eq!(recv_audio(&mut kim.ws).await.seq, seq);
+    }
 }
 
 #[tokio::test]

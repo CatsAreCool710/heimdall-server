@@ -135,6 +135,8 @@ pub struct Config {
     pub domain: String,
     /// Longest a single talk turn may last.
     pub max_talk: Duration,
+    /// The highest voice quality in the conversations this server hosts.
+    pub voice_quality: heimdall_proto::moderation::VoiceQuality,
     /// Where clients connect, as published in the discovery document, for
     /// when the server lives on another host than the domain, such as
     /// `wss://heimdall.example.org/ws` for `kim@example.org`. `None` means
@@ -212,6 +214,7 @@ impl Default for Config {
         Config {
             domain: "localhost".into(),
             max_talk: Duration::from_secs(heimdall_proto::DEFAULT_TALK_SECONDS),
+            voice_quality: heimdall_proto::moderation::VoiceQuality::High,
             websocket_url: None,
             push_enabled: true,
             push_contact: None,

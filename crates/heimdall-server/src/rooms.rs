@@ -20,6 +20,7 @@ use heimdall_proto::{
 };
 
 use heimdall_proto::federation::{DeliveryItem, LinkFrame, federation_domain};
+use heimdall_proto::moderation::VoiceQuality;
 use heimdall_proto::moderation::{Admin, ChannelState, Level};
 
 use crate::AppState;
@@ -125,6 +126,9 @@ struct RoomConn {
     keys: HashMap<String, Vec<u8>>,
     /// The room this connection talks in, and its stream.
     talk: Option<(String, u32, Instant)>,
+    /// How much sound its talk may send
+    /// ([`crate::throttle::voice_limit`]), set as the talk starts.
+    voice_limit: Option<governor::DefaultDirectRateLimiter>,
     /// When the server last cut this connection's turn for its length.
     cut_at: Option<Instant>,
     /// The account is invisible: the room's other connections are not
@@ -349,6 +353,7 @@ impl Rooms {
                 rooms: HashMap::new(),
                 keys: HashMap::new(),
                 talk: None,
+                voice_limit: None,
                 cut_at: None,
                 hidden: false,
             },
@@ -1126,6 +1131,21 @@ impl Rooms {
         self.broadcast(room, None, event);
     }
 
+    /// The server's talk time limit or its highest voice quality
+    /// changed: every connection in every open room is told what holds
+    /// there now.
+    pub fn limits_changed(&self, max_talk: Duration, quality: VoiceQuality) {
+        for (room, live) in &self.rooms {
+            let limit = live.talk_limit.map_or(max_talk, |l| l.min(max_talk));
+            let event = RoomEvent::Limits {
+                room: room.clone(),
+                talk_limit: limit.as_secs() as u32,
+                quality,
+            };
+            self.broadcast(room, None, &event);
+        }
+    }
+
     pub fn broadcast_except(&self, room: &str, except: RoomConnId, event: &RoomEvent) {
         self.broadcast(room, Some(except), event);
     }
@@ -1168,7 +1188,9 @@ impl Rooms {
     /// `takeover`: one of the channel's staff asks, at this level, and
     /// takes the floor from whoever has it, unless they are above them.
     /// `epoch`: the room's group epoch now, stored with the recording of
-    /// the turn, if voice is kept.
+    /// the turn, if voice is kept. `quality`: the highest voice quality
+    /// the server allows now, which the talk's sound is held to.
+    #[allow(clippy::too_many_arguments)]
     pub fn talk_start(
         &mut self,
         conn: RoomConnId,
@@ -1177,6 +1199,7 @@ impl Rooms {
         takeover: Option<Level>,
         epoch: Option<u64>,
         owner: Option<Vec<u8>>,
+        quality: VoiceQuality,
     ) -> Option<HashSet<String>> {
         let c = self.conns.get(&conn)?;
         let user_id = c.user_id;
@@ -1262,7 +1285,9 @@ impl Rooms {
             _ => None,
         };
         let listening: HashSet<String> = live.watching.values().cloned().collect();
-        self.conns.get_mut(&conn)?.talk = Some((room.to_string(), stream, Instant::now()));
+        let c = self.conns.get_mut(&conn)?;
+        c.talk = Some((room.to_string(), stream, Instant::now()));
+        c.voice_limit = Some(crate::throttle::voice_limit(quality));
         self.send(
             conn,
             &RoomEvent::TalkGranted {
@@ -1317,9 +1342,18 @@ impl Rooms {
             return;
         };
         // Frames outside a talk turn are stragglers; dropped.
-        let Some((room, stream, _)) = self.conns.get(&conn).and_then(|c| c.talk.as_ref()) else {
+        let Some(c) = self.conns.get(&conn) else {
             return;
         };
+        let Some((room, stream, _)) = c.talk.as_ref() else {
+            return;
+        };
+        // More sound than the highest quality sends: dropped.
+        if let Some(limit) = &c.voice_limit
+            && !crate::throttle::voice_fits(limit, up.payload.len())
+        {
+            return;
+        }
         let Some(live) = self.rooms.get_mut(room) else {
             return;
         };
@@ -2993,6 +3027,7 @@ async fn handle_inner(
                 exists: stored.is_some(),
                 others,
                 talk_limit,
+                quality: state.settings.read().voice_quality,
                 channel,
                 retention,
                 last,
@@ -3567,10 +3602,11 @@ async fn handle_inner(
             } else {
                 None
             };
+            let quality = state.settings.read().voice_quality;
             let listening = state
                 .rooms
                 .lock()
-                .talk_start(conn, &room, note, takeover, epoch, owner);
+                .talk_start(conn, &room, note, takeover, epoch, owner, quality);
             if let Some(listening) = listening {
                 // The servers that follow the room wake their own
                 // people's devices.

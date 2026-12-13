@@ -9,6 +9,7 @@ use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
 use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
+use heimdall_proto::moderation::VoiceQuality;
 use parking_lot::Mutex;
 
 use crate::db::AuthError;
@@ -103,6 +104,25 @@ const KNOWN_PER_NAME: usize = 8;
 /// another server: what one talking device may send.
 pub(crate) fn frame_limit() -> governor::DefaultDirectRateLimiter {
     RateLimiter::direct(Quota::per_second(nz(FRAMES_PER_SECOND)).allow_burst(nz(FRAME_BURST)))
+}
+
+/// A limit for one talk's sound, in bytes: what the highest voice
+/// quality the server allows sends in a second and half as much again
+/// ([`VoiceQuality::most_bytes_a_second`]), after two seconds' worth at
+/// once, for what a device held while it waited for the floor and what
+/// a network hands over after a stall. Sound is sealed, so how much of
+/// it there is is all the server sees of its quality.
+pub(crate) fn voice_limit(highest: VoiceQuality) -> governor::DefaultDirectRateLimiter {
+    let rate = highest.most_bytes_a_second();
+    RateLimiter::direct(Quota::per_second(nz(rate)).allow_burst(nz(rate * 2)))
+}
+
+/// Whether `bytes` more of a talk's sound are within its limit.
+pub(crate) fn voice_fits(limit: &governor::DefaultDirectRateLimiter, bytes: usize) -> bool {
+    u32::try_from(bytes)
+        .ok()
+        .and_then(NonZeroU32::new)
+        .is_none_or(|n| matches!(limit.check_n(n), Ok(Ok(()))))
 }
 
 fn nz(n: u32) -> NonZeroU32 {
@@ -414,6 +434,18 @@ mod tests {
             .count();
         assert_eq!(sent as u32, REQUESTS_PER_MINUTE);
         assert!(t.request(2));
+        // A talk's sound, by the highest quality: two seconds' worth at
+        // once, and no more until time has passed.
+        let limit = voice_limit(VoiceQuality::UltraLow);
+        let most = VoiceQuality::UltraLow.most_bytes_a_second() as usize * 2;
+        let through = (0..100).filter(|_| voice_fits(&limit, 100)).count();
+        assert_eq!(through, most / 100);
+        assert!(voice_fits(&limit, 0));
+        let limit = voice_limit(VoiceQuality::High);
+        assert!(
+            (0..100).all(|_| voice_fits(&limit, 208)),
+            "two seconds at high"
+        );
         let frames = (0..FRAME_BURST * 3).filter(|_| t.frame(1)).count();
         assert_eq!(frames as u32, FRAME_BURST);
         assert!(t.frame(2));

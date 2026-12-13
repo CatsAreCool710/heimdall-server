@@ -67,10 +67,11 @@ caught here instead of when the server starts. The error names the key.
   **Federation signing key** shows the id and fingerprint of the key the
   server signs with, or "not made yet; the server makes it the first time
   it starts with federation on."
-- **Talk time limit**, **Log level** and **Log files**.
+- **Talk time limit**, **Highest voice quality**, **Log level** and
+  **Log files**.
 
-The talk time limit shown is the config file's. An Owner may have set
-another from an app (below).
+The talk time limit and the highest voice quality shown are the config
+file's. An Owner may have set others from an app (below).
 
 `config init` and `config check` do not need the server's user, and may be
 run as root.
@@ -79,7 +80,8 @@ run as root.
 
 The server's Owners change some settings from the apps, in **Server
 settings**: the server's name, who can sign up, the talk time limit, the
-history kept per conversation, the invite rules, how long announcements
+highest voice quality, the history kept per conversation, the invite
+rules, how long announcements
 are kept, and the channel rules. What an Owner sets is kept in the
 database and counts instead of this file. Until an Owner sets one, the
 file's value counts, and a change to the file still takes effect. Each is
@@ -154,6 +156,38 @@ counts instead of `motd` and `motd_file` until `heimdall-server motd
   person can talk at a time, in seconds, from 1 to 600. The server stops
   anyone who talks longer. A channel's Admins can set a shorter limit for
   their channel. Owners can change this from the apps.
+- `quality` (`"high"` to start with): the highest voice quality anyone
+  talks at in the conversations this server hosts. It is one of
+  `"ultra-low"`, `"very-low"`, `"low"`, `"medium"`, `"standard"` and
+  `"high"`. A channel's staff choose a lowest and a highest quality
+  within it, and each person chooses their own within what the channel
+  allows. A lower quality takes less of the server's network; the table
+  below says how much each sends. Owners can change this from the apps.
+
+  | Quality | Sound | One packet | Sent for each listener |
+  |---------|-------|------------|------------------------|
+  | `ultra-low` | Codec2, 1,600 bit/s | 120 ms | about 5 kbit/s |
+  | `very-low` | Opus, 8 kbit/s | 60 ms | about 14 kbit/s |
+  | `low` | Opus, 12 kbit/s | 60 ms | about 18 kbit/s |
+  | `medium` | Opus, 16 kbit/s | 40 ms | about 25 kbit/s |
+  | `standard` | Opus, 24 kbit/s | 20 ms | about 42 kbit/s |
+  | `high` | Opus, 48 kbit/s | 20 ms | about 66 kbit/s |
+
+  The last column is the sound with what sealing adds to each packet.
+  The network's own headers come on top.
+
+  The apps keep to the limit themselves: a device talks at its own
+  choice, brought within the channel's range and then down to the
+  server's limit. The server cannot hear the sound, which is sealed, so
+  it counts it. It lets a talk send what the highest quality sends in a
+  second and half as much again, after two seconds' worth at once, and
+  drops the sound past that. An app that keeps to the limit never
+  reaches it.
+
+  When an Owner changes the limit, the server tells every device in
+  every open conversation at once. A talk that is already on goes on
+  as it started. For a channel that another server hosts, that server's
+  limit counts.
 
 ## `[push]`
 
@@ -644,6 +678,7 @@ backup_before_migrate = true
 
 [talk]
 max_seconds = 60
+quality = "high"
 
 [push]
 enabled = true

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use heimdall_proto::moderation::VoiceQuality;
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -728,6 +729,9 @@ pub struct TalkSection {
     /// The talk time limit, in seconds.
     #[serde(default = "default_max_seconds")]
     pub max_seconds: u64,
+    /// The highest voice quality, by name.
+    #[serde(default = "default_quality")]
+    pub quality: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -849,6 +853,9 @@ fn default_restart_seconds() -> u32 {
 fn default_max_seconds() -> u64 {
     heimdall_proto::DEFAULT_TALK_SECONDS
 }
+fn default_quality() -> String {
+    VoiceQuality::High.name().into()
+}
 fn default_level() -> String {
     "info".into()
 }
@@ -865,6 +872,7 @@ impl Default for TalkSection {
     fn default() -> Self {
         TalkSection {
             max_seconds: default_max_seconds(),
+            quality: default_quality(),
         }
     }
 }
@@ -957,6 +965,12 @@ impl FileConfig {
                 heimdall_proto::MOST_TALK_SECONDS
             );
         }
+        if VoiceQuality::named(&config.talk.quality).is_none() {
+            bail!(
+                "talk.quality must be one of {}",
+                VoiceQuality::ALL.map(VoiceQuality::name).join(", ")
+            );
+        }
         tracing_subscriber::EnvFilter::try_new(&config.logging.level)
             .map_err(|e| anyhow::anyhow!("logging.level: {e}"))?;
         config.limits.check()?;
@@ -1003,6 +1017,7 @@ impl FileConfig {
         crate::Config {
             domain: self.server.domain.clone(),
             max_talk: Duration::from_secs(self.talk.max_seconds),
+            voice_quality: VoiceQuality::named(&self.talk.quality).unwrap_or(VoiceQuality::High),
             websocket_url: self.server.websocket_url.clone(),
             push_enabled: self.push.enabled,
             push_contact: self.push.contact.clone(),
@@ -1097,6 +1112,10 @@ backup_before_migrate = true
 [talk]
 # Talk time limit: how long one person can talk at a time, in seconds, at most 600.
 max_seconds = {max}
+# The highest voice quality anyone talks at in the conversations this server
+# hosts: ultra-low, very-low, low, medium, standard or high. A lower one
+# takes less of the server's network.
+quality = "high"
 
 [push]
 # Push notifications (UnifiedPush / Web Push) for phones that are not
@@ -1553,6 +1572,20 @@ domain = \"example.org\"
         assert_eq!(c.server.domain, "ptt.example.org");
         assert_eq!(c.server.bind, default_bind());
         assert_eq!(c.talk.max_seconds, 60);
+        assert_eq!(c.runtime().voice_quality, VoiceQuality::High);
+        let low = sample("ptt.example.org", false)
+            .replace("quality = \"high\"", "quality = \"Very low\"");
+        assert_eq!(
+            FileConfig::parse(&low).unwrap().runtime().voice_quality,
+            VoiceQuality::VeryLow
+        );
+        let none =
+            sample("ptt.example.org", false).replace("quality = \"high\"", "quality = \"best\"");
+        let refused = FileConfig::parse(&none).unwrap_err().to_string();
+        assert!(
+            refused.contains("talk.quality must be one of ultra-low"),
+            "{refused}"
+        );
         assert_eq!(c.logging.format, LogFormat::Text);
         assert_eq!(c.runtime().domain, "ptt.example.org");
         assert_eq!(c.quic.bind, default_quic_bind());

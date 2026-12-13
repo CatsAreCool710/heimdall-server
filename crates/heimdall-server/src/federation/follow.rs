@@ -325,6 +325,7 @@ fn event_room(event: &RoomEvent) -> Result<Option<&str>, ()> {
     use RoomEvent as E;
     Ok(Some(match event {
         E::Opened { room, .. }
+        | E::Limits { room, .. }
         | E::ChannelChanged { room, .. }
         | E::RulesOutdated { room, .. }
         | E::Banned { room }
@@ -1359,6 +1360,7 @@ async fn pass_event(
             exists,
             others,
             talk_limit,
+            quality,
             channel,
             retention,
             ticket,
@@ -1479,6 +1481,7 @@ async fn pass_event(
                             exists,
                             others: others.clone(),
                             talk_limit,
+                            quality,
                             channel: channel.clone(),
                             retention: kept,
                             last,

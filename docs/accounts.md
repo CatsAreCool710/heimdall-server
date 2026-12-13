@@ -198,7 +198,8 @@ Owners also run the server itself:
 
 - Change the server's settings from the apps, in **Server settings**: its
   name, who can sign up, the talk time limit for the whole server (at
-  most ten minutes), the history kept per conversation, the invite rules,
+  most ten minutes), the highest voice quality, the history kept per
+  conversation, the invite rules,
   how long announcements are kept, and the channel rules. Each starts as
   the config file has it; see
   [what Owners change from the apps](configuration.md#what-owners-change-from-the-apps).
