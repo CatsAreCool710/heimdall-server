@@ -1472,6 +1472,15 @@ async fn reports_from_another_server_are_checked_before_they_are_kept() {
     // The same one again is answered and kept once.
     assert_eq!(pass(first.clone()).await.0, StatusCode::OK);
     assert_eq!(kept().await.len(), 1);
+    // An account that is local to this server is, to another server,
+    // not there: the answer is the same, and nothing is kept.
+    let (lou, _) = account(&net, "Lou", 2).await;
+    net.db.set_local_account(lou, true, true).await.unwrap();
+    assert_eq!(
+        pass(report(person(&format!("lou@{NET}")))).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(kept().await.len(), 1);
 
     // A server names only its own people as reporters and its own
     // channels, and what it sends is held to the sizes of any report.

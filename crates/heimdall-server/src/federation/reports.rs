@@ -385,11 +385,14 @@ async fn keep(
     hosted: bool,
 ) -> anyhow::Result<()> {
     let known = match &report.about {
-        ReportAbout::Person { address } => state
-            .db
-            .find_user(split_address(address).0)
-            .await?
-            .is_some(),
+        // One that other servers can reach: an account that is local
+        // to this server is, to another, not there.
+        ReportAbout::Person { address } => {
+            match state.db.find_user(split_address(address).0).await? {
+                Some(account) => !state.db.is_local_account(account.id).await?,
+                None => false,
+            }
+        }
         ReportAbout::Channel { address } => {
             let name = heimdall_proto::split_channel(address).map_or("", |(name, _)| name);
             // One that other servers can reach: a channel that lives
