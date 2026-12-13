@@ -15,11 +15,11 @@ CREATE TABLE users (
     -- The name as account names are compared (PRECIS, RFC 8265: lower
     -- case, normalized), so two spellings of one name are one account
     -- whatever the script. Made in the program.
-    name_key      TEXT,
+    name_key      TEXT NOT NULL,
     -- What the name looks like: its skeleton, by the confusable
     -- characters of Unicode Technical Standard #39. A new account gets
     -- no name whose skeleton an account has. Made in the program.
-    skeleton      TEXT,
+    skeleton      TEXT NOT NULL,
     created_at    INTEGER NOT NULL DEFAULT (unixepoch()),
     disabled      INTEGER NOT NULL DEFAULT 0,
     -- The account's role is Owner if `owner`, else Admin if `admin`,
@@ -97,7 +97,7 @@ CREATE TABLE users (
 CREATE UNIQUE INDEX users_by_name_key ON users(name_key);
 CREATE UNIQUE INDEX users_by_webauthn_id ON users(webauthn_id);
 -- Not unique: the program refuses a name that looks like another.
-CREATE INDEX users_skeleton ON users(skeleton) WHERE skeleton IS NOT NULL;
+CREATE INDEX users_skeleton ON users(skeleton);
 
 CREATE TABLE settings (
     key   TEXT PRIMARY KEY,
@@ -411,7 +411,7 @@ CREATE TABLE channels (
     state        TEXT,
     -- The channel's room. For a public channel it is a hash of the name
     -- and the server's domain, made in the program.
-    room_id      TEXT,
+    room_id      TEXT NOT NULL,
     -- The channel's moves to or from a public name: how many since
     -- when, so moves cannot be used to churn through names. Counts, not
     -- who made them.
@@ -436,7 +436,8 @@ CREATE TABLE channels (
     -- What a public channel's name looks like: its skeleton, by the
     -- confusable characters of Unicode Technical Standard #39. Two
     -- names with one skeleton can be taken for each other, so the
-    -- server takes only one of them. Made in the program.
+    -- server takes only one of them. Made in the program. NULL for an
+    -- invite-only channel.
     skeleton     TEXT
 );
 CREATE INDEX channels_by_room ON channels(room_id);
@@ -520,10 +521,9 @@ CREATE TABLE channel_listings (
     name_room   TEXT NOT NULL UNIQUE,
     description TEXT,
     -- What the name looks like, as for `channels.skeleton`.
-    skeleton    TEXT
+    skeleton    TEXT NOT NULL
 );
-CREATE INDEX channel_listings_skeleton ON channel_listings(skeleton)
-    WHERE skeleton IS NOT NULL;
+CREATE INDEX channel_listings_skeleton ON channel_listings(skeleton);
 
 -- Requests to join a listed channel that wait for its Admins, and for a
 -- day after one was dealt with, that it was.

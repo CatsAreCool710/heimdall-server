@@ -2284,12 +2284,13 @@ impl Db {
         .await?)
     }
 
-    /// Stores each channel's room id where it is missing or out of date:
-    /// for channels made before it was kept with them, or after the
-    /// server's domain changed. It is worked out from the name and the
-    /// domain, which the database does not know, so the server calls this
-    /// as it starts.
-    pub async fn fill_channel_rooms(&self, domain: &str) -> anyhow::Result<()> {
+    /// Moves each public channel to the room its name has under
+    /// `domain`, where it is in another: a public channel's room comes
+    /// from its name and the server's domain, so after the domain in
+    /// the configuration changed, the apps look for it there. The
+    /// database does not know the domain, so the server calls this as
+    /// it starts.
+    pub async fn rehome_channel_rooms(&self, domain: &str) -> anyhow::Result<()> {
         // Invite-only channels have no name: their room is all there is.
         let rows =
             sqlx::query("SELECT id, name, room_id, local FROM channels WHERE name IS NOT NULL")
@@ -2301,47 +2302,10 @@ impl Db {
                 domain,
                 reach_of(row.get::<i64, _>("local") != 0),
             );
-            if row.get::<Option<String>, _>("room_id").as_deref() != Some(room.as_str()) {
+            if row.get::<String, _>("room_id") != room {
                 sqlx::query("UPDATE channels SET room_id = ? WHERE id = ?")
                     .bind(room)
                     .bind(row.get::<i64, _>("id"))
-                    .execute(&self.pool)
-                    .await?;
-            }
-        }
-        self.fill_name_skeletons().await
-    }
-
-    /// Fills in what each public and listed name looks like
-    /// ([`heimdall_proto::channel_skeleton`]) where it is missing: for
-    /// the names that were there before skeletons were kept. The same
-    /// for the names of accounts
-    /// ([`heimdall_proto::account_skeleton`]).
-    async fn fill_name_skeletons(&self) -> anyhow::Result<()> {
-        let rows = sqlx::query("SELECT id, username FROM users WHERE skeleton IS NULL")
-            .fetch_all(&self.pool)
-            .await?;
-        for row in rows {
-            sqlx::query("UPDATE users SET skeleton = ? WHERE id = ?")
-                .bind(heimdall_proto::account_skeleton(
-                    &row.get::<String, _>("username"),
-                ))
-                .bind(row.get::<i64, _>("id"))
-                .execute(&self.pool)
-                .await?;
-        }
-        for (table, key) in [("channels", "id"), ("channel_listings", "rowid")] {
-            let rows = sqlx::query(&format!(
-                "SELECT {key} AS k, name FROM {table} WHERE name IS NOT NULL AND skeleton IS NULL"
-            ))
-            .fetch_all(&self.pool)
-            .await?;
-            for row in rows {
-                sqlx::query(&format!("UPDATE {table} SET skeleton = ? WHERE {key} = ?"))
-                    .bind(heimdall_proto::channel_skeleton(
-                        &row.get::<String, _>("name"),
-                    ))
-                    .bind(row.get::<i64, _>("k"))
                     .execute(&self.pool)
                     .await?;
             }
@@ -3458,9 +3422,7 @@ mod tests {
 
     /// A new account gets no name that looks like an account's: the
     /// letters r and n for an m, a Cyrillic letter for a Latin one. The
-    /// same name written another way is "taken", as before, and
-    /// accounts that looked alike before the server compared them are
-    /// kept and filled in.
+    /// same name written another way is "taken".
     #[tokio::test]
     async fn a_new_account_gets_no_name_that_looks_like_another() {
         let dir = tempfile::tempdir().unwrap();
@@ -3500,33 +3462,6 @@ mod tests {
             Err(AuthError::LooksLike(_))
         ));
         assert!(db.invite_valid(&code).await.unwrap());
-
-        // Two accounts that looked alike before skeletons were kept
-        // both stay, and both are filled in when the server starts.
-        sqlx::query("UPDATE users SET skeleton = NULL")
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        sqlx::query(
-            "INSERT INTO users (username, name_key, opaque_record) VALUES ('Kirn', 'kirn', x'00')",
-        )
-        .execute(&db.pool)
-        .await
-        .unwrap();
-        drop(db);
-        let db = Db::open(&path).await.unwrap();
-        db.fill_channel_rooms("example.org").await.unwrap();
-        let filled: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM users WHERE skeleton IS NOT NULL")
-                .fetch_one(&db.pool)
-                .await
-                .unwrap();
-        assert_eq!(filled, 3);
-        assert!(db.verify("Kim", "correct horse").await.is_ok());
-        assert!(matches!(
-            db.create_user("K\u{456}m", "correct horse").await,
-            Err(AuthError::LooksLike(_))
-        ));
     }
 
     #[tokio::test]
@@ -4507,7 +4442,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn channel_rooms_are_filled_in_for_the_domain() {
+    async fn channel_rooms_follow_the_servers_domain() {
         let db = Db::open_in_memory().await.unwrap();
         db.create_channel(
             "Hiking",
@@ -4519,13 +4454,8 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        // As a channel made before room ids were stored, or under another
-        // domain, would have it.
-        sqlx::query("UPDATE channels SET room_id = NULL")
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        db.fill_channel_rooms("example.net").await.unwrap();
+        // The server starts with another domain in its configuration.
+        db.rehome_channel_rooms("example.net").await.unwrap();
         let room =
             heimdall_proto::channel_room_id("Hiking", "example.net", heimdall_proto::Reach::Local);
         assert!(db.channel_by_room(&room).await.unwrap().is_some());
@@ -4857,17 +4787,6 @@ mod tests {
         );
         assert_eq!(make("He1p", Local).await, like("Help"));
 
-        // Names from before skeletons were kept get theirs as the
-        // server starts.
-        for table in ["channels", "channel_listings"] {
-            sqlx::query(&format!("UPDATE {table} SET skeleton = NULL"))
-                .execute(&db.pool)
-                .await
-                .unwrap();
-        }
-        assert_eq!(make("He1p", Local).await, Ok(true));
-        db.fill_channel_rooms(ORG).await.unwrap();
-        assert_eq!(make("HeIp", Local).await, like("Help"));
         assert_eq!(make("Gard\u{435}n", Local).await, like("G\u{430}rden"));
     }
 

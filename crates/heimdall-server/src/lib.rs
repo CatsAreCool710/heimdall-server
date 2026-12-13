@@ -400,9 +400,9 @@ impl AppState {
         } else {
             None
         };
-        // Channels made before their room id was stored, or under another
-        // domain, get theirs now.
-        db.fill_channel_rooms(&config.domain).await?;
+        // Public channels made under another domain move to their rooms
+        // under this one.
+        db.rehome_channel_rooms(&config.domain).await?;
         // Made the first time the server starts, and kept in the database.
         let auth = Arc::new(auth::Auth::new(db.opaque_key().await?));
         let settings = settings::load(&db, &config).await?;
