@@ -1004,12 +1004,13 @@ async fn config_command(cmd: ConfigCommand, path: &Path) -> anyhow::Result<()> {
                     heimdall_server::federation::endpoint(&c.runtime())
                 );
                 match federation_key_state(&c.database.path).await {
-                    Some((id, fingerprint)) => say!(
+                    Ok(Some((id, fingerprint))) => say!(
                         "Federation signing key: {id}, fingerprint {fingerprint}. It is in the database."
                     ),
-                    None => say!(
+                    Ok(None) => say!(
                         "Federation signing key: not made yet; the server makes it the first time it starts with federation on."
                     ),
+                    Err(e) => say!("Federation signing key: could not check ({e:#})"),
                 }
             } else {
                 say!("Federation: off");
@@ -1060,20 +1061,19 @@ fn ask_federation() -> anyhow::Result<bool> {
 /// The id and fingerprint of the key the server signs requests to other
 /// servers with, if the database exists and has one: read without
 /// changing the database.
-async fn federation_key_state(path: &Path) -> Option<(String, String)> {
+async fn federation_key_state(path: &Path) -> anyhow::Result<Option<(String, String)>> {
     if !path.exists() {
-        return None;
+        return Ok(None);
     }
-    let db = Db::open_read_only(path).await.ok()?;
-    // A file that is no database of this server's has no table for
-    // them.
-    let keys = db.federation_keys().await.ok()?;
-    heimdall_server::federation::signing_key(&keys, history::now()).map(|k| {
-        (
-            k.id.clone(),
-            heimdall_proto::federation::key_fingerprint(&k.public),
-        )
-    })
+    let keys = Db::open_read_only(path).await?.federation_keys().await?;
+    Ok(
+        heimdall_server::federation::signing_key(&keys, history::now()).map(|k| {
+            (
+                k.id.clone(),
+                heimdall_proto::federation::key_fingerprint(&k.public),
+            )
+        }),
+    )
 }
 
 async fn user_command(

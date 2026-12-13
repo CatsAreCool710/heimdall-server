@@ -1145,6 +1145,33 @@ fn bad_config_is_reported() {
     assert!(err.contains("bnid"), "{err}");
 }
 
+/// `config check` reads the keys out of the database. Where it cannot,
+/// it says so and does not say that there are none yet.
+#[test]
+fn config_check_says_when_the_keys_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("heimdall.toml");
+    let database = dir.path().join("heimdall.db");
+    std::fs::write(&database, "not a database").unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "[server]\ndomain = \"example.org\"\n[database]\npath = '{}'\n[federation]\nenabled = true\n",
+            database.display()
+        ),
+    )
+    .unwrap();
+    let check = ok(&config, &["config", "check"], None);
+    assert!(
+        check.contains("OPAQUE server key: could not check"),
+        "{check}"
+    );
+    assert!(
+        check.contains("Federation signing key: could not check"),
+        "{check}"
+    );
+}
+
 #[test]
 fn invitations_from_the_command_line() {
     let dir = tempfile::tempdir().unwrap();
