@@ -4684,7 +4684,7 @@ async fn nobody_talks_across_servers_without_a_voice_link() {
     .await;
     assert_eq!(
         refused(&mut sam).await,
-        format!("Can't talk: the voice link to {ORG} is not open.")
+        format!("Cannot talk: the voice link to {ORG} is not open.")
     );
     assert!(asked.elapsed() < Duration::from_secs(1));
     // Kim, on the hub, may talk: Sam's server is told, so its people

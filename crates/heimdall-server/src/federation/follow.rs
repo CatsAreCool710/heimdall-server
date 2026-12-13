@@ -879,7 +879,7 @@ async fn for_hub(
                 send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: format!("Can't talk: the voice link to {hub} is not open."),
+                    message: format!("Cannot talk: the voice link to {hub} is not open."),
                 });
             }
         }
