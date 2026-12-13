@@ -479,10 +479,6 @@ pub struct ChannelsSection {
     /// Most members one public channel may have: 1,000 to start with, 0
     /// for no limit.
     pub public_members: u32,
-    /// The one limit there was before `private_members` and
-    /// `public_members`: a file that still names it is refused, so that
-    /// nobody thinks it still counts.
-    members: Option<i64>,
     /// Public channels everyone joins once. None by default.
     pub auto_join: Vec<String>,
 }
@@ -497,22 +493,12 @@ impl Default for ChannelsSection {
             private_per_account: rules.private_per_account,
             private_members: rules.private_members,
             public_members: rules.public_members,
-            members: None,
             auto_join: rules.auto_join,
         }
     }
 }
 
 impl ChannelsSection {
-    fn check(&self) -> anyhow::Result<()> {
-        if self.members.is_some() {
-            bail!(
-                "channels.members is no longer a setting. Use channels.private_members for invite-only channels and channels.public_members for public channels, and delete the members line"
-            );
-        }
-        Ok(())
-    }
-
     pub fn rules(&self) -> heimdall_proto::ChannelRules {
         heimdall_proto::ChannelRules {
             public: self.public,
@@ -974,7 +960,6 @@ impl FileConfig {
         tracing_subscriber::EnvFilter::try_new(&config.logging.level)
             .map_err(|e| anyhow::anyhow!("logging.level: {e}"))?;
         config.limits.check()?;
-        config.channels.check()?;
         let domain = config.server.domain.clone();
         config.federation.check(&domain)?;
         if config.server.motd.is_some() && config.server.motd_file.is_some() {
@@ -1421,7 +1406,7 @@ private_per_account = 0
         assert_eq!(named.channels.public, ChannelMakers::Everyone);
         assert_eq!(named.runtime().channels.private_per_account, 0);
         // Members: 100 in an invite-only channel and 1,000 in a public
-        // one. The one limit there was before is refused by name.
+        // one.
         assert_eq!(
             (c.channels.private_members, c.channels.public_members),
             (100, 1000)
@@ -1437,19 +1422,6 @@ public_members = 50
         .unwrap();
         let rules = capped.runtime().channels;
         assert_eq!((rules.members(true), rules.members(false)), (0, 50));
-        let old = FileConfig::parse(
-            "[server]
-domain = \"example.org\"
-[channels]
-members = 0
-",
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            old.contains("channels.members is no longer a setting. Use channels.private_members for invite-only channels and channels.public_members for public channels"),
-            "{old}"
-        );
         assert_eq!(c.limits.database_connections, 16);
         assert_eq!(c.limits.connections_per_account, crate::MAX_CONNECTIONS);
         for bad in [

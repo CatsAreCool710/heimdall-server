@@ -371,13 +371,6 @@ channel with no member limit has none. An Admin can give one channel its own num
 `heimdall-server channel max-members NAME N`, or on the `/admin` web
 page; see [a channel's own member limit](operating.md#a-channels-own-member-limit).
 
-`members`, the one limit there was before these two, is no longer a
-setting. A file that still names it under `[channels]` is refused:
-"channels.members is no longer a setting. Use channels.private_members
-for invite-only channels and channels.public_members for public channels,
-and delete the members line". `members` under `[invites]` is another
-setting and stays.
-
 - `auto_join` (`[]` to start with, none): public channels everyone's apps
   join once, such as `["Lobby"]`, at most 20.
 

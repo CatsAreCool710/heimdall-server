@@ -86,15 +86,8 @@ pub async fn load(db: &Db, config: &Config) -> anyhow::Result<ServerSettings> {
 }
 
 /// The channel rules the owners stored, laid over the configuration's:
-/// what the stored rules do not name is the configuration's. Rules
-/// stored by an older version name fewer settings than there are now,
-/// and a setting they never knew of was not the owners' choice.
-///
-/// An older version had one number, `members`, for the members of any
-/// channel, and stored it with every change: `0`, no limit, unless the
-/// owners set one. A number above zero was their choice, and holds for
-/// both kinds of channel. Zero says nothing, so the configuration's
-/// numbers hold.
+/// what the stored rules do not name is the configuration's, since a
+/// setting they do not name was not the owners' choice.
 ///
 /// The list of channels everyone joins is left out of what is stored
 /// when it is empty, so stored rules without one mean none.
@@ -103,23 +96,12 @@ pub async fn load(db: &Db, config: &Config) -> anyhow::Result<ServerSettings> {
 /// the configuration that is loaded.
 fn stored_channels(stored: &str, config: &ChannelRules) -> ChannelRules {
     use serde_json::Value;
-    let (Ok(Value::Object(mut stored)), Ok(Value::Object(mut rules))) = (
+    let (Ok(Value::Object(stored)), Ok(Value::Object(mut rules))) = (
         serde_json::from_str::<Value>(stored),
         serde_json::to_value(config),
     ) else {
         return config.clone();
     };
-    let old_members = stored
-        .remove("members")
-        .and_then(|members| members.as_u64())
-        .filter(|members| *members > 0);
-    for key in ["private_members", "public_members"] {
-        if let Some(members) = old_members
-            && !stored.contains_key(key)
-        {
-            rules.insert(key.into(), members.into());
-        }
-    }
     rules.remove("auto_join");
     rules.extend(stored);
     serde_json::from_value(Value::Object(rules)).unwrap_or_else(|_| config.clone())
@@ -333,17 +315,16 @@ mod tests {
     }
 
     #[test]
-    fn rules_stored_by_an_older_version_take_the_rest_from_the_configuration() {
+    fn stored_rules_take_what_they_do_not_name_from_the_configuration() {
         let mut config = Config::default().channels;
         config.public = ChannelMakers::Everyone;
         config.private_per_account = 7;
         config.private_members = 40;
         config.public_members = 400;
         config.auto_join = vec!["Lobby".into()];
-        // What a version from before the two member limits stored when
-        // the owners changed who may make invite-only channels.
-        let old = r#"{"public":"staff","private":"staff","per_account":3,"members":0}"#;
-        let rules = stored_channels(old, &config);
+        // Stored rules that name only some of the settings.
+        let some = r#"{"public":"staff","private":"staff","per_account":3}"#;
+        let rules = stored_channels(some, &config);
         assert_eq!(rules.public, ChannelMakers::Staff);
         assert_eq!(rules.private, ChannelMakers::Staff);
         assert_eq!(rules.per_account, 3);
@@ -355,12 +336,8 @@ mod tests {
         // No list was stored, which is how an empty one is stored.
         assert!(rules.auto_join.is_empty());
 
-        // A limit the owners did set holds for both kinds of channel.
-        let limited = r#"{"public":"everyone","private":"everyone","per_account":0,"members":60}"#;
-        let rules = stored_channels(limited, &config);
-        assert_eq!((rules.private_members, rules.public_members), (60, 60));
-        // Unless what is stored names the new numbers.
-        let both = r#"{"members":60,"private_members":0,"public_members":90,"auto_join":["Den"]}"#;
+        // What is stored holds over the configuration.
+        let both = r#"{"private_members":0,"public_members":90,"auto_join":["Den"]}"#;
         let rules = stored_channels(both, &config);
         assert_eq!((rules.private_members, rules.public_members), (0, 90));
         assert_eq!(rules.auto_join, ["Den"]);
