@@ -3,17 +3,20 @@
 //! database; a running server sees the change within seconds.
 
 use std::collections::BTreeMap;
+use std::io::IsTerminal;
 use std::path::Path;
 
 use anyhow::bail;
 use clap::Subcommand;
-use heimdall_proto::federation::{federation_domain, key_fingerprint};
+use heimdall_proto::federation::{PairingTicket, federation_domain, key_fingerprint};
 use heimdall_server::config::{FederationMode, FederationSection, FileConfig};
-use heimdall_server::db::Db;
+use heimdall_server::db::{Db, PAIR_SCOPE};
 use heimdall_server::federation::{
-    Federation, NEW_KEY_WAIT, SendError, read_block_file, rotate_key, signing_key,
+    Federation, NEW_KEY_WAIT, SendError, make_ticket, pair_did, pair_with, read_block_file,
+    rotate_key, signing_key,
 };
 use heimdall_server::history;
+use heimdall_server::reports::OPERATOR;
 
 #[derive(Subcommand)]
 pub enum FederationCommand {
@@ -75,6 +78,34 @@ pub enum FederationCommand {
     Ping {
         /// The server's domain, such as example.net.
         domain: String,
+    },
+    /// Pair this server with another one, with a ticket: each goes on
+    /// the other's allow list, and neither operator edits a list.
+    #[command(subcommand)]
+    Pair(PairCommand),
+}
+
+#[derive(Subcommand)]
+pub enum PairCommand {
+    /// Make a pairing ticket and print it, this once. Give it to the
+    /// other server's operator, who runs `federation pair use` there.
+    /// The ticket pairs one server and is then used up.
+    Create {
+        /// How many minutes the ticket lasts, from 1 to 1440.
+        #[arg(long, default_value_t = 30)]
+        minutes: u32,
+    },
+    /// Pair with the server that made a ticket. The ticket is read from
+    /// standard input, so that it is never on a command line: type or
+    /// paste it and press Enter, or pipe it in.
+    Use,
+    /// List the pairing tickets that still pair a server. The tickets
+    /// themselves are not kept, so they are not shown.
+    List,
+    /// Revoke a pairing ticket that has not been used.
+    Revoke {
+        /// The ticket's number, as `federation pair list` shows it.
+        id: u64,
     },
 }
 
@@ -306,6 +337,7 @@ pub async fn command(
                 "The server tells every server it talked to in the last 30 days: within seconds if it is running, when it starts if not. A server that misses that stops accepting the key within 24 hours."
             );
         }
+        FederationCommand::Pair(cmd) => pair(cmd, db, config, config_path).await?,
         FederationCommand::Ping { domain } => {
             if !section.enabled {
                 bail!("{}", off(config_path));
@@ -330,6 +362,108 @@ pub async fn command(
                 ),
                 Err(e) => bail!("The ping failed: {e}."),
             }
+        }
+    }
+    Ok(())
+}
+
+/// `federation pair ...`: pairing tickets, made here or used here.
+async fn pair(
+    cmd: PairCommand,
+    db: &Db,
+    config: &FileConfig,
+    config_path: &Path,
+) -> anyhow::Result<()> {
+    let section = &config.federation;
+    if !section.enabled {
+        bail!("{}", off(config_path));
+    }
+    let own = config.server.domain.as_str();
+    match cmd {
+        PairCommand::Create { minutes } => {
+            let seconds = minutes.saturating_mul(60);
+            let (ticket, id, expires_at) = make_ticket(db, own, OPERATOR, Some(seconds))
+                .await?
+                .map_err(anyhow::Error::msg)?;
+            // The ticket alone on its line, so that it can be copied
+            // or piped.
+            println!("{ticket}");
+            println!(
+                "That is pairing ticket number {id}. It pairs one server with {own}, and it ends at {}.",
+                when(expires_at)
+            );
+            println!(
+                "Give it to the other server's operator in a way you trust. There, they run `heimdall-server federation pair use` and enter the ticket. It is shown this once: only its hash is kept."
+            );
+        }
+        PairCommand::Use => {
+            if std::io::stdin().is_terminal() {
+                eprintln!("Enter the pairing ticket, then press Enter.");
+            }
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            let ticket: PairingTicket = line.parse().map_err(anyhow::Error::msg)?;
+            let domain = ticket.domain.clone();
+            if domain == own {
+                bail!(
+                    "That pairing ticket is this server's own. Give it to the operator of the server to pair with."
+                );
+            }
+            let federation = Federation::open(db, &config.runtime()).await?;
+            if federation.blocks(&domain) {
+                bail!(
+                    "{domain} is blocked on this server, and pairing lifts no block. `heimdall-server federation list` shows where it is blocked."
+                );
+            }
+            federation
+                .wait_until_published(config.server.bind, std::time::Duration::from_secs(15))
+                .await
+                .map_err(|why| anyhow::anyhow!("Cannot pair with {domain}: {why}."))?;
+            let result = pair_with(db, &federation, &ticket, OPERATOR).await?;
+            federation.flush_counts().await;
+            if let Err(e) = result {
+                bail!("The pairing failed: {e}. Nothing changed on this server.");
+            }
+            println!(
+                "Paired with {domain}. Each server is on the other's allow list. A running server follows within seconds."
+            );
+            if section.mode == FederationMode::Open {
+                println!(
+                    "This server's mode is \"open\", so it talks to every server that is not blocked; the allow list matters when the mode is \"allowlist\"."
+                );
+            }
+        }
+        PairCommand::List => {
+            let tickets = db.tickets(PAIR_SCOPE, None).await?;
+            if tickets.is_empty() {
+                println!("There are no open pairing tickets.");
+            }
+            let at = |seconds: u64| when(i64::try_from(seconds).unwrap_or(i64::MAX));
+            for ticket in tickets {
+                println!(
+                    "{}. Made by {} at {}. Ends at {}.",
+                    ticket.id,
+                    ticket.by,
+                    at(ticket.created_at),
+                    ticket.expires_at.map(at).unwrap_or_default()
+                );
+            }
+        }
+        PairCommand::Revoke { id } => {
+            if !db.revoke_ticket(PAIR_SCOPE, id, None).await? {
+                bail!(
+                    "There is no open pairing ticket number {id}. `heimdall-server federation pair list` shows them."
+                );
+            }
+            db.audit(
+                OPERATOR,
+                pair_did::TICKET_REVOKED,
+                own,
+                None,
+                &format!("number {id}"),
+            )
+            .await?;
+            println!("Revoked pairing ticket number {id}.");
         }
     }
     Ok(())

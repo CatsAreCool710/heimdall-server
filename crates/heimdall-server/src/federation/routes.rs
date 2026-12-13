@@ -25,6 +25,7 @@ const MAX_PING_NONCE: usize = 64;
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/s2s/1/ping", post(ping))
+        .route("/s2s/1/pair", post(super::pair::pair))
         .route("/s2s/1/keys-changed", post(keys_changed))
         .route("/s2s/1/directory", post(directory))
         .route("/s2s/1/channel", post(channel))
@@ -73,6 +74,19 @@ impl FromRequest<AppState> for Signed {
     type Rejection = Response;
 
     async fn from_request(request: Request, state: &AppState) -> Result<Self, Response> {
+        Signed::read(request, state, false).await
+    }
+}
+
+impl Signed {
+    /// Checks a request and reads its body. `pairing` is for the one
+    /// request that a server not on the allow list may send
+    /// ([`super::Federation::accept_pairing`]).
+    pub(crate) async fn read(
+        request: Request,
+        state: &AppState,
+        pairing: bool,
+    ) -> Result<Signed, Response> {
         let Some(federation) = &state.federation else {
             return Err(StatusCode::NOT_FOUND.into_response());
         };
@@ -90,10 +104,12 @@ impl FromRequest<AppState> for Signed {
             headers: &parts.headers,
             body: &body,
         };
-        let accepted = federation
-            .accept(&received)
-            .await
-            .map_err(IntoResponse::into_response)?;
+        let accepted = if pairing {
+            federation.accept_pairing(&received).await
+        } else {
+            federation.accept(&received).await
+        }
+        .map_err(IntoResponse::into_response)?;
         Ok(Signed {
             origin: accepted.origin,
             key: accepted.key,

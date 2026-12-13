@@ -9,12 +9,13 @@ use heimdall_proto::federation::{
     MAX_SIGNATURE_AGE, MAX_SIGNATURE_AHEAD, ORIGIN_HEADER, SIGNATURE_TAG, federation_domain,
     refusal,
 };
-use http::{HeaderMap, Method, Request};
+use http::{HeaderMap, Method, Request, Response, StatusCode};
 use http_body_util::Full;
 use httpsig_hyper::prelude::message_component::HttpMessageComponentId;
 use httpsig_hyper::prelude::{AlgorithmName, HttpSignatureParams, PublicKey};
 use httpsig_hyper::{
-    ContentDigestType, MessageSignature, MessageSignatureReqSync, RequestContentDigest,
+    ContentDigestType, MessageSignature, MessageSignatureReqSync, MessageSignatureResSync,
+    RequestContentDigest, ResponseContentDigest,
 };
 
 use super::keys::Signer;
@@ -124,6 +125,137 @@ async fn sign_request(
         .set_message_signature_sync(&params, &signer.secret, Some(SIGNATURE_NAME))
         .map_err(|e| anyhow::anyhow!("signing the request: {e}"))?;
     Ok(request.into_parts().0.headers)
+}
+
+/// What the signature of a signed answer covers.
+const ANSWER_COVERED: [&str; 2] = ["@status", DIGEST];
+
+/// The headers of a signed answer with `status` and `body`: the content
+/// type, the digest and the signature. Only the answer to a pairing
+/// request is signed.
+pub(crate) async fn sign_answer(
+    signer: &Signer,
+    status: StatusCode,
+    body: &Bytes,
+    how: &Signing,
+) -> anyhow::Result<HeaderMap> {
+    let response = Response::builder()
+        .status(status)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(Full::new(body.clone()))?;
+    let parts = response
+        .set_content_digest(&ContentDigestType::Sha256)
+        .await
+        .map_err(|e| anyhow::anyhow!("setting the content digest: {e}"))?
+        .into_parts()
+        .0;
+    let mut response = Response::from_parts(parts, ());
+    let covered = ANSWER_COVERED
+        .into_iter()
+        .map(HttpMessageComponentId::try_from)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| anyhow::anyhow!("naming what the signature covers: {e}"))?;
+    let mut params = HttpSignatureParams::try_new(&covered)
+        .map_err(|e| anyhow::anyhow!("making the signature's parameters: {e}"))?;
+    params
+        .set_keyid(&signer.id)
+        .set_alg(&AlgorithmName::Ed25519)
+        .set_tag(how.tag)
+        .set_created(u64::try_from(how.created).unwrap_or(0))
+        .set_nonce(&how.nonce);
+    response
+        .set_message_signature_sync(
+            &params,
+            &signer.secret,
+            Some(SIGNATURE_NAME),
+            None::<&Request<()>>,
+        )
+        .map_err(|e| anyhow::anyhow!("signing the answer: {e}"))?;
+    Ok(response.into_parts().0.headers)
+}
+
+/// What a signed answer says of its signature, before it is checked.
+#[derive(Debug)]
+pub(crate) struct AnswerClaim {
+    name: String,
+    pub(crate) key_id: String,
+    pub(crate) created: i64,
+}
+
+/// An answer's status and headers, as the signature library reads them.
+fn answer(status: StatusCode, headers: &HeaderMap) -> Response<()> {
+    let mut response = Response::new(());
+    *response.status_mut() = status;
+    *response.headers_mut() = headers.clone();
+    response
+}
+
+/// Reads how an answer is signed: its signature with `tag`. A refusal
+/// is one of [`refusal`]'s reasons.
+pub(crate) fn answer_claim(
+    status: StatusCode,
+    headers: &HeaderMap,
+    tag: &str,
+) -> Result<AnswerClaim, &'static str> {
+    let (name, params) = answer(status, headers)
+        .get_signature_params()
+        .map_err(|_| refusal::UNSIGNED)?
+        .into_iter()
+        .find(|(_, params)| params.tag.as_deref() == Some(tag))
+        .ok_or(refusal::UNSIGNED)?;
+    if params
+        .alg
+        .as_deref()
+        .is_some_and(|alg| alg != AlgorithmName::Ed25519.as_str())
+    {
+        return Err(refusal::BAD_SIGNATURE);
+    }
+    let covers = |component: &str| {
+        let quoted = format!("\"{component}\"");
+        params
+            .covered_components
+            .iter()
+            .any(|c| c.to_string() == quoted)
+    };
+    if !ANSWER_COVERED.into_iter().all(covers) {
+        return Err(refusal::BAD_SIGNATURE);
+    }
+    Ok(AnswerClaim {
+        name,
+        key_id: params.keyid.ok_or(refusal::BAD_SIGNATURE)?,
+        created: params
+            .created
+            .and_then(|c| i64::try_from(c).ok())
+            .ok_or(refusal::BAD_SIGNATURE)?,
+    })
+}
+
+/// Checks the signature `claim` names on an answer against `key`, the
+/// answering server's Ed25519 public key with that id, and the answer's
+/// `content-digest` against its body.
+pub(crate) async fn verify_answer(
+    status: StatusCode,
+    headers: &HeaderMap,
+    body: &Bytes,
+    claim: &AnswerClaim,
+    key: &[u8],
+) -> Result<(), &'static str> {
+    let key =
+        PublicKey::from_bytes(&AlgorithmName::Ed25519, key).map_err(|_| refusal::UNKNOWN_KEY)?;
+    let signed = answer(status, headers)
+        .verify_message_signature_sync(&key, Some(&claim.key_id), None::<&Request<()>>)
+        .is_ok_and(|name| name == claim.name);
+    if !signed {
+        return Err(refusal::BAD_SIGNATURE);
+    }
+    let mut response = Response::new(Full::new(body.clone()));
+    *response.status_mut() = status;
+    *response.headers_mut() = headers.clone();
+    response
+        .verify_content_digest()
+        .await
+        .map(|_| ())
+        .map_err(|_| refusal::BAD_DIGEST)
 }
 
 /// A request as it came in.

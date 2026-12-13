@@ -31,6 +31,12 @@ impl Policy {
         !self.block.contains(domain) && (!self.allowlist || self.allow.contains(domain))
     }
 
+    /// Whether `domain` is blocked, which nothing lifts but taking it
+    /// off the list that blocks it.
+    pub(crate) fn blocks(&self, domain: &str) -> bool {
+        self.block.contains(domain)
+    }
+
     /// Whether the operator cut off the account at `address`, given as
     /// addresses are compared.
     pub(crate) fn blocks_account(&self, address: &str) -> bool {

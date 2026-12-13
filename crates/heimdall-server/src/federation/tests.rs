@@ -3921,3 +3921,524 @@ async fn an_account_local_to_its_server_is_answered_like_one_that_is_not_there()
     assert_eq!(leave("Kim").await.0, StatusCode::OK);
     assert_eq!(waiting().await, 2);
 }
+
+// --- pairing ---------------------------------------------------------------
+
+use heimdall_proto::JoinTicket;
+use heimdall_proto::federation::{PAIR_ANSWER_TAG, PairAnswer, PairRequest, PairingTicket};
+
+use super::pair_with;
+use crate::db::PAIR_SCOPE;
+
+/// Three servers that know where each other are. Each talks only to the
+/// servers on its allow list, unless `change` says otherwise.
+async fn three_listed(change: impl Fn(&str, &mut FederationSection)) -> (Server, Server, Server) {
+    let (org, net, com) = (place().await, place().await, place().await);
+    let all = [
+        (ORG, org.base.clone()),
+        (NET, net.base.clone()),
+        (COM, com.base.clone()),
+    ];
+    let make = |domain: &str, base: &str| {
+        let peers: Vec<(&str, &str)> = all
+            .iter()
+            .filter(|(other, _)| *other != domain)
+            .map(|(other, base)| (*other, base.as_str()))
+            .collect();
+        let mut config = config(domain, base, &peers);
+        config.federation.mode = FederationMode::Allowlist;
+        change(domain, &mut config.federation);
+        config
+    };
+    let (org_config, net_config, com_config) = (
+        make(ORG, &org.base),
+        make(NET, &net.base),
+        make(COM, &com.base),
+    );
+    (
+        serve(ORG, org, org_config).await,
+        serve(NET, net, net_config).await,
+        serve(COM, com, com_config).await,
+    )
+}
+
+/// A pairing ticket that `server`'s operator made.
+async fn pairing_ticket(server: &Server) -> PairingTicket {
+    super::make_ticket(&server.db, &server.config.domain, "operator", None)
+        .await
+        .unwrap()
+        .unwrap()
+        .0
+}
+
+/// The domains on `server`'s allow list, as pairing and the command
+/// line keep it.
+async fn allowed(server: &Server) -> Vec<String> {
+    server.db.federation_policy().await.unwrap().0
+}
+
+/// How many pairing tickets of `server` still pair a server.
+async fn open_tickets(server: &Server) -> usize {
+    server.db.tickets(PAIR_SCOPE, None).await.unwrap().len()
+}
+
+/// What `server`'s audit record says, a line for each entry.
+async fn audit(server: &Server) -> Vec<String> {
+    server
+        .db
+        .audit_list(0)
+        .await
+        .unwrap()
+        .iter()
+        .map(|e| format!("{} {} {}: {}", e.admin, e.action, e.about, e.detail))
+        .collect()
+}
+
+/// What a refused pairing came to.
+fn not_paired(domain: &str, reason: &str) -> Result<(), SendError> {
+    Err(SendError::Refused {
+        domain: domain.into(),
+        status: 403,
+        reason: reason.into(),
+    })
+}
+
+#[tokio::test]
+async fn two_servers_pair_with_a_ticket_and_talk_both_ways() {
+    let (org, net, com) = three_listed(|_, _| {}).await;
+    let net_fed = net.federation().await;
+    // Neither talks to the other yet.
+    assert_eq!(
+        net_fed.ping(ORG).await.unwrap_err(),
+        SendError::NotAllowed(ORG.into())
+    );
+    let ticket = pairing_ticket(&org).await;
+    assert_eq!(ticket.domain, ORG);
+    assert_eq!(open_tickets(&org).await, 1);
+
+    // The operator of example.net uses it.
+    let paired = pair_with(&net.db, &net_fed, &ticket, "operator").await;
+    assert_eq!(paired.unwrap(), Ok(()));
+    assert_eq!(allowed(&org).await, [NET]);
+    assert_eq!(allowed(&net).await, [ORG]);
+    assert_eq!(open_tickets(&org).await, 0);
+    // They talk both ways: example.org at once, example.net as soon as
+    // its running server has read its lists.
+    net_fed.reload().await.unwrap();
+    net_fed.ping(ORG).await.unwrap();
+    let org_fed = org.federation().await;
+    eventually("example.net takes requests from example.org", || async {
+        org_fed.ping(NET).await.is_ok()
+    })
+    .await;
+    // Nobody else is let in by it.
+    let com_fed = com.federation().await;
+    assert_eq!(
+        com_fed.ping(ORG).await.unwrap_err(),
+        SendError::NotAllowed(ORG.into())
+    );
+
+    // Both wrote it down, and neither wrote the ticket.
+    let (org_audit, net_audit) = (audit(&org).await, audit(&net).await);
+    assert_eq!(
+        org_audit,
+        [
+            format!("operator made a pairing ticket for {ORG}: number 1"),
+            format!("operator paired this server with {NET}: with pairing ticket number 1"),
+        ]
+    );
+    assert_eq!(
+        net_audit,
+        [format!(
+            "operator paired this server with {ORG}: with a pairing ticket that server made"
+        )]
+    );
+    let secret = ticket.ticket.to_text();
+    assert!(!format!("{org_audit:?}{net_audit:?}{ticket:?}").contains(&secret));
+
+    // It pairs one server, once: not the same one again.
+    let again = pair_with(&net.db, &net_fed, &ticket, "operator").await;
+    assert_eq!(again.unwrap(), not_paired(ORG, refusal::PAIR_USED));
+    // A third server that example.org does not list is refused as any
+    // unlisted server is while no ticket is open, before anything of it
+    // is fetched.
+    let third = pair_with(&com.db, &com_fed, &ticket, "operator").await;
+    assert_eq!(third.unwrap(), not_paired(ORG, refusal::NOT_FEDERATING));
+    let known = org.db.federation_peers().await.unwrap();
+    assert!(known.iter().all(|peer| peer.domain != COM), "{known:?}");
+    // With another ticket open it is told that its own was used.
+    let second = pairing_ticket(&org).await;
+    let third = pair_with(&com.db, &com_fed, &ticket, "operator").await;
+    assert_eq!(third.unwrap(), not_paired(ORG, refusal::PAIR_USED));
+    // And a ticket that example.org never made pairs nothing.
+    let made_up = PairingTicket {
+        domain: ORG.into(),
+        ticket: JoinTicket::random(),
+    };
+    let third = pair_with(&com.db, &com_fed, &made_up, "operator").await;
+    assert_eq!(third.unwrap(), not_paired(ORG, refusal::PAIR_UNKNOWN));
+    assert_eq!(allowed(&org).await, [NET]);
+    assert!(allowed(&com).await.is_empty());
+    assert_eq!(open_tickets(&org).await, 1);
+
+    // A revoked ticket is one the server never made.
+    let id = org.db.tickets(PAIR_SCOPE, None).await.unwrap()[0].id;
+    assert!(org.db.revoke_ticket(PAIR_SCOPE, id, None).await.unwrap());
+    let third = pair_with(&com.db, &com_fed, &second, "operator").await;
+    assert_eq!(third.unwrap(), not_paired(ORG, refusal::NOT_FEDERATING));
+    assert!(allowed(&com).await.is_empty());
+    assert_eq!(audit(&com).await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn an_expired_pairing_ticket_pairs_nothing() {
+    let (org, net, _com) = three_listed(|_, _| {}).await;
+    // A ticket whose time is over.
+    let ticket = JoinTicket::random();
+    org.db
+        .create_ticket(
+            PAIR_SCOPE,
+            &ticket.hash(),
+            "operator",
+            None,
+            Some(crate::history::now() - 1),
+            Some(1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let expired = PairingTicket {
+        domain: ORG.into(),
+        ticket,
+    };
+    assert_eq!(open_tickets(&org).await, 0);
+    let net_fed = net.federation().await;
+    // With no ticket open, the server is refused like any unlisted one.
+    let paired = pair_with(&net.db, &net_fed, &expired, "operator").await;
+    assert_eq!(paired.unwrap(), not_paired(ORG, refusal::NOT_FEDERATING));
+    assert!(org.db.federation_peers().await.unwrap().is_empty());
+    // With another one open, it is told why.
+    let open = pairing_ticket(&org).await;
+    let paired = pair_with(&net.db, &net_fed, &expired, "operator").await;
+    assert_eq!(paired.unwrap(), not_paired(ORG, refusal::PAIR_EXPIRED));
+    assert!(allowed(&org).await.is_empty() && allowed(&net).await.is_empty());
+    assert_eq!(open_tickets(&org).await, 1);
+    // The open one still pairs.
+    let paired = pair_with(&net.db, &net_fed, &open, "operator").await;
+    assert_eq!(paired.unwrap(), Ok(()));
+
+    // A ticket lasts from a minute to a day, and is kept by a hash.
+    for seconds in [0, 59, 86_401] {
+        let kept = super::keep_ticket(&org.db, ORG, "operator", &[7; 32], Some(seconds)).await;
+        assert!(kept.unwrap().is_err(), "{seconds}");
+    }
+    let kept = super::keep_ticket(&org.db, ORG, "operator", &[7; 31], None).await;
+    assert!(kept.unwrap().is_err());
+    let (_, ends) = super::keep_ticket(&org.db, ORG, "operator", &[7; 32], None)
+        .await
+        .unwrap()
+        .unwrap();
+    let lasts = ends - crate::history::now();
+    assert!((1790..=1800).contains(&lasts), "{lasts}");
+    // The same ticket is not kept twice.
+    let kept = super::keep_ticket(&org.db, ORG, "operator", &[7; 32], None).await;
+    assert!(kept.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn a_pairing_ticket_pairs_only_the_server_that_made_it_and_the_one_that_signed() {
+    let (org, net, com) = three_listed(|domain, section| {
+        if domain == COM {
+            section.mode = FederationMode::Open;
+        }
+    })
+    .await;
+    let ticket = pairing_ticket(&org).await;
+    let net_fed = net.federation().await;
+
+    // Taken to another server than the one that made it.
+    let moved = PairingTicket {
+        domain: COM.into(),
+        ticket: ticket.ticket.clone(),
+    };
+    let paired = pair_with(&net.db, &net_fed, &moved, "operator").await;
+    assert_eq!(paired.unwrap(), not_paired(COM, refusal::PAIR_UNKNOWN));
+    assert!(allowed(&net).await.is_empty() && allowed(&com).await.is_empty());
+
+    // A server that says it is another one: example.net signs with its
+    // own key and names example.com.
+    let body: Bytes = serde_json::to_vec(&PairRequest {
+        ticket: ticket.ticket.clone(),
+        nonce: vec![1, 2, 3],
+    })
+    .unwrap()
+    .into();
+    let signer = keys::load(&net.db, &net.config.federation, crate::history::now())
+        .await
+        .unwrap()
+        .signer;
+    let url = url::Url::parse(&format!("{}/s2s/1/pair", org.base)).unwrap();
+    let headers = sign::sign(&signer, COM, &url, &body, &Signing::now())
+        .await
+        .unwrap();
+    assert_eq!(
+        send(&org.base, "/pair", headers, body.clone()).await,
+        (StatusCode::UNAUTHORIZED, refusal::UNKNOWN_KEY.into())
+    );
+    // An unsigned request, and one whose body was changed on the way.
+    let (status, reason) = send(&org.base, "/pair", HeaderMap::new(), body.clone()).await;
+    assert_eq!(
+        (status, reason.as_str()),
+        (StatusCode::UNAUTHORIZED, refusal::UNSIGNED)
+    );
+    let headers = sign::sign(&signer, NET, &url, &body, &Signing::now())
+        .await
+        .unwrap();
+    let other: Bytes = serde_json::to_vec(&PairRequest {
+        ticket: ticket.ticket.clone(),
+        nonce: vec![4, 5, 6],
+    })
+    .unwrap()
+    .into();
+    assert_eq!(
+        send(&org.base, "/pair", headers, other).await,
+        (StatusCode::UNAUTHORIZED, refusal::BAD_DIGEST.into())
+    );
+    // None of that used the ticket up or let anyone in.
+    assert_eq!(open_tickets(&org).await, 1);
+    assert!(allowed(&org).await.is_empty());
+    assert_eq!(audit(&org).await.len(), 1);
+
+    // The ticket itself, with the server that made it, still pairs.
+    let paired = pair_with(&net.db, &net_fed, &ticket, "operator").await;
+    assert_eq!(paired.unwrap(), Ok(()));
+    assert_eq!(allowed(&org).await, [NET]);
+}
+
+/// How a server that is not what it should be answers a pairing
+/// request.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Wrong {
+    /// With no signature.
+    Unsigned,
+    /// Signed as requests are, not as a pairing answer is.
+    RequestTag,
+    /// Signed with a key its discovery document does not list.
+    OtherKey,
+    /// Signed, and the body changed afterwards.
+    Changed,
+    /// Signed an hour ago.
+    Old,
+    /// Signed well, naming another server than the one that asked.
+    OtherPeer,
+    /// Signed well, with another nonce than the request's.
+    OtherNonce,
+}
+
+/// A server for `domain` that takes every pairing request and answers
+/// it as `wrong` says at the time.
+async fn pairs_wrongly(
+    domain: &'static str,
+    place: Place,
+    wrong: Arc<parking_lot::Mutex<Wrong>>,
+) -> tokio::task::JoinHandle<()> {
+    use httpsig_hyper::prelude::{AlgorithmName, PublicKey, SecretKey};
+    let db = Db::open_in_memory().await.unwrap();
+    let config = config(domain, &place.base, &[]);
+    let info = Federation::open(&db, &config).await.unwrap().info();
+    let document = serde_json::json!({ "domain": domain, "federation": info });
+    let signer = keys::load(&db, &config.federation, crate::history::now())
+        .await
+        .unwrap()
+        .signer;
+    let stranger = {
+        let secret = SecretKey::from_bytes(&AlgorithmName::Ed25519, &[9; 32]).unwrap();
+        let PublicKey::Ed25519(public) = secret.public_key() else {
+            unreachable!()
+        };
+        Arc::new(keys::Signer {
+            id: key_id(public.as_slice()),
+            secret,
+        })
+    };
+    let app = axum::Router::new()
+        .route(
+            "/.well-known/heimdall",
+            axum::routing::get(move || {
+                let document = document.clone();
+                async move { axum::Json(document) }
+            }),
+        )
+        .route(
+            "/s2s/1/pair",
+            axum::routing::post(move |body: Bytes| {
+                let (signer, stranger, wrong) = (signer.clone(), stranger.clone(), *wrong.lock());
+                async move {
+                    let asked: PairRequest = serde_json::from_slice(&body).unwrap();
+                    let answer = |peer: &str, nonce: &[u8]| -> Bytes {
+                        serde_json::to_vec(&PairAnswer {
+                            domain: domain.into(),
+                            peer: peer.into(),
+                            nonce: nonce.to_vec(),
+                        })
+                        .unwrap()
+                        .into()
+                    };
+                    let honest = answer(NET, &asked.nonce);
+                    let now = Signing {
+                        tag: PAIR_ANSWER_TAG,
+                        ..Signing::now()
+                    };
+                    let signed = async |signer: &keys::Signer, body: &Bytes, how: &Signing| {
+                        sign::sign_answer(signer, StatusCode::OK, body, how)
+                            .await
+                            .unwrap()
+                    };
+                    match wrong {
+                        Wrong::Unsigned => (HeaderMap::new(), honest),
+                        Wrong::RequestTag => {
+                            (signed(&signer, &honest, &Signing::now()).await, honest)
+                        }
+                        Wrong::OtherKey => (signed(&stranger, &honest, &now).await, honest),
+                        Wrong::Changed => {
+                            (signed(&signer, &honest, &now).await, answer(NET, &[0; 16]))
+                        }
+                        Wrong::Old => {
+                            let old = Signing {
+                                created: crate::history::now() - 3600,
+                                ..now
+                            };
+                            (signed(&signer, &honest, &old).await, honest)
+                        }
+                        Wrong::OtherPeer => {
+                            let body = answer(ORG, &asked.nonce);
+                            (signed(&signer, &body, &now).await, body)
+                        }
+                        Wrong::OtherNonce => {
+                            let body = answer(NET, &[0; 16]);
+                            (signed(&signer, &body, &now).await, body)
+                        }
+                    }
+                }
+            }),
+        );
+    tokio::spawn(async move {
+        axum::serve(place.listener, app).await.unwrap();
+    })
+}
+
+#[tokio::test]
+async fn an_answer_that_does_not_prove_the_other_server_pairs_nothing() {
+    let (net, com) = (place().await, place().await);
+    let mut net_config = config(NET, &net.base, &[(COM, &com.base)]);
+    net_config.federation.mode = FederationMode::Allowlist;
+    let net = serve(NET, net, net_config).await;
+    let wrong = Arc::new(parking_lot::Mutex::new(Wrong::Unsigned));
+    let _com = pairs_wrongly(COM, com, wrong.clone()).await;
+    let net_fed = net.federation().await;
+    let ticket = PairingTicket {
+        domain: COM.into(),
+        ticket: JoinTicket::random(),
+    };
+    let unproven = |why: &str| SendError::Unproven {
+        domain: COM.into(),
+        why: why.into(),
+    };
+    let unread = SendError::BadAnswer { domain: COM.into() };
+    for (how, error) in [
+        (Wrong::Unsigned, unproven(refusal::UNSIGNED)),
+        (Wrong::RequestTag, unproven(refusal::UNSIGNED)),
+        (Wrong::OtherKey, unproven(refusal::UNKNOWN_KEY)),
+        (Wrong::Changed, unproven(refusal::BAD_DIGEST)),
+        (Wrong::Old, unproven(refusal::TOO_OLD)),
+        (Wrong::OtherPeer, unread.clone()),
+        (Wrong::OtherNonce, unread.clone()),
+    ] {
+        *wrong.lock() = how;
+        let paired = pair_with(&net.db, &net_fed, &ticket, "operator").await;
+        assert_eq!(paired.unwrap(), Err(error), "{how:?}");
+        assert!(allowed(&net).await.is_empty(), "{how:?}");
+    }
+    assert_eq!(audit(&net).await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn pairing_lifts_no_block() {
+    // example.org blocks example.net in its config, and has a ticket
+    // open.
+    let (org, net, com) = three_listed(|domain, section| {
+        if domain == ORG {
+            section.block = vec![NET.into()];
+        }
+    })
+    .await;
+    let ticket = pairing_ticket(&org).await;
+    let net_fed = net.federation().await;
+    let paired = pair_with(&net.db, &net_fed, &ticket, "operator").await;
+    assert_eq!(paired.unwrap(), not_paired(ORG, refusal::NOT_FEDERATING));
+    assert_eq!(open_tickets(&org).await, 1);
+    assert!(allowed(&org).await.is_empty() && allowed(&net).await.is_empty());
+    // Nothing of the blocked server was fetched.
+    assert!(org.db.federation_peers().await.unwrap().is_empty());
+
+    // And a server sends no ticket to one it blocks: its operator takes
+    // the block away first.
+    com.db.set_federation_policy(ORG, true).await.unwrap();
+    let com_fed = com.federation().await;
+    let paired = pair_with(&com.db, &com_fed, &ticket, "operator").await;
+    assert_eq!(paired.unwrap(), Err(SendError::NotAllowed(ORG.into())));
+    assert_eq!(
+        com.db.federation_policy().await.unwrap(),
+        (Vec::new(), vec![ORG.to_string()])
+    );
+    assert_eq!(open_tickets(&org).await, 1);
+    // Nor does a server pair with itself.
+    let org_fed = org.federation().await;
+    assert_eq!(
+        org_fed.pair(&ticket).await.unwrap_err(),
+        SendError::NotAllowed(ORG.into())
+    );
+    assert_eq!(open_tickets(&org).await, 1);
+}
+
+#[tokio::test]
+async fn nothing_pairs_with_a_server_whose_federation_is_off() {
+    let (org, com) = (place().await, place().await);
+    let mut org_config = config(ORG, &org.base, &[(COM, &com.base)]);
+    org_config.federation.mode = FederationMode::Allowlist;
+    let com_config = Config {
+        domain: COM.into(),
+        ..Config::default()
+    };
+    let org = serve(ORG, org, org_config).await;
+    let com = serve(COM, com, com_config).await;
+
+    // It takes no pairing request, signed or not.
+    let asked = PairRequest {
+        ticket: JoinTicket::random(),
+        nonce: vec![1, 2, 3],
+    };
+    let body: Bytes = serde_json::to_vec(&asked).unwrap().into();
+    let (status, _) = send(&com.base, "/pair", HeaderMap::new(), body).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = signed_post(&org, &com, "/pair", &asked).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // A ticket that names it pairs nothing.
+    let ticket = PairingTicket {
+        domain: COM.into(),
+        ticket: asked.ticket.clone(),
+    };
+    let org_fed = org.federation().await;
+    let paired = pair_with(&org.db, &org_fed, &ticket, "operator").await;
+    assert_eq!(
+        paired.unwrap(),
+        Err(SendError::Unreachable {
+            domain: COM.into(),
+            why: "it does not federate".into()
+        })
+    );
+    assert!(allowed(&org).await.is_empty());
+    assert_eq!(audit(&org).await, Vec::<String>::new());
+    // And it has nothing to use one with.
+    assert!(Federation::open(&com.db, &com.config).await.is_err());
+}

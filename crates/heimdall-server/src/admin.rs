@@ -26,6 +26,8 @@ pub(crate) enum Answer {
     Done(String),
     /// The server's channels.
     Channels(Vec<ServerChannel>),
+    /// The server took a pairing ticket by its hash.
+    PairTicket { hash: Vec<u8>, expires_at: u64 },
 }
 
 /// What someone without the role a request needs is told.
@@ -243,6 +245,23 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
             // reach are closed.
             crate::actions::enforce(state).await.map_err(internal)?;
             done
+        }
+        AdminRequest::PairTicket { hash, expires_in } => {
+            if state.federation.is_none() {
+                return Err(
+                    "Federation is off on this server, so it cannot be paired with another server."
+                        .into(),
+                );
+            }
+            let by = format!("{}@{}", actor.username, state.config.domain);
+            let (_, expires_at) =
+                crate::federation::keep_ticket(db, &state.config.domain, &by, &hash, expires_in)
+                    .await
+                    .map_err(internal)??;
+            return Ok(Answer::PairTicket {
+                hash,
+                expires_at: u64::try_from(expires_at).unwrap_or(0),
+            });
         }
         AdminRequest::SetChannelMembers { room, most } => {
             crate::actions::set_channel_members(db, by(), &room, most)

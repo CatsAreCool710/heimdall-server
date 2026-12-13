@@ -62,6 +62,11 @@ intends, not as a guarantee.
   listen-only, that it is. For each member who joined with one, that
   they did, until the rules list them or an admin or owner of the
   channel clears it. The channel's members are told those addresses.
+- **Pairing tickets**: for each ticket, a hash of it, who made it, when
+  it was made, when it ends and whether it was used. Not the ticket. A
+  ticket that ended is forgotten 30 days later. The record of what the
+  staff did names who made or revoked a ticket and the domain of each
+  server paired with.
 - **Contact links**: for each link an account made, a hash of its
   ticket, the account, the label as the person wrote it, when it ends,
   how many uses it has left and how many it gave, and the addresses of

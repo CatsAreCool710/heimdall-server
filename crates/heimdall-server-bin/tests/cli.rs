@@ -1253,13 +1253,24 @@ fn free_port() -> u16 {
 
 /// Writes a federating test server's config and starts it.
 fn start_federating(config: &Path, domain: &str, port: u16, peer: (&str, u16)) -> Running {
+    start_federating_with(config, domain, port, peer, "")
+}
+
+/// As [`start_federating`], with `more` lines under `[federation]`.
+fn start_federating_with(
+    config: &Path,
+    domain: &str,
+    port: u16,
+    peer: (&str, u16),
+    more: &str,
+) -> Running {
     std::fs::write(
         config,
         format!(
             "[server]\ndomain = \"{domain}\"\nbind = \"127.0.0.1:{port}\"\n\
              [quic]\nenabled = false\n[push]\nenabled = false\n[web]\nenabled = false\n\
              [federation]\nenabled = true\nendpoint = \"http://127.0.0.1:{port}/s2s/1\"\n\
-             test_peers = {{ \"{}\" = \"http://127.0.0.1:{}\" }}\n",
+             test_peers = {{ \"{}\" = \"http://127.0.0.1:{}\" }}\n{more}",
             peer.0, peer.1
         ),
     )
@@ -1319,6 +1330,10 @@ fn federation_is_off_until_turned_on() {
         vec!["federation", "ping", "example.net"],
         vec!["federation", "rotate-key"],
         vec!["federation", "revoke-key", "abc"],
+        vec!["federation", "pair", "create"],
+        vec!["federation", "pair", "use"],
+        vec!["federation", "pair", "list"],
+        vec!["federation", "pair", "revoke", "1"],
     ] {
         let error = fails(&config, &needs_it);
         assert!(error.contains("Federation is off."), "{error}");
@@ -1520,4 +1535,148 @@ fn two_servers_federate_from_the_command_line() {
     );
     let forgot = ok(&net, &["federation", "forget", ORG], None);
     assert!(forgot.starts_with(&format!("Forgot {ORG}")), "{forgot}");
+}
+
+#[test]
+fn two_servers_pair_from_the_command_line() {
+    const ORG: &str = "example.org.heimdall.test";
+    const NET: &str = "example.net.heimdall.test";
+    let dir = tempfile::tempdir().unwrap();
+    let (org_dir, net_dir) = (dir.path().join("org"), dir.path().join("net"));
+    std::fs::create_dir_all(&org_dir).unwrap();
+    std::fs::create_dir_all(&net_dir).unwrap();
+    let (org, net) = (org_dir.join("heimdall.toml"), net_dir.join("heimdall.toml"));
+    let (org_port, net_port) = (free_port(), free_port());
+    // Each talks only to the servers on its allow list.
+    let listed = "mode = \"allowlist\"\n";
+    let _org = start_federating_with(&org, ORG, org_port, (NET, net_port), listed);
+    let _net = start_federating_with(&net, NET, net_port, (ORG, org_port), listed);
+    let error = fails(&net, &["federation", "ping", ORG]);
+    assert!(
+        error.contains(&format!("this server does not talk to {ORG}")),
+        "{error}"
+    );
+
+    // The operator of example.org makes a ticket, printed on a line of
+    // its own.
+    let made = ok(&org, &["federation", "pair", "create"], None);
+    let ticket = made.lines().next().unwrap().to_string();
+    assert!(
+        ticket.starts_with(&format!("heimdall-pair:{ORG}#")),
+        "{made}"
+    );
+    assert!(
+        made.contains(&format!(
+            "That is pairing ticket number 1. It pairs one server with {ORG}, and it ends at "
+        )),
+        "{made}"
+    );
+    let list = ok(&org, &["federation", "pair", "list"], None);
+    assert!(list.starts_with("1. Made by operator at "), "{list}");
+    assert!(!list.contains(&ticket), "{list}");
+
+    // The ticket is entered, never given as an argument.
+    let use_it = ["federation", "pair", "use"];
+    assert!(
+        !run(&net, &["federation", "pair", "use", &ticket], None)
+            .status
+            .success()
+    );
+    let error = fails_with(&net, &use_it, Some("hello\n"));
+    assert!(error.contains("That is not a pairing ticket."), "{error}");
+    let error = fails_with(&org, &use_it, Some(&ticket));
+    assert!(error.contains("this server's own"), "{error}");
+    assert!(ok(&org, &["federation", "pair", "list"], None).starts_with("1. "));
+
+    // The operator of example.net uses it, and the servers talk both
+    // ways.
+    let paired = ok(&net, &use_it, Some(&format!("{ticket}\n")));
+    assert!(
+        paired.starts_with(&format!(
+            "Paired with {ORG}. Each server is on the other's allow list."
+        )),
+        "{paired}"
+    );
+    assert!(!paired.contains("mode is"), "{paired}");
+    ok(&net, &["federation", "ping", ORG], None);
+    let mut pong = String::new();
+    for _ in 0..40 {
+        let out = run(&org, &["federation", "ping", NET], None);
+        if out.status.success() {
+            pong = String::from_utf8(out.stdout).unwrap();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    assert!(pong.starts_with(&format!("{NET} answered in ")), "{pong}");
+    for (config, other) in [(&org, NET), (&net, ORG)] {
+        let list = ok(config, &["federation", "list"], None);
+        assert!(
+            list.contains(&format!("{other}: allowed with the command line.")),
+            "{list}"
+        );
+    }
+
+    // It is used up.
+    let error = fails_with(&net, &use_it, Some(&ticket));
+    assert!(
+        error.contains(&format!(
+            "The pairing failed: {ORG} refused: that pairing ticket was used before. Nothing changed on this server."
+        )),
+        "{error}"
+    );
+    let list = ok(&org, &["federation", "pair", "list"], None);
+    assert_eq!(list.trim(), "There are no open pairing tickets.");
+
+    // A ticket of another length, revoked before it is used.
+    for minutes in ["0", "1441"] {
+        let error = fails(
+            &org,
+            &["federation", "pair", "create", "--minutes", minutes],
+        );
+        assert!(
+            error.contains("at least 1 minute and at most 24 hours"),
+            "{error}"
+        );
+    }
+    let made = ok(
+        &org,
+        &["federation", "pair", "create", "--minutes", "5"],
+        None,
+    );
+    let second = made.lines().next().unwrap().to_string();
+    assert!(made.contains("pairing ticket number 2"), "{made}");
+    let revoked = ok(&org, &["federation", "pair", "revoke", "2"], None);
+    assert_eq!(revoked.trim(), "Revoked pairing ticket number 2.");
+    let error = fails(&org, &["federation", "pair", "revoke", "2"]);
+    assert!(
+        error.contains("There is no open pairing ticket number 2."),
+        "{error}"
+    );
+    let error = fails_with(&net, &use_it, Some(&second));
+    assert!(
+        error.contains("refused: not a pairing ticket this server made"),
+        "{error}"
+    );
+
+    // Both records have it, and neither has a ticket.
+    let record = ok(&org, &["audit", "list"], None);
+    for line in [
+        format!("operator made a pairing ticket for {ORG}: number 1."),
+        format!("operator paired this server with {NET}: with pairing ticket number 1."),
+        format!("operator revoked a pairing ticket for {ORG}: number 2."),
+    ] {
+        assert!(record.contains(&line), "{record}");
+    }
+    let theirs = ok(&net, &["audit", "list"], None);
+    assert!(
+        theirs.contains(&format!(
+            "operator paired this server with {ORG}: with a pairing ticket that server made."
+        )),
+        "{theirs}"
+    );
+    for secret in [&ticket, &second] {
+        let secret = secret.split_once('#').unwrap().1;
+        assert!(!record.contains(secret) && !theirs.contains(secret));
+    }
 }

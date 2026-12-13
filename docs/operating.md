@@ -69,6 +69,9 @@ the server's own user, `sudo -u heimdall heimdall-server ...`; see
   `federation unblock-account ADDRESS`, `federation forget DOMAIN`,
   `federation rotate-key`, `federation revoke-key ID` and
   `federation ping DOMAIN`: see [federation](#federation).
+- `federation pair create`, `federation pair use`,
+  `federation pair list` and `federation pair revoke ID`: see
+  [pairing with another server](#pairing-with-another-server).
 - `report list`, `report show ID`, `report resolve ID OUTCOME`,
   `report forward ID`, `report delete ID`, `audit list`,
   `user no-reports NAME` and `user reports-ok NAME`: see
@@ -1351,6 +1354,106 @@ seconds of a change.
 - Each server on a list that yours has never talked to.
 - "Blocked accounts:" and the accounts on other servers that you cut
   off, if there are any.
+
+### Pairing with another server
+
+Two servers can put each other on their allow lists with a pairing
+ticket. Neither operator edits a list or types the other's domain into
+`federation allow`. Pairing needs federation on at both servers. A
+server whose federation is off makes no pairing ticket and takes none.
+
+Pairing changes the allow lists and nothing else. With
+`mode = "allowlist"` the two servers talk to each other from then on.
+With `mode = "open"` your server already talks to every server that is
+not blocked, and the entry matters only if you change the mode later.
+
+One operator makes the ticket and the other uses it:
+
+1. On the first server, run `heimdall-server federation pair create`.
+   It prints the ticket on a line of its own, such as
+   `heimdall-pair:example.org#AAECAwQFBgcICQoLDA0ODw`, and then "That is
+   pairing ticket number 1. It pairs one server with example.org, and
+   it ends at 2026-12-12 14:30 UTC." The ticket lasts 30 minutes.
+   `--minutes N` sets another length, from 1 to 1440. An Owner can make
+   a ticket in an app instead, in the server's settings.
+2. Give the ticket to the other server's operator in a way you trust.
+   Whoever holds it can pair one server with yours until it ends.
+3. On the second server, the operator runs
+   `heimdall-server federation pair use`, and types or pastes the
+   ticket and presses Enter. The command reads the ticket from standard
+   input, so that it is never on a command line or in the shell's
+   history. A script pipes it in. The command says "Paired with
+   example.org. Each server is on the other's allow list. A running
+   server follows within seconds."
+
+What happens between the servers:
+
+- The second server sends the first a signed request with the ticket.
+  The signature proves the second server's domain, as for every request
+  between servers.
+- The first server compares the ticket with the hashes it keeps. It
+  uses the ticket up, puts the second server on its allow list at once,
+  and writes the pairing to the record of what the staff did. Owners
+  who are logged in are told "This server is paired with example.net:
+  each is on the other's allow list."
+- The first server signs its answer. The second server checks that
+  signature against the keys the first server publishes, and only then
+  puts the first server on its own allow list and writes the pairing to
+  its record. Both domains are proven before either list changes.
+
+A ticket pairs one server, once. The first server keeps only the
+ticket's hash, when it ends, and who made it. It cannot show a ticket
+again. Tickets are never written to the log.
+
+Pairing keeps the other server on the same list as
+`federation allow DOMAIN` does, so `federation list` shows a paired
+server as "allowed with the command line".
+
+A pairing request is the one request your server takes from a server
+that is not on its allow list, and only while a pairing ticket is open.
+While none is open, such a server is refused with "this server does not
+talk to yours" before your server fetches anything from it.
+
+What the second operator is told when the pairing fails, after "The
+pairing failed:" and before "Nothing changed on this server.":
+
+- "example.org refused: that pairing ticket has expired": ask for a new
+  ticket.
+- "example.org refused: that pairing ticket was used before": it paired
+  a server already.
+- "example.org refused: not a pairing ticket this server made": the
+  ticket was revoked, or it is from another server.
+- "example.org refused: this server does not talk to yours": the first
+  server blocks yours, or the ticket ended or was revoked and no other
+  ticket is open there.
+- "the answer of example.org was not signed as it must be": the answer
+  did not prove the other server. Nothing is on your allow list.
+
+Pairing lifts no block. A server that blocks the other is not paired
+with it: the first server refuses a blocked server's request, and
+`federation pair use` says "DOMAIN is blocked on this server, and
+pairing lifts no block." Take the block away first.
+
+If the first server took the ticket and its answer was lost on the way,
+the first server lists the second and the second does not list the
+first. The record on the first server shows the pairing. On the second
+server, run `heimdall-server federation allow DOMAIN`, or ask for a new
+ticket.
+
+- `heimdall-server federation pair list` lists the tickets that still
+  pair a server: each one's number, who made it and when, and when it
+  ends. It says "There are no open pairing tickets." when there are
+  none.
+- `heimdall-server federation pair revoke ID` revokes a ticket that has
+  not been used, by its number. It says "Revoked pairing ticket number
+  ID."
+- To undo a pairing, run `heimdall-server federation unblock DOMAIN` on
+  each server, which takes the other off the allow list, or
+  `federation block DOMAIN`.
+
+A server has at most 100 open pairing tickets. `audit list` shows who
+made each ticket, who revoked one, and each pairing with the other
+server's domain.
 
 ### Checking that two servers accept each other
 

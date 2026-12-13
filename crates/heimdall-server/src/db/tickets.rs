@@ -3,8 +3,8 @@
 //!
 //! Tickets of other kinds are kept the same way, in the same table:
 //! what a ticket is for is its `room`, which for a channel's join
-//! ticket is the room's id and for an account's contact ticket is
-//! [`contact_scope`].
+//! ticket is the room's id, for an account's contact ticket is
+//! [`contact_scope`], and for a pairing ticket is [`PAIR_SCOPE`].
 
 use heimdall_proto::{JoinTicket, MOST_JOIN_TICKETS, TicketInfo, TicketRefusal};
 use sqlx::Row;
@@ -29,6 +29,11 @@ fn open_at(sql: &str, now_parameter: &str) -> String {
 pub fn contact_scope(user_id: i64) -> String {
     format!("contact:{user_id}")
 }
+
+/// What the server's pairing tickets are kept under
+/// ([`heimdall_proto::federation::PairingTicket`]). A room's id is 22
+/// characters, so it never reads like this.
+pub const PAIR_SCOPE: &str = "pair";
 
 // One limit is kept for every kind.
 const _: () = assert!(heimdall_proto::MOST_CONTACT_TICKETS == MOST_JOIN_TICKETS);
@@ -262,6 +267,32 @@ impl Db {
         Ok(took)
     }
 
+    /// Takes the one use of `ticket`, a pairing ticket of this server,
+    /// and gives its number and who made it, or says why it pairs
+    /// nothing. Compared and taken as [`Db::use_ticket`] does.
+    pub async fn use_pair_ticket(
+        &self,
+        ticket: &JoinTicket,
+    ) -> anyhow::Result<Result<(u64, String), TicketRefusal>> {
+        let Some(id) = self.find_ticket(PAIR_SCOPE, ticket).await? else {
+            return Ok(Err(TicketRefusal::Unknown));
+        };
+        let mut tx = self.pool.begin().await?;
+        let took = match Self::take_use(&mut tx, id).await? {
+            Ok(()) => {
+                let maker: String =
+                    sqlx::query_scalar("SELECT maker FROM join_tickets WHERE id = ?")
+                        .bind(id)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                Ok((u64::try_from(id).unwrap_or(0), maker))
+            }
+            Err(why) => Err(why),
+        };
+        tx.commit().await?;
+        Ok(took)
+    }
+
     /// Whether `ticket`, a contact ticket of account `user_id`, lets
     /// the account at address `from` send a contact request: one use
     /// is counted for each sender, however often it is asked about.
@@ -359,7 +390,7 @@ impl Db {
                  OR (uses_left = 0 AND COALESCE(last_used_at, created_at) < ?1)
                  OR (room LIKE 'contact:%'
                      AND room NOT IN (SELECT 'contact:' || id FROM users))
-                 OR (room NOT LIKE 'contact:%'
+                 OR (room NOT LIKE 'contact:%' AND room <> 'pair'
                      AND room NOT IN (SELECT room_id FROM channels WHERE room_id IS NOT NULL))",
         )
         .bind(before)
@@ -768,5 +799,40 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn a_pairing_ticket_pairs_once_and_outlives_the_sweep() {
+        let db = db().await;
+        let ticket = JoinTicket::random();
+        let ends = crate::history::now() + 600;
+        let id = db
+            .create_ticket(
+                PAIR_SCOPE,
+                &ticket.hash(),
+                "operator",
+                None,
+                Some(ends),
+                Some(1),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        // It is of no room and no account, and the sweep leaves it.
+        db.sweep_tickets().await.unwrap();
+        assert_eq!(db.tickets(PAIR_SCOPE, None).await.unwrap().len(), 1);
+        // Another ticket is not it.
+        let other = db.use_pair_ticket(&JoinTicket::random()).await.unwrap();
+        assert_eq!(other, Err(TicketRefusal::Unknown));
+        let used = db.use_pair_ticket(&ticket).await.unwrap();
+        assert_eq!(used, Ok((id, "operator".to_string())));
+        let again = db.use_pair_ticket(&ticket).await.unwrap();
+        assert_eq!(again, Err(TicketRefusal::UsedUp));
+        // Used up, it is kept for a while so that whoever comes with
+        // it is told how it ended.
+        db.sweep_tickets().await.unwrap();
+        assert!(db.tickets(PAIR_SCOPE, None).await.unwrap().is_empty());
+        let again = db.use_pair_ticket(&ticket).await.unwrap();
+        assert_eq!(again, Err(TicketRefusal::UsedUp));
     }
 }

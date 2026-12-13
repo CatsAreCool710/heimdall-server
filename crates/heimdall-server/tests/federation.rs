@@ -32,6 +32,7 @@ struct Server {
     domain: &'static str,
     url: String,
     db: Db,
+    config: Config,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -98,7 +99,7 @@ async fn servers(
         }
         let url = format!("ws://{}/ws", listener.local_addr().unwrap());
         let task = tokio::spawn({
-            let db = db.clone();
+            let (config, db) = (config.clone(), db.clone());
             async move {
                 serve_with(listener, config, db, None).await.unwrap();
             }
@@ -107,6 +108,7 @@ async fn servers(
             domain: domains[n],
             url,
             db,
+            config,
             task,
         });
     }
@@ -4172,7 +4174,7 @@ async fn nobody_talks_across_servers_without_a_voice_link() {
         }
         let url = format!("ws://{}/ws", listener.local_addr().unwrap());
         let task = tokio::spawn({
-            let db = db.clone();
+            let (config, db) = (config.clone(), db.clone());
             async move {
                 serve_with(listener, config, db, None).await.unwrap();
             }
@@ -4181,6 +4183,7 @@ async fn nobody_talks_across_servers_without_a_voice_link() {
             domain,
             url,
             db,
+            config,
             task,
         });
     }
@@ -7049,4 +7052,122 @@ async fn an_account_local_to_its_server_reaches_no_other_server() {
             .any(|e| e.action == heimdall_server::actions::did::MADE_FEDERATED),
         "{record:?}"
     );
+}
+
+/// An owner makes a pairing ticket in an app, which sends the server
+/// only the ticket's hash, and the other server's operator uses it.
+#[tokio::test]
+async fn an_owner_makes_a_pairing_ticket_in_an_app() {
+    use heimdall_proto::AdminRequest;
+    use heimdall_proto::federation::PairingTicket;
+    use heimdall_server::config::FederationMode;
+    use heimdall_server::federation::{Federation, pair_with};
+    const QUIET: &str = "quiet.heimdall.test";
+    let all = servers(&[ORG, NET, QUIET], |domain, section| {
+        if domain == QUIET {
+            section.enabled = false;
+        } else {
+            section.mode = FederationMode::Allowlist;
+        }
+    })
+    .await;
+    let (org, net, quiet) = (&all[0], &all[1], &all[2]);
+    org.db.set_owner("Kim", true).await.unwrap();
+    org.db.set_admin("Sam", true).await.unwrap();
+    let mut kim = Person::login(org, "Kim", "kim-device").await;
+    let mut sam = Person::login(org, "Sam", "sam-device").await;
+
+    // The device makes the ticket. The server gets its hash.
+    let ticket = heimdall_proto::JoinTicket::random();
+    let ask = |expires_in| {
+        ClientMessage::Admin(AdminRequest::PairTicket {
+            hash: ticket.hash().to_vec(),
+            expires_in,
+        })
+    };
+    // An admin who is not an owner makes none.
+    sam.send(ask(None)).await;
+    assert_eq!(sam.error().await, "Only server owners can do that.");
+    // Nor does an owner make one that lasts too short or too long.
+    for seconds in [30, 86_401] {
+        kim.send(ask(Some(seconds))).await;
+        assert_eq!(
+            kim.error().await,
+            "A pairing ticket lasts at least 1 minute and at most 24 hours."
+        );
+    }
+    assert!(org.db.audit_list(0).await.unwrap().is_empty());
+    kim.send(ask(Some(600))).await;
+    let (hash, expires_at) = kim
+        .wait(|m| match m {
+            ServerMessage::PairTicketCreated { hash, expires_at } => Some((hash, expires_at)),
+            _ => None,
+        })
+        .await;
+    assert_eq!(hash, ticket.hash());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!(
+        (now + 590..=now + 600).contains(&expires_at),
+        "{expires_at}"
+    );
+
+    // The other server's operator uses it.
+    let net_fed = Federation::open(&net.db, &net.config).await.unwrap();
+    let pairing = PairingTicket {
+        domain: ORG.into(),
+        ticket,
+    };
+    let paired = pair_with(&net.db, &net_fed, &pairing, "operator").await;
+    assert_eq!(paired.unwrap(), Ok(()));
+    assert_eq!(org.db.federation_policy().await.unwrap().0, [NET]);
+    assert_eq!(net.db.federation_policy().await.unwrap().0, [ORG]);
+    // The owners who are logged in are told. An admin is not.
+    let told = format!("This server is paired with {NET}: each is on the other's allow list.");
+    kim.wait(|m| matches!(m, ServerMessage::Notice { message } if message == told).then_some(()))
+        .await;
+    // The record names the owner, twice.
+    let record: Vec<String> = org
+        .db
+        .audit_list(0)
+        .await
+        .unwrap()
+        .iter()
+        .map(|e| format!("{} {} {}", e.admin, e.action, e.about))
+        .collect();
+    assert_eq!(
+        record,
+        [
+            format!("Kim@{ORG} made a pairing ticket for {ORG}"),
+            format!("Kim@{ORG} paired this server with {NET}"),
+        ]
+    );
+    // The two servers' people find each other now.
+    sam.ask(RoomRequest::Directory {
+        name: format!("Kim@{NET}"),
+    })
+    .await;
+    let problem = sam
+        .find(|e| match e {
+            RoomEvent::DirectoryEntry { problem, .. } => Some(problem),
+            _ => None,
+        })
+        .await;
+    assert_ne!(problem, Some(LookupProblem::NotFederating));
+
+    // A server whose federation is off makes no pairing ticket.
+    quiet.db.set_owner("Ana", true).await.unwrap();
+    let mut ana = Person::login(quiet, "Ana", "ana-device").await;
+    ana.send(ClientMessage::Admin(AdminRequest::PairTicket {
+        hash: heimdall_proto::JoinTicket::random().hash().to_vec(),
+        expires_in: None,
+    }))
+    .await;
+    assert_eq!(
+        ana.error().await,
+        "Federation is off on this server, so it cannot be paired with another server."
+    );
+    assert!(quiet.db.audit_list(0).await.unwrap().is_empty());
 }

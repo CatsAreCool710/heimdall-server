@@ -91,7 +91,9 @@ impl AppState {
     ) -> Result<Option<String>, String> {
         Ok(match admin::apply(self, actor_id, request).await? {
             admin::Answer::Done(said) => Some(said),
-            admin::Answer::State | admin::Answer::Channels(_) => None,
+            admin::Answer::State
+            | admin::Answer::Channels(_)
+            | admin::Answer::PairTicket { .. } => None,
         })
     }
 

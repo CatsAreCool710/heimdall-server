@@ -1679,6 +1679,9 @@ async fn handle_inner(
             Ok(admin::Answer::Channels(channels)) => {
                 send(ServerMessage::ServerChannels { channels })
             }
+            Ok(admin::Answer::PairTicket { hash, expires_at }) => {
+                send(ServerMessage::PairTicketCreated { hash, expires_at })
+            }
             Err(message) => send(error(&message)),
         },
         ClientMessage::Report { report } => {

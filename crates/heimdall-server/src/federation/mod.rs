@@ -17,6 +17,7 @@ mod follow;
 pub(crate) use follow::{put_out_local, put_out_restricted};
 mod host;
 mod keys;
+mod pair;
 mod peers;
 mod policy;
 mod remote;
@@ -37,8 +38,8 @@ use bytes::Bytes;
 use governor::clock::{Clock, DefaultClock};
 use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use heimdall_proto::federation::{
-    FederationInfo, LINK_PATH, MAX_SIGNATURE_AGE, MAX_SIGNATURE_AHEAD, Ping, Pong, REVOKED_LISTED,
-    Refusal, S2S_PATH, refusal,
+    FederationInfo, LINK_PATH, MAX_SIGNATURE_AGE, MAX_SIGNATURE_AHEAD, PAIR_ANSWER_TAG, PAIR_PATH,
+    PairAnswer, PairRequest, PairingTicket, Ping, Pong, REVOKED_LISTED, Refusal, S2S_PATH, refusal,
 };
 use http::StatusCode;
 use parking_lot::{Mutex, RwLock};
@@ -52,6 +53,7 @@ use crate::history::now;
 
 pub(crate) use follow::route as route_room;
 pub use keys::{DOCUMENT_MAX_AGE, NEW_KEY_WAIT, rotate as rotate_key, signing as signing_key};
+pub use pair::{did as pair_did, keep_ticket, make_ticket, pair_with};
 pub use policy::read_block_file;
 pub(crate) use remote::problem as lookup_problem;
 pub(crate) use routes::routes;
@@ -149,6 +151,19 @@ pub enum SendError {
     /// The server answered something that makes no sense.
     #[error("{domain} gave an answer that could not be read")]
     BadAnswer { domain: String },
+    /// The answer had to be signed by the server, and was not signed
+    /// well.
+    #[error("the answer of {domain} was not signed as it must be: {why}")]
+    Unproven { domain: String, why: String },
+}
+
+/// The answer to a request that was taken, with what came with it.
+pub(crate) struct Answered {
+    /// The server that answered, as it was known when it was asked.
+    peer: Arc<peers::Peer>,
+    status: StatusCode,
+    headers: http::HeaderMap,
+    body: Bytes,
 }
 
 /// One limit, for a server that has been talked to for a while and for
@@ -451,6 +466,28 @@ impl Federation {
         domain != self.domain && self.policy.read().allows(domain)
     }
 
+    /// Whether `domain` is blocked here: in the config, the block file
+    /// or with the command line.
+    pub fn blocks(&self, domain: &str) -> bool {
+        self.policy.read().blocks(domain)
+    }
+
+    /// Whether a pairing request from `origin`, which is not on the
+    /// allow list, is looked at: it is not blocked, and this server has
+    /// a pairing ticket that still pairs.
+    async fn may_pair(&self, origin: &str) -> bool {
+        if origin == self.domain || self.blocks(origin) {
+            return false;
+        }
+        match self.db.tickets(crate::db::PAIR_SCOPE, None).await {
+            Ok(open) => !open.is_empty(),
+            Err(e) => {
+                tracing::error!("reading the pairing tickets: {e:#}");
+                false
+            }
+        }
+    }
+
     /// Whether the operator cut the account at `address` off from this
     /// server (`federation block-account`).
     pub fn blocks_account(&self, address: &str) -> bool {
@@ -473,10 +510,29 @@ impl Federation {
     /// whether this server talks to them, its signature, age, nonce and
     /// digest, and that server's limits.
     pub(crate) async fn accept(&self, received: &sign::Received<'_>) -> Result<Accepted, Refused> {
+        self.accept_from(received, false).await
+    }
+
+    /// As [`Federation::accept`], for a pairing request: the one
+    /// request taken from a server that is not on the allow list, and
+    /// only while a pairing ticket is open. A blocked server is refused
+    /// as ever.
+    pub(crate) async fn accept_pairing(
+        &self,
+        received: &sign::Received<'_>,
+    ) -> Result<Accepted, Refused> {
+        self.accept_from(received, true).await
+    }
+
+    async fn accept_from(
+        &self,
+        received: &sign::Received<'_>,
+        pairing: bool,
+    ) -> Result<Accepted, Refused> {
         let claim = sign::claim(received).map_err(Refused::unsigned)?;
         let origin = claim.origin.as_str();
         // Before anything is fetched: a blocked server costs nothing.
-        if !self.allows(origin) {
+        if !self.allows(origin) && !(pairing && self.may_pair(origin).await) {
             return Err(self.refuse(origin, Refused::not_federating()));
         }
         let peer = match self.check(received, &claim).await {
@@ -644,6 +700,19 @@ impl Federation {
         if !self.allows(domain) {
             return Err(SendError::NotAllowed(domain.to_string()));
         }
+        Ok(self.exchange(domain, path, body, how).await?.body)
+    }
+
+    /// Sends a signed request to `domain` and gives the answer of one
+    /// that was taken. It asks none of this server's lists: its callers
+    /// do.
+    async fn exchange(
+        &self,
+        domain: &str,
+        path: &str,
+        body: Bytes,
+        how: &sign::Signing,
+    ) -> Result<Answered, SendError> {
         let unreachable = |why: String| SendError::Unreachable {
             domain: domain.to_string(),
             why,
@@ -676,8 +745,8 @@ impl Federation {
                 })
             })?;
         let status = response.status();
-        let retry_after = response
-            .headers()
+        let headers = response.headers().clone();
+        let retry_after = headers
             .get(http::header::RETRY_AFTER)
             .and_then(|h| h.to_str().ok())
             .and_then(|h| h.parse::<u64>().ok());
@@ -688,9 +757,83 @@ impl Federation {
                 domain: domain.to_string(),
             })?;
         if status.is_success() {
-            return Ok(answer);
+            return Ok(Answered {
+                peer,
+                status,
+                headers,
+                body: answer,
+            });
         }
         Err(refused(domain, status, retry_after, &answer))
+    }
+
+    /// Asks the server that made `ticket` to pair with this one, and
+    /// checks its signed answer: its signature against the keys its
+    /// discovery document lists, and that it names both servers and
+    /// carries this request's nonce. This server's allow list is not
+    /// asked, since the other is not on it yet; a block is.
+    pub async fn pair(&self, ticket: &PairingTicket) -> Result<PairAnswer, SendError> {
+        let domain = ticket.domain.as_str();
+        if domain == self.domain || self.blocks(domain) {
+            return Err(SendError::NotAllowed(domain.to_string()));
+        }
+        let bad = || SendError::BadAnswer {
+            domain: domain.to_string(),
+        };
+        let unproven = |why: &str| SendError::Unproven {
+            domain: domain.to_string(),
+            why: why.to_string(),
+        };
+        let nonce = rand::random::<[u8; 16]>().to_vec();
+        let body = serde_json::to_vec(&PairRequest {
+            ticket: ticket.ticket.clone(),
+            nonce: nonce.clone(),
+        })
+        .map_err(|_| bad())?;
+        let answered = self
+            .exchange(domain, PAIR_PATH, body.into(), &sign::Signing::now())
+            .await?;
+        let claim = sign::answer_claim(answered.status, &answered.headers, PAIR_ANSWER_TAG)
+            .map_err(unproven)?;
+        let at = now();
+        let mut peer = answered.peer;
+        if peer.info.key(&claim.key_id, at).is_none() {
+            // A key made since the document was fetched, perhaps.
+            peer = self
+                .peers
+                .again(domain)
+                .await
+                .ok_or_else(|| unproven(refusal::UNKNOWN_KEY))?;
+        }
+        let key = peer
+            .info
+            .key(&claim.key_id, at)
+            .ok_or_else(|| unproven(refusal::UNKNOWN_KEY))?;
+        sign::verify_answer(
+            answered.status,
+            &answered.headers,
+            &answered.body,
+            &claim,
+            &key.key,
+        )
+        .await
+        .map_err(unproven)?;
+        sign::check_age(claim.created, at).map_err(unproven)?;
+        let answer: PairAnswer = serde_json::from_slice(&answered.body).map_err(|_| bad())?;
+        if answer.domain != domain || answer.peer != self.domain || answer.nonce != nonce {
+            return Err(bad());
+        }
+        Ok(answer)
+    }
+
+    /// The headers of the signed answer to a pairing request.
+    pub(crate) async fn sign_pair_answer(&self, body: &Bytes) -> anyhow::Result<http::HeaderMap> {
+        let signer = self.keys.read().signer.clone();
+        let how = sign::Signing {
+            tag: PAIR_ANSWER_TAG,
+            ..sign::Signing::now()
+        };
+        sign::sign_answer(&signer, StatusCode::OK, body, &how).await
     }
 
     /// Opens a live link to `domain`: a WebSocket under its endpoint,
