@@ -171,15 +171,16 @@ pub(crate) async fn end_guests(state: &AppState, room: Option<&str>) -> anyhow::
     Ok(out)
 }
 
-/// Tells the connected admins and owners of each channel that is due a
-/// move to a new key. A channel none of them has open is told of when
-/// one opens it.
+/// Tells the connected owners of each channel that is due a move to a
+/// new key. A channel none of them has open is told of when one opens
+/// it. Only owners are told: a move is taken from nobody else, so an
+/// admin's device would say that the key changes and then be refused.
 async fn tell_key_moves(state: &AppState) -> anyhow::Result<()> {
     let now = history::now();
     for room in state.db.key_moves_to_tell(now).await? {
         let told = state.rooms.lock().tell_staff(
             &room,
-            Level::Admin,
+            Level::Owner,
             &RoomEvent::KeyMoveDue { room: room.clone() },
         );
         if told {

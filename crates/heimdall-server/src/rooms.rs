@@ -2803,8 +2803,8 @@ async fn handle_inner(
                     }
                 }
                 // Guests left with the key, and it is time it moved: one
-                // of the channel's admins or owners moves it.
-                if state.rooms.lock().level_of(&room, conn) >= Some(Level::Admin)
+                // of the channel's owners moves it, as only they can.
+                if state.rooms.lock().level_of(&room, conn) >= Some(Level::Owner)
                     && db.key_move_due(&room, history::now()).await?
                 {
                     send(RoomEvent::KeyMoveDue { room: room.clone() });
