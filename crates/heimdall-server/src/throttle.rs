@@ -108,9 +108,10 @@ pub(crate) struct TalkLimit {
     packets: governor::DefaultDirectRateLimiter,
 }
 
-/// A limit for an account's talks. In sound: what the highest voice
-/// quality the server allows sends in a second, and a quarter as much
-/// again ([`VoiceQuality::most_sound_a_second`]), counted in each
+/// A limit for an account's talks. In sound: the most that the highest
+/// voice quality the server allows, or any below it, sends in a
+/// second, and a quarter as much again
+/// ([`VoiceQuality::most_sound_a_second`]), counted in each
 /// packet as its size without what sealing adds
 /// ([`heimdall_proto::moderation::sound_in`]). That is the same in
 /// packets of any length, so a talk may change its packets as it goes.
@@ -463,7 +464,6 @@ mod tests {
             (PacketLength::Ms10, 200, 60),
             (PacketLength::Ms20, 100, 120),
             (PacketLength::Ms40, 50, 240),
-            (PacketLength::Ms60, 33, 360),
         ] {
             let limit = talk_limit(VoiceQuality::High, short);
             assert!(
@@ -471,12 +471,21 @@ mod tests {
                 "two seconds at high in {length:?}"
             );
         }
-        // Standard is held to standard whatever the packets: high in
-        // long ones is as much too much as in short ones.
+        // Standard is held to its limit whatever the packets: high in
+        // long ones is as much too much as in short ones. (The limit
+        // is what medium sends, which is more than standard does, and
+        // a quarter as much again: 5,000 bytes a second.)
+        assert_eq!(most, 10_000);
         for (packets, sound) in [(200, 60), (33, 360)] {
             let limit = talk_limit(VoiceQuality::Standard, short);
             let through = (0..packets).filter(|_| limit.fits(sound + 45)).count();
-            assert_eq!(through, 7_500 / sound, "{sound}");
+            assert_eq!(through, most / sound, "{sound}");
+        }
+        // Two seconds at medium go through where medium, or standard,
+        // is the highest: 160 bytes of sound every 40 ms.
+        for highest in [VoiceQuality::Medium, VoiceQuality::Standard] {
+            let limit = talk_limit(highest, short);
+            assert!((0..50).all(|_| limit.fits(160 + 45)), "{highest:?}");
         }
         // Where only long packets are allowed, short ones are too many,
         // however little is in them.
@@ -484,10 +493,16 @@ mod tests {
         let through = (0..200).filter(|_| limit.fits(75)).count();
         assert_eq!(through, 100);
         // A quality's own packets are the shortest it is counted in:
-        // ultra low's are 120 ms.
+        // ultra low's are 120 ms, and minimal's 240.
         let limit = talk_limit(VoiceQuality::UltraLow, short);
         let through = (0..200).filter(|_| limit.fits(45)).count();
         assert_eq!(through, 16);
+        let limit = talk_limit(VoiceQuality::Minimal, short);
+        let through = (0..200).filter(|_| limit.fits(45)).count();
+        assert_eq!(through, 8);
+        // Two seconds of minimal: 72 bytes of sound every 240 ms.
+        let limit = talk_limit(VoiceQuality::Minimal, short);
+        assert!((0..8).all(|_| limit.fits(72 + 45)));
         let frames = (0..FRAME_BURST * 3).filter(|_| t.frame(1)).count();
         assert_eq!(frames as u32, FRAME_BURST);
         assert!(t.frame(2));

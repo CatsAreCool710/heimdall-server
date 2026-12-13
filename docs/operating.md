@@ -1756,12 +1756,15 @@ The defaults suit a few thousand people on a small machine: 2 cores and
   apps, lower it. With `packet_ms = 20`, standard quality is about
   68 kbit/s for each listener and high quality about 92 kbit/s, so the
   channel of 500 takes about 34 Mbit/s, and voice is heard 10 ms later.
-  With `packet_ms = 60` it is about 39 kbit/s and about 63 kbit/s, and
-  voice is heard 50 ms later. An app whose connection does badly
-  sends longer packets by itself, unless its person chose a length.
-  A lower `quality` lowers it further: at `low`, a talk is about
-  27 kbit/s for each listener with all overheads, and at `ultra-low`
-  about 11 kbit/s. [Configuration](configuration.md) has the table.
+  With `packet_ms = 40`, standard quality is about 46 kbit/s and voice
+  is heard 30 ms later; high quality stays in 20 ms packets. An app
+  whose connection does badly sends longer packets by itself, unless
+  its person chose a length. A lower `quality` lowers it further: at
+  `low`, a talk is about 39 kbit/s for each listener with all
+  overheads, at `ultra-low` about 11 kbit/s and at `minimal` about
+  6 kbit/s. `medium` is about 54 kbit/s, more than standard quality
+  in 40 ms packets: each of its packets carries the one before it
+  too. [Configuration](configuration.md) has the table.
 - **Memory.** Each connection costs little while it keeps up. What can
   grow is what waits to go out to slow clients, which
   `total_send_queue_mb` caps. Keep that well under the service's memory

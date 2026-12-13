@@ -1523,9 +1523,10 @@ async fn a_server_holds_its_own_people_to_what_a_rooms_server_allows() {
     }
 
     // Sam, on the second server, sends two seconds of high quality at
-    // once: 100 packets of 165 bytes. Very low may send 20 of them.
-    let most = VoiceQuality::VeryLow.most_sound_a_second() as usize * 2 / 120;
-    assert_eq!(most, 20);
+    // once: 100 packets of 165 bytes. Very low may send 33 of them:
+    // its own packets are 60 ms long.
+    let most = 2000 / VoiceQuality::VeryLow.packet_ms(Default::default()) as usize;
+    assert_eq!(most, 33);
     let sound = async |person: &mut Person| {
         for seq in 0..100 {
             let frame = AudioUp {
@@ -1551,7 +1552,7 @@ async fn a_server_holds_its_own_people_to_what_a_rooms_server_allows() {
     // He lets go and talks again at once, and then from his other
     // device: the limit is his account's, not the talk's, so the three
     // talks together get little more through than one may. (What a
-    // second lets through besides is 13 packets.)
+    // second lets through besides is 21 packets.)
     sam.ask(RoomRequest::TalkEnd).await;
     sam.talk(&key, b"sam's note", b"sam's token").await;
     sound(&mut sam).await;
@@ -1565,13 +1566,13 @@ async fn a_server_holds_its_own_people_to_what_a_rooms_server_allows() {
     // passed on. His other device hears his first two talks straight
     // from his own server, which holds them to the same.
     at_kim += heard(&mut kim).await;
-    assert!((most..=most + 20).contains(&at_kim), "{at_kim}");
+    assert!((most..=most + 40).contains(&at_kim), "{at_kim}");
     for person in [&mut ana, &mut tablet] {
         let heard = heard(person).await;
-        assert!((most..=most + 20).contains(&heard), "{heard}");
+        assert!((most..=most + 40).contains(&heard), "{heard}");
     }
     let heard = heard(&mut sam).await;
-    assert!(heard <= 20, "{heard}");
+    assert!(heard <= 40, "{heard}");
 }
 
 #[tokio::test]

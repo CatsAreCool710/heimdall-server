@@ -2941,11 +2941,16 @@ async fn a_talk_is_held_to_the_servers_highest_voice_quality() {
         }
     ));
 
-    // The same talk at the highest quality now: what Very low sends in
-    // two seconds gets through, 20 packets of the 100 (each holds 120
-    // bytes of sound), and the rest is dropped.
-    let most = VoiceQuality::VeryLow.most_sound_a_second() as usize * 2;
-    assert_eq!(most / 120, 20);
+    // The same talk at the highest quality now: 100 packets at once.
+    // Very low's own packets are 60 ms long, 33 in two seconds, so 33
+    // get through and the rest is dropped. (Its count of sound would
+    // let 41 through: each holds 120 bytes of sound.)
+    let most = 2000 / VoiceQuality::VeryLow.packet_ms(Default::default()) as usize;
+    assert_eq!(most, 33);
+    assert_eq!(
+        VoiceQuality::VeryLow.most_sound_a_second() as usize * 2 / 120,
+        41
+    );
     sam.talk_start(&key, b"").await;
     recv_room(&mut kim.ws).await;
     recv_room(&mut ana.ws).await;
@@ -2961,14 +2966,15 @@ async fn a_talk_is_held_to_the_servers_highest_voice_quality() {
         .drain(..)
         .map(|frame| AudioDown::decode(&frame).unwrap().seq)
         .collect();
-    assert!((20..=23).contains(&heard.len()), "{}", heard.len());
-    assert_eq!(heard[..20], (0..20).collect::<Vec<u32>>());
+    assert!((most..=most + 3).contains(&heard.len()), "{}", heard.len());
+    assert_eq!(heard[..most], (0..most as u32).collect::<Vec<u32>>());
 
-    // A talk at Very low itself is whole: 33 packets of 105 bytes are
-    // two seconds of it.
+    // A talk at Very low itself is whole: 33 packets of 165 bytes are
+    // two seconds of it. (Each carries the packet before it too: 120
+    // bytes of sound.)
     ana.talk_start(&key, b"").await;
     recv_room(&mut kim.ws).await;
-    send_sound(&mut ana.ws, 33, 105).await;
+    send_sound(&mut ana.ws, 33, 165).await;
     for seq in 0..33 {
         assert_eq!(recv_audio(&mut kim.ws).await.seq, seq);
     }
@@ -3006,7 +3012,8 @@ async fn a_talk_that_starts_again_does_not_start_its_limit_again() {
     for ws in [&mut kim.ws, &mut sam.ws, &mut tablet.ws] {
         assert!(matches!(recv_room(ws).await, RoomEvent::Limits { .. }));
     }
-    let most = VoiceQuality::VeryLow.most_sound_a_second() as usize * 2 / 120;
+    // Two seconds of Very low's own packets, which are 60 ms long.
+    let most = 2000 / VoiceQuality::VeryLow.packet_ms(Default::default()) as usize;
     // What Kim hears of 100 packets of 165 bytes, sent at once.
     async fn heard(kim: &mut Person) -> usize {
         while kim.ws.pull(Duration::from_millis(300)).await {}
@@ -3026,14 +3033,14 @@ async fn a_talk_that_starts_again_does_not_start_its_limit_again() {
         send_room(&mut sam.ws, RoomRequest::TalkEnd).await;
         more += heard(&mut kim).await;
     }
-    assert!(more <= 40, "{more}");
+    assert!(more <= 80, "{more}");
     // And from his other device.
     while tablet.ws.pull(Duration::from_millis(100)).await {}
     tablet.ws.room.clear();
     tablet.talk_start(&key, b"").await;
     send_sound(&mut tablet.ws, 100, 165).await;
     let other = heard(&mut kim).await;
-    assert!(other <= 8, "{other}");
+    assert!(other <= 16, "{other}");
 }
 
 /// A server's Owners set the shortest voice packets. A server starts
