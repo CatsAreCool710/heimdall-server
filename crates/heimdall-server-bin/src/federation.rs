@@ -397,11 +397,18 @@ async fn pair(
             );
         }
         PairCommand::Use => {
-            if std::io::stdin().is_terminal() {
-                eprintln!("Enter the pairing ticket, then press Enter.");
-            }
-            let mut line = String::new();
-            std::io::stdin().read_line(&mut line)?;
+            // Typed or pasted at a terminal, the ticket is not shown, as
+            // a password is not: it stays out of what the terminal
+            // keeps of the session.
+            let line = if std::io::stdin().is_terminal() {
+                rpassword::prompt_password(
+                    "Enter the pairing ticket, then press Enter. It is not shown as you type: ",
+                )?
+            } else {
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line)?;
+                line
+            };
             let ticket: PairingTicket = line.parse().map_err(anyhow::Error::msg)?;
             let domain = ticket.domain.clone();
             if domain == own {

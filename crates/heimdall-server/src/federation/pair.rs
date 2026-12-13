@@ -103,7 +103,9 @@ pub async fn pair_with(
     if let Err(why) = federation.pair(ticket).await {
         return Ok(Err(why));
     }
-    db.set_federation_policy(&ticket.domain, false).await?;
+    if !db.allow_unless_blocked(&ticket.domain).await? {
+        return Ok(Err(SendError::NotAllowed(ticket.domain.clone())));
+    }
     db.audit(
         by,
         did::PAIRED,
@@ -144,6 +146,15 @@ pub(crate) async fn pair(
     if asked.nonce.len() > MAX_NONCE {
         return Err(bad_request("the nonce is too long"));
     }
+    // A block the operator set a moment ago, which the running server
+    // has not read yet, holds too: looked up before the ticket is used.
+    let (_, blocked) = state.db.federation_policy().await.map_err(internal)?;
+    if blocked
+        .iter()
+        .any(|d| d.eq_ignore_ascii_case(&signed.origin))
+    {
+        return Err(refuse(refusal::NOT_FEDERATING));
+    }
     let (id, maker) = match state
         .db
         .use_pair_ticket(&asked.ticket)
@@ -159,11 +170,14 @@ pub(crate) async fn pair(
             }));
         }
     };
-    state
+    if !state
         .db
-        .set_federation_policy(&signed.origin, false)
+        .allow_unless_blocked(&signed.origin)
         .await
-        .map_err(internal)?;
+        .map_err(internal)?
+    {
+        return Err(refuse(refusal::NOT_FEDERATING));
+    }
     state
         .db
         .audit(

@@ -252,6 +252,26 @@ impl Db {
         self.bump_federation().await
     }
 
+    /// Allows `domain`, as pairing does, unless the command line blocks
+    /// it: pairing lifts no block, not even one set a moment ago that
+    /// the running server has not read yet. False if it is blocked.
+    pub async fn allow_unless_blocked(&self, domain: &str) -> anyhow::Result<bool> {
+        let done = sqlx::query(
+            "INSERT INTO federation_policy (domain, action, at) VALUES (?1, 'allow', ?2)
+             ON CONFLICT(domain) DO UPDATE SET action = excluded.action, at = excluded.at
+              WHERE federation_policy.action <> 'block'",
+        )
+        .bind(domain)
+        .bind(crate::history::now())
+        .execute(&self.pool)
+        .await?;
+        if done.rows_affected() == 0 {
+            return Ok(false);
+        }
+        self.bump_federation().await?;
+        Ok(true)
+    }
+
     /// Takes `domain` off the command line's lists. With `only_block`,
     /// only if it is blocked there. False if it was not listed.
     pub async fn clear_federation_policy(

@@ -473,19 +473,41 @@ impl Federation {
     }
 
     /// Whether a pairing request from `origin`, which is not on the
-    /// allow list, is looked at: it is not blocked, and this server has
-    /// a pairing ticket that still pairs.
-    async fn may_pair(&self, origin: &str) -> bool {
+    /// allow list, is looked at: it is not blocked, this server has a
+    /// pairing ticket that still pairs, and the request's `body` holds
+    /// a pairing ticket this server made, open or ended.
+    ///
+    /// The ticket is looked at before the sender's keys are fetched,
+    /// and takes no use here. Without that, every server there is could
+    /// make this one fetch its keys and keep a row about it for as long
+    /// as a ticket is open, and could tell from the answer that one is.
+    /// A sender with no ticket of this server's is answered as any
+    /// server it does not talk to.
+    async fn may_pair(&self, origin: &str, body: &[u8]) -> bool {
         if origin == self.domain || self.blocks(origin) {
             return false;
         }
-        match self.db.tickets(crate::db::PAIR_SCOPE, None).await {
-            Ok(open) => !open.is_empty(),
-            Err(e) => {
-                tracing::error!("reading the pairing tickets: {e:#}");
-                false
-            }
-        }
+        let Ok(asked) = serde_json::from_slice::<heimdall_proto::federation::PairRequest>(body)
+        else {
+            return false;
+        };
+        let looked = async {
+            Ok::<_, anyhow::Error>(
+                !self
+                    .db
+                    .tickets(crate::db::PAIR_SCOPE, None)
+                    .await?
+                    .is_empty()
+                    && self
+                        .db
+                        .is_ticket(crate::db::PAIR_SCOPE, &asked.ticket)
+                        .await?,
+            )
+        };
+        looked.await.unwrap_or_else(|e| {
+            tracing::error!("reading the pairing tickets: {e:#}");
+            false
+        })
     }
 
     /// Whether the operator cut the account at `address` off from this
@@ -532,7 +554,7 @@ impl Federation {
         let claim = sign::claim(received).map_err(Refused::unsigned)?;
         let origin = claim.origin.as_str();
         // Before anything is fetched: a blocked server costs nothing.
-        if !self.allows(origin) && !(pairing && self.may_pair(origin).await) {
+        if !self.allows(origin) && !(pairing && self.may_pair(origin, received.body).await) {
             return Err(self.refuse(origin, Refused::not_federating()));
         }
         let peer = match self.check(received, &claim).await {

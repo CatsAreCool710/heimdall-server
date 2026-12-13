@@ -4106,13 +4106,20 @@ async fn two_servers_pair_with_a_ticket_and_talk_both_ways() {
     let second = pairing_ticket(&org).await;
     let third = pair_with(&com.db, &com_fed, &ticket, "operator").await;
     assert_eq!(third.unwrap(), not_paired(ORG, refusal::PAIR_USED));
-    // And a ticket that example.org never made pairs nothing.
+    // And a ticket that example.org never made pairs nothing. A server
+    // that example.org does not list is answered as while no ticket is
+    // open, so the answer does not say that one is, and nothing of the
+    // sender is fetched or kept.
     let made_up = PairingTicket {
         domain: ORG.into(),
         ticket: JoinTicket::random(),
     };
     let third = pair_with(&com.db, &com_fed, &made_up, "operator").await;
-    assert_eq!(third.unwrap(), not_paired(ORG, refusal::PAIR_UNKNOWN));
+    assert_eq!(third.unwrap(), not_paired(ORG, refusal::NOT_FEDERATING));
+    // A server it lists already is told that the ticket is not one of
+    // its own.
+    let listed = pair_with(&net.db, &net_fed, &made_up, "operator").await;
+    assert_eq!(listed.unwrap(), not_paired(ORG, refusal::PAIR_UNKNOWN));
     assert_eq!(allowed(&org).await, [NET]);
     assert!(allowed(&com).await.is_empty());
     assert_eq!(open_tickets(&org).await, 1);
@@ -4396,6 +4403,29 @@ async fn an_answer_that_does_not_prove_the_other_server_pairs_nothing() {
         assert!(allowed(&net).await.is_empty(), "{how:?}");
     }
     assert_eq!(audit(&net).await, Vec::<String>::new());
+}
+
+/// The running server reads its lists again a moment after the
+/// operator changes them. A pairing request that comes in between does
+/// not put an allow in the place of the block.
+#[tokio::test]
+async fn a_block_set_a_moment_before_a_server_pairs_is_kept() {
+    let (org, net, _com) = three_listed(|_, _| {}).await;
+    let ticket = pairing_ticket(&org).await;
+    org.db.set_federation_policy(NET, true).await.unwrap();
+    let net_fed = net.federation().await;
+    let paired = pair_with(&net.db, &net_fed, &ticket, "operator").await;
+    assert_eq!(paired.unwrap(), not_paired(ORG, refusal::NOT_FEDERATING));
+    assert_eq!(
+        org.db.federation_policy().await.unwrap(),
+        (Vec::new(), vec![NET.to_string()])
+    );
+    assert!(allowed(&net).await.is_empty());
+    assert_eq!(open_tickets(&org).await, 1);
+    // The same holds on the side that uses a ticket.
+    assert!(!org.db.allow_unless_blocked(NET).await.unwrap());
+    assert!(org.db.allow_unless_blocked(COM).await.unwrap());
+    assert_eq!(allowed(&org).await, [COM]);
 }
 
 #[tokio::test]

@@ -1404,7 +1404,8 @@ One operator makes the ticket and the other uses it:
    `heimdall-server federation pair use`, and types or pastes the
    ticket and presses Enter. The command reads the ticket from standard
    input, so that it is never on a command line or in the shell's
-   history. A script pipes it in. The command says "Paired with
+   history. At a terminal the ticket is not shown as it is typed. A
+   script pipes it in. The command says "Paired with
    example.org. Each server is on the other's allow list. A running
    server follows within seconds."
 
@@ -1444,10 +1445,15 @@ pairing failed:" and before "Nothing changed on this server.":
 - "example.org refused: that pairing ticket was used before": it paired
   a server already.
 - "example.org refused: not a pairing ticket this server made": the
-  ticket was revoked, or it is from another server.
+  ticket was revoked, or it is from another server, and the first
+  server already talks to yours.
 - "example.org refused: this server does not talk to yours": the first
-  server blocks yours, or the ticket ended or was revoked and no other
-  ticket is open there.
+  server blocks yours, or the ticket is not one it made, or the ticket
+  ended or was revoked and no other ticket is open there. Check that
+  you typed the whole ticket. A server that is not on the first
+  server's allow list is told no more than this: the first server looks
+  at the ticket before it fetches anything of the sender, so that a
+  server without a ticket cannot tell whether one is open.
 - "the answer of example.org was not signed as it must be": the answer
   did not prove the other server. Nothing is on your allow list.
 
