@@ -242,27 +242,33 @@ async fn channel(
     };
     // No public channel of the name: an invite-only one may be on the
     // public list by it.
+    // What follows is looked up for a name that nothing has, too: a
+    // channel on this server only is answered as no channel, and the
+    // answer is to take as long for the one as for the other.
+    let room_of_name =
+        || heimdall_proto::channel_room_id(&query.name, &state.config.domain, Reach::Federated);
     let mut listed = None;
-    if name.is_none()
-        && query.name.len() <= MAX_ASKED_NAME
-        && let Some((room, spelled)) = state
+    if name.is_none() && query.name.len() <= MAX_ASKED_NAME {
+        let found = state
             .db
             .listed_room(&query.name, &state.config.domain)
             .await
-            .map_err(failed)?
-        && !state.db.channel_suspended(&room).await.map_err(failed)?
-    {
-        name = Some(spelled);
-        listed = Some(room);
+            .map_err(failed)?;
+        let room = found.as_ref().map_or_else(room_of_name, |(r, _)| r.clone());
+        let suspended = state.db.channel_suspended(&room).await.map_err(failed)?;
+        if let Some((room, spelled)) = found
+            && !suspended
+        {
+            name = Some(spelled);
+            listed = Some(room);
+        }
     }
     let invite_only = listed.is_some();
     // A channel that does not take people from the asking server is
     // answered as no channel: by its staff's signed rules, or by the
     // operator's list. So is one that lives on this server only.
-    if name.is_some() {
-        let room = listed.unwrap_or_else(|| {
-            heimdall_proto::channel_room_id(&query.name, &state.config.domain, Reach::Federated)
-        });
+    if query.name.len() <= MAX_ASKED_NAME {
+        let room = listed.unwrap_or_else(room_of_name);
         let ruled_out = state
             .db
             .channel_by_room(&room)
@@ -271,13 +277,12 @@ async fn channel(
             .and_then(|(_, channel)| channel)
             .and_then(|c| crate::rooms::server_rules(&c, &room))
             .is_some_and(|rules| !rules.takes_server(&signed.origin));
-        if ruled_out
-            || !state
-                .db
-                .channel_takes(&room, &signed.origin)
-                .await
-                .map_err(failed)?
-        {
+        let takes = state
+            .db
+            .channel_takes(&room, &signed.origin)
+            .await
+            .map_err(failed)?;
+        if ruled_out || !takes {
             name = None;
         }
     }

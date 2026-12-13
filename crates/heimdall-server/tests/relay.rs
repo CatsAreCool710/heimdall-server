@@ -10362,6 +10362,26 @@ async fn a_listing_follows_its_channel_to_a_new_key_and_ends_when_it_goes_public
     let request = move_request(&kim.challenge, &admin, &room, &new, None, 1, 0, b"note");
     send_room(&mut kim.ws, request).await;
     moved(&mut kim).await;
+    // The room it left only says that the channel moved, and only to
+    // those who have it open. Sam does not: he is told what anyone is
+    // told of a room they have not opened, and cannot tell from it
+    // that a channel was ever there.
+    let to_the_old_room = || RoomRequest::Message {
+        room: room.clone(),
+        data: b"anyone here".to_vec(),
+        owner: None,
+    };
+    let told = |event: RoomEvent| match event {
+        RoomEvent::Error { message, .. } => message,
+        other => panic!("{other:?}"),
+    };
+    send_room(&mut kim.ws, to_the_old_room()).await;
+    assert_eq!(
+        told(answer(&mut kim).await),
+        "The channel moved. Open it again."
+    );
+    send_room(&mut sam.ws, to_the_old_room()).await;
+    assert_eq!(told(answer(&mut sam).await), "Open the conversation first.");
     assert_eq!(
         public_list(&mut sam).await,
         [listed("General", Some("All of it"), true)]

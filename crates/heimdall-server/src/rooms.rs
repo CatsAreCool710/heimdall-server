@@ -1706,8 +1706,12 @@ async fn handle_inner(
     let db = &state.db;
     let send = |event: RoomEvent| state.rooms.lock().send(conn, &event);
     let open = |room: &str| state.rooms.lock().is_open(conn, room);
-    // A room a channel moved away from only says where it went.
+    // A room a channel moved away from only says where it went, to
+    // those who have it open: anyone else gets what a request for a
+    // room that is not open gets, and does not learn from it that the
+    // room is one a channel left.
     if let Some((room, group)) = refused_if_moved(&request)
+        && open(room)
         && state.rooms.lock().is_moved(room)
     {
         let reason = "The channel moved. Open it again.";
@@ -2579,9 +2583,13 @@ async fn handle_inner(
             // channel the account is no member of. Asked ahead of the
             // check under the lock: if the two differ, the ticket is
             // refused for its terms and the device asks again.
+            // Not for an account of another server and a channel that
+            // is on this server only: asking its server would take
+            // longer than the answer for a room that is not there.
             let guest_key = match (&accept, &ticket) {
                 (Some(_), Some(_))
                     if matches!(db.channel_by_room(&room).await?, Some((None, _)))
+                        && !(who.remote && db.room_is_local(&room).await?)
                         && !db.is_member(&room, user_id).await? =>
                 {
                     published_key(state, conn, user_id).await?
@@ -4468,6 +4476,15 @@ pub(crate) async fn ask_here(
     use heimdall_proto::AskResult;
     let db = &state.db;
     let Some((room, _)) = db.listed_room(name, &state.config.domain).await? else {
+        // For someone of another server, a channel on this server only
+        // is not listed either. The same is looked up here as for one,
+        // so that the answer takes as long.
+        if let Some(origin) = origin {
+            let room = heimdall_proto::channel_room_id(name, &state.config.domain, Reach::Local);
+            db.channel_by_room(&room).await?;
+            db.channel_suspended(&room).await?;
+            db.channel_takes(&room, origin).await?;
+        }
         return Ok(AskResult::NotListed);
     };
     let Some((None, channel)) = db.channel_by_room(&room).await? else {
