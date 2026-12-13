@@ -8059,7 +8059,12 @@ async fn a_channels_staff_act_only_on_those_below_them() {
     let kick = |by: &ChannelAdmin, challenge: &[u8], who: &str| RoomRequest::Kick {
         room: room.clone(),
         account: who.into(),
-        signature: by.sign_action(challenge, &room, &format!("kick {who}")),
+        // Signed for the account, however its address is written.
+        signature: by.sign_action(
+            challenge,
+            &room,
+            &format!("kick {}", heimdall_proto::account_key(who)),
+        ),
     };
     let refused = "You cannot kick someone with the same or a higher role in this channel.";
 

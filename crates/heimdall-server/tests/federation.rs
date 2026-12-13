@@ -556,6 +556,16 @@ impl Person {
     /// Asks to open the room of `key`: on this person's own server, or
     /// through it on `hub`.
     async fn ask_open(&mut self, key: &RoomKey, hub: Option<&str>) {
+        self.ask_open_with(key, hub, &test_ticket(key)).await;
+    }
+
+    /// As [`Person::ask_open`], with `ticket`.
+    async fn ask_open_with(
+        &mut self,
+        key: &RoomKey,
+        hub: Option<&str>,
+        ticket: &heimdall_proto::JoinTicket,
+    ) {
         while self.challenge.is_empty() {
             assert!(self.pull(WAIT).await, "no challenge");
         }
@@ -567,8 +577,8 @@ impl Person {
                 auth_key: key.auth_key(),
                 proof: key.prove(&self.challenge),
                 watch: None,
-                ticket: Some(test_ticket(key)),
-                accept: self.accept(key, &test_ticket(key), 0, false),
+                ticket: Some(ticket.clone()),
+                accept: self.accept(key, ticket, 0, false),
             },
             Some(hub) => {
                 let at = unix_now();
@@ -579,8 +589,8 @@ impl Person {
                     auth_key: key.auth_key(),
                     proof: key.prove_remote(&self.challenge, hub, &self.address, at),
                     watch: None,
-                    ticket: Some(test_ticket(key)),
-                    accept: self.accept(key, &test_ticket(key), 0, false),
+                    ticket: Some(ticket.clone()),
+                    accept: self.accept(key, ticket, 0, false),
                 }
             }
         };
@@ -5402,7 +5412,43 @@ async fn a_server_with_nobody_left_in_a_channel_follows_it_no_more() {
     .await;
     eve.find(|e| matches!(e, RoomEvent::ChannelChanged { .. }).then_some(()))
         .await;
-    assert_eq!(gets_in(&mut ana, &key).await, Ok(()));
+    // The ban ended her membership, and the link she first joined with
+    // lets her in no second time: she comes back with a new one.
+    ana.ask_open(&key, Some(ORG)).await;
+    ana.find(|e| {
+        matches!(
+            e,
+            RoomEvent::TicketRefused {
+                why: heimdall_proto::TicketRefusal::UsedUp,
+                ..
+            }
+        )
+        .then_some(())
+    })
+    .await;
+    assert_eq!(followers().await, vec![EDU.to_string()]);
+    let again = heimdall_proto::JoinTicket::random();
+    let request = staff_signed(
+        &kim_secret,
+        &kim.address,
+        RoomRequest::CreateTicket {
+            room: room.clone(),
+            hash: again.hash().to_vec(),
+            label: None,
+            expires_in: None,
+            uses: None,
+            guest: None,
+            listener: false,
+            made: 0,
+            signature: None,
+        },
+    );
+    kim.ask(request).await;
+    kim.find(|e| matches!(e, RoomEvent::TicketCreated { .. }).then_some(()))
+        .await;
+    ana.ask_open_with(&key, Some(ORG), &again).await;
+    ana.find(|e| matches!(e, RoomEvent::Opened { .. }).then_some(()))
+        .await;
     assert_eq!(followers().await, both);
     kim.say(&key, b"four", b"t4").await;
     assert_eq!(ana.hears().await.1, b"four");

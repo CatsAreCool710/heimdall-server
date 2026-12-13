@@ -789,13 +789,13 @@ mod tests {
         );
         assert_eq!(db.tickets("r", None).await.unwrap()[0].uses_left, Some(1));
         assert_eq!(
-            db.use_ticket("r", &ticket, "sam@example.org", &|_| true)
+            db.use_ticket("r", &ticket, "ana@example.org", &|_| true)
                 .await
                 .unwrap(),
             Ok(TicketPass::default())
         );
         assert_eq!(
-            db.use_ticket("r", &ticket, "sam@example.org", &|_| true)
+            db.use_ticket("r", &ticket, "bo@example.org", &|_| true)
                 .await
                 .unwrap(),
             Err(TicketRefusal::UsedUp)
@@ -823,9 +823,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        for _ in 0..5 {
+        for n in 0..5 {
             assert_eq!(
-                db.use_ticket("r", &open, "sam@example.org", &|_| true)
+                db.use_ticket("r", &open, &format!("member{n}@example.org"), &|_| true)
                     .await
                     .unwrap(),
                 Ok(TicketPass::default())
@@ -1084,26 +1084,33 @@ mod tests {
         }
         assert!(db.tickets("r", None).await.unwrap().is_empty());
 
-        // A ticket that is no guest pass makes a member for good, so
-        // there is nothing to hold it to: it keeps no list of who came.
+        // A ticket that is no guest pass lets an account in once too:
+        // someone who was kicked from the channel does not come back
+        // with the link they first joined with. It has no number of
+        // uses, and the second try takes nothing from it.
         let plain = JoinTicket::random();
         db.create_ticket("r", &plain.hash(), "kim@example.org", None, None, None)
             .await
             .unwrap()
             .unwrap();
-        for _ in 0..2 {
-            assert_eq!(
-                db.use_ticket("r", &plain, "sam@example.org", &|_| true)
-                    .await
-                    .unwrap(),
-                Ok(TicketPass::default())
-            );
-        }
+        assert_eq!(
+            db.use_ticket("r", &plain, "sam@example.org", &|_| true)
+                .await
+                .unwrap(),
+            Ok(TicketPass::default())
+        );
+        assert_eq!(
+            db.use_ticket("r", &plain, "Sam@Example.Org", &|_| true)
+                .await
+                .unwrap(),
+            Err(TicketRefusal::UsedUp)
+        );
+        assert_eq!(db.tickets("r", None).await.unwrap()[0].used, 1);
         let kept: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ticket_uses")
             .fetch_one(&db.pool)
             .await
             .unwrap();
-        assert_eq!(kept, 3);
+        assert_eq!(kept, 4);
     }
 
     #[tokio::test]
