@@ -202,7 +202,32 @@ impl Db {
             .bind(before - 365 * 86_400)
             .execute(&self.pool)
             .await?;
+        sqlx::query("DELETE FROM channel_leavers WHERE left_at < ?")
+            .bind(before)
+            .execute(&self.pool)
+            .await?;
         Ok(())
+    }
+
+    /// Whether account `user_id` is a member of channel `room`, or left
+    /// it since `since`: a leave its devices sign is taken from it.
+    pub(crate) async fn may_leave(
+        &self,
+        room: &str,
+        user_id: i64,
+        since: i64,
+    ) -> anyhow::Result<bool> {
+        let found = sqlx::query(
+            "SELECT 1 FROM channel_members WHERE room = ?1 AND user_id = ?2
+             UNION ALL
+             SELECT 1 FROM channel_leavers WHERE room = ?1 AND user_id = ?2 AND left_at >= ?3",
+        )
+        .bind(room)
+        .bind(user_id)
+        .bind(since)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(found.is_some())
     }
 }
 
@@ -239,6 +264,23 @@ mod tests {
         assert!(db.dues("s").await.unwrap().is_empty());
         assert_eq!(db.add_due("s", &Due::Rules, 14).await.unwrap(), 2);
         assert_eq!(db.rooms_with_dues().await.unwrap(), ["r", "s"]);
+    }
+
+    /// A leave is taken from a member, and from an account that left
+    /// lately, until the sweep forgets that it did.
+    #[tokio::test]
+    async fn a_leave_is_taken_from_who_was_there() {
+        let db = Db::open_in_memory().await.unwrap();
+        let ann = 7;
+        assert!(!db.may_leave("r", ann, 0).await.unwrap());
+        db.note_member("r", ann).await.unwrap();
+        assert!(db.may_leave("r", ann, 0).await.unwrap());
+        assert!(db.forget_member("r", ann).await.unwrap());
+        assert!(db.may_leave("r", ann, 0).await.unwrap());
+        assert!(!db.may_leave("s", ann, 0).await.unwrap());
+        // Older than the dues kept: not any more.
+        db.sweep_dues(crate::history::now() + 10).await.unwrap();
+        assert!(!db.may_leave("r", ann, 0).await.unwrap());
     }
 
     /// A room is due fresh keys once something was said there and the

@@ -478,6 +478,17 @@ CREATE TABLE channel_members (
 CREATE INDEX channel_members_by_guest_until ON channel_members(guest_until)
     WHERE guest_until IS NOT NULL;
 
+-- Accounts that left a channel lately, with when. A device of the
+-- account that was not connected when it left signs its own leave of
+-- the encrypted group later, and the server takes it from such an
+-- account for as long as dues are kept (the sweep forgets older ones).
+CREATE TABLE channel_leavers (
+    room    TEXT NOT NULL,
+    user_id INTEGER NOT NULL,
+    left_at INTEGER NOT NULL,
+    PRIMARY KEY (room, user_id)
+) WITHOUT ROWID;
+
 CREATE TRIGGER users_leave_rooms AFTER DELETE ON users BEGIN
     DELETE FROM room_retention WHERE user_id = OLD.id;
     DELETE FROM channel_members WHERE user_id = OLD.id;

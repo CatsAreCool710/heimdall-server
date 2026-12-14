@@ -138,7 +138,19 @@ impl Db {
             .bind(user_id)
             .execute(&self.pool)
             .await?;
-        Ok(done.rows_affected() > 0)
+        if done.rows_affected() == 0 {
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO channel_leavers (room, user_id, left_at) VALUES (?, ?, ?)
+             ON CONFLICT (room, user_id) DO UPDATE SET left_at = excluded.left_at",
+        )
+        .bind(room)
+        .bind(user_id)
+        .bind(crate::history::now())
+        .execute(&self.pool)
+        .await?;
+        Ok(true)
     }
 
     /// Forgets the members of channel `room` whose address `allowed`

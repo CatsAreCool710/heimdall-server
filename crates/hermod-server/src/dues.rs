@@ -27,7 +27,7 @@ const CHECK_EVERY: Duration = Duration::from_secs(5);
 const LOOK_EVERY: Duration = Duration::from_secs(30);
 
 /// How long a due nobody carried out is kept, in seconds.
-const KEEP_SECONDS: i64 = 7 * 86_400;
+pub(crate) const KEEP_SECONDS: i64 = 7 * 86_400;
 
 /// The account whose end a due is about, as servers compare addresses:
 /// its devices are not asked to carry it.

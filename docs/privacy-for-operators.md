@@ -119,7 +119,9 @@ intends, not as a guarantee.
   an invite-only channel they are kept for 365 days, so that a member
   who was away opens it again without a new invite link. When someone
   leaves a channel in their app, or the channel's rules ban them, the
-  server forgets that they were a member.
+  server forgets that they were a member. That they left, and when, is
+  kept for a week, so that a device of theirs that was not connected
+  can still say it left the channel's encryption.
 - **Accounts blocked from a channel** by the server's Moderators, and
   **blocked channel names**. An account of another server that is
   blocked from a channel is kept by its full address.

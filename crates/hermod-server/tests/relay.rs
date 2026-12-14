@@ -12614,6 +12614,57 @@ async fn next_due(ws: &mut Ws) -> RoomEvent {
     }
 }
 
+/// A device that was not connected when its account left a channel
+/// sends its signed leave later, without the room open: it is due to
+/// those still there. A leave from an account that was never a member
+/// is not.
+#[tokio::test]
+async fn a_late_leave_is_taken_from_an_account_that_left() {
+    let server = start().await;
+    let mut kim = connect(&server.url, "Kim").await;
+    let club = plain_channel(&mut kim, "Club").await;
+    let mut sam = connect(&server.url, "Sam").await;
+    sam.open(&club).await;
+    let sam_id = server.db.find_user("Sam").await.unwrap().unwrap().id;
+    let mut ana = connect(&server.url, "Ana").await;
+    let leave = |leaf| RoomRequest::LeaveChannel {
+        room: club.id(),
+        leave: Some(hermod_proto::due::SignedLeave {
+            room: club.id(),
+            group: b"group".to_vec(),
+            leaf,
+            at: 1,
+            signature: vec![1; 64],
+        }),
+    };
+    send_room(
+        &mut sam.ws,
+        RoomRequest::LeaveChannel {
+            room: club.id(),
+            leave: None,
+        },
+    )
+    .await;
+    for _ in 0..200 {
+        if !server.db.is_member(&club.id(), sam_id).await.unwrap() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    send_room(&mut ana.ws, leave(9)).await;
+    send_room(&mut sam.ws, leave(3)).await;
+    let due = next_due(&mut kim.ws).await;
+    let RoomEvent::Due {
+        carry: true,
+        due: Due::Left { leave },
+        ..
+    } = due
+    else {
+        panic!("{due:?}");
+    };
+    assert_eq!(leave.leaf, 3);
+}
+
 /// An account signs a new list of its devices: the device longest in
 /// each room the account is in is asked to take out the devices not on
 /// it. The same list again asks nothing.
