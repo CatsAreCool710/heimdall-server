@@ -8493,7 +8493,7 @@ async fn an_invite_only_channel_is_suspended_by_its_room() {
 async fn a_channels_staff_act_only_on_those_below_them() {
     use heimdall_proto::moderation::{Level, Policy};
     let server = start().await;
-    for name in ["Bo", "Root"] {
+    for name in ["Bo", "Rae"] {
         server.db.create_user(name, PASSWORD).await.unwrap();
     }
     let keys: Vec<ChannelAdmin> = (0..5).map(|_| ChannelAdmin::generate()).collect();
@@ -8502,7 +8502,7 @@ async fn a_channels_staff_act_only_on_those_below_them() {
     let room = channel_room("Ranks");
     let team = vec![
         staff(kim_key, "Kim", Level::Owner),
-        staff(root_key, "Root", Level::Owner),
+        staff(root_key, "Rae", Level::Owner),
         staff(sam_key, "Sam", Level::Admin),
         staff(ana_key, "Ana", Level::Admin),
         staff(bo_key, "Bo", Level::Moderator),
@@ -8525,7 +8525,7 @@ async fn a_channels_staff_act_only_on_those_below_them() {
         RoomEvent::Channel { created: true, .. }
     ));
     let channel = RoomKey::for_channel("Ranks", "example.org", heimdall_proto::Reach::Local);
-    let mut root = connect(&server.url, "Root").await;
+    let mut root = connect(&server.url, "Rae").await;
     let mut sam = connect(&server.url, "Sam").await;
     let mut ana = connect(&server.url, "Ana").await;
     let mut bo = connect(&server.url, "Bo").await;
@@ -8554,7 +8554,7 @@ async fn a_channels_staff_act_only_on_those_below_them() {
     // Nor an owner another owner, or a moderator an admin.
     send_room(
         &mut kim.ws,
-        kick(kim_key, &kim.challenge, "root@example.org"),
+        kick(kim_key, &kim.challenge, "rae@example.org"),
     )
     .await;
     room_error(&mut kim.ws, refused).await;
@@ -8622,7 +8622,7 @@ async fn a_channels_staff_act_only_on_those_below_them() {
     room_error(&mut sam.ws, no_ban).await;
     // Nor an owner another owner. An owner above the signer is refused
     // as before, by what everyone holds the rules to.
-    send_room(&mut kim.ws, set(kim_key, &rules(1, 0, &["Root"]))).await;
+    send_room(&mut kim.ws, set(kim_key, &rules(1, 0, &["Rae"]))).await;
     room_error(&mut kim.ws, no_ban).await;
     send_room(&mut sam.ws, set(sam_key, &rules(1, 0, &["Kim"]))).await;
     room_error(&mut sam.ws, "higher role than the signer").await;
@@ -8667,7 +8667,7 @@ async fn a_channels_staff_act_only_on_those_below_them() {
     let at = stored.unwrap().admins(None).unwrap().next().unwrap();
     let with_root = |level: Level| {
         let mut team = team.clone();
-        team[1] = staff(root_key, "Root", level);
+        team[1] = staff(root_key, "Rae", level);
         team
     };
     let set_staff =
@@ -8678,7 +8678,7 @@ async fn a_channels_staff_act_only_on_those_below_them() {
         };
     send_room(
         &mut kim.ws,
-        set_staff(with_root(Level::Owner), &rules(5, 20, &["Bo", "Root"])),
+        set_staff(with_root(Level::Owner), &rules(5, 20, &["Bo", "Rae"])),
     )
     .await;
     room_error(&mut kim.ws, no_ban).await;
@@ -8687,7 +8687,7 @@ async fn a_channels_staff_act_only_on_those_below_them() {
     drain(&mut root.ws).await;
     send_room(
         &mut kim.ws,
-        set_staff(with_root(Level::Admin), &rules(5, 20, &["Bo", "Root"])),
+        set_staff(with_root(Level::Admin), &rules(5, 20, &["Bo", "Rae"])),
     )
     .await;
     wait_room(&mut root.ws, |e| matches!(e, RoomEvent::Banned { .. })).await;

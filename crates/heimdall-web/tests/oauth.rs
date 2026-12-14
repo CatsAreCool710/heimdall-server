@@ -31,7 +31,7 @@ struct Site {
 /// A server with Root, an admin, and Kim, who is not.
 async fn start() -> Site {
     let db = Db::open_in_memory().await.unwrap();
-    db.create_account("Root", PASSWORD, NewAccount::Active { admin: true }, false)
+    db.create_account("Rae", PASSWORD, NewAccount::Active { admin: true }, false)
         .await
         .unwrap();
     db.create_user("Kim", PASSWORD).await.unwrap();
@@ -94,7 +94,7 @@ impl Site {
     }
 
     async fn browser(&self) -> String {
-        self.browser_as("Root").await
+        self.browser_as("Rae").await
     }
 
     async fn browser_as(&self, name: &str) -> String {
@@ -268,7 +268,7 @@ async fn an_app_logs_in_with_oauth() {
     // Root is an admin, but the app was not given admin.
     let (status, me) = site.me(&access).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(me["address"], "Root@example.org");
+    assert_eq!(me["address"], "Rae@example.org");
     assert_eq!(me["admin"], false);
 
     let ws_url = format!("{}/ws", site.base.replace("http://", "ws://"));
@@ -422,7 +422,7 @@ async fn ws_recv(ws: &mut Socket) -> ServerMessage {
 #[tokio::test]
 async fn apps_may_talk_but_not_change_the_account() {
     let site = start().await;
-    let access = app_token(&site, "Root", "read talk").await;
+    let access = app_token(&site, "Rae", "read talk").await;
     let ws_url = format!("{}/ws", site.base.replace("http://", "ws://"));
     let (mut ws, _) = connect_async(&ws_url).await.unwrap();
     ws_send(
@@ -431,7 +431,7 @@ async fn apps_may_talk_but_not_change_the_account() {
             token: access,
             protocol: PROTOCOL_VERSION,
             device: None,
-            key_device: Some("root-phone-01".into()),
+            key_device: Some("rae-phone-01".into()),
         },
     )
     .await;
@@ -454,8 +454,8 @@ async fn apps_may_talk_but_not_change_the_account() {
         },
         ClientMessage::SetDevice {
             cert: DeviceCert {
-                address: "root@example.org".into(),
-                device: "root-phone-01".into(),
+                address: "rae@example.org".into(),
+                device: "rae-phone-01".into(),
                 key: vec![4; 32],
                 signature: vec![5; 64],
             },
@@ -529,7 +529,7 @@ async fn the_account_scope_trades_once_for_a_full_device_login() {
         .await;
     assert_eq!(status, StatusCode::OK, "{app}");
     let client_id = app["client_id"].as_str().unwrap().to_string();
-    let cookie = site.browser_as("Root").await;
+    let cookie = site.browser_as("Rae").await;
     let url = site.authorize_url(&client_id, scope, true);
     let page = site
         .http
@@ -552,8 +552,8 @@ async fn the_account_scope_trades_once_for_a_full_device_login() {
     let login = |token: String| ClientMessage::TokenLogin {
         token,
         protocol: PROTOCOL_VERSION,
-        device: Some("Root's laptop".into()),
-        key_device: Some("root-laptop-01".into()),
+        device: Some("Rae's laptop".into()),
+        key_device: Some("rae-laptop-01".into()),
     };
     let (mut ws, _) = connect_async(&ws_url).await.unwrap();
     ws_send(&mut ws, login(access.clone())).await;
@@ -642,7 +642,7 @@ async fn the_account_scope_without_admin_gives_no_admin() {
         ))
         .await;
     let client_id = app["client_id"].as_str().unwrap().to_string();
-    let cookie = site.browser_as("Root").await;
+    let cookie = site.browser_as("Rae").await;
     let url = site.authorize_url(&client_id, scope, true);
     let code = site.approve(&cookie, &url).await;
     let (_, token) = site.token(&app, &code).await;
@@ -654,8 +654,8 @@ async fn the_account_scope_without_admin_gives_no_admin() {
         ClientMessage::TokenLogin {
             token: access,
             protocol: PROTOCOL_VERSION,
-            device: Some("Root's laptop".into()),
-            key_device: Some("root-laptop-02".into()),
+            device: Some("Rae's laptop".into()),
+            key_device: Some("rae-laptop-02".into()),
         },
     )
     .await;

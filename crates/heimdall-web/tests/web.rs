@@ -17,10 +17,10 @@ struct Site {
 async fn start() -> Site {
     let db = Db::open_in_memory().await.unwrap();
     // Root owns the server, and so is an admin too.
-    db.create_account("Root", PASSWORD, NewAccount::Active { admin: true }, false)
+    db.create_account("Rae", PASSWORD, NewAccount::Active { admin: true }, false)
         .await
         .unwrap();
-    db.set_owner("Root", true).await.unwrap();
+    db.set_owner("Rae", true).await.unwrap();
     db.create_user("Kim", PASSWORD).await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -298,7 +298,7 @@ async fn sign_up_with_approval() {
     assert!(res.text().await.unwrap().contains("waiting for an Admin"));
 
     // The admin sees the request with its note, and approves it.
-    let root = site.log_in("Root").await;
+    let root = site.log_in("Rae").await;
     let (status, page) = site.get("/admin", Some(&root)).await;
     assert_eq!(status, StatusCode::OK);
     assert!(
@@ -336,7 +336,7 @@ async fn admin_page_is_for_admins_and_needs_csrf() {
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
     assert_eq!(site.db.signup_mode().await.unwrap(), SignupMode::Closed);
 
-    let root = site.log_in("Root").await;
+    let root = site.log_in("Rae").await;
     // With nobody waiting it says so, with no empty list; and the header
     // marks this page's own link as the current one.
     let (status, page) = site.get("/admin", Some(&root)).await;
@@ -643,7 +643,7 @@ async fn an_account_page_is_for_that_account_whatever_is_in_its_name() {
     {
         site.db.create_user(name, PASSWORD).await.unwrap();
     }
-    let root = site.log_in("Root").await;
+    let root = site.log_in("Rae").await;
     let (status, admin) = site.get("/admin", Some(&root)).await;
     assert_eq!(status, StatusCode::OK);
     for (name, path) in names {
@@ -691,8 +691,8 @@ async fn an_account_page_is_for_that_account_whatever_is_in_its_name() {
 #[tokio::test]
 async fn the_reports_pages_are_for_staff_and_show_what_a_report_holds() {
     let site = start().await;
-    site.db.create_user("Mod", PASSWORD).await.unwrap();
-    site.db.set_moderator("Mod", true).await.unwrap();
+    site.db.create_user("Moe", PASSWORD).await.unwrap();
+    site.db.set_moderator("Moe", true).await.unwrap();
     let id = report_about(
         &site,
         "019b0f5e-7c3a-7abc-8def-0123456789ab",
@@ -734,7 +734,7 @@ async fn the_reports_pages_are_for_staff_and_show_what_a_report_holds() {
             "{page}"
         );
     }
-    for (path, action) in [(one.as_str(), "delete"), ("/admin/accounts/Root", "warn")] {
+    for (path, action) in [(one.as_str(), "delete"), ("/admin/accounts/Rae", "warn")] {
         let res = site
             .post(
                 path,
@@ -753,7 +753,7 @@ async fn the_reports_pages_are_for_staff_and_show_what_a_report_holds() {
     assert!(record(&site).await.is_empty());
 
     // A moderator sees the list, and the header offers it.
-    let moderator = site.log_in("Mod").await;
+    let moderator = site.log_in("Moe").await;
     let (status, page) = site.get("/admin/reports", Some(&moderator)).await;
     assert_eq!(status, StatusCode::OK);
     assert!(
@@ -806,7 +806,7 @@ async fn the_reports_pages_are_for_staff_and_show_what_a_report_holds() {
     assert_eq!(
         record(&site).await,
         [(
-            "Mod@example.org".to_string(),
+            "Moe@example.org".to_string(),
             "read a report about".to_string(),
             String::new()
         )]
@@ -832,7 +832,7 @@ async fn the_reports_pages_are_for_staff_and_show_what_a_report_holds() {
     assert_eq!(
         record(&site).await.last().unwrap(),
         &(
-            "Mod@example.org".to_string(),
+            "Moe@example.org".to_string(),
             "downloaded a recording of a report about".to_string(),
             "item 2".to_string()
         )
@@ -917,7 +917,7 @@ async fn a_suspended_staff_member_has_no_web_session() {
     let page = res.text().await.unwrap();
     assert!(page.contains("at your level or above"), "{page}");
     assert_eq!(suspended().await, until);
-    let root = site.log_in("Root").await;
+    let root = site.log_in("Rae").await;
     let res = site
         .post(
             "/admin/accounts/ada",
@@ -938,18 +938,18 @@ async fn a_suspended_staff_member_has_no_web_session() {
 #[tokio::test]
 async fn a_report_about_a_staff_member_is_not_on_their_pages() {
     let site = start().await;
-    site.db.create_user("Mod", PASSWORD).await.unwrap();
-    site.db.set_moderator("Mod", true).await.unwrap();
+    site.db.create_user("Moe", PASSWORD).await.unwrap();
+    site.db.set_moderator("Moe", true).await.unwrap();
     let id = report_about(
         &site,
         "019b0f5e-7c3a-7abc-8def-0123456789ac",
-        "MOD@example.org",
+        "MOE@example.org",
         "",
     )
     .await;
     let one = format!("/admin/reports/{id}");
-    let moderator = site.log_in("Mod").await;
-    let root = site.log_in("Root").await;
+    let moderator = site.log_in("Moe").await;
+    let root = site.log_in("Rae").await;
     // The list has no report for the Moderator, and the report's own
     // page and its recordings are answered as for a report that does
     // not exist.
@@ -980,7 +980,7 @@ async fn a_report_about_a_staff_member_is_not_on_their_pages() {
             .await
             .unwrap()
             .iter()
-            .all(|e| e.admin != "Mod@example.org")
+            .all(|e| e.admin != "Moe@example.org")
     );
 
     // An Owner sees it and resolves it.
@@ -1005,18 +1005,18 @@ async fn a_report_about_a_staff_member_is_not_on_their_pages() {
     // The Moderator's own account page says what the staff did about
     // the account, and nothing about the report: not that there was
     // one, nor who handled it. The Owner's view of that page has it.
-    let (status, own) = site.get("/admin/accounts/Mod", Some(&moderator)).await;
+    let (status, own) = site.get("/admin/accounts/Moe", Some(&moderator)).await;
     assert_eq!(status, StatusCode::OK);
     assert!(!own.contains(&id) && !own.contains("(report"), "{own}");
-    let (_, theirs) = site.get("/admin/accounts/Mod", Some(&root)).await;
+    let (_, theirs) = site.get("/admin/accounts/Moe", Some(&root)).await;
     assert!(theirs.contains(&id), "{theirs}");
 }
 
 #[tokio::test]
 async fn staff_act_on_a_report_and_an_account_from_the_web_pages() {
     let site = start().await;
-    site.db.create_user("Mod", PASSWORD).await.unwrap();
-    site.db.set_moderator("Mod", true).await.unwrap();
+    site.db.create_user("Moe", PASSWORD).await.unwrap();
+    site.db.set_moderator("Moe", true).await.unwrap();
     let id = report_about(
         &site,
         "019b0f5e-7c3a-7abc-8def-0123456789ab",
@@ -1025,12 +1025,12 @@ async fn staff_act_on_a_report_and_an_account_from_the_web_pages() {
     )
     .await;
     let one = format!("/admin/reports/{id}");
-    let moderator = site.log_in("Mod").await;
-    let root = site.log_in("Root").await;
+    let moderator = site.log_in("Moe").await;
+    let root = site.log_in("Rae").await;
     let kim_id = site.db.find_user("Kim").await.unwrap().unwrap().id;
     let post = |who: &'static str, path: String, form: Vec<(&'static str, String)>| {
         let site = &site;
-        let browser = if who == "Mod" { &moderator } else { &root };
+        let browser = if who == "Moe" { &moderator } else { &root };
         async move {
             let mut all: Vec<(&str, &str)> = vec![("csrf", &browser.csrf)];
             all.extend(form.iter().map(|(k, v)| (*k, v.as_str())));
@@ -1070,7 +1070,7 @@ async fn staff_act_on_a_report_and_an_account_from_the_web_pages() {
     // A moderator warns the account the report is about. The warning
     // waits for Kim, and the record names the report.
     let (status, page) = post(
-        "Mod",
+        "Moe",
         one.clone(),
         form(&[("action", "warn"), ("text", "Stop that.")]),
     )
@@ -1083,11 +1083,11 @@ async fn staff_act_on_a_report_and_an_account_from_the_web_pages() {
     let entry = site.db.audit_list(0).await.unwrap().pop().unwrap();
     assert_eq!(
         (entry.admin.as_str(), entry.report.as_deref()),
-        ("Mod@example.org", Some(id.as_str()))
+        ("Moe@example.org", Some(id.as_str()))
     );
     // An empty warning is none.
     let (_, page) = post(
-        "Mod",
+        "Moe",
         one.clone(),
         form(&[("action", "warn"), ("text", " ")]),
     )
@@ -1101,7 +1101,7 @@ async fn staff_act_on_a_report_and_an_account_from_the_web_pages() {
     // Suspending is not a moderator's to do: the server says so, as it
     // does in the apps, whatever form is sent.
     let (_, page) = post(
-        "Mod",
+        "Moe",
         one.clone(),
         form(&[("action", "suspend"), ("amount", "2"), ("unit", "hours")]),
     )
@@ -1120,9 +1120,9 @@ async fn staff_act_on_a_report_and_an_account_from_the_web_pages() {
     };
     assert_eq!(suspended().await, 0);
     // Nor is acting on someone above them, or on themselves.
-    for name in ["Root", "Mod"] {
+    for name in ["Rae", "Moe"] {
         let (_, page) = post(
-            "Mod",
+            "Moe",
             format!("/admin/accounts/{name}"),
             form(&[("action", "warn"), ("text", "hello")]),
         )
@@ -1139,7 +1139,7 @@ async fn staff_act_on_a_report_and_an_account_from_the_web_pages() {
         ("99999", "days"),
     ] {
         let (_, page) = post(
-            "Root",
+            "Rae",
             one.clone(),
             form(&[("action", "suspend"), ("amount", amount), ("unit", unit)]),
         )
@@ -1148,7 +1148,7 @@ async fn staff_act_on_a_report_and_an_account_from_the_web_pages() {
         assert_eq!(suspended().await, 0, "{amount} {unit}");
     }
     let (_, page) = post(
-        "Root",
+        "Rae",
         one.clone(),
         form(&[
             ("action", "suspend"),
@@ -1172,9 +1172,9 @@ async fn staff_act_on_a_report_and_an_account_from_the_web_pages() {
         page.contains("It is not kept out of public channels."),
         "{page}"
     );
-    assert!(page.contains("Mod@example.org"), "{page}");
+    assert!(page.contains("Moe@example.org"), "{page}");
     let (_, page) = post(
-        "Mod",
+        "Moe",
         "/admin/accounts/Kim".into(),
         form(&[("action", "restrict"), ("text", "spam in Lobby")]),
     )
@@ -1185,14 +1185,14 @@ async fn staff_act_on_a_report_and_an_account_from_the_web_pages() {
     );
     assert!(site.db.is_restricted(kim_id).await.unwrap());
     let (_, page) = post(
-        "Root",
+        "Rae",
         "/admin/accounts/Kim".into(),
         form(&[("action", "unsuspend")]),
     )
     .await;
     assert!(page.contains("It is not suspended."), "{page}");
     let (_, page) = post(
-        "Mod",
+        "Moe",
         "/admin/accounts/Kim".into(),
         form(&[("action", "unrestrict")]),
     )
@@ -1211,14 +1211,14 @@ async fn staff_act_on_a_report_and_an_account_from_the_web_pages() {
     // Resolving needs an outcome the form offers. Once resolved, the
     // page no longer offers it.
     let (_, page) = post(
-        "Mod",
+        "Moe",
         one.clone(),
         form(&[("action", "resolve"), ("outcome", "maybe")]),
     )
     .await;
     assert!(page.contains("Choose what came of it."), "{page}");
     let (_, page) = post(
-        "Mod",
+        "Moe",
         one.clone(),
         form(&[("action", "resolve"), ("outcome", "acted")]),
     )
@@ -1227,7 +1227,7 @@ async fn staff_act_on_a_report_and_an_account_from_the_web_pages() {
     assert!(!page.contains("Resolve the report"), "{page}");
     let kept = site.db.report(&id).await.unwrap().unwrap();
     assert_eq!(kept.report.state, heimdall_proto::ReportState::Resolved);
-    assert_eq!(kept.resolved_by.as_deref(), Some("Mod@example.org"));
+    assert_eq!(kept.resolved_by.as_deref(), Some("Moe@example.org"));
     // It is no longer among the open ones, and is with all of them.
     let (_, page) = site.get("/admin/reports", Some(&moderator)).await;
     assert!(page.contains("0 open reports."), "{page}");
@@ -1238,21 +1238,21 @@ async fn staff_act_on_a_report_and_an_account_from_the_web_pages() {
     // The reporter did not allow passing it on, and it concerns no
     // other server: not offered, and refused if asked anyway.
     assert!(!page.contains("Pass the report on"), "{page}");
-    let (_, page) = post("Mod", one.clone(), form(&[("action", "forward")])).await;
+    let (_, page) = post("Moe", one.clone(), form(&[("action", "forward")])).await;
     assert!(page.contains("role=\"alert\""), "{page}");
     // An action no form has does nothing.
-    let (_, page) = post("Mod", one.clone(), form(&[("action", "purge")])).await;
+    let (_, page) = post("Moe", one.clone(), form(&[("action", "purge")])).await;
     assert!(page.contains("Something went wrong."), "{page}");
 
     // Deleting asks for the box to be ticked, then leaves nothing.
-    let (_, page) = post("Mod", one.clone(), form(&[("action", "delete")])).await;
+    let (_, page) = post("Moe", one.clone(), form(&[("action", "delete")])).await;
     assert!(
         page.contains("Tick the box to delete the report."),
         "{page}"
     );
     assert!(site.db.report(&id).await.unwrap().is_some());
     let (status, page) = post(
-        "Mod",
+        "Moe",
         one.clone(),
         form(&[("action", "delete"), ("sure", "yes")]),
     )
@@ -1262,6 +1262,6 @@ async fn staff_act_on_a_report_and_an_account_from_the_web_pages() {
     assert!(site.db.report(&id).await.unwrap().is_none());
     let (status, _) = site.get(&one, Some(&moderator)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let (status, _) = post("Mod", one, form(&[("action", "delete"), ("sure", "yes")])).await;
+    let (status, _) = post("Moe", one, form(&[("action", "delete"), ("sure", "yes")])).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }

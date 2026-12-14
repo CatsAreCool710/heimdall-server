@@ -863,7 +863,7 @@ fn accounts_are_warned_suspended_and_kept_out_from_the_command_line() {
         &["config", "init", "--domain", "example.org"],
         None,
     );
-    for (name, role) in [("Root", Some("--owner")), ("Sam", None)] {
+    for (name, role) in [("Rae", Some("--owner")), ("Sam", None)] {
         let mut args = vec!["user", "add", name, "--password-stdin"];
         args.extend(role);
         ok(&config, &args, Some("a long password\n"));
@@ -907,8 +907,8 @@ fn accounts_are_warned_suspended_and_kept_out_from_the_command_line() {
     let list = ok(&config, &["user", "list"], None);
     assert!(list.contains("Sam (suspended until "), "{list}");
     // The command line acts on an owner too.
-    ok(&config, &["user", "suspend", "Root", "--for", "1h"], None);
-    assert!(ok(&config, &["user", "unsuspend", "Root"], None).contains("Root can log in again."));
+    ok(&config, &["user", "suspend", "Rae", "--for", "1h"], None);
+    assert!(ok(&config, &["user", "unsuspend", "Rae"], None).contains("Rae can log in again."));
     assert!(ok(&config, &["user", "unsuspend", "Sam"], None).contains("Sam can log in again."));
     assert!(fails(&config, &["user", "unsuspend", "Sam"]).contains("Sam is not suspended."));
 
