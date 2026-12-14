@@ -236,7 +236,7 @@ report, Admins and Owners of sign-up and bot requests.
 Being on the server's staff gives no power inside a channel, only the
 tools above. A channel's staff are on its signed staff list, each as its
 **Owner**, **Admin** or **Moderator**, and sign what they do with their
-own keys; see [channel moderation](../protocol/docs/encryption.md#channel-moderation).
+own keys; see [channel staff](../protocol/docs/encryption.md#channel-staff).
 
 - A channel's Moderators kick someone from the conversation, delete a
   text or voice message for everyone, nudge the whole channel, and
