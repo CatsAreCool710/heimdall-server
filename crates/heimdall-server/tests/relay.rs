@@ -6043,7 +6043,7 @@ async fn a_closed_server_tells_only_the_invited_that_a_name_is_taken() {
             first_reply(&server.url, signup(name, PASSWORD, Some(&invitation.code))).await;
         assert!(
             matches!(&alike, ServerMessage::Error { message }
-                if message == "That name looks too much like Kim, which already exists."),
+                if message == "That name looks too much like the name of an account that already exists. Choose another name."),
             "{name}: {alike:?}"
         );
         assert!(server.db.find_user(name).await.unwrap().is_none());

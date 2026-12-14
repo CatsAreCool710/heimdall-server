@@ -14,6 +14,10 @@ use crate::db::{Account, AuthError, Db, NewAccount};
 use crate::hub::ConnId;
 use crate::{AppState, Config, admin};
 
+/// What sign-up says of a name that looks like an account's: not
+/// which account.
+const LOOKS_LIKE_ANOTHER: &str = "That name looks too much like the name of an account that already exists. Choose another name.";
+
 /// A sign-up that went through.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Signed {
@@ -120,15 +124,16 @@ pub async fn signup_start(
     }
     // Or one that looks like it: Kirn for Kim, a Cyrillic letter for
     // a Latin one.
-    if let Some(other) = state
+    if state
         .db
         .account_looks_like(&name)
         .await
         .map_err(SignupError::Internal)?
+        .is_some()
     {
         return Err(problem(
             Some(SignupField::Username),
-            AuthError::LooksLike(other).to_string(),
+            LOOKS_LIKE_ANOTHER.to_string(),
         ));
     }
     let kind = if invite.is_none() && mode == SignupMode::Approval {
@@ -195,7 +200,14 @@ pub async fn signup_finish(
                 AuthError::BadInvite => Some(SignupField::Invite),
                 _ => None,
             };
-            return Err(problem(field, e.to_string()));
+            // Whoever signs up is not told which account the name looks
+            // like: that would spell out an account's name, also one
+            // that waits for approval or is local to this server.
+            let text = match e {
+                AuthError::LooksLike(_) => LOOKS_LIKE_ANOTHER.to_string(),
+                e => e.to_string(),
+            };
+            return Err(problem(field, text));
         }
     };
     let logged = state.config.log_addr(addr, false);

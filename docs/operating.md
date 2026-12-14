@@ -603,8 +603,7 @@ in place of a Latin one, a capital I or a digit one for a small l, a
 zero for the letter O, and r and n for m, give the same skeleton. Letter
 case does not matter. The person is told "That name looks too much like
 Help, which already exists." The server keeps the skeleton beside each
-name and fills it in, as it starts, for the names it had before. Names
-that look alike and were both there before this change are both kept.
+name.
 Invite-only channels that are not on the public list are not compared:
 the server does not know their names. To keep one name from being
 used at all, a server Admin blocks it from an app: `server block NAME`

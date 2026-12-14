@@ -44,11 +44,13 @@ again."
   with `-` is refused too.
 - A new account gets no name that looks like the name of an account on
   this server: `Kirn` beside `Kim`, a Cyrillic letter for a Latin one,
-  a capital I for a small l. The apps, the sign-up page and
-  `heimdall-server user add` say: "That name looks too much like Kim,
-  which already exists." The names are compared by their skeletons, as
-  Unicode Technical Standard #39 defines them. Accounts that look alike
-  and both existed before the server compared names are both kept.
+  a capital I for a small l. The apps and the sign-up page say: "That
+  name looks too much like the name of an account that already exists.
+  Choose another name." They do not say which account, so that nobody
+  learns an account's name by signing up. `heimdall-server user add`
+  says which: "That name looks too much like Kim, which already
+  exists." The names are compared by their skeletons, as Unicode
+  Technical Standard #39 defines them.
 - A password is 8 to 256 characters.
 - Passwords are checked with OPAQUE (RFC 9807), so the server never sees
   them. It keeps only a record that it cannot guess passwords from. The
