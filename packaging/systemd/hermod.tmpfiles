@@ -1,0 +1,7 @@
+# Hermod server: the database and logs belong to the hermod user alone;
+# the config is root's, readable by the server.
+d /var/lib/hermod 0700 hermod hermod -
+d /var/log/hermod 0700 hermod hermod -
+d /etc/hermod 0750 root hermod -
+z /etc/hermod/hermod.toml 0640 root hermod -
+d /etc/hermod/tls 0750 root hermod -

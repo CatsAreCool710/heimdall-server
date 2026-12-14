@@ -3,8 +3,8 @@
 Start with the log and the config check:
 
 ```sh
-journalctl -u heimdall -e
-sudo -u heimdall heimdall-server config check
+journalctl -u hermod -e
+sudo -u hermod hermod-server config check
 ```
 
 If none of this helps, [report the problem on GitHub](https://github.com/CatsAreCool710/heimdall-server/issues).
@@ -16,14 +16,14 @@ See [reporting a problem](#reporting-a-problem) for what to include.
 
 The server, and every command that opens the database for writing, refuse
 to run as root. Run them as the server's user:
-`sudo -u heimdall heimdall-server ...`. In a container with no other user,
-set `HEIMDALL_ALLOW_ROOT=1`.
+`sudo -u hermod hermod-server ...`. In a container with no other user,
+set `HERMOD_ALLOW_ROOT=1`.
 
-### "reading config file ... Create one with: heimdall-server --config ... config init --domain YOUR.DOMAIN"
+### "reading config file ... Create one with: hermod-server --config ... config init --domain YOUR.DOMAIN"
 
 The program did not find its config. A program you built yourself looks
-for `heimdall.toml` in the current folder unless you give `--config` or
-set `HEIMDALL_CONFIG`; see
+for `hermod.toml` in the current folder unless you give `--config` or
+set `HERMOD_CONFIG`; see
 [which file is read](configuration.md#which-file-is-read).
 
 ### "in config file ...: unknown field", or another config error
@@ -33,7 +33,7 @@ key; see [Configuration](configuration.md) for what each one takes.
 
 ### "updating the database schema (is the server older than the database?)"
 
-A newer `heimdall-server` has already updated this database. Install that
+A newer `hermod-server` has already updated this database. Install that
 version again, or restore the copy made before the upgrade; see
 [upgrading](operating.md#upgrading).
 
@@ -49,7 +49,7 @@ change `[web] bind`.
 1. Check the discovery document from outside, with the people's domain:
 
    ```sh
-   curl https://example.org/.well-known/heimdall
+   curl https://example.org/.well-known/hermod
    ```
 
    It must be JSON with `domain`, `websocket` and `protocol`. If it is
@@ -72,13 +72,13 @@ WebSocket. If it is always the WebSocket:
   firewall and in any cloud provider's firewall rules.
 - Look for "QUIC is off, clients will use the WebSocket" in the server's
   log, with the reason.
-- With `[quic] cert` and `key` set, check that the `heimdall` user can
+- With `[quic] cert` and `key` set, check that the `hermod` user can
   read both files, and that the certificate is for the host the apps reach
   QUIC at: the WebSocket's host, or `[quic] host`. When a renewal cannot
   be read, the log says "reloading the QUIC certificate" with the error.
 - If the certbot hook says "No certificate name in
-  /etc/heimdall/tls/cert-name", run it once by hand with
-  `HEIMDALL_CERT_NAME`; see
+  /etc/hermod/tls/cert-name", run it once by hand with
+  `HERMOD_CERT_NAME`; see
   [your Let's Encrypt certificate](tls-and-nginx.md#your-lets-encrypt-certificate-recommended).
 
 The WebSocket works without QUIC, so the apps still connect; only lost
@@ -93,11 +93,6 @@ its OPAQUE key differs. Compare the fingerprint `config check` shows with
 the one from before. Restore the right database, or set every password
 again with `user passwd`.
 
-### An older account cannot log in with its password
-
-Accounts made before passwords were checked with OPAQUE need
-`heimdall-server user passwd NAME` once.
-
 ### Wrong passwords, and then no more tries
 
 After 10 wrong passwords for one name from one address within 15
@@ -107,7 +102,7 @@ minutes are over. Wait, and check the name. See
 
 ### Someone lost their authenticator app and backup codes
 
-Run `heimdall-server user second-factor-off NAME`; see
+Run `hermod-server user second-factor-off NAME`; see
 [two-step verification](accounts.md#two-step-verification).
 
 ### Every login seems to come from 127.0.0.1
@@ -117,7 +112,7 @@ rate limits count every client as nginx. The log says once "a proxy on
 this machine sends x-real-ip, but server.trusted_proxies does not name
 it". Add `proxy_set_header X-Real-IP $remote_addr;` as in the sample site,
 and `trusted_proxies = ["127.0.0.1", "::1"]` under `[server]` in
-`heimdall.toml`. A proxy that sends `X-Forwarded-For` or `Forwarded` needs
+`hermod.toml`. A proxy that sends `X-Forwarded-For` or `Forwarded` needs
 `proxy_header` set to that header too.
 
 ## Web pages
@@ -145,15 +140,134 @@ at `/login/app`, or the apps.
 
 ### The sign-up mode cannot be changed on the admin page
 
-Only owners can change who can sign up. Make the account an owner with
-`heimdall-server user make-owner NAME`, or use `heimdall-server signups`.
+Only Owners can change who can sign up. Make the account an Owner with
+`hermod-server user make-owner NAME`, or use `hermod-server signups`.
 
 ## Changes from the command line do not take effect at once
 
 A running server checks its connections every 30 seconds, picks up a new
 announcement or message of the day within a minute, and a scheduled
 restart within 15 seconds. A server role given or taken reaches the
-person's open apps within 30 seconds.
+person's open apps within 30 seconds. `hermod-server federation`
+commands and the block file take effect within 5 seconds.
+
+## Another server refuses yours
+
+`hermod-server federation ping DOMAIN` says why. So does the other
+server's log, and yours when it is your server that refuses.
+
+- "the server is not running: nothing answers on ADDRESS": start your
+  server. The other server checks requests against your discovery
+  document.
+- "the running server has federation off; restart it to turn it on": the
+  config file says `enabled = true`, but the server was started before.
+- "this server does not talk to DOMAIN": your own lists block it, or
+  your mode is `"allowlist"` and it is not allowed. See
+  [which servers yours talks to](operating.md#which-servers-yours-talks-to).
+- "DOMAIN could not be reached: its discovery document could not be
+  fetched", with the cause: check the domain, its DNS and its
+  certificate.
+- "DOMAIN could not be reached: it does not federate": federation is off
+  there.
+- "DOMAIN could not be reached: its discovery document is for another
+  domain": `https://DOMAIN/.well-known/hermod` answers with another
+  server's document.
+- "DOMAIN refused: this server does not talk to yours": it blocks your
+  server, or only talks to servers on its allow list.
+- "DOMAIN refused: could not fetch your discovery document": it cannot
+  reach `https://YOUR.DOMAIN/.well-known/hermod`. Check that the
+  address is served over HTTPS with a certificate for your domain, and
+  that its `domain` is yours.
+- "DOMAIN refused: unknown key": your discovery document, as that server
+  sees it, does not list the key your server signs with. A static copy of
+  the document is the usual cause; see
+  [the people's domain](tls-and-nginx.md#the-peoples-domain).
+- "DOMAIN refused: bad signature": something between the two servers
+  changes the request. Check that nginx passes `/s2s/` on unchanged.
+- "DOMAIN refused: signed for another host": that server's
+  `[federation] endpoint` does not match the host it is reached at.
+- "DOMAIN refused: too old" or "from the future": one of the two clocks
+  is wrong by more than five minutes, or one minute ahead. Set the clock
+  with NTP.
+- "DOMAIN refused: content-digest does not match the body": something
+  between the two servers changes the request's body.
+- "DOMAIN refused: status 404": `/s2s/` is not passed on to that server.
+  See [the server-to-server address](tls-and-nginx.md#the-server-to-server-address).
+- "DOMAIN is taking no more requests from this server for N seconds":
+  your server is over that server's limit.
+
+## Someone cannot add a person on another server
+
+The app says why.
+
+- "You can't add NAME@DOMAIN: your server does not talk to DOMAIN.":
+  federation is off on your server, or your lists block that server, or
+  your mode is `"allowlist"` and it is not allowed. See
+  [which servers yours talks to](operating.md#which-servers-yours-talks-to).
+- "You can't add NAME@DOMAIN: DOMAIN does not talk to your server.":
+  federation is off there, or that server blocks yours or does not allow
+  it.
+- "You can't add NAME@DOMAIN: DOMAIN could not be reached. Try again
+  later.": run `hermod-server federation ping DOMAIN`, which says why;
+  see [another server refuses yours](#another-server-refuses-yours). The
+  same message shows when your server is over that server's limit for
+  lookups.
+- "There is no account called NAME@DOMAIN.": that server answered, and
+  has no such account, or the account is disabled.
+
+A contact request that the other person never sees, with no message on
+either side, can mean they blocked the sender or the sender's server.
+Nobody is told about a block.
+
+## A conversation on another server cannot be reached
+
+The app names the server and says why.
+
+- The app says the server cannot be reached, while adding people there
+  still works: the WebSocket between the servers does not get through.
+  Check that nginx on both servers has the `/s2s/1/ws` location with
+  the `Upgrade` and `Connection` headers. See
+  [the server-to-server address](tls-and-nginx.md#the-server-to-server-address).
+  The log of the server that hosts the conversation shows "another
+  server opened its link" when the link works.
+- The app says your server does not talk to that server, or that server
+  does not talk to yours: see
+  [which servers yours talks to](operating.md#which-servers-yours-talks-to).
+- The app says some messages may be missing: the hosting server could
+  not reach yours for more than 24 hours, or held more for it than its
+  `queue_megabytes`, or more for all servers than its
+  `queue_total_megabytes`. Messages from that time are on the devices that
+  were connected then, and not on your server.
+- Messages arrive late after your server was down: the hosting server
+  tries again at most every 5 minutes. Your server asks for what waits
+  when it starts.
+- `hermod-server federation list` shows how many items wait for each
+  server.
+
+## Nobody can talk in a conversation on another server
+
+The app says "Can't talk: the voice link to SERVER is not open.", or
+people on one server hear nothing live from the other while messages
+still arrive. Voice between two servers goes over QUIC only. See
+[the voice link between servers](tls-and-nginx.md#the-voice-link-between-servers).
+
+- Check `[quic] enabled` on both servers. A server with QUIC off has no
+  `quic` in the `federation` object of its discovery document.
+- Check that UDP port 7373, or the port in `[quic] bind`, of the server
+  that hosts the conversation is open to the other server, in the
+  firewall and in any cloud provider's firewall rules. Check that the
+  other server may send UDP out.
+- Look in the log of the server that does not host the conversation for
+  "could not open a voice link to another server", with the reason. "it
+  takes no QUIC" means the hosting server's QUIC is off. "opening a voice
+  link to another server took too long" means UDP does not get through.
+- With `[quic] cert` and `key` set on the hosting server, check that the
+  certificate is for the host in `[quic] host`, or else for the host in
+  `[federation] endpoint`.
+- After the hosting server got a new certificate of its own, from a
+  restored or new database, the other server keeps the old discovery
+  document for up to an hour. The voice link opens once it has fetched
+  the new one.
 
 ## Old history, logins or invites are not deleted
 
@@ -174,7 +288,7 @@ it by itself. For a server that has outgrown the defaults, see
 
 ## The server stopped, or keeps restarting
 
-Look in the journal, `journalctl -u heimdall -e`, for a line starting
+Look in the journal, `journalctl -u hermod -e`, for a line starting
 `panic:`. It gives the message, the place in the code and a backtrace.
 With `[logging] directory` set, the same is in the newest
 `crash-DATE-TIME.txt` there. It holds no account, address or message, so
@@ -189,14 +303,14 @@ way.
 The server copies the database before a new version changes its layout;
 see [the copy made before a database update](operating.md#the-copy-made-before-a-database-update)
 for where the copy is and how to go back to it.
-`heimdall-server server status` shows the migrations still waiting.
+`hermod-server server status` shows the migrations still waiting.
 
 ## Reporting a problem
 
 [Report it on GitHub](https://github.com/CatsAreCool710/heimdall-server/issues),
 with:
 
-- What `heimdall-server --version` says.
+- What `hermod-server --version` says.
 - What you did, what you expected, and what happened instead, with the
   lines from the log around it. Look over log lines before you share
   them: at `info` they name no account, but they may hold IP addresses,

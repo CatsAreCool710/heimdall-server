@@ -108,7 +108,7 @@ jobs:
       - run: scripts/source-archive.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: heimdall-server-source
+          name: hermod-server-source
           path: |
             dist/*-src.tar.gz
             dist/*-src.tar.gz.sha256
@@ -122,26 +122,26 @@ jobs:
     runs-on: ubuntu-latest
     env:
       # main holds only releases, so its download is a release build, named
-      # X.Y.Z rather than X.Y.Z-dev.N (heimdall-build).
-      HEIMDALL_RELEASE: ${{ github.ref == 'refs/heads/main' && '1' || '0' }}
+      # X.Y.Z rather than X.Y.Z-dev.N (hermod-build).
+      HERMOD_RELEASE: ${{ github.ref == 'refs/heads/main' && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
           # The whole history: the build number counts the commits, and
-          # the tags say whether this version is out yet (heimdall-build).
+          # the tags say whether this version is out yet (hermod-build).
           fetch-depth: 0
       - uses: Swatinem/rust-cache@v2
       - run: scripts/package-linux.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: heimdall-server-linux
+          name: hermod-server-linux
           path: dist/*.tar.gz*
           if-no-files-found: error
 
   # Every push to dev that passes everything is published as a pre-release,
   # v<version>, such as v0.1.1-dev.57, for anyone trying the newest
-  # Heimdall. Each keeps its own tag, so a build that breaks something can
+  # Hermod. Each keeps its own tag, so a build that breaks something can
   # be stepped back from; the newest three are kept. Releases are made from
   # main (scripts/release.py, and the release job below).
   dev-build:
@@ -158,7 +158,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
-          name: heimdall-server-linux
+          name: hermod-server-linux
           path: dist
       - name: Publish
         env:
@@ -166,8 +166,8 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -eu
-          package=$(cd dist && ls heimdall-server-*-linux-*.tar.gz)
-          version=${package#heimdall-server-}
+          package=$(cd dist && ls hermod-server-*-linux-*.tar.gz)
+          version=${package#hermod-server-}
           version=${version%-linux-*}
           tag=v$version
           if gh release view "$tag" >/dev/null 2>&1; then
@@ -190,7 +190,7 @@ jobs:
           awk '/^## \[[0-9.]+\] Unreleased/ { on = 1; next } on && /^## \[/ { exit } on { print }' CHANGELOG.md \
             >unreleased.md
           {
-            echo "A dev build of commit $GITHUB_SHA, made from the dev branch once its checks passed. It is not a release: it may break, and a database it updates may not open in an older Heimdall server. Stable releases are the ones not marked pre-release. Each download has its checksum beside it (.sha256)."
+            echo "A dev build of commit $GITHUB_SHA, made from the dev branch once its checks passed. It is not a release: it may break, and a database it updates may not open in an older Hermod server. Stable releases are the ones not marked pre-release. Each download has its checksum beside it (.sha256)."
             echo
             echo "## In this build"
             echo
@@ -216,7 +216,7 @@ jobs:
           } >notes.md
           cat notes.md
           gh release create "$tag" dist/* --prerelease --target "$GITHUB_SHA" \
-            --title "Heimdall server $version (dev build)" --notes-file notes.md
+            --title "Hermod server $version (dev build)" --notes-file notes.md
           # The newest three dev builds stay.
           gh release list --limit 100 --json tagName,createdAt \
             --jq '[.[] | select(.tagName | test("-dev[.]"))] | sort_by(.createdAt) | reverse | .[3:] | .[].tagName' |
@@ -242,13 +242,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          pattern: heimdall-server-*
+          pattern: hermod-server-*
           path: dist
           merge-multiple: true
       - name: Check the downloads' version
         run: |
           set -eu
-          for f in "heimdall-server-$VERSION-linux-x86_64.tar.gz" "heimdall-server-$VERSION-src.tar.gz"; do
+          for f in "hermod-server-$VERSION-linux-x86_64.tar.gz" "hermod-server-$VERSION-src.tar.gz"; do
             if [ ! -f "dist/$f" ] || [ ! -f "dist/$f.sha256" ]; then
               echo "dist/$f or its .sha256 is missing: the builds aren't named $VERSION." >&2
               ls dist >&2
@@ -274,10 +274,10 @@ jobs:
       - name: Publish
         run: |
           gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" --latest \
-            --title "Heimdall server $VERSION" --notes-file notes.md
+            --title "Hermod server $VERSION" --notes-file notes.md
 
   msrv:
-    name: Oldest supported Rust (1.91)
+    name: Oldest supported Rust (1.95)
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
@@ -285,9 +285,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - run: rustup toolchain install 1.91 --profile minimal
+      - run: rustup toolchain install 1.95 --profile minimal
       - uses: Swatinem/rust-cache@v2
-      - run: cargo +1.91 check --locked --workspace --all-targets
+      - run: cargo +1.95 check --locked --workspace --all-targets
 
   commits:
     name: Commit messages

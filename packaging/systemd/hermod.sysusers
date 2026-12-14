@@ -1,0 +1,2 @@
+# The Hermod server's own system user. Owns only its state directory.
+u hermod - "Hermod push-to-talk server" /var/lib/hermod

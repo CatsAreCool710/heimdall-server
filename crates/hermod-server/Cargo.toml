@@ -1,0 +1,86 @@
+[package]
+name = "hermod-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "The Hermod push-to-talk relay: everything but the web pages and the command line"
+
+[build-dependencies]
+hermod-build = { path = "../../protocol/crates/hermod-build" }
+
+[dependencies]
+hermod-proto = { path = "../../protocol/crates/hermod-proto" }
+axum = { version = "0.8.9", features = ["json", "ws"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "sync", "signal", "time"] }
+futures-util = "0.3.34"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+anyhow = "1.0.105"
+thiserror = "2.0.21"
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+hermod-opaque = { path = "../../protocol/crates/hermod-opaque" }
+# Authenticator app codes (RFC 6238); otpauth for the link a QR code holds.
+totp-rs = { version = "6.0.0", default-features = false, features = ["std", "otpauth"] }
+toml = "1.2.3"
+serde = { version = "1.0.230", features = ["derive"] }
+tracing-appender = "0.2.5"
+serde_json = "1.0.157"
+# Random secrets and codes: the thread generator, a CSPRNG seeded by the
+# system.
+rand = "0.10.5"
+sha2 = "0.11.3"
+base64 = "0.23.1"
+governor = "0.10.4"
+# The waits between tries to reach another server.
+backon = { version = "1.7.0", default-features = false }
+# What is remembered for a while and then forgotten.
+moka = { version = "0.12.16", default-features = false, features = ["sync"] }
+# Typed HTTP headers: Cache-Control on another server's document.
+headers = "0.4.2"
+jiff = "1.1.1"
+url = "2.5.9"
+subtle = "2.6.1"
+web-push-native = "0.6.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
+hex = "0.4.3"
+# Passkeys know accounts by a random UUID (WebAuthn user handle).
+uuid = { version = "1.29.3", features = ["v4", "v7"] }
+forwarded-header-value = "0.2.0"
+ipnet = "2.12.0"
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
+# Checks another server's QUIC certificate as any HTTPS site's, when its
+# discovery document pins none.
+rustls-platform-verifier = "0.7.1"
+rcgen = "0.14.12"
+tokio-util = { version = "0.7.20", features = ["codec", "rt"] }
+bytes = "1"
+parking_lot = "0.12.5"
+scopeguard = "1.2.0"
+socket2 = "0.6.5"
+# HTTP Message Signatures (RFC 9421) between servers. Kept, and kept at
+# one version. It is the one crate on crates.io that signs and checks
+# RFC 9421 over `http` and hyper types with Ed25519 under a license
+# cargo-deny lets in, and it is looked after: 0.0.27 is its newest
+# release, the fifth in a year. The others are for the older draft the
+# RFC replaced, one of them under AGPL and one without a release in
+# over a year, or for one profile of the RFC, signed requests from
+# bots. Cargo takes each 0.0.x as a breaking release, so `=` asks for
+# nothing a bare "0.0.27" would not: it says that a newer one is read
+# and tested before it is taken. All use of it is in federation/sign.rs
+# and federation/keys.rs, behind this server's own types, so another
+# crate could take its place there.
+httpsig-hyper = "=0.0.27"
+http = "1"
+http-body-util = "0.1"
+# The live link to another server, as its client: the upgrade itself is
+# made with reqwest, like every other request to another server.
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+
+[dev-dependencies]
+hermod-e2ee = { path = "../../protocol/crates/hermod-e2ee" }
+reqwest = { version = "0.13.5", default-features = false, features = ["form"] }
+tempfile = "3.27.0"
+tokio-tungstenite = { version = "0.30.0", features = ["connect"] }

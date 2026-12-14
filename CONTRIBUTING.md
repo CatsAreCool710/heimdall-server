@@ -1,4 +1,4 @@
-# Working on Heimdall server
+# Working on Hermod server
 
 ## Setting up
 
@@ -22,7 +22,7 @@ For the lint checks, install [gitleaks](https://github.com/gitleaks/gitleaks),
 config, database and passwords never go into the repository.
 
 ```
-scripts/dev.sh setup      # build, write dev/heimdall.toml for heimdall.test, make kim (admin), sam and ana
+scripts/dev.sh setup      # build, write dev/hermod.toml for hermod.test, make kim (admin), sam and ana
 scripts/dev.sh run        # serve on ws://127.0.0.1:7373 (Ctrl+C stops it)
 scripts/dev.sh accounts   # the test accounts and their random passwords
 scripts/dev.sh add bo     # one more account; --admin for an admin
@@ -30,8 +30,8 @@ scripts/dev.sh reset --yes
 ```
 
 The apps take `.test` names and `127.0.0.1` as a test server and connect
-without TLS, so `kim@heimdall.test` logs in straight away. The web pages
-are at `http://127.0.0.1:7373/`. `heimdall-server -c dev/heimdall.toml`
+without TLS, so `kim@hermod.test` logs in straight away. The web pages
+are at `http://127.0.0.1:7373/`. `hermod-server -c dev/hermod.toml`
 runs any operator command against it, for example `user list`. On
 Windows, stop the test server before building: a running program's file
 is locked.
@@ -91,18 +91,18 @@ inherits; release tags are `vX.Y.Z`. Before 1.0, a breaking change or a new
 feature raises the minor version and a fix the patch version.
 `rust-version` there is the oldest Rust it builds with; CI checks it.
 
-A build names itself from git, with `heimdall-build` from the protocol
+A build names itself from git, with `hermod-build` from the protocol
 repository. A dev build is `X.Y.Z-dev.N`: N, the build number, is the
 number of commits, and X.Y.Z is the version in `Cargo.toml`, or the next
-patch version once that one is released. Only `HEIMDALL_RELEASE=1` makes a
+patch version once that one is released. Only `HERMOD_RELEASE=1` makes a
 release build, named `X.Y.Z`. Every build also records its commit, that
 commit's date, whether files had changes on top, and the protocol commit:
-`heimdall-server --version` and `heimdall-server server status` show
+`hermod-server --version` and `hermod-server server status` show
 them, and crash reports and the log line at start include them. What
 clients are told and the web pages show is only the version in
 `Cargo.toml`, never the build or commit.
 
-`protocol/` is the heimdall-protocol repository, pinned to one commit.
+`protocol/` is the hermod-protocol repository, pinned to one commit.
 Change the protocol there first, then move the pin here
 (`git -C protocol pull`, commit `protocol` as `build(protocol): ...`).
 Pushing refuses a pin to a protocol commit that is not pushed yet.
@@ -119,7 +119,7 @@ released versions; everything else happens on `dev`.
 
 The Linux download is `scripts/package-linux.sh`'s. CI builds the source
 release on every push: `scripts/source-archive.sh` makes
-`dist/heimdall-server-VERSION-src.tar.gz`, with the protocol submodule
+`dist/hermod-server-VERSION-src.tar.gz`, with the protocol submodule
 inside, and its SHA-256, the same bytes for the same commit. Operators
 build from source, or use the Linux download or the Arch package. The
 newest three dev builds are kept, each with its own tag, so one that
@@ -157,7 +157,7 @@ link to every commit since that release.
    or else with tomlkit (`pip install tomlkit`).
 2. Merge `dev` into `main` by pull request.
 3. CI on `main` sees a version with no tag and a dated changelog section,
-   runs every check, builds the Linux download with `HEIMDALL_RELEASE=1`
+   runs every check, builds the Linux download with `HERMOD_RELEASE=1`
    and the source release, and publishes tag `vX.Y.Z` with them and that
    section as its notes. A push to `main` whose version has no tag and no
    dated section fails, so nothing half-ready is published.
@@ -170,7 +170,7 @@ Once `vX.Y.Z` is tagged, dev builds are named for the next patch,
 
 ## Database migrations
 
-The schema lives in `crates/heimdall-server/migrations`, as
+The schema lives in `crates/hermod-server/migrations`, as
 [sqlx](https://github.com/launchbadge/sqlx) migrations built into the
 program. The server applies any it has not run yet when it opens the
 database, each once, in order, and refuses a database that a newer server
@@ -179,7 +179,7 @@ has migrated.
 - A schema change is always a new migration. Never edit one that has been
   released: sqlx checksums them and will refuse to start.
 - Make one with sqlx-cli (`cargo install --locked sqlx-cli
-  --no-default-features --features sqlite`), in `crates/heimdall-server`:
+  --no-default-features --features sqlite`), in `crates/hermod-server`:
   `sqlx migrate add short_description`. Write plain SQLite SQL.
 - The tests start from an empty database, so they run every migration.
 
@@ -191,8 +191,8 @@ updates as pull requests into `dev` each week.
 
 ## Using AI tools
 
-Heimdall itself is written with a lot of help from AI coding tools; see the
-[README](README.md#how-heimdall-is-made). Contributions made with them are
+Hermod itself is written with a lot of help from AI coding tools; see the
+[README](README.md#how-hermod-is-made). Contributions made with them are
 welcome too, on the same terms as any other:
 
 - Say in the pull request that you used one, and which.
@@ -202,6 +202,14 @@ welcome too, on the same terms as any other:
   explanation of why they're safe, whoever or whatever wrote them.
 - Coding agents: see [AGENTS.md](AGENTS.md) for the layout, commands and
   rules they most often need.
+
+## Words in the apps and the docs
+
+- A string that an app or the server shows or speaks names a place in the
+  apps with commas between its steps: "Choose File, Settings, Voice." A
+  screen reader reads " > " aloud as "greater than".
+- The docs name the same place with " > ", in bold, exactly as the apps
+  show it: **File > Settings > Voice**.
 
 ## Privacy and accessibility
 

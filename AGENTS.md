@@ -1,19 +1,19 @@
-# Notes for AI coding agents: Heimdall server
+# Notes for AI coding agents: Hermod server
 
 Read [README.md](README.md) and [CONTRIBUTING.md](CONTRIBUTING.md) first.
-This file adds what an agent needs most often. Heimdall is a privacy-first,
+This file adds what an agent needs most often. Hermod is a privacy-first,
 end-to-end encrypted push-to-talk system, and very experimental.
 
 ## Layout
 
-- `crates/heimdall-server`: the library: connections, rooms, the relay,
+- `crates/hermod-server`: the library: connections, rooms, the relay,
   the database (`db.rs`, sqlx with SQLite) and its migrations
   (`migrations/`, one new file per schema change, never edit a released
   one).
-- `crates/heimdall-web`: the optional web pages (maud, axum) and OAuth.
-- `crates/heimdall-server-bin`: the `heimdall-server` program and its
-  operator commands (clap). Build it with `-p heimdall-server-bin`.
-- `protocol/`: the heimdall-protocol repository as a submodule, pinned to
+- `crates/hermod-web`: the optional web pages (maud, axum) and OAuth.
+- `crates/hermod-server-bin`: the `hermod-server` program and its
+  operator commands (clap). Build it with `-p hermod-server-bin`.
+- `protocol/`: the hermod-protocol repository as a submodule, pinned to
   one commit. Change the protocol there first, then move the pin here.
 - `docs/`: operator docs. `packaging/`: Arch package, systemd units, nginx.
 
@@ -54,7 +54,7 @@ Operator commands go in subject groups (`user`, `channel`, `room`,
 - **Unreleased.** The protocol version stays 1 and there are no
   compatibility shims: change the format and the code together.
 - **Names in examples and tests.** Only `example.org`, `example.net`,
-  `*.example`, `heimdall.test` and other reserved names, and test people
+  `*.example`, `hermod.test` and other reserved names, and test people
   such as Kim, Sam and Ana. Never real domains, real people, personal
   details or local paths. Do not name other push-to-talk products.
 - **Never commit local data.** `dev/`, databases, `.env` files, keys and

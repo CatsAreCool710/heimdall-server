@@ -412,6 +412,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "backon"
+version = "1.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa51bf3329e243b4ceebb25fddaa797b3e2d225c733b215548ffd1fa99294d5d"
+dependencies = [
+ "fastrand",
+]
+
+[[package]]
 name = "base16ct"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1421,6 +1430,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "derive_more"
+version = "2.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d751e9e49156b02b44f9c1815bcb94b984cdcc4396ecc32521c739452808b134"
+dependencies = [
+ "derive_more-impl",
+]
+
+[[package]]
+name = "derive_more-impl"
+version = "2.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "799a97264921d8623a957f6c3b9011f3b5492f557bbb7a5a19b7fa6d06ba8dcb"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "rustc_version",
+ "syn 2.0.119",
+ "unicode-xid",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2097,14 +2128,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
-name = "heimdall-build"
+name = "hermod-build"
 version = "0.1.0"
 dependencies = [
  "vergen-gitcl",
 ]
 
 [[package]]
-name = "heimdall-e2ee"
+name = "hermod-e2ee"
 version = "0.1.0"
 dependencies = [
  "aes-siv",
@@ -2114,7 +2145,7 @@ dependencies = [
  "chacha20poly1305",
  "crypto_box",
  "ed25519-dalek",
- "heimdall-proto",
+ "hermod-proto",
  "openmls",
  "openmls_basic_credential",
  "openmls_rust_crypto",
@@ -2133,7 +2164,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "heimdall-opaque"
+name = "hermod-opaque"
 version = "0.1.0"
 dependencies = [
  "argon2 0.5.3",
@@ -2145,22 +2176,25 @@ dependencies = [
 ]
 
 [[package]]
-name = "heimdall-opaque-wasm"
+name = "hermod-opaque-wasm"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.2.17",
- "heimdall-opaque",
+ "hermod-opaque",
  "wasm-bindgen",
 ]
 
 [[package]]
-name = "heimdall-proto"
+name = "hermod-proto"
 version = "0.1.0"
 dependencies = [
+ "base16ct 0.2.0",
  "base64 0.23.1",
+ "derive_more",
  "ed25519-dalek",
  "hkdf 0.12.4",
+ "idna",
  "percent-encoding",
  "precis-core",
  "precis-profiles",
@@ -2169,35 +2203,47 @@ dependencies = [
  "serde_json",
  "serde_with",
  "sha2 0.10.9",
+ "subtle",
  "thiserror 2.0.21",
  "tls_codec 0.5.0",
+ "unicode-properties",
+ "unicode-security",
  "url",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
-name = "heimdall-server"
+name = "hermod-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "backon",
  "base64 0.23.1",
  "bytes",
- "chrono",
  "forwarded-header-value",
  "futures-util",
  "governor",
- "heimdall-build",
- "heimdall-e2ee",
- "heimdall-opaque",
- "heimdall-proto",
+ "headers",
+ "hermod-build",
+ "hermod-e2ee",
+ "hermod-opaque",
+ "hermod-proto",
  "hex",
+ "http",
+ "http-body-util",
+ "httpsig-hyper",
  "ipnet",
+ "jiff 1.1.1",
+ "moka",
  "parking_lot",
  "quinn",
  "rand 0.10.5",
  "rcgen",
  "reqwest",
  "rustls",
+ "rustls-platform-verifier",
  "scopeguard",
  "serde",
  "serde_json",
@@ -2221,14 +2267,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "heimdall-server-bin"
+name = "hermod-server-bin"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "heimdall-proto",
- "heimdall-server",
- "heimdall-web",
+ "hermod-proto",
+ "hermod-server",
+ "hermod-web",
  "jiff 1.1.1",
  "rpassword",
  "rustix",
@@ -2241,7 +2287,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "heimdall-web"
+name = "hermod-web"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -2251,9 +2297,9 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "futures-util",
- "heimdall-opaque",
- "heimdall-proto",
- "heimdall-server",
+ "hermod-opaque",
+ "hermod-proto",
+ "hermod-server",
  "hex",
  "maud",
  "oauth2",
@@ -2475,6 +2521,50 @@ name = "httpdate"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
+
+[[package]]
+name = "httpsig"
+version = "0.0.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "016c8e5c8112b30d3d344656854fd8b0fd9e78f1fae3cf7701b96cd9c9bb66dd"
+dependencies = [
+ "base64 0.23.1",
+ "ecdsa 0.17.1",
+ "ed25519-compact",
+ "hmac 0.13.0",
+ "indexmap 2.14.2",
+ "p256 0.14.0",
+ "p384 0.14.0",
+ "pkcs8 0.11.0",
+ "rand 0.10.5",
+ "rustc-hash",
+ "sec1 0.8.1",
+ "sfv",
+ "sha2 0.11.3",
+ "spki 0.8.1",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "httpsig-hyper"
+version = "0.0.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5362935f4569ec05a9192324e9e9bca17a2ea7400f6ef9bb99186f7cd6611f87"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "http",
+ "http-body",
+ "http-body-util",
+ "httpsig",
+ "indexmap 2.14.2",
+ "sfv",
+ "sha2 0.11.3",
+ "subtle",
+ "thiserror 2.0.21",
+ "tracing",
+]
 
 [[package]]
 name = "hybrid-array"
@@ -3433,6 +3523,23 @@ dependencies = [
  "ctutils",
  "hybrid-array",
  "num-traits",
+]
+
+[[package]]
+name = "moka"
+version = "0.12.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4293f18e7567a1caf3c584855554377025c65e0aa445344d04171f5ad63d19b9"
+dependencies = [
+ "crossbeam-channel",
+ "crossbeam-epoch",
+ "crossbeam-utils",
+ "equivalent",
+ "parking_lot",
+ "portable-atomic",
+ "smallvec",
+ "tagptr",
+ "uuid",
 ]
 
 [[package]]
@@ -5130,6 +5237,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sfv"
+version = "0.16.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ad2f82c45c83ee1bf0628f2d677a4fd6b08d755c25fad27a9f5600fb2e470b2"
+dependencies = [
+ "base64 0.23.1",
+ "indexmap 2.14.2",
+ "ref-cast",
+]
+
+[[package]]
 name = "sha1"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5636,6 +5754,12 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
+
+[[package]]
+name = "tagptr"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b2093cf4c8eb1e67749a6762251bc9cd836b6fc171623bd0a9d324d37af2417"
 
 [[package]]
 name = "tempfile"
@@ -6149,6 +6273,28 @@ name = "unicode-properties"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "993ad287eb20e8ba755312801cfe1413e0f25d604075863acaddca10b04c1833"
+
+[[package]]
+name = "unicode-script"
+version = "0.5.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa04c955db05429d464c74d495c1ee677e1866e783a4c3747f9c0cef7756cabf"
+
+[[package]]
+name = "unicode-security"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a23f3d0a5f302dbfdc8c5303c943c325e67cb478611bf1f44fb4c1520c64eb7"
+dependencies = [
+ "unicode-normalization",
+ "unicode-script",
+]
+
+[[package]]
+name = "unicode-xid"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
 
 [[package]]
 name = "universal-hash"

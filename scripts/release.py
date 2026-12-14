@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Copyright (C) 2026 Heimdall contributors
-"""Prepares a stable release of the Heimdall server on dev, as one commit, ready to bring main up to:
+# Copyright 2026 Jeremiah Ticket and the Hermod contributors
+"""Prepares a stable release of the Hermod server on dev, as one commit, ready to bring main up to:
 
     python scripts/release.py 0.1.0
     python scripts/release.py 0.1.0 --date 2026-12-20
@@ -15,7 +15,7 @@ release, start the next version's notes on dev:
 
 The version is set with `cargo set-version` (cargo-edit) when it's installed, or else with tomlkit
 (pip install tomlkit), which keeps Cargo.toml's comments and layout; Cargo.lock follows with
-`cargo update --workspace`. As Heimdall for Android's tools/release.py.
+`cargo update --workspace`. As Hermod for Android's tools/release.py.
 """
 import argparse
 import datetime
@@ -181,7 +181,7 @@ def release(version, date):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Prepare a stable release of the Heimdall server.")
+    parser = argparse.ArgumentParser(description="Prepare a stable release of the Hermod server.")
     parser.add_argument("version", nargs="?", help="the new version, such as 0.1.0")
     parser.add_argument("--next", action="store_true",
                         help="after a release, start the next version's notes on dev")

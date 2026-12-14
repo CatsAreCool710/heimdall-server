@@ -13,6 +13,13 @@ skip() {
 }
 
 if command -v gitleaks >/dev/null 2>&1; then
+    # gitleaks reads the history through git, and when git cannot read it
+    # (a worktree whose .git file names another system's path) it logs the
+    # error, checks nothing and still exits 0. So git must read it first.
+    if ! git log -1 --format=%H >/dev/null 2>&1; then
+        echo "lint-repo: git cannot read this checkout's history, so gitleaks cannot check it. Run this where git can, or set GIT_DIR and GIT_WORK_TREE." >&2
+        exit 1
+    fi
     gitleaks git . --no-banner --redact --log-level warn
 else
     skip gitleaks "the history for secrets"

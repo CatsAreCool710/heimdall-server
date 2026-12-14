@@ -1,18 +1,18 @@
-# Heimdall server
+# Hermod server
 
-The server for Heimdall, a privacy-first push-to-talk app: channels and
+The server for Hermod, a privacy-first push-to-talk app: channels and
 contacts, live voice with talk tones, end-to-end encrypted, on a server
 you host yourself that cannot hear what is said.
 
 ## Very experimental
 
-Heimdall is very experimental. It has not been released, its encryption
+Hermod is very experimental. It has not been released, its encryption
 and login code have not had an independent security audit, and its
 protocol, database and saved files still change in ways that break what
 came before: an update can mean setting passwords again, linking devices
 again and losing local history. Do not rely on it yet to keep anything
 private or to reach anyone when it matters. It is written with AI help;
-see [How Heimdall is made](#how-heimdall-is-made).
+see [How Hermod is made](#how-hermod-is-made).
 
 ## What the server does
 
@@ -26,16 +26,16 @@ logging in, accounts and running the server, and OAuth for other apps.
 
 ## Layout
 
-- `crates/heimdall-server`: the server itself, as a library: the relay,
+- `crates/hermod-server`: the server itself, as a library: the relay,
   accounts, the database and the discovery document.
-- `crates/heimdall-web`: the optional web pages and OAuth for apps.
-- `crates/heimdall-opaque-wasm`: the OPAQUE password code compiled to
+- `crates/hermod-web`: the optional web pages and OAuth for apps.
+- `crates/hermod-opaque-wasm`: the OPAQUE password code compiled to
   WebAssembly for the web pages. Its built files are kept in
-  `crates/heimdall-web/assets`.
-- `crates/heimdall-server-bin`: the `heimdall-server` program, with the
+  `crates/hermod-web/assets`.
+- `crates/hermod-server-bin`: the `hermod-server` program, with the
   web pages unless it is built without them.
 - `protocol/`: the wire protocol and encryption shared with the apps, a
-  git submodule (the heimdall-protocol repository).
+  git submodule (the hermod-protocol repository).
 - `packaging/`: the Arch package, the systemd unit, user and folders, a
   sample nginx site and a certbot deploy hook.
 - `scripts/install.sh`: builds and installs the server as a service on any
@@ -51,12 +51,12 @@ cd packaging/arch
 makepkg -si
 ```
 
-Set your domain in `/etc/heimdall/heimdall.toml`, then:
+Set your domain in `/etc/hermod/hermod.toml`, then:
 
 ```sh
-heimdall-server config check
-sudo -u heimdall heimdall-server user add yourname --owner
-sudo systemctl enable --now heimdall
+hermod-server config check
+sudo -u hermod hermod-server user add yourname --owner
+sudo systemctl enable --now hermod
 ```
 
 Then put nginx in front for TLS, and open UDP port 7373 for QUIC. Other
@@ -64,6 +64,8 @@ systemd Linux, building by hand, and each of these steps are in
 [Installing the server](docs/install.md).
 
 ## Tests
+
+The server builds with Rust 1.95 or later.
 
 ```sh
 cargo test --workspace
@@ -89,9 +91,9 @@ How the encryption works and what the server can see are in the protocol
 repository: [encryption](protocol/docs/encryption.md),
 [privacy](protocol/docs/privacy.md) and [logging in](protocol/docs/login.md).
 
-## How Heimdall is made
+## How Hermod is made
 
-Much of Heimdall's code and documentation is written with AI coding
+Much of Hermod's code and documentation is written with AI coding
 tools, directed by its maintainer, a programmer who uses a screen reader
 every day. The maintainer reviews the AI's changes before they go in, and
 changes are formatted, linted and tested on Windows and Linux before they
@@ -125,11 +127,11 @@ any kind.
 
 The documentation, in `docs/`, is under the Creative Commons Attribution
 4.0 International license ([docs/LICENSE](docs/LICENSE)): anyone may share and adapt it,
-crediting Jeremiah Ticket and the Heimdall contributors. Code examples in
+crediting Jeremiah Ticket and the Hermod contributors. Code examples in
 it, such as configuration and commands, may also be used under the
 server's license.
 
-Copyright 2026 Jeremiah Ticket and the Heimdall contributors.
+Copyright 2026 Jeremiah Ticket and the Hermod contributors.
 
 ## Contributing
 

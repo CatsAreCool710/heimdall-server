@@ -1,6 +1,6 @@
 # TLS and the reverse proxy
 
-The apps reach a Heimdall server in two ways, and each gets its TLS
+The apps reach a Hermod server in two ways, and each gets its TLS
 differently:
 
 - **QUIC** over UDP, which the apps try first. A lost piece of audio is
@@ -18,15 +18,15 @@ never open `[server] bind` to the network: put nginx in front.
 ## How the apps find the server
 
 People type only their address, such as `kim@example.org`. The apps fetch
-`https://example.org/.well-known/heimdall`, the discovery document, which
+`https://example.org/.well-known/hermod`, the discovery document, which
 says where to connect. Its fields:
 
 - `domain`: the people's domain.
-- `websocket`: the WebSocket URL, such as `wss://heimdall.example.org/ws`.
+- `websocket`: the WebSocket URL, such as `wss://hermod.example.org/ws`.
 - `protocol`: the protocol version. The apps refuse a server whose version
   is not theirs.
 - `server`: the server program's name and version.
-- `name`: the server's name, as its owners set it in the apps, or null.
+- `name`: the server's name, as its Owners set it in the apps, or null.
 - `signups`: who can sign up: `closed`, `approval` or `open`.
 - `push_key`: the server's VAPID public key, when push is on, or null.
 - `web`: where the web pages are, or null when they are off.
@@ -35,8 +35,12 @@ says where to connect. Its fields:
 - `quic`: `port`, `host` (when not the WebSocket's host) and `cert_sha256`
   (when the server made its own certificate), or null when QUIC is off.
 - `oauth`: the OAuth metadata address, or null when the web pages are off.
+- `federation`: null when federation is off. Otherwise where other
+  servers reach this one (`endpoint`), its signing keys (`keys`, each
+  with `id`, `key` and `expires`), keys it revoked (`revoked`), `contact`
+  and the largest message it takes (`max_frame`).
 
-The server serves this document itself at `/.well-known/heimdall`. When
+The server serves this document itself at `/.well-known/hermod`. When
 the server runs on another host than the domain, the domain must pass that
 one address on to it (see [the people's domain](#the-peoples-domain)), and
 `[server] websocket_url` must say where the WebSocket is.
@@ -49,14 +53,14 @@ Serve it over HTTPS.
 
 `packaging/nginx.conf` is a complete site for the server on its own host.
 The Arch package installs it as
-`/usr/share/doc/heimdall-server/nginx.conf`. Its example has people
-addressed as `kim@example.org`, the server on `heimdall.example.org`,
-Heimdall on `127.0.0.1:7373`, and in `heimdall.toml`:
+`/usr/share/doc/hermod-server/nginx.conf`. Its example has people
+addressed as `kim@example.org`, the server on `hermod.example.org`,
+Hermod on `127.0.0.1:7373`, and in `hermod.toml`:
 
 ```toml
 [server]
 domain = "example.org"
-websocket_url = "wss://heimdall.example.org/ws"
+websocket_url = "wss://hermod.example.org/ws"
 ```
 
 What the sample site does:
@@ -64,8 +68,8 @@ What the sample site does:
 - Listens on port 443 with your Let's Encrypt certificate, over TCP and,
   for HTTP/3, over UDP. HTTP/3 serves plain requests; WebSockets use
   HTTP/1.1 over TCP.
-- Passes `/ws` to Heimdall as a WebSocket, unbuffered, with read and send
-  timeouts of an hour. Heimdall pings every 25 seconds, so idle
+- Passes `/ws` to Hermod as a WebSocket, unbuffered, with read and send
+  timeouts of an hour. Hermod pings every 25 seconds, so idle
   connections stay up. It keeps no access log for `/ws`, which would hold
   everyone's IP address.
 - Passes the discovery document, with `Access-Control-Allow-Origin: *`.
@@ -73,10 +77,10 @@ What the sample site does:
   make an account or hand out a token (`/login`, `/signup`,
   `/account/password` and `/oauth/token`) a stricter rate limit.
 - Sets `Strict-Transport-Security` on every answer, and drops the copy
-  Heimdall sends with its pages (`proxy_hide_header`), so browsers see
-  one. Heimdall sets the pages' other security headers itself. Do not add
+  Hermod sends with its pages (`proxy_hide_header`), so browsers see
+  one. Hermod sets the pages' other security headers itself. Do not add
   them again in nginx, or browsers see two policies.
-- Sends `X-Real-IP` with the client's address. Heimdall believes that
+- Sends `X-Real-IP` with the client's address. Hermod believes that
   header only from the peers in `[server] trusted_proxies`, and uses it
   for rate limits and logs. The file `config init` writes names
   `127.0.0.1` and `::1`, that is nginx on the same machine. Behind another
@@ -95,9 +99,73 @@ the certificate lines to this site.
 
 If the web pages have their own address (`[web] bind`), point the page
 locations at an upstream for it, as the comment near the top of the sample
-shows. `/ws` and `/.well-known/heimdall` stay on the main address. If the
+shows. `/ws` and `/.well-known/hermod` stay on the main address. If the
 web pages are off, the page locations can go; the server answers them
 with "not found" anyway.
+
+### The server-to-server address
+
+With [federation](operating.md#federation) on, other servers send
+requests to `/s2s/1/` on the host in `[federation] endpoint`. The sample
+site passes `/s2s/` to Hermod:
+
+```nginx
+location /s2s/ {
+    client_max_body_size 2m;
+    proxy_pass http://hermod;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    access_log off;
+}
+```
+
+- A request is at most 1 MiB, so the location raises the sample's 16k
+  body limit.
+- It has no nginx rate limit. Hermod limits each server by its domain,
+  after it has checked the signature; a limit by address in nginx would
+  also count against a server that is behaving.
+- Do not add or change headers on these requests, and do not rewrite the
+  path. Every request is signed over its method, host, path and body.
+- Leave the location out when federation is off. The server answers
+  `/s2s/` with "not found" anyway.
+
+Conversations that people on two servers share go over a WebSocket
+between the servers, at `/s2s/1/ws`. Their voice does not: see
+[the voice link between servers](#the-voice-link-between-servers). The
+WebSocket needs a
+location of its own, before the one above, because a WebSocket needs
+the `Upgrade` and `Connection` headers that the other requests must not
+have:
+
+```nginx
+location = /s2s/1/ws {
+    proxy_pass http://hermod;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_read_timeout 120s;
+    proxy_send_timeout 120s;
+    access_log off;
+}
+```
+
+- Each server pings the other every 20 seconds, so 120 seconds is
+  enough for both timeouts. With nginx's own 60 seconds the link also
+  holds.
+- Without this location the link's request reaches Hermod without its
+  `Upgrade` header and is refused. People then get "SERVER cannot be
+  reached" for every conversation on another server, while lookups and
+  contact requests still work.
+- The upgrade request is signed like every other request. Do not add an
+  nginx rate limit here either.
+
+With federation on, the discovery document carries `Cache-Control:
+max-age=3600`. Other servers keep it for that long. Do not let nginx or
+a CDN keep it longer.
 
 ### The people's domain
 
@@ -105,7 +173,7 @@ When `example.org` already has a website on the same machine, add this one
 location to its server block:
 
 ```nginx
-location = /.well-known/heimdall {
+location = /.well-known/hermod {
     proxy_pass http://127.0.0.1:7373;
     proxy_set_header Host $host;
     add_header Access-Control-Allow-Origin "*";
@@ -116,15 +184,29 @@ If `example.org` is on another machine, serve the document there as a
 file instead. Copy what your server answers, on the server's machine:
 
 ```sh
-curl -H 'Host: heimdall.example.org' http://127.0.0.1:7373/.well-known/heimdall
+curl -H 'Host: hermod.example.org' http://127.0.0.1:7373/.well-known/hermod
 ```
 
-Serve that text at `/.well-known/heimdall` with `default_type
+Serve that text at `/.well-known/hermod` with `default_type
 application/json` and `Access-Control-Allow-Origin "*"`. A copy must be
 updated by hand whenever the server's answer changes: a new protocol
 version, the QUIC settings, the server's own certificate, the server's
 name or who can sign up. The proxied document never needs this, so use it
 where you can.
+
+A server with federation on cannot use a copy. Its document lists its
+signing keys, which change, and other servers refuse requests signed
+with a key the document does not list. Pass the address on to the server
+instead:
+
+```nginx
+location = /.well-known/hermod {
+    proxy_pass https://hermod.example.org;
+    proxy_set_header Host hermod.example.org;
+    proxy_ssl_server_name on;
+    add_header Access-Control-Allow-Origin "*";
+}
+```
 
 ## QUIC and its certificate
 
@@ -145,8 +227,8 @@ The server needs a certificate for QUIC, and has two ways to get one.
 
 Set `[quic] cert` and `key`, and the apps check the certificate as a
 browser does. Let's Encrypt keeps private keys readable by root only, and
-the server runs as `heimdall`, so `packaging/certbot-deploy-hook.sh`
-copies each renewal to `/etc/heimdall/tls`, where the server's group can
+the server runs as `hermod`, so `packaging/certbot-deploy-hook.sh`
+copies each renewal to `/etc/hermod/tls`, where the server's group can
 read it. The server checks the files every ten minutes and loads renewed
 ones by itself, with no restart, logging "loaded the renewed QUIC
 certificate".
@@ -155,25 +237,25 @@ Install the hook as root, and run it once by hand with the name certbot
 knows your certificate by (`certbot certificates` lists them):
 
 ```sh
-sudo install -m755 packaging/certbot-deploy-hook.sh /etc/letsencrypt/renewal-hooks/deploy/heimdall
-sudo HEIMDALL_CERT_NAME=heimdall.example.org /etc/letsencrypt/renewal-hooks/deploy/heimdall
+sudo install -m755 packaging/certbot-deploy-hook.sh /etc/letsencrypt/renewal-hooks/deploy/hermod
+sudo HERMOD_CERT_NAME=hermod.example.org /etc/letsencrypt/renewal-hooks/deploy/hermod
 ```
 
-The first run keeps the name in `/etc/heimdall/tls/cert-name` and copies
+The first run keeps the name in `/etc/hermod/tls/cert-name` and copies
 the current files. certbot then runs the hook after every renewal of any
 certificate on the machine; the kept name says which renewal is
-Heimdall's, and the others are left alone. The hook writes under temporary
+Hermod's, and the others are left alone. The hook writes under temporary
 names and then renames, so the server never reads a half-written pair.
 
-Then, in `/etc/heimdall/heimdall.toml`:
+Then, in `/etc/hermod/hermod.toml`:
 
 ```toml
 [quic]
-cert = "/etc/heimdall/tls/fullchain.pem"
-key = "/etc/heimdall/tls/privkey.pem"
+cert = "/etc/hermod/tls/fullchain.pem"
+key = "/etc/hermod/tls/privkey.pem"
 ```
 
-and restart the server once: `sudo systemctl restart heimdall`.
+and restart the server once: `sudo systemctl restart hermod`.
 
 ### The server's own certificate
 
@@ -186,12 +268,49 @@ but the certificate lives only in the database: restoring another
 database's backup, or starting a new one, gives a new certificate, and a
 copied discovery document must then be updated.
 
+### The voice link between servers
+
+With [federation](operating.md#federation) on, voice between two servers
+goes over QUIC and nothing else. The server that does not host a
+conversation opens a QUIC connection to the UDP port of the server that
+does, the same port the apps use. It carries the audio of every
+conversation the two share, each frame in a packet of its own.
+
+- It does not go through nginx, and needs no nginx location. The ticket
+  that opens it is a request under `/s2s/`, which the location above
+  already passes.
+- Let other servers reach the UDP port in `[quic] bind`, 7373 to start
+  with, and let your server send UDP to the ports other servers use.
+- It uses the same certificate as the apps' QUIC. With `[quic] cert` and
+  `key` set, the other server checks the certificate as for any HTTPS
+  site, for the host in `[quic] host`, or else the host in `[federation]
+  endpoint`. With the server's own certificate, the other server takes
+  exactly the certificate whose SHA-256 the discovery document gives, in
+  `federation.quic.cert_sha256`.
+- The discovery document's `federation.quic` says where the port is:
+  `port`, `host` and `cert_sha256`. It is missing when QUIC is off.
+- With `[quic] enabled = false`, or when UDP does not get through
+  between two servers, nobody talks across them. Messages, status and
+  stored voice messages still cross, over the WebSocket. Someone who
+  presses the push-to-talk key is told "Can't talk: the voice link to
+  SERVER is not open."
+- The log says "opened a voice link to another server" and "another
+  server opened its voice link", each with the server's domain, when it
+  works. When it does not, it says "could not open a voice link to
+  another server" with the reason, or "opening a voice link to another
+  server took too long". Your server tries again after 1 second, then 2,
+  up to once a minute, for as long as the WebSocket to that server is
+  open. Each wait is that long plus a random part of up to as long
+  again.
+
 ### When QUIC is not used
 
 With `[quic] enabled = false`, or if QUIC cannot start (the port is taken,
 or the certificate files cannot be read), the discovery document has no
 `quic`, the log says why, and the apps use the WebSocket. The apps also
-use the WebSocket by themselves when UDP does not get through.
+use the WebSocket by themselves when UDP does not get through. Voice
+between servers has no such fallback: see
+[the voice link between servers](#the-voice-link-between-servers).
 
 ### Limits on new QUIC connections
 

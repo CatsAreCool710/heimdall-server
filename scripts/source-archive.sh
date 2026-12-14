@@ -8,7 +8,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-name=$(basename "$(git rev-parse --show-toplevel)")
+name=hermod-server
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 prefix=$name-$version
 stamp=$(git log -1 --format=%cI HEAD)
@@ -22,7 +22,7 @@ if [ -f .gitmodules ]; then
         git -C "$path" archive --format=tar --prefix="$prefix/$path/" HEAD | tar -x -C "$stage"
     done
 fi
-# What a build from it is named, as git would have said (heimdall-build).
+# What a build from it is named, as git would have said (hermod-build).
 {
     echo "commit=$(git rev-parse HEAD)"
     echo "date=$(git log -1 --format=%cs HEAD)"

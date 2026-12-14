@@ -1,6 +1,6 @@
 # Accounts and staff
 
-Admins decide who gets an account on the server, and moderators handle
+Admins decide who gets an account on the server, and Moderators handle
 reports and channels. No command, page or menu lets the server's staff,
 or anyone else, see someone's contacts or channels, join their
 conversations or listen in: the server does not have that to show. See
@@ -10,10 +10,10 @@ conversations or listen in: the server does not have that to show. See
 
 Every command on this page works whether the server is running or not.
 Run them as the server's own user (see
-[the heimdall user](install.md#the-heimdall-user-and-where-files-go)):
+[the hermod user](install.md#the-hermod-user-and-where-files-go)):
 
 ```sh
-sudo -u heimdall heimdall-server user list
+sudo -u hermod hermod-server user list
 ```
 
 A running server checks its open connections against the database every
@@ -21,21 +21,40 @@ A running server checks its open connections against the database every
 the command line ends that account's open connections within 30 seconds,
 and a server role given or taken reaches its open apps within that time.
 Those connections are told "You were logged out: the account was disabled
-or deleted, its password was changed, or an admin logged you out. Log in
+or deleted, its password was changed, or an Admin logged you out. Log in
 again."
 
 ## Names and passwords
 
 - An account name is 1 to 32 characters: letters and digits of any
-  script and the usual punctuation, with no spaces and no `@`. A name is
-  kept as typed and compared without regard to case, so `Kim` and `kim`
-  are one account. A person's address is their name, `@`, and the
-  server's domain: `kim@example.org`. The name Echo is kept for the apps'
-  test contact.
+  script and the usual punctuation, with no spaces and no `@`. A name
+  does not start with `-`, which would read as an option to
+  `hermod-server`. A name is kept as typed and compared without regard
+  to case, so `Kim` and `kim` are one account. A person's address is
+  their name, `@`, and the server's domain: `kim@example.org`. The name
+  Echo is kept for the apps' test contact, and so is a name that reads
+  as Echo, such as `Ech0`.
+- Some names are reserved, for accounts and channels alike, so that
+  nobody seems to speak for the server or its staff: `admin`,
+  `administrator`, `owner`, `moderator`, `mod`, `support`, `staff`,
+  `system`, `root`, `hermod` and `server`. They are reserved
+  in any letter case, as names are compared, and in what looks like
+  them, such as `R00T`. A person who asks for one is told: "The name
+  Admin is reserved. Choose another name." A channel name that starts
+  with `-` is refused too.
+- A new account gets no name that looks like the name of an account on
+  this server: `Kirn` beside `Kim`, a Cyrillic letter for a Latin one,
+  a capital I for a small l. The apps and the sign-up page say: "That
+  name looks too much like the name of an account that already exists.
+  Choose another name." They do not say which account, so that nobody
+  learns an account's name by signing up. `hermod-server user add`
+  says which: "That name looks too much like Kim, which already
+  exists." The names are compared by their skeletons, as Unicode
+  Technical Standard #39 defines them.
 - A password is 8 to 256 characters.
 - Passwords are checked with OPAQUE (RFC 9807), so the server never sees
   them. It keeps only a record that it cannot guess passwords from. The
-  apps, the web pages and `heimdall-server user add` and `user passwd` turn
+  apps, the web pages and `hermod-server user add` and `user passwd` turn
   the password into that record themselves. How it works is in
   [logging in](../protocol/docs/login.md).
 - The server has one OPAQUE key, made the first time it starts or an
@@ -48,16 +67,16 @@ Who can sign up is one of three modes. It is **Closed** to start with.
 
 | Mode | Command | Who gets an account |
 |------|---------|---------------------|
-| Closed | `heimdall-server signups close` | Only those an admin creates with `user add`, and those with a server invite. |
-| By approval | `heimdall-server signups require-approval` | Anyone can ask, on the sign-up page or in the apps, with a note to the admins. The account works once an admin approves it. |
-| Open | `heimdall-server signups open` | Anyone can sign up and use the account at once. |
+| Closed | `hermod-server signups close` | Only those an Admin creates with `user add`, and those with a server invite. |
+| By approval | `hermod-server signups require-approval` | Anyone can ask, on the sign-up page or in the apps, with a note to the Admins. The account works once an Admin approves it. |
+| Open | `hermod-server signups open` | Anyone can sign up and use the account at once. |
 
 Each command answers with the new mode, such as "Sign-ups: closed: only
-admins create accounts, or people with an invite."
+Admins create accounts, or people with an invite."
 
 Owners can also change the mode in the apps' **Server settings**, and in
 **Who can sign up** on the `/admin` web page. Admins see the mode there,
-with "Only server owners can change this."
+with "Only server Owners can change this."
 
 Signing up works in the apps too, over the same connection they log in
 on, with the same rules as the web page: the name rules and the limit on
@@ -66,12 +85,12 @@ check the password's length, since the server never sees it.
 
 ### Requests waiting for approval
 
-Admins and owners who are online hear about each request at once.
+Admins and Owners who are online hear about each request at once.
 
 ```sh
-heimdall-server signups list
-heimdall-server signups approve NAME
-heimdall-server signups reject NAME
+hermod-server signups list
+hermod-server signups approve NAME
+hermod-server signups reject NAME
 ```
 
 `signups list` shows the mode, then each waiting name, as "Kim is
@@ -85,10 +104,10 @@ An invite lets someone sign up even when sign-ups are closed or need
 approval, and their account works at once.
 
 ```sh
-heimdall-server invite create
-heimdall-server invite create --uses 5 --days 30
-heimdall-server invite list
-heimdall-server invite revoke ID
+hermod-server invite create
+hermod-server invite create --uses 5 --days 30
+hermod-server invite list
+hermod-server invite revoke ID
 ```
 
 - `invite create` creates an invite and shows its code and link this
@@ -96,13 +115,13 @@ heimdall-server invite revoke ID
   of the code, with how many people it still lets in and when it ends.
   `--uses` is how many people it lets in, 1 to start with, at most 1,000.
   `--days` is how long it lasts, from 1 to 365; without it, the invite
-  lasts as `[invites] days` says, 7 to start with, or as an owner set it.
+  lasts as `[invites] days` says, 7 to start with, or as an Owner set it.
 - `invite list` shows the unused invites, each with its number, the uses
   left and used, when it ends and who created it ("the command line" for
   these), or "No unused invites."
 - `invite revoke ID` revokes one, by the number `invite list` shows.
 
-The link looks like `heimdall://invite?domain=example.org&code=CODE`, with
+The link looks like `hermod://invite?domain=example.org&code=CODE`, with
 `&server=` and the WebSocket address added when `[server] websocket_url`
 is set. Pass on the link, or the code with the server's address. An
 invite works like a password until it is used up, so send it privately.
@@ -115,16 +134,16 @@ at most `[invites] per_member` unused at once, 5 to start with. See
 
 ## Bots
 
-A program built on Heimdall, such as a bridge to another service or a
+A program built on Hermod, such as a bridge to another service or a
 voice assistant, can ask for the bot label, saying what it does and who
-runs it. The label shows only once an admin approves it; people then see
-that the account is a program, not a person. Admins and owners who are
+runs it. The label shows only once an Admin approves it; people then see
+that the account is a program, not a person. Admins and Owners who are
 online hear about each request at once.
 
 ```sh
-heimdall-server bots list
-heimdall-server bots approve NAME
-heimdall-server bots reject NAME
+hermod-server bots list
+hermod-server bots approve NAME
+hermod-server bots reject NAME
 ```
 
 - `bots list` shows the accounts with the bot label, then each request as
@@ -144,32 +163,42 @@ The server's staff each have one of three roles: **Owner**, **Admin** and
 **Moderator**. Each role can do everything the roles below it can. Staff
 act from the apps: **Server staff** in the Android app, the **Admin** menu
 in the desktop app, and the `server` commands in the terminal apps. Admins
-and owners also have the `/admin` web page, and whoever runs the server
+and Owners also have the `/admin` web page, and whoever runs the server
 has the commands here.
 
 Moderators keep order:
 
-- Read the reports people send, and dismiss each one when it is dealt
-  with; see [reports](#reports).
+- Read the reports people send, say what came of each, and delete one;
+  see [reports](#reports).
 - List the server's channels: each public one's name, when it was
-  created, its owners, how many accounts opened it in the last 30 days,
+  created, its Owners, how many accounts opened it in the last 30 days,
   how many connections are in it now (not counting invisible ones), and
   who is blocked from it. Never what is said in it.
 - **Delete channel**: its conversation, history, rules and members are
   deleted for everyone, and those in it are told. A public channel's name
   can be used again afterward, unless it is blocked.
 - Block an account from a channel: its connections there are removed at
-  once, and it cannot open the channel again until a moderator lets it
+  once, and it cannot open the channel again until a Moderator lets it
   back in. The channel's own members still hold it in their encrypted
   group until one of the channel's staff bans it.
+- Warn an account, and keep an account out of public channels or let it
+  back in; see
+  [warnings, suspensions and public channels](#warnings-suspensions-and-public-channels).
 
 Admins also look after accounts:
 
 - Approve or reject sign-up requests.
 - Approve or reject bot requests, and remove bot labels.
 - Disable and enable accounts. Disabling logs the account out everywhere
-  at once. Nobody can disable their own account this way, and an owner
-  can be disabled only with `heimdall-server user disable`.
+  at once. Nobody can disable or enable their own account this way, or
+  the account of someone at their own role or above, and an Owner can be
+  disabled or enabled only with `hermod-server user disable` and
+  `hermod-server user enable`.
+- Suspend an account for a time, and end a suspension early.
+- Give one account its own number of invite-only channels it may have
+  created and still have, in place of the server's number.
+- Give one channel its own number of members it may have, in place of
+  the server's number for its kind, on the `/admin` web page.
 - Block public channel names, so nobody can create a channel with that
   name, however it is written. A channel that has the name already stays
   until it is deleted.
@@ -181,25 +210,26 @@ Owners also run the server itself:
 
 - Change the server's settings from the apps, in **Server settings**: its
   name, who can sign up, the talk time limit for the whole server (at
-  most ten minutes), the history kept per conversation, the invite rules,
+  most ten minutes), the highest voice quality, the history kept per
+  conversation, the invite rules,
   how long announcements are kept, and the channel rules. Each starts as
   the config file has it; see
-  [what owners change from the apps](configuration.md#what-owners-change-from-the-apps).
-- Make accounts moderators or admins from the apps, or take their role
-  away. Owners are made only with `heimdall-server`, and an owner's role
-  cannot be changed from the apps: take away their owner role here first.
+  [what Owners change from the apps](configuration.md#what-owners-change-from-the-apps).
+- Make accounts Moderators or Admins from the apps, or take their role
+  away. Owners are made only with `hermod-server`, and an Owner's role
+  cannot be changed from the apps: take away their Owner role here first.
 - Schedule a restart, or cancel it; see
   [restarting with a warning](operating.md#restarting-with-a-warning).
 
 Deleting accounts, setting passwords, turning off two-step verification
-and logging people out are done only with `heimdall-server`. A role given
+and logging people out are done only with `hermod-server`. A role given
 or taken from the apps reaches the person's open apps at once; one given or
 taken here, within 30 seconds. Each request is checked against the
 account's role at that moment. Someone without the role is told, for
-example, "Only server owners can do that."
+example, "Only server Owners can do that."
 
-Staff hear what their role can act on: moderators and up hear of each new
-report, admins and owners of sign-up and bot requests.
+Staff hear what their role can act on: Moderators and up hear of each new
+report, Admins and Owners of sign-up and bot requests.
 
 ### Channel staff
 
@@ -208,62 +238,661 @@ tools above. A channel's staff are on its signed staff list, each as its
 **Owner**, **Admin** or **Moderator**, and sign what they do with their
 own keys; see [channel moderation](../protocol/docs/encryption.md#channel-moderation).
 
-- A channel's moderators kick someone from the conversation, delete a
+- A channel's Moderators kick someone from the conversation, delete a
   text or voice message for everyone, nudge the whole channel, and
-  interrupt someone who is talking.
-- Its admins also ban people, change the channel's settings (its talk time
+  interrupt someone who is talking. A kick from a public channel puts
+  the person out for the moment. A kick from an invite-only channel
+  ends their membership: they need a new invite link to come back.
+- Its Admins also ban people, change the channel's settings (its talk time
   limit, history, voice quality and welcome message) and choose its
-  moderators.
-- Its owners also choose its admins and owners, make it invite-only or
+  Moderators. In an invite-only channel they can kick someone and
+  change the channel's key at once (**Kick and change key...** in the
+  apps), so that keeping that person out does not rest on the server
+  that hosts the channel.
+- Its Owners also choose its Admins and Owners, make it invite-only or
   public, which gives it a new key, and **Delete channel** for everyone.
 
-Nobody acts on someone with a higher role: the server refuses a kick, or
-an interruption, of someone higher on the staff list than the one who
-signed it, and rules that ban someone higher than their signer do not
-count. Every staff list keeps at least one owner.
+Nobody on a channel's staff kicks or bans someone with the same role or
+a higher one, only someone with a lower role or none. An Admin cannot
+kick or ban another Admin or an Owner, and an Owner cannot kick or ban
+another Owner. The server refuses such a kick with "You cannot kick
+someone with the same or a higher role in this channel." It refuses
+rules that newly keep such a person out, by a ban of the person, a ban
+of their server or a list of servers, with "You cannot ban someone with
+the same or a higher role in this channel." This holds for staff on
+other servers too, when federation is on. Someone who was banned before
+they joined the staff, or before they reached that role, stays banned
+until someone lifts the ban. An Owner who wants another Owner out first
+takes them off the staff list or gives them a lower role, which only an
+Owner can do.
+
+The server also refuses an interruption of someone higher on the staff
+list than the one who signed it. Every staff list keeps at least one
+Owner.
 
 ### Reports
 
-Anyone with an account can report someone to the server's moderators from
-the apps: whom it is about (their full address), where it happened, what
-they say happened, and if they like, a copy of what was said. The copy is
-plain text the reporter typed or copied, never the signed message, so a
-report proves nothing outside the server. One account may send ten
-reports an hour.
+Anyone with an account can report a person or a channel to the server's
+staff from the apps. The apps call all of the staff Admins: they are its
+Owners, Admins and Moderators, and each of them can read a report. A
+report holds:
 
-Reports are kept in the database until a moderator dismisses them, at
-most the newest 1,000. The server never logs what a report says, who sent
-it or whom it is about.
+- Whom or what it is about: a person's full address, a public channel
+  as `#Name@domain`, or an invite-only channel, which the server knows
+  only by its room id.
+- What happened, one of: Spam, Harassment or threats, Hate, Sexual
+  content, Pretending to be someone else, Illegal, Something else.
+- A note in the reporter's own words, at most 1,000 characters. It can
+  be left out.
+- The items the reporter chose to include, at most 50: text messages as
+  plain text, voice messages as plain Ogg Opus recordings that the
+  reporter's device made from what it played, and a channel's welcome
+  message. Each item says who said it and when, as the reporter's
+  device read it.
+- The conversation it happened in, if any.
+
+A report is a claim. It never holds a signed message, a signature or a
+key, so nothing in it can be checked against anyone's keys, and it
+proves nothing outside your server. The Admins see the items the
+reporter chose and nothing else of the conversation. The server cannot
+read the conversation, so it cannot check the items against it.
+
+The reported person is not told about a report.
+
+#### Limits
+
+- One account may send 5 reports an hour and 20 a day:
+  [`per_hour` and `per_day`](configuration.md#reports).
+- An account that was made in the last day may send 1 report a day.
+- A report is at most 1,000,000 bytes, recordings included:
+  [`max_bytes`](configuration.md#reports). The recordings in one report
+  are at most 700 KiB together.
+- The server keeps at most 1,000 reports with what they hold. Past
+  that, it deletes the oldest that are resolved or withdrawn, then the
+  oldest open ones that other servers passed on, and only then the
+  oldest open ones your own people made.
+- It keeps at most 100 reports that one other server passed on. Past
+  that, the oldest from that server is deleted, so no server can push
+  out what others reported.
+
+Someone who is over a limit is told "You have sent many reports
+recently. Try again later."
+
+#### A second report about the same person
+
+When someone reports the same person or channel again within a day,
+the server adds the new report to the first one. The staff then have
+one report to read, not several.
+
+- The first report must still be open, be from the same account, name
+  the same conversation, and give the same answers about passing it on
+  to another server. A report that was passed on already takes nothing
+  more.
+- The new items go after the ones the report has. An item it has
+  already is not added twice. The new note goes on a new line under
+  the first note.
+- The report keeps its first category and its first date. A day counts
+  from that date.
+- If the items, the note or the recordings would no longer fit in one
+  report, the new report is kept by itself.
+- The second report still counts toward what the account may send.
+- The reporter's app says "Added to your earlier report about Kim." The
+  reporter has one report to take back, the first.
+
+#### Reading reports
+
+The staff read the open reports in the apps, without the recordings:
+the apps show how large each recording is. An operator reads them from
+the command line, and saves the recordings there. The commands work
+whether or not the server is running.
+
+When the web pages are on, the `/admin/reports` web page shows the
+same list and the same reports, and has forms for the same actions. It
+is for Owners, Admins and Moderators, who can also download each
+recording there. See [the pages](web-pages-and-oauth.md#the-pages).
+
+- `hermod-server report list` shows the open reports. For each person
+  or channel there is one line that sums up the reports about them,
+  then one line for each report:
+
+  ```
+  2 open reports. What a report holds is what its reporter copied out. It is not proof of what was said.
+  sam@example.org: 2 open reports from 2 reporters since 10 December 2026. Harassment or threats (1), Spam (1).
+  Report 019b0f5e-7c3a-7abc-8def-0123456789ab, 2026-12-10 20:55 UTC: from kim@example.org, Harassment or threats, in Lobby, 3 items, 1 recording, with a note.
+  Report 019b0f61-22d0-7f01-9c2e-5a1b3c4d5e6f, 2026-12-11 09:12 UTC: from ana@example.org, Spam, 1 item.
+  ```
+
+  With none it says "No reports are open."
+- `report list --all` also shows the reports that were resolved or
+  withdrawn, for as long as the server remembers them. Such a line ends
+  with "It is resolved, acted on.", "It is resolved, no action.", "It
+  is resolved, found false." or "It is withdrawn by its reporter.", and
+  with "What it held is deleted." once that is so.
+- `report list --about NAME` shows only the reports about one person or
+  channel. `NAME` is a name on your server or a full address.
+- `hermod-server report show ID` prints one report in full: where it
+  stands, who made it, whom or what it is about, what happened, where,
+  when, every item, and the note. Then it says what came of the
+  reporter's earlier reports, for example "kim@example.org has sent 6
+  reports: 3 led to action, 2 to none, none found false, none
+  withdrawn, 1 open.", when the reporter's account was made, when the
+  reported account was made if it is on your server, and what the staff
+  did before about the same person or channel. `ID` is the report's id
+  or the start of it, when no other report's id starts the same.
+- `report show ID --save-audio DIR` also writes each recording into the
+  folder `DIR` as `report-ID-item-N.ogg`, and says "Saved item N to
+  PATH." for each. Play the files with any audio player. The server
+  plays nothing itself.
+
+A deleted account's report says "a deleted account" in place of the
+reporter.
+
+#### Reports about the staff
+
+A report names its reporter, so a member of the staff is never shown a
+report about their own account. It is not in the list in their apps or
+on their `/admin/reports` page, and the report's own page and its
+recordings are answered "No such report" for them. They are not sent
+"A new report is waiting." when it is made, and their own account page
+leaves out what the staff did with it. The command line shows every
+report.
+
+- Nobody resolves, deletes or passes on a report about their own
+  account. The apps say "That report is about your own account. Someone
+  else on the staff handles it."
+- A report about one of the staff is for the staff above them: an Admin
+  or Owner handles a report about a Moderator, and an Owner handles one
+  about an Admin. Staff at the same level or below see the report and
+  are refused with "Sam is one of the server's staff at your level or
+  above. Ask an Owner."
+- A report about an Owner is for the other Owners. On a server with one
+  Owner, the operator handles it from the command line.
+- Warning, suspending or restricting the reported account from a report
+  follows the same order, as it does without a report.
+
+#### Resolving, withdrawing and deleting
+
+- `hermod-server report resolve ID OUTCOME` says what came of a
+  report. `OUTCOME` is `acted`, `no-action` or `false`. It says "Report
+  ID is resolved: acted on.", "no action." or "found false." A report
+  that is not open is refused with "Report ID is not open." Moderators
+  do the same in the apps.
+- The reporter is told once that the Admins looked at the report,
+  and never what they did. The apps say "example.org's Admins have
+  looked at your report about Sam." The reporter is told within a
+  minute if they are logged in, and otherwise when they next log in.
+- `false` counts against the reporter in what `report show` says of
+  their earlier reports. To stop taking reports from an account, run
+  `hermod-server user no-reports NAME`. Their reports are then
+  refused with "Your server does not take reports from your account."
+  `hermod-server user reports-ok NAME` takes them again.
+- A reporter can take a report back from the apps while it is open.
+  What it held is deleted at once. The server remembers only that the
+  report was made and withdrawn.
+- With federation on, a report that was taken back after your staff
+  passed it on is withdrawn on the other server too. Your server tells
+  that server, which deletes what its copy held and keeps only that the
+  report was withdrawn. It tries again every 5 minutes until that
+  server answers, for as long as your server keeps the report's
+  summary. A copy that the other server's staff resolved already stays
+  as they left it.
+- When you delete an account, its open reports are deleted with it. One
+  that your staff passed on to another server is withdrawn in place of
+  deleted: what it held is deleted at once, its summary names nobody,
+  and the other server is told to withdraw its copy, as above.
+- A report that its reporter takes back while your staff are passing
+  it on is withdrawn on the other server as well. The staff member is
+  told "Report ID was taken back by its reporter while it was passed
+  on. example.net is told to withdraw its copy." A report that is
+  deleted in that moment is withdrawn there with one try, and the
+  staff member is told whether the other server could be told.
+- In the same way, a report that another server passed on to yours is
+  withdrawn here when that server says its reporter took it back. Your
+  staff then see "It is withdrawn by its reporter." A server can
+  withdraw only the reports that it passed on itself.
+- `hermod-server report delete ID` deletes a report and everything
+  the server remembers of it, at once. Moderators do the same in the
+  apps.
+
+#### How long reports are kept
+
+The [`[reports]`](configuration.md#reports) section sets these.
+
+- What a resolved report held, its note, items and recordings, is
+  deleted 90 days after it was resolved (`keep_days`).
+- An open report that nobody resolved in 180 days ends as no action,
+  and what it held is deleted (`open_days`). Its reporter is not told
+  that anyone looked at it.
+- What stays after that is the summary: who reported whom or what,
+  what happened, the dates and the outcome. It is deleted 365 days
+  after the report was resolved or withdrawn (`summary_days`).
+- When an account is deleted, its open reports are deleted, and its
+  name is taken out of what the server remembers of its other reports.
+
+#### The record of what the staff did
+
+The server records what the staff do with reports: reading one from
+the command line or on the `/admin/reports` web page, saving its
+recordings, downloading one recording from the web page, resolving,
+deleting and passing one on, and `user no-reports` and `user
+reports-ok`. It also
+records what the staff do to accounts: warning, suspending and ending
+a suspension, keeping an account out of public channels and letting it
+back in, and disabling and enabling. Each entry says when, who, what,
+about whom, and for which report. A warning's entry ends with its
+text, and a suspension's with its end and its reason. Who is a
+staff member's address, or `operator` for the command line. Reading
+reports in the apps is not recorded.
+
+- `hermod-server audit list` shows the entries, oldest first:
+
+  ```
+  2 entries.
+  1. 2026-12-11 14:03 UTC: operator read a report about sam@example.org (report 019b0f5e-7c3a-7abc-8def-0123456789ab).
+  2. 2026-12-11 14:05 UTC: operator resolved a report about sam@example.org (report 019b0f5e-7c3a-7abc-8def-0123456789ab): acted.
+  ```
+
+  With none it says "Nothing is recorded."
+- `audit list --about NAME` shows only what concerns one person or
+  channel, `--admin NAME` only what one staff member did, with
+  `operator` for the command line, and `--since DATE` only from a day
+  on, written as `2026-12-01`.
+
+No command changes or deletes an entry. Entries are deleted after 730
+days (`audit_days`). Whoever can write to the database file can change
+it, so the record is for staff who mean well to keep each other
+straight.
+
+#### Reports and other servers
+
+With [federation](operating.md#federation) on, a report can be about
+someone or a channel on another server, or about something that
+happened in a conversation another server hosts. The report still goes
+to your server's Admins only. The reporter chooses three things in
+the app:
+
+- Whether your Admins may pass the report on to the Admins of
+  that server. They may not, to start with.
+- Whether the reporter's address goes with it. It does not, to start
+  with.
+- Whether the reporter's note goes with it. It does not, to start
+  with.
+
+`report list` ends such a report with one of these:
+
+- "example.net is another server; the reporter allows passing it on,
+  without their name and without their note." The words "with" and
+  "without" follow what the reporter chose.
+- "example.net is another server; the reporter does not allow passing
+  it on."
+- "Passed on to example.net."
+
+A Moderator passes a report on from the apps, or you run
+`hermod-server report forward ID` while the server is running. It
+goes to the server the reported person or channel is on. If that is
+your server, it goes to the server that hosts the conversation. The
+command says "Passed report ID on to example.net, without the
+reporter's name and without their note.", with "with" where the
+reporter chose so. It refuses when the reporter did not allow it, when
+the report is not open, when it was passed on before, and when it is
+about nobody and no conversation on another server.
+
+What crosses is whom or what the report is about, what happened, when
+the report was made, and the items the reporter chose, recordings
+included. Before your server sends it, it takes out:
+
+- The reporter's address, unless they chose to be named. The
+  reporter's own items then say "The reporter" in place of the
+  address. A reporter whose account is
+  [local to your server](#local-accounts) is never named.
+- Everyone else's address. An item from anyone but the reporter and
+  the reported person says "Another member", whatever the reporter
+  chose.
+- The note, unless the reporter chose to send it.
+- The conversation, unless the other server hosts it. A public channel
+  on your server that other servers can reach is named by its name. A
+  channel on your server only (`&Name`) is not named.
+
+A report never carries a signed message, so it proves nothing on the
+other server either.
+
+A report that another server passed on to yours is in the same list,
+under an id of your server's own. `report list` says "someone on
+example.net, who is not named" in place of the reporter when the
+address was left out, and ends the line with "Passed on by
+example.net." When that server passed on more than one open report
+about the same person or channel, the line that sums them up says
+"example.net passed on 2 of them; those it passed on in one day count
+as one reporter.", so that one server cannot make a person look
+reported by many. `report show` says what came of that server's
+earlier reports in place of the reporter's. Your server takes a report
+from another server only about one of your accounts, one of your
+channels or a conversation your server hosts, holds it to the same
+sizes as a report from your own people,
+[`max_bytes`](configuration.md#reports) included, keeps one sent twice
+once, and takes at most
+[`reports_per_hour`](configuration.md#federationlimits) from each
+server. A report that was passed on to your server is not
+passed on again.
+
+Your server writes the report down in its database before it answers
+the other server, so an answer means the report is kept, also if your
+server stops right after. It looks up afterwards whether it has the
+account or the channel that the report is about, and drops a report
+about one it does not have. So the other server cannot learn from the
+answer, or from how long the answer takes, whether an account or a
+channel is there. Reports and withdrawals from other servers wait in
+one line and are worked in the order they came, also after a restart.
+At most 256 wait, and at most 64 from any one server, so that one
+server cannot fill the line and keep out the reports of others. While
+the line, or that server's share of it, is full, your server answers
+status 503, and the staff member on the other server is told "Report
+ID was not passed on", with that status. A report that cannot be kept is
+logged at the `error` level as "a report from another server", with
+the reason and never with what the report says.
+
+When you do not want a report passed on, or it was not allowed, you can
+still act on your own server: `hermod-server federation block-account
+ADDRESS` cuts one account on another server off, and
+`hermod-server federation block DOMAIN` its whole server. See
+[which servers yours talks to](operating.md#which-servers-yours-talks-to).
+
+### Warnings, suspensions and public channels
+
+Staff have three ways to act on an account, short of disabling it: a
+warning, a suspension, and keeping the account out of public channels.
+None of them shows the staff anything the person said. The commands
+for the three are `warn`, `suspend` and `restrict`.
+
+- A staff member acts on nobody at their own role or above, and not on
+  their own account. A Moderator acts on accounts with no role, an Admin
+  on Moderators and accounts with no role. Someone refused is told, for
+  example, "Kim is one of the server's staff at your level or above. Ask
+  an Owner."
+- An Owner is acted on only from the command line: "Kim is a server
+  Owner. Owners are acted on only from the server's command line." The
+  command line acts on any account.
+- Each action can name the report it answers, with `--report ID` on the
+  command line. The id is written in
+  [the record of what the staff did](#the-record-of-what-the-staff-did).
+  The report itself is not changed: resolve it as well. An id with no
+  report is refused: "There is no report ID."
+- Each action is recorded: who did it, to whom, and when.
+- Done from the apps, an action holds at once. Done from the command
+  line, it holds within 30 seconds on a running server.
+
+There is no appeal inside the apps. Someone who disagrees writes to you
+some other way, and a staff member ends the suspension or lets the
+account back in.
+
+#### Warnings
+
+A warning is text a staff member writes, at most 1,000 characters. A
+Moderator can send one. The person's apps show and speak it once:
+"Warning from example.org's Admins: TEXT". It reaches the person now if
+one of their apps is logged in, and at their next login otherwise.
+
+- The staff member writes the warning. It names no reporter. Do not
+  quote a report in it: the reporter chose to show those items to the
+  staff, not to the person reported.
+- A warning comes from your server, so it is not end-to-end encrypted.
+- The server keeps the text until one of the person's own apps has it,
+  then deletes it. The record of what the staff did keeps the text too,
+  for 730 days (`audit_days`).
+- An app that someone let in through OAuth is not given warnings.
+- Only an account on your server can be warned: "ADDRESS is on another
+  server. Only an account of example.org can be warned or suspended
+  here."
+- The warning does nothing else. The account keeps working as before.
+
+The command is `hermod-server user warn NAME TEXT`. It answers "Warned
+Kim. They are told now if they are logged in, and at their next login
+otherwise."
+
+#### Suspensions
+
+A suspension keeps an account from logging in for a time, and ends by
+itself. An Admin can suspend an account; a Moderator cannot.
+
+- It lasts from one minute to five years. Anything else is refused: "A
+  suspension lasts from one minute to five years. Disable the account to
+  keep it out for good."
+- The account's connections end at once. Each of its apps is told until
+  when, and the reason if the staff member gave one, at most 500
+  characters. The apps say "Your account on example.org is suspended
+  until DATE. The Admins said: REASON."
+- Until the time passes, every login is refused with the same message,
+  with a password, a saved login, a login link or the web pages. The
+  apps keep their saved login, so they connect again by themselves when
+  the suspension ends. A browser that was logged in to the web pages
+  has no session until then.
+- A suspended staff member does nothing as one of the staff: every
+  request is refused with "Only server staff can do that." Ending a
+  suspension, or letting an account back into public channels or a
+  channel, is an action on the account like the others: nobody does it
+  for their own account, or for someone at their own role or above.
+- A suspended account is not in the directory: nobody can look it up,
+  send it a contact request or invite it. It gets no push
+  notifications. Its contacts, channels, keys and history are kept.
+- The reason is kept on the server until the suspension ends or is
+  ended, and in the record of what the staff did.
+- Suspending an account that is suspended already sets the new time and
+  reason.
+- Only an account on your server can be suspended. To keep an account
+  on another server away from yours, use
+  `hermod-server federation block-account ADDRESS`.
+
+The commands:
+
+- `hermod-server user suspend NAME --for TIME` suspends the account.
+  `TIME` is a length of time: `7d`, `12h`, `30m`, `"2 weeks"` or
+  `"1d 12h"`. A day is 24 hours and a week is seven days. Months and
+  years are refused, since their length depends on the date: write days
+  or weeks. `--reason TEXT` gives the reason the person is told. It
+  answers "Suspended Kim until 19 December 2026, 14:00 UTC. The
+  suspension ends by itself."
+- `hermod-server user unsuspend NAME` ends the suspension early: "Kim
+  can log in again." For an account that is not suspended: "Kim is not
+  suspended."
+
+A suspension is not a disabled account. `user disable` has no end and
+gives no reason; see [account commands](#account-commands).
+
+#### Keeping an account out of public channels
+
+A Moderator can keep an account out of public channels. The account
+opens no public channel and creates no public channel. Its contacts, its
+group conversations and the invite-only channels it is in are not
+touched. It lasts until a staff member lets the account back in.
+
+- The account is put out of the public channels it has open, at once.
+  Its apps say "An Admin of example.org keeps your account out of
+  public channels." The person is not told a reason. A reason given
+  with `--reason TEXT`, at most 500 characters, is for the record only.
+- Creating a channel is refused with the same message.
+- With federation on, your server also keeps the account out of public
+  channels that other servers host. It leaves such a channel for the
+  account as soon as the other server lets it in, and tells the app the
+  same message. The other server sees the account leave, and is not
+  told why.
+- With federation on, you can also keep an account of another server
+  out of the public channels your server hosts. Give its full address,
+  such as `sam@example.net`. Its apps say "An Admin of example.org
+  keeps your account out of public channels there." It still opens
+  public channels on its own server and on others. Your server stores
+  the address until you let it back in.
+- A public channel is one with a name that anyone can open. Your server
+  knows a channel on another server is public from its signed rules. A
+  public channel on another server that has no staff has no rules to
+  show, so your server cannot tell it from a group conversation and
+  does not keep the account out of it.
+
+The commands:
+
+- `hermod-server user restrict NAME` keeps the account out: "Kim is
+  kept out of public channels until you let them back in. Contacts and
+  invite-only channels are not touched." For an address on another
+  server: "sam@example.net is kept out of the public channels of
+  example.org until you let them back in."
+- `hermod-server user unrestrict NAME` lets it back in: "Kim can open
+  public channels again.", or "sam@example.net can open the public
+  channels of example.org again."
+
+## Local accounts
+
+An account can be local to this server. A local account is for someone
+who uses this server only and wants no other server to learn that the
+account exists.
+
+What a local account is to other servers:
+
+- Another server that looks the account up gets the answer for a name
+  that no account has. The answer is the same in every byte but the
+  name, and the server does the same work to give it.
+- A contact request, invitation or any other note from another server
+  for the account is refused with the answer for a name that no account
+  has. Nothing is kept.
+- Nothing the account does goes to another server. A report of its
+  that the staff pass on to another server goes without its name,
+  whatever it allowed when it sent the report.
+
+What a local account cannot do:
+
+- It cannot look up or add a contact on another server, or leave a note
+  there. The app says: "Your account is local to example.org, so it
+  cannot reach kim@example.net."
+- It cannot find, list, ask to join or open a channel that another
+  server hosts.
+- It cannot open, create or ask to join a channel that other servers
+  can reach, on this server either: a channel written
+  `#Name@example.org`, or an invite-only channel that takes people from
+  other servers. The server
+  says: "Your account is local to example.org, so it cannot be in a
+  channel that other servers can reach."
+- It cannot be made Owner, Admin or Moderator of a channel that other
+  servers can reach. Whoever names it is told: "The account of Kim is
+  local to example.org, so it cannot be on the staff of a channel that
+  other servers can reach." An account that is on such a channel's
+  staff when it becomes local stays on the channel's signed staff list,
+  which the server cannot change. The server takes the next staff list
+  for that channel only without it, so the channel's Owners take it off
+  with their next change.
+- It cannot stay in a conversation that an account of another server
+  opens. The server puts the local account's devices out of the
+  conversation as the other server starts to follow it, and tells each
+  of them that the account is local to this server.
+
+What a local account keeps: its contacts on this server, the channels on
+this server only (`&Name`), and the invite-only channels that take
+people from this server only. Its contacts on other servers stay in its
+list and are shown as not reachable.
+
+Who sets it:
+
+- The person, in their app, with **Local to this server**. In the
+  desktop app it is under File > Account > Privacy. In the terminal apps
+  it is `settings set local-account on`. They can turn it off again the
+  same way.
+- An Admin or Owner, on the account's web page with **Make NAME local
+  to this server**, or with `hermod-server user local NAME`. Set this
+  way, the person cannot turn it off. Their app says that the server's
+  Admins set it. **Let NAME reach other servers again**, or
+  `hermod-server user federated NAME`, undoes it and gives the choice
+  back to the person. Staff act on nobody at their own role or above,
+  and not on themselves: an Admin changes their own account in their
+  app. Moderators cannot set it.
+- The server, for new accounts, with `[federation] new_accounts =
+  "local"` in the configuration file. See
+  [Configuration](configuration.md). An account that starts local this
+  way is not locked: the person can turn it off.
+
+When an account becomes local while it is logged in, the server tells
+its devices and closes the rooms it has open that another server can
+reach. From the command line this takes up to 30 seconds while the
+server runs. When the account can reach other servers again, its
+contacts on other servers work again. It has to join again the channels
+it left.
+
+Each change by an Admin or from the command line is in `audit list`, as
+"made local to this server" or "let reach other servers". A change the
+person makes is not recorded there.
+
+What this does not hide: a server that talked to the account before it
+became local still has what it learned then, such as the account's name
+and keys. From then on it gets no answer that shows the account still
+exists. Push notifications that a device registered for a room on
+another server stay registered there until the device next connects.
+
+The commands:
+
+- `hermod-server user local NAME` makes the account local: "Kim is
+  local to example.org now. Other servers get the answer for an account
+  that does not exist, and the account cannot reach other servers or be
+  in a channel they can reach. Its contacts on other servers stay in its
+  list as not reachable. The person cannot change this themself."
+- `hermod-server user federated NAME` undoes it: "Kim can reach other
+  servers again, and they can find the account. Channels it left have to
+  be joined again."
 
 ## Account commands
 
-Every `heimdall-server user` command:
+Every `hermod-server user` command:
 
 - `user add NAME`: creates an account, asking for its password twice
   ("New password:", then "Confirm password:"). Add `--owner` to make it
-  an owner, and so an admin; `--admin` to make it an admin; or
-  `--moderator` to make it a moderator, which cannot go with the other
+  an Owner, and so an Admin; `--admin` to make it an Admin; or
+  `--moderator` to make it a Moderator, which cannot go with the other
   two. It answers "Created NAME." with the role, such as "Created Kim, the
-  server's owner."
+  server's Owner."
 - `user passwd NAME`: sets a new password, asking for it twice, and logs
   out the account's browsers and devices. Accounts made before passwords
   were checked with OPAQUE need this once before they can log in with a
   password; logins kept on their devices go on working.
-- `user list`: lists the accounts, one a line, with its role and
-  "disabled" in brackets, such as "Kim (owner)". With none: "No accounts
-  yet. Add one with: heimdall-server user add NAME".
-- `user make-owner NAME`: makes the account an owner, and an admin.
-- `user remove-owner NAME`: takes away the owner role; the account stays
-  an admin.
-- `user make-admin NAME`: makes the account an admin.
-- `user remove-admin NAME`: takes away the admin role. It refuses an
-  owner: "remove their owner role first with user remove-owner".
-- `user make-moderator NAME`: makes the account a moderator.
-- `user remove-moderator NAME`: takes away the moderator role. An admin or
-  owner stays one.
+- `user list`: lists the accounts, one a line, with what applies to it
+  in brackets: its role, "disabled", "suspended until 19 December 2026,
+  14:00 UTC", "kept out of public channels" and "local to this server"
+  or "local to this server, set by the Admins", such as "Kim (Owner)".
+  After them come the accounts of other servers that are kept out of
+  this server's public channels, such as "sam@example.net (on another
+  server, kept out of this server's public channels)". With none: "No
+  accounts yet. Add one with: hermod-server user add NAME".
+- `user make-owner NAME`: makes the account an Owner, and an Admin.
+- `user remove-owner NAME`: takes away the Owner role; the account stays
+  an Admin.
+- `user make-admin NAME`: makes the account an Admin.
+- `user remove-admin NAME`: takes away the Admin role. It refuses an
+  Owner: "remove their Owner role first with user remove-owner".
+- `user make-moderator NAME`: makes the account a Moderator.
+- `user remove-moderator NAME`: takes away the Moderator role. An Admin or
+  Owner stays one.
 - `user disable NAME`: stops the account logging in, without deleting it,
-  and logs out its devices. This works on owners too.
+  and logs out its devices. This works on Owners too.
 - `user enable NAME`: lets a disabled account log in again.
+- `user warn NAME TEXT [--report ID]`: sends the account a warning from
+  the server's Admins; see [warnings](#warnings).
+- `user suspend NAME --for TIME [--reason TEXT] [--report ID]`: keeps
+  the account from logging in for a time; see
+  [suspensions](#suspensions).
+- `user unsuspend NAME`: ends a suspension early.
+- `user restrict NAME [--reason TEXT] [--report ID]`: keeps the account
+  out of public channels. `NAME` can be the full address of an account
+  on another server; see
+  [keeping an account out of public channels](#keeping-an-account-out-of-public-channels).
+- `user unrestrict NAME`: lets the account into public channels again.
+- `user local NAME`: makes the account local to this server, which the
+  person cannot undo; see [local accounts](#local-accounts).
+- `user federated NAME`: lets the account reach other servers again, and
+  gives the choice back to the person.
+- `user channels NAME N`: gives the account its own number of invite-only
+  channels it may have created and still have, in place of
+  `[channels] private_per_account`: "Kim can have 40 invite-only
+  channels." `0` is no limit: "Kim can have any number of invite-only
+  channels." `user channels NAME default` puts the account back on the
+  server's number: "Kim can have as many invite-only channels as the
+  server allows everyone." `N` is at most 100,000. The account must be one
+  of this server; an account of another server creates no channels here.
+  Each change is in `audit list`. Admins and Owners can do the same on
+  the account's web page.
 - `user delete NAME`: deletes the account and what the server keeps for
   it: its keys, devices and logins, its encrypted contacts and settings,
   and messages waiting for it. This cannot be undone.
@@ -302,7 +931,7 @@ itself. Keep passwords out of command lines and shell history; for
 example, read it from a file only you can read:
 
 ```sh
-sudo -u heimdall heimdall-server user add kim --password-stdin < kim-password.txt
+sudo -u hermod hermod-server user add kim --password-stdin < kim-password.txt
 ```
 
 ## Two-step verification
@@ -317,7 +946,7 @@ Someone who has lost their authenticator app, their passkeys and their
 backup codes can be let back in:
 
 ```sh
-heimdall-server user second-factor-off NAME
+hermod-server user second-factor-off NAME
 ```
 
 It answers "Turned off the authenticator app, passkeys and backup codes
@@ -336,6 +965,9 @@ In the apps, and on the account web page, people:
   remove passkeys. Passkeys are added on the web page.
 - Approve a browser by the code its **Log in with the app** page shows.
 - Create server invites, if `[invites] members` lets them.
+- Block a person, or everyone on another server, in the apps. The
+  server then drops that person's contact requests and channel invites.
+  It keeps the list to do so, and does not tell the people blocked.
 
 Linking devices, the recovery key and changing an account's encryption
 keys happen between a person's own devices; the server only passes

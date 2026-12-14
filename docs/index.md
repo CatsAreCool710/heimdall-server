@@ -1,11 +1,11 @@
-# Heimdall server documentation
+# Hermod server documentation
 
-Heimdall is a privacy-first push-to-talk app: channels and contacts, live
+Hermod is a privacy-first push-to-talk app: channels and contacts, live
 voice with talk tones, text messages and stored history, all end-to-end
 encrypted, on a server you host yourself that cannot hear or read what is
 said. This is the guide to running that server.
 
-Heimdall is very experimental. It has not been released, its encryption
+Hermod is very experimental. It has not been released, its encryption
 and login code have not had an independent security audit, and updates
 can still break what came before. Read the
 [Very experimental](../README.md#very-experimental) section of the README
@@ -14,10 +14,10 @@ before relying on it.
 ## Guides
 
 - [Installing the server](install.md): the Arch package, other systemd
-  Linux, building by hand, the `heimdall` user, where files go, the
+  Linux, building by hand, the `hermod` user, where files go, the
   service and the ports to open.
 - [Configuration](configuration.md): every section and key of
-  `heimdall.toml`, with its default, and what owners change from the apps.
+  `hermod.toml`, with its default, and what Owners change from the apps.
 - [TLS and the reverse proxy](tls-and-nginx.md): nginx in front for the
   WebSocket and the web pages, the discovery document, QUIC on its own UDP
   port, and its certificate.
@@ -31,7 +31,7 @@ before relying on it.
   and cannot see, and what is on its disk.
 - [Operating a server](operating.md): every command, logs, crashes,
   restarts, backups, upgrading, stored history, announcements, channels,
-  limits and what a server needs.
+  federation with other servers, limits and what a server needs.
 - [Troubleshooting](troubleshooting.md): when the server will not start,
   the apps cannot reach it, logging in fails, and how to report a problem.
 
@@ -42,13 +42,13 @@ before relying on it.
   [what the server can and cannot see](../protocol/docs/privacy.md) and
   [logging in](../protocol/docs/login.md).
 - The apps have their own guides: the desktop and terminal apps in the
-  heimdall-client repository's `docs` folder, and the Android app in the
-  heimdall-android repository's `docs` folder.
+  hermod-client repository's `docs` folder, and the Android app in the
+  hermod-android repository's `docs` folder.
 - Building and changing the server: [CONTRIBUTING.md](../CONTRIBUTING.md).
 
-## How Heimdall is made
+## How Hermod is made
 
-Much of Heimdall's code and documentation is written with AI coding
+Much of Hermod's code and documentation is written with AI coding
 tools, directed by its maintainer, a programmer who uses a screen reader
 every day. The maintainer reviews the AI's changes before they go in, and
 changes are formatted, linted and tested on Windows and Linux before they
@@ -82,8 +82,8 @@ any kind.
 
 The documentation, in `docs/`, is under the Creative Commons Attribution
 4.0 International license ([LICENSE](LICENSE)): anyone may share and adapt it,
-crediting Jeremiah Ticket and the Heimdall contributors. Code examples in
+crediting Jeremiah Ticket and the Hermod contributors. Code examples in
 it, such as configuration and commands, may also be used under the
 server's license.
 
-Copyright 2026 Jeremiah Ticket and the Heimdall contributors.
+Copyright 2026 Jeremiah Ticket and the Hermod contributors.

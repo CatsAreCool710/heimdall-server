@@ -1,6 +1,6 @@
 # Privacy for operators
 
-Heimdall is made so that what a server would be most tempted to look at
+Hermod is made so that what a server would be most tempted to look at
 is not there to look at. This page is for the person running the server.
 The full design, and the complete list of what a server sees, is in the
 protocol's [privacy design](../protocol/docs/privacy.md), above all
@@ -23,27 +23,173 @@ intends, not as a guarantee.
   only and does not log it, and uses it to pass conversations on and to
   keep banned people out of channels.
 - **Public channels**: their names, rules and staff, and who is in them.
+- **Whether each channel is on this server only or open to other
+  servers.** New channels are on this server only. Other servers are
+  told nothing of such a channel: not its name, not that it exists, and
+  nothing that happens in it. The room of a public channel comes from
+  its name, so another server that runs changed software can ask for
+  the room of a name it guesses. The server answers that as it answers
+  for a name that no channel has, after the same lookups, so the other
+  server does not learn whether a channel of that name exists.
 - **Invite-only channels**: that they exist, their staff, rules and bans,
   and who is in them while connected, but not their names.
-- **Who created each channel**, for the owners' limit on channels per
+- **Invite-only channels on the public list**: an Owner can put an
+  invite-only channel on the server's public list. The server then has
+  the name and the short description the Owner wrote, and shows them to
+  every account and, with federation on, to the servers it talks to. It
+  also keeps who listed the channel and when. The channel's key and what
+  is said in it stay unknown to the server.
+- **Requests to join a listed channel**: the asker's address, the channel,
+  the time, and a random token that the asker's app made, which the
+  answer to the request carries back so that the app knows the answer
+  is to its own request. The server shows them to the channel's Admins and
+  Owners, and deletes each after 30 days, or 24 hours after it was
+  answered. It is not told whether a request was accepted or declined.
+- **Invite links to invite-only channels**: for each link, a hash of its
+  join ticket, the public half of the ticket's key, the room it is for,
+  the address of the account that made it, its label as that person
+  wrote it, when it ends, how many uses it has left and how many
+  accounts joined with it. Not the link, the channel's key or the
+  ticket: the server never sees a ticket. When an account joins with a
+  link, the server learns that this account joined that room with that
+  link. A link that ended is forgotten 30 days later,
+  or sooner when the channel has more than 200 that ended. With each
+  link the server keeps what its maker's app signed: the same facts,
+  the time and the signature. For each member who joined with a link,
+  it keeps that signed link and what the member's app signed to join:
+  the account's address, the ticket's hash, whether it joined as a
+  guest and for how long, whether it joined to listen only, the time,
+  and the signature. Both are kept with the membership, and handed to
+  the channel's members so that their apps check them.
+- **Guest passes**: for a join ticket that is a guest pass, how long it
+  makes its holder a member, and the addresses of the accounts that
+  joined with it, until the ticket is forgotten. For each guest of an
+  invite-only channel, when the membership ends. For each invite-only
+  channel that had
+  guests, whether a move to a new key is due, when its key last moved,
+  and when its Admins were last told. The channel's members are told
+  the addresses of its guests and when each pass ends.
+- **Listeners**: a channel's signed rules list a mark of each
+  Listener's address, a hash cut to 22 characters, and the addresses of
+  the guests and of those who joined to listen that an Admin made full
+  members, each with the time. The server keeps the rules. A mark does
+  not name the account to someone who does not know the address; the
+  server knows the addresses of a channel's members, so it can tell
+  whose mark each is. For a join ticket that is
+  listen-only, that it is. For each member who joined with one, that
+  they did, until the rules list them or an Admin or Owner of the
+  channel clears it. The channel's members are told those addresses.
+- **Pairing tickets**: for each ticket, a hash of it, who made it, when
+  it was made, when it ends and whether it was used. Not the ticket. A
+  ticket that ended is forgotten 30 days later. The record of what the
+  staff did names who made or revoked a ticket and the domain of each
+  server paired with.
+- **Contact links**: for each link an account made, a hash of its
+  ticket, the account, the label as the person wrote it, when it ends,
+  how many uses it has left and how many it gave, and the addresses of
+  the people whose contact requests it let through. Not the link or the
+  ticket. A contact link lets its holder send that account a contact
+  request whatever requests the account takes otherwise. The ticket
+  travels inside the sealed request, so the server sees it once, when
+  the account's app asks whether it holds, with the sender's address.
+  A link that ended is forgotten 30 days later, with those addresses,
+  or sooner when the account has more than 200 that ended.
+- **Who created each channel**, for the Owners' limit on channels per
   account, and **which accounts opened each channel in the last 30
   days**, with the last time only, for the limit on members per channel
-  and for the staff's list of channels. Older ones are forgotten.
-- **Accounts blocked from a channel** by the server's moderators, and
-  **blocked channel names**.
-- **Reports** people send the moderators: who sent each, whom it is
-  about, the conversation, what the reporter says, and any copy of what
-  was said that they chose to add. That copy is plain text, not the
-  signed message, so it proves nothing about who said what. Reports are
-  kept until a moderator dismisses them, at most the newest 1,000, never
-  logged, and seen only by the server's staff.
+  and for the staff's list of channels. Older ones are forgotten. For
+  an invite-only channel they are kept for 365 days, so that a member
+  who was away opens it again without a new invite link. When someone
+  leaves a channel in their app, or the channel's rules ban them, the
+  server forgets that they were a member.
+- **Accounts blocked from a channel** by the server's Moderators, and
+  **blocked channel names**. An account of another server that is
+  blocked from a channel is kept by its full address.
+- **The servers a channel takes people from**: the domains its staff
+  list in its signed rules, and the domains you list for it with
+  `channel allow-server`. Neither names a person.
+- **Reports** people send the Admins: who sent each, whom or what
+  it is about, the conversation, what kind of thing happened, the
+  reporter's note, and the items the reporter chose to include. Text is
+  kept as plain text and voice messages as plain audio recordings, not
+  as the signed or sealed messages, so a report proves nothing about
+  who said what. The server's staff see those items and nothing else of
+  the conversation: this is the one place where your server holds
+  something that was said, and it is there because someone in the
+  conversation chose to show it to you. Reports are never logged, and
+  are seen only by the server's staff and whoever can read the
+  database. What a report held is deleted 90 days after it is resolved
+  and at once when its reporter takes it back. That holds for a report
+  another server passed on to yours too: that server tells yours when
+  its reporter takes it back. A summary without what
+  it held stays for 365 days, and the record of what the staff did with
+  reports for 730 days. See
+  [how long reports are kept](accounts.md#how-long-reports-are-kept).
+  With federation on, a report also keeps whether the reporter allows
+  your Admins to pass it on to another server's Admins, and
+  whether with their address and their note. A report that is passed
+  on carries whom or what it is about, what happened, the chosen items
+  and the time. It carries the reporter's address and note only if
+  they chose that, names nobody else but the reported person, and
+  names the conversation only to the server that hosts it. The other
+  server learns which server passed it on.
+- **Local accounts**: the server keeps, for each account, whether it is
+  local to this server and whether the Admins set that. Other servers
+  are told nothing about a local account, not even that it exists. See
+  [local accounts](accounts.md#local-accounts).
+- **Warnings, suspensions and accounts kept out of public channels**:
+  what the staff write and decide, never anything a person said. A
+  warning's text is kept until one of the person's own apps has it. A
+  suspension's end and reason are kept until it ends. The server keeps
+  which of its accounts are kept out of public channels, and the
+  addresses of other servers' accounts that are kept out of its own
+  public channels. The record of what the staff did keeps each action,
+  with the warning's text and the reasons, for 730 days. Warnings and
+  suspension reasons come from your server, so they are not end-to-end
+  encrypted. With federation on, another server learns only that the
+  account left a channel, or that it was refused: never the reason.
 - **Stored history**: when each stored text or voice message was sent and
   how big it is, for as long as it is kept, but not who sent it or what it
   says.
-- **Announcements** that admins send, which are not end-to-end encrypted:
+- **Announcements** that Admins send, which are not end-to-end encrypted:
   the server is their sender.
 - **Sign-up notes and bot descriptions**: the note someone writes with a
-  sign-up request, and what a bot says it does, which admins read.
+  sign-up request, and what a bot says it does, which Admins read.
+
+- **Whom each account blocks**: the addresses and the servers whose
+  contact requests and channel invites it does not take. The server
+  keeps the list to drop those notes. The people blocked are not told.
+- **Other servers**, with [federation](operating.md#federation) on: the
+  domain of each server yours has talked to, its discovery document, when
+  it was first and last seen, and how many requests went each way this
+  hour. Those servers see the same of yours, and the IP address its
+  requests come from. Federation is off to start with.
+- **Lookups and notes across servers**, with federation on: which
+  accounts and public channels on other servers your people look up, and
+  which of your accounts and public channels each other server asks
+  about. Neither server learns who asked. For a contact request or a
+  channel invite that crosses servers, both servers see the sender's
+  address and whom it is for, as your server does for one that stays on
+  it. Neither can read it. The server does not log any of this.
+- **Conversations across servers**, with federation on: one server hosts
+  each conversation. It sees which accounts on which servers have the
+  conversation open, when each sends something or talks, and whether an
+  account is invisible, as it does for its own accounts. Voice passes
+  through it, encrypted. It does not see the IP
+  addresses, the push addresses or the history requests of people on
+  other servers: those stay with their own server. When an account
+  joins an invite-only channel on another server with an invite link,
+  the account's own server passes what the app signed to join to the
+  server that hosts the channel. That names the link's join ticket by
+  its hash. Neither server is sent the ticket or the channel's key:
+  both are in the link, and no server is sent the link. Each server
+  keeps the
+  stored messages and voice messages for its own people, encrypted. The
+  hosting server holds them, encrypted, for a server it cannot reach
+  for up to 24 hours, then deletes them. Every server with people in a
+  conversation is told when someone starts talking there, so that it
+  can send push notifications to its own people. No server can read or
+  hear any of it.
 
 ## What it cannot see
 
@@ -70,7 +216,8 @@ intends, not as a guarantee.
 The database holds the encrypted data above, and the server's own
 secrets; see [backups](operating.md#backups). Logs hold logins, that a
 staff request was carried out or refused, and failures, never what a
-report says or whom it names, and never rooms or who is in them. They
+report says or whom it names, never a join ticket or its hash, and
+never rooms or who is in them. They
 name accounts only at the `debug` level. They hold IP addresses only as
 `[logging] addresses` says: failed logins only, to start with. See
 [logs](operating.md#logs).
