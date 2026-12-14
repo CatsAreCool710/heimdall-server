@@ -1,6 +1,6 @@
 # Installing the server
 
-The server is one program, `heimdall-server`. It is made for Linux with
+The server is one program, `hermod-server`. It is made for Linux with
 systemd, and runs there as a service under its own user. It also runs on
 Windows, for trying it out, but the packaging, the service and this guide
 are for Linux.
@@ -27,7 +27,7 @@ The protocol is a git submodule, so clone with it:
 
 ```sh
 git clone --recursive https://github.com/CatsAreCool710/heimdall-server.git
-cd heimdall-server
+cd hermod-server
 ```
 
 In a clone made without `--recursive`, fetch the submodule with:
@@ -47,12 +47,12 @@ The package builds the server from your clone and installs:
 
 | What | Where |
 |------|-------|
-| The program | `/usr/bin/heimdall-server` |
+| The program | `/usr/bin/hermod-server` |
 | The systemd unit | `/usr/lib/systemd/system/heimdall.service` |
 | The `heimdall` user (sysusers) | `/usr/lib/sysusers.d/heimdall.conf` |
 | Its folders (tmpfiles) | `/usr/lib/tmpfiles.d/heimdall.conf` |
 | A config to start from | `/etc/heimdall/heimdall.toml` |
-| The sample nginx site, the certbot deploy hook, the README, and the protocol's privacy and encryption documents | `/usr/share/doc/heimdall-server/` |
+| The sample nginx site, the certbot deploy hook, the README, and the protocol's privacy and encryption documents | `/usr/share/doc/hermod-server/` |
 
 The package does not run the tests; the project's own checks run them on
 every change.
@@ -65,12 +65,12 @@ file, so your changes are kept across upgrades. The packaged program reads
 After installing, the package prints the first steps:
 
 1. Set your domain in `/etc/heimdall/heimdall.toml`, then run
-   `heimdall-server config check`.
+   `hermod-server config check`.
 2. Add yourself as an Admin, as the server's own user:
-   `sudo -u heimdall heimdall-server user add yourname --admin`
+   `sudo -u heimdall hermod-server user add yourname --admin`
 3. `sudo systemctl enable --now heimdall`
 4. Put nginx in front for TLS, from
-   `/usr/share/doc/heimdall-server/nginx.conf`.
+   `/usr/share/doc/hermod-server/nginx.conf`.
 5. Open UDP port 7373 for QUIC, and set up the certbot deploy hook for
    your certificate.
 
@@ -96,7 +96,7 @@ the domain people are addressed under. The script:
 
 1. Fetches the protocol submodule if it is missing, and builds the server
    to read `/etc/heimdall/heimdall.toml` when no config is named.
-2. Installs the program to `/usr/bin/heimdall-server`, and the sysusers,
+2. Installs the program to `/usr/bin/hermod-server`, and the sysusers,
    tmpfiles and systemd files under `/usr/lib`.
 3. Creates the `heimdall` user and its folders.
 4. Writes `/etc/heimdall/heimdall.toml` for your domain, with the database
@@ -106,7 +106,7 @@ the domain people are addressed under. The script:
    service, put nginx in front and open UDP port 7373.
 
 `scripts/package-linux.sh` makes a release archive,
-`dist/heimdall-server-VERSION-linux-ARCH.tar.gz`, with a `.sha256` file
+`dist/hermod-server-VERSION-linux-ARCH.tar.gz`, with a `.sha256` file
 beside it. The archive holds the built program, the install script and
 the packaging files. Unpack it on the server and run `scripts/install.sh
 DOMAIN` from inside: it installs the program in the archive instead of
@@ -117,13 +117,13 @@ building one.
 The same steps are at the top of `packaging/systemd/heimdall.service`:
 
 ```sh
-cargo build --release -p heimdall-server-bin
-sudo install -m 755 target/release/heimdall-server /usr/bin/
+cargo build --release -p hermod-server-bin
+sudo install -m 755 target/release/hermod-server /usr/bin/
 sudo install -m 644 packaging/systemd/heimdall.sysusers /usr/lib/sysusers.d/heimdall.conf
 sudo install -m 644 packaging/systemd/heimdall.tmpfiles /usr/lib/tmpfiles.d/heimdall.conf
 sudo systemd-sysusers
 sudo systemd-tmpfiles --create
-sudo heimdall-server --config /etc/heimdall/heimdall.toml config init --domain example.org
+sudo hermod-server --config /etc/heimdall/heimdall.toml config init --domain example.org
 sudo install -m 644 packaging/systemd/heimdall.service /etc/systemd/system/
 ```
 
@@ -132,7 +132,7 @@ section of `/etc/heimdall/heimdall.toml`, add yourself and start the
 service:
 
 ```sh
-sudo -u heimdall heimdall-server --config /etc/heimdall/heimdall.toml user add yourname --owner
+sudo -u heimdall hermod-server --config /etc/heimdall/heimdall.toml user add yourname --owner
 sudo systemctl enable --now heimdall
 ```
 
@@ -143,7 +143,7 @@ service. To build the program to read that file, as the package and the
 install script do, set `HEIMDALL_DEFAULT_CONFIG` at build time:
 
 ```sh
-HEIMDALL_DEFAULT_CONFIG=/etc/heimdall/heimdall.toml cargo build --release -p heimdall-server-bin
+HEIMDALL_DEFAULT_CONFIG=/etc/heimdall/heimdall.toml cargo build --release -p hermod-server-bin
 ```
 
 ## Trying it out without installing
@@ -151,9 +151,9 @@ HEIMDALL_DEFAULT_CONFIG=/etc/heimdall/heimdall.toml cargo build --release -p hei
 From a folder of your choice:
 
 ```sh
-heimdall-server config init --domain heimdall.test
-heimdall-server user add yourname --owner
-heimdall-server
+hermod-server config init --domain heimdall.test
+hermod-server user add yourname --owner
+hermod-server
 ```
 
 `config init` writes a commented `heimdall.toml` in the current folder,
@@ -178,13 +178,13 @@ group can read it.
 
 The server, and every command that opens the database for writing, refuse
 to run as root, with "refusing to run as root. Run it as the server's own
-user, such as `sudo -u heimdall heimdall-server ...`". A server running
+user, such as `sudo -u heimdall hermod-server ...`". A server running
 as root could do far more harm if broken into, and a database file made by
 root would lock the service out of it. Run the commands as the server's
 user:
 
 ```sh
-sudo -u heimdall heimdall-server user list
+sudo -u heimdall hermod-server user list
 ```
 
 `HEIMDALL_ALLOW_ROOT=1` lifts this, for containers that have no other
@@ -193,7 +193,7 @@ database for writing, and may be run as root.
 
 ## The service
 
-The unit, `heimdall.service`, runs `heimdall-server serve` as the
+The unit, `heimdall.service`, runs `hermod-server serve` as the
 `heimdall` user. Logs go to the journal:
 
 ```sh
@@ -243,7 +243,7 @@ The web pages and OAuth are built in unless you leave them out. For a
 server with no web code at all:
 
 ```sh
-cargo build --release -p heimdall-server-bin --no-default-features
+cargo build --release -p hermod-server-bin --no-default-features
 ```
 
 Such a server ignores the `[web]` section. See
@@ -253,13 +253,13 @@ Such a server ignores the `[web]` section. See
 
 The web pages check passwords with OPAQUE in the browser, using the
 protocol's Rust code compiled to WebAssembly. The built files are kept in
-the repository, in `crates/heimdall-web/assets`, so building the server
-needs nothing more. Only after changing `heimdall-opaque` or
-`heimdall-opaque-wasm`, run `scripts/build-wasm.sh`. It adds the
+the repository, in `crates/hermod-web/assets`, so building the server
+needs nothing more. Only after changing `hermod-opaque` or
+`hermod-opaque-wasm`, run `scripts/build-wasm.sh`. It adds the
 `wasm32-unknown-unknown` target, installs the `wasm-bindgen-cli` version
-that `heimdall-opaque-wasm` pins into the build folder if it is missing,
+that `hermod-opaque-wasm` pins into the build folder if it is missing,
 and writes `opaque.js` and `opaque_bg.wasm` to
-`crates/heimdall-web/assets`. Commit what it writes.
+`crates/hermod-web/assets`. Commit what it writes.
 
 ## Running the tests
 
@@ -272,5 +272,5 @@ and talk to it as the apps do. To check that the server builds without its
 web pages:
 
 ```sh
-cargo clippy -p heimdall-server-bin --no-default-features
+cargo clippy -p hermod-server-bin --no-default-features
 ```

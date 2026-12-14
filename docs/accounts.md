@@ -13,7 +13,7 @@ Run them as the server's own user (see
 [the heimdall user](install.md#the-heimdall-user-and-where-files-go)):
 
 ```sh
-sudo -u heimdall heimdall-server user list
+sudo -u heimdall hermod-server user list
 ```
 
 A running server checks its open connections against the database every
@@ -29,7 +29,7 @@ again."
 - An account name is 1 to 32 characters: letters and digits of any
   script and the usual punctuation, with no spaces and no `@`. A name
   does not start with `-`, which would read as an option to
-  `heimdall-server`. A name is kept as typed and compared without regard
+  `hermod-server`. A name is kept as typed and compared without regard
   to case, so `Kim` and `kim` are one account. A person's address is
   their name, `@`, and the server's domain: `kim@example.org`. The name
   Echo is kept for the apps' test contact, and so is a name that reads
@@ -47,14 +47,14 @@ again."
   a capital I for a small l. The apps and the sign-up page say: "That
   name looks too much like the name of an account that already exists.
   Choose another name." They do not say which account, so that nobody
-  learns an account's name by signing up. `heimdall-server user add`
+  learns an account's name by signing up. `hermod-server user add`
   says which: "That name looks too much like Kim, which already
   exists." The names are compared by their skeletons, as Unicode
   Technical Standard #39 defines them.
 - A password is 8 to 256 characters.
 - Passwords are checked with OPAQUE (RFC 9807), so the server never sees
   them. It keeps only a record that it cannot guess passwords from. The
-  apps, the web pages and `heimdall-server user add` and `user passwd` turn
+  apps, the web pages and `hermod-server user add` and `user passwd` turn
   the password into that record themselves. How it works is in
   [logging in](../protocol/docs/login.md).
 - The server has one OPAQUE key, made the first time it starts or an
@@ -67,9 +67,9 @@ Who can sign up is one of three modes. It is **Closed** to start with.
 
 | Mode | Command | Who gets an account |
 |------|---------|---------------------|
-| Closed | `heimdall-server signups close` | Only those an Admin creates with `user add`, and those with a server invite. |
-| By approval | `heimdall-server signups require-approval` | Anyone can ask, on the sign-up page or in the apps, with a note to the Admins. The account works once an Admin approves it. |
-| Open | `heimdall-server signups open` | Anyone can sign up and use the account at once. |
+| Closed | `hermod-server signups close` | Only those an Admin creates with `user add`, and those with a server invite. |
+| By approval | `hermod-server signups require-approval` | Anyone can ask, on the sign-up page or in the apps, with a note to the Admins. The account works once an Admin approves it. |
+| Open | `hermod-server signups open` | Anyone can sign up and use the account at once. |
 
 Each command answers with the new mode, such as "Sign-ups: closed: only
 Admins create accounts, or people with an invite."
@@ -88,9 +88,9 @@ check the password's length, since the server never sees it.
 Admins and Owners who are online hear about each request at once.
 
 ```sh
-heimdall-server signups list
-heimdall-server signups approve NAME
-heimdall-server signups reject NAME
+hermod-server signups list
+hermod-server signups approve NAME
+hermod-server signups reject NAME
 ```
 
 `signups list` shows the mode, then each waiting name, as "Kim is
@@ -104,10 +104,10 @@ An invite lets someone sign up even when sign-ups are closed or need
 approval, and their account works at once.
 
 ```sh
-heimdall-server invite create
-heimdall-server invite create --uses 5 --days 30
-heimdall-server invite list
-heimdall-server invite revoke ID
+hermod-server invite create
+hermod-server invite create --uses 5 --days 30
+hermod-server invite list
+hermod-server invite revoke ID
 ```
 
 - `invite create` creates an invite and shows its code and link this
@@ -141,9 +141,9 @@ that the account is a program, not a person. Admins and Owners who are
 online hear about each request at once.
 
 ```sh
-heimdall-server bots list
-heimdall-server bots approve NAME
-heimdall-server bots reject NAME
+hermod-server bots list
+hermod-server bots approve NAME
+hermod-server bots reject NAME
 ```
 
 - `bots list` shows the accounts with the bot label, then each request as
@@ -192,8 +192,8 @@ Admins also look after accounts:
 - Disable and enable accounts. Disabling logs the account out everywhere
   at once. Nobody can disable or enable their own account this way, or
   the account of someone at their own role or above, and an Owner can be
-  disabled or enabled only with `heimdall-server user disable` and
-  `heimdall-server user enable`.
+  disabled or enabled only with `hermod-server user disable` and
+  `hermod-server user enable`.
 - Suspend an account for a time, and end a suspension early.
 - Give one account its own number of invite-only channels it may have
   created and still have, in place of the server's number.
@@ -216,13 +216,13 @@ Owners also run the server itself:
   the config file has it; see
   [what Owners change from the apps](configuration.md#what-owners-change-from-the-apps).
 - Make accounts Moderators or Admins from the apps, or take their role
-  away. Owners are made only with `heimdall-server`, and an Owner's role
+  away. Owners are made only with `hermod-server`, and an Owner's role
   cannot be changed from the apps: take away their Owner role here first.
 - Schedule a restart, or cancel it; see
   [restarting with a warning](operating.md#restarting-with-a-warning).
 
 Deleting accounts, setting passwords, turning off two-step verification
-and logging people out are done only with `heimdall-server`. A role given
+and logging people out are done only with `hermod-server`. A role given
 or taken from the apps reaches the person's open apps at once; one given or
 taken here, within 30 seconds. Each request is checked against the
 account's role at that moment. Someone without the role is told, for
@@ -351,7 +351,7 @@ same list and the same reports, and has forms for the same actions. It
 is for Owners, Admins and Moderators, who can also download each
 recording there. See [the pages](web-pages-and-oauth.md#the-pages).
 
-- `heimdall-server report list` shows the open reports. For each person
+- `hermod-server report list` shows the open reports. For each person
   or channel there is one line that sums up the reports about them,
   then one line for each report:
 
@@ -370,7 +370,7 @@ recording there. See [the pages](web-pages-and-oauth.md#the-pages).
   with "What it held is deleted." once that is so.
 - `report list --about NAME` shows only the reports about one person or
   channel. `NAME` is a name on your server or a full address.
-- `heimdall-server report show ID` prints one report in full: where it
+- `hermod-server report show ID` prints one report in full: where it
   stands, who made it, whom or what it is about, what happened, where,
   when, every item, and the note. Then it says what came of the
   reporter's earlier reports, for example "kim@example.org has sent 6
@@ -412,7 +412,7 @@ report.
 
 #### Resolving, withdrawing and deleting
 
-- `heimdall-server report resolve ID OUTCOME` says what came of a
+- `hermod-server report resolve ID OUTCOME` says what came of a
   report. `OUTCOME` is `acted`, `no-action` or `false`. It says "Report
   ID is resolved: acted on.", "no action." or "found false." A report
   that is not open is refused with "Report ID is not open." Moderators
@@ -423,9 +423,9 @@ report.
   minute if they are logged in, and otherwise when they next log in.
 - `false` counts against the reporter in what `report show` says of
   their earlier reports. To stop taking reports from an account, run
-  `heimdall-server user no-reports NAME`. Their reports are then
+  `hermod-server user no-reports NAME`. Their reports are then
   refused with "Your server does not take reports from your account."
-  `heimdall-server user reports-ok NAME` takes them again.
+  `hermod-server user reports-ok NAME` takes them again.
 - A reporter can take a report back from the apps while it is open.
   What it held is deleted at once. The server remembers only that the
   report was made and withdrawn.
@@ -450,7 +450,7 @@ report.
   withdrawn here when that server says its reporter took it back. Your
   staff then see "It is withdrawn by its reporter." A server can
   withdraw only the reports that it passed on itself.
-- `heimdall-server report delete ID` deletes a report and everything
+- `hermod-server report delete ID` deletes a report and everything
   the server remembers of it, at once. Moderators do the same in the
   apps.
 
@@ -484,7 +484,7 @@ text, and a suspension's with its end and its reason. Who is a
 staff member's address, or `operator` for the command line. Reading
 reports in the apps is not recorded.
 
-- `heimdall-server audit list` shows the entries, oldest first:
+- `hermod-server audit list` shows the entries, oldest first:
 
   ```
   2 entries.
@@ -528,7 +528,7 @@ the app:
 - "Passed on to example.net."
 
 A Moderator passes a report on from the apps, or you run
-`heimdall-server report forward ID` while the server is running. It
+`hermod-server report forward ID` while the server is running. It
 goes to the server the reported person or channel is on. If that is
 your server, it goes to the server that hosts the conversation. The
 command says "Passed report ID on to example.net, without the
@@ -588,9 +588,9 @@ logged at the `error` level as "a report from another server", with
 the reason and never with what the report says.
 
 When you do not want a report passed on, or it was not allowed, you can
-still act on your own server: `heimdall-server federation block-account
+still act on your own server: `hermod-server federation block-account
 ADDRESS` cuts one account on another server off, and
-`heimdall-server federation block DOMAIN` its whole server. See
+`hermod-server federation block DOMAIN` its whole server. See
 [which servers yours talks to](operating.md#which-servers-yours-talks-to).
 
 ### Warnings, suspensions and public channels
@@ -641,7 +641,7 @@ one of their apps is logged in, and at their next login otherwise.
   here."
 - The warning does nothing else. The account keeps working as before.
 
-The command is `heimdall-server user warn NAME TEXT`. It answers "Warned
+The command is `hermod-server user warn NAME TEXT`. It answers "Warned
 Kim. They are told now if they are logged in, and at their next login
 otherwise."
 
@@ -676,18 +676,18 @@ itself. An Admin can suspend an account; a Moderator cannot.
   reason.
 - Only an account on your server can be suspended. To keep an account
   on another server away from yours, use
-  `heimdall-server federation block-account ADDRESS`.
+  `hermod-server federation block-account ADDRESS`.
 
 The commands:
 
-- `heimdall-server user suspend NAME --for TIME` suspends the account.
+- `hermod-server user suspend NAME --for TIME` suspends the account.
   `TIME` is a length of time: `7d`, `12h`, `30m`, `"2 weeks"` or
   `"1d 12h"`. A day is 24 hours and a week is seven days. Months and
   years are refused, since their length depends on the date: write days
   or weeks. `--reason TEXT` gives the reason the person is told. It
   answers "Suspended Kim until 19 December 2026, 14:00 UTC. The
   suspension ends by itself."
-- `heimdall-server user unsuspend NAME` ends the suspension early: "Kim
+- `hermod-server user unsuspend NAME` ends the suspension early: "Kim
   can log in again." For an account that is not suspended: "Kim is not
   suspended."
 
@@ -725,12 +725,12 @@ touched. It lasts until a staff member lets the account back in.
 
 The commands:
 
-- `heimdall-server user restrict NAME` keeps the account out: "Kim is
+- `hermod-server user restrict NAME` keeps the account out: "Kim is
   kept out of public channels until you let them back in. Contacts and
   invite-only channels are not touched." For an address on another
   server: "sam@example.net is kept out of the public channels of
   example.org until you let them back in."
-- `heimdall-server user unrestrict NAME` lets it back in: "Kim can open
+- `hermod-server user unrestrict NAME` lets it back in: "Kim can open
   public channels again.", or "sam@example.net can open the public
   channels of example.org again."
 
@@ -790,10 +790,10 @@ Who sets it:
   it is `settings set local-account on`. They can turn it off again the
   same way.
 - An Admin or Owner, on the account's web page with **Make NAME local
-  to this server**, or with `heimdall-server user local NAME`. Set this
+  to this server**, or with `hermod-server user local NAME`. Set this
   way, the person cannot turn it off. Their app says that the server's
   Admins set it. **Let NAME reach other servers again**, or
-  `heimdall-server user federated NAME`, undoes it and gives the choice
+  `hermod-server user federated NAME`, undoes it and gives the choice
   back to the person. Staff act on nobody at their own role or above,
   and not on themselves: an Admin changes their own account in their
   app. Moderators cannot set it.
@@ -821,18 +821,18 @@ another server stay registered there until the device next connects.
 
 The commands:
 
-- `heimdall-server user local NAME` makes the account local: "Kim is
+- `hermod-server user local NAME` makes the account local: "Kim is
   local to example.org now. Other servers get the answer for an account
   that does not exist, and the account cannot reach other servers or be
   in a channel they can reach. Its contacts on other servers stay in its
   list as not reachable. The person cannot change this themself."
-- `heimdall-server user federated NAME` undoes it: "Kim can reach other
+- `hermod-server user federated NAME` undoes it: "Kim can reach other
   servers again, and they can find the account. Channels it left have to
   be joined again."
 
 ## Account commands
 
-Every `heimdall-server user` command:
+Every `hermod-server user` command:
 
 - `user add NAME`: creates an account, asking for its password twice
   ("New password:", then "Confirm password:"). Add `--owner` to make it
@@ -851,7 +851,7 @@ Every `heimdall-server user` command:
   After them come the accounts of other servers that are kept out of
   this server's public channels, such as "sam@example.net (on another
   server, kept out of this server's public channels)". With none: "No
-  accounts yet. Add one with: heimdall-server user add NAME".
+  accounts yet. Add one with: hermod-server user add NAME".
 - `user make-owner NAME`: makes the account an Owner, and an Admin.
 - `user remove-owner NAME`: takes away the Owner role; the account stays
   an Admin.
@@ -920,7 +920,7 @@ itself. Keep passwords out of command lines and shell history; for
 example, read it from a file only you can read:
 
 ```sh
-sudo -u heimdall heimdall-server user add kim --password-stdin < kim-password.txt
+sudo -u heimdall hermod-server user add kim --password-stdin < kim-password.txt
 ```
 
 ## Two-step verification
@@ -935,7 +935,7 @@ Someone who has lost their authenticator app, their passkeys and their
 backup codes can be let back in:
 
 ```sh
-heimdall-server user second-factor-off NAME
+hermod-server user second-factor-off NAME
 ```
 
 It answers "Turned off the authenticator app, passkeys and backup codes

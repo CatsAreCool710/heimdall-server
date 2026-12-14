@@ -2128,14 +2128,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
-name = "heimdall-build"
+name = "hermod-build"
 version = "0.1.0"
 dependencies = [
  "vergen-gitcl",
 ]
 
 [[package]]
-name = "heimdall-e2ee"
+name = "hermod-e2ee"
 version = "0.1.0"
 dependencies = [
  "aes-siv",
@@ -2145,7 +2145,7 @@ dependencies = [
  "chacha20poly1305",
  "crypto_box",
  "ed25519-dalek",
- "heimdall-proto",
+ "hermod-proto",
  "openmls",
  "openmls_basic_credential",
  "openmls_rust_crypto",
@@ -2164,7 +2164,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "heimdall-opaque"
+name = "hermod-opaque"
 version = "0.1.0"
 dependencies = [
  "argon2 0.5.3",
@@ -2176,17 +2176,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "heimdall-opaque-wasm"
+name = "hermod-opaque-wasm"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.2.17",
- "heimdall-opaque",
+ "hermod-opaque",
  "wasm-bindgen",
 ]
 
 [[package]]
-name = "heimdall-proto"
+name = "hermod-proto"
 version = "0.1.0"
 dependencies = [
  "base16ct 0.2.0",
@@ -2214,7 +2214,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "heimdall-server"
+name = "hermod-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -2226,10 +2226,10 @@ dependencies = [
  "futures-util",
  "governor",
  "headers",
- "heimdall-build",
- "heimdall-e2ee",
- "heimdall-opaque",
- "heimdall-proto",
+ "hermod-build",
+ "hermod-e2ee",
+ "hermod-opaque",
+ "hermod-proto",
  "hex",
  "http",
  "http-body-util",
@@ -2267,14 +2267,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "heimdall-server-bin"
+name = "hermod-server-bin"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "heimdall-proto",
- "heimdall-server",
- "heimdall-web",
+ "hermod-proto",
+ "hermod-server",
+ "hermod-web",
  "jiff 1.1.1",
  "rpassword",
  "rustix",
@@ -2287,7 +2287,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "heimdall-web"
+name = "hermod-web"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -2297,9 +2297,9 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "futures-util",
- "heimdall-opaque",
- "heimdall-proto",
- "heimdall-server",
+ "hermod-opaque",
+ "hermod-proto",
+ "hermod-server",
  "hex",
  "maud",
  "oauth2",

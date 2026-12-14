@@ -26,13 +26,13 @@ logging in, accounts and running the server, and OAuth for other apps.
 
 ## Layout
 
-- `crates/heimdall-server`: the server itself, as a library: the relay,
+- `crates/hermod-server`: the server itself, as a library: the relay,
   accounts, the database and the discovery document.
-- `crates/heimdall-web`: the optional web pages and OAuth for apps.
-- `crates/heimdall-opaque-wasm`: the OPAQUE password code compiled to
+- `crates/hermod-web`: the optional web pages and OAuth for apps.
+- `crates/hermod-opaque-wasm`: the OPAQUE password code compiled to
   WebAssembly for the web pages. Its built files are kept in
-  `crates/heimdall-web/assets`.
-- `crates/heimdall-server-bin`: the `heimdall-server` program, with the
+  `crates/hermod-web/assets`.
+- `crates/hermod-server-bin`: the `hermod-server` program, with the
   web pages unless it is built without them.
 - `protocol/`: the wire protocol and encryption shared with the apps, a
   git submodule (the heimdall-protocol repository).
@@ -54,8 +54,8 @@ makepkg -si
 Set your domain in `/etc/heimdall/heimdall.toml`, then:
 
 ```sh
-heimdall-server config check
-sudo -u heimdall heimdall-server user add yourname --owner
+hermod-server config check
+sudo -u heimdall hermod-server user add yourname --owner
 sudo systemctl enable --now heimdall
 ```
 

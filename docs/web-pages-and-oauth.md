@@ -24,7 +24,7 @@ enabled = true
 
 - `enabled = false` turns them off, OAuth included, and their addresses
   are not found. Accounts are then made in the apps or with
-  `heimdall-server user add`, and apps cannot log in through the browser.
+  `hermod-server user add`, and apps cannot log in through the browser.
 - `bind` serves the pages and the OAuth endpoints on an address of their
   own instead of beside the WebSocket. `/ws` and `/.well-known/heimdall`
   stay on `[server] bind`, which then answers "not found" for the pages.
@@ -103,13 +103,13 @@ Admins and Owners) or **Log in** and **Sign up**.
 - `/admin/reports`, **Reports**, for the server's Owners, Admins and
   Moderators. The site header shows **Reports** to them. It lists the
   open reports, grouped by whom or what they are about, as
-  `heimdall-server report list` does: a line that sums up each group,
+  `hermod-server report list` does: a line that sums up each group,
   then a link for each report that says who sent it, what kind of thing
   happened and how much it holds. **Also show the reports that are
   resolved or withdrawn** shows all of them. The list shows nothing that
   a report holds.
 - `/admin/reports/ID`, **Report about NAME**: one report in full, as
-  `heimdall-server report show ID` prints it. Its sections:
+  `hermod-server report show ID` prints it. Its sections:
   - **The report**: who sent it, about whom, what happened, its items
     and its note, the reporter's earlier reports, how old both accounts
     are, and what the staff did before about the same person or

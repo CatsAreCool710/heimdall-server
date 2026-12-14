@@ -6,14 +6,14 @@
 # build from source.
 #
 # By hand:
-#   sudo install -m 755 target/release/heimdall-server /usr/bin/
+#   sudo install -m 755 target/release/hermod-server /usr/bin/
 #   sudo install -m 644 packaging/systemd/heimdall.sysusers /usr/lib/sysusers.d/heimdall.conf
 #   sudo install -m 644 packaging/systemd/heimdall.tmpfiles /usr/lib/tmpfiles.d/heimdall.conf
 #   sudo systemd-sysusers && sudo systemd-tmpfiles --create
-#   sudo heimdall-server --config /etc/heimdall/heimdall.toml config init --domain ptt.example.org
+#   sudo hermod-server --config /etc/heimdall/heimdall.toml config init --domain ptt.example.org
 #   (set [database] path = "/var/lib/heimdall/heimdall.db" in that file)
 #   sudo install -m 644 packaging/systemd/heimdall.service /etc/systemd/system/
-#   sudo -u heimdall heimdall-server --config /etc/heimdall/heimdall.toml user add yourname --admin
+#   sudo -u heimdall hermod-server --config /etc/heimdall/heimdall.toml user add yourname --admin
 #   sudo systemctl enable --now heimdall
 #
 # Logs: journalctl -u heimdall -f
@@ -38,12 +38,12 @@ Environment=HEIMDALL_CONFIG=/etc/heimdall/heimdall.toml
 Type=notify
 NotifyAccess=main
 WatchdogSec=30
-ExecStart=/usr/bin/heimdall-server serve
+ExecStart=/usr/bin/hermod-server serve
 # systemctl reload heimdall: read [logging] level from the config again,
 # without a restart. Nothing else is read again.
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
-# A restart planned ahead (heimdall-server server restart) ends the
+# A restart planned ahead (hermod-server server restart) ends the
 # program with 75: started again, and not counted as a failure.
 RestartForceExitStatus=75
 SuccessExitStatus=75

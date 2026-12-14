@@ -53,7 +53,7 @@ Serve it over HTTPS.
 
 `packaging/nginx.conf` is a complete site for the server on its own host.
 The Arch package installs it as
-`/usr/share/doc/heimdall-server/nginx.conf`. Its example has people
+`/usr/share/doc/hermod-server/nginx.conf`. Its example has people
 addressed as `kim@example.org`, the server on `heimdall.example.org`,
 Heimdall on `127.0.0.1:7373`, and in `heimdall.toml`:
 

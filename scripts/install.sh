@@ -21,14 +21,14 @@ if [ -f Cargo.toml ]; then
     if [ ! -f protocol/Cargo.toml ]; then
         git submodule update --init
     fi
-    HEIMDALL_DEFAULT_CONFIG=/etc/heimdall/heimdall.toml cargo build --locked --release -p heimdall-server-bin
-    bin=${CARGO_TARGET_DIR:-target}/release/heimdall-server
+    HEIMDALL_DEFAULT_CONFIG=/etc/heimdall/heimdall.toml cargo build --locked --release -p hermod-server-bin
+    bin=${CARGO_TARGET_DIR:-target}/release/hermod-server
 else
     # A release archive: the server is built already.
-    bin=./heimdall-server
+    bin=./hermod-server
 fi
 
-sudo install -m 755 "$bin" /usr/bin/heimdall-server
+sudo install -m 755 "$bin" /usr/bin/hermod-server
 sudo install -Dm 644 packaging/systemd/heimdall.sysusers /usr/lib/sysusers.d/heimdall.conf
 sudo install -Dm 644 packaging/systemd/heimdall.tmpfiles /usr/lib/tmpfiles.d/heimdall.conf
 sudo install -Dm 644 packaging/systemd/heimdall.service /usr/lib/systemd/system/heimdall.service
@@ -39,7 +39,7 @@ config=/etc/heimdall/heimdall.toml
 if sudo test -e "$config"; then
     echo "Keeping the existing $config."
 else
-    sudo heimdall-server --config "$config" config init --domain "$domain"
+    sudo hermod-server --config "$config" config init --domain "$domain"
     sudo sed -i 's|^path = "heimdall.db"|path = "/var/lib/heimdall/heimdall.db"|' "$config"
     sudo systemd-tmpfiles --create /usr/lib/tmpfiles.d/heimdall.conf
 fi
@@ -48,7 +48,7 @@ sudo systemctl daemon-reload
 cat <<END
 
 Installed. Next:
-  sudo -u heimdall heimdall-server user add yourname --admin
+  sudo -u heimdall hermod-server user add yourname --admin
   sudo systemctl enable --now heimdall
 Put nginx in front for TLS: packaging/nginx.conf.
 Open UDP port 7373 for QUIC, and for your Let's Encrypt certificate there

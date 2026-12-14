@@ -6,14 +6,14 @@ announcements, channels, federation, limits and what a server needs.
 
 ## Every command
 
-`heimdall-server` with no command, or `heimdall-server serve`, starts the
+`hermod-server` with no command, or `hermod-server serve`, starts the
 server. Every command takes `--config PATH` (see
 [which file is read](configuration.md#which-file-is-read)), and
-`heimdall-server --version` shows the version and the build it came from.
+`hermod-server --version` shows the version and the build it came from.
 The other commands work whether the server is running or not. Run them as
-the server's own user, `sudo -u heimdall heimdall-server ...`; see
+the server's own user, `sudo -u heimdall hermod-server ...`; see
 [the heimdall user](install.md#the-heimdall-user-and-where-files-go).
-`heimdall-server help COMMAND` shows each command's own help.
+`hermod-server help COMMAND` shows each command's own help.
 
 - `serve`: start the server.
 - `server status`: this program's version, its config and database, and
@@ -111,7 +111,7 @@ What each level holds:
   the server otherwise remembers about who did what.
 
   One `debug` line can be turned on alone, to see how long the server
-  holds sound: set `RUST_LOG=info,heimdall_server::voice_timing=debug`.
+  holds sound: set `RUST_LOG=info,hermod_server::voice_timing=debug`.
   When a talk in a conversation ends, the server then writes "a talk's
   sound, from read to handed on" with the talk's stream number, how
   many packets it passed on (`packets`) and dropped for being more than
@@ -132,7 +132,7 @@ whom it names, keys, passwords, tokens or login links.
 
 To keep a record of what the server's staff did without turning on
 `debug` everywhere, give that part of the server its own level:
-`level = "info,heimdall_server::admin=debug"`.
+`level = "info,hermod_server::admin=debug"`.
 
 Each connection's lines carry a short random id, as `conn{id=7f3a}`, so
 one connection can be followed through the log. The id is made up for the
@@ -199,7 +199,7 @@ To give people time to finish what they are saying, schedule the restart
 ahead:
 
 ```sh
-sudo -u heimdall heimdall-server server restart --in 5m --reason "Updating."
+sudo -u heimdall hermod-server server restart --in 5m --reason "Updating."
 ```
 
 `--in` takes `5m`, `1h30m`, `90s` or `2 hours`; a bare number is
@@ -220,9 +220,9 @@ and again ten minutes, one minute and ten seconds before."
   the one that starts.
 - Without systemd, whatever runs the server must start it again when it
   ends with status 75.
-- `heimdall-server server restart` alone says what is scheduled, or "No
+- `hermod-server server restart` alone says what is scheduled, or "No
   restart is scheduled."
-- `heimdall-server server restart --cancel` calls it off, and everyone
+- `hermod-server server restart --cancel` calls it off, and everyone
   hears that too.
 - Owners can do the same from the apps.
 - The plan is kept in the database. A server that was down when its time
@@ -297,7 +297,7 @@ of its own:
 
 - **The server's OPAQUE key.** No password works without it: restoring a
   database without it means every account's password must be set again.
-  `heimdall-server config check` shows its fingerprint, so you can tell
+  `hermod-server config check` shows its fingerprint, so you can tell
   whether a backup has the same key. Someone with this key and the
   accounts' records could try to guess passwords offline, so keep backups
   as private as the server.
@@ -366,7 +366,7 @@ they leave the machine. The config file holds no secrets of its own.
 
 Tokens are kept hashed, so a copy of the database does not let anyone log
 in as someone else. If you think someone had the running server itself,
-end every login with `heimdall-server user logout --everyone --everywhere`;
+end every login with `hermod-server user logout --everyone --everywhere`;
 see [account commands](accounts.md#account-commands).
 
 The database uses SQLite's secure delete, so what is deleted is
@@ -385,9 +385,9 @@ schedule that matches your stored history settings.
 3. Install the new version: `makepkg -si` again, `scripts/install.sh`
    again, or the new program by hand.
 4. See what the update will do to the database:
-   `sudo -u heimdall heimdall-server server status`.
+   `sudo -u heimdall hermod-server server status`.
 5. Schedule the restart:
-   `sudo -u heimdall heimdall-server server restart --in 5m --reason "Updating."`
+   `sudo -u heimdall hermod-server server restart --in 5m --reason "Updating."`
    Everyone hears it now and as it comes closer, and the server restarts
    on the new version by itself; see
    [restarting with a warning](#restarting-with-a-warning). Or, to
@@ -396,7 +396,7 @@ schedule that matches your stored history settings.
 
 The program updates the database itself: its migrations are built in, and
 each runs once, in order, the first time the new program opens the
-database (the server starting, or any `heimdall-server` command that
+database (the server starting, or any `hermod-server` command that
 opens it for writing). There is no going back: an older program refuses
 a database a newer one has updated, with "updating the database schema
 (is the server older than the database?)". To go back to an older
@@ -431,7 +431,7 @@ with backups of their own. It is on to start with.
 ### Seeing and running an update's migrations
 
 ```sh
-sudo -u heimdall heimdall-server server status
+sudo -u heimdall hermod-server server status
 ```
 
 shows the program's version and build, the config file and database it
@@ -442,7 +442,7 @@ earlier updates. It changes nothing, works while the server runs, and may
 be run as root.
 
 ```sh
-sudo -u heimdall heimdall-server server migrate
+sudo -u heimdall hermod-server server migrate
 ```
 
 runs the waiting migrations without starting the server, and says "Ran N
@@ -513,7 +513,7 @@ They come from the server, not from a person in a conversation, so they
 are not end-to-end encrypted. Each is at most 2,000 characters.
 
 ```sh
-heimdall-server announce "Maintenance tonight from 22:00."
+hermod-server announce "Maintenance tonight from 22:00."
 ```
 
 It answers "Announced. Users logged in hear it within a minute; the
@@ -528,10 +528,10 @@ can ask their app to read it again. It comes from `[server] motd` or
 runs:
 
 ```sh
-heimdall-server motd
-heimdall-server motd "Welcome to example.org. Be kind."
-heimdall-server motd --clear
-heimdall-server motd --reset
+hermod-server motd
+hermod-server motd "Welcome to example.org. Be kind."
+hermod-server motd --clear
+hermod-server motd --reset
 ```
 
 Each shows the message of the day afterward, or "There is no message of
@@ -1203,9 +1203,9 @@ servers goes over QUIC, so talking across servers needs
    [the voice link between servers](tls-and-nginx.md#the-voice-link-between-servers).
 5. Restart the server. It makes its signing key the first time it starts
    with federation on.
-6. Run `heimdall-server config check`. It shows "Federation: on", the
+6. Run `hermod-server config check`. It shows "Federation: on", the
    address other servers reach yours at, and the signing key.
-7. Run `heimdall-server federation ping DOMAIN` against a server you
+7. Run `hermod-server federation ping DOMAIN` against a server you
    know. See [checking that two servers accept each other](#checking-that-two-servers-accept-each-other).
 
 To turn it off, set `enabled = false` and restart the server. The keys
@@ -1396,7 +1396,7 @@ seconds, what your server held for it is deleted, and your people get
 your server keeps of those conversations for your own people stays
 until its history settings delete it.
 
-`heimdall-server federation list` shows, for each server, how many items
+`hermod-server federation list` shows, for each server, how many items
 wait to be sent to it and their size.
 
 ### Signing keys
@@ -1404,15 +1404,15 @@ wait to be sent to it and their size.
 Every request from your server to another is signed with an Ed25519 key.
 Other servers check the signature against the keys in your discovery
 document. The server makes the key the first time it starts with
-federation on and keeps it in the database. `heimdall-server config
-check` and `heimdall-server federation list` show its id and its
+federation on and keeps it in the database. `hermod-server config
+check` and `hermod-server federation list` show its id and its
 fingerprint.
 
 The server replaces the key by itself every `[federation] key_days` days,
 365 to start with. To replace it yourself:
 
 ```sh
-heimdall-server federation rotate-key
+hermod-server federation rotate-key
 ```
 
 It says "Made key ID, fingerprint FINGERPRINT. It is published at once
@@ -1426,7 +1426,7 @@ If a key may have leaked, for example with a copy of the database, revoke
 it:
 
 ```sh
-heimdall-server federation revoke-key ID
+hermod-server federation revoke-key ID
 ```
 
 It says "Revoked key ID. This server signs with key NEW." The revoked key
@@ -1461,21 +1461,21 @@ does not talk to", with the domain and the number of notes. People on
 your server who look someone up there are told that their server does
 not talk to that server.
 
-- `heimdall-server federation block DOMAIN` blocks a server. It says
+- `hermod-server federation block DOMAIN` blocks a server. It says
   "Blocked DOMAIN. Its requests are refused and none are sent to it. A
   running server follows within seconds."
-- `heimdall-server federation allow DOMAIN` allows a server when the mode
+- `hermod-server federation allow DOMAIN` allows a server when the mode
   is `"allowlist"`. If the server is blocked in the config file or the
   block file, it says so: take it out there too.
-- `heimdall-server federation unblock DOMAIN` undoes `block` or `allow`
+- `hermod-server federation unblock DOMAIN` undoes `block` or `allow`
   for a server. It cannot undo a block in the config file or the block
   file, and says where the block is.
-- `heimdall-server federation forget DOMAIN` deletes what is kept of a
+- `hermod-server federation forget DOMAIN` deletes what is kept of a
   server: its discovery document, when it was seen and its request
   counts. Its place on the lists stays. The next time the two servers
   talk, it counts as a new server.
 
-- `heimdall-server federation block-account ADDRESS` cuts one account
+- `hermod-server federation block-account ADDRESS` cuts one account
   on another server off from yours, such as `kim@example.net`. Your
   server drops the contact requests and channel invites that account
   leaves for your people, and answers its server as if they were left.
@@ -1504,7 +1504,7 @@ not talk to that server.
     account's lookups from anyone else's on its server. What a lookup
     gives lets nobody reach your people: the account's requests and
     invites are dropped all the same.
-- `heimdall-server federation unblock-account ADDRESS` undoes that. It
+- `hermod-server federation unblock-account ADDRESS` undoes that. It
   says "Unblocked ADDRESS."
 
 A running server follows each of these within 5 seconds, without a
@@ -1512,7 +1512,7 @@ restart. Changes to `mode`, `allow` and `block` in the config file need
 a restart. The block file does not: the server reads it again within 5
 seconds of a change.
 
-`heimdall-server federation list` shows, one on each line:
+`hermod-server federation list` shows, one on each line:
 
 - Whether federation is on, and with which servers.
 - Each signing key: "signs now", "signs from TIME", "replaced",
@@ -1539,7 +1539,7 @@ not blocked, and the entry matters only if you change the mode later.
 
 One operator makes the ticket and the other uses it:
 
-1. On the first server, run `heimdall-server federation pair create`.
+1. On the first server, run `hermod-server federation pair create`.
    It prints the ticket on a line of its own, such as
    `heimdall-pair:example.org#AAECAwQFBgcICQoLDA0ODw`, and then "That is
    pairing ticket number 1. It pairs one server with example.org, and
@@ -1549,7 +1549,7 @@ One operator makes the ticket and the other uses it:
 2. Give the ticket to the other server's operator in a way you trust.
    Whoever holds it can pair one server with yours until it ends.
 3. On the second server, the operator runs
-   `heimdall-server federation pair use`, and types or pastes the
+   `hermod-server federation pair use`, and types or pastes the
    ticket and presses Enter. The command reads the ticket from standard
    input, so that it is never on a command line or in the shell's
    history. At a terminal the ticket is not shown as it is typed. A
@@ -1616,17 +1616,17 @@ pairing lifts no block." Take the block away first.
 If the first server took the ticket and its answer was lost on the way,
 the first server lists the second and the second does not list the
 first. The record on the first server shows the pairing. On the second
-server, run `heimdall-server federation allow DOMAIN`, or ask for a new
+server, run `hermod-server federation allow DOMAIN`, or ask for a new
 ticket.
 
-- `heimdall-server federation pair list` lists the tickets that still
+- `hermod-server federation pair list` lists the tickets that still
   pair a server: each one's number, who made it and when, and when it
   ends. It says "There are no open pairing tickets." when there are
   none.
-- `heimdall-server federation pair revoke ID` revokes a ticket that has
+- `hermod-server federation pair revoke ID` revokes a ticket that has
   not been used, by its number. It says "Revoked pairing ticket number
   ID."
-- To undo a pairing, run `heimdall-server federation unblock DOMAIN` on
+- To undo a pairing, run `hermod-server federation unblock DOMAIN` on
   each server, which takes the other off the allow list, or
   `federation block DOMAIN`.
 
@@ -1637,7 +1637,7 @@ server's domain.
 ### Checking that two servers accept each other
 
 ```sh
-heimdall-server federation ping example.net
+hermod-server federation ping example.net
 ```
 
 Your server must be running: the other server checks the request against

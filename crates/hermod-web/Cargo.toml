@@ -1,0 +1,45 @@
+[package]
+name = "hermod-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Heimdall's web pages: sign-up, log-in, account and admin pages, and OAuth for apps"
+
+[dependencies]
+hermod-server = { path = "../hermod-server" }
+hermod-proto = { path = "../../protocol/crates/hermod-proto" }
+axum = { version = "0.8.9", features = ["json"] }
+axum-extra = { version = "0.12.6", features = ["cookie", "typed-header"] }
+tokio = { version = "1.54.1", features = ["macros", "net", "rt"] }
+tracing = "0.1.44"
+anyhow = "1.0.105"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+base64 = "0.23.1"
+maud = { version = "0.27.0", features = ["axum"] }
+url = "2.5.9"
+qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
+subtle = "2.6.1"
+oxide-auth = "0.6.1"
+oxide-auth-async = "0.2.1"
+oxide-auth-axum = "0.6.0"
+async-trait = "0.1"
+oauth2 = { version = "5.0.0", default-features = false }
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "alloc"] }
+# Passkeys. "conditional-ui" gives discoverable logins: a passkey alone,
+# without typing a name first.
+webauthn-rs = { version = "0.6.3", default-features = false, features = ["conditional-ui"] }
+# Subresource Integrity hashes of the pages' scripts.
+sha2 = "0.11.3"
+hex = "0.4.3"
+
+[dev-dependencies]
+futures-util = "0.3.34"
+reqwest = { version = "0.13.5", default-features = false, features = ["form"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread"] }
+hermod-opaque = { path = "../../protocol/crates/hermod-opaque" }
+totp-rs = { version = "6.0.0", default-features = false, features = ["std", "otpauth"] }
+webauthn-authenticator-rs = { version = "0.6.3", features = ["softpasskey"] }
+tokio-tungstenite = "0.30.0"

@@ -6,13 +6,13 @@ end-to-end encrypted push-to-talk system, and very experimental.
 
 ## Layout
 
-- `crates/heimdall-server`: the library: connections, rooms, the relay,
+- `crates/hermod-server`: the library: connections, rooms, the relay,
   the database (`db.rs`, sqlx with SQLite) and its migrations
   (`migrations/`, one new file per schema change, never edit a released
   one).
-- `crates/heimdall-web`: the optional web pages (maud, axum) and OAuth.
-- `crates/heimdall-server-bin`: the `heimdall-server` program and its
-  operator commands (clap). Build it with `-p heimdall-server-bin`.
+- `crates/hermod-web`: the optional web pages (maud, axum) and OAuth.
+- `crates/hermod-server-bin`: the `hermod-server` program and its
+  operator commands (clap). Build it with `-p hermod-server-bin`.
 - `protocol/`: the heimdall-protocol repository as a submodule, pinned to
   one commit. Change the protocol there first, then move the pin here.
 - `docs/`: operator docs. `packaging/`: Arch package, systemd units, nginx.

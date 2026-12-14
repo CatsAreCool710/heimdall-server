@@ -22,7 +22,7 @@ if [ -f .gitmodules ]; then
         git -C "$path" archive --format=tar --prefix="$prefix/$path/" HEAD | tar -x -C "$stage"
     done
 fi
-# What a build from it is named, as git would have said (heimdall-build).
+# What a build from it is named, as git would have said (hermod-build).
 {
     echo "commit=$(git rev-parse HEAD)"
     echo "date=$(git log -1 --format=%cs HEAD)"

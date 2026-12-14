@@ -21,7 +21,7 @@ CONFIG=$DEV/heimdall.toml
 ACCOUNTS=$DEV/test-accounts.txt
 DOMAIN=heimdall.test
 TARGET=${CARGO_TARGET_DIR:-target}
-SERVER=$TARGET/debug/heimdall-server
+SERVER=$TARGET/debug/hermod-server
 
 usage() {
     sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
@@ -29,7 +29,7 @@ usage() {
 }
 
 build() {
-    cargo build --locked -p heimdall-server-bin
+    cargo build --locked -p hermod-server-bin
 }
 
 server() {

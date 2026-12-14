@@ -7,7 +7,7 @@ them.
 
 ## Which file is read
 
-Every `heimdall-server` command takes `--config PATH`, or `-c PATH`. The
+Every `hermod-server` command takes `--config PATH`, or `-c PATH`. The
 `HEIMDALL_CONFIG` environment variable does the same. With neither, the
 program reads the file it was built to read: `/etc/heimdall/heimdall.toml`
 for the Arch package and `scripts/install.sh`, and `heimdall.toml` in the
@@ -23,12 +23,12 @@ file) are relative to the folder the config file is in.
 To write a commented file to start from:
 
 ```sh
-heimdall-server config init --domain example.org
+hermod-server config init --domain example.org
 ```
 
 It refuses to replace a file that exists, with "PATH already exists; add
 --force to overwrite it". Add `--force` to overwrite it. It then says
-"Wrote PATH. Edit it, then add an account with: heimdall-server user add
+"Wrote PATH. Edit it, then add an account with: hermod-server user add
 NAME".
 
 Run in a terminal, `config init` first asks "Talk to the servers of other
@@ -41,7 +41,7 @@ file.", or the same with "off". See [`[federation]`](#federation).
 After every edit, run:
 
 ```sh
-heimdall-server config check
+hermod-server config check
 ```
 
 Unknown keys and values out of range are errors, not ignored, so a typo is
@@ -136,7 +136,7 @@ values instead, apart from the name and who can sign up.
   `trusted_proxies`.
 
 Admins can change the message of the day while the server runs. That
-counts instead of `motd` and `motd_file` until `heimdall-server motd
+counts instead of `motd` and `motd_file` until `hermod-server motd
 --reset`. See
 [announcements and the message of the day](operating.md#announcements-and-the-message-of-the-day).
 
@@ -359,7 +359,7 @@ apps.
   limited. Deleting a channel frees its slot. At the limit, the person
   reads "You have 25 invite-only channels, the most this server allows
   one account. Deleting one frees a slot." An Admin can give one account
-  its own number with `heimdall-server user channels NAME N`; see
+  its own number with `hermod-server user channels NAME N`; see
   [account commands](accounts.md#account-commands).
 
 Both limits count the channels an account created on this server and that
@@ -424,7 +424,7 @@ get in, and its app says "General on example.org takes no more
 members from example.net: it has 500 members from there, the most it
 allows one other server." Your own server's accounts are not held to a share, and a
 channel with no member limit has none. An Admin can give one channel its own number with
-`heimdall-server channel max-members NAME N`, or on the `/admin` web
+`hermod-server channel max-members NAME N`, or on the `/admin` web
 page; see [a channel's own member limit](operating.md#a-channels-own-member-limit).
 
 - `auto_join` (`[]` to start with, none): public channels everyone's apps
@@ -451,7 +451,7 @@ OAuth endpoints apps use to log in through the browser. See
 [Web pages and logging in through the browser](web-pages-and-oauth.md).
 
 - `enabled` (`true` to start with): serve them. Off, their addresses are
-  not found, accounts are made from the apps or with `heimdall-server user
+  not found, accounts are made from the apps or with `hermod-server user
   add`, and apps cannot log in through the browser.
 - `bind` (not set to start with): serve them on a TCP address of their
   own, such as `"127.0.0.1:7374"`, instead of beside the WebSocket on
@@ -465,7 +465,7 @@ pages on, but this build of the server has none: they are off".
 ## `[logging]`
 
 - `level` (`"info"` to start with): a level (`error`, `warn`, `info`,
-  `debug` or `trace`) or a filter such as `"info,heimdall_server=debug"`.
+  `debug` or `trace`) or a filter such as `"info,hermod_server=debug"`.
   The `RUST_LOG` environment variable overrides it. `systemctl reload
   heimdall` reads it again without a restart. See [logs](operating.md#logs)
   for what each level holds.
@@ -550,7 +550,7 @@ turn it on: it says what other servers learn, and what to add to nginx.
   must be restarted after you change it.
 - `mode` (`"open"` to start with): `"open"` talks to every server that is
   not blocked. `"allowlist"` talks only to the servers in `allow`, and to
-  those you allow with `heimdall-server federation allow`.
+  those you allow with `hermod-server federation allow`.
 - `allow` (empty to start with): the domains the server talks to when
   `mode` is `"allowlist"`. In `"open"` mode it changes nothing.
 - `block` (empty to start with): domains the server never talks to. A
@@ -595,7 +595,7 @@ A domain in `allow`, `block` and the block file is a name such as
 whose own `[server] domain` has a port cannot federate, unless it is a
 test server under `.test` or `.localhost`.
 
-The lists you change with `heimdall-server federation block`, `allow` and
+The lists you change with `hermod-server federation block`, `allow` and
 `unblock` are kept in the database, beside the ones in this file. See
 [which servers yours talks to](operating.md#which-servers-yours-talks-to).
 
