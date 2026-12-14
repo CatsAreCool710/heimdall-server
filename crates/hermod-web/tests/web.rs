@@ -142,7 +142,7 @@ impl Site {
         );
         let set = res.headers()["set-cookie"].to_str().unwrap().to_string();
         for part in [
-            "__Host-heimdall=",
+            "__Host-hermod=",
             "Secure",
             "HttpOnly",
             "SameSite=Strict",
@@ -400,7 +400,7 @@ async fn login_link_and_qr_code() {
         .await;
     let page = res.text().await.unwrap();
     assert!(
-        page.contains("heimdall://login?address=Kim%40example.org&amp;server="),
+        page.contains("hermod://login?address=Kim%40example.org&amp;server="),
         "{page}"
     );
     assert!(page.contains("<svg"), "QR code missing");

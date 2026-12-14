@@ -18,7 +18,7 @@ never open `[server] bind` to the network: put nginx in front.
 ## How the apps find the server
 
 People type only their address, such as `kim@example.org`. The apps fetch
-`https://example.org/.well-known/heimdall`, the discovery document, which
+`https://example.org/.well-known/hermod`, the discovery document, which
 says where to connect. Its fields:
 
 - `domain`: the people's domain.
@@ -40,7 +40,7 @@ says where to connect. Its fields:
   with `id`, `key` and `expires`), keys it revoked (`revoked`), `contact`
   and the largest message it takes (`max_frame`).
 
-The server serves this document itself at `/.well-known/heimdall`. When
+The server serves this document itself at `/.well-known/hermod`. When
 the server runs on another host than the domain, the domain must pass that
 one address on to it (see [the people's domain](#the-peoples-domain)), and
 `[server] websocket_url` must say where the WebSocket is.
@@ -99,7 +99,7 @@ the certificate lines to this site.
 
 If the web pages have their own address (`[web] bind`), point the page
 locations at an upstream for it, as the comment near the top of the sample
-shows. `/ws` and `/.well-known/heimdall` stay on the main address. If the
+shows. `/ws` and `/.well-known/hermod` stay on the main address. If the
 web pages are off, the page locations can go; the server answers them
 with "not found" anyway.
 
@@ -173,7 +173,7 @@ When `example.org` already has a website on the same machine, add this one
 location to its server block:
 
 ```nginx
-location = /.well-known/heimdall {
+location = /.well-known/hermod {
     proxy_pass http://127.0.0.1:7373;
     proxy_set_header Host $host;
     add_header Access-Control-Allow-Origin "*";
@@ -184,10 +184,10 @@ If `example.org` is on another machine, serve the document there as a
 file instead. Copy what your server answers, on the server's machine:
 
 ```sh
-curl -H 'Host: heimdall.example.org' http://127.0.0.1:7373/.well-known/heimdall
+curl -H 'Host: heimdall.example.org' http://127.0.0.1:7373/.well-known/hermod
 ```
 
-Serve that text at `/.well-known/heimdall` with `default_type
+Serve that text at `/.well-known/hermod` with `default_type
 application/json` and `Access-Control-Allow-Origin "*"`. A copy must be
 updated by hand whenever the server's answer changes: a new protocol
 version, the QUIC settings, the server's own certificate, the server's
@@ -200,7 +200,7 @@ with a key the document does not list. Pass the address on to the server
 instead:
 
 ```nginx
-location = /.well-known/heimdall {
+location = /.well-known/hermod {
     proxy_pass https://heimdall.example.org;
     proxy_set_header Host heimdall.example.org;
     proxy_ssl_server_name on;

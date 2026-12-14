@@ -43,7 +43,7 @@ use crate::{passkeys, password, reports, security};
 
 pub(crate) use hermod_server::accounts::capitalize;
 
-const COOKIE: &str = "__Host-heimdall";
+const COOKIE: &str = "__Host-hermod";
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
@@ -881,7 +881,7 @@ async fn make_link(
         Err(e) => return internal(e),
     };
     let address = format!("{}@{}", s.account.username, state.config().domain);
-    let mut link = url::Url::parse("heimdall://login").expect("valid URL");
+    let mut link = url::Url::parse("hermod://login").expect("valid URL");
     link.query_pairs_mut()
         .append_pair("address", &address)
         .append_pair("server", &websocket_url(state.config(), &headers))

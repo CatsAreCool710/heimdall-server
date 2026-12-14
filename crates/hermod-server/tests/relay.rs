@@ -4408,7 +4408,7 @@ async fn http_get(server: &Server, path: &str, host: &str) -> String {
 #[tokio::test]
 async fn discovery_document() {
     let server = start().await;
-    let response = http_get(&server, "/.well-known/heimdall", "ptt.example.org").await;
+    let response = http_get(&server, "/.well-known/hermod", "ptt.example.org").await;
     let body = response.split("\r\n\r\n").nth(1).unwrap();
     let doc: serde_json::Value = serde_json::from_str(body).unwrap();
     assert_eq!(doc["domain"], "example.org");
@@ -4429,7 +4429,7 @@ async fn discovery_points_at_another_host() {
     })
     .await;
     // Asked through the main domain, as clients do.
-    let response = http_get(&server, "/.well-known/heimdall", "example.net").await;
+    let response = http_get(&server, "/.well-known/hermod", "example.net").await;
     let body = response.split("\r\n\r\n").nth(1).unwrap();
     let doc: serde_json::Value = serde_json::from_str(body).unwrap();
     assert_eq!(doc["domain"], "example.net");
@@ -6361,7 +6361,7 @@ async fn members_invite_only_if_the_server_lets_them() {
     .await
     .unwrap();
     assert!(
-        text.contains("heimdall://invite?domain=example.org"),
+        text.contains("hermod://invite?domain=example.org"),
         "{text}"
     );
     let text = hermod_server::accounts::invite_command(&server.db, &runtime, List)

@@ -61,7 +61,7 @@ impl Server {
 
     /// Its discovery document's federation object.
     async fn info(&self) -> Option<FederationInfo> {
-        let text = reqwest::get(format!("{}/.well-known/heimdall", self.base))
+        let text = reqwest::get(format!("{}/.well-known/hermod", self.base))
             .await
             .unwrap()
             .bytes()
@@ -123,7 +123,7 @@ async fn serve_db(domain: &'static str, place: Place, config: Config, db: Db) ->
     };
     // Until it answers.
     for _ in 0..200 {
-        if reqwest::get(format!("{}/.well-known/heimdall", server.base))
+        if reqwest::get(format!("{}/.well-known/hermod", server.base))
             .await
             .is_ok()
         {
@@ -287,7 +287,7 @@ async fn two_servers_accept_each_others_signatures() {
     assert_eq!(info.keys[0].id, org_fed.signing_key());
     assert_eq!(info.keys[0].id, key_id(&info.keys[0].key));
     assert!(info.revoked.is_empty());
-    let cache = reqwest::get(format!("{}/.well-known/heimdall", org.base))
+    let cache = reqwest::get(format!("{}/.well-known/hermod", org.base))
         .await
         .unwrap();
     assert_eq!(cache.headers()["cache-control"], "max-age=3600");
@@ -336,7 +336,7 @@ async fn a_server_with_federation_off_has_no_api_and_says_so() {
     let com = serve(COM, com, com_config).await;
 
     assert_eq!(com.info().await, None);
-    let plain = reqwest::get(format!("{}/.well-known/heimdall", com.base))
+    let plain = reqwest::get(format!("{}/.well-known/hermod", com.base))
         .await
         .unwrap();
     assert!(!plain.headers().contains_key("cache-control"));
@@ -933,7 +933,7 @@ async fn hostile(
     let document = serde_json::json!({ "domain": domain, "federation": info });
     let app = axum::Router::new()
         .route(
-            "/.well-known/heimdall",
+            "/.well-known/hermod",
             axum::routing::get(move || {
                 let document = document.clone();
                 async move { axum::Json(document) }
@@ -4527,7 +4527,7 @@ async fn pairs_wrongly(
     };
     let app = axum::Router::new()
         .route(
-            "/.well-known/heimdall",
+            "/.well-known/hermod",
             axum::routing::get(move || {
                 let document = document.clone();
                 async move { axum::Json(document) }

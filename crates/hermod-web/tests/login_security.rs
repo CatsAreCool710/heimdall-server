@@ -169,7 +169,7 @@ impl Site {
             .get_all("set-cookie")
             .iter()
             .map(|c| c.to_str().unwrap().split(';').next().unwrap().to_string())
-            .find(|c| c.starts_with("__Host-heimdall="))
+            .find(|c| c.starts_with("__Host-hermod="))
             .expect("a session cookie");
         self.with_cookie(cookie).await
     }

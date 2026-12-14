@@ -22,7 +22,7 @@ use super::keys::Signer;
 
 /// The name the signature goes under in `Signature-Input`. Receivers go
 /// by the `tag`, not by this.
-const SIGNATURE_NAME: &str = "heimdall";
+const SIGNATURE_NAME: &str = "hermod";
 
 /// What every signature covers.
 const COVERED: [&str; 5] = ["@method", "@authority", "@path", "@query", ORIGIN_HEADER];
@@ -300,7 +300,7 @@ pub(crate) fn claim(received: &Received) -> Result<Claim, &'static str> {
         .and_then(|h| federation_domain(h).ok())
         .ok_or(refusal::UNSIGNED)?;
     // The authority plays no part in reading the parameters.
-    let request = rebuilt(received, "heimdall.invalid").ok_or(refusal::UNSIGNED)?;
+    let request = rebuilt(received, "hermod.invalid").ok_or(refusal::UNSIGNED)?;
     let (name, params) = request
         .get_signature_params()
         .map_err(|_| refusal::UNSIGNED)?

@@ -3304,7 +3304,7 @@ mod tests {
 
     #[test]
     fn reserved_names_and_a_leading_dash_are_refused_with_a_clear_message() {
-        for taken in ["Admin", "ROOT", "Heimdall", "hermod", "R00T", "Mod"] {
+        for taken in ["Admin", "ROOT", "Herm0d", "hermod", "R00T", "Mod"] {
             match check_username(taken) {
                 Err(AuthError::Invalid(why)) => assert_eq!(
                     why,

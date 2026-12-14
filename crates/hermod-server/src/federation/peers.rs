@@ -320,8 +320,8 @@ impl Peers {
     async fn fetch_document(&self, domain: &str) -> Result<(FederationInfo, Option<u64>), String> {
         let test = self.test_peers.get(domain);
         let url = match test {
-            Some(base) => format!("{}/.well-known/heimdall", base.trim_end_matches('/')),
-            None => format!("https://{domain}/.well-known/heimdall"),
+            Some(base) => format!("{}/.well-known/hermod", base.trim_end_matches('/')),
+            None => format!("https://{domain}/.well-known/hermod"),
         };
         let response =
             self.http(domain).get(&url).send().await.map_err(|e| {

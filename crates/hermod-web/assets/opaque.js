@@ -21,7 +21,7 @@ let wasm_bindgen = (function(exports) {
         }
         /**
          * The last message, for the server, from its answer; an error saying
-         * "wrong username or password" if the password is not right (or the
+         * "wrong address or password" if the password is wrong (or the
          * account does not exist: the two look the same).
          * @param {string} password
          * @param {string} response

@@ -69,7 +69,7 @@ use tracing::Instrument;
 
 /// Name and version reported in `Welcome` and on the web pages: anyone
 /// sees it, so it gives the version only, never which build or commit.
-pub const SERVER_NAME: &str = concat!("Heimdall ", env!("CARGO_PKG_VERSION"));
+pub const SERVER_NAME: &str = concat!("Hermod ", env!("CARGO_PKG_VERSION"));
 
 /// This build's version, such as `0.1.1-dev.57` (see hermod-build).
 pub const VERSION: &str = env!("HERMOD_VERSION");
@@ -540,7 +540,7 @@ pub async fn serve_until(
 
     let mut app = Router::new()
         .route("/ws", get(ws_handler))
-        .route("/.well-known/heimdall", get(well_known));
+        .route("/.well-known/hermod", get(well_known));
     if state.federation.is_some() {
         app = app.merge(federation::routes());
     }
@@ -678,7 +678,7 @@ async fn check_sessions(state: &AppState) -> anyhow::Result<()> {
 }
 
 /// Discovery document. Clients fetch
-/// `https://DOMAIN/.well-known/heimdall` to learn where the server for a
+/// `https://DOMAIN/.well-known/hermod` to learn where the server for a
 /// domain lives, so users only need to type their address. `web_login`
 /// says whether the web pages, and with them logging in through the
 /// browser, are there; without them `web` and `oauth` are null.

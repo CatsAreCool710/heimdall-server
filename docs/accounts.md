@@ -37,7 +37,7 @@ again."
 - Some names are reserved, for accounts and channels alike, so that
   nobody seems to speak for the server or its staff: `admin`,
   `administrator`, `owner`, `moderator`, `mod`, `support`, `staff`,
-  `system`, `root`, `hermod`, `heimdall` and `server`. They are reserved
+  `system`, `root`, `hermod` and `server`. They are reserved
   in any letter case, as names are compared, and in what looks like
   them, such as `R00T`. A person who asks for one is told: "The name
   Admin is reserved. Choose another name." A channel name that starts
@@ -121,7 +121,7 @@ hermod-server invite revoke ID
   these), or "No unused invites."
 - `invite revoke ID` revokes one, by the number `invite list` shows.
 
-The link looks like `heimdall://invite?domain=example.org&code=CODE`, with
+The link looks like `hermod://invite?domain=example.org&code=CODE`, with
 `&server=` and the WebSocket address added when `[server] websocket_url`
 is set. Pass on the link, or the code with the server's address. An
 invite works like a password until it is used up, so send it privately.

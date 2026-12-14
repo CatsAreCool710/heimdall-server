@@ -1235,7 +1235,7 @@ fn invitations_from_the_command_line() {
     );
     assert!(made.contains("Invite 1: 2 people can sign up"), "{made}");
     assert!(
-        made.contains("heimdall://invite?domain=example.org"),
+        made.contains("hermod://invite?domain=example.org"),
         "{made}"
     );
     let listed = ok(&config, &["invite", "list"], None);
@@ -1675,10 +1675,7 @@ fn two_servers_pair_from_the_command_line() {
     // its own.
     let made = ok(&org, &["federation", "pair", "create"], None);
     let ticket = made.lines().next().unwrap().to_string();
-    assert!(
-        ticket.starts_with(&format!("heimdall-pair:{ORG}#")),
-        "{made}"
-    );
+    assert!(ticket.starts_with(&format!("hermod-pair:{ORG}#")), "{made}");
     assert!(
         made.contains(&format!(
             "That is pairing ticket number 1. It pairs one server with {ORG}, and it ends at "

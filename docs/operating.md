@@ -1194,7 +1194,7 @@ servers goes over QUIC, so talking across servers needs
    location of its own. See
    [the server-to-server address](tls-and-nginx.md#the-server-to-server-address).
 3. If the people's domain is on another machine, pass
-   `/.well-known/heimdall` on from there instead of serving a copy. See
+   `/.well-known/hermod` on from there instead of serving a copy. See
    [the people's domain](tls-and-nginx.md#the-peoples-domain).
 4. Keep `[quic] enabled = true`, the value to start with, and let other
    servers reach its UDP port, 7373 to start with. Let your server send
@@ -1541,7 +1541,7 @@ One operator makes the ticket and the other uses it:
 
 1. On the first server, run `hermod-server federation pair create`.
    It prints the ticket on a line of its own, such as
-   `heimdall-pair:example.org#AAECAwQFBgcICQoLDA0ODw`, and then "That is
+   `hermod-pair:example.org#AAECAwQFBgcICQoLDA0ODw`, and then "That is
    pairing ticket number 1. It pairs one server with example.org, and
    it ends at 2026-12-12 14:30 UTC." The ticket lasts 30 minutes.
    `--minutes N` sets another length, from 1 to 1440. An Owner can make

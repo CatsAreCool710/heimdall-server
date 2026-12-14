@@ -60,11 +60,11 @@ async fn web_pages_on_their_own_listener() {
 
     // The WebSocket and discovery stay on the main listener only.
     assert_eq!(
-        status(format!("http://{web_addr}/.well-known/heimdall")).await,
+        status(format!("http://{web_addr}/.well-known/hermod")).await,
         StatusCode::NOT_FOUND
     );
     assert!(connect_async(format!("ws://{web_addr}/ws")).await.is_err());
-    let doc = reqwest::get(format!("http://{main_addr}/.well-known/heimdall"))
+    let doc = reqwest::get(format!("http://{main_addr}/.well-known/hermod"))
         .await
         .unwrap()
         .text()

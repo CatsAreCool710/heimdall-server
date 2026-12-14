@@ -530,7 +530,7 @@ pub struct WebSection {
     /// browser. A server built without the web pages ignores this.
     pub enabled: Option<bool>,
     /// Serve them on this address of their own instead of beside the
-    /// WebSocket on `server.bind`. `/ws` and `/.well-known/heimdall` stay
+    /// WebSocket on `server.bind`. `/ws` and `/.well-known/hermod` stay
     /// on `server.bind`.
     pub bind: Option<SocketAddr>,
 }
@@ -642,7 +642,7 @@ pub struct ServerSection {
     #[serde(default = "default_bind")]
     pub bind: SocketAddr,
     /// The address clients connect to, published at
-    /// `https://DOMAIN/.well-known/heimdall`. Needed when the server is on
+    /// `https://DOMAIN/.well-known/hermod`. Needed when the server is on
     /// another host than the domain: `wss://heimdall.example.org/ws` for
     /// users addressed as `kim@example.org`.
     #[serde(default)]
@@ -1074,7 +1074,7 @@ domain = "{domain}"
 # Where to listen. Keep 127.0.0.1 and let nginx handle TLS in front.
 bind = "127.0.0.1:{port}"
 
-# Where clients connect. Clients find it at https://{domain}/.well-known/heimdall,
+# Where clients connect. Clients find it at https://{domain}/.well-known/hermod,
 # so users only type their address. Set it when the server runs on another
 # host than the domain, for example users as kim@{domain} but the server on
 # heimdall.{domain}. Left out, it is wss:// plus whichever host answered.
@@ -1208,7 +1208,7 @@ auto_join = []
 # the apps cannot log in through the browser.
 enabled = true
 # Serve them on an address of their own instead of beside the WebSocket.
-# /ws and /.well-known/heimdall stay on server.bind; point nginx at both.
+# /ws and /.well-known/hermod stay on server.bind; point nginx at both.
 # bind = "127.0.0.1:{web_port}"
 
 [logging]

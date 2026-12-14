@@ -1082,7 +1082,7 @@ impl Federation {
         let started = Instant::now();
         loop {
             let response = http
-                .get(format!("http://{local}/.well-known/heimdall"))
+                .get(format!("http://{local}/.well-known/hermod"))
                 .timeout(Duration::from_secs(5))
                 .send()
                 .await

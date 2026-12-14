@@ -2016,7 +2016,7 @@ async fn hostile_hub() -> (
     // A real server's document, with the endpoint moved here.
     let real = servers(&[EDU], |_, _| {}).await;
     let at = real[0].url.replace("ws://", "http://").replace("/ws", "");
-    let text = reqwest::get(format!("{at}/.well-known/heimdall"))
+    let text = reqwest::get(format!("{at}/.well-known/hermod"))
         .await
         .unwrap()
         .bytes()
@@ -2039,7 +2039,7 @@ async fn hostile_hub() -> (
             }),
         )
         .route(
-            "/.well-known/heimdall",
+            "/.well-known/hermod",
             axum::routing::get(move || {
                 let document = document.clone();
                 async move { axum::Json(document) }
@@ -4525,7 +4525,7 @@ async fn servers_with_a_relay() -> (Vec<Server>, Relay) {
     })
     .await;
     let at = all[0].url.replace("ws://", "http://").replace("/ws", "");
-    let text = reqwest::get(format!("{at}/.well-known/heimdall"))
+    let text = reqwest::get(format!("{at}/.well-known/hermod"))
         .await
         .unwrap()
         .bytes()
@@ -4536,7 +4536,7 @@ async fn servers_with_a_relay() -> (Vec<Server>, Relay) {
     let relay = Relay::to(format!("127.0.0.1:{port}").parse().unwrap()).await;
     document["federation"]["quic"]["port"] = relay.port.into();
     let app = axum::Router::new().route(
-        "/.well-known/heimdall",
+        "/.well-known/hermod",
         axum::routing::get(move || {
             let document = document.clone();
             async move { axum::Json(document) }

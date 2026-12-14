@@ -39,7 +39,7 @@ async fn without_web_pages_only_the_apps_way_in_is_there() {
         assert_eq!(res.status(), reqwest::StatusCode::NOT_FOUND, "{path}");
     }
 
-    let doc = reqwest::get(format!("http://{addr}/.well-known/heimdall"))
+    let doc = reqwest::get(format!("http://{addr}/.well-known/hermod"))
         .await
         .unwrap()
         .text()

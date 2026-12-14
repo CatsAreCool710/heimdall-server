@@ -26,7 +26,7 @@ enabled = true
   are not found. Accounts are then made in the apps or with
   `hermod-server user add`, and apps cannot log in through the browser.
 - `bind` serves the pages and the OAuth endpoints on an address of their
-  own instead of beside the WebSocket. `/ws` and `/.well-known/heimdall`
+  own instead of beside the WebSocket. `/ws` and `/.well-known/hermod`
   stay on `[server] bind`, which then answers "not found" for the pages.
   Point nginx's page locations at the new address.
 

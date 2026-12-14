@@ -116,7 +116,7 @@ async fn start() -> serde_json::Value {
     tokio::spawn(serve_with(listener, config, db, None));
     // The listener is bound before serve starts QUIC: wait for it.
     for _ in 0..50 {
-        if let Ok(res) = reqwest::get(format!("{base}/.well-known/heimdall")).await {
+        if let Ok(res) = reqwest::get(format!("{base}/.well-known/hermod")).await {
             let doc: serde_json::Value = serde_json::from_str(&res.text().await.unwrap()).unwrap();
             if !doc["quic"].is_null() {
                 return doc;
@@ -149,7 +149,7 @@ async fn talking_to_echo_over_quic() {
     endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
     let addr = format!("127.0.0.1:{port}").parse().unwrap();
     let conn = endpoint
-        .connect(addr, "heimdall")
+        .connect(addr, "hermod")
         .unwrap()
         .await
         .expect("QUIC handshake with the pinned certificate");
@@ -246,7 +246,7 @@ async fn talking_to_echo_over_quic() {
     tls.alpn_protocols = vec![QUIC_ALPN.to_vec()];
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
     let refused = endpoint
-        .connect_with(quinn::ClientConfig::new(Arc::new(crypto)), addr, "heimdall")
+        .connect_with(quinn::ClientConfig::new(Arc::new(crypto)), addr, "hermod")
         .unwrap()
         .await;
     assert!(refused.is_err());

@@ -49,7 +49,7 @@ change `[web] bind`.
 1. Check the discovery document from outside, with the people's domain:
 
    ```sh
-   curl https://example.org/.well-known/heimdall
+   curl https://example.org/.well-known/hermod
    ```
 
    It must be JSON with `domain`, `websocket` and `protocol`. If it is
@@ -170,12 +170,12 @@ server's log, and yours when it is your server that refuses.
 - "DOMAIN could not be reached: it does not federate": federation is off
   there.
 - "DOMAIN could not be reached: its discovery document is for another
-  domain": `https://DOMAIN/.well-known/heimdall` answers with another
+  domain": `https://DOMAIN/.well-known/hermod` answers with another
   server's document.
 - "DOMAIN refused: this server does not talk to yours": it blocks your
   server, or only talks to servers on its allow list.
 - "DOMAIN refused: could not fetch your discovery document": it cannot
-  reach `https://YOUR.DOMAIN/.well-known/heimdall`. Check that the
+  reach `https://YOUR.DOMAIN/.well-known/hermod`. Check that the
   address is served over HTTPS with a certificate for your domain, and
   that its `domain` is yours.
 - "DOMAIN refused: unknown key": your discovery document, as that server

@@ -456,7 +456,7 @@ OAuth endpoints apps use to log in through the browser. See
 - `bind` (not set to start with): serve them on a TCP address of their
   own, such as `"127.0.0.1:7374"`, instead of beside the WebSocket on
   `[server] bind`. It cannot be the same address as `[server] bind`.
-  `/ws` and `/.well-known/heimdall` stay on `[server] bind`.
+  `/ws` and `/.well-known/hermod` stay on `[server] bind`.
 
 A server built without the web pages ignores this section. If the file
 turns them on with `enabled = true`, it logs "the config turns the web

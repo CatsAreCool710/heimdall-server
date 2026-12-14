@@ -24,6 +24,14 @@ if ! "$BINDGEN" --version 2>/dev/null | grep -q " $WASM_BINDGEN_VERSION\$"; then
         wasm-bindgen-cli --version "=$WASM_BINDGEN_VERSION"
 fi
 
+# Panic messages carry source paths: name the toolchain and the crates'
+# sources by fixed names, so no local path ends up in the committed file.
+native() { cygpath -w "$1" 2>/dev/null || printf '%s\n' "$1"; }
+sysroot=$(native "$(rustc --print sysroot)")
+cargo_home=$(native "${CARGO_HOME:-$HOME/.cargo}")
+RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$sysroot=/rust --remap-path-prefix=$cargo_home=/cargo"
+export RUSTFLAGS
+
 cargo build --locked --release -p hermod-opaque-wasm --target wasm32-unknown-unknown
 
 # "no-modules": a classic script defining one global, so the page can load

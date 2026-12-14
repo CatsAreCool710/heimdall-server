@@ -34,7 +34,7 @@ use crate::web::{
 /// How long a browser waits for an app to approve it.
 pub(crate) const APP_LOGIN_SECONDS: i64 = 15 * 60;
 /// The cookie a browser waiting for approval keeps its secret in.
-const WAITING_COOKIE: &str = "__Host-heimdall-waiting";
+const WAITING_COOKIE: &str = "__Host-hermod-waiting";
 
 /// A QR code of `text`, as an SVG for the page.
 pub(crate) fn qr_svg(text: &str) -> Option<String> {
