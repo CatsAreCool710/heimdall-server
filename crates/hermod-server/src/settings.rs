@@ -21,6 +21,8 @@ const HISTORY: &str = "history";
 const INVITES: &str = "invites";
 const ANNOUNCEMENT_DAYS: &str = "announcement_days";
 const CHANNELS: &str = "channel_rules";
+const REFRESH_HOURS: &str = "refresh_hours";
+const IDLE_DAYS: &str = "idle_days";
 // Who may sign up keeps the key the command line also sets
 // (`Db::signup_mode`).
 
@@ -40,6 +42,8 @@ pub fn from_config(config: &Config) -> ServerSettings {
         },
         announcement_days: config.announcement_days,
         channels: config.channels.clone(),
+        refresh_hours: config.keys.refresh_hours,
+        idle_days: config.keys.idle_days,
     }
 }
 
@@ -80,6 +84,16 @@ pub async fn load(db: &Db, config: &Config) -> anyhow::Result<ServerSettings> {
     }
     if let Some(v) = db.setting(CHANNELS).await? {
         s.channels = stored_channels(&v, &first.channels);
+    }
+    if let Some(v) = db
+        .setting(REFRESH_HOURS)
+        .await?
+        .and_then(|v| v.parse().ok())
+    {
+        s.refresh_hours = v;
+    }
+    if let Some(v) = db.setting(IDLE_DAYS).await?.and_then(|v| v.parse().ok()) {
+        s.idle_days = v;
     }
     if let Err(problem) = s.check() {
         tracing::warn!(
@@ -154,6 +168,14 @@ pub async fn save(db: &Db, change: &SettingsChange, next: &ServerSettings) -> an
         db.set_setting(CHANNELS, &serde_json::to_string(&next.channels)?)
             .await?;
     }
+    if change.refresh_hours.is_some() {
+        db.set_setting(REFRESH_HOURS, &next.refresh_hours.to_string())
+            .await?;
+    }
+    if change.idle_days.is_some() {
+        db.set_setting(IDLE_DAYS, &next.idle_days.to_string())
+            .await?;
+    }
     Ok(())
 }
 
@@ -218,6 +240,18 @@ pub fn describe(before: &ServerSettings, after: &ServerSettings) -> String {
         said.push(format!(
             "Announcements are now kept {} days for people who are offline.",
             after.announcement_days
+        ));
+    }
+    if before.refresh_hours != after.refresh_hours {
+        said.push(format!(
+            "Keys of conversations where something was said are now refreshed every {} hours.",
+            after.refresh_hours
+        ));
+    }
+    if before.idle_days != after.idle_days {
+        said.push(format!(
+            "A device away for {} days is now taken out of the conversations it is in.",
+            after.idle_days
         ));
     }
     said.extend(describe_channels(&before.channels, &after.channels));

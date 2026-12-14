@@ -388,13 +388,14 @@ impl Default for KeysSection {
 
 impl KeysSection {
     fn check(&self) -> anyhow::Result<()> {
-        let least_hours = hermod_proto::due::REFRESH_FLOOR_SECONDS / 3600;
-        if u64::from(self.refresh_hours) < least_hours {
-            bail!("keys.refresh_hours must be at least {least_hours}");
+        use hermod_proto::due::{
+            LEAST_IDLE_DAYS, LEAST_REFRESH_HOURS, MOST_IDLE_DAYS, MOST_REFRESH_HOURS,
+        };
+        if !(LEAST_REFRESH_HOURS..=MOST_REFRESH_HOURS).contains(&self.refresh_hours) {
+            bail!("keys.refresh_hours must be from {LEAST_REFRESH_HOURS} to {MOST_REFRESH_HOURS}");
         }
-        let least_days = hermod_proto::due::LEAST_IDLE_DAYS;
-        if u64::from(self.idle_days) < u64::from(least_days) {
-            bail!("keys.idle_days must be at least {least_days}");
+        if !(LEAST_IDLE_DAYS..=MOST_IDLE_DAYS).contains(&self.idle_days) {
+            bail!("keys.idle_days must be from {LEAST_IDLE_DAYS} to {MOST_IDLE_DAYS}");
         }
         Ok(())
     }
@@ -1466,11 +1467,21 @@ mod tests {
         let c = with("refresh_hours = 4\nidle_days = 30").unwrap();
         assert_eq!((c.keys.refresh_hours, c.keys.idle_days), (4, 30));
         let e = with("refresh_hours = 3").unwrap_err().to_string();
-        assert!(e.contains("keys.refresh_hours must be at least 4"), "{e}");
+        assert!(
+            e.contains("keys.refresh_hours must be from 4 to 168"),
+            "{e}"
+        );
         let e = with("idle_days = 29").unwrap_err().to_string();
-        assert!(e.contains("keys.idle_days must be at least 30"), "{e}");
+        assert!(e.contains("keys.idle_days must be from 30 to 365"), "{e}");
         let e = with("idle_days = 0").unwrap_err().to_string();
-        assert!(e.contains("keys.idle_days must be at least 30"), "{e}");
+        assert!(e.contains("keys.idle_days must be from 30 to 365"), "{e}");
+        let e = with("idle_days = 366").unwrap_err().to_string();
+        assert!(e.contains("keys.idle_days must be from 30 to 365"), "{e}");
+        let e = with("refresh_hours = 169").unwrap_err().to_string();
+        assert!(
+            e.contains("keys.refresh_hours must be from 4 to 168"),
+            "{e}"
+        );
     }
 
     #[test]

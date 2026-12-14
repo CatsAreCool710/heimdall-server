@@ -240,8 +240,8 @@ pub(crate) async fn sweeper(state: AppState) {
 /// room nobody has open waits for someone to open it, and a room that
 /// has a refresh waiting gets no other.
 pub(crate) async fn ask_refreshes(state: &AppState, now: i64) -> anyhow::Result<()> {
-    let keys = &state.config.keys;
-    let every = i64::from(keys.refresh_hours) * 3600;
+    let settings = state.settings();
+    let every = i64::from(settings.refresh_hours) * 3600;
     for room in state.db.refreshes_due(now, every).await? {
         if !state.rooms.lock().has_anyone(&room) {
             continue;
@@ -258,7 +258,7 @@ pub(crate) async fn ask_refreshes(state: &AppState, now: i64) -> anyhow::Result<
                 state,
                 &room,
                 Due::Idle {
-                    days: keys.idle_days,
+                    days: settings.idle_days,
                 },
             )
             .await?;
@@ -360,6 +360,40 @@ mod tests {
         ask_refreshes(&state, now + 3 * every).await.unwrap();
         assert!(asked(&mut kim_rx).is_empty());
         assert_eq!(state.db.dues("used").await.unwrap().len(), 2);
+    }
+
+    /// What a server's owners set from the apps counts over the config
+    /// file, and stays after a restart.
+    #[tokio::test]
+    async fn the_owners_key_times_count_over_the_config() {
+        let keys = crate::config::KeysSection {
+            refresh_hours: 4,
+            idle_days: 45,
+        };
+        let db = Db::open_in_memory().await.unwrap();
+        let state = state_with(db.clone(), keys.clone()).await;
+        let change = hermod_proto::SettingsChange {
+            refresh_hours: Some(6),
+            idle_days: Some(60),
+            ..Default::default()
+        };
+        let after = state.settings().changed(&change).unwrap();
+        crate::settings::save(&state.db, &change, &after)
+            .await
+            .unwrap();
+        // As after a restart, with the same config.
+        let state = state_with(db, keys).await;
+        assert_eq!(
+            (state.settings().refresh_hours, state.settings().idle_days),
+            (6, 60)
+        );
+        let (_kim, mut kim_rx) = connect(&state, "kim@example.org", "used");
+        let now = history::now();
+        state.db.note_said("used", now).await.unwrap();
+        ask_refreshes(&state, now + 4 * 3600).await.unwrap();
+        assert!(asked(&mut kim_rx).is_empty());
+        ask_refreshes(&state, now + 6 * 3600).await.unwrap();
+        assert_eq!(asked(&mut kim_rx), [Due::Refresh, Due::Idle { days: 60 }]);
     }
 
     /// A connection of `account` with `room` open, and what it is sent.

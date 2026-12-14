@@ -82,7 +82,8 @@ The server's Owners change some settings from the apps, in **Server
 settings**: the server's name, who can sign up, the talk time limit, the
 highest voice quality, the history kept per conversation, the invite
 rules, how long announcements
-are kept, and the channel rules. What an Owner sets is kept in the
+are kept, the channel rules, and how often keys are refreshed and how
+long a device may stay away. What an Owner sets is kept in the
 database and counts instead of this file. Until an Owner sets one, the
 file's value counts, and a change to the file still takes effect. Each is
 marked "Owners can change this from the apps" below.
@@ -348,12 +349,13 @@ change, and every other member's device checks it against what it saw
 itself.
 
 - `refresh_hours` (`24` to start with): hours between fresh keys for a
-  conversation where anything was said since the last, at least 4. Fresh
-  keys bound how far back keys copied from a device reach. Each device
-  also renews its own keys about once a week.
+  conversation where anything was said since the last, from 4 to 168 (a
+  week). Fresh keys bound how far back keys copied from a device reach.
+  Each device also renews its own keys about once a week. Owners can
+  change this from the apps.
 - `idle_days` (`90` to start with): days a device may stay away before
-  the members' devices take it out of the conversations it is in, at
-  least 30. Each member's device takes out only devices it saw nothing
+  the members' devices take it out of the conversations it is in, from 30
+  to 365. Owners can change this from the apps. Each member's device takes out only devices it saw nothing
   from for that long itself, so a device in use is never taken out. One
   that was taken out comes back by itself when it is used again.
 
