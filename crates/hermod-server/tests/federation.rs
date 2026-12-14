@@ -1847,13 +1847,15 @@ async fn talk_on_another_server_wakes_a_sleeping_device() {
     let auth = [9u8; 16];
     let mut phone = Person::login(net, "Sam", "sam-phone").await;
     phone.open(&key, Some(ORG)).await;
-    let watch = |id: &str| RoomRequest::Watch {
+    // Each device has a push address of its own at the service.
+    let watch = |id: &str, endpoint: &str| RoomRequest::Watch {
         room: room.clone(),
         watch: id.into(),
-        endpoint: endpoint.clone(),
+        endpoint: endpoint.into(),
         p256dh: p256dh.clone(),
         auth: URL_SAFE_NO_PAD.encode(auth),
     };
+    let ana_endpoint = endpoint.replace("/up/sam", "/up/ana");
     let watches = || async {
         net.db
             .watches(&hermod_server::db::hub_key(&room, ORG))
@@ -1861,7 +1863,7 @@ async fn talk_on_another_server_wakes_a_sleeping_device() {
             .unwrap()
             .len()
     };
-    phone.ask(watch("watch-1")).await;
+    phone.ask(watch("watch-1", &endpoint)).await;
     for _ in 0..100 {
         if watches().await == 1 {
             break;
@@ -1888,7 +1890,7 @@ async fn talk_on_another_server_wakes_a_sleeping_device() {
     // naming only the room, and not the device that listens.
     let mut ana = Person::login(net, "Ana", "ana-device").await;
     ana.open(&key, Some(ORG)).await;
-    ana.ask(watch("watch-2")).await;
+    ana.ask(watch("watch-2", &ana_endpoint)).await;
     for _ in 0..100 {
         if watches().await == 2 {
             break;
@@ -1941,6 +1943,102 @@ async fn talk_on_another_server_wakes_a_sleeping_device() {
             .is_err(),
         "a device was woken twice in a minute"
     );
+}
+
+/// A push service on a local port, as [`push_service`], that says
+/// which subscription each push went to: its base, to which a
+/// subscription's name is added, and the names pushed to.
+async fn push_service_by_name() -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = axum::Router::new().route(
+        "/up/{id}",
+        axum::routing::post(
+            move |axum::extract::Path(id): axum::extract::Path<String>| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(id);
+                    axum::http::StatusCode::CREATED
+                }
+            },
+        ),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/up/", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (base, rx)
+}
+
+#[tokio::test]
+async fn a_hub_that_floods_wakes_wakes_each_device_once() {
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use hermod_server::federation::Federation;
+    use web_push_native::p256;
+    use web_push_native::p256::elliptic_curve::sec1::ToSec1Point;
+
+    let all = servers(&[ORG, NET], |_, _| {}).await;
+    let (org, net) = (&all[0], &all[1]);
+    let (one, two) = (RoomKey::random(), RoomKey::random());
+    let mut kim = Person::login(org, "Kim", "kim-device").await;
+    start_room(&mut kim, &one).await;
+    start_room(&mut kim, &two).await;
+
+    // Sam's phone watches both rooms on Kim's server, and Ana's device
+    // the first. Each device has its own push address.
+    let (base, mut pushed) = push_service_by_name().await;
+    let secret = p256::SecretKey::from_slice(&[7u8; 32]).unwrap();
+    let p256dh = URL_SAFE_NO_PAD.encode(secret.public_key().to_sec1_point(false).as_bytes());
+    let watch = |key: &RoomKey, id: &str, device: &str| RoomRequest::Watch {
+        room: key.id(),
+        watch: id.into(),
+        endpoint: format!("{base}{device}"),
+        p256dh: p256dh.clone(),
+        auth: URL_SAFE_NO_PAD.encode([9u8; 16]),
+    };
+    let watches = |key: &RoomKey| {
+        let filed = hermod_server::db::hub_key(&key.id(), ORG);
+        async move { net.db.watches(&filed).await.unwrap().len() }
+    };
+    let mut phone = Person::login(net, "Sam", "sam-phone").await;
+    let mut ana = Person::login(net, "Ana", "ana-device").await;
+    phone.open(&one, Some(ORG)).await;
+    phone.open(&two, Some(ORG)).await;
+    ana.open(&one, Some(ORG)).await;
+    phone.ask(watch(&one, "phone-1", "phone")).await;
+    phone.ask(watch(&two, "phone-2", "phone")).await;
+    ana.ask(watch(&one, "ana-1", "ana")).await;
+    for _ in 0..100 {
+        if watches(&one).await == 2 && watches(&two).await == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!((watches(&one).await, watches(&two).await), (2, 1));
+    // Both go to sleep.
+    drop(phone);
+    drop(ana);
+    for _ in 0..3 {
+        kim.find(|e| matches!(e, RoomEvent::Left { .. }).then_some(()))
+            .await;
+    }
+
+    // Kim's server asks for wakes about both rooms, over and over,
+    // past the once a minute a hub keeps to.
+    let hub = Federation::open(&org.db, &org.config).await.unwrap();
+    for _ in 0..10 {
+        for key in [&one, &two] {
+            let body = serde_json::to_vec(&serde_json::json!({ "room": key.id() })).unwrap();
+            hub.post_bytes(NET, "/wake", body.into()).await.unwrap();
+        }
+    }
+    // The phone is woken once, not once for each room; Ana's device is
+    // woken too.
+    let mut woken = Vec::new();
+    while let Ok(Some(device)) = tokio::time::timeout(Duration::from_secs(1), pushed.recv()).await {
+        woken.push(device);
+    }
+    woken.sort();
+    assert_eq!(woken, ["ana", "phone"]);
 }
 
 // --- a hub that is not what it should be ---------------------------------------

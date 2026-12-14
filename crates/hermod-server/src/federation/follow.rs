@@ -66,10 +66,6 @@ const SPARE_STREAMS: usize = 16;
 /// allows: the most there is.
 const ANY_VOICE: (VoiceQuality, PacketLength) = (VoiceQuality::High, PacketLength::Ms10);
 
-/// The least time between two pushes about talk in one room another
-/// server hosts.
-const WAKE_GAP_SECONDS: u64 = 3;
-
 /// How long a link with no room open on it is kept. A device that
 /// leaves one room and opens another at the same server right after,
 /// as when a channel moves, does not find the link closing.
@@ -83,9 +79,6 @@ pub(crate) struct Follow {
     /// One batch of deliveries at a time from each hub, so they are
     /// taken in order.
     taking: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// The rooms other servers host about whose talk this server pushed
-    /// lately, by the name each is filed under here.
-    woken: super::Lately<String, WAKE_GAP_SECONDS>,
 }
 
 #[derive(Default)]
@@ -1094,10 +1087,9 @@ impl Federation {
         {
             return Ok(());
         }
+        // Each device is woken at most once a while about the hub's rooms
+        // ([`crate::push::HUB_WAKE_GAP`]), whatever the hub asks.
         let key = hub_key(room, hub);
-        if !self.follow.woken.first(key.clone()) {
-            return Ok(());
-        }
         let listening: HashSet<String> = {
             let following = self.follow.state.lock();
             following
@@ -1110,6 +1102,7 @@ impl Federation {
         };
         tokio::spawn(crate::push::talk_in(
             state.clone(),
+            Some(hub.to_string()),
             key,
             room.to_string(),
             listening,

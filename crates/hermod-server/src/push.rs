@@ -36,6 +36,21 @@ const KEY_SETTING: &str = "vapid_private_key";
 /// the same device.
 const COOLDOWN: Duration = Duration::from_secs(60);
 
+/// Least time between two pushes to one device that talk in rooms one
+/// other server hosts brings about, whichever of its rooms it is in.
+///
+/// The server that hosts a room asks for a wake at most once a minute
+/// for it, but a server that does not keep to that, or that hosts many
+/// rooms a device watches, could otherwise have every one of those
+/// rooms wake the device once a minute ([`COOLDOWN`]). With this gap
+/// it wakes a device at most twice a minute in all. A device that a
+/// push woke connects within seconds, and then hears every room it has
+/// open there: a wake for another of them in the meantime adds nothing.
+/// The gap is kept for each device apart, so it never holds back
+/// another device's wake, and for each hosting server apart, so one
+/// server's flood never holds back another's.
+pub(crate) const HUB_WAKE_GAP: Duration = Duration::from_secs(30);
+
 /// Pushes being sent at once, whatever they are for.
 pub(crate) const CONCURRENT: usize = 32;
 /// How long a push waits for its turn before it is dropped.
@@ -53,6 +68,12 @@ pub(crate) struct Push {
     http: reqwest::Client,
     /// One push per device and conversation per [`COOLDOWN`].
     recent: DefaultKeyedRateLimiter<PushTo>,
+    /// The devices that talk at another server woke lately, by that
+    /// server and the device's push address: one push per
+    /// [`HUB_WAKE_GAP`]. A watch is kept without the account, so its
+    /// address is what tells one device's watches in different rooms
+    /// together. Held in memory only, and forgotten after the gap.
+    hub_woken: moka::sync::Cache<(String, String), ()>,
     sending: tokio::sync::Semaphore,
     /// Pushes one event sends at once.
     at_once: usize,
@@ -94,6 +115,9 @@ impl Push {
             allow_local: config.push_allow_local,
             http,
             recent: cooldowns(),
+            hub_woken: moka::sync::Cache::builder()
+                .time_to_live(HUB_WAKE_GAP)
+                .build(),
             sending: tokio::sync::Semaphore::new(config.limits.pushes_at_once),
             at_once: config.limits.pushes_at_once,
             // Checked non-zero when the config was read.
@@ -135,6 +159,7 @@ impl Push {
     pub(crate) fn tidy(&self) {
         self.per_host.retain_recent();
         self.recent.retain_recent();
+        self.hub_woken.run_pending_tasks();
     }
 
     /// Whether `to` was woken too recently to be woken again.
@@ -142,7 +167,25 @@ impl Push {
         self.recent.check_key(to).is_err()
     }
 
+    /// Whether `target` was woken about talk at `hub` in the last
+    /// [`HUB_WAKE_GAP`].
+    fn hub_woke(&self, hub: &str, target: &PushTarget) -> bool {
+        self.hub_woken
+            .contains_key(&(hub.to_string(), target.endpoint.clone()))
+    }
+
+    /// Notes that `target` is woken about talk at `hub` now. False if
+    /// another push noted it first.
+    fn hub_wakes(&self, hub: &str, target: &PushTarget) -> bool {
+        self.hub_woken
+            .entry((hub.to_string(), target.endpoint.clone()))
+            .or_insert(())
+            .is_fresh()
+    }
+
     /// Sends one event to each target not cooling down, a few at a time.
+    /// With `hub`, the talk at that other server brought it about, and a
+    /// device it woke in the last [`HUB_WAKE_GAP`] is left alone.
     async fn send_all(
         &self,
         db: &Db,
@@ -150,9 +193,23 @@ impl Push {
         event: &PushEvent,
         ttl: Duration,
         urgency: &'static str,
+        hub: Option<&str>,
     ) {
         futures_util::stream::iter(targets)
-            .filter(|target| std::future::ready(!self.cooling_down(&target.to)))
+            .filter(|target| {
+                // The gap is looked at before the conversation's own
+                // cooldown is used up, and taken only once that lets
+                // the push go.
+                let go = match hub {
+                    None => !self.cooling_down(&target.to),
+                    Some(hub) => {
+                        !self.hub_woke(hub, target)
+                            && !self.cooling_down(&target.to)
+                            && self.hub_wakes(hub, target)
+                    }
+                };
+                std::future::ready(go)
+            })
             .for_each_concurrent(self.at_once, |target| async move {
                 self.send(db, &target, event, ttl, urgency).await;
             })
@@ -332,13 +389,15 @@ pub(crate) async fn talk(
     room: String,
     listening: std::collections::HashSet<String>,
 ) {
-    talk_in(state, room.clone(), room, listening).await;
+    talk_in(state, None, room.clone(), room, listening).await;
 }
 
-/// As [`talk`], for a room whose watches are filed under `filed`: one
-/// another server hosts.
+/// As [`talk`], for a room whose watches are filed under `filed`: with
+/// `hub`, one that server hosts, and a device is woken about its rooms
+/// at most once per [`HUB_WAKE_GAP`].
 pub(crate) async fn talk_in(
     state: AppState,
+    hub: Option<String>,
     filed: String,
     room: String,
     listening: std::collections::HashSet<String>,
@@ -356,8 +415,15 @@ pub(crate) async fn talk_in(
         .map(|(_, target)| target)
         .collect();
     let event = PushEvent::Talk { room };
-    push.send_all(&state.db, targets, &event, Duration::from_secs(300), "high")
-        .await;
+    push.send_all(
+        &state.db,
+        targets,
+        &event,
+        Duration::from_secs(300),
+        "high",
+        hub.as_deref(),
+    )
+    .await;
 }
 
 /// Tells an account offline on every device that its inbox has something.
@@ -375,6 +441,7 @@ pub(crate) async fn inbox(state: AppState, user_id: i64) {
         &PushEvent::Inbox,
         Duration::from_secs(12 * 3600),
         "normal",
+        None,
     )
     .await;
 }

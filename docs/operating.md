@@ -1368,7 +1368,12 @@ conversations your server hosts.
   otherwise with a request to `/s2s/1/wake`, at most once a minute for
   each conversation and server. Each server then sends its usual push
   to its own devices that watch the conversation and do not have it
-  open. The hosting server never learns a push address.
+  open. Your server wakes a device at most once every 30 seconds about
+  the conversations one other server hosts, whichever conversation it
+  is, and at most once a minute about one conversation, whatever that
+  server asks. The gap is for each device apart, so it never holds
+  back another device. The hosting server never learns a push
+  address.
 - **A server that cannot be reached** misses nothing for 24 hours. The
   hosting server holds what the conversation keeps for it, encrypted,
   and sends it when it is back, trying again after 2 seconds, then 4,
