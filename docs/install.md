@@ -16,7 +16,7 @@ yourself as the server's Owner (see [Accounts and staff](accounts.md)).
   [what a server needs](operating.md#what-a-server-needs).
 - A domain for people's addresses, such as `example.org` in
   `kim@example.org`, and a host name for the server itself, which may be
-  the same or another, such as `heimdall.example.org`.
+  the same or another, such as `hermod.example.org`.
 - To build it: Rust 1.95 or later, git and a C compiler.
   - Arch: `pacman -S rust git base-devel`
   - Debian or Ubuntu: `apt install cargo git build-essential pkg-config`
@@ -26,7 +26,7 @@ yourself as the server's Owner (see [Accounts and staff](accounts.md)).
 The protocol is a git submodule, so clone with it:
 
 ```sh
-git clone --recursive https://github.com/CatsAreCool710/heimdall-server.git
+git clone --recursive https://github.com/CatsAreCool710/heimdall-server.git hermod-server
 cd hermod-server
 ```
 
@@ -49,7 +49,7 @@ The package builds the server from your clone and installs:
 |------|-------|
 | The program | `/usr/bin/hermod-server` |
 | The systemd unit | `/usr/lib/systemd/system/hermod.service` |
-| The `heimdall` user (sysusers) | `/usr/lib/sysusers.d/hermod.conf` |
+| The `hermod` user (sysusers) | `/usr/lib/sysusers.d/hermod.conf` |
 | Its folders (tmpfiles) | `/usr/lib/tmpfiles.d/hermod.conf` |
 | A config to start from | `/etc/hermod/hermod.toml` |
 | The sample nginx site, the certbot deploy hook, the README, and the protocol's privacy and encryption documents | `/usr/share/doc/hermod-server/` |
@@ -88,7 +88,7 @@ sudo systemctl restart hermod
 ## Other systemd Linux: the install script
 
 ```sh
-scripts/install.sh heimdall.example.org
+scripts/install.sh hermod.example.org
 ```
 
 Run it as yourself; it asks for `sudo` when it installs. The argument is
@@ -98,7 +98,7 @@ the domain people are addressed under. The script:
    to read `/etc/hermod/hermod.toml` when no config is named.
 2. Installs the program to `/usr/bin/hermod-server`, and the sysusers,
    tmpfiles and systemd files under `/usr/lib`.
-3. Creates the `heimdall` user and its folders.
+3. Creates the `hermod` user and its folders.
 4. Writes `/etc/hermod/hermod.toml` for your domain, with the database
    at `/var/lib/hermod/hermod.db`. If that file exists, it says
    "Keeping the existing /etc/hermod/hermod.toml." and leaves it.
@@ -151,7 +151,7 @@ HERMOD_DEFAULT_CONFIG=/etc/hermod/hermod.toml cargo build --release -p hermod-se
 From a folder of your choice:
 
 ```sh
-hermod-server config init --domain heimdall.test
+hermod-server config init --domain hermod.test
 hermod-server user add yourname --owner
 hermod-server
 ```
@@ -162,19 +162,19 @@ and the database is made beside it. The server then speaks plain HTTP on
 to `localhost`, a name ending in `.localhost` or `.test`, or a private IP
 address, which is what makes a test server like this one usable.
 
-## The `heimdall` user and where files go
+## The `hermod` user and where files go
 
-The server runs as its own system user, `heimdall`, which owns only the
+The server runs as its own system user, `hermod`, which owns only the
 database and log folders. The config belongs to root, and the server's
 group can read it.
 
 | Path | Owner and mode | Holds |
 |------|----------------|-------|
-| `/etc/hermod/` | root, group heimdall, 0750 | The config folder |
-| `/etc/hermod/hermod.toml` | root, group heimdall, 0640 | The config |
-| `/etc/hermod/tls/` | root, group heimdall, 0750 | The QUIC certificate the certbot deploy hook copies, if you use it |
-| `/var/lib/hermod/` | heimdall, 0700 | The database, `hermod.db`, and its `-wal` and `-shm` files |
-| `/var/log/hermod/` | heimdall, 0700 | Log files, if `[logging] directory` points here |
+| `/etc/hermod/` | root, group hermod, 0750 | The config folder |
+| `/etc/hermod/hermod.toml` | root, group hermod, 0640 | The config |
+| `/etc/hermod/tls/` | root, group hermod, 0750 | The QUIC certificate the certbot deploy hook copies, if you use it |
+| `/var/lib/hermod/` | hermod, 0700 | The database, `hermod.db`, and its `-wal` and `-shm` files |
+| `/var/log/hermod/` | hermod, 0700 | Log files, if `[logging] directory` points here |
 
 The server, and every command that opens the database for writing, refuse
 to run as root, with "refusing to run as root. Run it as the server's own
@@ -194,7 +194,7 @@ database for writing, and may be run as root.
 ## The service
 
 The unit, `hermod.service`, runs `hermod-server serve` as the
-`heimdall` user. Logs go to the journal:
+`hermod` user. Logs go to the journal:
 
 ```sh
 journalctl -u hermod -f
@@ -205,7 +205,7 @@ database and log folders, the service has no privileges, and it may make
 only the system calls an ordinary service needs. To see what is left:
 
 ```sh
-systemd-analyze security heimdall
+systemd-analyze security hermod
 ```
 
 Its limits are 1 GiB of memory (`MemoryMax=1G`), 512 tasks and 65,536
@@ -214,7 +214,7 @@ tells systemd when it is ready, and pings it while it runs. If the server
 is stopped for going over its memory, crashes or hangs for 30 seconds,
 systemd starts it again, waiting longer each time, from 2 seconds up to a
 minute on systemd 254 and later, and never gives up. Change these with
-`systemctl edit heimdall`; see [large servers](operating.md#large-servers).
+`systemctl edit hermod`; see [large servers](operating.md#large-servers).
 
 Stopping or restarting the service tells connected apps the server is
 restarting; they keep their sessions and reconnect by themselves.

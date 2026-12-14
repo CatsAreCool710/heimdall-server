@@ -1,6 +1,6 @@
 # Operating a server
 
-The day-to-day running of a Heimdall server: its commands, logs,
+The day-to-day running of a Hermod server: its commands, logs,
 crashes, stopping and restarting, backups, upgrades, stored history,
 announcements, channels, federation, limits and what a server needs.
 
@@ -12,7 +12,7 @@ server. Every command takes `--config PATH` (see
 `hermod-server --version` shows the version and the build it came from.
 The other commands work whether the server is running or not. Run them as
 the server's own user, `sudo -u hermod hermod-server ...`; see
-[the heimdall user](install.md#the-heimdall-user-and-where-files-go).
+[the hermod user](install.md#the-hermod-user-and-where-files-go).
 `hermod-server help COMMAND` shows each command's own help.
 
 - `serve`: start the server.
@@ -251,7 +251,7 @@ and `-shm` files:
 
 ```sh
 sudo systemctl stop hermod
-sudo cp -a /var/lib/hermod/hermod.db* /root/heimdall-backup/
+sudo cp -a /var/lib/hermod/hermod.db* /root/hermod-backup/
 sudo systemctl start hermod
 ```
 
@@ -361,7 +361,7 @@ of its own:
   said it dropped messages.
 
 Treat the database, its backups and the Let's Encrypt private key as
-secrets: readable by root and the `heimdall` user only, and encrypted if
+secrets: readable by root and the `hermod` user only, and encrypted if
 they leave the machine. The config file holds no secrets of its own.
 
 Tokens are kept hashed, so a copy of the database does not let anyone log
@@ -376,7 +376,7 @@ schedule that matches your stored history settings.
 
 ## Upgrading
 
-1. Read the changelog, `CHANGELOG.md`. Heimdall is very experimental: an
+1. Read the changelog, `CHANGELOG.md`. Hermod is very experimental: an
    update can change the protocol, so the apps and the server need
    updating together, and it can mean people set their passwords again or
    link their devices again.
@@ -1175,7 +1175,7 @@ off unless you turn it on, and a server with federation off has no
 server-to-server address at all: `/s2s/` answers "not found", and its
 discovery document says `"federation": null`.
 
-Federation is as experimental as the rest of Heimdall, and has not had an
+Federation is as experimental as the rest of Hermod, and has not had an
 independent audit.
 
 In this version servers prove who they are to each other, and you choose
@@ -1791,7 +1791,7 @@ pushes_per_second_per_service = 200
 push_burst = 2000
 ```
 
-and in the service, with `sudo systemctl edit heimdall`:
+and in the service, with `sudo systemctl edit hermod`:
 
 ```ini
 [Service]

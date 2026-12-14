@@ -1,11 +1,11 @@
-# Heimdall server documentation
+# Hermod server documentation
 
-Heimdall is a privacy-first push-to-talk app: channels and contacts, live
+Hermod is a privacy-first push-to-talk app: channels and contacts, live
 voice with talk tones, text messages and stored history, all end-to-end
 encrypted, on a server you host yourself that cannot hear or read what is
 said. This is the guide to running that server.
 
-Heimdall is very experimental. It has not been released, its encryption
+Hermod is very experimental. It has not been released, its encryption
 and login code have not had an independent security audit, and updates
 can still break what came before. Read the
 [Very experimental](../README.md#very-experimental) section of the README
@@ -14,7 +14,7 @@ before relying on it.
 ## Guides
 
 - [Installing the server](install.md): the Arch package, other systemd
-  Linux, building by hand, the `heimdall` user, where files go, the
+  Linux, building by hand, the `hermod` user, where files go, the
   service and the ports to open.
 - [Configuration](configuration.md): every section and key of
   `hermod.toml`, with its default, and what Owners change from the apps.
@@ -42,13 +42,13 @@ before relying on it.
   [what the server can and cannot see](../protocol/docs/privacy.md) and
   [logging in](../protocol/docs/login.md).
 - The apps have their own guides: the desktop and terminal apps in the
-  heimdall-client repository's `docs` folder, and the Android app in the
-  heimdall-android repository's `docs` folder.
+  hermod-client repository's `docs` folder, and the Android app in the
+  hermod-android repository's `docs` folder.
 - Building and changing the server: [CONTRIBUTING.md](../CONTRIBUTING.md).
 
-## How Heimdall is made
+## How Hermod is made
 
-Much of Heimdall's code and documentation is written with AI coding
+Much of Hermod's code and documentation is written with AI coding
 tools, mainly Claude, directed by its maintainer, a programmer who uses a
 screen reader every day. The maintainer reviews the AI's changes before
 they go in, and changes are formatted, linted and tested on Windows and

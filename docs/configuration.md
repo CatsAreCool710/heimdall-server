@@ -107,7 +107,7 @@ values instead, apart from the name and who can sign up.
   `127.0.0.1` behind nginx.
 - `websocket_url` (not set to start with): where the apps connect, as the
   discovery document gives it. Set it when the server runs on another
-  host than the domain, such as `"wss://heimdall.example.org/ws"` for
+  host than the domain, such as `"wss://hermod.example.org/ws"` for
   people addressed as `kim@example.org`. It must start with `wss://`, or
   `ws://` for testing. Not set, it is `wss://`, then the host the
   discovery request came to, then `/ws`.
@@ -467,7 +467,7 @@ pages on, but this build of the server has none: they are off".
 - `level` (`"info"` to start with): a level (`error`, `warn`, `info`,
   `debug` or `trace`) or a filter such as `"info,hermod_server=debug"`.
   The `RUST_LOG` environment variable overrides it. `systemctl reload
-  heimdall` reads it again without a restart. See [logs](operating.md#logs)
+  hermod` reads it again without a restart. See [logs](operating.md#logs)
   for what each level holds.
 - `directory` (not set to start with): also write logs to a file per day
   in this folder, keeping the last 14, and a crash file there if the
@@ -504,7 +504,7 @@ Without `cert` and `key`, the server makes its own certificate the first
 time it starts, keeps it in the database, and publishes its SHA-256 in the
 discovery document for the apps to accept. With them, the apps check the
 certificate as a browser does, and the server loads renewed files by
-itself within ten minutes. The files must be readable by the `heimdall`
+itself within ten minutes. The files must be readable by the `hermod`
 user. If QUIC cannot start, because the port is taken or the files cannot
 be read, the server logs "QUIC is off, clients will use the WebSocket"
 with the reason, and runs with the WebSocket alone.
@@ -583,7 +583,7 @@ turn it on: it says what other servers learn, and what to add to nginx.
   [local accounts](accounts.md#local-accounts).
 - `test_peers` (empty to start with): for tests only. It maps a test
   server's domain to the address it runs at, such as
-  `{ "example.net.heimdall.test" = "http://127.0.0.1:7474" }`. Only
+  `{ "example.net.hermod.test" = "http://127.0.0.1:7474" }`. Only
   domains under `.test` or `.localhost` are taken. Only they are reached
   over plain HTTP or on a local address. The setting works in every
   build, so that two test servers can be tried with the program as it
@@ -709,13 +709,13 @@ the rate of one voice.
 ## A complete example
 
 People addressed as `kim@example.org`, the server on
-`heimdall.example.org`, with a Let's Encrypt certificate for QUIC:
+`hermod.example.org`, with a Let's Encrypt certificate for QUIC:
 
 ```toml
 [server]
 domain = "example.org"
 bind = "127.0.0.1:7373"
-websocket_url = "wss://heimdall.example.org/ws"
+websocket_url = "wss://hermod.example.org/ws"
 motd = "Welcome to example.org. Be kind."
 restart_seconds = 10
 trusted_proxies = ["127.0.0.1", "::1"]

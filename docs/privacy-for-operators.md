@@ -1,6 +1,6 @@
 # Privacy for operators
 
-Heimdall is made so that what a server would be most tempted to look at
+Hermod is made so that what a server would be most tempted to look at
 is not there to look at. This page is for the person running the server.
 The full design, and the complete list of what a server sees, is in the
 protocol's [privacy design](../protocol/docs/privacy.md), above all

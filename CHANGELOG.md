@@ -1,10 +1,10 @@
 # Changelog
 
-What changed in each release of the Heimdall server. Each version starts with Breaking changes, what stops working with apps or servers of the version before, and Upgrading, what to do when moving to it, when it has any. Its changes are then grouped as Added, Changed, Removed, Fixed and Security, in the style of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), one line each; the [documentation](docs/index.md) has the details. The first release has no version before it, so its entry describes what the server does, grouped by subject. Dev builds also list their own commits. Versions follow [Semantic Versioning](https://semver.org).
+What changed in each release of the Hermod server. Each version starts with Breaking changes, what stops working with apps or servers of the version before, and Upgrading, what to do when moving to it, when it has any. Its changes are then grouped as Added, Changed, Removed, Fixed and Security, in the style of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), one line each; the [documentation](docs/index.md) has the details. The first release has no version before it, so its entry describes what the server does, grouped by subject. Dev builds also list their own commits. Versions follow [Semantic Versioning](https://semver.org).
 
 ## [0.1.0] Unreleased
 
-This is the first release of the Heimdall server.
+This is the first release of the Hermod server.
 
 Data from development builds is not supported.
 
@@ -16,11 +16,11 @@ Start with an empty database and a configuration file that `hermod-server config
 - One logged-in connection per device for the account and its conversations, end-to-end encrypted: the server knows who is in which channel, so bans hold, but never what is said.
 - The server needs apps of the same release. Until version 1.0, the protocol changes between releases while its version on the wire stays 1, so apps of another release may be refused, or work only in part.
 - A new account gets no name that looks like the name of an account the server has: `Kirn` beside `Kim`, a Cyrillic letter for a Latin one. Sign-up says "That name looks too much like the name of an account that already exists. Choose another name.", without naming the account; `hermod-server user add` says "That name looks too much like Kim, which already exists."
-- The names admin, administrator, owner, moderator, mod, support, staff, system, root, hermod, heimdall and server are reserved for accounts and channels, in any letter case and in what looks like them: "The name Admin is reserved. Choose another name."
+- The names admin, administrator, owner, moderator, mod, support, staff, system, root, hermod and server are reserved for accounts and channels, in any letter case and in what looks like them: "The name Admin is reserved. Choose another name."
 - Account names and channel names cannot start with `#`, `&` or `-`. A name with a full-width or small `@`, `#` or `&` is refused where the sign itself is, so no account can be named to look like someone on another server.
 - Where sign-up is closed, the server says that a name is taken only to someone with a good invitation, so nobody can ask which names exist.
 - Changing the password does not log out the device that changed it.
-- A Heimdall app's login through the browser becomes one of the account's devices and is used up once logged in with, as a login link is, so a first device sets up its keys and stays logged in.
+- A Hermod app's login through the browser becomes one of the account's devices and is used up once logged in with, as a login link is, so a first device sets up its keys and stays logged in.
 - Where a command, the apps or the web pages take an account, a whole address may have `@` in front, as in `@kim@example.net`. A channel's address where an account is asked for, and an account's where a channel is asked for, are refused with a message that says what to type.
 - Contact links. A person shares a link that lets its holder send them a contact request whatever requests they take otherwise. The server keeps the hash of each link's ticket with the account, its label, when it ends and its uses, never the ticket, and counts one use for each sender, named by a whole address. A link that ended lets nobody through. An account has at most 100 open contact links.
 - Blocking: an account can block a person or everyone on another server, and the server drops their contact requests and channel invites without telling them.

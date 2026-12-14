@@ -1,6 +1,6 @@
 # TLS and the reverse proxy
 
-The apps reach a Heimdall server in two ways, and each gets its TLS
+The apps reach a Hermod server in two ways, and each gets its TLS
 differently:
 
 - **QUIC** over UDP, which the apps try first. A lost piece of audio is
@@ -22,7 +22,7 @@ People type only their address, such as `kim@example.org`. The apps fetch
 says where to connect. Its fields:
 
 - `domain`: the people's domain.
-- `websocket`: the WebSocket URL, such as `wss://heimdall.example.org/ws`.
+- `websocket`: the WebSocket URL, such as `wss://hermod.example.org/ws`.
 - `protocol`: the protocol version. The apps refuse a server whose version
   is not theirs.
 - `server`: the server program's name and version.
@@ -54,13 +54,13 @@ Serve it over HTTPS.
 `packaging/nginx.conf` is a complete site for the server on its own host.
 The Arch package installs it as
 `/usr/share/doc/hermod-server/nginx.conf`. Its example has people
-addressed as `kim@example.org`, the server on `heimdall.example.org`,
-Heimdall on `127.0.0.1:7373`, and in `hermod.toml`:
+addressed as `kim@example.org`, the server on `hermod.example.org`,
+Hermod on `127.0.0.1:7373`, and in `hermod.toml`:
 
 ```toml
 [server]
 domain = "example.org"
-websocket_url = "wss://heimdall.example.org/ws"
+websocket_url = "wss://hermod.example.org/ws"
 ```
 
 What the sample site does:
@@ -68,8 +68,8 @@ What the sample site does:
 - Listens on port 443 with your Let's Encrypt certificate, over TCP and,
   for HTTP/3, over UDP. HTTP/3 serves plain requests; WebSockets use
   HTTP/1.1 over TCP.
-- Passes `/ws` to Heimdall as a WebSocket, unbuffered, with read and send
-  timeouts of an hour. Heimdall pings every 25 seconds, so idle
+- Passes `/ws` to Hermod as a WebSocket, unbuffered, with read and send
+  timeouts of an hour. Hermod pings every 25 seconds, so idle
   connections stay up. It keeps no access log for `/ws`, which would hold
   everyone's IP address.
 - Passes the discovery document, with `Access-Control-Allow-Origin: *`.
@@ -77,10 +77,10 @@ What the sample site does:
   make an account or hand out a token (`/login`, `/signup`,
   `/account/password` and `/oauth/token`) a stricter rate limit.
 - Sets `Strict-Transport-Security` on every answer, and drops the copy
-  Heimdall sends with its pages (`proxy_hide_header`), so browsers see
-  one. Heimdall sets the pages' other security headers itself. Do not add
+  Hermod sends with its pages (`proxy_hide_header`), so browsers see
+  one. Hermod sets the pages' other security headers itself. Do not add
   them again in nginx, or browsers see two policies.
-- Sends `X-Real-IP` with the client's address. Heimdall believes that
+- Sends `X-Real-IP` with the client's address. Hermod believes that
   header only from the peers in `[server] trusted_proxies`, and uses it
   for rate limits and logs. The file `config init` writes names
   `127.0.0.1` and `::1`, that is nginx on the same machine. Behind another
@@ -107,12 +107,12 @@ with "not found" anyway.
 
 With [federation](operating.md#federation) on, other servers send
 requests to `/s2s/1/` on the host in `[federation] endpoint`. The sample
-site passes `/s2s/` to Heimdall:
+site passes `/s2s/` to Hermod:
 
 ```nginx
 location /s2s/ {
     client_max_body_size 2m;
-    proxy_pass http://heimdall;
+    proxy_pass http://hermod;
     proxy_http_version 1.1;
     proxy_set_header Connection "";
     proxy_set_header Host $host;
@@ -123,7 +123,7 @@ location /s2s/ {
 
 - A request is at most 1 MiB, so the location raises the sample's 16k
   body limit.
-- It has no nginx rate limit. Heimdall limits each server by its domain,
+- It has no nginx rate limit. Hermod limits each server by its domain,
   after it has checked the signature; a limit by address in nginx would
   also count against a server that is behaving.
 - Do not add or change headers on these requests, and do not rewrite the
@@ -141,7 +141,7 @@ have:
 
 ```nginx
 location = /s2s/1/ws {
-    proxy_pass http://heimdall;
+    proxy_pass http://hermod;
     proxy_http_version 1.1;
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection "upgrade";
@@ -156,7 +156,7 @@ location = /s2s/1/ws {
 - Each server pings the other every 20 seconds, so 120 seconds is
   enough for both timeouts. With nginx's own 60 seconds the link also
   holds.
-- Without this location the link's request reaches Heimdall without its
+- Without this location the link's request reaches Hermod without its
   `Upgrade` header and is refused. People then get "SERVER cannot be
   reached" for every conversation on another server, while lookups and
   contact requests still work.
@@ -184,7 +184,7 @@ If `example.org` is on another machine, serve the document there as a
 file instead. Copy what your server answers, on the server's machine:
 
 ```sh
-curl -H 'Host: heimdall.example.org' http://127.0.0.1:7373/.well-known/hermod
+curl -H 'Host: hermod.example.org' http://127.0.0.1:7373/.well-known/hermod
 ```
 
 Serve that text at `/.well-known/hermod` with `default_type
@@ -201,8 +201,8 @@ instead:
 
 ```nginx
 location = /.well-known/hermod {
-    proxy_pass https://heimdall.example.org;
-    proxy_set_header Host heimdall.example.org;
+    proxy_pass https://hermod.example.org;
+    proxy_set_header Host hermod.example.org;
     proxy_ssl_server_name on;
     add_header Access-Control-Allow-Origin "*";
 }
@@ -227,7 +227,7 @@ The server needs a certificate for QUIC, and has two ways to get one.
 
 Set `[quic] cert` and `key`, and the apps check the certificate as a
 browser does. Let's Encrypt keeps private keys readable by root only, and
-the server runs as `heimdall`, so `packaging/certbot-deploy-hook.sh`
+the server runs as `hermod`, so `packaging/certbot-deploy-hook.sh`
 copies each renewal to `/etc/hermod/tls`, where the server's group can
 read it. The server checks the files every ten minutes and loads renewed
 ones by itself, with no restart, logging "loaded the renewed QUIC
@@ -238,13 +238,13 @@ knows your certificate by (`certbot certificates` lists them):
 
 ```sh
 sudo install -m755 packaging/certbot-deploy-hook.sh /etc/letsencrypt/renewal-hooks/deploy/hermod
-sudo HERMOD_CERT_NAME=heimdall.example.org /etc/letsencrypt/renewal-hooks/deploy/hermod
+sudo HERMOD_CERT_NAME=hermod.example.org /etc/letsencrypt/renewal-hooks/deploy/hermod
 ```
 
 The first run keeps the name in `/etc/hermod/tls/cert-name` and copies
 the current files. certbot then runs the hook after every renewal of any
 certificate on the machine; the kept name says which renewal is
-Heimdall's, and the others are left alone. The hook writes under temporary
+Hermod's, and the others are left alone. The hook writes under temporary
 names and then renames, so the server never reads a half-written pair.
 
 Then, in `/etc/hermod/hermod.toml`:

@@ -10,7 +10,7 @@ conversations or listen in: the server does not have that to show. See
 
 Every command on this page works whether the server is running or not.
 Run them as the server's own user (see
-[the heimdall user](install.md#the-heimdall-user-and-where-files-go)):
+[the hermod user](install.md#the-hermod-user-and-where-files-go)):
 
 ```sh
 sudo -u hermod hermod-server user list
@@ -134,7 +134,7 @@ at most `[invites] per_member` unused at once, 5 to start with. See
 
 ## Bots
 
-A program built on Heimdall, such as a bridge to another service or a
+A program built on Hermod, such as a bridge to another service or a
 voice assistant, can ask for the bot label, saying what it does and who
 runs it. The label shows only once an Admin approves it; people then see
 that the account is a program, not a person. Admins and Owners who are

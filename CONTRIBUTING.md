@@ -1,4 +1,4 @@
-# Working on Heimdall server
+# Working on Hermod server
 
 ## Setting up
 
@@ -22,7 +22,7 @@ For the lint checks, install [gitleaks](https://github.com/gitleaks/gitleaks),
 config, database and passwords never go into the repository.
 
 ```
-scripts/dev.sh setup      # build, write dev/hermod.toml for heimdall.test, make kim (admin), sam and ana
+scripts/dev.sh setup      # build, write dev/hermod.toml for hermod.test, make kim (admin), sam and ana
 scripts/dev.sh run        # serve on ws://127.0.0.1:7373 (Ctrl+C stops it)
 scripts/dev.sh accounts   # the test accounts and their random passwords
 scripts/dev.sh add bo     # one more account; --admin for an admin
@@ -30,7 +30,7 @@ scripts/dev.sh reset --yes
 ```
 
 The apps take `.test` names and `127.0.0.1` as a test server and connect
-without TLS, so `kim@heimdall.test` logs in straight away. The web pages
+without TLS, so `kim@hermod.test` logs in straight away. The web pages
 are at `http://127.0.0.1:7373/`. `hermod-server -c dev/hermod.toml`
 runs any operator command against it, for example `user list`. On
 Windows, stop the test server before building: a running program's file
@@ -100,7 +100,7 @@ them, and crash reports and the log line at start include them. What
 clients are told and the web pages show is only the version in
 `Cargo.toml`, never the build or commit.
 
-`protocol/` is the heimdall-protocol repository, pinned to one commit.
+`protocol/` is the hermod-protocol repository, pinned to one commit.
 Change the protocol there first, then move the pin here
 (`git -C protocol pull`, commit `protocol` as `build(protocol): ...`).
 Pushing refuses a pin to a protocol commit that is not pushed yet.
@@ -189,8 +189,8 @@ updates as pull requests into `dev` each week.
 
 ## Using AI tools
 
-Heimdall itself is written with a lot of help from AI coding tools; see the
-[README](README.md#how-heimdall-is-made). Contributions made with them are
+Hermod itself is written with a lot of help from AI coding tools; see the
+[README](README.md#how-hermod-is-made). Contributions made with them are
 welcome too, on the same terms as any other:
 
 - Say in the pull request that you used one, and which.

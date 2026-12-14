@@ -2,13 +2,13 @@
 
 The server can serve a few web pages, for signing up, logging in,
 managing an account and running the server, and OAuth 2 endpoints, so
-other apps can log people in without seeing their password. The Heimdall
+other apps can log people in without seeing their password. The Hermod
 apps do everything over their own connection, so a server can run with
 the pages off.
 
-Every page shows a note under its header: "Experimental. Heimdall is new
+Every page shows a note under its header: "Experimental. Hermod is new
 and very experimental. Expect bugs and breaking changes, and do not rely
-on it for anything that matters yet." It stays while Heimdall is
+on it for anything that matters yet." It stays while Hermod is
 experimental; no setting hides it.
 
 ## Turning them on or off
@@ -45,7 +45,7 @@ Each page's title is in bold. The pages are plain HTML forms. Every page
 has links to **Home**, and either **Your account** (and **Admin**, for
 Admins and Owners) or **Log in** and **Sign up**.
 
-- `/`, **Heimdall for** and the domain: says which server this is, and
+- `/`, **Hermod for** and the domain: says which server this is, and
   links to log in and, as the sign-up mode allows, to **Sign up** or **Ask
   for an account**. With sign-ups closed it says "Sign-ups are closed. Ask
   an Admin of this server for an account or an invite."
@@ -247,14 +247,14 @@ An app that only does this registers with no redirect URIs.
 - `read`: `GET /api/v1/accounts/verify_credentials`, the account's name,
   address, and whether it is an Admin.
 - `talk`: logging in to the WebSocket with the token and using
-  conversations, Echo and push. Unlike the Heimdall apps' own logins, such
+  conversations, Echo and push. Unlike the Hermod apps' own logins, such
   an app cannot change the account: its keys, devices, saved data, key
   backup and inbox, and linking devices, stay with apps the person logged
   in to themselves.
 - `admin`: server administration over the WebSocket, for the server's
   staff, each as their role allows. Without it, a staff member's app sees
   a plain account.
-- `account`: for the person's own Heimdall apps logging in through the
+- `account`: for the person's own Hermod apps logging in through the
   browser. The approval page says plainly that it gives the app everything
   the password does. The first WebSocket login with the token uses it up,
   as a one-time login link is used up, and gets a device token instead:

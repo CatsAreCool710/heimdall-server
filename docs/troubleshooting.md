@@ -72,7 +72,7 @@ WebSocket. If it is always the WebSocket:
   firewall and in any cloud provider's firewall rules.
 - Look for "QUIC is off, clients will use the WebSocket" in the server's
   log, with the reason.
-- With `[quic] cert` and `key` set, check that the `heimdall` user can
+- With `[quic] cert` and `key` set, check that the `hermod` user can
   read both files, and that the certificate is for the host the apps reach
   QUIC at: the WebSocket's host, or `[quic] host`. When a renewal cannot
   be read, the log says "reloading the QUIC certificate" with the error.
