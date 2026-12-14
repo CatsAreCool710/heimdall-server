@@ -2097,6 +2097,7 @@ async fn handle_inner(
                 profile: None,
                 bot: false,
                 closed: None,
+                server_keys: Vec::new(),
                 problem,
             };
             if let Some(domain) = domain {
@@ -2111,6 +2112,13 @@ async fn handle_inner(
                         (Some(_), Err(_)) => Err(LookupProblem::Unreachable),
                         (Some(federation), Ok(domain)) => federation.lookup(&name, &domain).await,
                     };
+                    // A closure comes with the keys it is checked against.
+                    let server_keys = match (&found, &state.federation) {
+                        (Ok(entry), Some(federation)) if entry.closed.is_some() => {
+                            federation.published_keys(&domain).await
+                        }
+                        _ => Vec::new(),
+                    };
                     let event = match found {
                         // The name as the account spells it, with its
                         // server: a bare name is one on this server.
@@ -2121,7 +2129,8 @@ async fn handle_inner(
                             device_list: entry.device_list,
                             profile: entry.profile,
                             bot: entry.bot,
-                            closed: None,
+                            closed: entry.closed,
+                            server_keys,
                             problem: None,
                         },
                         Err(problem) => unknown(address, Some(problem)),
@@ -2139,6 +2148,7 @@ async fn handle_inner(
                     profile: entry.profile,
                     bot: entry.bot,
                     closed: None,
+                    server_keys: Vec::new(),
                     problem: None,
                 },
                 // Closed by this server's staff: no keys, and the closure
@@ -2155,6 +2165,8 @@ async fn handle_inner(
                             profile: None,
                             bot: false,
                             closed: Some(closure),
+                            server_keys: crate::federation::keys::published(db, history::now())
+                                .await?,
                             problem: None,
                         },
                         None => unknown(name, None),

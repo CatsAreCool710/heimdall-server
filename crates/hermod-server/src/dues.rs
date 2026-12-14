@@ -92,20 +92,58 @@ pub(crate) async fn devices_changed(
     address: &str,
     list: &SignedDeviceList,
 ) -> anyhow::Result<()> {
+    let due = Due::Devices {
+        address: address.to_string(),
+        list: list.clone(),
+    };
+    // The hubs of the rooms this server's devices have open elsewhere,
+    // unless the account keeps to this server.
+    if let Some(federation) = &state.federation
+        && !state
+            .db
+            .account_by_id(user_id)
+            .await?
+            .is_some_and(|account| account.local)
+    {
+        federation.tell_hubs(&due);
+    }
+    in_rooms_of(state, user_id, address, due).await
+}
+
+/// Raises `due`, about the account at `address`, numbered `user_id`
+/// here (below zero for another server's), in each room this server
+/// hosts that the account is a member of or has open.
+pub(crate) async fn in_rooms_of(
+    state: &AppState,
+    user_id: i64,
+    address: &str,
+    due: Due,
+) -> anyhow::Result<()> {
     let mut rooms = state.db.member_rooms(user_id).await?;
-    rooms.extend(state.rooms.lock().open_rooms_of(&[user_id], &[]));
+    let open = if user_id > 0 {
+        state.rooms.lock().open_rooms_of(&[user_id], &[])
+    } else {
+        let remote = [hermod_proto::account_key(address)];
+        state.rooms.lock().open_rooms_of(&[], &remote)
+    };
+    rooms.extend(open);
     rooms.sort_unstable();
     rooms.dedup();
     for room in rooms {
-        raise(
-            state,
-            &room,
-            Due::Devices {
-                address: address.to_string(),
-                list: list.clone(),
-            },
-        )
-        .await?;
+        raise(state, &room, due.clone()).await?;
+    }
+    Ok(())
+}
+
+/// Sends the closures this server made since it last looked to the
+/// hubs it has live links to. A hub with no link learns of one from the
+/// account's directory entry.
+pub(crate) async fn send_closures(state: &AppState) -> anyhow::Result<()> {
+    let Some(federation) = &state.federation else {
+        return Ok(());
+    };
+    for closure in state.db.take_unsent_closures().await? {
+        federation.tell_hubs(&Due::Closed { closure });
     }
     Ok(())
 }
@@ -182,6 +220,9 @@ pub(crate) async fn sweeper(state: AppState) {
             }
             if let Err(e) = pick_up(&state).await {
                 tracing::error!("asking for dues raised elsewhere: {e:#}");
+            }
+            if let Err(e) = send_closures(&state).await {
+                tracing::error!("telling other servers of closed accounts: {e:#}");
             }
         }
         if swept.elapsed() >= Duration::from_secs(3600) {

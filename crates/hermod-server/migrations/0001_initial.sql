@@ -621,10 +621,14 @@ CREATE TABLE room_due_ids (
 -- The server's signed closures of its own accounts that its staff
 -- deleted or banned, by address as servers compare addresses, as JSON
 -- (hermod_proto::due::ServerAccountClosure): the account's directory
--- entry carries it.
+-- entry carries it. `local`: the account was local to this server, so
+-- no other server is told. `sent`: the hubs this server had a live link
+-- to were sent it.
 CREATE TABLE account_closures (
     address TEXT PRIMARY KEY,
-    closure TEXT NOT NULL
+    closure TEXT NOT NULL,
+    local INTEGER NOT NULL DEFAULT 0,
+    sent INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 
 -- When each room's members were last asked for fresh keys, and whether

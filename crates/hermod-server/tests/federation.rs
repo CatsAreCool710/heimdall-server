@@ -1593,6 +1593,63 @@ async fn a_server_holds_its_own_people_to_what_a_rooms_server_allows() {
     assert!(heard <= 40, "{heard}");
 }
 
+/// What only an account's own server can say of it reaches the rooms
+/// it is in on another server: its new device list, and its closure
+/// when that server's staff disable it. Someone else there carries it
+/// out.
+#[tokio::test]
+async fn an_accounts_server_tells_the_rooms_it_is_in_elsewhere() {
+    let both = servers(&[ORG, NET], |_, _| {}).await;
+    let (org, net) = (&both[0], &both[1]);
+    net.db
+        .set_role("Ana", Some(hermod_proto::ServerRole::Admin))
+        .await
+        .unwrap();
+    let mut kim = Person::login(org, "Kim", "kim-device").await;
+    let (mut sam, secret) = Person::with_keys(net, "Sam").await;
+    let key = RoomKey::random();
+    start_room(&mut kim, &key).await;
+    sam.open(&key, Some(ORG)).await;
+    let due = |e: RoomEvent| match e {
+        RoomEvent::Due { carry, due, .. } => Some((carry, due)),
+        _ => None,
+    };
+
+    let list = secret.sign_device_list(
+        &sam.address,
+        1,
+        vec![hermod_proto::keys::DeviceEntry {
+            device: "sam-device".into(),
+            key: vec![7; 32],
+        }],
+    );
+    sam.send(ClientMessage::SetDeviceList { list: list.clone() })
+        .await;
+    assert_eq!(
+        kim.find(due).await,
+        (
+            true,
+            Due::Devices {
+                address: sam.address.clone(),
+                list
+            }
+        )
+    );
+
+    let mut ana = Person::login(net, "Ana", "ana-device").await;
+    ana.send(ClientMessage::Admin(hermod_proto::AdminRequest::Disable {
+        name: "Sam".into(),
+    }))
+    .await;
+    let (carry, closed) = kim.find(due).await;
+    let Due::Closed { closure } = closed else {
+        panic!("not a closure: {closed:?}");
+    };
+    assert!(carry);
+    assert_eq!(closure.account, sam.address);
+    assert_eq!(closure.kind, hermod_proto::due::ClosureKind::Banned);
+}
+
 #[tokio::test]
 async fn people_on_three_servers_talk_in_one_room() {
     let all = servers(&[ORG, NET, EDU], |_, _| {}).await;

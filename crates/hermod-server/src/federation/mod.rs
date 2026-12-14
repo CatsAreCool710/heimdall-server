@@ -39,7 +39,7 @@ use governor::clock::{Clock, DefaultClock};
 use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use hermod_proto::federation::{
     FederationInfo, LINK_PATH, MAX_SIGNATURE_AGE, PAIR_ANSWER_TAG, PAIR_PATH, PairAnswer,
-    PairRequest, PairingTicket, Ping, Pong, REVOKED_LISTED, Refusal, S2S_PATH, refusal,
+    PairRequest, PairingTicket, Ping, Pong, REVOKED_LISTED, Refusal, S2S_PATH, ServerKey, refusal,
 };
 use http::StatusCode;
 use parking_lot::{Mutex, RwLock};
@@ -482,6 +482,25 @@ pub fn endpoint(config: &Config) -> String {
 }
 
 impl Federation {
+    /// Sends `due`, about one of this server's accounts, to every hub
+    /// this server has a live link up to.
+    pub(crate) fn tell_hubs(&self, due: &hermod_proto::due::Due) {
+        self.follow.tell_hubs(due);
+    }
+
+    /// The keys `domain` publishes in its discovery document: what its
+    /// closures of its accounts are checked against. None if it could
+    /// not be asked.
+    pub(crate) async fn published_keys(&self, domain: &str) -> Vec<ServerKey> {
+        match self.peers.get(domain).await {
+            Ok(peer) => peer.info.keys.clone(),
+            Err(e) => {
+                tracing::debug!(peer = domain, "reading another server's keys: {e}");
+                Vec::new()
+            }
+        }
+    }
+
     /// Reads this server's keys and lists, making its first signing key
     /// if it has none. For a server whose config turns federation on.
     pub async fn open(db: &Db, config: &Config) -> anyhow::Result<Arc<Federation>> {

@@ -357,6 +357,7 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
                     .await
                     .map_err(internal)?;
             }
+            crate::dues::send_closures(state).await.map_err(internal)?;
             let by = format!("{}@{}", actor.username, state.config.domain);
             let about = format!("{}@{}", account.username, state.config.domain);
             db.audit(&by, crate::actions::did::DISABLED, &about, None, "")

@@ -51,7 +51,7 @@ pub async fn close(
         key: key.id.clone(),
         signature,
     };
-    db.set_closure(&closure).await?;
+    db.set_closure(&closure, account.local).await?;
     let rooms = db.member_rooms(account.id).await?;
     for room in &rooms {
         db.add_due(

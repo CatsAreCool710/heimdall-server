@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use hermod_e2ee::RoomKey;
+use hermod_proto::due::{ClosureKind, Due, ServerAccountClosure};
 use hermod_proto::federation::{
     Deliveries, DeliveriesAnswer, Delivery, DeliveryItem, FederationInfo, LinkFrame,
     MAX_DELIVERIES, Ping, Refusal, key_id, refusal,
@@ -864,6 +865,39 @@ async fn accounts_are_looked_up_on_another_server_and_answers_are_kept() {
     );
 }
 
+/// An account its server's staff closed is answered with the closure
+/// they signed, which holds under the keys that server publishes, and
+/// is asked about again rather than kept. A local account's is never
+/// told.
+#[tokio::test]
+async fn a_closed_account_is_answered_with_its_closure() {
+    let (org, net) = two(|_, _| {}).await;
+    let (kim, _) = account(&net, "Kim", 1).await;
+    let (bo, _) = account(&net, "Bo", 1).await;
+    let org_fed = org.federation().await;
+    for (id, local) in [(kim, false), (bo, true)] {
+        let mut closed = net.db.account_by_id(id).await.unwrap().unwrap();
+        closed.local = local;
+        crate::closures::close(&net.db, &net.config, &closed, ClosureKind::Deleted)
+            .await
+            .unwrap();
+        assert!(net.db.delete_user(&closed.username).await.unwrap());
+    }
+
+    let found = org_fed.lookup("kim", NET).await.unwrap();
+    assert_eq!(found.identity, None);
+    let closure = found.closed.expect("no closure");
+    assert_eq!(closure.kind, ClosureKind::Deleted);
+    let keys = org_fed.published_keys(NET).await;
+    assert!(closure.holds(NET, &keys));
+    assert!(!closure.holds(ORG, &keys));
+    // Asked again, not kept as an account that is not there.
+    assert!(org_fed.lookup("Kim", NET).await.unwrap().closed.is_some());
+
+    let local = org_fed.lookup("bo", NET).await.unwrap();
+    assert_eq!((local.identity, local.closed), (None, None));
+}
+
 #[tokio::test]
 async fn a_lookup_says_why_a_server_could_not_be_asked() {
     // example.com is where nothing listens; example.net blocks nobody;
@@ -968,6 +1002,7 @@ async fn a_server_that_answers_wrongly_is_not_believed() {
             device_list: Some(device_list(secret, &address, version)),
             profile: None,
             bot: false,
+            closed: None,
         }
     }
     // What it answers depends on the name asked.
@@ -1007,6 +1042,7 @@ async fn a_server_that_answers_wrongly_is_not_believed() {
                         device_list: None,
                         profile: None,
                         bot: false,
+                        closed: None,
                     }],
                 })
                 .collect();
@@ -2072,6 +2108,127 @@ async fn a_follower_is_held_to_its_own_accounts_and_fresh_proofs() {
     )
     .await;
     assert_eq!(heard(&mut hostile).await, None);
+}
+
+/// A follower's word on its own accounts, a new device list or a
+/// closure, becomes a due in the hub's rooms the account has open,
+/// carried by someone else for a closure. A due about another server's
+/// account, or one only the hub raises, closes the link.
+#[tokio::test]
+async fn a_follower_sends_dues_only_for_its_own_accounts() {
+    let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
+    let key = RoomKey::random();
+    started(&org, &key).await;
+    let challenge = vec![7u8; 32];
+    let sam = hermod_proto::address_key("Sam", NET);
+    let kim = hermod_proto::address_key("Kim", NET);
+    let mut follower = link(&net, ORG).await;
+    for (conn, account) in [(1, &sam), (2, &kim)] {
+        say(
+            &mut follower,
+            &LinkFrame::Conn {
+                conn,
+                account: account.clone(),
+                challenge: challenge.clone(),
+                hidden: false,
+            },
+        )
+        .await;
+        let at = clock() + conn;
+        say(
+            &mut follower,
+            &LinkFrame::Request {
+                conn,
+                request: RoomRequest::Open {
+                    room: key.id(),
+                    hub: Some(ORG.into()),
+                    at: Some(at),
+                    auth_key: key.auth_key(),
+                    proof: key.prove_remote(&challenge, ORG, account, at),
+                    watch: None,
+                    accept: None,
+                },
+            },
+        )
+        .await;
+        event_for(&mut follower, conn, |e| {
+            matches!(e, RoomEvent::Opened { .. }).then_some(())
+        })
+        .await;
+    }
+    // Kim's server closed Kim: Sam, the longest in the room, carries it.
+    let closure = ServerAccountClosure {
+        account: kim.clone(),
+        kind: ClosureKind::Banned,
+        at: clock(),
+        key: "k".into(),
+        signature: vec![1; 64],
+    };
+    say(
+        &mut follower,
+        &LinkFrame::Due {
+            due: Due::Closed {
+                closure: closure.clone(),
+            },
+        },
+    )
+    .await;
+    let got = event_for(&mut follower, 1, |e| match e {
+        RoomEvent::Due { carry, due, .. } => Some((carry, due)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(got, (true, Due::Closed { closure }));
+    // Sam's new device list goes to the same carrier.
+    let secret = AccountSecret::generate();
+    let list = device_list(&secret, &sam, 2);
+    say(
+        &mut follower,
+        &LinkFrame::Due {
+            due: Due::Devices {
+                address: sam.clone(),
+                list: list.clone(),
+            },
+        },
+    )
+    .await;
+    let got = event_for(&mut follower, 1, |e| match e {
+        RoomEvent::Due { carry, due, .. } => Some((carry, due)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        got,
+        (
+            true,
+            Due::Devices {
+                address: sam.clone(),
+                list: list.clone()
+            }
+        )
+    );
+    assert_eq!(org.db.dues(&key.id()).await.unwrap().len(), 2);
+
+    // About an account of the hub's own: the link closes.
+    say(
+        &mut follower,
+        &LinkFrame::Due {
+            due: Due::Devices {
+                address: hermod_proto::address_key("Bo", ORG),
+                list,
+            },
+        },
+    )
+    .await;
+    loop {
+        if heard(&mut follower).await.is_none() {
+            break;
+        }
+    }
+    // So does a due only the hub raises.
+    let mut follower = link(&net, ORG).await;
+    say(&mut follower, &LinkFrame::Due { due: Due::Refresh }).await;
+    assert_eq!(heard(&mut follower).await, None);
 }
 
 #[tokio::test]

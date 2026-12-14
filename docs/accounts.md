@@ -712,9 +712,13 @@ The server asks a member's device in each invite-only channel the
 account was a member of to take the account's devices out of the
 channel's encryption, and puts the closure in the account's directory
 entry, so that members of its other conversations do the same when
-they look the account up. Members' apps take a closure only from the
-account's own server: a closure signed by one server for an account of
-another counts for nothing.
+they look the account up. With federation on, the server also sends the
+closure, within 30 seconds, to the other servers it has a live link to,
+which ask their own members to do the same in the account's
+conversations there; another server finds it in the directory entry.
+A local account's closure goes to no other server. Members' apps take
+a closure only from the account's own server: a closure signed by one
+server for an account of another counts for nothing.
 
 `user enable` forgets the closure. The account's devices join their
 conversations again when they are used.

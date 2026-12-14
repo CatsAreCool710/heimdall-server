@@ -207,7 +207,12 @@ intends, not as a guarantee.
   for up to 24 hours, then deletes them. Every server with people in a
   conversation is told when someone starts talking there, so that it
   can send push notifications to its own people. No server can read or
-  hear any of it.
+  hear any of it. The hosting server orders changes to the
+  conversation's encrypted group, as it does for its own. Each server
+  sends the hosting servers it has a live link to a new signed device
+  list of each of its accounts, and the closures it signs, unless the
+  account is local to it; another server that looks a closed account up
+  gets its closure.
 
 ## What it cannot see
 

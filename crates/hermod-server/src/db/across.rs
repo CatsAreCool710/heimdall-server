@@ -60,6 +60,17 @@ impl Db {
         ))
     }
 
+    /// The number of the account `address` on another server, if it was
+    /// ever seen here. Always above zero: callers negate it.
+    pub async fn remote_member_id(&self, address: &str) -> anyhow::Result<Option<i64>> {
+        Ok(
+            sqlx::query_scalar("SELECT id FROM remote_members WHERE address = ?")
+                .bind(address)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
     /// Someone on `domain` opened `room`: what it keeps goes there too.
     pub async fn follow_room(&self, room: &str, domain: &str, now: i64) -> anyhow::Result<()> {
         sqlx::query(

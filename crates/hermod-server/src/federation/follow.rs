@@ -191,6 +191,17 @@ fn frame(frame: &LinkFrame) -> Outbound {
     Outbound::Text(serde_json::to_string(frame).expect("a link frame is JSON"))
 }
 
+impl Follow {
+    /// Sends `due`, about one of this server's accounts, to every hub
+    /// this server has a live link up to.
+    pub(crate) fn tell_hubs(&self, due: &hermod_proto::due::Due) {
+        let following = self.state.lock();
+        for link in following.links.values() {
+            link.send(&LinkFrame::Due { due: due.clone() });
+        }
+    }
+}
+
 impl Following {
     /// The hub `conn` has `room` open at, if it is another server.
     fn hub_of(&self, conn: RoomConnId, room: &str) -> Option<Arc<str>> {

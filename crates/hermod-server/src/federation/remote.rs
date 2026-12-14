@@ -99,6 +99,7 @@ fn nobody(name: &str) -> RemoteAccount {
         device_list: None,
         profile: None,
         bot: false,
+        closed: None,
     }
 }
 
@@ -260,7 +261,11 @@ impl Federation {
         let at = now();
         let save = |answer| self.db.save_remote_account(&address, domain, answer, at);
         let Some(identity) = &entry.identity else {
-            if let Err(e) = save(RemoteAnswer::Gone).await {
+            // A closure is not kept: the next lookup asks again, and
+            // finds it.
+            if entry.closed.is_none()
+                && let Err(e) = save(RemoteAnswer::Gone).await
+            {
                 tracing::warn!("keeping another server's answer: {e:#}");
             }
             return Ok(entry);
