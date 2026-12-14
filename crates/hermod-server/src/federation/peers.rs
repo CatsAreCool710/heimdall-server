@@ -87,6 +87,72 @@ pub(crate) struct Peers {
     new: DefaultDirectRateLimiter,
     /// First fetches for domains that requests to this server name.
     new_named: DefaultDirectRateLimiter,
+    /// The fetches that servers asked for when their keys changed.
+    changed: Refetches,
+}
+
+/// The fetches of discovery documents that servers ask for when their
+/// keys change (`/keys-changed`): one at a time for each domain, and
+/// never one asked for lost.
+///
+/// A notice that comes while that domain's document is being fetched,
+/// or while a fetch waits to start, is folded into one more fetch after
+/// it. So a flood of notices costs at most one fetch running and one
+/// waiting, and a revocation published while a fetch runs is still read
+/// by the fetch after it. No time limit holds a fetch back: a stolen key
+/// could otherwise send notices to keep the true server's revocation
+/// from being read for as long as the limit lasts.
+///
+/// Written here, as a map of flags, because a library's single-flight
+/// call hands a notice that comes during a fetch the result of that
+/// fetch, which may be from before the change it announces.
+#[derive(Default)]
+pub(crate) struct Refetches(Mutex<HashMap<String, bool>>);
+
+impl Refetches {
+    /// Fetches for `domain` with `fetch`, unless a fetch for it runs
+    /// now: then that one fetches once more when it is done. Returns
+    /// once nothing more is asked for `domain`, or at once when another
+    /// call does the fetching.
+    pub(crate) async fn run<F, Fut>(&self, domain: &str, fetch: F)
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        {
+            let mut running = self.0.lock();
+            if let Some(again) = running.get_mut(domain) {
+                *again = true;
+                return;
+            }
+            running.insert(domain.to_string(), false);
+        }
+        // Taken out again if the task is dropped mid-fetch, so the
+        // domain is never left marked as running.
+        struct Running<'a>(&'a Refetches, &'a str, bool);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                if self.2 {
+                    self.0.0.lock().remove(self.1);
+                }
+            }
+        }
+        let mut guard = Running(self, domain, true);
+        loop {
+            fetch().await;
+            let mut running = self.0.lock();
+            match running.get_mut(domain) {
+                Some(again) if *again => *again = false,
+                _ => {
+                    // Under the same lock as the last look, so a notice
+                    // that comes now starts a fetch of its own.
+                    running.remove(domain);
+                    guard.2 = false;
+                    return;
+                }
+            }
+        }
+    }
 }
 
 fn new_quota() -> Quota {
@@ -143,6 +209,7 @@ impl Peers {
             again: RateLimiter::keyed(Quota::per_minute(NonZeroU32::MIN)),
             new: RateLimiter::direct(new_quota()),
             new_named: RateLimiter::direct(new_quota()),
+            changed: Refetches::default(),
         })
     }
 
@@ -220,6 +287,19 @@ impl Peers {
     pub(crate) async fn again(&self, domain: &str) -> Option<Arc<Peer>> {
         self.again.check_key(&domain.to_string()).ok()?;
         self.refetch(domain).await
+    }
+
+    /// `domain` said its keys changed: fetches its document again, one
+    /// fetch at a time ([`Refetches`]). False if the last fetch failed.
+    pub(crate) async fn keys_changed(&self, domain: &str) -> bool {
+        let fetched = std::sync::atomic::AtomicBool::new(true);
+        self.changed
+            .run(domain, || async {
+                let ok = self.refetch(domain).await.is_some();
+                fetched.store(ok, std::sync::atomic::Ordering::Relaxed);
+            })
+            .await;
+        fetched.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Fetches `domain`'s document again whatever is cached: it said its
@@ -522,6 +602,133 @@ mod tests {
         }
         assert!(!peers.may_meet(true));
         assert!(peers.may_meet(false));
+    }
+
+    /// A fetch that runs until it is let go, reading what the server
+    /// publishes when it starts, for the tests of [`Refetches`].
+    struct Slow {
+        started: tokio::sync::mpsc::UnboundedSender<()>,
+        go: tokio::sync::Semaphore,
+        /// What the server publishes now.
+        published: Mutex<u32>,
+        /// What each fetch read, in order.
+        read: Mutex<Vec<u32>>,
+    }
+
+    impl Slow {
+        fn new() -> (Arc<Slow>, tokio::sync::mpsc::UnboundedReceiver<()>) {
+            let (started, rx) = tokio::sync::mpsc::unbounded_channel();
+            let slow = Slow {
+                started,
+                go: tokio::sync::Semaphore::new(0),
+                published: Mutex::new(0),
+                read: Mutex::default(),
+            };
+            (Arc::new(slow), rx)
+        }
+
+        async fn fetch(&self) {
+            let now = *self.published.lock();
+            let _ = self.started.send(());
+            self.go.acquire().await.unwrap().forget();
+            self.read.lock().push(now);
+        }
+    }
+
+    /// Sends `/keys-changed` for example.net: the task that fetches.
+    fn notice(changed: &Arc<Refetches>, slow: &Arc<Slow>) -> tokio::task::JoinHandle<()> {
+        let (changed, slow) = (changed.clone(), slow.clone());
+        tokio::spawn(async move { changed.run("example.net", || slow.fetch()).await })
+    }
+
+    /// Runs `test`, which fails if it takes longer than a few seconds:
+    /// a fetch that waits for another one does not hang the tests.
+    async fn within(test: impl std::future::Future<Output = ()>) {
+        tokio::time::timeout(Duration::from_secs(10), test)
+            .await
+            .expect("a notice waited for a fetch it should not have");
+    }
+
+    /// Lets the tasks that are ready run.
+    async fn settle() {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_key_notices_makes_one_fetch_at_a_time_and_one_more() {
+        within(flood()).await;
+    }
+
+    async fn flood() {
+        let changed = Arc::new(Refetches::default());
+        let (slow, mut started) = Slow::new();
+        let first = notice(&changed, &slow);
+        started.recv().await.unwrap();
+        // A thousand more while the first fetch runs: none starts a
+        // fetch of its own, and each returns at once.
+        for _ in 0..1000 {
+            notice(&changed, &slow).await.unwrap();
+        }
+        settle().await;
+        assert!(started.try_recv().is_err(), "a second fetch ran at once");
+        slow.go.add_permits(1);
+        // They are folded into one more.
+        started.recv().await.unwrap();
+        slow.go.add_permits(1);
+        first.await.unwrap();
+        assert_eq!(slow.read.lock().len(), 2);
+        assert!(started.try_recv().is_err());
+        // With nothing running, the next notice fetches again.
+        let next = notice(&changed, &slow);
+        started.recv().await.unwrap();
+        slow.go.add_permits(1);
+        next.await.unwrap();
+        assert_eq!(slow.read.lock().len(), 3);
+        // Another domain is never held up by this one.
+        let (other, mut other_started) = Slow::new();
+        let held = notice(&changed, &slow);
+        started.recv().await.unwrap();
+        let elsewhere = {
+            let (changed, other) = (changed.clone(), other.clone());
+            tokio::spawn(async move { changed.run("example.com", || other.fetch()).await })
+        };
+        other_started.recv().await.unwrap();
+        other.go.add_permits(1);
+        elsewhere.await.unwrap();
+        slow.go.add_permits(1);
+        held.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_revocation_published_while_a_fetch_runs_is_still_fetched() {
+        within(revocation()).await;
+    }
+
+    async fn revocation() {
+        let changed = Arc::new(Refetches::default());
+        let (slow, mut started) = Slow::new();
+        // A stolen key sends a notice: the fetch reads the document as
+        // it is, before the revocation.
+        let first = notice(&changed, &slow);
+        started.recv().await.unwrap();
+        // The true server revokes the key and says so while that fetch
+        // runs; the stolen key keeps sending notices.
+        *slow.published.lock() = 1;
+        notice(&changed, &slow).await.unwrap();
+        for _ in 0..10 {
+            notice(&changed, &slow).await.unwrap();
+        }
+        slow.go.add_permits(1);
+        started.recv().await.unwrap();
+        slow.go.add_permits(1);
+        first.await.unwrap();
+        assert_eq!(
+            *slow.read.lock(),
+            [0, 1],
+            "the fetch after the notice reads the revocation"
+        );
     }
 
     #[test]

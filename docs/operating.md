@@ -1434,6 +1434,10 @@ is listed as revoked in the discovery document for 30 days. If it was the
 key in use, a new key signs at once. The server then tells every server
 it talked to in the last 30 days to fetch the discovery document again:
 within seconds if it is running, when it starts if it is not. A server
+fetches another's document for such a notice one fetch at a time. A
+notice that comes during a fetch brings one more fetch after it, so
+no flood of notices, not even one signed with a stolen key, keeps the
+revocation from being read. A server
 that misses that stops accepting the key within 24 hours. A key that is
 revoked cannot be brought back.
 

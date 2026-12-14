@@ -791,9 +791,9 @@ impl Federation {
     }
 
     /// The sender of an accepted request said its keys changed: fetch its
-    /// discovery document again.
+    /// discovery document again, one fetch at a time for each server.
     pub(crate) async fn keys_changed(&self, origin: &str) {
-        if self.peers.refetch(origin).await.is_none() {
+        if !self.peers.keys_changed(origin).await {
             tracing::info!(
                 peer = origin,
                 "a server said its keys changed, but its discovery document could not be fetched"
