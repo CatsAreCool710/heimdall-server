@@ -9,6 +9,13 @@ use tokio_util::codec::{Decoder, Encoder, LengthDelimitedCodec};
 
 use super::Db;
 
+/// Of each history total (`[history] voice_total_mb` and
+/// `text_total_mb`), the rooms that any one other server hosts take at
+/// most this part: a quarter. Past it, the oldest of that server's go
+/// first. As with a channel's places and its requests to join, no one
+/// other server can fill what is kept for everyone.
+pub const OTHER_SERVER_SHARE: u64 = 4;
+
 /// What a stored item is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -488,8 +495,41 @@ impl Db {
 
     /// Deletes the oldest items of `kind`, in every room, until all of
     /// them take at most `bytes`: each one that starts before the excess
-    /// is used up.
+    /// is used up. First the rooms that each other server hosts are held
+    /// to their share of it ([`OTHER_SERVER_SHARE`]), so that what one
+    /// server sends never pushes out what is kept of other
+    /// conversations.
     async fn cap(&self, kind: Kind, bytes: u64) -> anyhow::Result<()> {
+        let share = (bytes / OTHER_SERVER_SHARE).min(i64::MAX as u64) as i64;
+        // What a room another server hosts keeps is filed under
+        // `ROOM@HUB` ([`crate::db::hub_key`]); a room of this server's
+        // own has no `@` in its id.
+        let over: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT substr(room, instr(room, '@') + 1) AS hub, SUM(size) FROM room_items
+              WHERE kind = ?1 AND instr(room, '@') > 0
+              GROUP BY hub HAVING SUM(size) > ?2",
+        )
+        .bind(kind as i64)
+        .bind(share)
+        .fetch_all(&self.pool)
+        .await?;
+        for (hub, total) in over {
+            sqlx::query(
+                "DELETE FROM room_items WHERE kind = ?1 AND (room, seq) IN (
+                   SELECT room, seq FROM (
+                     SELECT room, seq, size,
+                       SUM(size) OVER (ORDER BY at, room, seq ROWS UNBOUNDED PRECEDING) AS run
+                     FROM room_items
+                     WHERE kind = ?1 AND instr(room, '@') > 0
+                       AND substr(room, instr(room, '@') + 1) = ?3)
+                   WHERE run - size < ?2)",
+            )
+            .bind(kind as i64)
+            .bind(total - share)
+            .bind(&hub)
+            .execute(&self.pool)
+            .await?;
+        }
         let total: i64 =
             sqlx::query_scalar("SELECT COALESCE(SUM(size), 0) FROM room_items WHERE kind = ?")
                 .bind(kind as i64)
@@ -854,6 +894,40 @@ mod tests {
             batch([MAX_HISTORY_BYTES + 1, 1].into_iter(), 10, |n| *n),
             (vec![MAX_HISTORY_BYTES + 1], true)
         );
+    }
+
+    #[tokio::test]
+    async fn each_other_server_keeps_only_its_share_of_the_history() {
+        let db = Db::open_in_memory().await.unwrap();
+        let room = |c: char| c.to_string().repeat(43);
+        let ours = room('o');
+        let (a, b) = (
+            crate::db::hub_key(&room('a'), "example.net"),
+            crate::db::hub_key(&room('b'), "example.net"),
+        );
+        let other = crate::db::hub_key(&room('c'), "example.com");
+        // A conversation of this server's own, older than everything.
+        db.store_text(&ours, None, 0, &[0; 100]).await.unwrap();
+        // Then one other server sends a lot, into two of its rooms.
+        for at in 1..=6 {
+            let to = if at % 2 == 0 { &a } else { &b };
+            db.store_text(to, None, at, &[0; 100]).await.unwrap();
+        }
+        db.store_text(&other, None, 7, &[0; 100]).await.unwrap();
+        // Room for five: a server's share is one.
+        db.cap_text(500).await.unwrap();
+        let all = Window::text(Retention::ANY, 10);
+        let kept = |room: String| {
+            let db = db.clone();
+            async move {
+                let (items, _) = db.history(&room, 0, 10, all).await.unwrap();
+                items.iter().map(|i| i.at).collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(kept(ours.clone()).await, [0], "what is ours is kept");
+        assert_eq!(kept(a).await, [6], "only the newest of example.net's");
+        assert!(kept(b).await.is_empty());
+        assert_eq!(kept(other).await, [7], "another server is not held back");
     }
 
     #[tokio::test]

@@ -575,15 +575,19 @@ once, and takes at most
 server. A report that was passed on to your server is not
 passed on again.
 
-Your server answers the other server before it keeps the report. It
-looks up afterwards whether it has the account or the channel that the
-report is about, and drops a report about one it does not have. So
-the other server cannot learn from the answer, or from how long the
-answer takes, whether an account or a channel is there. Reports and
-withdrawals from other servers wait in one line and are worked in the
-order they came. At most 256 wait. While that many wait, your server
-answers status 503, and the staff member on the other server is told
-"Report ID was not passed on", with that status. A report that cannot be kept is
+Your server writes the report down in its database before it answers
+the other server, so an answer means the report is kept, also if your
+server stops right after. It looks up afterwards whether it has the
+account or the channel that the report is about, and drops a report
+about one it does not have. So the other server cannot learn from the
+answer, or from how long the answer takes, whether an account or a
+channel is there. Reports and withdrawals from other servers wait in
+one line and are worked in the order they came, also after a restart.
+At most 256 wait, and at most 64 from any one server, so that one
+server cannot fill the line and keep out the reports of others. While
+the line, or that server's share of it, is full, your server answers
+status 503, and the staff member on the other server is told "Report
+ID was not passed on", with that status. A report that cannot be kept is
 logged at the `error` level as "a report from another server", with
 the reason and never with what the report says.
 

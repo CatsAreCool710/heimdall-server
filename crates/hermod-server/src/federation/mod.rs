@@ -449,12 +449,11 @@ pub struct Federation {
     follow: follow::Follow,
     /// Where this server takes voice links, once its QUIC is up.
     quic: std::sync::OnceLock<hermod_proto::federation::FederationQuic>,
-    /// The reports other servers passed on, and their withdrawals,
-    /// waiting to be worked on in the order they came
-    /// ([`reports::work`]), and the other end until the worker takes
-    /// it.
-    report_jobs: tokio::sync::mpsc::Sender<reports::Job>,
-    report_jobs_out: Mutex<Option<tokio::sync::mpsc::Receiver<reports::Job>>>,
+    /// Tells [`reports::work`] that a report another server passed on,
+    /// or a withdrawal, is written down and waits for it.
+    report_jobs: tokio::sync::Notify,
+    /// Whether [`reports::work`] was started.
+    report_worker: std::sync::atomic::AtomicBool,
 }
 
 /// The host of a URL, with its port if it names one.
@@ -496,7 +495,6 @@ impl Federation {
         {
             names.insert(0, authority);
         }
-        let (report_jobs, report_jobs_out) = tokio::sync::mpsc::channel(reports::JOBS_WAITING);
         // Kept in release builds on purpose: two test servers on one
         // machine, or on a private network, are tried with the
         // program as it ships. Only names under `.test` and
@@ -510,8 +508,8 @@ impl Federation {
             );
         }
         Ok(Arc::new(Federation {
-            report_jobs,
-            report_jobs_out: Mutex::new(Some(report_jobs_out)),
+            report_jobs: tokio::sync::Notify::new(),
+            report_worker: std::sync::atomic::AtomicBool::new(false),
             domain: config.domain.clone(),
             keys: RwLock::new(keys::load(db, &section, now()).await?),
             policy: RwLock::new(policy::load(db, &section).await?),

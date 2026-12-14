@@ -451,6 +451,54 @@ impl Db {
             .map(|r| r.get("reporter")))
     }
 
+    /// Writes down `job`, a report the server `origin` passed on or its
+    /// withdrawal of one, to be worked through after the answer. Not
+    /// written, and false, when `most` wait already, or `of_origin` from
+    /// that server: one statement counts and writes, so two at once do
+    /// not both take the last place.
+    pub async fn queue_report_job(
+        &self,
+        origin: &str,
+        job: &str,
+        most: u32,
+        of_origin: u32,
+    ) -> anyhow::Result<bool> {
+        let done = sqlx::query(
+            "INSERT INTO federation_report_jobs (origin, job)
+             SELECT ?1, ?2
+              WHERE (SELECT COUNT(*) FROM federation_report_jobs) < ?3
+                AND (SELECT COUNT(*) FROM federation_report_jobs WHERE origin = ?1) < ?4",
+        )
+        .bind(origin)
+        .bind(job)
+        .bind(i64::from(most))
+        .bind(i64::from(of_origin))
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    /// The first `limit` reports and withdrawals from other servers that
+    /// wait to be worked through, in the order they came: each with its
+    /// number, for [`Db::report_job_done`], and its JSON.
+    pub async fn report_jobs(&self, limit: u32) -> anyhow::Result<Vec<(i64, String)>> {
+        Ok(
+            sqlx::query_as("SELECT id, job FROM federation_report_jobs ORDER BY id LIMIT ?")
+                .bind(i64::from(limit))
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
+    /// The report or withdrawal numbered `id` was worked through.
+    pub async fn report_job_done(&self, id: i64) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM federation_report_jobs WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Whether the server of `domain` passed on a report under `id`
     /// that is still known here.
     pub async fn has_passed_on_report(&self, domain: &str, id: &str) -> anyhow::Result<bool> {

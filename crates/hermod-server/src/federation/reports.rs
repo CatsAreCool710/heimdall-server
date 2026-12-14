@@ -174,7 +174,9 @@ impl Federation {
 }
 
 /// A report another server passed on, or the withdrawal of one, for
-/// [`work`].
+/// [`work`]. Written down as JSON until it is worked through.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "job", rename_all = "snake_case")]
 pub(crate) enum Job {
     Keep {
         origin: String,
@@ -190,42 +192,93 @@ pub(crate) enum Job {
 
 /// The most reports and withdrawals that wait for [`work`]. A server
 /// that sends more while these wait is told to try again.
-pub(crate) const JOBS_WAITING: usize = 256;
+pub(crate) const JOBS_WAITING: u32 = 256;
+
+/// The most of them that wait from any one other server: a quarter,
+/// as for a channel's requests to join, so that no one server fills
+/// the line and keeps the others' reports out.
+pub(crate) const JOBS_WAITING_OF_SERVER: u32 = JOBS_WAITING / 4;
+
+/// How many written-down jobs [`work`] reads at a time.
+const JOBS_READ: u32 = 32;
 
 /// Keeps the reports other servers pass on, and withdraws the ones
 /// they take back, one after the other in the order they came, for as
-/// long as the server runs.
+/// long as the server runs. Those that waited when the server stopped
+/// are worked through first.
 ///
-/// The server that sent one has its answer by then. How long that
-/// answer takes so says nothing of whether the account or the channel
-/// a report is about is there: keeping a report writes it down and
-/// tells the staff, and dropping one does neither. One line for both
-/// kinds keeps their order: a withdrawal that comes right behind its
-/// report finds the report kept. What cannot be done is in this
-/// server's log, and the sender is not told.
-pub(crate) async fn work(state: AppState, mut jobs: tokio::sync::mpsc::Receiver<Job>) {
-    while let Some(job) = jobs.recv().await {
-        let done = match job {
-            Job::Keep {
-                origin,
-                report,
-                hosted,
-            } => keep(&state, &origin, *report, hosted).await,
-            Job::Withdraw { origin, id } => withdrawn(&state, &origin, &id).await,
+/// Each was written down before the server that sent it was answered
+/// ([`queue`]), so an answer means the report is kept, also through a
+/// restart. How long that answer takes says nothing of whether the
+/// account or the channel a report is about is there: keeping a report
+/// writes it down and tells the staff, and dropping one does neither,
+/// and both happen after the answer. One line for both kinds keeps
+/// their order: a withdrawal that comes right behind its report finds
+/// the report kept. What cannot be done is in this server's log, and
+/// the sender is not told.
+pub(crate) async fn work(state: AppState, federation: std::sync::Arc<Federation>) {
+    let stopping = state.stop.stopping.clone();
+    loop {
+        let jobs = match state.db.report_jobs(JOBS_READ).await {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                tracing::error!("reading the reports other servers passed on: {e:#}");
+                Vec::new()
+            }
         };
-        if let Err(e) = done {
-            tracing::error!("a report from another server: {e:#}");
+        if jobs.is_empty() {
+            // A notice that came since the last look is kept for this.
+            // What still waits when the server stops is worked through
+            // when it starts again.
+            tokio::select! {
+                _ = federation.report_jobs.notified() => continue,
+                _ = stopping.cancelled() => return,
+            }
+        }
+        for (id, job) in jobs {
+            let done = match serde_json::from_str::<Job>(&job) {
+                Ok(Job::Keep {
+                    origin,
+                    report,
+                    hosted,
+                }) => keep(&state, &origin, *report, hosted).await,
+                Ok(Job::Withdraw { origin, id }) => withdrawn(&state, &origin, &id).await,
+                Err(e) => Err(e.into()),
+            };
+            if let Err(e) = done {
+                tracing::error!("a report from another server: {e:#}");
+            }
+            // Once, whether or not it worked: one that cannot be done
+            // would otherwise hold up every one behind it. A report
+            // that was kept before a restart and is worked through
+            // again is kept once ([`Db::has_passed_on_report`]).
+            //
+            // [`Db::has_passed_on_report`]: crate::db::Db::has_passed_on_report
+            if let Err(e) = state.db.report_job_done(id).await {
+                tracing::error!("a report from another server: {e:#}");
+            }
         }
     }
 }
 
-/// Puts `job` in the line for [`work`], or says why not.
-fn queue(federation: &Federation, job: Job) -> Result<(), Response> {
-    use tokio::sync::mpsc::error::TrySendError;
-    federation.report_jobs.try_send(job).map_err(|e| match e {
-        TrySendError::Full(_) => http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        TrySendError::Closed(_) => http::StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    })
+/// Writes `job` down for [`work`] before the sender is answered, or
+/// says why it is not taken: the line is full, or full for that server.
+async fn queue(state: &AppState, federation: &Federation, job: Job) -> Result<(), Response> {
+    let origin = match &job {
+        Job::Keep { origin, .. } | Job::Withdraw { origin, .. } => origin.clone(),
+    };
+    let text = serde_json::to_string(&job)
+        .map_err(|e| failed("a report from another server", &e.into()))?;
+    let taken = state
+        .db
+        .queue_report_job(&origin, &text, JOBS_WAITING, JOBS_WAITING_OF_SERVER)
+        .await
+        .map_err(|e| failed("a report from another server", &e))?;
+    if !taken {
+        return Err(http::StatusCode::SERVICE_UNAVAILABLE.into_response());
+    }
+    federation.report_jobs.notify_one();
+    Ok(())
 }
 
 /// `POST /s2s/1/report/withdraw`: the reporter took back a report that
@@ -245,12 +298,14 @@ pub(crate) async fn withdraw(
         return Err(bad_request("the report has no valid id"));
     }
     queue(
+        &state,
         federation,
         Job::Withdraw {
             origin: signed.origin.clone(),
             id: body.id,
         },
-    )?;
+    )
+    .await?;
     Ok(axum::Json(serde_json::json!({})))
 }
 
@@ -358,15 +413,17 @@ pub(crate) async fn report(
     if !about_here {
         return Err(bad_request(refusal::NOT_ABOUT_HERE));
     }
-    // Kept after the answer ([`work`]).
+    // Written down before the answer, and kept after it ([`work`]).
     queue(
+        &state,
         federation,
         Job::Keep {
             origin: signed.origin.clone(),
             report: Box::new(report),
             hosted,
         },
-    )?;
+    )
+    .await?;
     Ok(axum::Json(serde_json::json!({})))
 }
 

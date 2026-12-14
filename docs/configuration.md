@@ -278,6 +278,11 @@ Conversations and people can choose to keep less; see
 - `text_total_mb` (`1024` to start with): megabytes (MiB) all stored text
   together may take. Past it, the oldest text messages are deleted first.
 
+With federation on, what your server keeps of the conversations that any
+one other server hosts takes at most a quarter of each total. Past that
+share, the oldest of that server's conversations go first, so one server
+cannot push out what is kept of your other conversations.
+
 Zero keeps none: with `text_days` and `voice_hours` at 0, the server
 stores nothing and is live only. Owners can change the first four from
 the apps; the two totals are set only here.

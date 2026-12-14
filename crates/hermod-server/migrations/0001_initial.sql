@@ -804,6 +804,17 @@ CREATE TABLE federation_outbox (
 );
 CREATE INDEX federation_outbox_by_domain ON federation_outbox(domain, id);
 
+-- Reports other servers passed on, and their withdrawals of them, as
+-- JSON, in the order they came. Each is written here before the sending
+-- server is answered, so an answer means it is kept, and it is worked
+-- through and deleted after the answer.
+CREATE TABLE federation_report_jobs (
+    id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    origin TEXT NOT NULL,
+    job    TEXT NOT NULL
+);
+CREATE INDEX federation_report_jobs_by_origin ON federation_report_jobs(origin);
+
 -- The highest delivery this server has handed to each server that
 -- follows rooms here. A follower takes no delivery numbered at or below
 -- one it has. When a follower says it has deliveries up to a number,

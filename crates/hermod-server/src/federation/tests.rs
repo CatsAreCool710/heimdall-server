@@ -1728,6 +1728,124 @@ async fn a_blocked_sender_is_answered_like_any_other_and_dropped() {
     assert_eq!((people.len(), domains.len()), (499, 1));
 }
 
+/// A report of `origin`'s about `about`, as another server passes it on.
+fn forwarded(about: &str) -> hermod_proto::federation::ForwardedReport {
+    hermod_proto::federation::ForwardedReport {
+        id: uuid::Uuid::now_v7().as_hyphenated().to_string(),
+        about: hermod_proto::ReportAbout::Person {
+            address: about.into(),
+        },
+        from: None,
+        room: None,
+        channel: None,
+        category: hermod_proto::ReportCategory::Spam,
+        note: None,
+        items: Vec::new(),
+        at: crate::history::now() - 60,
+    }
+}
+
+#[tokio::test]
+async fn each_server_gets_its_share_of_the_line_of_reports() {
+    use super::reports::{JOBS_WAITING, JOBS_WAITING_OF_SERVER};
+    let db = Db::open_in_memory().await.unwrap();
+    let queue = |origin: String| {
+        let db = db.clone();
+        async move {
+            db.queue_report_job(&origin, "{}", JOBS_WAITING, JOBS_WAITING_OF_SERVER)
+                .await
+                .unwrap()
+        }
+    };
+    // One server fills its share of the line, and no more.
+    for _ in 0..JOBS_WAITING_OF_SERVER {
+        assert!(queue(ORG.into()).await);
+    }
+    assert!(!queue(ORG.into()).await, "past its share");
+    // The others still get theirs, until the line is full.
+    let servers = JOBS_WAITING / JOBS_WAITING_OF_SERVER;
+    for n in 1..servers {
+        for _ in 0..JOBS_WAITING_OF_SERVER {
+            assert!(queue(format!("s{n}.hermod.test")).await);
+        }
+    }
+    assert!(!queue(NET.into()).await, "the line is full");
+    // Each one worked through makes room again.
+    let first = db.report_jobs(1).await.unwrap();
+    db.report_job_done(first[0].0).await.unwrap();
+    assert!(queue(NET.into()).await);
+    assert!(!queue(COM.into()).await);
+}
+
+#[tokio::test]
+async fn a_report_is_written_down_before_it_is_answered() {
+    let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
+    account(&net, "Sam", 1).await;
+    let report = forwarded(&format!("sam@{NET}"));
+    let (status, said) = signed_post(&org, &net, "/report", &report).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    // Answered means written down: waiting in the line, or kept.
+    let waiting = net.db.report_jobs(10).await.unwrap().len();
+    let kept = net.db.reports(true).await.unwrap().len();
+    assert_eq!(waiting + kept, 1, "answered, and not written down");
+    eventually("the report is kept", || async {
+        net.db.reports(true).await.unwrap().len() == 1
+    })
+    .await;
+    assert!(net.db.report_jobs(10).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn reports_answered_before_a_restart_are_kept_after_it() {
+    use super::reports::Job;
+    // The server answered for two reports and a withdrawal, and stopped
+    // before it kept them.
+    let db = Db::open_in_memory().await.unwrap();
+    db.create_user("sam", "password1").await.unwrap();
+    let (first, second) = (
+        forwarded(&format!("sam@{NET}")),
+        forwarded(&format!("sam@{NET}")),
+    );
+    let jobs = [
+        Job::Keep {
+            origin: ORG.into(),
+            report: Box::new(first),
+            hosted: false,
+        },
+        Job::Keep {
+            origin: ORG.into(),
+            report: Box::new(second.clone()),
+            hosted: false,
+        },
+        Job::Withdraw {
+            origin: ORG.into(),
+            id: second.id.clone(),
+        },
+    ];
+    for job in &jobs {
+        let text = serde_json::to_string(job).unwrap();
+        assert!(db.queue_report_job(ORG, &text, 10, 10).await.unwrap());
+    }
+    // It starts again: they are worked through first, in order.
+    let place = place().await;
+    let config = config(NET, &place.base, &[]);
+    let net = serve_db(NET, place, config, db).await;
+    eventually("the line is worked through", || async {
+        net.db.report_jobs(10).await.unwrap().is_empty()
+    })
+    .await;
+    let kept = net.db.reports(true).await.unwrap();
+    assert_eq!(kept.len(), 2);
+    let state = |n: usize| kept[n].report.state;
+    assert_eq!(
+        (state(0), state(1)),
+        (
+            hermod_proto::ReportState::Open,
+            hermod_proto::ReportState::Withdrawn
+        )
+    );
+}
+
 // --- rooms across servers ---------------------------------------------------
 
 type Link = tokio_tungstenite::WebSocketStream<reqwest::Upgraded>;
