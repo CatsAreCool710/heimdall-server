@@ -48,10 +48,10 @@ Admins and Owners) or **Log in** and **Sign up**.
 - `/`, **Heimdall for** and the domain: says which server this is, and
   links to log in and, as the sign-up mode allows, to **Sign up** or **Ask
   for an account**. With sign-ups closed it says "Sign-ups are closed. Ask
-  an admin of this server for an account or an invite."
+  an Admin of this server for an account or an invite."
 - `/signup`, **Sign up**, or **Ask for an account** when sign-ups need
   approval: **Username**, **Password** and **Confirm password**, and with
-  approval, **Note to the admins (optional)**. Runs a script.
+  approval, **Note to the Admins (optional)**. Runs a script.
 - `/login`, **Log in**: **Address** and **Password**, then two-step
   verification if it is on; or **Log in with a passkey**, which needs
   nothing else. Runs a script.
@@ -79,7 +79,7 @@ Admins and Owners) or **Log in** and **Sign up**.
 - `/admin`, **Server admin**, for the server's Admins and Owners only;
   Moderators use the apps and the reports pages. Its sections:
   - **Sign-ups**: the mode, and for Owners, **Who can sign up**: **Admins
-    only (invites still work)**, **Anyone, with admin approval** or
+    only (invites still work)**, **Anyone, with Admin approval** or
     **Anyone**, then **Save**.
   - **Announcement**: **Send to everyone**.
   - **Message of the day**: **Save**; leave it empty for none.
@@ -152,7 +152,7 @@ Admins and Owners) or **Log in** and **Sign up**.
 The reports pages and the account page run no script. They do what the
 apps' Admin menu and the `report` and `user` commands do, through the
 same checks: a Moderator who sends the form to suspend an account is
-told "Only server admins and owners can do that." Staff act on nobody
+told "Only server Admins and Owners can do that." Staff act on nobody
 at their own role or above, and not on themselves. See
 [reports](accounts.md#reports) and
 [warnings, suspensions and public channels](accounts.md#warnings-suspensions-and-public-channels).

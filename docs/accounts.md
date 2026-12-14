@@ -21,7 +21,7 @@ A running server checks its open connections against the database every
 the command line ends that account's open connections within 30 seconds,
 and a server role given or taken reaches its open apps within that time.
 Those connections are told "You were logged out: the account was disabled
-or deleted, its password was changed, or an admin logged you out. Log in
+or deleted, its password was changed, or an Admin logged you out. Log in
 again."
 
 ## Names and passwords
@@ -70,11 +70,11 @@ Who can sign up is one of three modes. It is **Closed** to start with.
 | Open | `heimdall-server signups open` | Anyone can sign up and use the account at once. |
 
 Each command answers with the new mode, such as "Sign-ups: closed: only
-admins create accounts, or people with an invite."
+Admins create accounts, or people with an invite."
 
 Owners can also change the mode in the apps' **Server settings**, and in
 **Who can sign up** on the `/admin` web page. Admins see the mode there,
-with "Only server owners can change this."
+with "Only server Owners can change this."
 
 Signing up works in the apps too, over the same connection they log in
 on, with the same rules as the web page: the name rules and the limit on
@@ -224,7 +224,7 @@ and logging people out are done only with `heimdall-server`. A role given
 or taken from the apps reaches the person's open apps at once; one given or
 taken here, within 30 seconds. Each request is checked against the
 account's role at that moment. Someone without the role is told, for
-example, "Only server owners can do that."
+example, "Only server Owners can do that."
 
 Staff hear what their role can act on: Moderators and up hear of each new
 report, Admins and Owners of sign-up and bot requests.
@@ -271,9 +271,9 @@ Owner.
 ### Reports
 
 Anyone with an account can report a person or a channel to the server's
-admins from the apps. The apps call the server's staff its admins:
-they are its Owners, Admins and Moderators, and each of them can read a
-report. A report holds:
+staff from the apps. The apps call all of the staff Admins: they are its
+Owners, Admins and Moderators, and each of them can read a report. A
+report holds:
 
 - Whom or what it is about: a person's full address, a public channel
   as `#Name@domain`, or an invite-only channel, which the server knows
@@ -291,7 +291,7 @@ report. A report holds:
 
 A report is a claim. It never holds a signed message, a signature or a
 key, so nothing in it can be checked against anyone's keys, and it
-proves nothing outside your server. The admins see the items the
+proves nothing outside your server. The Admins see the items the
 reporter chose and nothing else of the conversation. The server cannot
 read the conversation, so it cannot check the items against it.
 
@@ -402,7 +402,7 @@ report.
   or Owner handles a report about a Moderator, and an Owner handles one
   about an Admin. Staff at the same level or below see the report and
   are refused with "Sam is one of the server's staff at your level or
-  above. Ask an owner."
+  above. Ask an Owner."
 - A report about an Owner is for the other Owners. On a server with one
   Owner, the operator handles it from the command line.
 - Warning, suspending or restricting the reported account from a report
@@ -415,8 +415,8 @@ report.
   ID is resolved: acted on.", "no action." or "found false." A report
   that is not open is refused with "Report ID is not open." Moderators
   do the same in the apps.
-- The reporter is told once that the admins looked at the report,
-  and never what they did. The apps say "example.org's admins have
+- The reporter is told once that the Admins looked at the report,
+  and never what they did. The apps say "example.org's Admins have
   looked at your report about Sam." The reporter is told within a
   minute if they are logged in, and otherwise when they next log in.
 - `false` counts against the reporter in what `report show` says of
@@ -506,10 +506,10 @@ straight.
 With [federation](operating.md#federation) on, a report can be about
 someone or a channel on another server, or about something that
 happened in a conversation another server hosts. The report still goes
-to your server's admins only. The reporter chooses three things in
+to your server's Admins only. The reporter chooses three things in
 the app:
 
-- Whether your admins may pass the report on to the admins of
+- Whether your Admins may pass the report on to the Admins of
   that server. They may not, to start with.
 - Whether the reporter's address goes with it. It does not, to start
   with.
@@ -602,9 +602,9 @@ for the three are `warn`, `suspend` and `restrict`.
   their own account. A Moderator acts on accounts with no role, an Admin
   on Moderators and accounts with no role. Someone refused is told, for
   example, "Kim is one of the server's staff at your level or above. Ask
-  an owner."
+  an Owner."
 - An Owner is acted on only from the command line: "Kim is a server
-  owner. Owners are acted on only from the server's command line." The
+  Owner. Owners are acted on only from the server's command line." The
   command line acts on any account.
 - Each action can name the report it answers, with `--report ID` on the
   command line. The id is written in
@@ -623,7 +623,7 @@ account back in.
 
 A warning is text a staff member writes, at most 1,000 characters. A
 Moderator can send one. The person's apps show and speak it once:
-"Warning from example.org's admins: TEXT". It reaches the person now if
+"Warning from example.org's Admins: TEXT". It reaches the person now if
 one of their apps is logged in, and at their next login otherwise.
 
 - The staff member writes the warning. It names no reporter. Do not
@@ -654,7 +654,7 @@ itself. An Admin can suspend an account; a Moderator cannot.
 - The account's connections end at once. Each of its apps is told until
   when, and the reason if the staff member gave one, at most 500
   characters. The apps say "Your account on example.org is suspended
-  until DATE. The admins said: REASON."
+  until DATE. The Admins said: REASON."
 - Until the time passes, every login is refused with the same message,
   with a password, a saved login, a login link or the web pages. The
   apps keep their saved login, so they connect again by themselves when
@@ -700,7 +700,7 @@ group conversations and the invite-only channels it is in are not
 touched. It lasts until a staff member lets the account back in.
 
 - The account is put out of the public channels it has open, at once.
-  Its apps say "An admin of example.org keeps your account out of
+  Its apps say "An Admin of example.org keeps your account out of
   public channels." The person is not told a reason. A reason given
   with `--reason TEXT`, at most 500 characters, is for the record only.
 - Creating a channel is refused with the same message.
@@ -711,7 +711,7 @@ touched. It lasts until a staff member lets the account back in.
   told why.
 - With federation on, you can also keep an account of another server
   out of the public channels your server hosts. Give its full address,
-  such as `sam@example.net`. Its apps say "An admin of example.org
+  such as `sam@example.net`. Its apps say "An Admin of example.org
   keeps your account out of public channels there." It still opens
   public channels on its own server and on others. Your server stores
   the address until you let it back in.
@@ -837,7 +837,7 @@ Every `heimdall-server user` command:
   an Owner, and so an Admin; `--admin` to make it an Admin; or
   `--moderator` to make it a Moderator, which cannot go with the other
   two. It answers "Created NAME." with the role, such as "Created Kim, the
-  server's owner."
+  server's Owner."
 - `user passwd NAME`: sets a new password, asking for it twice, and logs
   out the account's browsers and devices. Accounts made before passwords
   were checked with OPAQUE need this once before they can log in with a
@@ -845,7 +845,7 @@ Every `heimdall-server user` command:
 - `user list`: lists the accounts, one a line, with what applies to it
   in brackets: its role, "disabled", "suspended until 19 December 2026,
   14:00 UTC", "kept out of public channels" and "local to this server"
-  or "local to this server, set by the admins", such as "Kim (owner)".
+  or "local to this server, set by the Admins", such as "Kim (Owner)".
   After them come the accounts of other servers that are kept out of
   this server's public channels, such as "sam@example.net (on another
   server, kept out of this server's public channels)". With none: "No
@@ -855,7 +855,7 @@ Every `heimdall-server user` command:
   an Admin.
 - `user make-admin NAME`: makes the account an Admin.
 - `user remove-admin NAME`: takes away the Admin role. It refuses an
-  Owner: "remove their owner role first with user remove-owner".
+  Owner: "remove their Owner role first with user remove-owner".
 - `user make-moderator NAME`: makes the account a Moderator.
 - `user remove-moderator NAME`: takes away the Moderator role. An Admin or
   Owner stays one.
@@ -863,7 +863,7 @@ Every `heimdall-server user` command:
   and logs out its devices. This works on Owners too.
 - `user enable NAME`: lets a disabled account log in again.
 - `user warn NAME TEXT [--report ID]`: sends the account a warning from
-  the server's admins; see [warnings](#warnings).
+  the server's Admins; see [warnings](#warnings).
 - `user suspend NAME --for TIME [--reason TEXT] [--report ID]`: keeps
   the account from logging in for a time; see
   [suspensions](#suspensions).

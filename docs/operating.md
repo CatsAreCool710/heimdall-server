@@ -326,7 +326,7 @@ of its own:
 - The server's settings as Owners set them, the message of the day as
   Admins set it, and announcements waiting to be delivered.
 - Blocked channel names.
-- The reports people sent the admins, readable: whom or what each is
+- The reports people sent the Admins, readable: whom or what each is
   about, what happened, the note, the items the reporter chose as plain
   text, and their recordings as plain audio. Then, for longer, a summary
   of each without what it held, and the record of what the staff did
@@ -692,7 +692,7 @@ which is what a new server starts with, only your staff (Owners, Admins
 and Moderators) can put a channel they own on the list. With
 `"everyone"`, every account can list a channel it owns. With
 `"admins"`, only your Owners and Admins can, and a Moderator is told
-"Only the server's admins and owners can put a channel on this server's
+"Only the server's Admins and Owners can put a channel on this server's
 public list." With `"nobody"`, nobody can. An account you keep out of public channels with
 `user restrict` cannot list one. The refusals are "Only server staff can
 put a channel on this server's public list." and "Nobody can put a
@@ -739,7 +739,7 @@ on the list with its requests.
 
 - `channel unlist NAME` takes an invite-only channel off the list:
   "Took #Choir@example.org off the public list. Requests to join it that
-  waited are dropped. Its owners can list it again." NAME is the name on
+  waited are dropped. Its Owners can list it again." NAME is the name on
   the list, or the room id. It is in `audit list` as "operator took off
   the public list ROOM: #Choir@example.org." Members who have the
   channel open learn of it the next time they open it. To keep a channel
@@ -1059,7 +1059,7 @@ While a channel is suspended:
 
 - The server opens it for nobody: not its members, not its Owners and
   not your staff. This is the same for public and invite-only channels.
-- Everyone who has it open is put out and told "An admin of example.org
+- Everyone who has it open is put out and told "An Admin of example.org
   suspended General. Nobody can open it until the suspension is lifted.
   It stays in your channels, with its history.", with your server's
   domain. Their apps open it again the next time they connect after you

@@ -298,7 +298,7 @@ from the apps.
 
 ## `[reports]`
 
-Reports are what people choose to show your admins. See
+Reports are what people choose to show your Admins. See
 [reports](accounts.md#reports). Every setting has a default, so the
 section can be left out.
 
@@ -344,7 +344,7 @@ apps.
   - `"everyone"`: every account.
   - `"staff"`: the server's Owners, Admins and Moderators.
   - `"admins"`: the server's Owners and Admins. A Moderator is refused
-    with "Only the server's admins and owners can create public
+    with "Only the server's Admins and Owners can create public
     channels here."
   - `"nobody"`: no account, the Owners included.
 - `private` (`"everyone"` to start with): who may create invite-only
@@ -645,7 +645,7 @@ conversations for your people may send to yours. In the file
   many new people from your server joined there in the last hour. Try
   again later.", and nothing is kept of the account.
 - `reports_per_hour` (`20` to start with, from 1 to 100,000): the
-  reports the admins of one server may pass on to yours an hour.
+  reports the Admins of one server may pass on to yours an hour.
   Past that, your server answers with status 429 and the seconds to
   wait.
 - `queue_megabytes` (`64` to start with, from 1 to 100,000): the
