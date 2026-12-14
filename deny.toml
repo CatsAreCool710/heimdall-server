@@ -8,7 +8,7 @@ all-features = false
 [advisories]
 version = 2
 yanked = "deny"
-# Each exception says why it does not affect Heimdall and when to drop it.
+# Each exception says why it does not affect Hermod and when to drop it.
 ignore = [
     # chrono: unmaintained, no known flaw. oxide-auth (OAuth) takes and
     # gives its time type, so it stays until oxide-auth moves off it.
@@ -52,7 +52,7 @@ allow = [
     "Zlib",
 ]
 
-# Heimdall's own crates are AGPL-3.0-only (LICENSE); they are not
+# Hermod's own crates are AGPL-3.0-only (LICENSE); they are not
 # published (publish = false), so cargo-deny does not check them.
 [licenses.private]
 ignore = true

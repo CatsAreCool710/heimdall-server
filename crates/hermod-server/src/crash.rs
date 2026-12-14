@@ -43,7 +43,7 @@ fn report(info: &std::panic::PanicHookInfo<'_>) -> String {
         .unwrap_or_else(|| "an unknown place".into());
     let thread = std::thread::current();
     format!(
-        "{message}\nat {place}\nthread: {}\nHeimdall server {} on {} {}\n\nbacktrace:\n{}",
+        "{message}\nat {place}\nthread: {}\nHermod server {} on {} {}\n\nbacktrace:\n{}",
         thread.name().unwrap_or("unnamed"),
         crate::BUILD_INFO,
         std::env::consts::OS,

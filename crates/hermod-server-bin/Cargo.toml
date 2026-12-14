@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "The hermod-server program: the Heimdall push-to-talk relay and its admin commands"
+description = "The hermod-server program: the Hermod push-to-talk relay and its admin commands"
 
 # The program keeps its old name; only the package that builds it is new.
 [[bin]]

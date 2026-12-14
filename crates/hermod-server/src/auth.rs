@@ -146,7 +146,7 @@ fn totp(secret: &[u8], account: &str, domain: &str) -> anyhow::Result<totp_rs::T
         .with_skew(1)
         .with_step_duration(TOTP_STEP)
         .with_secret(secret.to_vec())
-        .with_issuer(Some(format!("Heimdall {domain}")))
+        .with_issuer(Some(format!("Hermod {domain}")))
         .with_account_name(format!("{account}@{domain}"))
         .build()
         .map_err(|e| anyhow::anyhow!("authenticator app secret: {e}"))

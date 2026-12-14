@@ -19,11 +19,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
-const ORG: &str = "example.org.heimdall.test";
-const NET: &str = "example.net.heimdall.test";
+const ORG: &str = "example.org.hermod.test";
+const NET: &str = "example.net.hermod.test";
 /// A server nothing listens at.
-const COM: &str = "example.com.heimdall.test";
-const EDU: &str = "example.edu.heimdall.test";
+const COM: &str = "example.com.hermod.test";
+const EDU: &str = "example.edu.hermod.test";
 const PASSWORD: &str = "test password";
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -1026,10 +1026,10 @@ async fn an_account_the_operator_cut_off_is_cut_off_both_ways() {
 async fn servers_that_do_not_federate_say_so() {
     // example.org blocks example.net; a third server has federation off.
     let all = servers(
-        &[ORG, NET, "quiet.heimdall.test"],
+        &[ORG, NET, "quiet.hermod.test"],
         |domain, section| match domain {
             ORG => section.block = vec![NET.into()],
-            "quiet.heimdall.test" => section.enabled = false,
+            "quiet.hermod.test" => section.enabled = false,
             _ => {}
         },
     )
@@ -1066,7 +1066,7 @@ async fn servers_that_do_not_federate_say_so() {
         Some(LookupProblem::NotFederating)
     );
     assert_eq!(
-        looks_up(&mut kim, at("Ana", "quiet.heimdall.test")).await,
+        looks_up(&mut kim, at("Ana", "quiet.hermod.test")).await,
         Some(LookupProblem::Refused)
     );
 
@@ -8061,7 +8061,7 @@ async fn an_owner_makes_a_pairing_ticket_in_an_app() {
     use hermod_proto::federation::PairingTicket;
     use hermod_server::config::FederationMode;
     use hermod_server::federation::{Federation, pair_with};
-    const QUIET: &str = "quiet.heimdall.test";
+    const QUIET: &str = "quiet.hermod.test";
     let all = servers(&[ORG, NET, QUIET], |domain, section| {
         if domain == QUIET {
             section.enabled = false;

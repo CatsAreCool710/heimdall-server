@@ -333,7 +333,7 @@ async fn sweep(state: &AppState) -> anyhow::Result<()> {
 }
 
 /// Sends a message to every logged-in connection. Returns the accounts
-/// it reached on one of the person's own Heimdall apps: another app with
+/// it reached on one of the person's own Hermod apps: another app with
 /// an OAuth token may not show it.
 pub(crate) fn send_all(state: &AppState, msg: &ServerMessage) -> Vec<i64> {
     let mut hub = state.hub.lock();

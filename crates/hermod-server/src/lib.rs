@@ -1,4 +1,4 @@
-//! Heimdall relay server.
+//! Hermod relay server.
 //!
 //! Accounts and what the server keeps for them live in SQLite ([`db`]).
 //! Each device keeps one logged-in connection: [`hub`] has what belongs to
@@ -143,7 +143,7 @@ pub struct Config {
     pub voice_packet_ms: hermod_proto::moderation::PacketLength,
     /// Where clients connect, as published in the discovery document, for
     /// when the server lives on another host than the domain, such as
-    /// `wss://heimdall.example.org/ws` for `kim@example.org`. `None` means
+    /// `wss://hermod.example.org/ws` for `kim@example.org`. `None` means
     /// the host that served the discovery request.
     pub websocket_url: Option<String>,
     /// Send push notifications to devices that subscribe.
@@ -1217,7 +1217,7 @@ pub(crate) struct Session<'a> {
     pub(crate) key_device: Option<&'a str>,
     /// Whether this login may use admin rights (an app's token may not).
     pub(crate) may_admin: bool,
-    /// Logged in by a Heimdall app itself, with the password, a one-time
+    /// Logged in by a Hermod app itself, with the password, a one-time
     /// link or the device token it got that way; not by another app with
     /// an OAuth token, which may not change the account ([`app_may`]).
     pub(crate) first_party: bool,
@@ -1227,7 +1227,7 @@ pub(crate) struct Session<'a> {
 /// Such apps may talk: rooms, Echo, push and their own logout. What
 /// changes or reads the account itself (its keys, devices, vault, recovery
 /// copy, inbox and linking new devices) stays with the person's own
-/// Heimdall apps. Every message is listed, so a new one must be placed.
+/// Hermod apps. Every message is listed, so a new one must be placed.
 fn app_may(msg: &ClientMessage) -> bool {
     match msg {
         ClientMessage::LoginStart { .. }
@@ -1314,7 +1314,7 @@ async fn handle_inner(
     };
     if !first_party && !app_may(&msg) {
         return Ok(send(error(
-            "Apps you allowed from the web cannot change your account's keys, devices or saved data. Use a Heimdall app you logged in to yourself.",
+            "Apps you allowed from the web cannot change your account's keys, devices or saved data. Use a Hermod app you logged in to yourself.",
         )));
     }
     match msg {
@@ -2018,7 +2018,7 @@ async fn login(
     // What the login may do: a password login everything, a token what it
     // was given.
     let mut scopes = db::ALL_SCOPES.to_string();
-    // Whether it is the person's own Heimdall app, not another app with an
+    // Whether it is the person's own Hermod app, not another app with an
     // OAuth token; and whether it may take over a device id another device
     // token holds (a login with the password or a one-time link may).
     let (mut first_party, mut take_over) = (true, true);
@@ -2055,7 +2055,7 @@ async fn login(
             }
             ClientMessage::TokenLogin { token, device, .. } => {
                 let found = match state.db.use_token(&token, TokenKind::Device).await {
-                    // The person's own Heimdall app, approved in the browser
+                    // The person's own Hermod app, approved in the browser
                     // with the account scope: like a one-time link, the
                     // token is used up and the login gets a device token,
                     // as a password login would.
@@ -2381,7 +2381,7 @@ async fn login(
         tracing::error!("noting announcements given: {e:#}");
     }
 
-    // Only the person's own Heimdall apps are devices: another app cannot
+    // Only the person's own Hermod apps are devices: another app cannot
     // publish a certificate, so it has no use for a device id, and must not
     // claim (and then forget) another device's.
     let key_device = match key_device {

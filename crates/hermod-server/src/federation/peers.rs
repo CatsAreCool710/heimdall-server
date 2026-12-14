@@ -486,7 +486,7 @@ mod tests {
 
     fn info() -> FederationInfo {
         FederationInfo {
-            endpoint: "https://heimdall.example.net/s2s/1".into(),
+            endpoint: "https://hermod.example.net/s2s/1".into(),
             keys: vec![ServerKey {
                 id: key_id(&[7; 32]),
                 key: vec![7; 32],
@@ -533,10 +533,10 @@ mod tests {
             info
         };
         for bad in [
-            with(|i| i.endpoint = "http://heimdall.example.net/s2s/1".into()),
-            with(|i| i.endpoint = "heimdall.example.net".into()),
-            with(|i| i.endpoint = "https://kim:pw@heimdall.example.net/s2s/1".into()),
-            with(|i| i.endpoint = "https://heimdall.example.net/s2s/1?x=1".into()),
+            with(|i| i.endpoint = "http://hermod.example.net/s2s/1".into()),
+            with(|i| i.endpoint = "hermod.example.net".into()),
+            with(|i| i.endpoint = "https://kim:pw@hermod.example.net/s2s/1".into()),
+            with(|i| i.endpoint = "https://hermod.example.net/s2s/1?x=1".into()),
             // An address inside the network, written out.
             with(|i| i.endpoint = "https://10.0.0.5/s2s/1".into()),
             with(|i| i.endpoint = "https://127.0.0.1:8443/s2s/1".into()),

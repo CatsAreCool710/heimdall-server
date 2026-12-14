@@ -24,7 +24,7 @@ const DEFAULT_CONFIG: &str = match option_env!("HERMOD_DEFAULT_CONFIG") {
     None => "hermod.toml",
 };
 
-/// Heimdall push-to-talk server.
+/// Hermod push-to-talk server.
 ///
 /// Run with no command (or `serve`) to start the server. The other commands
 /// manage accounts, channels and the config file, and work whether or not
@@ -662,7 +662,7 @@ async fn server_command(cmd: ServerCommand, config_path: &Path) -> anyhow::Resul
     };
     match cmd {
         ServerCommand::Status => {
-            say!("Heimdall server {BUILD_INFO}");
+            say!("Hermod server {BUILD_INFO}");
             say!("Config: {}", config_path.display());
             match &pending {
                 None => say!(
@@ -840,7 +840,7 @@ async fn run_server(config_path: &Path) -> anyhow::Result<()> {
         domain = %file.server.domain,
         database = %file.database.path.display(),
         max_talk_seconds = file.talk.max_seconds,
-        "Heimdall server {BUILD_INFO}, listening on ws://{}/ws",
+        "Hermod server {BUILD_INFO}, listening on ws://{}/ws",
         listener.local_addr()?
     );
     let web = web_pages(&file.web).await?;

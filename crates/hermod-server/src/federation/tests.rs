@@ -22,9 +22,9 @@ use crate::config::{FederationMode, FederationSection};
 use crate::db::Db;
 use crate::{Config, serve_with};
 
-const ORG: &str = "example.org.heimdall.test";
-const NET: &str = "example.net.heimdall.test";
-const COM: &str = "example.com.heimdall.test";
+const ORG: &str = "example.org.hermod.test";
+const NET: &str = "example.net.hermod.test";
+const COM: &str = "example.com.hermod.test";
 
 /// A place for a server: a bound port, and the URL it is reached at.
 struct Place {
@@ -446,11 +446,11 @@ async fn unsigned_and_badly_signed_requests_are_refused() {
     );
 
     // A request signed for another host, sent here.
-    let elsewhere = url::Url::parse("http://heimdall.example.com/s2s/1/ping").unwrap();
+    let elsewhere = url::Url::parse("http://hermod.example.com/s2s/1/ping").unwrap();
     let mut headers = sign::sign(&signer, ORG, &elsewhere, &ping_body(), &Signing::now())
         .await
         .unwrap();
-    headers.insert(http::header::HOST, "heimdall.example.com".parse().unwrap());
+    headers.insert(http::header::HOST, "hermod.example.com".parse().unwrap());
     let (status, reason) = send(&net.base, "/ping", headers, ping_body()).await;
     assert_eq!(
         (status, reason.as_str()),
@@ -868,7 +868,7 @@ async fn a_lookup_says_why_a_server_could_not_be_asked() {
     // example.com is where nothing listens; example.net blocks nobody;
     // a fourth server has federation off.
     let (org, net, off) = (place().await, place().await, place().await);
-    const OFF: &str = "quiet.heimdall.test";
+    const OFF: &str = "quiet.hermod.test";
     let mut org_config = config(
         ORG,
         &org.base,
@@ -878,7 +878,7 @@ async fn a_lookup_says_why_a_server_could_not_be_asked() {
             (OFF, &off.base),
         ],
     );
-    org_config.federation.block = vec!["blocked.heimdall.test".into()];
+    org_config.federation.block = vec!["blocked.hermod.test".into()];
     let mut net_config = config(NET, &net.base, &[(ORG, &org.base)]);
     net_config.federation.block = vec![ORG.into()];
     let org = serve(ORG, org, org_config).await;
@@ -894,7 +894,7 @@ async fn a_lookup_says_why_a_server_could_not_be_asked() {
     .await;
     let fed = org.federation().await;
     for (domain, problem) in [
-        ("blocked.heimdall.test", LookupProblem::NotFederating),
+        ("blocked.hermod.test", LookupProblem::NotFederating),
         (ORG, LookupProblem::NotFederating),
         (NET, LookupProblem::Refused),
         (OFF, LookupProblem::Refused),
@@ -1232,13 +1232,13 @@ async fn public_channels_are_found_on_another_server() {
     let room = hermod_proto::channel_room_id("Staff Room", NET, hermod_proto::Reach::Federated);
     assert!(
         net.db
-            .allow_channel_server(&room, "Example.EDU.heimdall.test")
+            .allow_channel_server(&room, "Example.EDU.hermod.test")
             .await
             .unwrap()
     );
     assert_eq!(
         net.db.channel_servers(&room).await.unwrap(),
-        vec!["example.edu.heimdall.test".to_string()]
+        vec!["example.edu.hermod.test".to_string()]
     );
     assert_eq!(fed.find_channel("Staff Room", NET).await, Ok(None));
     // On the list, it is found. Each name is asked once here, as
@@ -3829,7 +3829,7 @@ async fn many_servers_together_cannot_fill_the_disk_with_what_waits_for_them() {
     // A hundred servers that each hold a little are held to it too:
     // none is under its own limit's way, and all of them lose.
     let many: Vec<String> = (0..100)
-        .map(|n| format!("s{n}.example.heimdall.test"))
+        .map(|n| format!("s{n}.example.hermod.test"))
         .collect();
     org.db
         .queue_delivery(&many, "room", now, &vec![b'x'; 50 * KB])
@@ -3989,7 +3989,7 @@ async fn a_server_withdraws_only_the_reports_it_passed_on() {
             forward: false,
             forward_with_name: false,
             forward_note: false,
-            forwarded_by: Some("example.edu.heimdall.test"),
+            forwarded_by: Some("example.edu.hermod.test"),
             origin_id: Some(&first.id),
             at: crate::history::now() - 60,
         })

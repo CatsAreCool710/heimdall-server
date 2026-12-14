@@ -627,7 +627,7 @@ mod tests {
         let provider = rustls::crypto::aws_lc_rs::default_provider();
         let write = |name: &str| {
             let made =
-                rcgen::generate_simple_self_signed(vec!["heimdall.example.org".into()]).unwrap();
+                rcgen::generate_simple_self_signed(vec!["hermod.example.org".into()]).unwrap();
             let cert = dir.path().join(format!("{name}-fullchain.pem"));
             let key = dir.path().join(format!("{name}-privkey.pem"));
             std::fs::write(&cert, made.cert.pem()).unwrap();

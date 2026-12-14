@@ -444,7 +444,7 @@ pub(crate) async fn app_login_page(Query(NextForm { next }): Query<NextForm>) ->
         "Log in with the app",
         None,
         html! {
-            p { "If the Heimdall app is logged in to your account on another device, it can approve this browser, with no password typed here." }
+            p { "If the Hermod app is logged in to your account on another device, it can approve this browser, with no password typed here." }
             ol class="steps" {
                 li { "Get a code here." }
                 li { "In the app, open Login security and choose Approve a browser's login, or type " code { "account approve" } " and the code." }
@@ -510,7 +510,7 @@ fn waiting_page(code: &str, next: &str, f: &Flash) -> Response {
             (flash(f))
             p { "Your code:" }
             p class="lead mono user-code" { (code) }
-            p { "In the Heimdall app, open Login security, choose Approve a browser's login and enter this code, or in a terminal app type " code { "account approve " (code) } "." }
+            p { "In the Hermod app, open Login security, choose Approve a browser's login and enter this code, or in a terminal app type " code { "account approve " (code) } "." }
             p { "The code works for " (APP_LOGIN_SECONDS / 60) " minutes." }
             p { "Only approve it if you are the one logging in here." }
             form class="card" method="post" action="/login/app/continue" {

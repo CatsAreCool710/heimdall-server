@@ -62,7 +62,7 @@ pub(crate) fn relying_party(base: &str, domain: &str) -> Result<Webauthn, String
         .ok_or("Passkeys need the server's web address, not an IP address.")?
         .to_string();
     WebauthnBuilder::new(&host, &origin)
-        .and_then(|b| b.rp_name(&format!("Heimdall {domain}")).build())
+        .and_then(|b| b.rp_name(&format!("Hermod {domain}")).build())
         .map_err(|e| format!("passkeys cannot work at {base}: {e}"))
 }
 

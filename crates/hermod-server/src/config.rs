@@ -254,7 +254,7 @@ impl FederationSection {
             let plain_test = url.scheme() == "http" && is_test_domain(domain);
             if url.scheme() != "https" && !plain_test {
                 bail!(
-                    "federation.endpoint must start with https://, like https://heimdall.example.org/s2s/1"
+                    "federation.endpoint must start with https://, like https://hermod.example.org/s2s/1"
                 );
             }
             if url.host_str().is_none()
@@ -263,7 +263,7 @@ impl FederationSection {
                 || url.path().trim_end_matches('/') != hermod_proto::federation::S2S_PATH
             {
                 bail!(
-                    "federation.endpoint must end in /s2s/1 and have nothing after it, like https://heimdall.example.org/s2s/1"
+                    "federation.endpoint must end in /s2s/1 and have nothing after it, like https://hermod.example.org/s2s/1"
                 );
             }
         }
@@ -643,7 +643,7 @@ pub struct ServerSection {
     pub bind: SocketAddr,
     /// The address clients connect to, published at
     /// `https://DOMAIN/.well-known/hermod`. Needed when the server is on
-    /// another host than the domain: `wss://heimdall.example.org/ws` for
+    /// another host than the domain: `wss://hermod.example.org/ws` for
     /// users addressed as `kim@example.org`.
     #[serde(default)]
     pub websocket_url: Option<String>,
@@ -939,7 +939,7 @@ impl FileConfig {
             && !(url.starts_with("wss://") || url.starts_with("ws://"))
         {
             bail!(
-                "server.websocket_url must start with wss:// (or ws:// for testing), like wss://heimdall.example.org/ws"
+                "server.websocket_url must start with wss:// (or ws:// for testing), like wss://hermod.example.org/ws"
             );
         }
         if let Some(bad) = config
@@ -1063,7 +1063,7 @@ impl FileConfig {
 /// `federation`: whether it talks to other servers.
 pub fn sample(domain: &str, federation: bool) -> String {
     format!(
-        r#"# Heimdall server configuration.
+        r#"# Hermod server configuration.
 
 [server]
 # The domain users are addressed under, as in kim@{domain}.
@@ -1077,8 +1077,8 @@ bind = "127.0.0.1:{port}"
 # Where clients connect. Clients find it at https://{domain}/.well-known/hermod,
 # so users only type their address. Set it when the server runs on another
 # host than the domain, for example users as kim@{domain} but the server on
-# heimdall.{domain}. Left out, it is wss:// plus whichever host answered.
-# websocket_url = "wss://heimdall.{domain}/ws"
+# hermod.{domain}. Left out, it is wss:// plus whichever host answered.
+# websocket_url = "wss://hermod.{domain}/ws"
 
 # The message of the day, sent at login: what the server is for, its
 # rules, who runs it. Or motd_file for a longer one. Admins can change it
@@ -1236,9 +1236,9 @@ enabled = true
 # "[::]" is every address, IPv6 and IPv4 (IPv4 only where IPv6 is off).
 bind = "[::]:{port}"
 # The host the apps reach it at, if not the WebSocket's host.
-# host = "heimdall.{domain}"
+# host = "hermod.{domain}"
 # A certificate, such as Let's Encrypt's. Renewals are picked up by
-# themselves. The files must be readable by the heimdall user (see the
+# themselves. The files must be readable by the hermod user (see the
 # README). Without these, the server makes its own certificate and the
 # apps trust it through the discovery document.
 # cert = "/etc/hermod/tls/fullchain.pem"
@@ -1279,7 +1279,7 @@ mode = "open"
 # block_file = "blocked-servers.txt"
 # Where other servers reach this one, if not /s2s/1 on the host of
 # websocket_url (or on the domain).
-# endpoint = "https://heimdall.{domain}/s2s/1"
+# endpoint = "https://hermod.{domain}/s2s/1"
 # Where other servers' operators can write to you, such as about abuse.
 # contact = "mailto:admin@{domain}"
 # Days a signing key signs before a new one replaces it, and days the
@@ -1518,9 +1518,9 @@ domain = \"example.org\"
             "mode = \"closed\"",
             "allow = [\"not a domain\"]",
             "block = [\"192.0.2.1\"]",
-            "endpoint = \"http://heimdall.example.org/s2s/1\"",
-            "endpoint = \"heimdall.example.org\"",
-            "endpoint = \"https://heimdall.example.org/federation\"",
+            "endpoint = \"http://hermod.example.org/s2s/1\"",
+            "endpoint = \"hermod.example.org\"",
+            "endpoint = \"https://hermod.example.org/federation\"",
             "contact = \"admin@example.org\"",
             "key_days = 0",
             "key_overlap_days = 90",
@@ -1543,12 +1543,12 @@ domain = \"example.org\"
         let long = format!("contact = \"mailto:{}@example.org\"", "a".repeat(250));
         assert!(parse(&long).is_err());
         // Test names may be given a place, and a test server plain HTTP.
-        let c = parse("test_peers = { \"example.net.heimdall.test\" = \"http://127.0.0.1:7474\" }")
+        let c = parse("test_peers = { \"example.net.hermod.test\" = \"http://127.0.0.1:7474\" }")
             .unwrap();
         assert_eq!(c.federation.test_peers.len(), 1);
         assert!(
             FileConfig::parse(
-                "[server]\ndomain = \"example.org.heimdall.test\"\n[federation]\nendpoint = \"http://127.0.0.1:7373/s2s/1\"\n"
+                "[server]\ndomain = \"example.org.hermod.test\"\n[federation]\nendpoint = \"http://127.0.0.1:7373/s2s/1\"\n"
             )
             .is_ok()
         );
@@ -1615,13 +1615,13 @@ domain = \"example.org\"
         let c = FileConfig::parse(
             "[server]
 domain = \"example.net\"
-websocket_url = \"wss://heimdall.example.net/ws\"
+websocket_url = \"wss://hermod.example.net/ws\"
 ",
         )
         .unwrap();
         assert_eq!(
             c.runtime().websocket_url.as_deref(),
-            Some("wss://heimdall.example.net/ws")
+            Some("wss://hermod.example.net/ws")
         );
         assert!(
             FileConfig::parse(

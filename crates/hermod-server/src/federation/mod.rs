@@ -1299,7 +1299,7 @@ fn refused(domain: &str, status: StatusCode, retry_after: Option<u64>, answer: &
     let reason = serde_json::from_slice::<Refusal>(answer)
         .map(|r| r.reason)
         // What a proxy in front of it says, or a server that is not
-        // Heimdall: only the status means anything.
+        // Hermod: only the status means anything.
         .unwrap_or_else(|_| format!("status {}", status.as_u16()));
     SendError::Refused {
         domain: domain.to_string(),

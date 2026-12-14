@@ -4421,10 +4421,10 @@ async fn discovery_document() {
 
 #[tokio::test]
 async fn discovery_points_at_another_host() {
-    // Users are kim@example.net; the server lives on heimdall.example.net.
+    // Users are kim@example.net; the server lives on hermod.example.net.
     let server = start_with(Config {
         domain: "example.net".into(),
-        websocket_url: Some("wss://heimdall.example.net/ws".into()),
+        websocket_url: Some("wss://hermod.example.net/ws".into()),
         ..Config::default()
     })
     .await;
@@ -4433,7 +4433,7 @@ async fn discovery_points_at_another_host() {
     let body = response.split("\r\n\r\n").nth(1).unwrap();
     let doc: serde_json::Value = serde_json::from_str(body).unwrap();
     assert_eq!(doc["domain"], "example.net");
-    assert_eq!(doc["websocket"], "wss://heimdall.example.net/ws");
+    assert_eq!(doc["websocket"], "wss://hermod.example.net/ws");
 }
 
 /// Fills a queue that `kim` never reads: asks for its vault (100 KiB) far

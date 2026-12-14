@@ -170,7 +170,7 @@ fn field(page: &str, name: &str) -> String {
     rest[..rest.find('"').unwrap()].to_string()
 }
 
-/// Every page says Heimdall is experimental, error pages included.
+/// Every page says Hermod is experimental, error pages included.
 #[tokio::test]
 async fn every_page_says_it_is_experimental() {
     let site = start().await;

@@ -288,7 +288,7 @@ struct User {
     may_admin: bool,
     /// The device token this connection logged in with, if any.
     device: Option<i64>,
-    /// Whether it is one of the person's own Heimdall apps, not another
+    /// Whether it is one of the person's own Hermod apps, not another
     /// app with an OAuth token.
     first_party: bool,
     /// The account's auth generation when it logged in: a password change,
@@ -312,7 +312,7 @@ pub struct SessionInfo {
     /// Its role as this login may use it.
     pub role: Option<ServerRole>,
     pub may_admin: bool,
-    /// One of the person's own Heimdall apps, not an OAuth app.
+    /// One of the person's own Hermod apps, not an OAuth app.
     pub first_party: bool,
 }
 
@@ -325,7 +325,7 @@ pub struct LoginInfo {
     pub may_admin: bool,
     pub device: Option<i64>,
     pub auth_generation: i64,
-    /// One of the person's own Heimdall apps, not an OAuth app.
+    /// One of the person's own Hermod apps, not an OAuth app.
     pub first_party: bool,
 }
 

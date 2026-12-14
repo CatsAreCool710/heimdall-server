@@ -1266,7 +1266,7 @@ fn server_status_and_migrate() {
 
     // Before the database exists, status changes nothing and says so.
     let status = ok(&config, &["server", "status"], None);
-    assert!(status.starts_with("Heimdall server "), "{status}");
+    assert!(status.starts_with("Hermod server "), "{status}");
     // Which build, for a bug report.
     assert!(status.contains(", commit "), "{status}");
     let short = ok(&config, &["-V"], None);
@@ -1519,8 +1519,8 @@ fn federation_is_off_until_turned_on() {
 
 #[test]
 fn two_servers_federate_from_the_command_line() {
-    const ORG: &str = "example.org.heimdall.test";
-    const NET: &str = "example.net.heimdall.test";
+    const ORG: &str = "example.org.hermod.test";
+    const NET: &str = "example.net.hermod.test";
     let dir = tempfile::tempdir().unwrap();
     let (org_dir, net_dir) = (dir.path().join("org"), dir.path().join("net"));
     std::fs::create_dir_all(&org_dir).unwrap();
@@ -1653,8 +1653,8 @@ fn two_servers_federate_from_the_command_line() {
 
 #[test]
 fn two_servers_pair_from_the_command_line() {
-    const ORG: &str = "example.org.heimdall.test";
-    const NET: &str = "example.net.heimdall.test";
+    const ORG: &str = "example.org.hermod.test";
+    const NET: &str = "example.net.hermod.test";
     let dir = tempfile::tempdir().unwrap();
     let (org_dir, net_dir) = (dir.path().join("org"), dir.path().join("net"));
     std::fs::create_dir_all(&org_dir).unwrap();

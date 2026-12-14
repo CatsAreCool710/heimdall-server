@@ -269,7 +269,7 @@ pub(crate) fn page(title: &str, session: Option<&TokenUse>, body: Markup) -> Mar
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 meta name="referrer" content="no-referrer";
                 meta name="color-scheme" content="light dark";
-                title { (title) " - Heimdall" }
+                title { (title) " - Hermod" }
                 link rel="stylesheet" href=(STYLE_URL);
             }
             body {
@@ -277,7 +277,7 @@ pub(crate) fn page(title: &str, session: Option<&TokenUse>, body: Markup) -> Mar
                 header class="site-header" {
                     div class="bar" {
                         p class="brand" {
-                            span class="name" { "Heimdall" }
+                            span class="name" { "Hermod" }
                             @if let Some(domain) = &domain {
                                 " "
                                 span class="domain" { (domain) }
@@ -308,7 +308,7 @@ pub(crate) fn page(title: &str, session: Option<&TokenUse>, body: Markup) -> Mar
                 div class="experimental" role="note" {
                     p {
                         strong { "Experimental." }
-                        " Heimdall is new and very experimental. Expect bugs and breaking changes, and do not rely on it for anything that matters yet."
+                        " Hermod is new and very experimental. Expect bugs and breaking changes, and do not rely on it for anything that matters yet."
                     }
                 }
                 main id="main" tabindex="-1" {
@@ -441,7 +441,7 @@ async fn home(State(state): State<AppState>, jar: CookieJar) -> Response {
     let mode = state.db().signup_mode().await.unwrap_or_default();
     let domain = &state.config().domain;
     page(
-        &format!("Heimdall for {domain}"),
+        &format!("Hermod for {domain}"),
         s.as_ref(),
         html! {
             p class="lead" { "This is the push-to-talk server for " strong { (domain) } ". People here have addresses like kim@" (domain) "." }
@@ -494,7 +494,7 @@ fn signup_form(state: &AppState, mode: SignupMode, name: &str, note: &str, f: Fl
             @if mode == SignupMode::Closed {
                 p { "Sign-ups are closed. Ask an Admin of this server for an account or an invite." }
             } @else {
-                (password::needs_script("Signing up here", html! { "Ask someone with the Heimdall app for an invite, or sign up in the app." }))
+                (password::needs_script("Signing up here", html! { "Ask someone with the Hermod app for an invite, or sign up in the app." }))
                 (password::script_problem())
                 @if mode == SignupMode::Approval {
                     p { "An Admin reads each request. You can log in once they approve yours." }
@@ -660,7 +660,7 @@ pub(crate) fn login_form(name: &str, next: &str, f: Flash) -> Response {
         None,
         html! {
             (flash(&f))
-            (password::needs_script("Logging in with a password", html! { "You can " a href=(app_login) { "log in with the Heimdall app" } " instead: the app approves this browser." }))
+            (password::needs_script("Logging in with a password", html! { "You can " a href=(app_login) { "log in with the Hermod app" } " instead: the app approves this browser." }))
             (password::script_problem())
             @if !next.is_empty() {
                 p { "Log in to approve the app." }
@@ -808,7 +808,7 @@ pub(crate) async fn account_page(state: &AppState, s: &TokenUse, f: Flash) -> Re
 
             section class="card" {
                 h2 { "Log in to the app" }
-                p { "Get a link or QR code that logs the Heimdall app in without your password." }
+                p { "Get a link or QR code that logs the Hermod app in without your password." }
                 form method="post" action="/account/link" {
                     (csrf_field(s))
                     button type="submit" class="primary" { "Get a login link" }
@@ -898,18 +898,18 @@ async fn make_link(
         html! {
             p class="notice problem" { (icon("!")) span { "It works once, for the next 10 minutes. Anyone who has it can log in as you, so do not share it." } }
             div class="card" {
-                p class="lead" { a href=(link) { "Open Heimdall and log in as " (address) } }
+                p class="lead" { a href=(link) { "Open Hermod and log in as " (address) } }
                 @if let Some(svg) = qr {
                     figure class="qr" {
                         div role="img" aria-label="QR code of the login link" { (PreEscaped(svg)) }
-                        figcaption { "Scan this with a phone that has Heimdall." }
+                        figcaption { "Scan this with a phone that has Hermod." }
                     }
                 }
                 div class="field" {
                     label for="link" { "Login link" }
                     input type="text" id="link" class="mono" value=(link) readonly;
                 }
-                p class="hint" { "The link opens the app if it is installed and has registered heimdall links; the app does that when it first runs." }
+                p class="hint" { "The link opens the app if it is installed and has registered hermod links; the app does that when it first runs." }
             }
             p { a href="/account" { "Back to your account" } }
         },
@@ -1497,10 +1497,7 @@ mod tests {
     fn same_site_checks() {
         let mut h = HeaderMap::new();
         assert!(same_site(&h), "no browser headers: not a browser");
-        h.insert(
-            header::HOST,
-            HeaderValue::from_static("heimdall.example.org"),
-        );
+        h.insert(header::HOST, HeaderValue::from_static("hermod.example.org"));
         h.insert(
             header::ORIGIN,
             HeaderValue::from_static("https://evil.example"),
@@ -1508,7 +1505,7 @@ mod tests {
         assert!(!same_site(&h));
         h.insert(
             header::ORIGIN,
-            HeaderValue::from_static("https://heimdall.example.org"),
+            HeaderValue::from_static("https://hermod.example.org"),
         );
         assert!(same_site(&h));
         h.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));

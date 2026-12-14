@@ -1,4 +1,4 @@
-//! Heimdall's web pages: sign-up, log-in, the account and admin pages, and
+//! Hermod's web pages: sign-up, log-in, the account and admin pages, and
 //! the OAuth endpoints apps use to log in through the browser.
 //!
 //! They are a separate crate so a server can be built without them

@@ -515,7 +515,7 @@ async fn apps_may_talk_but_not_change_the_account() {
     ));
 }
 
-/// A Heimdall app logging in through the browser asks for `account`: the
+/// A Hermod app logging in through the browser asks for `account`: the
 /// page says plainly what that gives, and the token is traded once for a
 /// device login that may set up the account, as a password login may.
 #[tokio::test]

@@ -163,9 +163,9 @@ pub struct TokenUse {
     /// For web sessions: the value forms must echo back.
     pub csrf: String,
     /// What the token may do, space separated: `read`, `talk`, `admin`,
-    /// and, for the person's own Heimdall apps, `account`.
+    /// and, for the person's own Hermod apps, `account`.
     pub scopes: String,
-    /// Given to another app through OAuth, rather than to a Heimdall app
+    /// Given to another app through OAuth, rather than to a Hermod app
     /// the person logged in to themselves. Such apps may talk, but not
     /// change the account's keys, devices or what it keeps.
     pub app: bool,

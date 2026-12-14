@@ -1,6 +1,6 @@
 //! Signing requests to other servers and checking theirs: HTTP Message
 //! Signatures (RFC 9421) and `content-digest` (RFC 9530), both done by
-//! `httpsig-hyper`. This module only says what Heimdall covers and
+//! `httpsig-hyper`. This module only says what Hermod covers and
 //! requires; `docs/federation.md` in the protocol repository has the
 //! rules.
 
@@ -271,7 +271,7 @@ pub(crate) struct Received<'a> {
 pub(crate) struct Claim {
     /// The domain it says it is from.
     pub(crate) origin: String,
-    /// The name of its Heimdall signature in `Signature-Input`.
+    /// The name of its Hermod signature in `Signature-Input`.
     name: String,
     pub(crate) key_id: String,
     pub(crate) created: i64,
@@ -424,7 +424,7 @@ mod tests {
     const TARGET: &str = "/s2s/1/ping";
 
     fn names() -> Vec<String> {
-        vec!["heimdall.example.org".into(), "example.org".into()]
+        vec!["hermod.example.org".into(), "example.org".into()]
     }
 
     async fn signed(how: &Signing, host: &str, body: &Bytes) -> (HeaderMap, Vec<u8>) {
@@ -447,7 +447,7 @@ mod tests {
     #[tokio::test]
     async fn a_signed_request_checks_out_under_either_of_the_servers_names() {
         let body = Bytes::from_static(b"{\"nonce\":\"AAAA\"}");
-        for host in ["heimdall.example.org", "example.org"] {
+        for host in ["hermod.example.org", "example.org"] {
             let (headers, public) = signed(&Signing::now(), host, &body).await;
             let received = received(&headers, &body);
             let claim = claim(&received).unwrap();
@@ -538,7 +538,7 @@ mod tests {
     #[tokio::test]
     async fn a_signature_for_another_host_is_refused_as_such() {
         let body = Bytes::from_static(b"{}");
-        let (headers, public) = signed(&Signing::now(), "heimdall.example.com", &body).await;
+        let (headers, public) = signed(&Signing::now(), "hermod.example.com", &body).await;
         let got = received(&headers, &body);
         assert_eq!(
             verify(&got, &claim(&got).unwrap(), &public, &names()),
@@ -547,7 +547,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn requests_without_what_heimdall_requires_are_not_read_as_signed() {
+    async fn requests_without_what_hermod_requires_are_not_read_as_signed() {
         let body = Bytes::from_static(b"{}");
         // No signature at all, or no origin.
         let mut bare = HeaderMap::new();

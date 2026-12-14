@@ -60,7 +60,7 @@ use hermod_server::web_api::web_base;
 
 use crate::web::{self, csrf_field, page};
 
-/// What apps may ask for. `account` is for the person's own Heimdall apps
+/// What apps may ask for. `account` is for the person's own Hermod apps
 /// logging in through the browser: its token is traded, once, for a full
 /// device login, as a password login gets (see the server's token login).
 pub(crate) const SCOPES: [&str; 4] = ["read", "talk", "admin", "account"];
@@ -419,7 +419,7 @@ pub(crate) fn account_warning<'a>(mut scopes: impl Iterator<Item = &'a str>) -> 
     html! {
         @if scopes.any(|s| s == "account") {
             p class="notice problem" {
-                "This gives the app everything your password does. Allow it only for a Heimdall app you started yourself just now, on a device you trust. If you did not, choose Deny."
+                "This gives the app everything your password does. Allow it only for a Hermod app you started yourself just now, on a device you trust. If you did not, choose Deny."
             }
         }
     }
@@ -716,7 +716,7 @@ async fn register(
     // `account` makes the app one of the person's devices. Only an app
     // on the person's own computer may ask for it: one with no secret
     // that is sent back to this computer or logs in with a code, as
-    // Heimdall's apps do. A website cannot.
+    // Hermod's apps do. A website cannot.
     let confidential = app.token_endpoint_auth_method != "none";
     if scopes.split(' ').any(|s| s == "account")
         && (confidential || !uris.iter().all(|u| loopback(u)))
