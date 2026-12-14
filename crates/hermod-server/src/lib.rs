@@ -12,6 +12,7 @@ pub mod actions;
 mod admin;
 mod auth;
 pub mod clock;
+pub mod closures;
 pub mod config;
 pub mod crash;
 pub mod db;
@@ -179,6 +180,8 @@ pub struct Config {
     pub text_total: u64,
     /// Days announcements wait for those who were not logged in.
     pub announcement_days: u32,
+    /// Fresh keys and idle devices ([`config::KeysSection`]).
+    pub keys: config::KeysSection,
     /// The message of the day from the config.
     pub motd: Option<String>,
     /// Who may make server invitations, and for how long.
@@ -236,6 +239,7 @@ impl Default for Config {
             voice_total: config::HistorySection::default().voice_total_mb << 20,
             text_total: config::HistorySection::default().text_total_mb << 20,
             announcement_days: config::AnnouncementsSection::default().keep_days,
+            keys: config::KeysSection::default(),
             motd: None,
             invites: config::InvitesSection::default(),
             reports: config::ReportsSection::default(),
@@ -411,10 +415,12 @@ impl AppState {
         // Made the first time the server starts, and kept in the database.
         let auth = Arc::new(auth::Auth::new(db.opaque_key().await?));
         let settings = settings::load(&db, &config).await?;
-        // Its first signing key is made the first time federation is on.
+        // Its first signing key is made the first time it starts: it
+        // signs closures of its accounts, and federation's requests.
         let federation = if config.federation.enabled {
             Some(federation::Federation::open(&db, &config).await?)
         } else {
+            federation::keys::load(&db, &config.federation, history::now()).await?;
             None
         };
         Ok(AppState {
@@ -1635,7 +1641,9 @@ async fn handle_inner(
             };
             // Not newer: another device got there first. Everyone gets
             // what is kept, and this device makes its change again.
-            db.set_device_list(user_id, opened.version, &list).await?;
+            if db.set_device_list(user_id, opened.version, &list).await? {
+                dues::devices_changed(state, user_id, &opened.address, &list).await?;
+            }
             send_devices(state, user_id).await?;
         }
         ClientMessage::RecoveryGet => {
@@ -1838,7 +1846,13 @@ async fn handle_inner(
             )
             .await
             {
-                Ok(device_token) => send(ServerMessage::PasswordChanged { device_token }),
+                Ok(device_token) => {
+                    send(ServerMessage::PasswordChanged { device_token });
+                    // The other devices are logged out, with their
+                    // certificates: this one signs a list without them,
+                    // and the members of its rooms take them out.
+                    send_devices(state, user_id).await?;
+                }
                 Err(accounts::PasswordError::Internal(e)) => return Err(e),
                 Err(e) => send(error(&e.to_string())),
             }
@@ -2294,7 +2308,13 @@ async fn login(
         keep,
         now: history::now(),
         server_name: state.settings().name,
-        server_keys: Vec::new(),
+        server_keys: match federation::keys::published(&state.db, history::now()).await {
+            Ok(keys) => keys,
+            Err(e) => {
+                tracing::error!("reading the server's keys: {e:#}");
+                Vec::new()
+            }
+        },
     }];
     let last_announcement = announcements
         .iter()

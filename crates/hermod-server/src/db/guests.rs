@@ -2,6 +2,7 @@
 //! ends, and the move to a new key that is due once one has left. And
 //! the members who joined with a listen-only ticket.
 
+use hermod_proto::due::SignedChannelAction;
 use hermod_proto::{GUEST_KEY_MOVE_SECONDS, GuestInfo, JoinAccept, TicketRecord, address_key};
 use sqlx::Row;
 
@@ -216,6 +217,41 @@ impl Db {
         Ok(done.rows_affected() > 0)
     }
 
+    /// Keeps `action`, what one of the staff signed to make member
+    /// `user_id` of `room` a member whose time does not end or no
+    /// Listener, with the membership.
+    pub async fn keep_action(
+        &self,
+        room: &str,
+        user_id: i64,
+        action: &SignedChannelAction,
+    ) -> anyhow::Result<()> {
+        sqlx::query("UPDATE channel_members SET kept_by = ? WHERE room = ? AND user_id = ?")
+            .bind(serde_json::to_string(action)?)
+            .bind(room)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// What one of the staff last signed to keep member `user_id` of
+    /// `room` ([`Db::keep_action`]).
+    pub async fn kept_action(
+        &self,
+        room: &str,
+        user_id: i64,
+    ) -> anyhow::Result<Option<SignedChannelAction>> {
+        let kept: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT kept_by FROM channel_members WHERE room = ? AND user_id = ?",
+        )
+        .bind(room)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(kept.flatten().and_then(|k| serde_json::from_str(&k).ok()))
+    }
+
     /// Notes that member `user_id` of `room` joined with a listen-only
     /// ticket, or forgets it. Says whether that changed anything.
     pub async fn set_listener(&self, room: &str, user_id: i64, on: bool) -> anyhow::Result<bool> {
@@ -321,6 +357,7 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hermod_e2ee::AccountSecret;
 
     async fn db() -> Db {
         Db::open_in_memory().await.unwrap()
@@ -562,6 +599,17 @@ mod tests {
         );
         assert!(!db.end_guest("r", sam, 5_000_000).await.unwrap());
         assert!(db.is_member("r", sam).await.unwrap());
+        // What the staff signed for it is kept with the membership.
+        assert_eq!(db.kept_action("r", sam).await.unwrap(), None);
+        let action = AccountSecret::generate().sign_channel_action(
+            "r",
+            (b"group", 3),
+            "sam@example.org",
+            hermod_proto::due::ActionKind::KeepGuest,
+            1_000,
+        );
+        db.keep_action("r", sam, &action).await.unwrap();
+        assert_eq!(db.kept_action("r", sam).await.unwrap(), Some(action));
         // Opening the channel again leaves a guest a guest.
         db.set_guest("r", sam, 2_000_000).await.unwrap();
         db.note_member("r", sam).await.unwrap();

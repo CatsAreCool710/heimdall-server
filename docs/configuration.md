@@ -338,6 +338,25 @@ The server reads these when it starts.
   who were not logged in, from 1 to 365. Owners can change this from the
   apps.
 
+## `[keys]`
+
+What is said in a conversation is encrypted with keys its members'
+devices share. These settings say how often the server asks them to
+make fresh ones, and how long a device may stay away before they take it
+out. The server holds none of the keys: one member's device makes each
+change, and every other member's device checks it against what it saw
+itself.
+
+- `refresh_hours` (`24` to start with): hours between fresh keys for a
+  conversation where anything was said since the last, at least 4. Fresh
+  keys bound how far back keys copied from a device reach. Each device
+  also renews its own keys about once a week.
+- `idle_days` (`90` to start with): days a device may stay away before
+  the members' devices take it out of the conversations it is in, at
+  least 30. Each member's device takes out only devices it saw nothing
+  from for that long itself, so a device in use is never taken out. One
+  that was taken out comes back by itself when it is used again.
+
 ## `[channels]`
 
 Who may create channels, how many and how big, and which channels everyone
@@ -758,6 +777,10 @@ per_member = 5
 
 [announcements]
 keep_days = 7
+
+[keys]
+refresh_hours = 24
+idle_days = 90
 
 [channels]
 public = "staff"

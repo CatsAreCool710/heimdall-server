@@ -344,6 +344,19 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
                 .await
                 .map_err(internal)?;
             db.revoke_all_tokens(account.id).await.map_err(internal)?;
+            let rooms = crate::closures::close(
+                db,
+                &state.config,
+                &account,
+                hermod_proto::due::ClosureKind::Banned,
+            )
+            .await
+            .map_err(internal)?;
+            for room in rooms {
+                crate::dues::assign(state, &room, std::time::Instant::now())
+                    .await
+                    .map_err(internal)?;
+            }
             let by = format!("{}@{}", actor.username, state.config.domain);
             let about = format!("{}@{}", account.username, state.config.domain);
             db.audit(&by, crate::actions::did::DISABLED, &about, None, "")
@@ -373,6 +386,9 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
             }
             crate::actions::below(actor, &account)?;
             db.set_disabled(&account.username, false)
+                .await
+                .map_err(internal)?;
+            crate::closures::reopen(db, &state.config, &account.username)
                 .await
                 .map_err(internal)?;
             let by = format!("{}@{}", actor.username, state.config.domain);

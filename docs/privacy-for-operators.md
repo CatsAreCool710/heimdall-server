@@ -41,7 +41,16 @@ intends, not as a guarantee.
   connected device in the conversation to make the change, and forgets
   the due once that device's change comes, or after a week. Which device
   it asked it keeps in memory only. It never holds the conversation's
-  keys and cannot make the change itself.
+  keys and cannot make the change itself. It also keeps which
+  conversations something was said in since their keys were last
+  renewed, and when they were, so that it asks for fresh keys only where
+  they are needed.
+- **Closed accounts**: for an account its staff deleted or disabled, the
+  closure the server signed: the address, the time and which of the two.
+  It is in the account's directory entry for anyone who looks the
+  account up, and kept until the account is enabled again.
+- **Who made a guest or a Listener a member**: what the channel's Admin
+  or Owner signed for it, kept with the membership.
 - **Invite-only channels on the public list**: an Owner can put an
   invite-only channel on the server's public list. The server then has
   the name and the short description the Owner wrote, and shows them to

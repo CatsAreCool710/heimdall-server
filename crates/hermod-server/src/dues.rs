@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use hermod_proto::RoomEvent;
 use hermod_proto::due::{CARRY_SECONDS, Due, DueRefusal};
+use hermod_proto::keys::SignedDeviceList;
 
 use crate::rooms::RoomConnId;
 use crate::{AppState, history};
@@ -20,6 +21,10 @@ pub(crate) const CARRY: Duration = Duration::from_secs(CARRY_SECONDS);
 
 /// How often rooms whose carrier left or took too long are looked for.
 const CHECK_EVERY: Duration = Duration::from_secs(5);
+
+/// How often rooms due fresh keys, and dues the command line raised, are
+/// looked for.
+const LOOK_EVERY: Duration = Duration::from_secs(30);
 
 /// How long a due nobody carried out is kept, in seconds.
 const KEEP_SECONDS: i64 = 7 * 86_400;
@@ -76,6 +81,35 @@ pub(crate) async fn assign(state: &AppState, room: &str, now: Instant) -> anyhow
     Ok(())
 }
 
+/// The account `user_id`, at `address`, signed a new list of its
+/// devices: the rooms it is known to be in (the invite-only channels it
+/// is a member of, and those its connections have open) are due taking
+/// out the devices that are not on it. The account's own devices carry
+/// the list into every other room they are in.
+pub(crate) async fn devices_changed(
+    state: &AppState,
+    user_id: i64,
+    address: &str,
+    list: &SignedDeviceList,
+) -> anyhow::Result<()> {
+    let mut rooms = state.db.member_rooms(user_id).await?;
+    rooms.extend(state.rooms.lock().open_rooms_of(&[user_id], &[]));
+    rooms.sort_unstable();
+    rooms.dedup();
+    for room in rooms {
+        raise(
+            state,
+            &room,
+            Due::Devices {
+                address: address.to_string(),
+                list: list.clone(),
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// A connection opened `room`: if dues wait there and nobody carries
 /// them, someone is asked, after a restart too.
 pub(crate) async fn opened(state: &AppState, room: &str) -> anyhow::Result<()> {
@@ -128,16 +162,27 @@ pub(crate) async fn refused(
     assign(state, room, Instant::now()).await
 }
 
-/// Asks again in rooms whose carrier left or took too long, and gives
-/// up dues nobody carried out for a week, for as long as the server runs.
+/// Asks again in rooms whose carrier left or took too long, asks for
+/// fresh keys where they are due, and gives up dues nobody carried out
+/// for a week, for as long as the server runs.
 pub(crate) async fn sweeper(state: AppState) {
     let mut tick = tokio::time::interval(CHECK_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut swept = Instant::now();
+    let mut looked = Instant::now();
     loop {
         tick.tick().await;
         if let Err(e) = retry(&state, Instant::now()).await {
             tracing::error!("asking for dues to be carried: {e:#}");
+        }
+        if looked.elapsed() >= LOOK_EVERY {
+            looked = Instant::now();
+            if let Err(e) = ask_refreshes(&state, history::now()).await {
+                tracing::error!("asking for fresh keys: {e:#}");
+            }
+            if let Err(e) = pick_up(&state).await {
+                tracing::error!("asking for dues raised elsewhere: {e:#}");
+            }
         }
         if swept.elapsed() >= Duration::from_secs(3600) {
             swept = Instant::now();
@@ -146,6 +191,51 @@ pub(crate) async fn sweeper(state: AppState) {
             }
         }
     }
+}
+
+/// Asks the members of each room where something was said since its
+/// keys were last refreshed, long enough ago, for fresh keys, and to take
+/// out the devices that stayed away longer than the server allows. A
+/// room nobody has open waits for someone to open it, and a room that
+/// has a refresh waiting gets no other.
+pub(crate) async fn ask_refreshes(state: &AppState, now: i64) -> anyhow::Result<()> {
+    let keys = &state.config.keys;
+    let every = i64::from(keys.refresh_hours) * 3600;
+    for room in state.db.refreshes_due(now, every).await? {
+        if !state.rooms.lock().has_anyone(&room) {
+            continue;
+        }
+        let waiting = state.db.dues(&room).await?;
+        if !waiting.iter().any(|(_, due)| *due == Due::Refresh) {
+            raise(state, &room, Due::Refresh).await?;
+        }
+        if !waiting
+            .iter()
+            .any(|(_, due)| matches!(due, Due::Idle { .. }))
+        {
+            raise(
+                state,
+                &room,
+                Due::Idle {
+                    days: keys.idle_days,
+                },
+            )
+            .await?;
+        }
+        state.db.refreshed(&room, now).await?;
+    }
+    Ok(())
+}
+
+/// Asks someone in each open room for the dues another process raised
+/// there, such as the command line closing an account.
+async fn pick_up(state: &AppState) -> anyhow::Result<()> {
+    for room in state.db.rooms_with_dues().await? {
+        if state.rooms.lock().has_anyone(&room) {
+            assign(state, &room, Instant::now()).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Asks someone else in each room whose carrier left or took too long
@@ -166,13 +256,69 @@ mod tests {
     use crate::rooms::Sink;
 
     async fn state(db: Db) -> AppState {
+        state_with(db, crate::config::KeysSection::default()).await
+    }
+
+    async fn state_with(db: Db, keys: crate::config::KeysSection) -> AppState {
         let config = crate::Config {
             domain: "example.org".into(),
+            keys,
             ..crate::Config::default()
         };
         AppState::open(std::sync::Arc::new(config), db, false)
             .await
             .unwrap()
+    }
+
+    /// The dues a connection was asked to carry, as they came.
+    fn asked(rx: &mut OutRx) -> Vec<Due> {
+        let mut out = Vec::new();
+        while let Some(Outbound::Text(text)) = rx.try_next() {
+            if let Ok(hermod_proto::ServerMessage::Room {
+                event: RoomEvent::Due {
+                    carry: true, due, ..
+                },
+            }) = hermod_proto::ServerMessage::from_json(&text)
+            {
+                out.push(due);
+            }
+        }
+        out
+    }
+
+    /// A room where something was said is asked for fresh keys once the
+    /// time comes, with how long devices may stay away; one nobody has
+    /// open waits until someone does; neither is asked again before
+    /// something is said again, and never twice while one waits.
+    #[tokio::test]
+    async fn rooms_where_something_was_said_are_asked_for_fresh_keys() {
+        let keys = crate::config::KeysSection {
+            refresh_hours: 4,
+            idle_days: 45,
+        };
+        let state = state_with(Db::open_in_memory().await.unwrap(), keys).await;
+        let (_kim, mut kim_rx) = connect(&state, "kim@example.org", "used");
+        let now = history::now();
+        for room in ["used", "empty"] {
+            state.db.note_said(room, now).await.unwrap();
+        }
+        let every = 4 * 3600;
+        ask_refreshes(&state, now + every - 1).await.unwrap();
+        assert!(asked(&mut kim_rx).is_empty());
+        ask_refreshes(&state, now + every).await.unwrap();
+        assert_eq!(asked(&mut kim_rx), [Due::Refresh, Due::Idle { days: 45 }]);
+        assert_eq!(
+            state.db.refreshes_due(now + every, every).await.unwrap(),
+            ["empty"]
+        );
+        // Nothing said since: not asked again.
+        ask_refreshes(&state, now + 3 * every).await.unwrap();
+        assert!(asked(&mut kim_rx).is_empty());
+        // Said again, with the first still waiting: no second one.
+        state.db.note_said("used", now + 3 * every).await.unwrap();
+        ask_refreshes(&state, now + 3 * every).await.unwrap();
+        assert!(asked(&mut kim_rx).is_empty());
+        assert_eq!(state.db.dues("used").await.unwrap().len(), 2);
     }
 
     /// A connection of `account` with `room` open, and what it is sent.

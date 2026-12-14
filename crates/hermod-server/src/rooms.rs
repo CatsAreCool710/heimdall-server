@@ -1340,6 +1340,13 @@ impl Rooms {
         }
     }
 
+    /// Whether anyone has `room` open.
+    pub fn has_anyone(&self, room: &str) -> bool {
+        self.rooms
+            .get(room)
+            .is_some_and(|live| !live.subs.is_empty())
+    }
+
     /// The rooms with dues that are not done and nobody asked to carry
     /// them at `now`: the one asked left, or took too long.
     pub fn waiting_for_carrier(&self, now: Instant) -> Vec<String> {
@@ -2134,7 +2141,25 @@ async fn handle_inner(
                     closed: None,
                     problem: None,
                 },
-                None => unknown(name.trim().to_string(), None),
+                // Closed by this server's staff: no keys, and the closure
+                // it signed, for members anywhere to take its devices out.
+                None => {
+                    let name = name.trim().to_string();
+                    let address = hermod_proto::address_key(&name, &state.config.domain);
+                    match db.closure(&address).await? {
+                        Some(closure) => RoomEvent::DirectoryEntry {
+                            name,
+                            identity: None,
+                            devices: Vec::new(),
+                            device_list: None,
+                            profile: None,
+                            bot: false,
+                            closed: Some(closure),
+                            problem: None,
+                        },
+                        None => unknown(name, None),
+                    }
+                }
             };
             send(event);
         }
@@ -3605,12 +3630,13 @@ async fn handle_inner(
                 .into_iter()
                 .find(|g| hermod_proto::same_address(&g.address, &who));
             let kept = match guest {
-                Some(guest) => db.keep_guest(&room, guest.user_id).await?,
-                None => false,
+                Some(guest) if db.keep_guest(&room, guest.user_id).await? => Some(guest.user_id),
+                _ => None,
             };
-            if !kept {
+            let Some(kept) = kept else {
                 return Ok(send(err("That account is not a guest of this channel.")));
-            }
+            };
+            db.keep_action(&room, kept, &action).await?;
             let passes = crate::guests::passes(state, &room).await?;
             state.rooms.lock().broadcast_all(&room, &passes);
         }
@@ -3632,6 +3658,7 @@ async fn handle_inner(
             for (user_id, address, _) in db.ticket_listeners(&room, &state.config.domain).await? {
                 if hermod_proto::same_address(&address, &who) {
                     db.set_listener(&room, user_id, false).await?;
+                    db.keep_action(&room, user_id, &action).await?;
                 }
             }
             // Told whether or not it changed anything: the rules may
@@ -3903,6 +3930,7 @@ async fn handle_inner(
                 .lock()
                 .talk_start(conn, &room, note, takeover, epoch, owner, quality, limits);
             if let Some(listening) = listening {
+                db.note_said(&room, history::now()).await?;
                 // The servers that follow the room wake their own
                 // people's devices.
                 if let Some(federation) = &state.federation
@@ -4117,6 +4145,19 @@ async fn handle_inner(
             // Due before any later due is acted on: each device fetches
             // the rules and staff list that hold now.
             crate::dues::raise(state, &room, Due::Rules).await?;
+            // Rules that keep out someone the rules before let in: the
+            // members' devices take out the devices of anyone in the
+            // group the new rules ban.
+            if bans_more(before.as_ref(), &rules) {
+                crate::dues::raise(
+                    state,
+                    &room,
+                    Due::Banned {
+                        version: rules.version,
+                    },
+                )
+                .await?;
+            }
             crate::guests::settle_listeners(state, &room, &rules).await?;
             // Whoever the rules now keep out is no member, and holds
             // none of the channel's places.
@@ -4221,6 +4262,19 @@ async fn handle_inner(
             // Due before any later due is acted on: each device fetches
             // the rules and staff list that hold now.
             crate::dues::raise(state, &room, Due::Rules).await?;
+            // Rules that keep out someone the rules before let in: the
+            // members' devices take out the devices of anyone in the
+            // group the new rules ban.
+            if bans_more(before.as_ref(), &rules) {
+                crate::dues::raise(
+                    state,
+                    &room,
+                    Due::Banned {
+                        version: rules.version,
+                    },
+                )
+                .await?;
+            }
             crate::guests::settle_listeners(state, &room, &rules).await?;
             // Whoever the rules now keep out is no member, and holds
             // none of the channel's places.
@@ -4388,6 +4442,7 @@ async fn handle_inner(
             } else {
                 0
             };
+            db.note_said(&room, at).await?;
             // The sender too: it learns the number its message got.
             state.rooms.lock().broadcast_all(
                 &room,
@@ -5726,6 +5781,21 @@ fn signed_by(key: &[u8], challenge: &[u8], room: &str, action: &str, signature: 
     hermod_proto::keys::verify(key, &message, signature)
 }
 
+/// Whether `rules` may keep out someone `before` let in: a ban that was
+/// not there, or another list of servers. A due for it that bans nobody
+/// in the group is refused by the device asked, and given up.
+fn bans_more(
+    before: Option<&hermod_proto::moderation::Policy>,
+    rules: &hermod_proto::moderation::Policy,
+) -> bool {
+    let Some(before) = before else {
+        return !rules.banned.is_empty() || !rules.servers.is_empty() || rules.local_to.is_some();
+    };
+    rules.banned.iter().any(|b| !before.banned.contains(b))
+        || rules.servers != before.servers
+        || rules.local_to != before.local_to
+}
+
 /// Takes a channel's new state into use and tells the room.
 fn channel_changed(state: &AppState, room: &str, channel: ChannelState) {
     let (admins, limit) = channel_rules(room, &Some(channel.clone()));
@@ -5754,6 +5824,31 @@ fn channel_changed(state: &AppState, room: &str, channel: ChannelState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rules ban more than before with a new ban, another list of
+    /// servers or a channel kept to one server; not when a ban is lifted.
+    #[test]
+    fn rules_that_ban_more_are_told_apart() {
+        use hermod_proto::moderation::Policy;
+        let rules = |banned: &[&str], servers: &[&str]| Policy {
+            banned: banned.iter().map(|b| b.to_string()).collect(),
+            servers: servers.iter().map(|s| s.to_string()).collect(),
+            ..Policy::default()
+        };
+        assert!(!bans_more(None, &rules(&[], &[])));
+        assert!(bans_more(None, &rules(&["sam@example.org"], &[])));
+        let before = rules(&["sam@example.org"], &[]);
+        assert!(!bans_more(Some(&before), &rules(&["sam@example.org"], &[])));
+        assert!(!bans_more(Some(&before), &rules(&[], &[])));
+        assert!(bans_more(
+            Some(&before),
+            &rules(&["sam@example.org", "@example.net"], &[])
+        ));
+        assert!(bans_more(
+            Some(&before),
+            &rules(&["sam@example.org"], &["example.org"])
+        ));
+    }
 
     #[tokio::test]
     async fn room_locks_are_per_room_and_dropped_when_unused() {

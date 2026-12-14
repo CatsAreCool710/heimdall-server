@@ -340,8 +340,9 @@ async fn a_server_with_federation_off_has_no_api_and_says_so() {
         .await
         .unwrap();
     assert!(!plain.headers().contains_key("cache-control"));
-    // No signing key was made for it.
-    assert!(com.db.federation_keys().await.unwrap().is_empty());
+    // Its key signs only its closures of its own accounts, which reach
+    // devices at login: no other server is told of it.
+    assert_eq!(com.db.federation_keys().await.unwrap().len(), 1);
     let (status, _) = send(&com.base, "/ping", HeaderMap::new(), ping_body()).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 

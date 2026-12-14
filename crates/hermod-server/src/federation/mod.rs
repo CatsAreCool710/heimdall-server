@@ -16,7 +16,7 @@
 mod follow;
 pub(crate) use follow::{put_out_local, put_out_restricted};
 mod host;
-mod keys;
+pub(crate) mod keys;
 mod pair;
 mod peers;
 mod policy;

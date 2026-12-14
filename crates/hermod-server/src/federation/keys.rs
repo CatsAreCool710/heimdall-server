@@ -1,6 +1,7 @@
-//! This server's signing keys: made the first time federation is turned
-//! on, kept in the database, replaced every `federation.key_days` days
-//! with `federation.key_overlap_days` days of overlap, and revoked by the
+//! This server's signing keys: made the first time the server starts
+//! (they sign its closures of accounts too, [`crate::closures`]), kept
+//! in the database, replaced every `federation.key_days` days with
+//! `federation.key_overlap_days` days of overlap, and revoked by the
 //! operator when one leaks.
 //!
 //! A key that replaces another is published at once but signs only
@@ -108,15 +109,7 @@ pub(crate) async fn load(db: &Db, section: &FederationSection, now: i64) -> anyh
             .map(|k| k.created_at)
             .max()
             .unwrap_or(key.created_at),
-        published: stored
-            .iter()
-            .filter(|k| k.revoked_at.is_none() && k.expires_at > now)
-            .map(|k| ServerKey {
-                id: k.id.clone(),
-                key: k.public.clone(),
-                expires: k.expires_at,
-            })
-            .collect(),
+        published: published_of(&stored, now),
         revoked: stored
             .iter()
             .filter_map(|k| {
@@ -128,6 +121,25 @@ pub(crate) async fn load(db: &Db, section: &FederationSection, now: i64) -> anyh
             })
             .collect(),
     })
+}
+
+/// The keys of `stored` that other servers and devices accept at `now`.
+fn published_of(stored: &[StoredKey], now: i64) -> Vec<ServerKey> {
+    stored
+        .iter()
+        .filter(|k| k.revoked_at.is_none() && k.expires_at > now)
+        .map(|k| ServerKey {
+            id: k.id.clone(),
+            key: k.public.clone(),
+            expires: k.expires_at,
+        })
+        .collect()
+}
+
+/// The keys this server publishes at `now`, newest first: what devices
+/// check its closures of accounts against.
+pub(crate) async fn published(db: &Db, now: i64) -> anyhow::Result<Vec<ServerKey>> {
+    Ok(published_of(&db.federation_keys().await?, now))
 }
 
 /// Replaces the signing key: a new one is published from `now` and signs

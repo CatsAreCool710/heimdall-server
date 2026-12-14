@@ -1552,13 +1552,26 @@ async fn admins_approve_sign_ups_and_disable_accounts() {
     assert!(
         matches!(recv_event(&mut sam.ws).await, ServerMessage::Error { message } if message.contains("disabled"))
     );
-    // Gone from the directory, so the others in his conversations take
-    // his devices out.
+    // Gone from the directory, with the server's signed word that it
+    // banned him, so the others in his conversations take his devices
+    // out on it.
     send_room(&mut kim, RoomRequest::Directory { name: "Sam".into() }).await;
-    assert!(matches!(
-        recv_room(&mut kim).await,
-        RoomEvent::DirectoryEntry { identity: None, .. }
-    ));
+    let RoomEvent::DirectoryEntry {
+        identity: None,
+        closed: Some(closure),
+        ..
+    } = recv_room(&mut kim).await
+    else {
+        panic!("no closure in Sam's entry");
+    };
+    assert_eq!(closure.account, "sam@example.org");
+    assert_eq!(closure.kind, hermod_proto::due::ClosureKind::Banned);
+    let ServerMessage::Welcome { server_keys, .. } =
+        login_as(&server.url, "Kim", "kim-other").await.1
+    else {
+        panic!("no welcome");
+    };
+    assert!(closure.holds("example.org", &server_keys));
 
     // Admins cannot lock themselves out.
     send(
@@ -12179,12 +12192,7 @@ async fn a_guest_is_put_out_when_the_pass_ends() {
         (before + 4..=before + 9).contains(&after),
         "{before} {after}"
     );
-    let due = loop {
-        if let Some(due) = kim.ws.dues.pop_front() {
-            break due;
-        }
-        assert!(kim.ws.pull(Duration::from_secs(15)).await, "no due came");
-    };
+    let due = next_due(&mut kim.ws).await;
     let RoomEvent::Due {
         carry: true,
         due: Due::GuestEnded { account, accept },
@@ -12594,4 +12602,76 @@ async fn a_listener_is_refused_the_floor_and_messages() {
     .await;
     send_room(&mut bo.ws, talk()).await;
     wait_room(&mut bo.ws, granted).await;
+}
+
+/// The next due a connection was told of, waiting for it.
+async fn next_due(ws: &mut Ws) -> RoomEvent {
+    loop {
+        if let Some(due) = ws.dues.pop_front() {
+            return due;
+        }
+        assert!(ws.pull(Duration::from_secs(15)).await, "no due came");
+    }
+}
+
+/// An account signs a new list of its devices: the device longest in
+/// each room the account is in is asked to take out the devices not on
+/// it. The same list again asks nothing.
+#[tokio::test]
+async fn a_new_device_list_is_due_in_the_accounts_rooms() {
+    use hermod_proto::keys::DeviceEntry;
+    let server = start().await;
+    let mut kim = connect(&server.url, "Kim").await;
+    let mut sam = connect(&server.url, "Sam").await;
+    let admin = ChannelAdmin::generate();
+    send_room(
+        &mut kim.ws,
+        RoomRequest::ChannelCreate {
+            federated: false,
+            name: "Hiking".into(),
+            roster: Some(admin.first(&channel_room("Hiking"))),
+            rules: None,
+        },
+    )
+    .await;
+    recv_room(&mut kim.ws).await;
+    let channel = RoomKey::for_channel("Hiking", "example.org", hermod_proto::Reach::Local);
+    kim.open(&channel).await;
+    sam.open(&channel).await;
+    let secret = with_identity(&mut sam).await;
+    let list = secret.sign_device_list(
+        "sam@example.org",
+        1,
+        vec![DeviceEntry {
+            device: "sam-device".into(),
+            key: vec![1; 32],
+        }],
+    );
+    for _ in 0..2 {
+        send(
+            &mut sam.ws,
+            ClientMessage::SetDeviceList { list: list.clone() },
+        )
+        .await;
+        wait_for(&mut sam.ws, |m| {
+            matches!(m, ServerMessage::Devices { .. }).then_some(())
+        })
+        .await;
+    }
+    let RoomEvent::Due {
+        room,
+        carry: true,
+        due: Due::Devices { address, list: due },
+        ..
+    } = next_due(&mut kim.ws).await
+    else {
+        panic!("not a due of Sam's devices");
+    };
+    assert_eq!(room, channel.id());
+    assert_eq!(address, "sam@example.org");
+    assert_eq!(due, list);
+    // Once only, and Sam's own device is not asked.
+    while kim.ws.pull(Duration::from_millis(300)).await {}
+    assert!(kim.ws.dues.is_empty(), "{:?}", kim.ws.dues);
+    assert!(sam.ws.dues.is_empty(), "{:?}", sam.ws.dues);
 }

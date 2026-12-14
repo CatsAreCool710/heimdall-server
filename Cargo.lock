@@ -2222,6 +2222,7 @@ dependencies = [
  "backon",
  "base64 0.23.1",
  "bytes",
+ "ed25519-dalek",
  "forwarded-header-value",
  "futures-util",
  "governor",

@@ -1,7 +1,7 @@
 //! Changes to rooms' encrypted groups that are due ([`hermod_proto::due`]),
 //! kept until a commit that carries them out is taken, across restarts.
 
-use hermod_proto::due::Due;
+use hermod_proto::due::{Due, ServerAccountClosure};
 
 use super::Db;
 
@@ -65,12 +65,105 @@ impl Db {
         Ok(done)
     }
 
+    /// The rooms of the invite-only channels account `user_id` is a
+    /// member of.
+    pub async fn member_rooms(&self, user_id: i64) -> anyhow::Result<Vec<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT room FROM channel_members WHERE user_id = ?")
+                .bind(user_id)
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
+    /// Keeps `closure` for its account's directory entry.
+    pub async fn set_closure(&self, closure: &ServerAccountClosure) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO account_closures (address, closure) VALUES (?, ?)
+             ON CONFLICT (address) DO UPDATE SET closure = excluded.closure",
+        )
+        .bind(hermod_proto::account_key(&closure.account))
+        .bind(serde_json::to_string(closure)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The closure of the account at `address`, if its server closed it.
+    pub async fn closure(&self, address: &str) -> anyhow::Result<Option<ServerAccountClosure>> {
+        let closure: Option<String> =
+            sqlx::query_scalar("SELECT closure FROM account_closures WHERE address = ?")
+                .bind(hermod_proto::account_key(address))
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(closure.and_then(|c| serde_json::from_str(&c).ok()))
+    }
+
+    /// Forgets the closure of the account at `address`: it is back.
+    pub async fn forget_closure(&self, address: &str) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM account_closures WHERE address = ?")
+            .bind(hermod_proto::account_key(address))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The rooms with dues not carried out yet.
+    pub(crate) async fn rooms_with_dues(&self) -> anyhow::Result<Vec<String>> {
+        Ok(sqlx::query_scalar("SELECT DISTINCT room FROM room_dues")
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    /// Something was said in `room` at `now`: fresh keys are due there
+    /// when the time comes. A room heard of for the first time counts as
+    /// given fresh keys at `now`.
+    pub async fn note_said(&self, room: &str, now: i64) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO room_refreshes (room, said, refreshed_at) VALUES (?, 1, ?)
+             ON CONFLICT (room) DO UPDATE SET said = 1",
+        )
+        .bind(room)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The rooms where something was said since their members were last
+    /// asked for fresh keys, at least `every` seconds before `now`.
+    pub(crate) async fn refreshes_due(&self, now: i64, every: i64) -> anyhow::Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT room FROM room_refreshes WHERE said = 1 AND refreshed_at + ? <= ?",
+        )
+        .bind(every)
+        .bind(now)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// The members of `room` were asked for fresh keys at `now`.
+    pub(crate) async fn refreshed(&self, room: &str, now: i64) -> anyhow::Result<()> {
+        sqlx::query("UPDATE room_refreshes SET said = 0, refreshed_at = ? WHERE room = ?")
+            .bind(now)
+            .bind(room)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Forgets dues made before `before` that nobody carried out: the
     /// devices that could have are gone, and what called for them is old.
     /// Each room's next number stays, so none is used twice.
     pub(crate) async fn sweep_dues(&self, before: i64) -> anyhow::Result<()> {
         sqlx::query("DELETE FROM room_dues WHERE made_at < ?")
             .bind(before)
+            .execute(&self.pool)
+            .await?;
+        // Rooms where nothing was said for a year are heard of again
+        // when something is.
+        sqlx::query("DELETE FROM room_refreshes WHERE said = 0 AND refreshed_at < ?")
+            .bind(before - 365 * 86_400)
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -109,5 +202,20 @@ mod tests {
         assert_eq!(db.dues("r").await.unwrap(), [(3, Due::Refresh)]);
         assert!(db.dues("s").await.unwrap().is_empty());
         assert_eq!(db.add_due("s", &Due::Rules, 14).await.unwrap(), 2);
+        assert_eq!(db.rooms_with_dues().await.unwrap(), ["r", "s"]);
+    }
+
+    /// A room is due fresh keys once something was said there and the
+    /// time has come since the last; not again until something is said.
+    #[tokio::test]
+    async fn fresh_keys_are_due_where_something_was_said() {
+        let db = Db::open_in_memory().await.unwrap();
+        db.note_said("r", 100).await.unwrap();
+        assert!(db.refreshes_due(150, 60).await.unwrap().is_empty());
+        assert_eq!(db.refreshes_due(160, 60).await.unwrap(), ["r"]);
+        db.refreshed("r", 160).await.unwrap();
+        assert!(db.refreshes_due(1_000, 60).await.unwrap().is_empty());
+        db.note_said("r", 1_000).await.unwrap();
+        assert_eq!(db.refreshes_due(1_000, 60).await.unwrap(), ["r"]);
     }
 }

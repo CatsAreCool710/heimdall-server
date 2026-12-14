@@ -468,6 +468,11 @@ CREATE TABLE channel_members (
     -- group.
     join_accept TEXT,
     join_ticket TEXT,
+    -- What one of the channel's Admins or Owners signed to make the
+    -- member a member whose time does not end, or no Listener, as JSON
+    -- (hermod_proto::due::SignedChannelAction): kept as the backing of
+    -- that change.
+    kept_by     TEXT,
     PRIMARY KEY (room, user_id)
 ) WITHOUT ROWID;
 CREATE INDEX channel_members_by_guest_until ON channel_members(guest_until)
@@ -611,6 +616,23 @@ CREATE TABLE room_dues (
 CREATE TABLE room_due_ids (
     room TEXT PRIMARY KEY,
     next INTEGER NOT NULL
+) WITHOUT ROWID;
+
+-- The server's signed closures of its own accounts that its staff
+-- deleted or banned, by address as servers compare addresses, as JSON
+-- (hermod_proto::due::ServerAccountClosure): the account's directory
+-- entry carries it.
+CREATE TABLE account_closures (
+    address TEXT PRIMARY KEY,
+    closure TEXT NOT NULL
+) WITHOUT ROWID;
+
+-- When each room's members were last asked for fresh keys, and whether
+-- anything was said there since.
+CREATE TABLE room_refreshes (
+    room         TEXT PRIMARY KEY,
+    said         INTEGER NOT NULL DEFAULT 0,
+    refreshed_at INTEGER NOT NULL
 ) WITHOUT ROWID;
 
 -- Reports and what the staff did --------------------------------------

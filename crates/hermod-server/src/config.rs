@@ -32,6 +32,8 @@ pub struct FileConfig {
     #[serde(default)]
     pub announcements: AnnouncementsSection,
     #[serde(default)]
+    pub keys: KeysSection,
+    #[serde(default)]
     pub invites: InvitesSection,
     #[serde(default)]
     pub reports: ReportsSection,
@@ -356,6 +358,46 @@ impl HistorySection {
 pub struct AnnouncementsSection {
     /// Days an announcement waits for those who were not logged in.
     pub keep_days: u32,
+}
+
+/// When the server asks the members of conversations for changes to
+/// their encryption that no signature calls for: fresh keys, and taking
+/// out devices that stayed away. The members' devices make the changes,
+/// and check them against what they saw themselves.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct KeysSection {
+    /// Hours between fresh keys for a conversation where anything was
+    /// said since the last; at least
+    /// [`hermod_proto::due::REFRESH_FLOOR_SECONDS`] in hours.
+    pub refresh_hours: u32,
+    /// Days a device may stay away before the members' devices take it
+    /// out of the conversations it is in; at least
+    /// [`hermod_proto::due::LEAST_IDLE_DAYS`].
+    pub idle_days: u32,
+}
+
+impl Default for KeysSection {
+    fn default() -> Self {
+        KeysSection {
+            refresh_hours: 24,
+            idle_days: 90,
+        }
+    }
+}
+
+impl KeysSection {
+    fn check(&self) -> anyhow::Result<()> {
+        let least_hours = hermod_proto::due::REFRESH_FLOOR_SECONDS / 3600;
+        if u64::from(self.refresh_hours) < least_hours {
+            bail!("keys.refresh_hours must be at least {least_hours}");
+        }
+        let least_days = hermod_proto::due::LEAST_IDLE_DAYS;
+        if u64::from(self.idle_days) < u64::from(least_days) {
+            bail!("keys.idle_days must be at least {least_days}");
+        }
+        Ok(())
+    }
 }
 
 impl Default for AnnouncementsSection {
@@ -986,6 +1028,7 @@ impl FileConfig {
         tracing_subscriber::EnvFilter::try_new(&config.logging.level)
             .map_err(|e| anyhow::anyhow!("logging.level: {e}"))?;
         config.limits.check()?;
+        config.keys.check()?;
         let domain = config.server.domain.clone();
         config.federation.check(&domain)?;
         if config.server.motd.is_some() && config.server.motd_file.is_some() {
@@ -1050,6 +1093,7 @@ impl FileConfig {
             voice_total: self.history.voice_total_mb.saturating_mul(1 << 20),
             text_total: self.history.text_total_mb.saturating_mul(1 << 20),
             announcement_days: self.announcements.keep_days,
+            keys: self.keys.clone(),
             invites: self.invites.clone(),
             reports: self.reports.clone(),
             channels: self.channels.rules(),
@@ -1189,6 +1233,15 @@ per_member = 5
 [announcements]
 # Days an announcement from the Admins is kept for people who are offline.
 keep_days = 7
+
+[keys]
+# Hours between fresh keys for each conversation where anything was said
+# since the last, at least 4. The members' devices make them.
+refresh_hours = 24
+# Days a device may stay away before the members of its conversations
+# take it out of their encryption, at least 30. Each member's device
+# checks that it saw nothing from that device for as long itself.
+idle_days = 90
 
 [channels]
 # Who may make public channels, and invite-only ones: "everyone", "staff"
@@ -1397,6 +1450,27 @@ mod tests {
         .unwrap();
         assert_eq!(c.runtime().restart_seconds, 45);
         assert!(!c.database.backup_before_migrate);
+    }
+
+    #[test]
+    fn key_refreshes_and_idle_devices_have_defaults_and_floors() {
+        let c = FileConfig::parse(&sample("example.org", false)).unwrap();
+        assert_eq!(c.keys, KeysSection::default());
+        assert_eq!(c.runtime().keys.refresh_hours, 24);
+        assert_eq!(c.runtime().keys.idle_days, 90);
+        let with = |keys: &str| {
+            FileConfig::parse(&format!(
+                "[server]\ndomain = \"example.org\"\n[keys]\n{keys}\n"
+            ))
+        };
+        let c = with("refresh_hours = 4\nidle_days = 30").unwrap();
+        assert_eq!((c.keys.refresh_hours, c.keys.idle_days), (4, 30));
+        let e = with("refresh_hours = 3").unwrap_err().to_string();
+        assert!(e.contains("keys.refresh_hours must be at least 4"), "{e}");
+        let e = with("idle_days = 29").unwrap_err().to_string();
+        assert!(e.contains("keys.idle_days must be at least 30"), "{e}");
+        let e = with("idle_days = 0").unwrap_err().to_string();
+        assert!(e.contains("keys.idle_days must be at least 30"), "{e}");
     }
 
     #[test]

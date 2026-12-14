@@ -1224,6 +1224,16 @@ async fn user_command(
                 .with_context(|| format!("No account named {name}."))?;
             db.set_disabled(&name, true).await?;
             db.revoke_all_tokens(account.id).await?;
+            // Signed for the members of its conversations, who take its
+            // devices out of their encryption.
+            let runtime = FileConfig::load(config)?.runtime();
+            hermod_server::closures::close(
+                db,
+                &runtime,
+                &account,
+                hermod_proto::due::ClosureKind::Banned,
+            )
+            .await?;
             db.audit(
                 hermod_server::reports::OPERATOR,
                 hermod_server::actions::did::DISABLED,
@@ -1242,6 +1252,8 @@ async fn user_command(
                 .await?
                 .with_context(|| format!("No account named {name}."))?;
             db.set_disabled(&name, false).await?;
+            let runtime = FileConfig::load(config)?.runtime();
+            hermod_server::closures::reopen(db, &runtime, &account.username).await?;
             db.audit(
                 hermod_server::reports::OPERATOR,
                 hermod_server::actions::did::ENABLED,
@@ -1371,6 +1383,19 @@ async fn user_command(
             say!("The server takes reports from {name} again.");
         }
         UserCommand::Delete { name } => {
+            let account = db
+                .find_user(&name)
+                .await?
+                .with_context(|| format!("No account named {name}."))?;
+            // Signed first, while the server still knows its channels.
+            let runtime = FileConfig::load(config)?.runtime();
+            hermod_server::closures::close(
+                db,
+                &runtime,
+                &account,
+                hermod_proto::due::ClosureKind::Deleted,
+            )
+            .await?;
             if !db.delete_user(&name).await? {
                 bail!("No account named {name}.");
             }

@@ -696,7 +696,28 @@ The commands:
   suspended."
 
 A suspension is not a disabled account. `user disable` has no end and
-gives no reason; see [account commands](#account-commands).
+gives no reason; see [account commands](#account-commands). A suspension
+takes the account out of no conversation's encryption: the server keeps
+its devices out of every conversation while it lasts.
+
+#### Closed accounts
+
+When an account is disabled, by `user disable` or on its web page, or
+deleted with `user delete`, the server signs a closure: the account's
+address, the time, and whether it was deleted or banned, with the
+server's own key. That key is the one federation signs with, made the
+first time the server starts and sent to every device when it logs in.
+
+The server asks a member's device in each invite-only channel the
+account was a member of to take the account's devices out of the
+channel's encryption, and puts the closure in the account's directory
+entry, so that members of its other conversations do the same when
+they look the account up. Members' apps take a closure only from the
+account's own server: a closure signed by one server for an account of
+another counts for nothing.
+
+`user enable` forgets the closure. The account's devices join their
+conversations again when they are used.
 
 #### Keeping an account out of public channels
 
@@ -866,8 +887,12 @@ Every `hermod-server user` command:
 - `user remove-moderator NAME`: takes away the Moderator role. An Admin or
   Owner stays one.
 - `user disable NAME`: stops the account logging in, without deleting it,
-  and logs out its devices. This works on Owners too.
-- `user enable NAME`: lets a disabled account log in again.
+  and logs out its devices. This works on Owners too. The server signs
+  that it banned the account, with its server key, and the members of
+  the account's conversations take its devices out of their encryption;
+  see [closed accounts](#closed-accounts).
+- `user enable NAME`: lets a disabled account log in again. Its devices
+  join their conversations again when they are used.
 - `user warn NAME TEXT [--report ID]`: sends the account a warning from
   the server's Admins; see [warnings](#warnings).
 - `user suspend NAME --for TIME [--reason TEXT] [--report ID]`: keeps
@@ -895,7 +920,9 @@ Every `hermod-server user` command:
   the account's web page.
 - `user delete NAME`: deletes the account and what the server keeps for
   it: its keys, devices and logins, its encrypted contacts and settings,
-  and messages waiting for it. This cannot be undone.
+  and messages waiting for it. This cannot be undone. As for `user
+  disable`, the server signs that it deleted the account, and the members
+  of its conversations take its devices out.
 - `user second-factor-off NAME`: turns off the account's authenticator
   app, passkeys and backup codes; see
   [two-step verification](#two-step-verification).
