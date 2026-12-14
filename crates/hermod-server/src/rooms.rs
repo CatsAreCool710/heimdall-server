@@ -4241,14 +4241,11 @@ async fn handle_inner(
                 return Ok(());
             };
             match db.turn(&room, seq, window).await? {
-                Some(turn) => send(RoomEvent::Turn {
-                    room,
-                    seq,
-                    at: turn.at,
-                    epoch: turn.epoch,
-                    note: turn.note,
-                    frames: turn.frames,
-                }),
+                Some(turn) => {
+                    for part in crate::history::turn_answer(&room, &turn) {
+                        send(part);
+                    }
+                }
                 // Deleted meanwhile: the device stops showing it.
                 None => send(RoomEvent::Removed { room, seq }),
             }

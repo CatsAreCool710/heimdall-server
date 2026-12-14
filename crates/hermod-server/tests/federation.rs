@@ -2365,7 +2365,9 @@ async fn a_hub_that_is_not_what_it_should_be_is_not_believed() {
             epoch: 3,
             millis: 1500,
             note: vec![8; note],
+            from: 0,
             frames,
+            more: false,
         },
     };
     let small = vec![vec![6u8; 20]; 4];
@@ -2383,17 +2385,28 @@ async fn a_hub_that_is_not_what_it_should_be_is_not_believed() {
         },
     )
     .await;
+    // Too long a voice message comes in parts, one delivery each, and
+    // is not kept.
     let too_long = vec![vec![6u8; 1000]; hermod_proto::MAX_STORED_TURN / 1000 + 1];
-    hub_says(
-        &mut hub,
-        &LinkFrame::Deliver {
-            deliveries: vec![turn(7, &room, 10, too_long, 10)],
-        },
-    )
-    .await;
+    let parts = hermod_proto::turn_parts(&too_long);
+    let last = 6 + parts.len() as u64;
+    for (n, (from, frames)) in parts.iter().enumerate() {
+        let mut part = turn(7 + n as u64, &room, 10, frames.to_vec(), 10);
+        if let DeliveryItem::Turn { from: at, more, .. } = &mut part.item {
+            *at = *from;
+            *more = n + 1 < parts.len();
+        }
+        hub_says(
+            &mut hub,
+            &LinkFrame::Deliver {
+                deliveries: vec![part],
+            },
+        )
+        .await;
+    }
     loop {
         match hub_hears(&mut hub).await {
-            Some(LinkFrame::Delivered { through: 7 }) => break,
+            Some(LinkFrame::Delivered { through }) if through == last => break,
             Some(_) => continue,
             None => panic!("the follower closed the link"),
         }

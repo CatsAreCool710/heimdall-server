@@ -471,7 +471,10 @@ only keep less than the one above, down to nothing:
    rules. In a contact conversation each of the two people chooses, and
    the shorter choice counts for both.
 3. **The person.** Each person can ask their server to give them less of
-   the stored history than the conversation keeps.
+   the stored history than the conversation keeps, with **Keep my
+   history for** in the apps. It is As long as the server allows by
+   default, and the apps offer only choices within the server's own
+   limit.
 4. **The device.** Each device keeps its own history; that is up to the
    apps, not the server.
 
@@ -481,9 +484,11 @@ is stored.
 ### What is not kept
 
 - Voice messages shorter than half a second.
-- Of a longer voice message, anything past the first 640 KiB of sound,
-  which is several minutes of speech: the rest goes only to those
-  listening live.
+- Of a longer voice message, anything past about 6 MiB of sound: the
+  rest goes only to those listening live. That is a talk as long as the
+  longest talk time limit, 10 minutes, at the highest quality in 10 ms
+  packets, so a talk within the limit is always kept whole. A device
+  downloads a long voice message in parts.
 - Anything for a conversation that has no encrypted group on the server
   yet.
 - What one account sends past 64 MiB an hour, after a burst of 16 MiB: it
@@ -1361,7 +1366,9 @@ conversations your server hosts.
   other server with people in the conversation once the talker has
   finished. Each of those keeps it for its own people, under its own
   `[history]` settings, whether or not anyone there was listening. A
-  voice message is at most 640 KiB.
+  voice message is at most about 6 MiB, and goes in parts that each fit
+  one frame of the link, one delivery after another. A server keeps it
+  once every part has come.
 - **Push notifications** stay with each person's own server. When
   someone starts talking, the hosting server tells every other server
   with people in the conversation: on the link if there is one,

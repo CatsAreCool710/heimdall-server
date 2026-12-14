@@ -10,30 +10,46 @@
 use std::time::{Duration, Instant};
 
 use hermod_proto::moderation::ChannelState;
-use hermod_proto::{MAX_FRAME, MAX_NOTE, MAX_STORED_TURN, Retention, RoomEvent, ServerMessage};
+use hermod_proto::{
+    MAX_FRAME, MAX_NOTE, MAX_STORED_TURN, MAX_TURN_PART, Retention, RoomEvent, ServerMessage,
+};
 
 use crate::AppState;
 
-/// The most frames one recording keeps, a turn at the longest allowed
-/// with frames shorter than the apps send; frames past it are relayed but
-/// not kept. Bytes are capped by [`MAX_STORED_TURN`].
-pub(crate) const MAX_TURN_FRAMES: usize = crate::throttle::FRAMES_PER_SECOND as usize * 60 * 10;
+/// The most frames one recording keeps: a talk as long as the longest
+/// talk time limit, with frames shorter than the apps send; frames past
+/// it are relayed but not kept. Bytes are capped by [`MAX_STORED_TURN`].
+pub(crate) const MAX_TURN_FRAMES: usize =
+    crate::throttle::FRAMES_PER_SECOND as usize * hermod_proto::MOST_TALK_SECONDS as usize;
 
 /// Room for everything else in a `Turn` answer: the JSON around it and the
 /// room id.
 const TURN_ENVELOPE: usize = 4 * 1024;
 
-/// The most a recording's frames may take in a `Turn` answer, base64 with
-/// quotes and commas, so that with its talk note the answer fits one
-/// frame of the connection.
-const MAX_TURN_WIRE: usize = MAX_FRAME - base64_len(MAX_NOTE) - TURN_ENVELOPE;
+// Each part of a stored talk, with its talk note, fits one frame of the
+// connection.
+const _: () = assert!(MAX_TURN_PART + MAX_NOTE.div_ceil(3) * 4 + TURN_ENVELOPE <= MAX_FRAME);
 
-/// How long `bytes` are in base64, with padding.
-const fn base64_len(bytes: usize) -> usize {
-    bytes.div_ceil(3) * 4
+/// The answer to `FetchTurn` for `turn`, stored in `room`: its parts, in
+/// order ([`hermod_proto::turn_parts`]).
+pub(crate) fn turn_answer(room: &str, turn: &crate::db::StoredTurn) -> Vec<RoomEvent> {
+    let parts = hermod_proto::turn_parts(&turn.frames);
+    let last = parts.len().saturating_sub(1);
+    parts
+        .into_iter()
+        .enumerate()
+        .map(|(n, (from, frames))| RoomEvent::Turn {
+            room: room.to_string(),
+            seq: turn.seq,
+            at: turn.at,
+            epoch: turn.epoch,
+            note: turn.note.clone(),
+            from,
+            frames: frames.to_vec(),
+            more: n < last,
+        })
+        .collect()
 }
-
-const _: () = assert!(base64_len(MAX_STORED_TURN) < MAX_TURN_WIRE);
 
 /// Finished recordings waiting to be stored. Past it they are dropped,
 /// and the turns were only live.
@@ -89,8 +105,6 @@ pub struct Recording {
     millis: u32,
     frames: Vec<Vec<u8>>,
     bytes: usize,
-    /// What the frames take in a `Turn` answer.
-    wire: usize,
 }
 
 impl Recording {
@@ -112,21 +126,14 @@ impl Recording {
             millis: 0,
             frames: Vec::new(),
             bytes: 0,
-            wire: 0,
         }
     }
 
     /// Keeps a frame, unless the recording is full: then it is only
     /// relayed.
     pub fn add(&mut self, frame: &[u8]) {
-        // Quotes and a comma around each.
-        let wire = base64_len(frame.len()) + 3;
-        if self.frames.len() < MAX_TURN_FRAMES
-            && self.bytes + frame.len() <= MAX_STORED_TURN
-            && self.wire + wire <= MAX_TURN_WIRE
-        {
+        if self.frames.len() < MAX_TURN_FRAMES && self.bytes + frame.len() <= MAX_STORED_TURN {
             self.bytes += frame.len();
-            self.wire += wire;
             self.frames.push(frame.to_vec());
         }
     }
@@ -237,19 +244,26 @@ async fn store_recording(state: &AppState, r: Recording) -> anyhow::Result<()> {
     {
         let rooms = state.rooms.lock();
         // The servers that follow the room keep the turn for their own
-        // people: it reaches them whole, whether or not they heard it.
+        // people: it reaches them whole, whether or not they heard it,
+        // in parts that come one after another.
         if rooms.followed(&r.room) {
-            rooms.keep_for_followers(
-                &r.room,
-                r.at,
-                hermod_proto::federation::DeliveryItem::Turn {
-                    seq: turn.seq,
-                    epoch: r.epoch,
-                    millis: r.millis,
-                    note: r.note.clone(),
-                    frames: r.frames.clone(),
-                },
-            );
+            let parts = hermod_proto::turn_parts(&r.frames);
+            let last = parts.len().saturating_sub(1);
+            for (n, (from, frames)) in parts.into_iter().enumerate() {
+                rooms.keep_for_followers(
+                    &r.room,
+                    r.at,
+                    hermod_proto::federation::DeliveryItem::Turn {
+                        seq: turn.seq,
+                        epoch: r.epoch,
+                        millis: r.millis,
+                        note: r.note.clone(),
+                        from,
+                        frames: frames.to_vec(),
+                        more: n < last,
+                    },
+                );
+            }
         }
         rooms.broadcast_all(
             &r.room,
@@ -468,43 +482,70 @@ pub async fn store_announcement(db: &crate::Db, text: &str, keep_days: u32) -> a
 mod tests {
     use super::*;
 
-    /// The `Turn` answer for a full recording, as sent.
-    fn answer_len(r: &Recording) -> usize {
-        ServerMessage::Room {
-            event: RoomEvent::Turn {
-                room: "r".repeat(43),
-                seq: u64::MAX,
-                at: i64::MAX,
-                epoch: u64::MAX,
-                note: vec![0; MAX_NOTE],
-                frames: r.frames.clone(),
-            },
+    /// Every part of the answer for a full recording, as sent.
+    fn answers(r: &Recording) -> Vec<usize> {
+        let turn = crate::db::StoredTurn {
+            seq: u64::MAX,
+            at: i64::MAX,
+            epoch: u64::MAX,
+            note: vec![0; MAX_NOTE],
+            frames: r.frames.clone(),
+        };
+        let answer = turn_answer(&"r".repeat(43), &turn);
+        // The parts hold every frame, in order.
+        let mut from = 0;
+        for event in &answer {
+            let RoomEvent::Turn {
+                from: at, frames, ..
+            } = event
+            else {
+                unreachable!()
+            };
+            assert_eq!(*at as usize, from);
+            from += frames.len();
         }
-        .to_json()
-        .len()
+        assert_eq!(from, r.frames.len());
+        answer
+            .into_iter()
+            .map(|event| ServerMessage::Room { event }.to_json().len())
+            .collect()
     }
 
     #[test]
-    fn a_full_recording_fits_one_answer() {
+    fn a_full_recording_goes_in_parts_that_each_fit_one_frame() {
+        // A talk as long as the longest talk time limit, at the highest
+        // quality in the shortest packets, is kept whole.
+        let packet = (hermod_proto::moderation::VoiceQuality::High
+            .packet_bytes(hermod_proto::moderation::PacketLength::Ms10)
+            + hermod_proto::moderation::AUDIO_SEAL_ROOM) as usize;
+        let mut r = Recording::new("r", 1, None, Vec::new(), 0);
+        let talk = hermod_proto::MOST_TALK_SECONDS as usize * 100;
+        for _ in 0..talk {
+            r.add(&vec![1; packet]);
+        }
+        assert_eq!(r.frames.len(), talk);
+        let parts = answers(&r);
+        assert!(parts.len() > 1);
+        assert!(parts.iter().all(|len| *len <= MAX_FRAME), "{parts:?}");
         // Large frames: held by the byte limit.
         let mut r = Recording::new("r", 1, None, Vec::new(), 0);
-        for _ in 0..2000 {
+        for _ in 0..(MAX_STORED_TURN / 1000 + 10) {
             r.add(&[1; 1000]);
         }
         assert!(r.bytes <= MAX_STORED_TURN && r.bytes > MAX_STORED_TURN - 1000);
-        assert!(answer_len(&r) <= MAX_FRAME);
-        // Tiny frames: held by their count or what they take in base64.
+        assert!(answers(&r).iter().all(|len| *len <= MAX_FRAME));
+        // Tiny frames: held by their count, and parts still fit.
         let mut r = Recording::new("r", 1, None, Vec::new(), 0);
         for _ in 0..MAX_TURN_FRAMES + 10 {
             r.add(&[1]);
         }
-        assert!(r.frames.len() <= MAX_TURN_FRAMES);
-        assert!(answer_len(&r) <= MAX_FRAME);
+        assert_eq!(r.frames.len(), MAX_TURN_FRAMES);
+        assert!(answers(&r).iter().all(|len| *len <= MAX_FRAME));
         // Frames of every size in between.
         let mut r = Recording::new("r", 1, None, Vec::new(), 0);
         for n in 0..100_000 {
             r.add(&vec![1; n % 40]);
         }
-        assert!(answer_len(&r) <= MAX_FRAME);
+        assert!(answers(&r).iter().all(|len| *len <= MAX_FRAME));
     }
 }

@@ -79,6 +79,21 @@ pub(crate) struct Follow {
     /// One batch of deliveries at a time from each hub, so they are
     /// taken in order.
     taking: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The voice message each hub is delivering in parts, by hub: the
+    /// parts that came so far. A hub sends the parts of one voice message
+    /// one after another, so there is at most one for each hub.
+    parts: Mutex<HashMap<String, PartTurn>>,
+}
+
+/// The parts of a hub's voice message that came so far.
+struct PartTurn {
+    /// The room, by the name it is filed under here, and the hub's number.
+    key: String,
+    seq: u64,
+    epoch: u64,
+    note: Vec<u8>,
+    frames: Vec<Vec<u8>>,
+    bytes: usize,
 }
 
 #[derive(Default)]
@@ -760,14 +775,11 @@ async fn for_hub(
             let key = hub_key(&room, hub);
             let window = kept(key.clone(), true).await?;
             match db.turn(&key, seq, window).await? {
-                Some(turn) => send(RoomEvent::Turn {
-                    room,
-                    seq,
-                    at: turn.at,
-                    epoch: turn.epoch,
-                    note: turn.note,
-                    frames: turn.frames,
-                }),
+                Some(turn) => {
+                    for part in history::turn_answer(&room, &turn) {
+                        send(part);
+                    }
+                }
                 None => send(RoomEvent::Removed { room, seq }),
             }
         }
@@ -2051,16 +2063,50 @@ async fn take(
             epoch,
             millis,
             note,
+            from,
             frames,
+            more,
         } => {
-            // No more than this server would keep of a turn of its own.
-            let bytes: usize = frames.iter().map(Vec::len).sum();
-            if seq == 0
-                || frames.is_empty()
-                || frames.len() > history::MAX_TURN_FRAMES
-                || bytes > MAX_STORED_TURN
-                || note.len() > MAX_NOTE
-            {
+            // Put together from its parts: each follows the one before
+            // it, of the same voice message. Anything else, such as a part
+            // after a gap, drops what came so far.
+            let whole = {
+                let mut parts = federation.follow.parts.lock();
+                let mut part = match parts.remove(hub) {
+                    Some(p) if p.key == key && p.seq == seq && p.frames.len() == from as usize => p,
+                    _ if from == 0 => PartTurn {
+                        key: key.clone(),
+                        seq,
+                        epoch,
+                        note,
+                        frames: Vec::new(),
+                        bytes: 0,
+                    },
+                    _ => return Ok(()),
+                };
+                part.bytes += frames.iter().map(Vec::len).sum::<usize>();
+                part.frames.extend(frames);
+                // No more than this server would keep of a turn of its own.
+                if seq == 0
+                    || part.frames.len() > history::MAX_TURN_FRAMES
+                    || part.bytes > MAX_STORED_TURN
+                    || part.note.len() > MAX_NOTE
+                {
+                    return Ok(());
+                }
+                if more {
+                    parts.insert(hub.to_string(), part);
+                    return Ok(());
+                }
+                part
+            };
+            let PartTurn {
+                epoch,
+                note,
+                frames,
+                ..
+            } = whole;
+            if frames.is_empty() {
                 return Ok(());
             }
             let at = at.min(now());

@@ -2140,6 +2140,68 @@ async fn a_follower_is_held_to_its_limits_on_the_link() {
 }
 
 #[tokio::test]
+async fn a_long_voice_message_comes_in_parts_and_is_kept_whole() {
+    let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
+    let room = RoomKey::random().id();
+    let at = crate::history::now();
+    net.db.opened_hub_room(&room, ORG, at).await.unwrap();
+    let deliver = |deliveries: Vec<Delivery>| {
+        let org = &org;
+        async move {
+            let federation = org.federation().await;
+            let answer: Result<DeliveriesAnswer, _> = federation
+                .post(NET, "/deliver", &Deliveries { deliveries })
+                .await;
+            answer.map(|a| a.through).unwrap()
+        }
+    };
+    // Five minutes at the highest quality in 10 ms packets: more than
+    // one frame of the connection holds.
+    let frames: Vec<Vec<u8>> = (0..30_000u32).map(|i| vec![i as u8; 105]).collect();
+    let parts = hermod_proto::turn_parts(&frames);
+    assert!(parts.len() > 2, "{} parts", parts.len());
+    let part = |id: u64, seq: u64, n: usize| Delivery {
+        id,
+        room: room.clone(),
+        at,
+        item: DeliveryItem::Turn {
+            seq,
+            epoch: 1,
+            millis: 300_000,
+            note: b"kim's note".to_vec(),
+            from: parts[n].0,
+            frames: parts[n].1.to_vec(),
+            more: n + 1 < parts.len(),
+        },
+    };
+    let mut id = 0;
+    // Every part but the last: nothing is kept yet.
+    for n in 0..parts.len() - 1 {
+        id += 1;
+        deliver(vec![part(id, 1, n)]).await;
+    }
+    assert_eq!(net.db.hub_items(&room, ORG).await.unwrap(), 0);
+    id += 1;
+    deliver(vec![part(id, 1, parts.len() - 1)]).await;
+    assert_eq!(net.db.hub_items(&room, ORG).await.unwrap(), 1);
+    let key = crate::db::hub_key(&room, ORG);
+    let own = net.db.seq_of_hub_item(&key, 1).await.unwrap().unwrap();
+    let window = crate::db::Window {
+        since: 0,
+        count: u32::MAX,
+    };
+    let kept = net.db.turn(&key, own, window).await.unwrap().unwrap();
+    assert_eq!(kept.frames, frames);
+
+    // A voice message whose middle part never came is not kept.
+    for n in (0..parts.len()).filter(|n| *n != 1) {
+        id += 1;
+        deliver(vec![part(id, 2, n)]).await;
+    }
+    assert_eq!(net.db.hub_items(&room, ORG).await.unwrap(), 1);
+}
+
+#[tokio::test]
 async fn a_hub_delivers_only_into_rooms_this_servers_people_opened_there() {
     let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
     let opened = RoomKey::random().id();
