@@ -46,7 +46,7 @@ fn not_staff(s: &TokenUse) -> Response {
         page(
             "Staff only",
             Some(s),
-            html! { p role="alert" { "Only this server's owners, admins and moderators can open this page." } },
+            html! { p role="alert" { "Only this server's Owners, Admins and Moderators can open this page." } },
         ),
     )
         .into_response()
@@ -321,7 +321,7 @@ fn account_forms(s: &TokenUse, action: &str, name: &str, here: bool) -> Markup {
                 (hidden("warn"))
                 div class="field" {
                     label for="warn-text" { "Warning for " (name) }
-                    p class="hint" id="warn-hint" { "They read it from this server's admins the next time they are logged in. At most " (MAX_WARNING_CHARS) " characters." }
+                    p class="hint" id="warn-hint" { "They read it from this server's Admins the next time they are logged in. At most " (MAX_WARNING_CHARS) " characters." }
                     textarea id="warn-text" name="text" rows="3" maxlength=(MAX_WARNING_CHARS) required aria-describedby="warn-hint" {}
                 }
                 button type="submit" { "Send the warning" }
@@ -356,7 +356,7 @@ fn account_forms(s: &TokenUse, action: &str, name: &str, here: bool) -> Markup {
                     button type="submit" { "Lift the suspension of " (name) }
                 }
             } @else {
-                p { "Only admins and owners can suspend an account." }
+                p { "Only Admins and Owners can suspend an account." }
             }
         } @else {
             p { (name) " is on another server. This server cannot warn or suspend that account. It can keep it out of the public channels that this server hosts." }
@@ -376,7 +376,7 @@ fn account_forms(s: &TokenUse, action: &str, name: &str, here: bool) -> Markup {
         @if here && admin {
             form method="post" action=(action) {
                 (hidden("local"))
-                p class="hint" id="local-hint" { "A local account is not found from other servers and takes nothing from them. It cannot add contacts on other servers, accept their invitations, or be in a channel that other servers can reach. The person cannot change this once an admin sets it." }
+                p class="hint" id="local-hint" { "A local account is not found from other servers and takes nothing from them. It cannot add contacts on other servers, accept their invitations, or be in a channel that other servers can reach. The person cannot change this once an Admin sets it." }
                 button type="submit" class="danger" aria-describedby="local-hint" { "Make " (name) " local to this server" }
             }
             form class="inline" method="post" action=(action) {
@@ -489,8 +489,8 @@ fn pool_words(has: u32, own: Option<u32>, server: u32, staff: bool) -> String {
     };
     let most = match (staff, own, server) {
         (true, _, _) => "The server's staff can have any number.".to_string(),
-        (_, Some(0), _) => "An admin gave it no limit.".to_string(),
-        (_, Some(own), _) => format!("An admin set the most it can have to {own}."),
+        (_, Some(0), _) => "An Admin gave it no limit.".to_string(),
+        (_, Some(own), _) => format!("An Admin set the most it can have to {own}."),
         (_, None, 0) => "The server sets no limit.".to_string(),
         (_, None, server) => format!("The most it can have is {server}, the server's number."),
     };
@@ -708,7 +708,7 @@ async fn account_view(state: &AppState, s: &TokenUse, name: &str, f: Flash) -> R
                 ul {
                     li {
                         @match account.role {
-                            Some(role) => { "It is one of this server's staff: " (role.name()) "." },
+                            Some(role) => { "It is one of this server's staff: " (heimdall_server::db::role_word(role)) "." },
                             None => "It is not on this server's staff.",
                         }
                     }
@@ -725,7 +725,7 @@ async fn account_view(state: &AppState, s: &TokenUse, name: &str, f: Flash) -> R
                     }
                     li {
                         @if account.local_locked {
-                            "It is local to this server, set by the admins. Other servers are told nothing of it, and it reaches none. The person cannot change this."
+                            "It is local to this server, set by the Admins. Other servers are told nothing of it, and it reaches none. The person cannot change this."
                         } @else if account.local {
                             "It is local to this server, set by the person. Other servers are told nothing of it, and it reaches none."
                         } @else {
@@ -848,9 +848,9 @@ mod tests {
         );
         assert_eq!(
             pool_words(1, Some(40), 25, false),
-            "It has made 1 invite-only channel that still exists. An admin set the most it can have to 40."
+            "It has made 1 invite-only channel that still exists. An Admin set the most it can have to 40."
         );
-        assert!(pool_words(0, Some(0), 25, false).ends_with("An admin gave it no limit."));
+        assert!(pool_words(0, Some(0), 25, false).ends_with("An Admin gave it no limit."));
         assert!(pool_words(0, None, 0, false).ends_with("The server sets no limit."));
         assert!(
             pool_words(9, Some(3), 25, true).ends_with("The server's staff can have any number.")

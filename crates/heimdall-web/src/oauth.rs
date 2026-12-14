@@ -400,12 +400,12 @@ impl oxide_auth::endpoint::OwnerSolicitor<OAuthRequest> for Consent {
 
 fn describe_scope(scope: &str, admin: bool) -> Option<&'static str> {
     Some(match scope {
-        "read" => "See your address and whether you are an admin.",
+        "read" => "See your address and whether you are an Admin.",
         "talk" => {
             "Log in as you to join conversations it has the keys for, and talk and listen in them. It cannot open your conversations, contacts or channels, and cannot change your account's keys or devices."
         }
         "admin" if admin => {
-            "Manage this server as one of its staff: reports and channels, and for admins sign-ups and accounts."
+            "Manage this server as one of its staff: reports and channels, and for Admins sign-ups and accounts."
         }
         "account" => {
             "Become one of your devices, as if you had logged in to it with your password: it gets your account's keys, so it can read and send your messages and change your account."

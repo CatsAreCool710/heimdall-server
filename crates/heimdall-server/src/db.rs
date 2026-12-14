@@ -280,6 +280,16 @@ impl Account {
     }
 }
 
+/// A server role as people read it: Owner, Admin or Moderator.
+/// [`ServerRole::name`] is the word on the wire, in lowercase.
+pub fn role_word(role: ServerRole) -> &'static str {
+    match role {
+        ServerRole::Owner => "Owner",
+        ServerRole::Admin => "Admin",
+        ServerRole::Moderator => "Moderator",
+    }
+}
+
 /// An account's role from its `owner`, `admin` and `moderator` columns.
 fn role_from(r: &sqlx::sqlite::SqliteRow) -> Option<ServerRole> {
     if r.get::<i64, _>("owner") != 0 {
@@ -538,7 +548,7 @@ async fn count_channel(
     .await?;
     if counted.rows_affected() == 0 {
         return Ok(Err(format!(
-            "You have created {MAX_CHANNELS_PER_ACCOUNT} channels, the most one account can. Ask an admin if you need more."
+            "You have created {MAX_CHANNELS_PER_ACCOUNT} channels, the most one account can. Ask an Admin if you need more."
         )));
     }
     Ok(Ok(()))
@@ -549,7 +559,7 @@ async fn count_channel(
 fn reason_words(reason: &str) -> String {
     match reason.trim() {
         "" => String::new(),
-        reason => format!(". The admins said: {reason}"),
+        reason => format!(". The Admins said: {reason}"),
     }
 }
 
@@ -586,7 +596,7 @@ pub enum AuthError {
     /// Suspended until a Unix time, with what the staff said.
     #[error("this account is suspended until {}{}", crate::clock::utc_words(*.0), reason_words(.1))]
     Suspended(i64, String),
-    #[error("this account is waiting for an admin to approve it")]
+    #[error("this account is waiting for an Admin to approve it")]
     Pending,
     #[error("The username {0} is taken.")]
     Taken(String),

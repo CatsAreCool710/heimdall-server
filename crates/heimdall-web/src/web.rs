@@ -451,8 +451,8 @@ async fn home(State(state): State<AppState>, jar: CookieJar) -> Response {
                 } @else {
                     p { a href="/login" { "Log in" } " to open the app from here or manage your devices." }
                     @match mode {
-                        SignupMode::Closed => p { "Sign-ups are closed. Ask an admin of this server for an account or an invite." },
-                        SignupMode::Approval => p { a href="/signup" { "Ask for an account" } ". An admin approves each request." },
+                        SignupMode::Closed => p { "Sign-ups are closed. Ask an Admin of this server for an account or an invite." },
+                        SignupMode::Approval => p { a href="/signup" { "Ask for an account" } ". An Admin approves each request." },
                         SignupMode::Open => p { a href="/signup" { "Sign up" } " for an account." },
                     }
                 }
@@ -492,12 +492,12 @@ fn signup_form(state: &AppState, mode: SignupMode, name: &str, note: &str, f: Fl
         html! {
             (flash(&f))
             @if mode == SignupMode::Closed {
-                p { "Sign-ups are closed. Ask an admin of this server for an account or an invite." }
+                p { "Sign-ups are closed. Ask an Admin of this server for an account or an invite." }
             } @else {
                 (password::needs_script("Signing up here", html! { "Ask someone with the Heimdall app for an invite, or sign up in the app." }))
                 (password::script_problem())
                 @if mode == SignupMode::Approval {
-                    p { "An admin reads each request. You can log in once they approve yours." }
+                    p { "An Admin reads each request. You can log in once they approve yours." }
                 }
                 form class="card" method="post" action="/signup" data-opaque="signup" {
                     input type="hidden" name="signup_id" value="";
@@ -520,7 +520,7 @@ fn signup_form(state: &AppState, mode: SignupMode, name: &str, note: &str, f: Fl
                             aria-describedby=[described] aria-invalid=[invalid];
                     }))
                     @if mode == SignupMode::Approval {
-                        (field(&f, "note", "Note to the admins (optional)",
+                        (field(&f, "note", "Note to the Admins (optional)",
                             Some(html! { "Who you are, or who invited you." }),
                             |described, invalid| html! {
                                 textarea id="note" name="note" rows="3" maxlength="500"
@@ -580,7 +580,7 @@ async fn signup(
             "Request sent",
             None,
             html! {
-                p role="status" class="notice done" { (icon("✓")) span { "Thanks. Your request for " (address) " is waiting for an admin." } }
+                p role="status" class="notice done" { (icon("✓")) span { "Thanks. Your request for " (address) " is waiting for an Admin." } }
                 p { "Once it is approved, " a href="/login" { "log in" } " with your address and password, here or in the app." }
             },
         )
@@ -803,7 +803,7 @@ pub(crate) async fn account_page(state: &AppState, s: &TokenUse, f: Flash) -> Re
             (flash(&f))
             p class="lead" { "Your address is " strong { (address) } "." }
             @if s.account.is_admin() {
-                p { "You are an admin of this server. " a href="/admin" { "Manage sign-ups and accounts" } "." }
+                p { "You are an Admin of this server. " a href="/admin" { "Manage sign-ups and accounts" } "." }
             }
 
             section class="card" {
@@ -1114,7 +1114,7 @@ fn not_admin(s: &TokenUse) -> Response {
         page(
             "Admins only",
             Some(s),
-            html! { p role="alert" { "Only admins of this server can open this page." } },
+            html! { p role="alert" { "Only Admins of this server can open this page." } },
         ),
     )
         .into_response()
@@ -1278,7 +1278,7 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
         Some(s),
         html! {
             (flash(&f))
-            p { "Admins decide who gets an account; owners also choose who can sign up. Messages, voice, and everyone's contact and channel lists are end-to-end encrypted: the server, and so anyone running it, cannot hear or read them. Like other chat servers, it does see who is connected and who talks with whom. It also knows each public channel's name, every channel's rules and staff, and who is in a channel while they are connected." }
+            p { "Admins decide who gets an account; Owners also choose who can sign up. Messages, voice, and everyone's contact and channel lists are end-to-end encrypted: the server, and so anyone running it, cannot hear or read them. Like other chat servers, it does see who is connected and who talks with whom. It also knows each public channel's name, every channel's rules and staff, and who is in a channel while they are connected." }
 
             section class="card" {
                 h2 { "Sign-ups" }
@@ -1288,7 +1288,7 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
                     input type="hidden" name="action" value="set_signups";
                     fieldset {
                         legend { "Who can sign up" }
-                        @for (value, label) in [("closed", "Admins only (invites still work)"), ("approval", "Anyone, with admin approval"), ("open", "Anyone")] {
+                        @for (value, label) in [("closed", "Admins only (invites still work)"), ("approval", "Anyone, with Admin approval"), ("open", "Anyone")] {
                             div class="choice" {
                                 input type="radio" id={ "mode-" (value) } name="mode" value=(value) checked[mode.as_str() == value];
                                 label for={ "mode-" (value) } { (label) }
@@ -1296,7 +1296,7 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
                         }
                     }
                     button type="submit" class="primary" { "Save" }
-                } } @else { p { "Only server owners can change this." } }
+                } } @else { p { "Only server Owners can change this." } }
             }
 
             section class="card" {
@@ -1414,12 +1414,12 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
                         li {
                             span class="what" {
                                 (a.name)
-                                @if let Some(role) = a.role { ", " (role.name()) }
+                                @if let Some(role) = a.role { ", " (heimdall_server::db::role_word(role)) }
                                 @if a.bot { ", bot" }
                                 @if a.disabled { ", disabled" }
                                 @if let Some(until) = a.suspended_until { ", suspended until " (when(until)) }
                                 @if a.restricted { ", kept out of public channels" }
-                                @if a.local_locked { ", local to this server, set by the admins" } @else if a.local { ", local to this server" }
+                                @if a.local_locked { ", local to this server, set by the Admins" } @else if a.local { ", local to this server" }
                                 ". "
                             }
                             a href=(crate::reports::account_path(&a.name)) { "Warn, suspend or restrict " (a.name) }

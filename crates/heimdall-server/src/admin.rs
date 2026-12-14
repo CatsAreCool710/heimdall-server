@@ -33,8 +33,8 @@ pub(crate) enum Answer {
 /// What someone without the role a request needs is told.
 fn needs_words(role: ServerRole) -> &'static str {
     match role {
-        ServerRole::Owner => "Only server owners can do that.",
-        ServerRole::Admin => "Only server admins and owners can do that.",
+        ServerRole::Owner => "Only server Owners can do that.",
+        ServerRole::Admin => "Only server Admins and Owners can do that.",
         ServerRole::Moderator => "Only server staff can do that.",
     }
 }
@@ -336,7 +336,7 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
             }
             if account.is_owner() {
                 return Err(format!(
-                    "{name} is a server owner. Owners can only be disabled from the server's command line."
+                    "{name} is a server Owner. Owners can only be disabled from the server's command line."
                 ));
             }
             crate::actions::below(actor, &account)?;
@@ -354,7 +354,7 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
             state
                 .hub
                 .lock()
-                .kick(&account.username, "An admin disabled your account.");
+                .kick(&account.username, "An Admin disabled your account.");
             format!("Disabled {}.", account.username)
         }
         AdminRequest::Enable { name } => {
@@ -368,7 +368,7 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
             }
             if account.is_owner() {
                 return Err(format!(
-                    "{name} is a server owner. Owners can only be enabled from the server's command line."
+                    "{name} is a server Owner. Owners can only be enabled from the server's command line."
                 ));
             }
             crate::actions::below(actor, &account)?;
@@ -441,7 +441,7 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
             let account = find(name).await?;
             if account.is_owner() {
                 return Err(format!(
-                    "{} is a server owner. An owner's role can only be changed from the server's command line.",
+                    "{} is a server Owner. An Owner's role can only be changed from the server's command line.",
                     account.username
                 ));
             }
@@ -458,7 +458,7 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
                 Some(role) => format!(
                     "{} is now one of the server's {}s.",
                     account.username,
-                    role.name()
+                    crate::db::role_word(role)
                 ),
                 None => format!("{} no longer has a server role.", account.username),
             }
@@ -475,8 +475,8 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
 
 pub fn describe(mode: SignupMode) -> &'static str {
     match mode {
-        SignupMode::Closed => "closed: only admins create accounts, or people with an invite",
-        SignupMode::Approval => "by approval: anyone can ask, and an admin approves",
+        SignupMode::Closed => "closed: only Admins create accounts, or people with an invite",
+        SignupMode::Approval => "by approval: anyone can ask, and an Admin approves",
         SignupMode::Open => "open: anyone can sign up",
     }
 }

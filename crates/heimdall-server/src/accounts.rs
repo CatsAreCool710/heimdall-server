@@ -33,7 +33,7 @@ pub enum SignupField {
 /// Why a sign-up did not go through.
 #[derive(Debug, thiserror::Error)]
 pub enum SignupError {
-    #[error("sign-ups are closed on this server; ask an admin for an account or an invite")]
+    #[error("sign-ups are closed on this server; ask an Admin for an account or an invite")]
     Closed,
     #[error("Too many attempts. Wait a minute and try again.")]
     TooMany,
@@ -500,7 +500,7 @@ pub async fn invite(
 ) -> anyhow::Result<Result<ServerMessage, String>> {
     let rules = state.settings().invites;
     if !who.admin && !rules.members {
-        return Ok(Err("Only admins can create invites on this server.".into()));
+        return Ok(Err("Only Admins can create invites on this server.".into()));
     }
     let mine = (!who.admin).then_some(who.user_id);
     match request {

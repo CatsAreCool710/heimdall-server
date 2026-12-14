@@ -664,7 +664,7 @@ async fn check_sessions(state: &AppState) -> anyhow::Result<()> {
             }
             _ => hub.kick_conn(
                 s.conn,
-                "You were logged out: the account was disabled or deleted, its password was changed, or an admin logged you out. Log in again.",
+                "You were logged out: the account was disabled or deleted, its password was changed, or an Admin logged you out. Log in again.",
             ),
         }
         }
@@ -1376,7 +1376,7 @@ async fn handle_inner(
                 let about = about.trim();
                 if about.is_empty() {
                     return Ok(send(error(
-                        "Describe what the bot does and who runs it, for the admins.",
+                        "Describe what the bot does and who runs it, for the Admins.",
                     )));
                 }
                 if about.chars().count() > heimdall_proto::MAX_BOT_ABOUT {
@@ -1411,7 +1411,7 @@ async fn handle_inner(
                 // Only they change it back.
                 send(ServerMessage::Error {
                     message: format!(
-                        "The admins of {} made this account local to the server. Only they can change that.",
+                        "The Admins of {} made this account local to the server. Only they can change that.",
                         state.config.domain
                     ),
                 });

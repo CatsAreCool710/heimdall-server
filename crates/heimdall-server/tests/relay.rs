@@ -1220,7 +1220,7 @@ async fn owners_run_the_server_and_choose_its_admins() {
         AdminRequest::CancelRestart,
     ] {
         send(&mut sam, ClientMessage::Admin(request)).await;
-        admin_refused(&mut sam, "Only server owners").await;
+        admin_refused(&mut sam, "Only server Owners").await;
     }
     // Nor disable an owner.
     send(
@@ -1228,7 +1228,7 @@ async fn owners_run_the_server_and_choose_its_admins() {
         ClientMessage::Admin(AdminRequest::Disable { name: "Kim".into() }),
     )
     .await;
-    admin_refused(&mut sam, "is a server owner").await;
+    admin_refused(&mut sam, "is a server Owner").await;
 
     // Over ten minutes is refused.
     send(
@@ -1353,7 +1353,7 @@ async fn owners_run_the_server_and_choose_its_admins() {
         }),
     )
     .await;
-    admin_refused(&mut kim.ws, "is a server owner").await;
+    admin_refused(&mut kim.ws, "is a server Owner").await;
 }
 
 #[tokio::test]
@@ -4608,7 +4608,7 @@ async fn nudges_reach_contacts_and_channels_only_from_admins() {
     )
     .await;
     assert!(
-        matches!(recv_room(&mut sam.ws).await, RoomEvent::Error { room: None, request: None, message } if message.contains("admins"))
+        matches!(recv_room(&mut sam.ws).await, RoomEvent::Error { room: None, request: None, message } if message.contains("Admins"))
     );
     send_room(
         &mut sam.ws,
@@ -5171,7 +5171,7 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
         },
     )
     .await;
-    error_saying(&mut sam.ws, "admins").await;
+    error_saying(&mut sam.ws, "Admins").await;
 
     // A channel in the directory cannot say it is invite-only.
     let named = ChannelAdmin::generate();
@@ -5289,7 +5289,7 @@ async fn a_name_taken_back_starts_its_room_over() {
         },
     )
     .await;
-    error_saying(&mut sam.ws, "admin").await;
+    error_saying(&mut sam.ws, "Admin").await;
 }
 
 #[tokio::test]
@@ -5586,7 +5586,7 @@ async fn channels_move_to_a_new_key() {
     let refusals = [
         (
             move_request(&kim.challenge, &other, &room, &new, None, 1, 1, b"x"),
-            "not signed by one of the channel's admins or owners",
+            "not signed by one of the channel's Admins or Owners",
         ),
         (
             tweak(&|r| {
@@ -5594,7 +5594,7 @@ async fn channels_move_to_a_new_key() {
                     *signature = admin.sign_action(&kim.challenge, &room, "move elsewhere");
                 }
             }),
-            "Only the channel's admins and owners can change its key.",
+            "Only the channel's Admins and Owners can change its key.",
         ),
         (
             move_request(&kim.challenge, &admin, &room, &new, None, 1, 0, b"x"),
@@ -6262,7 +6262,7 @@ async fn members_invite_only_if_the_server_lets_them() {
     let mut sam = login(&server.url, "Sam").await;
     let reply = invite(&mut sam, one()).await;
     assert!(
-        matches!(&reply, ServerMessage::Error { message } if message.contains("admins")),
+        matches!(&reply, ServerMessage::Error { message } if message.contains("Admins")),
         "{reply:?}"
     );
 
@@ -6853,7 +6853,7 @@ async fn each_server_role_may_do_what_it_needs_and_no_more() {
         },
         AdminRequest::Announce { text: "hi".into() },
     ] {
-        admin_says_no(&mut sam, request, "Only server admins and owners").await;
+        admin_says_no(&mut sam, request, "Only server Admins and Owners").await;
     }
     admin_done(&mut sam, AdminRequest::CloseChannel { room: club.id() }).await;
     assert_eq!(
@@ -6887,7 +6887,7 @@ async fn each_server_role_may_do_what_it_needs_and_no_more() {
             role: None,
         },
     ] {
-        admin_says_no(&mut ana, request, "Only server owners").await;
+        admin_says_no(&mut ana, request, "Only server Owners").await;
     }
 
     // The owner makes the moderator an admin, and back: their apps hear
@@ -6938,7 +6938,7 @@ async fn each_server_role_may_do_what_it_needs_and_no_more() {
             name: "Kim".into(),
             role: Some(ServerRole::Moderator),
         },
-        "is a server owner",
+        "is a server Owner",
     )
     .await;
     admin_says_no(&mut sam, AdminRequest::Channels, "Only server staff").await;
@@ -7061,7 +7061,7 @@ async fn nobody_on_a_channels_staff_acts_on_someone_above_them() {
         },
     )
     .await;
-    room_error(&mut ana.ws, "change its moderators").await;
+    room_error(&mut ana.ws, "change its Moderators").await;
 
     // Only an owner closes the channel; everyone in it is told.
     let close = |by: &ChannelAdmin, challenge: &[u8]| RoomRequest::CloseChannel {
@@ -7069,7 +7069,7 @@ async fn nobody_on_a_channels_staff_acts_on_someone_above_them() {
         signature: by.sign_action(challenge, &room, "close"),
     };
     send_room(&mut ana.ws, close(&ana_key, &ana.challenge)).await;
-    room_error(&mut ana.ws, "owner can delete").await;
+    room_error(&mut ana.ws, "Owner can delete").await;
     send_room(&mut kim.ws, close(&kim_key, &kim.challenge)).await;
     for ws in [&mut kim.ws, &mut sam.ws, &mut ana.ws] {
         wait_room(ws, |e| matches!(e, RoomEvent::Closed { .. })).await;
@@ -7974,7 +7974,7 @@ async fn staff_warn_an_account_once_and_say_nothing_else() {
     server.db.set_moderator("Sam", true).await.unwrap();
     admin_says_no(&mut kim, warn("Sam", "Stop."), "at your level or above").await;
     server.db.set_owner("Ana", true).await.unwrap();
-    admin_says_no(&mut kim, warn("Ana", "Stop."), "server owner").await;
+    admin_says_no(&mut kim, warn("Ana", "Stop."), "server Owner").await;
     // Someone without a role warns nobody.
     server.db.set_moderator("Sam", false).await.unwrap();
     admin_says_no(&mut sam, warn("Kim", "Stop."), "Only server staff").await;
@@ -8125,14 +8125,14 @@ async fn a_suspended_account_cannot_log_in_until_the_time_has_passed() {
         admin_says_no(&mut kim, request, says).await;
     }
     server.db.set_owner("Ana", true).await.unwrap();
-    admin_says_no(&mut kim, suspend("Ana", 3600, ""), "server owner").await;
+    admin_says_no(&mut kim, suspend("Ana", 3600, ""), "server Owner").await;
     // A moderator suspends nobody.
     server.db.set_admin("Kim", false).await.unwrap();
     server.db.set_moderator("Kim", true).await.unwrap();
     admin_says_no(
         &mut kim,
         suspend("Sam", 3600, ""),
-        "Only server admins and owners",
+        "Only server Admins and Owners",
     )
     .await;
     let sam = server.db.find_user("Sam").await.unwrap().unwrap();
@@ -8194,7 +8194,7 @@ async fn an_account_kept_out_of_public_channels_opens_and_creates_none() {
     assert!(matches!(
         recv_room(&mut sam.ws).await,
         RoomEvent::Error { message, .. }
-            if message == "An admin of example.org keeps your account out of public channels."
+            if message == "An Admin of example.org keeps your account out of public channels."
     ));
     assert!(
         server
@@ -8220,7 +8220,7 @@ async fn an_account_kept_out_of_public_channels_opens_and_creates_none() {
     assert!(matches!(
         recv_room(&mut sam.ws).await,
         RoomEvent::Error { message, .. }
-            if message == "An admin of example.org keeps your account out of public channels."
+            if message == "An Admin of example.org keeps your account out of public channels."
     ));
     assert_eq!(
         server
@@ -9014,7 +9014,7 @@ async fn admins_and_owners_alone_make_channels_where_the_server_says_so() {
     .await;
     error_saying(
         &mut sam.ws,
-        "Only the server's admins and owners can create public channels here.",
+        "Only the server's Admins and Owners can create public channels here.",
     )
     .await;
     assert!(!channel_limits(&mut sam.ws).await.0.allowed);
@@ -9052,7 +9052,7 @@ async fn admins_and_owners_alone_make_channels_where_the_server_says_so() {
         &mut sam,
         &sams.id(),
         "list_channel",
-        "Only the server's admins and owners can put a channel on this server's public list.",
+        "Only the server's Admins and Owners can put a channel on this server's public list.",
     )
     .await;
 
@@ -9094,7 +9094,7 @@ async fn admins_and_owners_alone_make_channels_where_the_server_says_so() {
     send_room(&mut sam.ws, create).await;
     error_saying(
         &mut sam.ws,
-        "Only the server's admins and owners can create invite-only channels here.",
+        "Only the server's Admins and Owners can create invite-only channels here.",
     )
     .await;
     assert!(!channel_limits(&mut sam.ws).await.1.allowed);
@@ -9741,7 +9741,7 @@ async fn an_invite_only_channel_takes_new_members_only_with_a_ticket() {
         signature,
     };
     send_room(&mut sam.ws, all(vec![0; 64])).await;
-    refused(&mut sam.ws, &room, "revoke_tickets", "admins and owners").await;
+    refused(&mut sam.ws, &room, "revoke_tickets", "Admins and Owners").await;
     let signed = admin.sign_action(
         &kim.challenge,
         &room,
@@ -10412,7 +10412,7 @@ async fn an_owner_puts_an_invite_only_channel_on_the_public_list_and_takes_it_of
     // on the staff, and so is the owner's for other words.
     let nobody = AccountSecret::generate();
     list_as(&mut sam, &nobody, &key, "General", None).await;
-    turned_down(&mut sam, &room, "list_channel", "Only the channel's owners").await;
+    turned_down(&mut sam, &room, "list_channel", "Only the channel's Owners").await;
     send_room(
         &mut kim.ws,
         RoomRequest::ListChannel {
@@ -10427,7 +10427,7 @@ async fn an_owner_puts_an_invite_only_channel_on_the_public_list_and_takes_it_of
         },
     )
     .await;
-    turned_down(&mut kim, &room, "list_channel", "Only the channel's owners").await;
+    turned_down(&mut kim, &room, "list_channel", "Only the channel's Owners").await;
     // A channel that is not open here, or is no invite-only channel, is
     // not listed.
     let lobby = RoomKey::for_channel("Lobby", "example.org", heimdall_proto::Reach::Local);
@@ -10595,7 +10595,7 @@ async fn an_owner_puts_an_invite_only_channel_on_the_public_list_and_takes_it_of
         match recv_room(&mut sam.ws).await {
             RoomEvent::ChannelListed { .. } | RoomEvent::Joined { .. } => {}
             RoomEvent::Error { message, .. } => {
-                assert!(message.contains("Only the channel's owners"), "{message}");
+                assert!(message.contains("Only the channel's Owners"), "{message}");
                 break;
             }
             other => panic!("unexpected {other:?}"),
@@ -10869,7 +10869,7 @@ async fn people_ask_to_join_a_listed_channel_and_its_admins_answer() {
             RoomEvent::Joined { .. } | RoomEvent::Left { .. } => {}
             RoomEvent::Error { message, .. } => {
                 assert!(
-                    message.contains("Only the channel's admins and owners"),
+                    message.contains("Only the channel's Admins and Owners"),
                     "{message}"
                 );
                 break;
@@ -10883,7 +10883,7 @@ async fn people_ask_to_join_a_listed_channel_and_its_admins_answer() {
         &mut kim,
         &room,
         "answer_join_request",
-        "Only the channel's admins and owners",
+        "Only the channel's Admins and Owners",
     )
     .await;
     // Kim answers Ana's, however the address is written. The server is
@@ -11260,7 +11260,7 @@ async fn new_accounts_start_local_where_the_operator_says_so() {
     };
     assert_eq!(
         refused,
-        "The admins of example.org made this account local to the server. Only they can change that."
+        "The Admins of example.org made this account local to the server. Only they can change that."
     );
     assert_eq!(
         server.db.local_account(account.id).await.unwrap(),
@@ -11597,7 +11597,7 @@ async fn an_admin_moves_a_channel_to_a_new_key_after_a_guest_pass() {
         ),
     )
     .await;
-    move_refused(&mut ana.ws, "Only a channel owner can do that.").await;
+    move_refused(&mut ana.ws, "Only a channel Owner can do that.").await;
 
     // Her move to a new key is taken.
     send_room(
@@ -11669,7 +11669,7 @@ async fn only_an_owner_gives_a_public_channel_another_name() {
         move_request(challenge, by, &room, &foyer, Some("Foyer"), 1, 0, b"x")
     };
     send_room(&mut ana.ws, rename(&ana.challenge, &ana_key)).await;
-    move_refused(&mut ana.ws, "Only a channel owner can do that.").await;
+    move_refused(&mut ana.ws, "Only a channel Owner can do that.").await;
     assert_eq!(server.db.list_channels().await.unwrap(), ["Lobby"]);
 
     send_room(&mut kim.ws, rename(&kim.challenge, &kim_key)).await;
@@ -12118,7 +12118,7 @@ async fn a_guest_is_put_out_when_the_pass_ends() {
         &mut ana.ws,
         &room,
         "keep_guest",
-        "Only the channel's admins",
+        "Only the channel's Admins",
     )
     .await;
     send_room(
@@ -12130,7 +12130,7 @@ async fn a_guest_is_put_out_when_the_pass_ends() {
         &mut kim.ws,
         &room,
         "keep_guest",
-        "Only the channel's admins",
+        "Only the channel's Admins",
     )
     .await;
     send_room(
@@ -12561,7 +12561,7 @@ async fn a_listener_is_refused_the_floor_and_messages() {
         &mut bo.ws,
         &room,
         "clear_listener",
-        "Only the channel's admins",
+        "Only the channel's Admins",
     )
     .await;
     send_room(

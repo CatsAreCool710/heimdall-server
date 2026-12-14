@@ -2129,7 +2129,7 @@ async fn handle_inner(
             );
             if signer_level(state, by, &room, &action, &signature) < Some(Level::Owner) {
                 return Ok(send(err(
-                    "Only the channel's owners can put it on the public list.".into(),
+                    "Only the channel's Owners can put it on the public list.".into(),
                 )));
             }
             if db.is_restricted(user_id).await? {
@@ -2146,7 +2146,7 @@ async fn handle_inner(
                         "Nobody can put a channel on this server's public list.".into()
                     }
                     heimdall_proto::ChannelMakers::Admins => {
-                        "Only the server's admins and owners can put a channel on this server's public list.".into()
+                        "Only the server's Admins and Owners can put a channel on this server's public list.".into()
                     }
                     _ => "Only server staff can put a channel on this server's public list.".into(),
                 })));
@@ -2181,7 +2181,7 @@ async fn handle_inner(
             let action = heimdall_proto::UNLIST_CHANNEL_ACTION;
             if signer_level(state, by, &room, action, &signature) < Some(Level::Owner) {
                 return Ok(send(err(
-                    "Only the channel's owners can take it off the public list.",
+                    "Only the channel's Owners can take it off the public list.",
                 )));
             }
             db.unlist_channel(&room).await?;
@@ -2271,7 +2271,7 @@ async fn handle_inner(
             let action = heimdall_proto::join_request_action(&asker);
             if signer_level(state, by, &room, &action, &signature) < Some(Level::Admin) {
                 return Ok(send(err(
-                    "Only the channel's admins and owners can answer requests to join.",
+                    "Only the channel's Admins and Owners can answer requests to join.",
                 )));
             }
             // One that another admin dealt with first is no error: every
@@ -2347,7 +2347,7 @@ async fn handle_inner(
                     return Ok(send(RoomEvent::Error {
                         room: None,
                         request: None,
-                        message: "Channel rules must be signed by an owner or admin.".into(),
+                        message: "Channel rules must be signed by an Owner or Admin.".into(),
                     }));
                 }
                 None => None,
@@ -3413,7 +3413,7 @@ async fn handle_inner(
             let action = heimdall_proto::TICKET_REVOKE_ALL_ACTION;
             if signer_level(state, by, &room, action, &signature) < Some(Level::Admin) {
                 return Ok(send(err(
-                    "Only the channel's admins and owners can revoke all its invite links.",
+                    "Only the channel's Admins and Owners can revoke all its invite links.",
                 )));
             }
             let count = db.revoke_tickets(&room).await?;
@@ -3437,7 +3437,7 @@ async fn handle_inner(
             let action = heimdall_proto::guest_keep_action(&who);
             if signer_level(state, by, &room, &action, &signature) < Some(Level::Admin) {
                 return Ok(send(err(
-                    "Only the channel's admins and owners can make a guest a member.",
+                    "Only the channel's Admins and Owners can make a guest a member.",
                 )));
             }
             let domain = &state.config.domain;
@@ -3474,7 +3474,7 @@ async fn handle_inner(
             let action = heimdall_proto::listener_clear_action(&who);
             if signer_level(state, by, &room, &action, &signature) < Some(Level::Admin) {
                 return Ok(send(err(
-                    "Only the channel's admins and owners can make a Listener a member.",
+                    "Only the channel's Admins and Owners can make a Listener a member.",
                 )));
             }
             for (user_id, address, _) in db.ticket_listeners(&room, &state.config.domain).await? {
@@ -4004,7 +4004,7 @@ async fn handle_inner(
                 .and_then(|a| policy.as_signed(&a.roster.admins, a.roster.index));
             let Some(rules) = rules else {
                 return Ok(send(err(
-                    "Those rules are not signed by an admin or owner in the new staff list, or they keep out someone with a higher role than the signer.",
+                    "Those rules are not signed by an Admin or Owner in the new staff list, or they keep out someone with a higher role than the signer.",
                 )));
             };
             if rules.room != room || rules.private != name.is_none() {
@@ -4125,7 +4125,7 @@ async fn handle_inner(
                     room: None,
                     request: None,
                     message:
-                        "Only channel staff (moderators, admins and owners) can nudge the whole channel."
+                        "Only channel staff (Moderators, Admins and Owners) can nudge the whole channel."
                             .into(),
                 }));
             }
@@ -4477,7 +4477,7 @@ async fn handle_inner(
             // servers, and one from a public room to another, which
             // gives the channel another name and frees the one it had.
             let (least, refusal) = if opens || old_name.is_some() || name.is_some() {
-                (Level::Owner, "Only a channel owner can do that.")
+                (Level::Owner, "Only a channel Owner can do that.")
             } else {
                 (Level::Admin, KEY_MOVE_REFUSED)
             };
@@ -4501,7 +4501,7 @@ async fn handle_inner(
                     &move_signature,
                 )
             {
-                return Ok(send(err("Something went wrong (that move is not signed by the admin who signed its rules). Try again.".into())));
+                return Ok(send(err("Something went wrong (that move is not signed by the Admin who signed its rules). Try again.".into())));
             }
             if rules.room != new_room {
                 return Ok(send(err("Those rules are for another channel.".into())));
@@ -4587,7 +4587,7 @@ async fn handle_inner(
                 return Ok(send(err("Open the conversation first.")));
             }
             if signer_level(state, by, &room, "close", &signature) != Some(Level::Owner) {
-                return Ok(send(err("Only a channel owner can delete it.")));
+                return Ok(send(err("Only a channel Owner can delete it.")));
             }
             if !close_channel(state, &room).await? {
                 return Ok(send(err("This is not a channel.")));
@@ -4616,7 +4616,7 @@ async fn handle_inner(
                 return Ok(send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "A channel's history setting is part of its rules, set by its owners and admins.".into(),
+                    message: "A channel's history setting is part of its rules, set by its Owners and Admins.".into(),
                 }));
             }
             db.set_room_retention(&room, user_id, retention).await?;
@@ -5455,10 +5455,10 @@ const BAN_REFUSED: &str = "You cannot ban someone with the same or a higher role
 
 /// What whoever asks for a move to a new key is told who is neither an
 /// admin nor an owner of the channel.
-const KEY_MOVE_REFUSED: &str = "Only the channel's admins and owners can change its key.";
+const KEY_MOVE_REFUSED: &str = "Only the channel's Admins and Owners can change its key.";
 
 /// What someone is told when the rules they sent do not hold.
-const RULES_REFUSED: &str = "Those rules are not signed by one of the channel's admins or owners, or they keep out someone with a higher role than the signer.";
+const RULES_REFUSED: &str = "Those rules are not signed by one of the channel's Admins or Owners, or they keep out someone with a higher role than the signer.";
 
 /// Who may make a kind of channel, as said to someone who may not.
 fn makers_refusal(makers: heimdall_proto::ChannelMakers, kind: &str) -> String {
@@ -5467,7 +5467,7 @@ fn makers_refusal(makers: heimdall_proto::ChannelMakers, kind: &str) -> String {
             format!("Nobody can create {kind} channels on this server.")
         }
         heimdall_proto::ChannelMakers::Admins => {
-            format!("Only the server's admins and owners can create {kind} channels here.")
+            format!("Only the server's Admins and Owners can create {kind} channels here.")
         }
         _ => format!("Only server staff can create {kind} channels here."),
     }
@@ -5487,12 +5487,12 @@ fn roster_refused(
     }
     let signer = now.admin(&next.by)?;
     match signer.level {
-        Level::Moderator => Some("A channel's moderators cannot change its staff."),
+        Level::Moderator => Some("A channel's Moderators cannot change its staff."),
         Level::Admin if !now.may_become(&roster, Level::Admin) => Some(
-            "A channel's admins can only add, remove or change its moderators. Its owners change the rest.",
+            "A channel's Admins can only add, remove or change its Moderators. Its Owners change the rest.",
         ),
         _ if !roster.admins.iter().any(|a| a.level == Level::Owner) => {
-            Some("A channel must keep at least one owner.")
+            Some("A channel must keep at least one Owner.")
         }
         _ => None,
     }

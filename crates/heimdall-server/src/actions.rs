@@ -49,7 +49,7 @@ pub mod did {
 /// What an account kept out of public channels is told when it tries to
 /// make one.
 pub fn restricted_words(domain: &str) -> String {
-    format!("An admin of {domain} keeps your account out of public channels.")
+    format!("An Admin of {domain} keeps your account out of public channels.")
 }
 
 /// Who asks: a staff member, or the operator at the command line.
@@ -91,7 +91,7 @@ impl By<'_> {
         }
         if account.role == Some(ServerRole::Owner) {
             return Err(format!(
-                "{} is a server owner. Owners are acted on only from the server's command line.",
+                "{} is a server Owner. Owners are acted on only from the server's command line.",
                 account.username
             ));
         }
@@ -104,7 +104,7 @@ impl By<'_> {
 pub(crate) fn below(actor: &Account, account: &Account) -> Result<(), String> {
     if account.role >= actor.role {
         return Err(format!(
-            "{} is one of the server's staff at your level or above. Ask an owner.",
+            "{} is one of the server's staff at your level or above. Ask an Owner.",
             account.username
         ));
     }
@@ -747,7 +747,7 @@ pub async fn unlist_channel(
     db.audit(&by.name(), did::UNLISTED, room, None, &name)
         .await?;
     Ok(Ok(format!(
-        "Took {name} off the public list. Requests to join it that waited are dropped. Its owners can list it again."
+        "Took {name} off the public list. Requests to join it that waited are dropped. Its Owners can list it again."
     )))
 }
 
@@ -896,7 +896,7 @@ pub async fn set_local(
     if was == local && (locked || !local) {
         return Ok(Err(if local {
             format!(
-                "{} is already local to {}, set by the admins.",
+                "{} is already local to {}, set by the Admins.",
                 account.username, by.domain
             )
         } else {

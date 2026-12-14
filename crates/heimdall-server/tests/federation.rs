@@ -3130,7 +3130,7 @@ async fn a_channels_staff_act_from_another_server() {
         &format!("move {new_room}"),
     )))
     .await;
-    assert!(refused(&mut sam).await.contains("owner"));
+    assert!(refused(&mut sam).await.contains("Owner"));
     sam.ask(moving(staff_signs(
         &sam,
         &sam_secret,
@@ -3219,7 +3219,7 @@ async fn a_channels_staff_act_from_another_server() {
         signature: sam_secret.sign_admin_action(&sam.challenge, &new_room, "close"),
     })
     .await;
-    assert!(refused(&mut sam).await.contains("owner"));
+    assert!(refused(&mut sam).await.contains("Owner"));
     sam.ask(RoomRequest::CloseChannel {
         room: new_room.clone(),
         signature: staff_signs(&sam, &sam_secret, &new_room, ORG, unix_now(), "close"),
@@ -3314,7 +3314,7 @@ async fn staff_on_another_server_do_not_act_on_those_above_them() {
             }),
         })
         .await;
-        assert!(refused(&mut sam).await.contains("admins or owners"));
+        assert!(refused(&mut sam).await.contains("Admins or Owners"));
     }
     // Nor does he delete the channel.
     sam.ask(RoomRequest::CloseChannel {
@@ -3322,7 +3322,7 @@ async fn staff_on_another_server_do_not_act_on_those_above_them() {
         signature: staff_signs(&sam, &sam_secret, &room, ORG, unix_now(), "close"),
     })
     .await;
-    assert!(refused(&mut sam).await.contains("owner"));
+    assert!(refused(&mut sam).await.contains("Owner"));
     // Nobody was put out by any of it, and the channel is still there.
     for person in [&mut kim, &mut ana] {
         while person.pull(Duration::from_millis(200)).await {}
@@ -5073,7 +5073,7 @@ async fn an_account_kept_out_of_public_channels_is_kept_out_across_servers() {
         // first, and says nothing about the account.
         let said = staff_asks(&mut org_staff, request).await;
         assert!(
-            said.contains("another server") || said.contains("Only server admins"),
+            said.contains("another server") || said.contains("Only server Admins"),
             "{said}"
         );
     }
@@ -7536,7 +7536,7 @@ async fn a_channel_on_one_server_only_is_not_there_for_another_server() {
     };
     let request = moving(&ana_secret, &ana.challenge, None, true);
     ana.ask(request).await;
-    assert!(refused(&mut ana).await.contains("owner"));
+    assert!(refused(&mut ana).await.contains("Owner"));
     // Without saying that it opens, the room is not the channel's.
     let request = moving(&kim_secret, &kim.challenge, None, false);
     kim.ask(request).await;
@@ -7966,7 +7966,7 @@ async fn an_account_local_to_its_server_reaches_no_other_server() {
     };
     assert_eq!(
         staff_asks(&mut moderator, set("Kim", true)).await,
-        "Only server admins and owners can do that."
+        "Only server Admins and Owners can do that."
     );
     assert_eq!(
         staff_asks(&mut admin, set("Ana", true)).await,
@@ -8004,12 +8004,12 @@ async fn an_account_local_to_its_server_reaches_no_other_server() {
     assert_eq!(
         kim.error().await,
         format!(
-            "The admins of {ORG} made this account local to the server. Only they can change that."
+            "The Admins of {ORG} made this account local to the server. Only they can change that."
         )
     );
     assert_eq!(
         staff_asks(&mut admin, set("Kim", true)).await,
-        format!("Kim is already local to {ORG}, set by the admins.")
+        format!("Kim is already local to {ORG}, set by the Admins.")
     );
     kim.ask_open(&far, Some(NET)).await;
     assert_eq!(out_of_reach(&mut kim).await.2, local);
@@ -8092,7 +8092,7 @@ async fn an_owner_makes_a_pairing_ticket_in_an_app() {
     };
     // An admin who is not an owner makes none.
     sam.send(ask(None)).await;
-    assert_eq!(sam.error().await, "Only server owners can do that.");
+    assert_eq!(sam.error().await, "Only server Owners can do that.");
     // Nor does an owner make one that lasts too short or too long.
     for seconds in [30, 86_401] {
         kim.send(ask(Some(seconds))).await;

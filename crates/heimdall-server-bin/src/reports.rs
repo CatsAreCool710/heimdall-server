@@ -231,7 +231,7 @@ pub async fn command(
             say!("Report {id} is resolved: {}.", outcome_words(outcome));
             if kept.reporter.is_some() {
                 say!(
-                    "Its reporter is told that the admins looked at it, and not what they did: within a minute if the server is running and they are logged in, or when they next log in."
+                    "Its reporter is told that the Admins looked at it, and not what they did: within a minute if the server is running and they are logged in, or when they next log in."
                 );
             }
         }

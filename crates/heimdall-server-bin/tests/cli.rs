@@ -139,7 +139,7 @@ fn admin_commands() {
         )
         .contains("at least")
     );
-    assert!(ok(&config, &["user", "list"], None).contains("Kim (admin)"));
+    assert!(ok(&config, &["user", "list"], None).contains("Kim (Admin)"));
     ok(&config, &["user", "make-admin", "sam"], None);
     ok(&config, &["user", "remove-admin", "Sam"], None);
     assert!(fails(&config, &["user", "make-admin", "Nobody"]).contains("No account named"));
@@ -470,7 +470,7 @@ fn admin_commands() {
     assert_eq!(
         ok(&config, &["channel", "unlist", "Den"], None).trim(),
         format!(
-            "Took {den_address} off the public list. Requests to join it that waited are dropped. Its owners can list it again."
+            "Took {den_address} off the public list. Requests to join it that waited are dropped. Its Owners can list it again."
         )
     );
     assert!(fails(&config, &["channel", "unlist", &den]).contains("is not on the public list"));
@@ -571,7 +571,7 @@ fn admin_commands() {
 
     // Sign-ups.
     assert!(ok(&config, &["signups", "list"], None).contains("Sign-ups: closed"));
-    assert!(ok(&config, &["signups", "require-approval"], None).contains("an admin approves"));
+    assert!(ok(&config, &["signups", "require-approval"], None).contains("an Admin approves"));
     assert!(ok(&config, &["signups", "list"], None).contains("No requests waiting"));
     assert!(fails(&config, &["signups", "approve", "Nobody"]).contains("No sign-up request"));
 
@@ -960,7 +960,7 @@ fn accounts_are_warned_suspended_and_kept_out_from_the_command_line() {
     assert!(done.contains("The person cannot change this themself."));
     assert!(
         fails(&config, &["user", "local", "Sam"])
-            .contains("Sam is already local to example.org, set by the admins.")
+            .contains("Sam is already local to example.org, set by the Admins.")
     );
     assert!(
         fails(&config, &["user", "local", "ana@example.net"]).contains(
@@ -970,7 +970,7 @@ fn accounts_are_warned_suspended_and_kept_out_from_the_command_line() {
     assert!(fails(&config, &["user", "local", "Nobody"]).contains("No account named Nobody."));
     let list = ok(&config, &["user", "list"], None);
     assert!(
-        list.contains("Sam (local to this server, set by the admins)"),
+        list.contains("Sam (local to this server, set by the Admins)"),
         "{list}"
     );
     assert!(
@@ -1100,7 +1100,7 @@ fn channels_on_this_server_only_from_the_command_line() {
     assert!(rooms.contains("&Camping: room "), "{rooms}");
     assert!(rooms.contains("#Hiking@example.org: room "), "{rooms}");
     // Named with either sign or none: a server has one of a name.
-    let only = "Camping is on this server only: it takes nobody from another server. One of its owners opens it to other servers from an app.";
+    let only = "Camping is on this server only: it takes nobody from another server. One of its Owners opens it to other servers from an app.";
     for typed in ["Camping", "&camping", "#camping", "#Camping@example.org"] {
         assert_eq!(
             ok(&config, &["channel", "servers", typed], None).trim(),

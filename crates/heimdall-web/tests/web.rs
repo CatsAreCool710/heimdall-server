@@ -276,12 +276,12 @@ async fn sign_up_with_approval() {
 
     site.db.set_signup_mode(SignupMode::Approval).await.unwrap();
     let (_, page) = site.get("/signup", None).await;
-    assert!(page.contains("Note to the admins"));
+    assert!(page.contains("Note to the Admins"));
     assert!(
         sign_up(&site, "Bo")
             .await
             .unwrap()
-            .contains("waiting for an admin")
+            .contains("waiting for an Admin")
     );
     let taken = sign_up(&site, "Bo").await.unwrap_err();
     assert!(
@@ -295,7 +295,7 @@ async fn sign_up_with_approval() {
     // Cannot log in yet.
     let res = site.try_log_in("Bo", PASSWORD).await;
     assert_eq!(res.status(), StatusCode::OK);
-    assert!(res.text().await.unwrap().contains("waiting for an admin"));
+    assert!(res.text().await.unwrap().contains("waiting for an Admin"));
 
     // The admin sees the request with its note, and approves it.
     let root = site.log_in("Root").await;
@@ -793,7 +793,7 @@ async fn the_reports_pages_are_for_staff_and_show_what_a_report_holds() {
         "Note: &lt;script&gt;alert(1)&lt;/script&gt; a note",
         "It is not proof of what was said.",
         "Download the recording of item 2, 1 kilobyte",
-        "Only admins and owners can suspend an account.",
+        "Only Admins and Owners can suspend an account.",
     ] {
         assert!(page.contains(part), "{part}: {page}");
     }
@@ -1107,7 +1107,7 @@ async fn staff_act_on_a_report_and_an_account_from_the_web_pages() {
     )
     .await;
     assert!(
-        page.contains("Only server admins and owners can do that."),
+        page.contains("Only server Admins and Owners can do that."),
         "{page}"
     );
     let suspended = || async {

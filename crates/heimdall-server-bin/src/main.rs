@@ -1164,11 +1164,11 @@ async fn user_command(
                 "Created {}{}.",
                 account.username,
                 if owner {
-                    ", the server's owner"
+                    ", the server's Owner"
                 } else if admin {
-                    ", an admin"
+                    ", an Admin"
                 } else if moderator {
-                    ", a moderator"
+                    ", a Moderator"
                 } else {
                     ""
                 }
@@ -1201,16 +1201,16 @@ async fn user_command(
             if !db.set_admin(&name, true).await? {
                 bail!("No account named {name}.");
             }
-            say!("{name} is an admin. They see the Admin menu after logging in again.");
+            say!("{name} is an Admin. They see the Admin menu after logging in again.");
         }
         UserCommand::RemoveAdmin { name } => {
             if !db.set_admin(&name, false).await? {
                 bail!(
-                    "No account named {name}, or they are a server owner: remove their owner role first with user remove-owner"
+                    "No account named {name}, or they are a server Owner: remove their Owner role first with user remove-owner"
                 );
             }
             say!(
-                "{name} is no longer an admin. Admin requests stop working at once; an open connection stops hearing about sign-ups within 30 seconds."
+                "{name} is no longer an Admin. Admin requests stop working at once; an open connection stops hearing about sign-ups within 30 seconds."
             );
         }
         UserCommand::Disable { name } => {
@@ -1423,28 +1423,28 @@ async fn user_command(
                 bail!("No account named {name}.");
             }
             say!(
-                "{name} owns the server, and is an admin. Their app offers the owner's commands within 30 seconds."
+                "{name} owns the server, and is an Admin. Their app offers the Owner's commands within 30 seconds."
             );
         }
         UserCommand::RemoveOwner { name } => {
             if !db.set_owner(&name, false).await? {
                 bail!("No account named {name}.");
             }
-            say!("{name} no longer owns the server, and stays an admin.");
+            say!("{name} no longer owns the server, and stays an Admin.");
         }
         UserCommand::MakeModerator { name } => {
             if !db.set_moderator(&name, true).await? {
                 bail!("No account named {name}.");
             }
             say!(
-                "{name} is a moderator. Their app offers the moderators' tools within 30 seconds."
+                "{name} is a Moderator. Their app offers the Moderators' tools within 30 seconds."
             );
         }
         UserCommand::RemoveModerator { name } => {
             if !db.set_moderator(&name, false).await? {
                 bail!("No account named {name}.");
             }
-            say!("{name} is no longer a moderator. If they are an admin or owner, they stay one.");
+            say!("{name} is no longer a Moderator. If they are an Admin or Owner, they stay one.");
         }
         UserCommand::List => {
             let users = db.list_users().await?;
@@ -1454,7 +1454,7 @@ async fn user_command(
             for u in users {
                 let mut notes = Vec::new();
                 if let Some(role) = u.role {
-                    notes.push(role.name().to_string());
+                    notes.push(heimdall_server::db::role_word(role).to_string());
                 }
                 if u.disabled {
                     notes.push("disabled".to_string());
@@ -1469,7 +1469,7 @@ async fn user_command(
                     notes.push("kept out of public channels".to_string());
                 }
                 if u.local_locked {
-                    notes.push("local to this server, set by the admins".to_string());
+                    notes.push("local to this server, set by the Admins".to_string());
                 } else if u.local {
                     notes.push("local to this server".to_string());
                 }
@@ -1820,7 +1820,7 @@ fn own_channel(raw: &str, domain: &str) -> anyhow::Result<String> {
 /// about the servers a channel takes people from.
 fn local_only(name: &str) -> String {
     format!(
-        "{name} is on this server only: it takes nobody from another server. One of its owners opens it to other servers from an app."
+        "{name} is on this server only: it takes nobody from another server. One of its Owners opens it to other servers from an app."
     )
 }
 

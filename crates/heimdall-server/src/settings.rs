@@ -204,7 +204,7 @@ pub fn describe(before: &ServerSettings, after: &ServerSettings) -> String {
             if i.members {
                 "any member can create them"
             } else {
-                "only admins can create them"
+                "only Admins can create them"
             },
             i.days,
             if i.members {
@@ -233,7 +233,7 @@ fn makers_words(makers: ChannelMakers) -> &'static str {
     match makers {
         ChannelMakers::Everyone => "everyone",
         ChannelMakers::Staff => "only the server's staff",
-        ChannelMakers::Admins => "only the server's admins and owners",
+        ChannelMakers::Admins => "only the server's Admins and Owners",
         ChannelMakers::Nobody => "nobody",
     }
 }

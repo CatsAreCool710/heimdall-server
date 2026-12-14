@@ -1108,7 +1108,7 @@ path = "heimdall.db"
 # three copies. Turn it off if you make your own backups.
 backup_before_migrate = true
 
-# The server's owners change these from the apps (Admin, Server
+# The server's Owners change these from the apps (Admin, Server
 # settings): its name, who can sign up, the talk time limit, history,
 # invites, how long announcements are kept and the channel rules. What they set is kept in
 # the database and wins; until they set one, it is as here.
@@ -1149,9 +1149,9 @@ voice_total_mb = 1024
 text_total_mb = 1024
 
 [reports]
-# Reports are what people choose to show your admins: plain text and
+# Reports are what people choose to show your Admins: plain text and
 # plain recordings that they copied out of a conversation. The server
-# keeps them readable, for the admins.
+# keeps them readable, for the Admins.
 # Days a resolved report's note, items and recordings are kept.
 # keep_days = {report_keep}
 # Days an open report waits before it ends as no action.
@@ -1178,13 +1178,13 @@ days = 7
 per_member = 5
 
 [announcements]
-# Days an announcement from the admins is kept for people who are offline.
+# Days an announcement from the Admins is kept for people who are offline.
 keep_days = 7
 
 [channels]
 # Who may make public channels, and invite-only ones: "everyone", "staff"
-# (the server's moderators, admins and owners), "admins" (its admins and
-# owners, not its moderators) or "nobody". Public channels are the
+# (the server's Moderators, Admins and Owners), "admins" (its Admins and
+# Owners, not its Moderators) or "nobody". Public channels are the
 # staff's to make unless you open that up.
 public = "staff"
 private = "everyone"
@@ -1290,7 +1290,7 @@ mode = "open"
 # How a new account starts: "federated" (other servers can find it and
 # it can reach them) or "local" (local to this server: other servers get
 # the answer for an account that does not exist, and it reaches none).
-# The person can change it in their app unless an admin set it with
+# The person can change it in their app unless an Admin set it with
 # `heimdall-server user local NAME`.
 # new_accounts = "federated"
 
@@ -1311,7 +1311,7 @@ mode = "open"
 # link_requests_per_second = {fed_link_requests}
 # link_kilobytes_per_second = {fed_link_kilobytes}
 # link_connections = {fed_link_connections}
-# Reports its admins may pass on to this server's an hour.
+# Reports its Admins may pass on to this server's an hour.
 # reports_per_hour = {fed_reports}
 # Megabytes of encrypted messages held for it while it cannot be reached.
 # queue_megabytes = {fed_queue}
