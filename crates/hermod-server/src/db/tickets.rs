@@ -131,7 +131,7 @@ impl Db {
     ) -> anyhow::Result<Option<u64>> {
         let record = record.map(serde_json::to_string).transpose()?;
         let now = crate::history::now();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let (open, same): (i64, i64) = sqlx::query_as(&open_at(
             "SELECT COALESCE(SUM({open}), 0), COALESCE(SUM(hash = ?3), 0)
                FROM join_tickets WHERE room = ?1",
@@ -252,7 +252,7 @@ impl Db {
     /// someone in: a ticket ends with its maker's place in the channel.
     pub async fn revoke_tickets_of(&self, room: &str, by: &str) -> anyhow::Result<u32> {
         let now = crate::history::now();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let rows = sqlx::query(&open_at(
             "SELECT id, maker, {open} AS open FROM join_tickets WHERE room = ?1",
             "?2",
@@ -298,7 +298,7 @@ impl Db {
     /// Revokes every ticket of `room`, and says how many still let
     /// someone in.
     pub async fn revoke_tickets(&self, room: &str) -> anyhow::Result<u32> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let (open,): (i64,) = sqlx::query_as(&open_at(
             "SELECT COALESCE(SUM({open}), 0) FROM join_tickets WHERE room = ?1",
             "?2",
@@ -557,6 +557,57 @@ mod tests {
 
     async fn db() -> Db {
         Db::open_in_memory().await.unwrap()
+    }
+
+    /// Tickets made and revoked at once, over many connections. Each of
+    /// these reads before it writes, which in a deferred transaction
+    /// fails outright, waiting for nothing, when another connection
+    /// wrote in between: the server answered "server error".
+    #[tokio::test]
+    async fn tickets_made_and_revoked_at_once_do_not_fail_when_busy() {
+        use futures_util::future::join_all;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_with_backup(&dir.path().join("hermod.db"), 8, true)
+            .await
+            .unwrap();
+        let make = |room: &'static str, i: usize| {
+            let db = db.clone();
+            async move {
+                db.create_ticket(
+                    room,
+                    &JoinTicket::random().hash(),
+                    &format!("m{}@example.org", i % 4),
+                    None,
+                    None,
+                    None,
+                )
+                .await
+            }
+        };
+        for made in join_all((0..64).map(|i| make("den", i))).await {
+            assert!(made.unwrap().is_some());
+        }
+        // Each maker's tickets go, while others are made elsewhere.
+        let revoked = join_all((0..4).map(|i| {
+            let db = db.clone();
+            async move {
+                db.revoke_tickets_of("den", &format!("m{i}@example.org"))
+                    .await
+            }
+        }));
+        let (revoked, made) = tokio::join!(revoked, join_all((0..32).map(|i| make("lab", i))));
+        assert_eq!(revoked.into_iter().map(Result::unwrap).sum::<u32>(), 64);
+        for made in made {
+            assert!(made.unwrap().is_some());
+        }
+        let (revoked, made) = tokio::join!(
+            db.revoke_tickets("lab"),
+            join_all((0..32).map(|i| make("den", i)))
+        );
+        assert_eq!(revoked.unwrap(), 32);
+        for made in made {
+            assert!(made.unwrap().is_some());
+        }
     }
 
     /// A contact ticket with no number of uses remembers each sender

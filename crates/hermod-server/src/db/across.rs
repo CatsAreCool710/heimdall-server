@@ -538,7 +538,7 @@ impl Db {
         max_bytes: u64,
         gap: impl Fn(i64, i64) -> Vec<u8>,
     ) -> anyhow::Result<u64> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let rows = sqlx::query(
             "SELECT id, room, at, LENGTH(item) FROM federation_outbox
               WHERE domain = ? AND gap = 0 ORDER BY id",
