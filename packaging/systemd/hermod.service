@@ -1,25 +1,25 @@
-# systemd unit for the Heimdall server.
+# systemd unit for the Hermod server.
 #
-# The server runs as its own system user, heimdall, which owns nothing but
-# /var/lib/heimdall (the database) and /var/log/heimdall. Packages create
-# the user from heimdall.sysusers; scripts/install.sh does all of this for a
+# The server runs as its own system user, hermod, which owns nothing but
+# /var/lib/hermod (the database) and /var/log/hermod. Packages create
+# the user from hermod.sysusers; scripts/install.sh does all of this for a
 # build from source.
 #
 # By hand:
 #   sudo install -m 755 target/release/hermod-server /usr/bin/
-#   sudo install -m 644 packaging/systemd/heimdall.sysusers /usr/lib/sysusers.d/heimdall.conf
-#   sudo install -m 644 packaging/systemd/heimdall.tmpfiles /usr/lib/tmpfiles.d/heimdall.conf
+#   sudo install -m 644 packaging/systemd/hermod.sysusers /usr/lib/sysusers.d/hermod.conf
+#   sudo install -m 644 packaging/systemd/hermod.tmpfiles /usr/lib/tmpfiles.d/hermod.conf
 #   sudo systemd-sysusers && sudo systemd-tmpfiles --create
-#   sudo hermod-server --config /etc/heimdall/heimdall.toml config init --domain ptt.example.org
-#   (set [database] path = "/var/lib/heimdall/heimdall.db" in that file)
-#   sudo install -m 644 packaging/systemd/heimdall.service /etc/systemd/system/
-#   sudo -u heimdall hermod-server --config /etc/heimdall/heimdall.toml user add yourname --admin
-#   sudo systemctl enable --now heimdall
+#   sudo hermod-server --config /etc/hermod/hermod.toml config init --domain ptt.example.org
+#   (set [database] path = "/var/lib/hermod/hermod.db" in that file)
+#   sudo install -m 644 packaging/systemd/hermod.service /etc/systemd/system/
+#   sudo -u hermod hermod-server --config /etc/hermod/hermod.toml user add yourname --admin
+#   sudo systemctl enable --now hermod
 #
-# Logs: journalctl -u heimdall -f
+# Logs: journalctl -u hermod -f
 
 [Unit]
-Description=Heimdall push-to-talk server
+Description=Hermod push-to-talk server
 After=network-online.target
 Wants=network-online.target
 # Never give up restarting: a flood that gets the server killed (say, by
@@ -29,9 +29,9 @@ Wants=network-online.target
 StartLimitIntervalSec=0
 
 [Service]
-User=heimdall
-Group=heimdall
-Environment=HEIMDALL_CONFIG=/etc/heimdall/heimdall.toml
+User=hermod
+Group=hermod
+Environment=HERMOD_CONFIG=/etc/hermod/hermod.toml
 # The server says when it is ready: once the database is up to date and
 # it listens. It then pings the watchdog; one that hangs for 30 seconds is
 # restarted like one that crashed.
@@ -39,7 +39,7 @@ Type=notify
 NotifyAccess=main
 WatchdogSec=30
 ExecStart=/usr/bin/hermod-server serve
-# systemctl reload heimdall: read [logging] level from the config again,
+# systemctl reload hermod: read [logging] level from the config again,
 # without a restart. Nothing else is read again.
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
@@ -57,7 +57,7 @@ RestartMaxDelaySec=60
 KillSignal=SIGTERM
 TimeoutStopSec=15
 
-# Hardening. Check what is left with: systemd-analyze security heimdall
+# Hardening. Check what is left with: systemd-analyze security hermod
 #
 # Files: the config is read-only, the database and logs are the only
 # writable places, and nothing else on the system is visible.
@@ -66,9 +66,9 @@ ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
 DevicePolicy=closed
-StateDirectory=heimdall
+StateDirectory=hermod
 StateDirectoryMode=0700
-LogsDirectory=heimdall
+LogsDirectory=hermod
 LogsDirectoryMode=0700
 UMask=0077
 #
@@ -109,7 +109,7 @@ SystemCallErrorNumber=EPERM
 #
 # Limits: one open file per connection, so allow plenty; cap memory and
 # tasks so a flood cannot take the machine down with it. For a large
-# server, raise these with "systemctl edit heimdall" together with the
+# server, raise these with "systemctl edit hermod" together with the
 # [limits] section of the config: see "Large servers" in the README.
 LimitNOFILE=65536
 TasksMax=512

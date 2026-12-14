@@ -2,24 +2,24 @@
 # A local test server for development, kept in dev/ (ignored by git: its
 # database, config and passwords never go into the repository).
 #
-#   scripts/dev.sh setup [--force]   build, write dev/heimdall.toml for
-#                                    heimdall.test, make the test accounts
+#   scripts/dev.sh setup [--force]   build, write dev/hermod.toml for
+#                                    hermod.test, make the test accounts
 #   scripts/dev.sh run               run it on ws://127.0.0.1:7373
 #   scripts/dev.sh accounts          show the test accounts and passwords
 #   scripts/dev.sh add NAME [--admin]  one more test account
 #   scripts/dev.sh reset --yes       delete dev/ entirely
 #
-# HEIMDALL_DEV_DIR picks another folder than dev/.
+# HERMOD_DEV_DIR picks another folder than dev/.
 #
-# Works in Git Bash on Windows too. The apps reach it as kim@heimdall.test:
+# Works in Git Bash on Windows too. The apps reach it as kim@hermod.test:
 # .test names and 127.0.0.1 are taken as a test server, without TLS.
 set -eu
 cd "$(dirname "$0")/.."
 
-DEV=${HEIMDALL_DEV_DIR:-dev}
-CONFIG=$DEV/heimdall.toml
+DEV=${HERMOD_DEV_DIR:-dev}
+CONFIG=$DEV/hermod.toml
 ACCOUNTS=$DEV/test-accounts.txt
-DOMAIN=heimdall.test
+DOMAIN=hermod.test
 TARGET=${CARGO_TARGET_DIR:-target}
 SERVER=$TARGET/debug/hermod-server
 
@@ -82,7 +82,7 @@ setup)
 run)
     need_setup
     build
-    echo "Heimdall test server for $DOMAIN on ws://127.0.0.1:7373. Ctrl+C stops it." >&2
+    echo "Hermod test server for $DOMAIN on ws://127.0.0.1:7373. Ctrl+C stops it." >&2
     exec "$SERVER" -c "$CONFIG"
     ;;
 accounts)

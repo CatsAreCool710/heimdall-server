@@ -51,12 +51,12 @@ cd packaging/arch
 makepkg -si
 ```
 
-Set your domain in `/etc/heimdall/heimdall.toml`, then:
+Set your domain in `/etc/hermod/hermod.toml`, then:
 
 ```sh
 hermod-server config check
-sudo -u heimdall hermod-server user add yourname --owner
-sudo systemctl enable --now heimdall
+sudo -u hermod hermod-server user add yourname --owner
+sudo systemctl enable --now hermod
 ```
 
 Then put nginx in front for TLS, and open UDP port 7373 for QUIC. Other

@@ -13,7 +13,7 @@ Run them as the server's own user (see
 [the heimdall user](install.md#the-heimdall-user-and-where-files-go)):
 
 ```sh
-sudo -u heimdall hermod-server user list
+sudo -u hermod hermod-server user list
 ```
 
 A running server checks its open connections against the database every
@@ -920,7 +920,7 @@ itself. Keep passwords out of command lines and shell history; for
 example, read it from a file only you can read:
 
 ```sh
-sudo -u heimdall hermod-server user add kim --password-stdin < kim-password.txt
+sudo -u hermod hermod-server user add kim --password-stdin < kim-password.txt
 ```
 
 ## Two-step verification

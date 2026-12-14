@@ -1,7 +1,7 @@
 //! Log setup.
 //!
 //! Logs always go to standard error, which systemd forwards to the journal
-//! (`journalctl -u heimdall`). With `logging.directory` set they also go to
+//! (`journalctl -u hermod`). With `logging.directory` set they also go to
 //! a file per day there, keeping the last 14. `RUST_LOG` overrides the configured level.
 //!
 //! What gets logged at `info`: startup and settings, logins and logouts with
@@ -100,7 +100,7 @@ pub fn init(settings: &LoggingSection) -> anyhow::Result<LogGuard> {
             std::fs::create_dir_all(dir)?;
             let appender = tracing_appender::rolling::RollingFileAppender::builder()
                 .rotation(tracing_appender::rolling::Rotation::DAILY)
-                .filename_prefix("heimdall.log")
+                .filename_prefix("hermod.log")
                 .max_log_files(KEEP_DAYS)
                 .build(dir)?;
             let (writer, guard) = tracing_appender::non_blocking(appender);

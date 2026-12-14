@@ -16,12 +16,12 @@ use hermod_server::report_words::{count, plain};
 use hermod_server::{BUILD_INFO, VERSION, WebPages, crash, history, logging, serve_until};
 use secrecy::{ExposeSecret, SecretString};
 
-/// The config file when neither `--config` nor `HEIMDALL_CONFIG` names one.
-/// Packages set `HEIMDALL_DEFAULT_CONFIG` at build time, such as
-/// `/etc/heimdall/heimdall.toml`; otherwise it is `heimdall.toml` here.
-const DEFAULT_CONFIG: &str = match option_env!("HEIMDALL_DEFAULT_CONFIG") {
+/// The config file when neither `--config` nor `HERMOD_CONFIG` names one.
+/// Packages set `HERMOD_DEFAULT_CONFIG` at build time, such as
+/// `/etc/hermod/hermod.toml`; otherwise it is `hermod.toml` here.
+const DEFAULT_CONFIG: &str = match option_env!("HERMOD_DEFAULT_CONFIG") {
     Some(path) => path,
-    None => "heimdall.toml",
+    None => "hermod.toml",
 };
 
 /// Heimdall push-to-talk server.
@@ -41,7 +41,7 @@ struct Args {
         short,
         global = true,
         default_value = DEFAULT_CONFIG,
-        env = "HEIMDALL_CONFIG"
+        env = "HERMOD_CONFIG"
     )]
     config: PathBuf,
 
@@ -805,16 +805,16 @@ fn suspend_seconds(text: &str) -> anyhow::Result<u64> {
 /// The server and the commands that touch the database run as the server's
 /// own user, never root: a root server could do far more harm if broken
 /// into, and database files a root command creates would lock the service
-/// out of its own database. `HEIMDALL_ALLOW_ROOT=1` overrides this, for
+/// out of its own database. `HERMOD_ALLOW_ROOT=1` overrides this, for
 /// containers that have no other user.
 fn not_root() -> anyhow::Result<()> {
     #[cfg(unix)]
     if rustix::process::geteuid().is_root()
-        && std::env::var_os("HEIMDALL_ALLOW_ROOT").is_none_or(|v| v != "1")
+        && std::env::var_os("HERMOD_ALLOW_ROOT").is_none_or(|v| v != "1")
     {
         bail!(
-            "refusing to run as root. Run it as the server's own user, such as `sudo -u heimdall hermod-server ...` \
-             (HEIMDALL_ALLOW_ROOT=1 overrides this)"
+            "refusing to run as root. Run it as the server's own user, such as `sudo -u hermod hermod-server ...` \
+             (HERMOD_ALLOW_ROOT=1 overrides this)"
         );
     }
     Ok(())
@@ -900,7 +900,7 @@ fn systemd_stopping() {
     let _ = sd_notify::notify(&[sd_notify::NotifyState::Stopping]);
 }
 
-/// Holds the log, and on SIGHUP (`systemctl reload heimdall`) reads
+/// Holds the log, and on SIGHUP (`systemctl reload hermod`) reads
 /// `[logging] level` from the config file again and logs at that level
 /// from then on. Nothing else in the config is read again. Elsewhere than
 /// Unix there is no such signal: the level is set at the start.

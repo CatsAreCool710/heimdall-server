@@ -8,7 +8,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-name=$(basename "$(git rev-parse --show-toplevel)")
+name=hermod-server
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 prefix=$name-$version
 stamp=$(git log -1 --format=%cI HEAD)

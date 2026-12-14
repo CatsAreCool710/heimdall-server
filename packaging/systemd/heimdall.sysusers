@@ -1,2 +1,0 @@
-# The Heimdall server's own system user. Owns only its state directory.
-u heimdall - "Heimdall push-to-talk server" /var/lib/heimdall

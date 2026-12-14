@@ -1,19 +1,19 @@
-# Arch Linux package for the Heimdall server, built from this checkout.
+# Arch Linux package for the Hermod server, built from this checkout.
 #
 #   cd packaging/arch && makepkg -si
 #
-# The server runs as its own system user, heimdall (created by
-# heimdall.sysusers); see hermod-server.install for first steps.
+# The server runs as its own system user, hermod (created by
+# hermod.sysusers); see hermod-server.install for first steps.
 
 pkgname=hermod-server
 pkgver=0.1.0.r2.gb6fb8a0
 pkgrel=1
-pkgdesc="Privacy-first push-to-talk server: end-to-end encrypted, blind to who talks to whom"
+pkgdesc="Privacy-first push-to-talk server: it relays end-to-end encrypted voice and text it cannot read"
 arch=('x86_64' 'aarch64')
 license=('AGPL-3.0-only')
 depends=('gcc-libs' 'glibc' 'ca-certificates')
 makedepends=('cargo' 'git' 'pkgconf')
-backup=('etc/heimdall/heimdall.toml')
+backup=('etc/hermod/hermod.toml')
 install=hermod-server.install
 options=('!lto')
 
@@ -40,7 +40,7 @@ prepare() {
 build() {
     cd "$_root"
     export CARGO_TARGET_DIR="$srcdir/target"
-    export HEIMDALL_DEFAULT_CONFIG=/etc/heimdall/heimdall.toml
+    export HERMOD_DEFAULT_CONFIG=/etc/hermod/hermod.toml
     cargo build --frozen --release -p hermod-server-bin
 }
 
@@ -50,19 +50,19 @@ build() {
 package() {
     local bin="$srcdir/target/release/hermod-server"
     install -Dm755 "$bin" "$pkgdir/usr/bin/hermod-server"
-    install -Dm644 "$_root/packaging/systemd/heimdall.service" \
-        "$pkgdir/usr/lib/systemd/system/heimdall.service"
-    install -Dm644 "$_root/packaging/systemd/heimdall.sysusers" \
-        "$pkgdir/usr/lib/sysusers.d/heimdall.conf"
-    install -Dm644 "$_root/packaging/systemd/heimdall.tmpfiles" \
-        "$pkgdir/usr/lib/tmpfiles.d/heimdall.conf"
+    install -Dm644 "$_root/packaging/systemd/hermod.service" \
+        "$pkgdir/usr/lib/systemd/system/hermod.service"
+    install -Dm644 "$_root/packaging/systemd/hermod.sysusers" \
+        "$pkgdir/usr/lib/sysusers.d/hermod.conf"
+    install -Dm644 "$_root/packaging/systemd/hermod.tmpfiles" \
+        "$pkgdir/usr/lib/tmpfiles.d/hermod.conf"
 
     # A starting config, with the database where the service can write it.
-    install -dm755 "$pkgdir/etc/heimdall"
-    "$bin" --config "$pkgdir/etc/heimdall/heimdall.toml" config init --domain example.org >/dev/null
-    sed -i 's|^path = "heimdall.db"|path = "/var/lib/heimdall/heimdall.db"|' \
-        "$pkgdir/etc/heimdall/heimdall.toml"
-    chmod 640 "$pkgdir/etc/heimdall/heimdall.toml"
+    install -dm755 "$pkgdir/etc/hermod"
+    "$bin" --config "$pkgdir/etc/hermod/hermod.toml" config init --domain example.org >/dev/null
+    sed -i 's|^path = "hermod.db"|path = "/var/lib/hermod/hermod.db"|' \
+        "$pkgdir/etc/hermod/hermod.toml"
+    chmod 640 "$pkgdir/etc/hermod/hermod.toml"
 
     local doc="$pkgdir/usr/share/doc/hermod-server"
     install -Dm644 "$_root/packaging/nginx.conf" "$doc/nginx.conf"

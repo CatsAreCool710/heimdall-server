@@ -55,7 +55,7 @@ Serve it over HTTPS.
 The Arch package installs it as
 `/usr/share/doc/hermod-server/nginx.conf`. Its example has people
 addressed as `kim@example.org`, the server on `heimdall.example.org`,
-Heimdall on `127.0.0.1:7373`, and in `heimdall.toml`:
+Heimdall on `127.0.0.1:7373`, and in `hermod.toml`:
 
 ```toml
 [server]
@@ -228,7 +228,7 @@ The server needs a certificate for QUIC, and has two ways to get one.
 Set `[quic] cert` and `key`, and the apps check the certificate as a
 browser does. Let's Encrypt keeps private keys readable by root only, and
 the server runs as `heimdall`, so `packaging/certbot-deploy-hook.sh`
-copies each renewal to `/etc/heimdall/tls`, where the server's group can
+copies each renewal to `/etc/hermod/tls`, where the server's group can
 read it. The server checks the files every ten minutes and loads renewed
 ones by itself, with no restart, logging "loaded the renewed QUIC
 certificate".
@@ -237,25 +237,25 @@ Install the hook as root, and run it once by hand with the name certbot
 knows your certificate by (`certbot certificates` lists them):
 
 ```sh
-sudo install -m755 packaging/certbot-deploy-hook.sh /etc/letsencrypt/renewal-hooks/deploy/heimdall
-sudo HEIMDALL_CERT_NAME=heimdall.example.org /etc/letsencrypt/renewal-hooks/deploy/heimdall
+sudo install -m755 packaging/certbot-deploy-hook.sh /etc/letsencrypt/renewal-hooks/deploy/hermod
+sudo HERMOD_CERT_NAME=heimdall.example.org /etc/letsencrypt/renewal-hooks/deploy/hermod
 ```
 
-The first run keeps the name in `/etc/heimdall/tls/cert-name` and copies
+The first run keeps the name in `/etc/hermod/tls/cert-name` and copies
 the current files. certbot then runs the hook after every renewal of any
 certificate on the machine; the kept name says which renewal is
 Heimdall's, and the others are left alone. The hook writes under temporary
 names and then renames, so the server never reads a half-written pair.
 
-Then, in `/etc/heimdall/heimdall.toml`:
+Then, in `/etc/hermod/hermod.toml`:
 
 ```toml
 [quic]
-cert = "/etc/heimdall/tls/fullchain.pem"
-key = "/etc/heimdall/tls/privkey.pem"
+cert = "/etc/hermod/tls/fullchain.pem"
+key = "/etc/hermod/tls/privkey.pem"
 ```
 
-and restart the server once: `sudo systemctl restart heimdall`.
+and restart the server once: `sudo systemctl restart hermod`.
 
 ### The server's own certificate
 

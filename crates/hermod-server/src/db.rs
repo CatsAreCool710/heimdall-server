@@ -3382,7 +3382,7 @@ mod tests {
     #[tokio::test]
     async fn a_copy_is_kept_before_migrating_and_only_the_last_three() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("heimdall.db");
+        let path = dir.path().join("hermod.db");
         let db = Db::open(&path).await.unwrap();
         // A new database had nothing to copy, and one up to date has
         // nothing to run.
@@ -3397,7 +3397,7 @@ mod tests {
         for n in next - 3..next {
             std::fs::write(backup_path(&path, n), b"old").unwrap();
         }
-        std::fs::write(dir.path().join("heimdall.db.before-notes"), b"mine").unwrap();
+        std::fs::write(dir.path().join("hermod.db.before-notes"), b"mine").unwrap();
 
         let pending = db.pending_of(&later).await.unwrap();
         assert_eq!(pending, [(next, "next".to_string())]);
@@ -3409,7 +3409,7 @@ mod tests {
         assert_eq!(copy, backup_path(&path, next));
         assert_eq!(
             copy.file_name().unwrap().to_string_lossy(),
-            format!("heimdall.db.before-{next:04}")
+            format!("hermod.db.before-{next:04}")
         );
         // The newest three stay; what is not a copy is left alone.
         assert_eq!(
@@ -3420,7 +3420,7 @@ mod tests {
                 copy.clone()
             ]
         );
-        assert!(dir.path().join("heimdall.db.before-notes").exists());
+        assert!(dir.path().join("hermod.db.before-notes").exists());
 
         // The copy is a whole database, as it was.
         let copied = Db::open_read_only(&copy).await.unwrap();
@@ -3481,7 +3481,7 @@ mod tests {
     #[tokio::test]
     async fn a_database_from_a_newer_server_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("heimdall.db");
+        let path = dir.path().join("hermod.db");
         let db = Db::open(&path).await.unwrap();
         // Reopening is fine: every migration has run already.
         drop(db);
@@ -3508,7 +3508,7 @@ mod tests {
     #[tokio::test]
     async fn a_new_account_gets_no_name_that_looks_like_another() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("heimdall.db");
+        let path = dir.path().join("hermod.db");
         let db = Db::open(&path).await.unwrap();
         db.create_user("Kim", "correct horse").await.unwrap();
         for other in ["Kirn", "\u{41a}im", "K\u{456}m"] {
@@ -4452,7 +4452,7 @@ mod tests {
     #[tokio::test]
     async fn file_database_survives_reopen() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("heimdall.db");
+        let path = dir.path().join("hermod.db");
         {
             let db = Db::open(&path).await.unwrap();
             db.create_user("Kim", "correct horse").await.unwrap();
@@ -5161,7 +5161,7 @@ mod tests {
         // Many connections making channels at once: each reads before it
         // writes, which in a deferred transaction can fail outright.
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::open_with_backup(&dir.path().join("heimdall.db"), 8, true)
+        let db = Db::open_with_backup(&dir.path().join("hermod.db"), 8, true)
             .await
             .unwrap();
         let made = futures_util::future::join_all((0..64).map(|i| {

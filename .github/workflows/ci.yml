@@ -141,7 +141,7 @@ jobs:
 
   # Every push to dev that passes everything is published as a pre-release,
   # v<version>, such as v0.1.1-dev.57, for anyone trying the newest
-  # Heimdall. Each keeps its own tag, so a build that breaks something can
+  # Hermod. Each keeps its own tag, so a build that breaks something can
   # be stepped back from; the newest three are kept. Releases are made from
   # main (scripts/release.py, and the release job below).
   dev-build:
@@ -190,7 +190,7 @@ jobs:
           awk '/^## \[[0-9.]+\] Unreleased/ { on = 1; next } on && /^## \[/ { exit } on { print }' CHANGELOG.md \
             >unreleased.md
           {
-            echo "A dev build of commit $GITHUB_SHA, made from the dev branch once its checks passed. It is not a release: it may break, and a database it updates may not open in an older Heimdall server. Stable releases are the ones not marked pre-release. Each download has its checksum beside it (.sha256)."
+            echo "A dev build of commit $GITHUB_SHA, made from the dev branch once its checks passed. It is not a release: it may break, and a database it updates may not open in an older Hermod server. Stable releases are the ones not marked pre-release. Each download has its checksum beside it (.sha256)."
             echo
             echo "## In this build"
             echo
@@ -216,7 +216,7 @@ jobs:
           } >notes.md
           cat notes.md
           gh release create "$tag" dist/* --prerelease --target "$GITHUB_SHA" \
-            --title "Heimdall server $version (dev build)" --notes-file notes.md
+            --title "Hermod server $version (dev build)" --notes-file notes.md
           # The newest three dev builds stay.
           gh release list --limit 100 --json tagName,createdAt \
             --jq '[.[] | select(.tagName | test("-dev[.]"))] | sort_by(.createdAt) | reverse | .[3:] | .[].tagName' |
@@ -274,7 +274,7 @@ jobs:
       - name: Publish
         run: |
           gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" --latest \
-            --title "Heimdall server $VERSION" --notes-file notes.md
+            --title "Hermod server $VERSION" --notes-file notes.md
 
   msrv:
     name: Oldest supported Rust (1.95)

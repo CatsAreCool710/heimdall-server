@@ -11,7 +11,7 @@ server. Every command takes `--config PATH` (see
 [which file is read](configuration.md#which-file-is-read)), and
 `hermod-server --version` shows the version and the build it came from.
 The other commands work whether the server is running or not. Run them as
-the server's own user, `sudo -u heimdall hermod-server ...`; see
+the server's own user, `sudo -u hermod hermod-server ...`; see
 [the heimdall user](install.md#the-heimdall-user-and-where-files-go).
 `hermod-server help COMMAND` shows each command's own help.
 
@@ -85,12 +85,12 @@ results.
 Logs go to standard error, which systemd sends to the journal:
 
 ```sh
-journalctl -u heimdall -f
+journalctl -u hermod -f
 ```
 
 Set `[logging] directory` to also keep a file per day there, named
-`heimdall.log.` and the date; the last 14 are kept. Under the service, use
-`/var/log/heimdall`, the only log folder it may write to. Set
+`hermod.log.` and the date; the last 14 are kept. Under the service, use
+`/var/log/hermod`, the only log folder it may write to. Set
 `format = "json"` for lines a program reads. The level is
 `[logging] level`, `info` to start with, unless `RUST_LOG` is set. See
 [`[logging]`](configuration.md#logging).
@@ -141,7 +141,7 @@ connection and says nothing about the account.
 To change the level without a restart, edit `[logging] level` and run:
 
 ```sh
-sudo systemctl reload heimdall
+sudo systemctl reload hermod
 ```
 
 That sends SIGHUP: the server reads the level again and logs "log level
@@ -174,7 +174,7 @@ seconds without a ping counts as a crash.
 
 ## Stopping and restarting
 
-`systemctl stop heimdall` and `systemctl restart heimdall` (SIGTERM), and
+`systemctl stop hermod` and `systemctl restart hermod` (SIGTERM), and
 Ctrl+C in a terminal, stop the server gracefully:
 
 1. It takes no new connections.
@@ -199,7 +199,7 @@ To give people time to finish what they are saying, schedule the restart
 ahead:
 
 ```sh
-sudo -u heimdall hermod-server server restart --in 5m --reason "Updating."
+sudo -u hermod hermod-server server restart --in 5m --reason "Updating."
 ```
 
 `--in` takes `5m`, `1h30m`, `90s` or `2 hours`; a bare number is
@@ -242,24 +242,24 @@ database is not harmed: at most the last moment's changes are lost.
 ## Backups
 
 Everything the server keeps is in one SQLite database,
-`/var/lib/heimdall/heimdall.db` on a packaged install. It is in WAL mode,
-so beside it there are usually `heimdall.db-wal` and `heimdall.db-shm`.
-Back up the config, `/etc/heimdall/heimdall.toml`, too.
+`/var/lib/hermod/hermod.db` on a packaged install. It is in WAL mode,
+so beside it there are usually `hermod.db-wal` and `hermod.db-shm`.
+Back up the config, `/etc/hermod/hermod.toml`, too.
 
 To back up, either stop the server and copy the database with its `-wal`
 and `-shm` files:
 
 ```sh
-sudo systemctl stop heimdall
-sudo cp -a /var/lib/heimdall/heimdall.db* /root/heimdall-backup/
-sudo systemctl start heimdall
+sudo systemctl stop hermod
+sudo cp -a /var/lib/hermod/hermod.db* /root/heimdall-backup/
+sudo systemctl start hermod
 ```
 
 or, with the `sqlite3` tool installed, make a consistent copy while it
 runs:
 
 ```sh
-sudo -u heimdall sqlite3 /var/lib/heimdall/heimdall.db ".backup '/var/lib/heimdall/backup.db'"
+sudo -u hermod sqlite3 /var/lib/hermod/hermod.db ".backup '/var/lib/hermod/backup.db'"
 ```
 
 Then move that copy off the machine, kept as private as the server.
@@ -385,13 +385,13 @@ schedule that matches your stored history settings.
 3. Install the new version: `makepkg -si` again, `scripts/install.sh`
    again, or the new program by hand.
 4. See what the update will do to the database:
-   `sudo -u heimdall hermod-server server status`.
+   `sudo -u hermod hermod-server server status`.
 5. Schedule the restart:
-   `sudo -u heimdall hermod-server server restart --in 5m --reason "Updating."`
+   `sudo -u hermod hermod-server server restart --in 5m --reason "Updating."`
    Everyone hears it now and as it comes closer, and the server restarts
    on the new version by itself; see
    [restarting with a warning](#restarting-with-a-warning). Or, to
-   restart at once, `sudo systemctl restart heimdall`. Either way the apps
+   restart at once, `sudo systemctl restart hermod`. Either way the apps
    reconnect by themselves.
 
 The program updates the database itself: its migrations are built in, and
@@ -412,9 +412,9 @@ a server whose version is not theirs, saying which one needs updating.
 ### The copy made before a database update
 
 Before it runs migrations on a database that already holds something,
-the server copies the database beside it as `heimdall.db.before-NUMBER`,
+the server copies the database beside it as `hermod.db.before-NUMBER`,
 where NUMBER is the first migration about to run, such as
-`/var/lib/heimdall/heimdall.db.before-0002`. The copy is one whole file,
+`/var/lib/hermod/hermod.db.before-0002`. The copy is one whole file,
 made with SQLite's `VACUUM INTO`, so it is consistent even while the
 server runs. Only the last three copies are kept; older ones are deleted.
 If the copy cannot be made, on a full disk for example, the update does
@@ -423,7 +423,7 @@ not start.
 A copy holds everything the database does and is as secret: keep it as
 private as the database, and delete copies you no longer need. To go
 back, stop the server, install the older version, and put the copy in the
-database's place, removing `heimdall.db-wal` and `heimdall.db-shm`.
+database's place, removing `hermod.db-wal` and `hermod.db-shm`.
 
 `[database] backup_before_migrate = false` turns the copies off, for those
 with backups of their own. It is on to start with.
@@ -431,7 +431,7 @@ with backups of their own. It is on to start with.
 ### Seeing and running an update's migrations
 
 ```sh
-sudo -u heimdall hermod-server server status
+sudo -u hermod hermod-server server status
 ```
 
 shows the program's version and build, the config file and database it
@@ -442,7 +442,7 @@ earlier updates. It changes nothing, works while the server runs, and may
 be run as root.
 
 ```sh
-sudo -u heimdall hermod-server server migrate
+sudo -u hermod hermod-server server migrate
 ```
 
 runs the waiting migrations without starting the server, and says "Ran N

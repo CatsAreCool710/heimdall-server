@@ -48,27 +48,27 @@ The package builds the server from your clone and installs:
 | What | Where |
 |------|-------|
 | The program | `/usr/bin/hermod-server` |
-| The systemd unit | `/usr/lib/systemd/system/heimdall.service` |
-| The `heimdall` user (sysusers) | `/usr/lib/sysusers.d/heimdall.conf` |
-| Its folders (tmpfiles) | `/usr/lib/tmpfiles.d/heimdall.conf` |
-| A config to start from | `/etc/heimdall/heimdall.toml` |
+| The systemd unit | `/usr/lib/systemd/system/hermod.service` |
+| The `heimdall` user (sysusers) | `/usr/lib/sysusers.d/hermod.conf` |
+| Its folders (tmpfiles) | `/usr/lib/tmpfiles.d/hermod.conf` |
+| A config to start from | `/etc/hermod/hermod.toml` |
 | The sample nginx site, the certbot deploy hook, the README, and the protocol's privacy and encryption documents | `/usr/share/doc/hermod-server/` |
 
 The package does not run the tests; the project's own checks run them on
 every change.
 
 The config it installs has the domain `example.org` and keeps the
-database at `/var/lib/heimdall/heimdall.db`. Pacman treats it as a backup
+database at `/var/lib/hermod/hermod.db`. Pacman treats it as a backup
 file, so your changes are kept across upgrades. The packaged program reads
-`/etc/heimdall/heimdall.toml` when no other config is named.
+`/etc/hermod/hermod.toml` when no other config is named.
 
 After installing, the package prints the first steps:
 
-1. Set your domain in `/etc/heimdall/heimdall.toml`, then run
+1. Set your domain in `/etc/hermod/hermod.toml`, then run
    `hermod-server config check`.
 2. Add yourself as an Admin, as the server's own user:
-   `sudo -u heimdall hermod-server user add yourname --admin`
-3. `sudo systemctl enable --now heimdall`
+   `sudo -u hermod hermod-server user add yourname --admin`
+3. `sudo systemctl enable --now hermod`
 4. Put nginx in front for TLS, from
    `/usr/share/doc/hermod-server/nginx.conf`.
 5. Open UDP port 7373 for QUIC, and set up the certbot deploy hook for
@@ -82,7 +82,7 @@ After an upgrade, while the server runs, the package says to restart it
 to use the new version:
 
 ```sh
-sudo systemctl restart heimdall
+sudo systemctl restart hermod
 ```
 
 ## Other systemd Linux: the install script
@@ -95,13 +95,13 @@ Run it as yourself; it asks for `sudo` when it installs. The argument is
 the domain people are addressed under. The script:
 
 1. Fetches the protocol submodule if it is missing, and builds the server
-   to read `/etc/heimdall/heimdall.toml` when no config is named.
+   to read `/etc/hermod/hermod.toml` when no config is named.
 2. Installs the program to `/usr/bin/hermod-server`, and the sysusers,
    tmpfiles and systemd files under `/usr/lib`.
 3. Creates the `heimdall` user and its folders.
-4. Writes `/etc/heimdall/heimdall.toml` for your domain, with the database
-   at `/var/lib/heimdall/heimdall.db`. If that file exists, it says
-   "Keeping the existing /etc/heimdall/heimdall.toml." and leaves it.
+4. Writes `/etc/hermod/hermod.toml` for your domain, with the database
+   at `/var/lib/hermod/hermod.db`. If that file exists, it says
+   "Keeping the existing /etc/hermod/hermod.toml." and leaves it.
 5. Reloads systemd and prints the next steps: add an account, start the
    service, put nginx in front and open UDP port 7373.
 
@@ -114,36 +114,36 @@ building one.
 
 ## By hand
 
-The same steps are at the top of `packaging/systemd/heimdall.service`:
+The same steps are at the top of `packaging/systemd/hermod.service`:
 
 ```sh
 cargo build --release -p hermod-server-bin
 sudo install -m 755 target/release/hermod-server /usr/bin/
-sudo install -m 644 packaging/systemd/heimdall.sysusers /usr/lib/sysusers.d/heimdall.conf
-sudo install -m 644 packaging/systemd/heimdall.tmpfiles /usr/lib/tmpfiles.d/heimdall.conf
+sudo install -m 644 packaging/systemd/hermod.sysusers /usr/lib/sysusers.d/hermod.conf
+sudo install -m 644 packaging/systemd/hermod.tmpfiles /usr/lib/tmpfiles.d/hermod.conf
 sudo systemd-sysusers
 sudo systemd-tmpfiles --create
-sudo hermod-server --config /etc/heimdall/heimdall.toml config init --domain example.org
-sudo install -m 644 packaging/systemd/heimdall.service /etc/systemd/system/
+sudo hermod-server --config /etc/hermod/hermod.toml config init --domain example.org
+sudo install -m 644 packaging/systemd/hermod.service /etc/systemd/system/
 ```
 
-Then set `path = "/var/lib/heimdall/heimdall.db"` in the `[database]`
-section of `/etc/heimdall/heimdall.toml`, add yourself and start the
+Then set `path = "/var/lib/hermod/hermod.db"` in the `[database]`
+section of `/etc/hermod/hermod.toml`, add yourself and start the
 service:
 
 ```sh
-sudo -u heimdall hermod-server --config /etc/heimdall/heimdall.toml user add yourname --owner
-sudo systemctl enable --now heimdall
+sudo -u hermod hermod-server --config /etc/hermod/hermod.toml user add yourname --owner
+sudo systemctl enable --now hermod
 ```
 
-A program built this way reads `heimdall.toml` in the current folder
-unless told otherwise, so give it `--config`, or set `HEIMDALL_CONFIG`.
-The unit sets `HEIMDALL_CONFIG=/etc/heimdall/heimdall.toml` for the
+A program built this way reads `hermod.toml` in the current folder
+unless told otherwise, so give it `--config`, or set `HERMOD_CONFIG`.
+The unit sets `HERMOD_CONFIG=/etc/hermod/hermod.toml` for the
 service. To build the program to read that file, as the package and the
-install script do, set `HEIMDALL_DEFAULT_CONFIG` at build time:
+install script do, set `HERMOD_DEFAULT_CONFIG` at build time:
 
 ```sh
-HEIMDALL_DEFAULT_CONFIG=/etc/heimdall/heimdall.toml cargo build --release -p hermod-server-bin
+HERMOD_DEFAULT_CONFIG=/etc/hermod/hermod.toml cargo build --release -p hermod-server-bin
 ```
 
 ## Trying it out without installing
@@ -156,7 +156,7 @@ hermod-server user add yourname --owner
 hermod-server
 ```
 
-`config init` writes a commented `heimdall.toml` in the current folder,
+`config init` writes a commented `hermod.toml` in the current folder,
 and the database is made beside it. The server then speaks plain HTTP on
 `127.0.0.1:7373` and QUIC on UDP port 7373. The apps connect without TLS
 to `localhost`, a name ending in `.localhost` or `.test`, or a private IP
@@ -170,34 +170,34 @@ group can read it.
 
 | Path | Owner and mode | Holds |
 |------|----------------|-------|
-| `/etc/heimdall/` | root, group heimdall, 0750 | The config folder |
-| `/etc/heimdall/heimdall.toml` | root, group heimdall, 0640 | The config |
-| `/etc/heimdall/tls/` | root, group heimdall, 0750 | The QUIC certificate the certbot deploy hook copies, if you use it |
-| `/var/lib/heimdall/` | heimdall, 0700 | The database, `heimdall.db`, and its `-wal` and `-shm` files |
-| `/var/log/heimdall/` | heimdall, 0700 | Log files, if `[logging] directory` points here |
+| `/etc/hermod/` | root, group heimdall, 0750 | The config folder |
+| `/etc/hermod/hermod.toml` | root, group heimdall, 0640 | The config |
+| `/etc/hermod/tls/` | root, group heimdall, 0750 | The QUIC certificate the certbot deploy hook copies, if you use it |
+| `/var/lib/hermod/` | heimdall, 0700 | The database, `hermod.db`, and its `-wal` and `-shm` files |
+| `/var/log/hermod/` | heimdall, 0700 | Log files, if `[logging] directory` points here |
 
 The server, and every command that opens the database for writing, refuse
 to run as root, with "refusing to run as root. Run it as the server's own
-user, such as `sudo -u heimdall hermod-server ...`". A server running
+user, such as `sudo -u hermod hermod-server ...`". A server running
 as root could do far more harm if broken into, and a database file made by
 root would lock the service out of it. Run the commands as the server's
 user:
 
 ```sh
-sudo -u heimdall hermod-server user list
+sudo -u hermod hermod-server user list
 ```
 
-`HEIMDALL_ALLOW_ROOT=1` lifts this, for containers that have no other
+`HERMOD_ALLOW_ROOT=1` lifts this, for containers that have no other
 user. `config init`, `config check` and `server status` do not open the
 database for writing, and may be run as root.
 
 ## The service
 
-The unit, `heimdall.service`, runs `hermod-server serve` as the
+The unit, `hermod.service`, runs `hermod-server serve` as the
 `heimdall` user. Logs go to the journal:
 
 ```sh
-journalctl -u heimdall -f
+journalctl -u hermod -f
 ```
 
 The unit is locked down: the file system is read-only apart from the
@@ -218,7 +218,7 @@ minute on systemd 254 and later, and never gives up. Change these with
 
 Stopping or restarting the service tells connected apps the server is
 restarting; they keep their sessions and reconnect by themselves.
-`systemctl reload heimdall` makes the server read its log level again.
+`systemctl reload hermod` makes the server read its log level again.
 See [stopping and restarting](operating.md#stopping-and-restarting) and
 [logs](operating.md#logs).
 

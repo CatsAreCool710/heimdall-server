@@ -7,12 +7,12 @@ use std::process::{Command, Output, Stdio};
 fn run(config: &Path, args: &[&str], stdin: Option<&str>) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_hermod-server"))
         // CI and containers often run as root.
-        .env("HEIMDALL_ALLOW_ROOT", "1")
+        .env("HERMOD_ALLOW_ROOT", "1")
         .arg("--config")
         .arg(config)
         .args(args)
         .env_remove("RUST_LOG")
-        .env_remove("HEIMDALL_CONFIG")
+        .env_remove("HERMOD_CONFIG")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -56,7 +56,7 @@ fn fails_with(config: &Path, args: &[&str], stdin: Option<&str>) -> String {
 #[test]
 fn a_command_whose_reader_went_away_ends_quietly() {
     let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("heimdall.toml");
+    let config = dir.path().join("hermod.toml");
     ok(
         &config,
         &["config", "init", "--domain", "example.org"],
@@ -66,12 +66,12 @@ fn a_command_whose_reader_went_away_ends_quietly() {
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
     let out = Command::new(env!("CARGO_BIN_EXE_hermod-server"))
-        .env("HEIMDALL_ALLOW_ROOT", "1")
+        .env("HERMOD_ALLOW_ROOT", "1")
         .arg("--config")
         .arg(&config)
         .args(["config", "check"])
         .env_remove("RUST_LOG")
-        .env_remove("HEIMDALL_CONFIG")
+        .env_remove("HERMOD_CONFIG")
         .stdin(Stdio::null())
         .stdout(writer)
         .stderr(Stdio::piped())
@@ -85,7 +85,7 @@ fn a_command_whose_reader_went_away_ends_quietly() {
 #[test]
 fn admin_commands() {
     let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("heimdall.toml");
+    let config = dir.path().join("hermod.toml");
 
     // Without a config file, commands explain how to make one.
     assert!(fails(&config, &["user", "list"]).contains("config init"));
@@ -851,13 +851,13 @@ fn admin_commands() {
     );
 
     // The database sits next to the config file.
-    assert!(dir.path().join("heimdall.db").exists());
+    assert!(dir.path().join("hermod.db").exists());
 }
 
 #[test]
 fn accounts_are_warned_suspended_and_kept_out_from_the_command_line() {
     let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("heimdall.toml");
+    let config = dir.path().join("hermod.toml");
     ok(
         &config,
         &["config", "init", "--domain", "example.org"],
@@ -1067,7 +1067,7 @@ fn accounts_are_warned_suspended_and_kept_out_from_the_command_line() {
 #[test]
 fn channels_on_this_server_only_from_the_command_line() {
     let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("heimdall.toml");
+    let config = dir.path().join("hermod.toml");
     ok(
         &config,
         &["config", "init", "--domain", "example.org"],
@@ -1138,7 +1138,7 @@ fn channels_on_this_server_only_from_the_command_line() {
 #[test]
 fn a_room_id_that_starts_with_a_dash_is_taken_as_one() {
     let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("heimdall.toml");
+    let config = dir.path().join("hermod.toml");
     ok(
         &config,
         &["config", "init", "--domain", "example.org"],
@@ -1182,7 +1182,7 @@ fn a_room_id_that_starts_with_a_dash_is_taken_as_one() {
 #[test]
 fn bad_config_is_reported() {
     let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("heimdall.toml");
+    let config = dir.path().join("hermod.toml");
     std::fs::write(
         &config,
         "[server]\ndomain = \"example.org\"\nbnid = \"0.0.0.0:1\"\n",
@@ -1197,8 +1197,8 @@ fn bad_config_is_reported() {
 #[test]
 fn config_check_says_when_the_keys_cannot_be_read() {
     let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("heimdall.toml");
-    let database = dir.path().join("heimdall.db");
+    let config = dir.path().join("hermod.toml");
+    let database = dir.path().join("hermod.db");
     std::fs::write(&database, "not a database").unwrap();
     std::fs::write(
         &config,
@@ -1222,7 +1222,7 @@ fn config_check_says_when_the_keys_cannot_be_read() {
 #[test]
 fn invitations_from_the_command_line() {
     let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("heimdall.toml");
+    let config = dir.path().join("hermod.toml");
     ok(
         &config,
         &["config", "init", "--domain", "example.org"],
@@ -1248,7 +1248,7 @@ fn invitations_from_the_command_line() {
 #[test]
 fn server_status_and_migrate() {
     let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("heimdall.toml");
+    let config = dir.path().join("hermod.toml");
     ok(
         &config,
         &["config", "init", "--domain", "example.org"],
@@ -1274,12 +1274,12 @@ fn server_status_and_migrate() {
     assert!(!short.contains("commit"), "{short}");
     assert!(ok(&config, &["--version"], None).contains(", commit "));
     assert!(status.contains("not made yet"), "{status}");
-    assert!(!dir.path().join("heimdall.db").exists());
+    assert!(!dir.path().join("hermod.db").exists());
 
     // Migrating makes it, without serving; after that nothing waits.
     let migrated = ok(&config, &["server", "migrate"], None);
     assert!(migrated.contains("Made the database"), "{migrated}");
-    assert!(dir.path().join("heimdall.db").exists());
+    assert!(dir.path().join("hermod.db").exists());
     let status = ok(&config, &["server", "status"], None);
     assert!(status.contains("Migrations waiting: none"), "{status}");
     assert!(!status.contains("Copies kept"), "{status}");
@@ -1299,7 +1299,7 @@ fn sigterm_stops_the_server_cleanly() {
     use std::io::{BufRead, BufReader};
 
     let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("heimdall.toml");
+    let config = dir.path().join("hermod.toml");
     std::fs::write(
         &config,
         "[server]\ndomain = \"example.org\"\nbind = \"127.0.0.1:0\"\n\
@@ -1307,9 +1307,9 @@ fn sigterm_stops_the_server_cleanly() {
     )
     .unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_hermod-server"))
-        .env("HEIMDALL_ALLOW_ROOT", "1")
+        .env("HERMOD_ALLOW_ROOT", "1")
         .env_remove("RUST_LOG")
-        .env_remove("HEIMDALL_CONFIG")
+        .env_remove("HERMOD_CONFIG")
         .arg("--config")
         .arg(&config)
         .arg("serve")
@@ -1388,9 +1388,9 @@ fn start_federating_with(
     )
     .unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_hermod-server"))
-        .env("HEIMDALL_ALLOW_ROOT", "1")
+        .env("HERMOD_ALLOW_ROOT", "1")
         .env_remove("RUST_LOG")
-        .env_remove("HEIMDALL_CONFIG")
+        .env_remove("HERMOD_CONFIG")
         .arg("--config")
         .arg(config)
         .arg("serve")
@@ -1424,7 +1424,7 @@ fn word_after<'a>(text: &'a str, marker: &str) -> &'a str {
 #[test]
 fn federation_is_off_until_turned_on() {
     let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("heimdall.toml");
+    let config = dir.path().join("hermod.toml");
     // Nobody to ask, and no flag: off.
     let made = ok(
         &config,
@@ -1525,7 +1525,7 @@ fn two_servers_federate_from_the_command_line() {
     let (org_dir, net_dir) = (dir.path().join("org"), dir.path().join("net"));
     std::fs::create_dir_all(&org_dir).unwrap();
     std::fs::create_dir_all(&net_dir).unwrap();
-    let (org, net) = (org_dir.join("heimdall.toml"), net_dir.join("heimdall.toml"));
+    let (org, net) = (org_dir.join("hermod.toml"), net_dir.join("hermod.toml"));
     let (org_port, net_port) = (free_port(), free_port());
     let _org = start_federating(&org, ORG, org_port, (NET, net_port));
     let _net = start_federating(&net, NET, net_port, (ORG, org_port));
@@ -1659,7 +1659,7 @@ fn two_servers_pair_from_the_command_line() {
     let (org_dir, net_dir) = (dir.path().join("org"), dir.path().join("net"));
     std::fs::create_dir_all(&org_dir).unwrap();
     std::fs::create_dir_all(&net_dir).unwrap();
-    let (org, net) = (org_dir.join("heimdall.toml"), net_dir.join("heimdall.toml"));
+    let (org, net) = (org_dir.join("hermod.toml"), net_dir.join("hermod.toml"));
     let (org_port, net_port) = (free_port(), free_port());
     // Each talks only to the servers on its allow list.
     let listed = "mode = \"allowlist\"\n";

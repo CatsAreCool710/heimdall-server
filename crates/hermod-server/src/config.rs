@@ -1,4 +1,4 @@
-//! The server's config file, `heimdall.toml`.
+//! The server's config file, `hermod.toml`.
 //!
 //! Unknown keys are an error, so a typo is caught at startup instead of
 //! being silently ignored.
@@ -842,7 +842,7 @@ fn default_bind() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], hermod_proto::DEFAULT_PORT))
 }
 fn default_db_path() -> PathBuf {
-    PathBuf::from("heimdall.db")
+    PathBuf::from("hermod.db")
 }
 fn default_restart_seconds() -> u32 {
     crate::RESTART_SECONDS
@@ -1101,7 +1101,7 @@ proxy_header = "x-real-ip"
 
 [database]
 # SQLite file. A relative path is relative to this config file.
-path = "heimdall.db"
+path = "hermod.db"
 # Before a new version of the server changes the database's layout, it
 # copies the database to PATH.before-VERSION beside it and keeps the last
 # three copies. Turn it off if you make your own backups.
@@ -1217,7 +1217,7 @@ enabled = true
 level = "info"
 # Logs always go to standard error (the journal under systemd). Set a
 # directory to also keep daily log files there (the last 14 days).
-# directory = "/var/log/heimdall"
+# directory = "/var/log/hermod"
 # "text" or "json".
 format = "text"
 # Which lines carry the client's IP address: "all" (logins, sign-ups and
@@ -1241,8 +1241,8 @@ bind = "[::]:{port}"
 # themselves. The files must be readable by the heimdall user (see the
 # README). Without these, the server makes its own certificate and the
 # apps trust it through the discovery document.
-# cert = "/etc/heimdall/tls/fullchain.pem"
-# key = "/etc/heimdall/tls/privkey.pem"
+# cert = "/etc/hermod/tls/fullchain.pem"
+# key = "/etc/hermod/tls/privkey.pem"
 
 [limits]
 # The defaults suit a few thousand people on a small machine. For a large
@@ -1637,7 +1637,7 @@ websocket_url = \"https://a.example/ws\"
     #[test]
     fn minimal_config_uses_defaults() {
         let c = FileConfig::parse("[server]\ndomain = \"example.org\"\n").unwrap();
-        assert_eq!(c.database.path, PathBuf::from("heimdall.db"));
+        assert_eq!(c.database.path, PathBuf::from("hermod.db"));
         assert_eq!(c.logging.level, "info");
         assert!(c.logging.directory.is_none());
     }
@@ -1690,14 +1690,14 @@ websocket_url = \"https://a.example/ws\"
     #[test]
     fn relative_paths_follow_the_config_file() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("heimdall.toml");
+        let path = dir.path().join("hermod.toml");
         std::fs::write(
             &path,
             "[server]\ndomain = \"a.example\"\n[logging]\ndirectory = \"logs\"\n",
         )
         .unwrap();
         let c = FileConfig::load(&path).unwrap();
-        assert_eq!(c.database.path, dir.path().join("heimdall.db"));
+        assert_eq!(c.database.path, dir.path().join("hermod.db"));
         assert_eq!(c.logging.directory, Some(dir.path().join("logs")));
     }
 }

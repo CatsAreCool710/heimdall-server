@@ -1,6 +1,6 @@
 # Configuration
 
-The server reads one TOML file, `heimdall.toml`. Only `[server] domain`
+The server reads one TOML file, `hermod.toml`. Only `[server] domain`
 is required. Every other key has a default, given below with each key as
 "(to start with)". The sections are in the order `config init` writes
 them.
@@ -8,11 +8,11 @@ them.
 ## Which file is read
 
 Every `hermod-server` command takes `--config PATH`, or `-c PATH`. The
-`HEIMDALL_CONFIG` environment variable does the same. With neither, the
-program reads the file it was built to read: `/etc/heimdall/heimdall.toml`
-for the Arch package and `scripts/install.sh`, and `heimdall.toml` in the
+`HERMOD_CONFIG` environment variable does the same. With neither, the
+program reads the file it was built to read: `/etc/hermod/hermod.toml`
+for the Arch package and `scripts/install.sh`, and `hermod.toml` in the
 current folder for any other build. Builders choose that file with the
-`HEIMDALL_DEFAULT_CONFIG` environment variable at build time.
+`HERMOD_DEFAULT_CONFIG` environment variable at build time.
 
 Relative paths in the file (the database, the log folder, the QUIC
 certificate and key, the message-of-the-day file and the federation block
@@ -142,9 +142,9 @@ counts instead of `motd` and `motd_file` until `hermod-server motd
 
 ## `[database]`
 
-- `path` (`"heimdall.db"` to start with): the SQLite database file. The
+- `path` (`"hermod.db"` to start with): the SQLite database file. The
   Arch package and the install script set
-  `"/var/lib/heimdall/heimdall.db"`.
+  `"/var/lib/hermod/hermod.db"`.
 - `backup_before_migrate` (`true` to start with): before a new version of
   the server changes the database's layout, copy the database to
   `PATH.before-NUMBER` beside it, keeping the last three copies. See
@@ -472,7 +472,7 @@ pages on, but this build of the server has none: they are off".
 - `directory` (not set to start with): also write logs to a file per day
   in this folder, keeping the last 14, and a crash file there if the
   server panics. Logs always go to standard error too, which systemd sends
-  to the journal. Under the service, use `/var/log/heimdall`.
+  to the journal. Under the service, use `/var/log/hermod`.
 - `format` (`"text"` to start with): `"text"` or `"json"`.
 - `addresses` (`"failures"` to start with): which lines carry the client's
   IP address: `"all"` (logins, sign-ups and failed logins), `"failures"`
@@ -699,11 +699,11 @@ the rate of one voice.
 
 ## Environment variables
 
-- `HEIMDALL_CONFIG`: the config file, as `--config`.
+- `HERMOD_CONFIG`: the config file, as `--config`.
 - `RUST_LOG`: the log filter, overriding `[logging] level`.
-- `HEIMDALL_ALLOW_ROOT`: set to `1` to let the server and its commands run
+- `HERMOD_ALLOW_ROOT`: set to `1` to let the server and its commands run
   as root, for containers with no other user. Off to start with.
-- `HEIMDALL_DEFAULT_CONFIG`: at build time only, the config file read
+- `HERMOD_DEFAULT_CONFIG`: at build time only, the config file read
   when none is named.
 
 ## A complete example
@@ -722,7 +722,7 @@ trusted_proxies = ["127.0.0.1", "::1"]
 proxy_header = "x-real-ip"
 
 [database]
-path = "/var/lib/heimdall/heimdall.db"
+path = "/var/lib/hermod/hermod.db"
 backup_before_migrate = true
 
 [talk]
@@ -764,13 +764,13 @@ enabled = true
 
 [logging]
 level = "info"
-directory = "/var/log/heimdall"
+directory = "/var/log/hermod"
 format = "text"
 addresses = "failures"
 
 [quic]
 enabled = true
 bind = "[::]:7373"
-cert = "/etc/heimdall/tls/fullchain.pem"
-key = "/etc/heimdall/tls/privkey.pem"
+cert = "/etc/hermod/tls/fullchain.pem"
+key = "/etc/hermod/tls/privkey.pem"
 ```

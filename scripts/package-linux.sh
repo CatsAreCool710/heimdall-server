@@ -11,7 +11,7 @@ cd "$(dirname "$0")/.."
 [ -f protocol/Cargo.toml ] || git submodule update --init
 target=${CARGO_TARGET_DIR:-target}
 
-HEIMDALL_DEFAULT_CONFIG=/etc/heimdall/heimdall.toml \
+HERMOD_DEFAULT_CONFIG=/etc/hermod/hermod.toml \
     cargo build --locked --release -p hermod-server-bin
 # The version the build was named, such as 0.1.1-dev.57 (hermod-build).
 version=$("$target/release/hermod-server" -V | cut -d' ' -f2)

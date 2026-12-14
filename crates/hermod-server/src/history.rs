@@ -54,13 +54,13 @@ pub fn now() -> i64 {
     jiff::Timestamp::now().as_second() + test_clock_offset()
 }
 
-/// Tests set `HEIMDALL_TEST_CLOCK_OFFSET` (seconds) to run a server whose
+/// Tests set `HERMOD_TEST_CLOCK_OFFSET` (seconds) to run a server whose
 /// clock is wrong. Only a debug build reads it: a release build's clock
 /// is the system's.
 #[cfg(debug_assertions)]
 fn test_clock_offset() -> i64 {
     static OFFSET: std::sync::LazyLock<i64> = std::sync::LazyLock::new(|| {
-        std::env::var("HEIMDALL_TEST_CLOCK_OFFSET")
+        std::env::var("HERMOD_TEST_CLOCK_OFFSET")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(0)

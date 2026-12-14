@@ -3,8 +3,8 @@
 Start with the log and the config check:
 
 ```sh
-journalctl -u heimdall -e
-sudo -u heimdall hermod-server config check
+journalctl -u hermod -e
+sudo -u hermod hermod-server config check
 ```
 
 If none of this helps, [report the problem on GitHub](https://github.com/CatsAreCool710/heimdall-server/issues).
@@ -16,14 +16,14 @@ See [reporting a problem](#reporting-a-problem) for what to include.
 
 The server, and every command that opens the database for writing, refuse
 to run as root. Run them as the server's user:
-`sudo -u heimdall hermod-server ...`. In a container with no other user,
-set `HEIMDALL_ALLOW_ROOT=1`.
+`sudo -u hermod hermod-server ...`. In a container with no other user,
+set `HERMOD_ALLOW_ROOT=1`.
 
 ### "reading config file ... Create one with: hermod-server --config ... config init --domain YOUR.DOMAIN"
 
 The program did not find its config. A program you built yourself looks
-for `heimdall.toml` in the current folder unless you give `--config` or
-set `HEIMDALL_CONFIG`; see
+for `hermod.toml` in the current folder unless you give `--config` or
+set `HERMOD_CONFIG`; see
 [which file is read](configuration.md#which-file-is-read).
 
 ### "in config file ...: unknown field", or another config error
@@ -77,8 +77,8 @@ WebSocket. If it is always the WebSocket:
   QUIC at: the WebSocket's host, or `[quic] host`. When a renewal cannot
   be read, the log says "reloading the QUIC certificate" with the error.
 - If the certbot hook says "No certificate name in
-  /etc/heimdall/tls/cert-name", run it once by hand with
-  `HEIMDALL_CERT_NAME`; see
+  /etc/hermod/tls/cert-name", run it once by hand with
+  `HERMOD_CERT_NAME`; see
   [your Let's Encrypt certificate](tls-and-nginx.md#your-lets-encrypt-certificate-recommended).
 
 The WebSocket works without QUIC, so the apps still connect; only lost
@@ -112,7 +112,7 @@ rate limits count every client as nginx. The log says once "a proxy on
 this machine sends x-real-ip, but server.trusted_proxies does not name
 it". Add `proxy_set_header X-Real-IP $remote_addr;` as in the sample site,
 and `trusted_proxies = ["127.0.0.1", "::1"]` under `[server]` in
-`heimdall.toml`. A proxy that sends `X-Forwarded-For` or `Forwarded` needs
+`hermod.toml`. A proxy that sends `X-Forwarded-For` or `Forwarded` needs
 `proxy_header` set to that header too.
 
 ## Web pages
@@ -288,7 +288,7 @@ it by itself. For a server that has outgrown the defaults, see
 
 ## The server stopped, or keeps restarting
 
-Look in the journal, `journalctl -u heimdall -e`, for a line starting
+Look in the journal, `journalctl -u hermod -e`, for a line starting
 `panic:`. It gives the message, the place in the code and a backtrace.
 With `[logging] directory` set, the same is in the newest
 `crash-DATE-TIME.txt` there. It holds no account, address or message, so
