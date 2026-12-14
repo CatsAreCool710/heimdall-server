@@ -7,7 +7,7 @@ journalctl -u hermod -e
 sudo -u hermod hermod-server config check
 ```
 
-If none of this helps, [report the problem on GitHub](https://github.com/CatsAreCool710/heimdall-server/issues).
+If none of this helps, [report the problem on GitHub](https://github.com/CatsAreCool710/hermod-server/issues).
 See [reporting a problem](#reporting-a-problem) for what to include.
 
 ## The server will not start
@@ -307,7 +307,7 @@ for where the copy is and how to go back to it.
 
 ## Reporting a problem
 
-[Report it on GitHub](https://github.com/CatsAreCool710/heimdall-server/issues),
+[Report it on GitHub](https://github.com/CatsAreCool710/hermod-server/issues),
 with:
 
 - What `hermod-server --version` says.

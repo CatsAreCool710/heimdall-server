@@ -111,7 +111,7 @@ hard feelings.
 
 ## Getting help
 
-[Report problems on GitHub](https://github.com/CatsAreCool710/heimdall-server/issues).
+[Report problems on GitHub](https://github.com/CatsAreCool710/hermod-server/issues).
 See [reporting a problem](docs/troubleshooting.md#reporting-a-problem) for
 what to include.
 

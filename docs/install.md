@@ -26,7 +26,7 @@ yourself as the server's Owner (see [Accounts and staff](accounts.md)).
 The protocol is a git submodule, so clone with it:
 
 ```sh
-git clone --recursive https://github.com/CatsAreCool710/heimdall-server.git hermod-server
+git clone --recursive https://github.com/CatsAreCool710/hermod-server.git
 cd hermod-server
 ```
 
