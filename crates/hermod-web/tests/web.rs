@@ -602,7 +602,18 @@ async fn report_about(site: &Site, id: &str, about: &str, note: &str) -> String 
             forward_note: false,
             forwarded_by: None,
             origin_id: None,
-            at: 1_765_400_100,
+            // Now, as for a report that has just come in. The server
+            // resolves one that has been open too long as it starts and
+            // every minute after, and a fixed time would long have been
+            // too long ago: whether the report was open would depend on
+            // how quickly the test got there.
+            at: i64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+            )
+            .unwrap(),
         })
         .await
         .unwrap();

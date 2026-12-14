@@ -249,9 +249,13 @@ fn member_signed(request: RoomRequest) -> RoomRequest {
     }
 }
 
-const WAIT: Duration = Duration::from_secs(2);
+/// How long a test waits for what the server sends. Long enough for a
+/// busy machine, as on a CI runner or with other tests and builds
+/// running: a wait ends as soon as the message comes, so only a test
+/// that fails waits it out.
+const WAIT: Duration = Duration::from_secs(10);
 
-/// The next account message. Fails the test after two seconds.
+/// The next account message. Fails the test after [`WAIT`].
 async fn recv(ws: &mut Ws) -> ServerMessage {
     loop {
         if let Some(msg) = ws.account.pop_front() {
@@ -2234,9 +2238,18 @@ async fn notes_wait_in_the_inbox_and_reach_every_device() {
 
     // Read notes are deleted.
     send(&mut pc, ClientMessage::InboxAck { id: item.id }).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
     let kim = server.db.find_user("Kim").await.unwrap().unwrap();
-    assert_eq!(server.db.inbox(kim.id).await.unwrap().len(), 1);
+    // Once the server has taken the acknowledgment: on a busy machine,
+    // later than any fixed wait.
+    let mut left = server.db.inbox(kim.id).await.unwrap().len();
+    for _ in 0..250 {
+        if left == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        left = server.db.inbox(kim.id).await.unwrap().len();
+    }
+    assert_eq!(left, 1);
 
     // Nobody to deliver to, or too large.
     send_room(
@@ -3526,7 +3539,8 @@ async fn a_planned_restart_stops_the_server_when_it_comes() {
     )
     .await;
     wait_for(&mut sam, planned).await;
-    // Nothing more until it comes (the helpers wait two seconds at most).
+    // Nothing more until it comes, which is later than a helper waits
+    // for one message ([`WAIT`]): the wait for it starts close to it.
     tokio::time::sleep(Duration::from_secs(9)).await;
     // When it comes, the server stops as for any stop, and says why.
     assert_eq!(

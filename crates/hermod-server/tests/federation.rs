@@ -2707,15 +2707,22 @@ async fn a_hub_that_sends_more_bytes_than_it_may_waits_and_then_loses_the_link()
             })
             .collect(),
     };
-    // Something was just sent, so the batch does not fit: it is not
-    // taken, the hub is told so, and nothing of it is kept.
-    hub_says(&mut hub, &batch(1)).await;
-    assert_eq!(taken_through(&mut hub).await, 0);
-    assert_eq!(all[0].db.hub_items(&room, EDU).await.unwrap(), 0);
-    // A hub that waits, as a hub does, gets it through.
+    // The batch counts as all the link lets through at once, so it fits
+    // only when nothing was sent for a while. A hub that waits, as a hub
+    // does, gets it through: what it sent when the room opened is let
+    // through again in a tenth of a second.
     tokio::time::sleep(Duration::from_secs(2)).await;
     hub_says(&mut hub, &batch(1)).await;
     assert_eq!(taken_through(&mut hub).await, 5);
+    assert_eq!(all[0].db.hub_items(&room, EDU).await.unwrap(), 5);
+    // Straight after it, the next does not fit, as it would not for ten
+    // seconds: it is not taken, the hub is told so, and nothing of it is
+    // kept. (Sent just after the room opened instead, a batch fits
+    // whenever the machine is slow enough to take that tenth of a
+    // second before sending it.)
+    hub_says(&mut hub, &batch(6)).await;
+    assert_eq!(taken_through(&mut hub).await, 5);
+    assert_eq!(all[0].db.hub_items(&room, EDU).await.unwrap(), 5);
     // A room event cannot wait. One that does not fit closes the link.
     // It is as long as a message may be, which the link lets through
     // after four seconds: a short one fits again some hundredths of a

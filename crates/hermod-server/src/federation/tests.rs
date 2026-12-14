@@ -1784,10 +1784,14 @@ async fn a_report_is_written_down_before_it_is_answered() {
     let report = forwarded(&format!("sam@{NET}"));
     let (status, said) = signed_post(&org, &net, "/report", &report).await;
     assert_eq!(status, StatusCode::OK, "{said}");
-    // Answered means written down: waiting in the line, or kept.
+    // Answered means written down: waiting in the line, or kept. The
+    // line is read first: the worker keeps a report before it takes its
+    // job out of the line, so between the two reads it can move from one
+    // to the other and be counted in both, never in neither. That it is
+    // kept once, and the line empties, is checked once it has settled.
     let waiting = net.db.report_jobs(10).await.unwrap().len();
     let kept = net.db.reports(true).await.unwrap().len();
-    assert_eq!(waiting + kept, 1, "answered, and not written down");
+    assert!(waiting + kept >= 1, "answered, and not written down");
     eventually("the report is kept", || async {
         net.db.reports(true).await.unwrap().len() == 1
     })
