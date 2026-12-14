@@ -52,7 +52,7 @@ pub enum ReportCommand {
         save_audio: Option<PathBuf>,
     },
     /// Say what came of a report: acted, no-action or false. Its
-    /// reporter is told that the admins looked at it, and not what
+    /// reporter is told that the Admins looked at it, and not what
     /// they did.
     Resolve {
         /// The report's id, or the start of it.
@@ -60,7 +60,7 @@ pub enum ReportCommand {
         /// acted, no-action or false.
         outcome: String,
     },
-    /// Pass a report on to the admins of the server the person or
+    /// Pass a report on to the Admins of the server the person or
     /// channel it is about is on or, if that is this one, of the server
     /// that hosts the conversation. Only if the reporter allowed it,
     /// and once. The reporter's address and note go with it only if

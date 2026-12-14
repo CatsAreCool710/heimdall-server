@@ -100,8 +100,8 @@ enum Command {
     /// the keys it signs with. Off unless the config file turns it on.
     #[command(subcommand)]
     Federation(federation::FederationCommand),
-    /// Reports people sent the server's admins: read them, say
-    /// what came of one, pass one on to another server's admins,
+    /// Reports people sent the server's Admins: read them, say
+    /// what came of one, pass one on to another server's Admins,
     /// or delete one.
     #[command(subcommand)]
     Report(reports::ReportCommand),
@@ -173,10 +173,10 @@ enum InviteCommand {
 enum SignupsCommand {
     /// Show the setting and the waiting requests.
     List,
-    /// Nobody can sign up; admins create accounts with `user add`, and
+    /// Nobody can sign up; Admins create accounts with `user add`, and
     /// invites still work.
     Close,
-    /// Anyone can ask for an account; an admin approves each one.
+    /// Anyone can ask for an account; an Admin approves each one.
     RequireApproval,
     /// Anyone can sign up and use the account at once.
     Open,
@@ -223,15 +223,15 @@ enum UserCommand {
     /// key, and only the record is kept.
     Add {
         name: String,
-        /// Make it an admin: admins approve sign-ups and manage accounts.
+        /// Make it an Admin: Admins approve sign-ups and manage accounts.
         #[arg(long)]
         admin: bool,
-        /// Make it an owner, and so an admin: owners also restart the
+        /// Make it an Owner, and so an Admin: Owners also restart the
         /// server, set its talk time limit and sign-up mode, and choose its
         /// staff.
         #[arg(long)]
         owner: bool,
-        /// Make it a moderator: moderators handle reports, delete channels
+        /// Make it a Moderator: Moderators handle reports, delete channels
         /// and block someone from one.
         #[arg(long, conflicts_with_all = ["admin", "owner"])]
         moderator: bool,
@@ -252,19 +252,19 @@ enum UserCommand {
     SecondFactorOff { name: String },
     /// Let an account approve sign-ups and manage accounts.
     MakeAdmin { name: String },
-    /// Remove an account's admin role. Not an owner's: remove
+    /// Remove an account's Admin role. Not an Owner's: remove
     /// their ownership first.
     RemoveAdmin { name: String },
-    /// Make an account an owner of the server, and so an admin: owners
+    /// Make an account an Owner of the server, and so an Admin: Owners
     /// can also restart it, set its talk time limit and sign-up mode, and
     /// choose its staff from the app.
     MakeOwner { name: String },
-    /// Remove an account's owner role; it stays an admin.
+    /// Remove an account's Owner role; it stays an Admin.
     RemoveOwner { name: String },
-    /// Make an account one of the server's moderators: they handle
+    /// Make an account one of the server's Moderators: they handle
     /// reports, delete channels and block someone from one.
     MakeModerator { name: String },
-    /// Remove an account's moderator role. An admin or owner keeps
+    /// Remove an account's Moderator role. An Admin or Owner keeps
     /// theirs.
     RemoveModerator { name: String },
     /// Stop an account from logging in, without deleting it.
@@ -273,7 +273,7 @@ enum UserCommand {
     Enable { name: String },
     /// Delete an account, its keys, vault and inbox.
     Delete { name: String },
-    /// Send an account a warning from the server's admins. The person
+    /// Send an account a warning from the server's Admins. The person
     /// is told once: now if they are logged in, at their next login
     /// otherwise. Write the warning yourself: it names no reporter, and
     /// should not quote a report.
@@ -394,7 +394,7 @@ enum LinkCommand {
 enum ChannelCommand {
     /// List channel names, and count invite-only channels, which have none.
     List {
-        /// Show each channel with its room id, its owners, how many
+        /// Show each channel with its room id, its Owners, how many
         /// members it has and whether it is suspended. Invite-only
         /// channels are shown too, by room id.
         #[arg(long)]
@@ -418,7 +418,7 @@ enum ChannelCommand {
     },
     /// Take an invite-only channel off the server's public list. NAME
     /// is the name it is listed under, or its room id. Requests to join
-    /// it that waited are dropped. Its owners can list it again: to
+    /// it that waited are dropped. Its Owners can list it again: to
     /// keep it off the list, suspend the channel.
     Unlist {
         #[arg(allow_hyphen_values = true)]
