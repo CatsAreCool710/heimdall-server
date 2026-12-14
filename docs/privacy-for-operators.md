@@ -33,6 +33,15 @@ intends, not as a guarantee.
   server does not learn whether a channel of that name exists.
 - **Invite-only channels**: that they exist, their staff, rules and bans,
   and who is in them while connected, but not their names.
+- **Changes due to a conversation's encrypted group**: when someone is
+  to be taken out of a conversation's encryption (a kick, a guest whose
+  pass ended, a device that left) or its keys are due to be renewed, the
+  server keeps what is due, with what backs it, such as the kick its
+  staff signed or what the guest signed to join, and when. It asks one
+  connected device in the conversation to make the change, and forgets
+  the due once that device's change comes, or after a week. Which device
+  it asked it keeps in memory only. It never holds the conversation's
+  keys and cannot make the change itself.
 - **Invite-only channels on the public list**: an Owner can put an
   invite-only channel on the server's public list. The server then has
   the name and the short description the Owner wrote, and shows them to

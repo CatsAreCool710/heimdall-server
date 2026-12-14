@@ -23,6 +23,7 @@ pub use hermod_opaque::{MAX_PASSWORD_CHARS, MIN_PASSWORD_CHARS};
 mod accounts;
 mod across;
 mod actions;
+mod dues;
 mod federation;
 mod guests;
 mod listings;

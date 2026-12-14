@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use hermod_proto::RoomEvent;
+use hermod_proto::due::Due;
 use hermod_proto::moderation::Level;
 
 use crate::{AppState, history};
@@ -174,7 +175,7 @@ async fn end_guests_at(
     let mut out = false;
     let mut ended: BTreeMap<String, Vec<String>> = BTreeMap::new();
     // What each of them signed to join, for the members' devices.
-    let mut accepted: BTreeMap<String, Vec<hermod_proto::JoinAccept>> = BTreeMap::new();
+    let mut dues = Vec::new();
     let mut unwatch = Vec::new();
     for guest in over {
         let staff = state
@@ -202,25 +203,25 @@ async fn end_guests_at(
         );
         unwatch.extend(watches.into_iter().map(|w| (guest.room.clone(), w)));
         if let Some(accept) = guest.accept {
-            accepted.entry(guest.room.clone()).or_default().push(accept);
+            dues.push((
+                guest.room.clone(),
+                Due::GuestEnded {
+                    account: guest.address.clone(),
+                    accept: Box::new(accept),
+                },
+            ));
         }
         ended.entry(guest.room).or_default().push(guest.address);
     }
     for (room, who) in ended {
         out |= !who.is_empty();
         let passes = passes(state, &room).await?;
-        let rooms = state.rooms.lock();
-        if !who.is_empty() {
-            rooms.broadcast_all(
-                &room,
-                &RoomEvent::GuestsEnded {
-                    accepted: accepted.remove(&room).unwrap_or_default(),
-                    room: room.clone(),
-                    who,
-                },
-            );
-        }
-        rooms.broadcast_all(&room, &passes);
+        state.rooms.lock().broadcast_all(&room, &passes);
+    }
+    // Each guest's end is due in the encrypted group: a member's device
+    // takes the guest's devices out on what the guest signed.
+    for (room, due) in dues {
+        crate::dues::raise(state, &room, due).await?;
     }
     for (room, watch) in unwatch {
         state.db.unwatch(&room, &watch).await?;

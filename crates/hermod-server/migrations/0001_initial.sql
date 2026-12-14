@@ -596,6 +596,23 @@ CREATE TABLE guest_key_moves (
     told_at  INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 
+-- Changes to rooms' encrypted groups that are due, until a commit that
+-- carries them out is taken: each with its number in the room and the
+-- due as the protocol writes it (JSON). The next number of each room is
+-- kept apart, so a number is never used twice in one room.
+CREATE TABLE room_dues (
+    room    TEXT NOT NULL,
+    id      INTEGER NOT NULL,
+    due     TEXT NOT NULL,
+    made_at INTEGER NOT NULL,
+    PRIMARY KEY (room, id)
+) WITHOUT ROWID;
+
+CREATE TABLE room_due_ids (
+    room TEXT PRIMARY KEY,
+    next INTEGER NOT NULL
+) WITHOUT ROWID;
+
 -- Reports and what the staff did --------------------------------------
 
 -- Reports: what they are about, a category, a note, the items their

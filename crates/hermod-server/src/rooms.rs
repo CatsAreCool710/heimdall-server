@@ -19,6 +19,7 @@ use hermod_proto::{
     verify_remote_room_proof, verify_room_proof,
 };
 
+use hermod_proto::due::{ACTION_SKEW_SECONDS, ActionKind, Due, SignedChannelAction};
 use hermod_proto::federation::{DeliveryItem, LinkFrame, federation_domain};
 use hermod_proto::moderation::{Admin, ChannelState, Level};
 use hermod_proto::moderation::{PacketLength, VoiceQuality};
@@ -180,6 +181,23 @@ struct LiveRoom {
     /// whose accounts sent one: one copy each per epoch. In memory only,
     /// never stored.
     welcome_from: Option<(u64, Vec<i64>)>,
+    /// Who carries the room's dues ([`crate::dues`]).
+    carrying: Carrying,
+}
+
+/// Who is asked to carry a room's dues: one connection at a time.
+#[derive(Default)]
+struct Carrying {
+    /// The room has dues that are not done.
+    waiting: bool,
+    /// The connection asked, and when.
+    carrier: Option<(RoomConnId, Instant)>,
+    /// The dues it was asked to carry.
+    asked: HashSet<u64>,
+    /// Connections asked before, so the next one asked is another.
+    tried: Vec<RoomConnId>,
+    /// The connections that refused each due.
+    refused: HashMap<u64, HashSet<RoomConnId>>,
 }
 
 /// Live state of all room connections.
@@ -1200,6 +1218,145 @@ impl Rooms {
         self.broadcast(room, Some(except), event);
     }
 
+    /// Asks one connection in `room` to carry its `dues` (one at a time),
+    /// unless the one asked last is still there and was asked less than
+    /// [`crate::dues::CARRY`] before `now`: then it is asked only for the
+    /// dues it was not asked for yet. Each due goes to it marked `carry`,
+    /// but those it refused. Nobody carries the dues of their own
+    /// account's end. Says whether anyone was asked.
+    pub fn ask_carrier(&mut self, room: &str, dues: &[(u64, Due)], now: Instant) -> bool {
+        let Some(live) = self.rooms.get_mut(room) else {
+            return false;
+        };
+        let c = &mut live.carrying;
+        c.waiting = !dues.is_empty();
+        if dues.is_empty() {
+            *c = Carrying::default();
+            return false;
+        }
+        c.refused.retain(|id, _| dues.iter().any(|(d, _)| d == id));
+        let current = c.carrier.filter(|(conn, at)| {
+            live.subs.values().any(|s| s == conn)
+                && now.saturating_duration_since(*at) < crate::dues::CARRY
+        });
+        if current.is_none()
+            && let Some((conn, _)) = c.carrier.take()
+        {
+            c.tried.push(conn);
+            c.asked.clear();
+        }
+        let askable = |conn: &RoomConnId| -> Vec<&(u64, Due)> {
+            let account = self
+                .conns
+                .get(conn)
+                .map(|c| hermod_proto::account_key(&c.account));
+            dues.iter()
+                .filter(|(id, _)| !c.refused.get(id).is_some_and(|r| r.contains(conn)))
+                .filter(|(_, due)| crate::dues::subject(due).is_none_or(|s| Some(s) != account))
+                .collect()
+        };
+        let mut pick = match current {
+            // The one carrying is asked for what is new.
+            Some((conn, _)) => live.subs.values().find(|s| **s == conn),
+            // The one longest in the room that is not talking, so that
+            // a commit does not land in someone's voice message.
+            None => {
+                let talking = live.talker.as_ref().map(|(conn, _, _)| *conn);
+                let fresh =
+                    |conn: &&RoomConnId| !c.tried.contains(conn) && !askable(conn).is_empty();
+                live.subs
+                    .values()
+                    .filter(|conn| Some(**conn) != talking)
+                    .find(fresh)
+                    .or_else(|| live.subs.values().find(fresh))
+            }
+        };
+        if pick.is_none() {
+            // Everyone was asked: round again.
+            let last = c.tried.last().copied();
+            c.tried.clear();
+            pick = live
+                .subs
+                .values()
+                .filter(|conn| Some(**conn) != last || live.subs.len() == 1)
+                .find(|conn| !askable(conn).is_empty());
+        }
+        let Some(&conn) = pick else {
+            return false;
+        };
+        let asked: Vec<RoomEvent> = askable(&conn)
+            .into_iter()
+            .filter(|(id, _)| !c.asked.contains(id))
+            .map(|(id, due)| RoomEvent::Due {
+                room: room.to_string(),
+                id: *id,
+                carry: true,
+                due: due.clone(),
+            })
+            .collect();
+        if asked.is_empty() {
+            return false;
+        }
+        let c = &mut live.carrying;
+        c.asked.extend(asked.iter().filter_map(|e| match e {
+            RoomEvent::Due { id, .. } => Some(*id),
+            _ => None,
+        }));
+        if current.is_none() {
+            c.carrier = Some((conn, now));
+        }
+        for event in asked {
+            self.send(conn, &event);
+        }
+        true
+    }
+
+    /// `conn` will not carry the due `id` of `room`: another connection is
+    /// asked next. Says whether every connection in the room refused it.
+    pub fn due_refused(&mut self, room: &str, id: u64, conn: RoomConnId) -> bool {
+        let Some(live) = self.rooms.get_mut(room) else {
+            return false;
+        };
+        let c = &mut live.carrying;
+        c.refused.entry(id).or_default().insert(conn);
+        if c.carrier.is_some_and(|(carrier, _)| carrier == conn) {
+            c.carrier = None;
+            c.asked.clear();
+            c.tried.push(conn);
+        }
+        let refused = &c.refused[&id];
+        live.subs.values().all(|s| refused.contains(s))
+    }
+
+    /// `conn` carried out dues of `room`: whoever is asked next for the
+    /// rest, if any, starts afresh.
+    pub fn carried(&mut self, room: &str, conn: RoomConnId) {
+        if let Some(live) = self.rooms.get_mut(room)
+            && live.carrying.carrier.is_some_and(|(c, _)| c == conn)
+        {
+            live.carrying.carrier = None;
+            live.carrying.asked.clear();
+            live.carrying.tried.clear();
+        }
+    }
+
+    /// The rooms with dues that are not done and nobody asked to carry
+    /// them at `now`: the one asked left, or took too long.
+    pub fn waiting_for_carrier(&self, now: Instant) -> Vec<String> {
+        self.rooms
+            .iter()
+            .filter(|(_, live)| {
+                let c = &live.carrying;
+                c.waiting
+                    && c.carrier.is_none_or(|(conn, at)| {
+                        !live.subs.values().any(|s| *s == conn)
+                            || now.saturating_duration_since(at) >= crate::dues::CARRY
+                    })
+            })
+            .map(|(room, _)| room.clone())
+            .collect()
+    }
+
     /// Puts every connection of the account at address `account` out
     /// of `room`, and tells each. Returns the push watches those
     /// connections listened with, to be deleted: a kicked account is
@@ -1774,6 +1931,7 @@ fn not_for_remote(request: &RoomRequest) -> Option<&'static str> {
         | R::Fetch { .. }
         | R::Create { .. }
         | R::Commit { .. }
+        | R::DueRefused { .. }
         | R::Post { .. }
         | R::Message { .. }
         | R::SetRetention { .. }
@@ -1931,6 +2089,7 @@ async fn handle_inner(
                 device_list: None,
                 profile: None,
                 bot: false,
+                closed: None,
                 problem,
             };
             if let Some(domain) = domain {
@@ -1955,6 +2114,7 @@ async fn handle_inner(
                             device_list: entry.device_list,
                             profile: entry.profile,
                             bot: entry.bot,
+                            closed: None,
                             problem: None,
                         },
                         Err(problem) => unknown(address, Some(problem)),
@@ -1971,6 +2131,7 @@ async fn handle_inner(
                     device_list: entry.device_list,
                     profile: entry.profile,
                     bot: entry.bot,
+                    closed: None,
                     problem: None,
                 },
                 None => unknown(name.trim().to_string(), None),
@@ -3161,6 +3322,9 @@ async fn handle_inner(
                 ticket,
                 accept,
             });
+            // Changes to the group that wait are carried out, by this
+            // device if it is asked.
+            crate::dues::opened(state, &room).await?;
             if is_channel {
                 // Every copy kept: the device takes the one the rules pin.
                 for (epoch, data) in db.welcomes(&room).await? {
@@ -3419,11 +3583,7 @@ async fn handle_inner(
             let count = db.revoke_tickets(&room).await?;
             send(RoomEvent::TicketsRevoked { room, count });
         }
-        RoomRequest::KeepGuest {
-            room,
-            who,
-            signature,
-        } => {
+        RoomRequest::KeepGuest { room, action } => {
             let err = |message: &str| RoomEvent::Error {
                 room: Some(room.clone()),
                 request: Some("keep_guest".into()),
@@ -3432,14 +3592,12 @@ async fn handle_inner(
             if ticket_rules(state, conn, &room).await?.is_none() {
                 return Ok(send(err(TICKETS_NOT_HERE)));
             }
-            let (name, domain) = hermod_proto::split_address(&who);
-            let who = hermod_proto::address_key(name, domain.unwrap_or(&state.config.domain));
-            let action = hermod_proto::guest_keep_action(&who);
-            if signer_level(state, by, &room, &action, &signature) < Some(Level::Admin) {
+            if action_level(state, &room, &action, ActionKind::KeepGuest) < Some(Level::Admin) {
                 return Ok(send(err(
                     "Only the channel's Admins and Owners can make a guest a member.",
                 )));
             }
+            let who = action.action.account.clone();
             let domain = &state.config.domain;
             let guest = db
                 .guests(Some(&room), None, domain)
@@ -3456,11 +3614,7 @@ async fn handle_inner(
             let passes = crate::guests::passes(state, &room).await?;
             state.rooms.lock().broadcast_all(&room, &passes);
         }
-        RoomRequest::ClearListener {
-            room,
-            who,
-            signature,
-        } => {
+        RoomRequest::ClearListener { room, action } => {
             let err = |message: &str| RoomEvent::Error {
                 room: Some(room.clone()),
                 request: Some("clear_listener".into()),
@@ -3469,14 +3623,12 @@ async fn handle_inner(
             if ticket_rules(state, conn, &room).await?.is_none() {
                 return Ok(send(err(TICKETS_NOT_HERE)));
             }
-            let (name, domain) = hermod_proto::split_address(&who);
-            let who = hermod_proto::address_key(name, domain.unwrap_or(&state.config.domain));
-            let action = hermod_proto::listener_clear_action(&who);
-            if signer_level(state, by, &room, &action, &signature) < Some(Level::Admin) {
+            if action_level(state, &room, &action, ActionKind::ClearListener) < Some(Level::Admin) {
                 return Ok(send(err(
                     "Only the channel's Admins and Owners can make a Listener a member.",
                 )));
             }
+            let who = action.action.account.clone();
             for (user_id, address, _) in db.ticket_listeners(&room, &state.config.domain).await? {
                 if hermod_proto::same_address(&address, &who) {
                     db.set_listener(&room, user_id, false).await?;
@@ -3488,9 +3640,16 @@ async fn handle_inner(
             state.rooms.lock().broadcast_all(&room, &passes);
         }
         RoomRequest::Leave { room } => state.rooms.lock().leave(conn, &room),
-        RoomRequest::LeaveChannel { room } => {
+        RoomRequest::LeaveChannel { room, leave } => {
             if !valid_room(&room) {
                 return Ok(());
+            }
+            // What the device signed to leave the group goes to those
+            // still in it, whose devices take its place out.
+            if let Some(leave) = leave.filter(|l| l.room == room)
+                && open(&room)
+            {
+                crate::dues::raise(state, &room, Due::Left { leave }).await?;
             }
             // Held as an open of the room holds it: the place is given
             // up before anyone else is counted for it.
@@ -3633,6 +3792,7 @@ async fn handle_inner(
             epoch,
             commit,
             group_info,
+            dues,
         } => {
             if !open(&room) {
                 reject(state, conn, room, "Open the conversation first.");
@@ -3667,16 +3827,21 @@ async fn handle_inner(
                 .await?
             {
                 Some(new_epoch) => {
-                    let rooms = state.rooms.lock();
-                    // The sender hears first, so its next commit cannot overtake.
-                    rooms.send(
-                        conn,
-                        &RoomEvent::Accepted {
-                            room: room.clone(),
-                            epoch: new_epoch,
-                        },
-                    );
-                    rooms.committed(conn, &room, epoch, commit, accept);
+                    {
+                        let rooms = state.rooms.lock();
+                        // The sender hears first, so its next commit cannot overtake.
+                        rooms.send(
+                            conn,
+                            &RoomEvent::Accepted {
+                                room: room.clone(),
+                                epoch: new_epoch,
+                            },
+                        );
+                        rooms.committed(conn, &room, epoch, commit, accept);
+                    }
+                    if !dues.is_empty() {
+                        crate::dues::carried(state, conn, &room, &dues).await?;
+                    }
                 }
                 None => reject(
                     state,
@@ -3749,11 +3914,12 @@ async fn handle_inner(
             }
         }
         RoomRequest::TalkEnd => state.rooms.lock().talk_end(conn, None),
-        RoomRequest::Kick {
-            room,
-            account,
-            signature,
-        } => {
+        RoomRequest::DueRefused { room, id, reason } => {
+            if open(&room) {
+                crate::dues::refused(state, conn, &room, id, reason).await?;
+            }
+        }
+        RoomRequest::Kick { room, action } => {
             if !open(&room) {
                 send(RoomEvent::Error {
                     room: None,
@@ -3762,10 +3928,9 @@ async fn handle_inner(
                 });
                 return Ok(());
             }
-            // Signed over the address as addresses are compared, so
-            // that one account is one thing to sign for.
-            let action = format!("kick {}", hermod_proto::account_key(&account));
-            let Some(level) = signer_level(state, by, &room, &action, &signature) else {
+            // Signed for this room by one of its staff, as they are
+            // now, for the members' devices to check too.
+            let Some(level) = action_level(state, &room, &action, ActionKind::Kick) else {
                 send(RoomEvent::Error {
                     room: None,
                     request: None,
@@ -3773,6 +3938,7 @@ async fn handle_inner(
                 });
                 return Ok(());
             };
+            let account = action.action.account.clone();
             // Held as an open of the room holds it: the place is taken
             // away before anyone else is counted for it, and not while
             // the account is being let in.
@@ -3817,6 +3983,16 @@ async fn handle_inner(
                 // out has nobody to follow it for.
                 drop_emptied(state, &room).await?;
             }
+            // The members' devices take the account's devices out of
+            // the encrypted group.
+            crate::dues::raise(
+                state,
+                &room,
+                Due::Kicked {
+                    action: Box::new(action),
+                },
+            )
+            .await?;
         }
         RoomRequest::SetPolicy { room, policy } => {
             if !open(&room) {
@@ -3938,6 +4114,9 @@ async fn handle_inner(
             }
             let ruled = current.clone();
             channel_changed(state, &room, current);
+            // Due before any later due is acted on: each device fetches
+            // the rules and staff list that hold now.
+            crate::dues::raise(state, &room, Due::Rules).await?;
             crate::guests::settle_listeners(state, &room, &rules).await?;
             // Whoever the rules now keep out is no member, and holds
             // none of the channel's places.
@@ -4039,6 +4218,9 @@ async fn handle_inner(
             }
             let ruled = current.clone();
             channel_changed(state, &room, current);
+            // Due before any later due is acted on: each device fetches
+            // the rules and staff list that hold now.
+            crate::dues::raise(state, &room, Due::Rules).await?;
             crate::guests::settle_listeners(state, &room, &rules).await?;
             // Whoever the rules now keep out is no member, and holds
             // none of the channel's places.
@@ -5139,6 +5321,33 @@ fn join_signed(
 /// The level of the one of the channel's staff whose identity key made
 /// `signature`, for `action` on this connection; None if it is nobody's
 /// on its staff.
+/// The level on `room`'s staff of whoever signed `action`, if it is an
+/// action of `kind` for this room, signed lately, with a key on the
+/// staff's newest list. An action is portable: it counts from whichever
+/// connection brings it, so that a follower can pass it on and members
+/// can check it, and it is bound to its room, its group's epoch and its
+/// time instead of a connection.
+fn action_level(
+    state: &AppState,
+    room: &str,
+    action: &SignedChannelAction,
+    kind: ActionKind,
+) -> Option<Level> {
+    let signed = action.open(room)?;
+    let now = u64::try_from(history::now()).unwrap_or(0);
+    if signed.kind != kind || signed.at.abs_diff(now) > ACTION_SKEW_SECONDS {
+        return None;
+    }
+    state
+        .rooms
+        .lock()
+        .admins(room)
+        .iter()
+        .filter(|a| a.key == action.by)
+        .map(|a| a.level)
+        .max()
+}
+
 fn signer_level(
     state: &AppState,
     by: Signer<'_>,

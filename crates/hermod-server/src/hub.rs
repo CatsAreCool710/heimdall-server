@@ -212,6 +212,12 @@ impl OutTx {
 }
 
 impl OutRx {
+    /// The next message queued, if there is one, without waiting.
+    #[cfg(test)]
+    pub(crate) fn try_next(&mut self) -> Option<Outbound> {
+        self.rx.try_recv().ok()
+    }
+
     /// The next message to write, or None once the connection should
     /// close: every sender is gone, or the queue ran over its budget.
     pub async fn recv(&mut self) -> Option<Outbound> {

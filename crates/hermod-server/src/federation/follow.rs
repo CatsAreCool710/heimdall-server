@@ -310,11 +310,12 @@ fn room_of(request: &RoomRequest) -> Option<&str> {
     Some(match request {
         R::Open { room, .. }
         | R::Leave { room }
-        | R::LeaveChannel { room }
+        | R::LeaveChannel { room, .. }
         | R::Close { room }
         | R::Fetch { room, .. }
         | R::Create { room, .. }
         | R::Commit { room, .. }
+        | R::DueRefused { room, .. }
         | R::Post { room, .. }
         | R::TalkStart { room, .. }
         | R::SetPolicy { room, .. }
@@ -372,7 +373,7 @@ fn event_room(event: &RoomEvent) -> Result<Option<&str>, ()> {
         | E::Tickets { room, .. }
         | E::TicketsRevoked { room, .. }
         | E::Passes { room, .. }
-        | E::GuestsEnded { room, .. }
+        | E::Due { room, .. }
         | E::GuestEnded { room }
         | E::KeyMoveDue { room }
         | E::ListenOnly { room }
@@ -851,8 +852,11 @@ async fn for_hub(
         }
         // The account leaves the channel for good: its server there
         // forgets the membership. Here the room closes as for `leave`.
-        RoomRequest::LeaveChannel { room } => {
-            pass(RoomRequest::LeaveChannel { room: room.clone() });
+        RoomRequest::LeaveChannel { room, leave } => {
+            pass(RoomRequest::LeaveChannel {
+                room: room.clone(),
+                leave,
+            });
             federation.follow.state.lock().drop_open(conn, &room, hub);
         }
         RoomRequest::TalkStart {

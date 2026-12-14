@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use hermod_e2ee::{AccountSecret, Link, RoomKey};
+use hermod_proto::due::{ActionKind, Due, SignedChannelAction};
 use hermod_proto::{
     AdminRequest, AudioDown, AudioUp, ClientMessage, PROTOCOL_VERSION, PushEvent, RoomCommit,
     RoomEvent, RoomRequest, ServerMessage, ServerRole, SettingsChange, SignupMode,
@@ -22,6 +23,10 @@ struct Ws {
     inner: WebSocketStream<MaybeTlsStream<TcpStream>>,
     account: VecDeque<ServerMessage>,
     room: VecDeque<RoomEvent>,
+    /// The changes to rooms' groups it was told are due, apart from the
+    /// other room events: they come whenever a room's rules or members
+    /// change, and only the tests of dues read them.
+    dues: VecDeque<RoomEvent>,
     audio: VecDeque<Vec<u8>>,
     /// The challenge from `Ready`, sent right after login.
     challenge: Option<Vec<u8>>,
@@ -34,6 +39,7 @@ impl Ws {
             inner,
             account: VecDeque::new(),
             room: VecDeque::new(),
+            dues: VecDeque::new(),
             audio: VecDeque::new(),
             challenge: None,
         }
@@ -51,6 +57,9 @@ impl Ws {
                     ServerMessage::Room {
                         event: RoomEvent::Ready { challenge },
                     } => self.challenge = Some(challenge),
+                    ServerMessage::Room {
+                        event: event @ RoomEvent::Due { .. },
+                    } => self.dues.push_back(event),
                     ServerMessage::Room { event } => self.room.push_back(event),
                     other => self.account.push_back(other),
                 },
@@ -105,6 +114,23 @@ impl ChannelAdmin {
 
     fn sign_action(&self, challenge: &[u8], room: &str, action: &str) -> Vec<u8> {
         self.0.sign_admin_action(challenge, room, action)
+    }
+
+    /// Signs an action of `kind` on `who` in `room`, now.
+    fn act(&self, room: &str, who: &str, kind: ActionKind) -> SignedChannelAction {
+        self.act_at(room, who, kind, hermod_server::history::now() as u64)
+    }
+
+    /// Signs an action of `kind` on `who` in `room`, at `at`. These
+    /// servers keep no encrypted group: any group id does.
+    fn act_at(&self, room: &str, who: &str, kind: ActionKind, at: u64) -> SignedChannelAction {
+        self.0
+            .sign_channel_action(room, (b"the group", 0), who, kind, at)
+    }
+
+    /// Signs a kick of `who` from `room`, now.
+    fn kick(&self, room: &str, who: &str) -> SignedChannelAction {
+        self.act(room, who, ActionKind::Kick)
     }
 
     fn sign_move(&self, from: &str, to: &str, version: u64) -> Vec<u8> {
@@ -650,6 +676,7 @@ async fn login_from(server: &Server, addr: &str, name: &str, password: &str) -> 
         inner,
         account: VecDeque::new(),
         room: VecDeque::new(),
+        dues: VecDeque::new(),
         audio: VecDeque::new(),
         challenge: None,
     };
@@ -2408,6 +2435,7 @@ async fn room_groups_are_kept_in_order() {
         epoch,
         commit: data.to_vec(),
         group_info: [b"info after ".as_slice(), data].concat(),
+        dues: Vec::new(),
     };
     send_room(&mut sam.ws, commit(0, b"sam joins")).await;
     assert_eq!(
@@ -2501,6 +2529,7 @@ async fn commits_are_rate_limited_per_account() {
                 epoch,
                 commit: b"c".to_vec(),
                 group_info: b"info".to_vec(),
+                dues: Vec::new(),
             },
         )
         .await;
@@ -3771,8 +3800,7 @@ async fn only_the_channel_admins_moderate() {
         &mut sam.ws,
         RoomRequest::Kick {
             room: room.clone(),
-            account: "sam@example.org".into(),
-            signature: eve.sign_action(&sam.challenge, &room, "kick sam@example.org"),
+            action: eve.kick(&room, "sam@example.org"),
         },
     )
     .await;
@@ -3797,13 +3825,18 @@ async fn only_the_channel_admins_moderate() {
         recv_room(&mut sam.ws).await,
         RoomEvent::Error { .. }
     ));
-    // Signed for Kim's connection, it does not work on Sam's.
+    // Signed an hour ago, it does not work: a kick is acted on as it
+    // is signed.
     send_room(
         &mut sam.ws,
         RoomRequest::Kick {
             room: room.clone(),
-            account: "sam@example.org".into(),
-            signature: admin.sign_action(&kim.challenge, &room, "kick sam@example.org"),
+            action: admin.act_at(
+                &room,
+                "sam@example.org",
+                ActionKind::Kick,
+                hermod_server::history::now() as u64 - 3600,
+            ),
         },
     )
     .await;
@@ -3858,8 +3891,7 @@ async fn only_the_channel_admins_moderate() {
         &mut kim.ws,
         RoomRequest::Kick {
             room: room.clone(),
-            account: "sam@example.org".into(),
-            signature: admin.sign_action(&kim.challenge, &room, "kick sam@example.org"),
+            action: admin.kick(&room, "sam@example.org"),
         },
     )
     .await;
@@ -5416,6 +5448,7 @@ async fn channel_welcome_messages_are_kept_sealed() {
             epoch: 0,
             commit: vec![1],
             group_info: vec![2],
+            dues: Vec::new(),
         },
     )
     .await;
@@ -5569,6 +5602,7 @@ async fn channels_move_to_a_new_key() {
             epoch: 0,
             commit: vec![1],
             group_info: vec![2],
+            dues: Vec::new(),
         },
     )
     .await;
@@ -5772,6 +5806,7 @@ async fn channels_move_to_a_new_key() {
             epoch: 1,
             commit: vec![1],
             group_info: vec![2],
+            dues: Vec::new(),
         },
     )
     .await;
@@ -7001,23 +7036,14 @@ async fn nobody_on_a_channels_staff_acts_on_someone_above_them() {
     bo.open(&channel).await;
 
     // The moderator cannot put the owner out, but puts out a member.
-    let kick = |by: &ChannelAdmin, challenge: &[u8], who: &str| RoomRequest::Kick {
+    let kick = |by: &ChannelAdmin, who: &str| RoomRequest::Kick {
         room: room.clone(),
-        account: who.into(),
-        signature: by.sign_action(challenge, &room, &format!("kick {who}")),
+        action: by.kick(&room, who),
     };
-    send_room(
-        &mut sam.ws,
-        kick(&sam_key, &sam.challenge, "kim@example.org"),
-    )
-    .await;
+    send_room(&mut sam.ws, kick(&sam_key, "kim@example.org")).await;
     room_error(&mut sam.ws, "higher role").await;
     // The address is taken as addresses are compared.
-    send_room(
-        &mut sam.ws,
-        kick(&sam_key, &sam.challenge, "bo@example.org"),
-    )
-    .await;
+    send_room(&mut sam.ws, kick(&sam_key, "bo@example.org")).await;
     assert_eq!(
         next_room_news(&mut bo.ws).await,
         RoomEvent::Kicked { room: room.clone() }
@@ -7244,7 +7270,14 @@ async fn a_full_channel_takes_no_new_members_not_even_staff() {
         }
         panic!("the channel never had {most} members");
     }
-    send_room(&mut sam.ws, RoomRequest::LeaveChannel { room: club.id() }).await;
+    send_room(
+        &mut sam.ws,
+        RoomRequest::LeaveChannel {
+            room: club.id(),
+            leave: None,
+        },
+    )
+    .await;
     members(&server, &club, 1).await;
     ana.open(&club).await;
     send_room(&mut ana.ws, RoomRequest::Leave { room: club.id() }).await;
@@ -7273,7 +7306,14 @@ async fn a_full_channel_takes_no_new_members_not_even_staff() {
     members(&server, &club, 3).await;
     // She leaves for good, without having the channel open, and is
     // one too many when she comes again.
-    send_room(&mut ana.ws, RoomRequest::LeaveChannel { room: club.id() }).await;
+    send_room(
+        &mut ana.ws,
+        RoomRequest::LeaveChannel {
+            room: club.id(),
+            leave: None,
+        },
+    )
+    .await;
     members(&server, &club, 2).await;
     full(&mut ana, &club, 2).await;
 
@@ -8542,31 +8582,22 @@ async fn a_channels_staff_act_only_on_those_below_them() {
     sam.open(&channel).await;
     ana.open(&channel).await;
     bo.open(&channel).await;
-    let kick = |by: &ChannelAdmin, challenge: &[u8], who: &str| RoomRequest::Kick {
+    // Signed for the account, however its address is written.
+    let kick = |by: &ChannelAdmin, who: &str| RoomRequest::Kick {
         room: room.clone(),
-        account: who.into(),
-        // Signed for the account, however its address is written.
-        signature: by.sign_action(
-            challenge,
-            &room,
-            &format!("kick {}", hermod_proto::account_key(who)),
-        ),
+        action: by.kick(&room, who),
     };
     let refused = "You cannot kick someone with the same or a higher role in this channel.";
 
     // An admin does not put out another admin, or an owner.
     for who in ["ana@example.org", "kim@example.org"] {
-        send_room(&mut sam.ws, kick(sam_key, &sam.challenge, who)).await;
+        send_room(&mut sam.ws, kick(sam_key, who)).await;
         room_error(&mut sam.ws, refused).await;
     }
     // Nor an owner another owner, or a moderator an admin.
-    send_room(
-        &mut kim.ws,
-        kick(kim_key, &kim.challenge, "rae@example.org"),
-    )
-    .await;
+    send_room(&mut kim.ws, kick(kim_key, "rae@example.org")).await;
     room_error(&mut kim.ws, refused).await;
-    send_room(&mut bo.ws, kick(bo_key, &bo.challenge, "sam@example.org")).await;
+    send_room(&mut bo.ws, kick(bo_key, "sam@example.org")).await;
     room_error(&mut bo.ws, refused).await;
     // Nobody was put out by any of it.
     for ws in [&mut kim.ws, &mut root.ws, &mut sam.ws, &mut ana.ws] {
@@ -8574,11 +8605,7 @@ async fn a_channels_staff_act_only_on_those_below_them() {
     }
     // Nor does anyone put out their own account, which is of their
     // own level: a kick names an account, every device of it.
-    send_room(
-        &mut sam.ws,
-        kick(sam_key, &sam.challenge, "sam@example.org"),
-    )
-    .await;
+    send_room(&mut sam.ws, kick(sam_key, "sam@example.org")).await;
     room_error(&mut sam.ws, refused).await;
     // A kick puts out every device of the account.
     let (mut second, _) = login_as(&server.url, "Bo", "bo-second").await;
@@ -8592,18 +8619,14 @@ async fn a_channels_staff_act_only_on_those_below_them() {
     second.open(&channel).await;
     // Those below: the admin puts out the moderator, the owner the
     // admin.
-    send_room(&mut sam.ws, kick(sam_key, &sam.challenge, "Bo@Example.Org")).await;
+    send_room(&mut sam.ws, kick(sam_key, "Bo@Example.Org")).await;
     for ws in [&mut bo.ws, &mut second.ws] {
         assert_eq!(
             next_room_news(ws).await,
             RoomEvent::Kicked { room: room.clone() }
         );
     }
-    send_room(
-        &mut kim.ws,
-        kick(kim_key, &kim.challenge, "ana@example.org"),
-    )
-    .await;
+    send_room(&mut kim.ws, kick(kim_key, "ana@example.org")).await;
     assert_eq!(
         next_room_news(&mut ana.ws).await,
         RoomEvent::Kicked { room: room.clone() }
@@ -9974,6 +9997,7 @@ async fn a_join_with_a_ticket_carries_what_the_members_devices_check() {
         epoch,
         commit: data.to_vec(),
         group_info: b"group info".to_vec(),
+        dues: Vec::new(),
     };
     let committed = |e: &RoomEvent| matches!(e, RoomEvent::Committed { .. });
     send_room(&mut sam.ws, commit(0, b"sam joins")).await;
@@ -10032,7 +10056,10 @@ async fn a_join_with_a_ticket_carries_what_the_members_devices_check() {
     created(answer(&mut sam).await);
     send_room(
         &mut sam.ws,
-        RoomRequest::LeaveChannel { room: room.clone() },
+        RoomRequest::LeaveChannel {
+            room: room.clone(),
+            leave: None,
+        },
     )
     .await;
     let refused_as = |why| RoomEvent::TicketRefused {
@@ -10142,11 +10169,9 @@ async fn a_kick_from_an_invite_only_channel_ends_the_membership() {
         );
         (ticket, request)
     };
-    let challenge = kim.challenge.clone();
     let kick = |who: &str| RoomRequest::Kick {
         room: room.clone(),
-        account: who.into(),
-        signature: admin.sign_action(&challenge, &room, &format!("kick {}", who.to_lowercase())),
+        action: admin.kick(&room, who),
     };
 
     // A link for many. Sam and Ana join with it, and each is handed
@@ -11564,7 +11589,6 @@ async fn an_admin_moves_a_channel_to_a_new_key_after_a_guest_pass() {
     // Kim, the only owner, leaves before the pass ends.
     send_room(&mut kim.ws, RoomRequest::Leave { room: room.clone() }).await;
     wait_room_long(&mut sam.ws, |e| matches!(e, RoomEvent::GuestEnded { .. })).await;
-    wait_room_long(&mut ana.ws, |e| matches!(e, RoomEvent::GuestsEnded { .. })).await;
 
     // Ana is told that a move is due. Bo, a moderator, is not.
     assert_eq!(
@@ -12099,27 +12123,16 @@ async fn a_guest_is_put_out_when_the_pass_ends() {
     assert_eq!(server.db.tickets(&room, None).await.unwrap().len(), 1);
 
     // Only the channel's admins and owners make a guest a member: not
-    // the guest, not with a signature for someone else, and nobody who
-    // is no guest.
-    let keep = |who: &str, signature: Vec<u8>| RoomRequest::KeepGuest {
+    // the guest, not with an action of another kind, and nobody who is
+    // no guest.
+    let keep = |action: SignedChannelAction| RoomRequest::KeepGuest {
         room: room.clone(),
-        who: who.into(),
-        signature,
-    };
-    let signed = |challenge: &[u8], who: &str| {
-        admin.sign_action(challenge, &room, &hermod_proto::guest_keep_action(who))
+        action,
     };
     let other = ChannelAdmin::generate();
     send_room(
         &mut ana.ws,
-        keep(
-            "ana@example.org",
-            other.sign_action(
-                &ana.challenge,
-                &room,
-                &hermod_proto::guest_keep_action("ana@example.org"),
-            ),
-        ),
+        keep(other.act(&room, "ana@example.org", ActionKind::KeepGuest)),
     )
     .await;
     refused(
@@ -12129,11 +12142,7 @@ async fn a_guest_is_put_out_when_the_pass_ends() {
         "Only the channel's Admins",
     )
     .await;
-    send_room(
-        &mut kim.ws,
-        keep("ana@example.org", signed(&kim.challenge, "sam@example.org")),
-    )
-    .await;
+    send_room(&mut kim.ws, keep(admin.kick(&room, "ana@example.org"))).await;
     refused(
         &mut kim.ws,
         &room,
@@ -12143,14 +12152,14 @@ async fn a_guest_is_put_out_when_the_pass_ends() {
     .await;
     send_room(
         &mut kim.ws,
-        keep("kim@example.org", signed(&kim.challenge, "kim@example.org")),
+        keep(admin.act(&room, "kim@example.org", ActionKind::KeepGuest)),
     )
     .await;
     refused(&mut kim.ws, &room, "keep_guest", "not a guest").await;
-    // Kim keeps Ana, typed as people type a name.
+    // Kim keeps Ana, her address written as people write it.
     send_room(
         &mut kim.ws,
-        keep("Ana", signed(&kim.challenge, "ana@example.org")),
+        keep(admin.act(&room, "Ana@Example.Org", ActionKind::KeepGuest)),
     )
     .await;
     for person in [&mut kim, &mut sam, &mut ana] {
@@ -12160,8 +12169,9 @@ async fn a_guest_is_put_out_when_the_pass_ends() {
         assert_eq!(guests[0].address, "sam@example.org");
     }
 
-    // Sam's pass ends: Sam is told and put out, and the room is told
-    // who left. Kim, an owner, is told the key is due a move.
+    // Sam's pass ends: Sam is told and put out. Kim's device, longest
+    // in the room, is asked to take Sam's devices out of the group, on
+    // what Sam signed. Kim, an owner, is told the key is due a move.
     let ended = wait_room_long(&mut sam.ws, |e| matches!(e, RoomEvent::GuestEnded { .. })).await;
     assert_eq!(ended, RoomEvent::GuestEnded { room: room.clone() });
     let after = hermod_server::history::now();
@@ -12169,20 +12179,25 @@ async fn a_guest_is_put_out_when_the_pass_ends() {
         (before + 4..=before + 9).contains(&after),
         "{before} {after}"
     );
+    let due = loop {
+        if let Some(due) = kim.ws.dues.pop_front() {
+            break due;
+        }
+        assert!(kim.ws.pull(Duration::from_secs(15)).await, "no due came");
+    };
+    let RoomEvent::Due {
+        carry: true,
+        due: Due::GuestEnded { account, accept },
+        ..
+    } = due
+    else {
+        panic!("{due:?}");
+    };
+    assert_eq!(account, "sam@example.org");
+    assert_eq!(*accept, sam_signed);
     for person in [&mut kim, &mut ana] {
-        let left = wait_room_long(&mut person.ws, |e| {
-            matches!(e, RoomEvent::GuestsEnded { .. })
-        })
-        .await;
-        assert_eq!(
-            left,
-            RoomEvent::GuestsEnded {
-                room: room.clone(),
-                who: vec!["sam@example.org".into()],
-                accepted: vec![sam_signed.clone()],
-            }
-        );
-        assert!(guests_of(answer(person).await).is_empty());
+        let passes = wait_room(&mut person.ws, |e| matches!(e, RoomEvent::Passes { .. })).await;
+        assert!(guests_of(passes).is_empty());
     }
     let due = wait_room_long(&mut kim.ws, |e| matches!(e, RoomEvent::KeyMoveDue { .. })).await;
     assert_eq!(due, RoomEvent::KeyMoveDue { room: room.clone() });
@@ -12551,20 +12566,11 @@ async fn a_listener_is_refused_the_floor_and_messages() {
     );
     send_room(&mut bo.ws, talk()).await;
     assert_eq!(answer(&mut bo).await, listen_only(&room));
-    let clear = |who: &str, signature: Vec<u8>| RoomRequest::ClearListener {
+    let clear = |by: &ChannelAdmin, who: &str| RoomRequest::ClearListener {
         room: room.clone(),
-        who: who.into(),
-        signature,
+        action: by.act(&room, who, ActionKind::ClearListener),
     };
-    let action = hermod_proto::listener_clear_action("bo@example.org");
-    send_room(
-        &mut bo.ws,
-        clear(
-            "bo@example.org",
-            forger.sign_action(&bo.challenge, &room, &action),
-        ),
-    )
-    .await;
+    send_room(&mut bo.ws, clear(&forger, "bo@example.org")).await;
     refused(
         &mut bo.ws,
         &room,
@@ -12572,27 +12578,20 @@ async fn a_listener_is_refused_the_floor_and_messages() {
         "Only the channel's Admins",
     )
     .await;
-    send_room(
-        &mut kim.ws,
-        clear(
-            "bo@example.org",
-            admin.sign_action(
-                &kim.challenge,
-                &room,
-                &hermod_proto::listener_clear_action("sam@example.org"),
-            ),
-        ),
-    )
-    .await;
-    wait_room(&mut kim.ws, |e| matches!(e, RoomEvent::Error { .. })).await;
+    // One for someone who joined with no such ticket changes nothing.
+    send_room(&mut kim.ws, clear(&admin, "sam@example.org")).await;
+    assert_eq!(
+        listeners_of(wait_room(&mut kim.ws, passes).await),
+        ["bo@example.org"]
+    );
     send_room(&mut bo.ws, talk()).await;
     assert_eq!(answer(&mut bo).await, listen_only(&room));
-    send_room(
-        &mut kim.ws,
-        clear("Bo", admin.sign_action(&kim.challenge, &room, &action)),
+    send_room(&mut kim.ws, clear(&admin, "Bo@example.org")).await;
+    wait_room(
+        &mut bo.ws,
+        |e| matches!(e, RoomEvent::Passes { listeners, .. } if listeners.is_empty()),
     )
     .await;
-    assert!(listeners_of(wait_room(&mut bo.ws, passes).await).is_empty());
     send_room(&mut bo.ws, talk()).await;
     wait_room(&mut bo.ws, granted).await;
 }

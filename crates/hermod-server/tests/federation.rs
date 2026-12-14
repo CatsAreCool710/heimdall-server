@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use hermod_e2ee::{AccountSecret, RoomKey};
+use hermod_proto::due::{ActionKind, Due, SignedChannelAction};
 use hermod_proto::federation::{Delivery, DeliveryItem, LinkFrame};
 use hermod_proto::{
     AudioDown, AudioUp, BlockTarget, ClientMessage, LookupProblem, PROTOCOL_VERSION, PushEvent,
@@ -1149,6 +1150,7 @@ async fn two_people_on_two_servers_share_a_room() {
         epoch: 0,
         commit: b"commit 1".to_vec(),
         group_info: b"info 1".to_vec(),
+        dues: Vec::new(),
     })
     .await;
     assert_eq!(
@@ -2899,6 +2901,12 @@ fn unix_now() -> u64 {
 /// What one of a channel's staff puts where a request carries their
 /// signature, from a device on another server than the channel's:
 /// `action`, signed at `at` for the hub `hub`.
+/// A kick of `account` from `room` that `secret` signs at `at`. These
+/// servers keep no encrypted group: any group id does.
+fn kick(secret: &AccountSecret, room: &str, account: &str, at: u64) -> SignedChannelAction {
+    secret.sign_channel_action(room, (b"the group", 0), account, ActionKind::Kick, at)
+}
+
 fn staff_signs(
     person: &Person,
     secret: &AccountSecret,
@@ -3146,29 +3154,17 @@ async fn a_channels_staff_act_from_another_server() {
     assert_eq!(left(ana.history(&key).await), [b"kind".to_vec()]);
     assert_eq!(kim.history(&key).await, [(kim_kind, b"kind".to_vec())]);
 
-    // Kicked from another server, she can come back.
+    // Kicked from another server, she can come back. A kick signed
+    // an hour ago is not acted on.
     sam.ask(RoomRequest::Kick {
         room: room.clone(),
-        account: ana.address.clone(),
-        signature: sam_secret.sign_admin_action(
-            &sam.challenge,
-            &room,
-            &format!("kick {}", ana.address),
-        ),
+        action: kick(&sam_secret, &room, &ana.address, unix_now() - 3600),
     })
     .await;
     refused(&mut sam).await;
     sam.ask(RoomRequest::Kick {
         room: room.clone(),
-        account: ana.address.clone(),
-        signature: staff_signs(
-            &sam,
-            &sam_secret,
-            &room,
-            ORG,
-            unix_now(),
-            &format!("kick {}", ana.address),
-        ),
+        action: kick(&sam_secret, &room, &ana.address.clone(), unix_now()),
     })
     .await;
     ana.find(|e| matches!(e, RoomEvent::Kicked { .. }).then_some(()))
@@ -3399,15 +3395,7 @@ async fn staff_on_another_server_do_not_act_on_those_above_them() {
     for above in [kim.address.clone(), ana.address.clone()] {
         sam.ask(RoomRequest::Kick {
             room: room.clone(),
-            account: above.clone(),
-            signature: staff_signs(
-                &sam,
-                &sam_secret,
-                &room,
-                ORG,
-                unix_now(),
-                &format!("kick {above}"),
-            ),
+            action: kick(&sam_secret, &room, &above.clone(), unix_now()),
         })
         .await;
         assert!(refused(&mut sam).await.contains("higher role"));
@@ -3454,15 +3442,7 @@ async fn staff_on_another_server_do_not_act_on_those_above_them() {
     // The admin, on her server, does act on the moderator below her.
     ana.ask(RoomRequest::Kick {
         room: room.clone(),
-        account: sam.address.clone(),
-        signature: staff_signs(
-            &ana,
-            &ana_secret,
-            &room,
-            ORG,
-            unix_now(),
-            &format!("kick {}", sam.address),
-        ),
+        action: kick(&ana_secret, &room, &sam.address.clone(), unix_now()),
     })
     .await;
     sam.find(|e| matches!(e, RoomEvent::Kicked { .. }).then_some(()))
@@ -5979,15 +5959,7 @@ async fn staff_on_another_server_do_not_act_on_those_of_their_own_rank() {
     // refused: the other admin is not below him.
     sam.ask(RoomRequest::Kick {
         room: room.clone(),
-        account: ana.address.clone(),
-        signature: staff_signs(
-            &sam,
-            &sam_secret,
-            &room,
-            ORG,
-            unix_now(),
-            &format!("kick {}", ana.address),
-        ),
+        action: kick(&sam_secret, &room, &ana.address.clone(), unix_now()),
     })
     .await;
     assert_eq!(
@@ -6553,8 +6525,11 @@ async fn one_other_server_holds_half_of_a_channels_places() {
     here.open(&key, None).await;
     // Sam leaves the channel for good. His place is free on
     // example.org, and Bo takes it.
-    sam.ask(RoomRequest::LeaveChannel { room: room.clone() })
-        .await;
+    sam.ask(RoomRequest::LeaveChannel {
+        room: room.clone(),
+        leave: None,
+    })
+    .await;
     settles("example.org forgot that Sam was a member", || async {
         all[0].db.members_of_server(&room, NET).await.unwrap() == 1
     })
@@ -6794,8 +6769,9 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
     // A guest pass works for someone on another server as for one of
     // the hub's own: Bo of example.net is a guest for two seconds. He
     // and the members here and there are told until when. Then the
-    // hub puts him out, tells him through his server, tells the
-    // members, and tells the owner that the key is due a move.
+    // hub puts him out, tells him through his server, asks a member's
+    // device to take him out of the group, and tells the owner that
+    // the key is due a move.
     all[1].db.create_user("Bo", PASSWORD).await.unwrap();
     let (mut bo, bo_secret) = Person::with_keys(&all[1], "Bo").await;
     let bo_address = bo.address.clone();
@@ -6855,18 +6831,22 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
     }
     bo.find(|e| matches!(e, RoomEvent::GuestEnded { .. }).then_some(()))
         .await;
-    for person in [&mut kim, &mut sam] {
-        let (who, accepted) = person
-            .find(|e| match e {
-                RoomEvent::GuestsEnded { who, accepted, .. } => Some((who, accepted)),
-                _ => None,
-            })
-            .await;
-        assert_eq!(who, std::slice::from_ref(&bo_address));
-        // With what Bo signed, which each member's device checks.
-        assert_eq!(accepted, std::slice::from_ref(&signed));
-        assert!(signed.holds(&room, &bo_secret.identity_key()));
-    }
+    // Kim's device, longest in the room, is asked to take Bo's devices
+    // out of the group, with what Bo signed, which every member's
+    // device checks.
+    let (account, accept) = kim
+        .find(|e| match e {
+            RoomEvent::Due {
+                carry: true,
+                due: Due::GuestEnded { account, accept },
+                ..
+            } => Some((account, accept)),
+            _ => None,
+        })
+        .await;
+    assert_eq!(account, bo_address);
+    assert_eq!(*accept, signed);
+    assert!(signed.holds(&room, &bo_secret.identity_key()));
     kim.find(|e| matches!(e, RoomEvent::KeyMoveDue { .. }).then_some(()))
         .await;
     assert!(clock() <= before + 6, "the pass ended late");

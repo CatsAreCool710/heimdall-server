@@ -15,6 +15,7 @@ pub mod clock;
 pub mod config;
 pub mod crash;
 pub mod db;
+mod dues;
 pub mod federation;
 mod guests;
 pub mod history;
@@ -462,6 +463,7 @@ pub async fn serve_until(
     clock::load(&state.db).await?;
     background.spawn(history::sweeper(state.clone()));
     background.spawn(guests::sweeper(state.clone()));
+    background.spawn(dues::sweeper(state.clone()));
     background.spawn(restart::watch(state.clone()));
     if let Some(federation) = state.federation.clone() {
         federation::Federation::start_hosting(&state, &mut background).await?;
@@ -2292,6 +2294,7 @@ async fn login(
         keep,
         now: history::now(),
         server_name: state.settings().name,
+        server_keys: Vec::new(),
     }];
     let last_announcement = announcements
         .iter()
