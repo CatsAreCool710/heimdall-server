@@ -2589,6 +2589,22 @@ impl Db {
         }))
     }
 
+    /// A room's epoch with its sealed GroupInfo and ratchet tree for that
+    /// epoch, read together so the two always match.
+    pub async fn room_group(&self, id: &str) -> anyhow::Result<Option<(u64, Vec<u8>, Vec<u8>)>> {
+        let row = sqlx::query("SELECT epoch, group_info, tree FROM rooms WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|r| {
+            (
+                r.get::<i64, _>("epoch") as u64,
+                r.get("group_info"),
+                r.get("tree"),
+            )
+        }))
+    }
+
     /// A room's sealed commits from `from` on, oldest first, each with
     /// what its sender's account signed to join with a ticket, if it
     /// joined with one.
@@ -2621,14 +2637,16 @@ impl Db {
         id: &str,
         auth_key: &[u8],
         group_info: &[u8],
+        tree: &[u8],
         closable: bool,
         by: Option<i64>,
     ) -> anyhow::Result<Result<bool, String>> {
         let mut tx = self.pool.begin().await?;
-        let done = sqlx::query("INSERT OR IGNORE INTO rooms (id, auth_key, epoch, group_info, closable) VALUES (?, ?, 0, ?, ?)")
+        let done = sqlx::query("INSERT OR IGNORE INTO rooms (id, auth_key, epoch, group_info, tree, closable) VALUES (?, ?, 0, ?, ?, ?)")
             .bind(id)
             .bind(auth_key)
             .bind(group_info)
+            .bind(tree)
             .bind(closable)
             .execute(&mut *tx)
             .await?;
@@ -2666,15 +2684,17 @@ impl Db {
         epoch: u64,
         commit: &[u8],
         group_info: &[u8],
+        tree: &[u8],
         accept: Option<&hermod_proto::JoinAccept>,
     ) -> anyhow::Result<Option<u64>> {
         let accept = accept.map(serde_json::to_string).transpose()?;
         let mut tx = self.pool.begin().await?;
         let done = sqlx::query(
-            "UPDATE rooms SET epoch = epoch + 1, group_info = ?
-              WHERE id = ?2 AND epoch = ?3 AND NOT EXISTS (SELECT 1 FROM moved_rooms WHERE room = ?2)",
+            "UPDATE rooms SET epoch = epoch + 1, group_info = ?1, tree = ?2
+              WHERE id = ?3 AND epoch = ?4 AND NOT EXISTS (SELECT 1 FROM moved_rooms WHERE room = ?3)",
         )
         .bind(group_info)
+        .bind(tree)
         .bind(id)
         .bind(epoch as i64)
         .execute(&mut *tx)
@@ -3738,7 +3758,7 @@ mod tests {
         let room =
             hermod_proto::channel_room_id("Hiking", "example.org", hermod_proto::Reach::Local);
         assert_eq!(
-            db.create_room(&room, &[1; 32], &[1], true, None)
+            db.create_room(&room, &[1; 32], &[1], &[], true, None)
                 .await
                 .unwrap(),
             Ok(true)
@@ -3759,7 +3779,7 @@ mod tests {
     #[tokio::test]
     async fn a_room_that_cannot_be_closed_keeps_its_history() {
         let db = Db::open_in_memory().await.unwrap();
-        let made = db.create_room("kept", b"auth", b"info", false, None);
+        let made = db.create_room("kept", b"auth", b"info", &[], false, None);
         assert_eq!(made.await.unwrap(), Ok(true));
         db.store_text("kept", None, 1, b"sealed").await.unwrap();
         assert!(!db.delete_room("kept").await.unwrap());
@@ -3839,19 +3859,23 @@ mod tests {
     #[tokio::test]
     async fn rooms_take_the_first_commit_of_each_epoch() {
         let db = Db::open_in_memory().await.unwrap();
-        let made = db.create_room("r", b"auth", b"info0", true, None);
+        let made = db.create_room("r", b"auth", b"info0", &[], true, None);
         assert_eq!(made.await.unwrap(), Ok(true));
-        let again = db.create_room("r", b"other", b"x", true, None);
+        let again = db.create_room("r", b"other", b"x", &[], true, None);
         assert_eq!(again.await.unwrap(), Ok(false), "made once");
-        let channel = db.create_room("channel", b"auth", b"info0", false, None);
+        let channel = db.create_room("channel", b"auth", b"info0", &[], false, None);
         assert_eq!(channel.await.unwrap(), Ok(true));
         assert!(!db.delete_room("channel").await.unwrap(), "channels stay");
         assert_eq!(
-            db.commit_room("r", 0, b"c0", b"info1", None).await.unwrap(),
+            db.commit_room("r", 0, b"c0", b"info1", &[], None)
+                .await
+                .unwrap(),
             Some(1)
         );
         assert_eq!(
-            db.commit_room("r", 0, b"late", b"x", None).await.unwrap(),
+            db.commit_room("r", 0, b"late", b"x", &[], None)
+                .await
+                .unwrap(),
             None
         );
         assert_eq!(
@@ -3874,14 +3898,14 @@ mod tests {
     #[tokio::test]
     async fn rooms_keep_only_the_commits_a_fetch_can_use() {
         let db = Db::open_in_memory().await.unwrap();
-        db.create_room("r", b"auth", b"info", false, None)
+        db.create_room("r", b"auth", b"info", &[], false, None)
             .await
             .unwrap()
             .unwrap();
         let total = MAX_FETCH_COMMITS + 10;
         for epoch in 0..total {
             let made = db
-                .commit_room("r", epoch, b"c", b"info", None)
+                .commit_room("r", epoch, b"c", b"info", &[], None)
                 .await
                 .unwrap();
             assert_eq!(made, Some(epoch + 1));
@@ -3921,7 +3945,7 @@ mod tests {
     #[tokio::test]
     async fn push_watches_not_set_again_expire() {
         let db = Db::open_in_memory().await.unwrap();
-        db.create_room("r", b"auth", b"info", false, None)
+        db.create_room("r", b"auth", b"info", &[], false, None)
             .await
             .unwrap()
             .unwrap();
@@ -4510,10 +4534,10 @@ mod tests {
 
         for i in 0..MAX_ROOMS_PER_DAY {
             let id = format!("room{i}");
-            let made = db.create_room(&id, b"a", b"g", true, Some(kim.id));
+            let made = db.create_room(&id, b"a", b"g", &[], true, Some(kim.id));
             assert_eq!(made.await.unwrap(), Ok(true));
         }
-        let made = db.create_room("one-more", b"a", b"g", true, Some(kim.id));
+        let made = db.create_room("one-more", b"a", b"g", &[], true, Some(kim.id));
         assert!(made.await.unwrap().is_err());
         assert_eq!(db.room("one-more").await.unwrap(), None);
     }
@@ -4615,7 +4639,7 @@ mod tests {
         .unwrap();
         let room = hermod_proto::channel_room_id("A", "example.org", hermod_proto::Reach::Local);
         assert_eq!(
-            db.create_room(&room, &[1], &[1], false, None)
+            db.create_room(&room, &[1], &[1], &[], false, None)
                 .await
                 .unwrap(),
             Ok(true)
@@ -4685,7 +4709,9 @@ mod tests {
             let db = db.clone();
             async move {
                 assert_eq!(
-                    db.create_room(&id, &[1], &[1], false, None).await.unwrap(),
+                    db.create_room(&id, &[1], &[1], &[], false, None)
+                        .await
+                        .unwrap(),
                     Ok(true)
                 );
             }
@@ -4913,7 +4939,7 @@ mod tests {
         // it nor its skeleton counts against it.
         let help = room("Help", Local);
         assert_eq!(
-            db.create_room(&help, &[1], &[1], false, None)
+            db.create_room(&help, &[1], &[1], &[], false, None)
                 .await
                 .unwrap(),
             Ok(true)
@@ -4942,7 +4968,9 @@ mod tests {
             let db = db.clone();
             async move {
                 assert_eq!(
-                    db.create_room(&id, &[1], &[1], false, None).await.unwrap(),
+                    db.create_room(&id, &[1], &[1], &[], false, None)
+                        .await
+                        .unwrap(),
                     Ok(true)
                 );
             }
@@ -5051,12 +5079,12 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .unwrap();
-            db.create_room(&room(name, reach), &[1], &[1], false, None)
+            db.create_room(&room(name, reach), &[1], &[1], &[], false, None)
                 .await
                 .unwrap()
                 .unwrap();
         }
-        db.create_room("plain", &[1], &[1], true, None)
+        db.create_room("plain", &[1], &[1], &[], true, None)
             .await
             .unwrap()
             .unwrap();
@@ -5100,7 +5128,7 @@ mod tests {
                     .unwrap(),
                 Ok(true)
             );
-            db.create_room(room, &[1], &[1], false, None)
+            db.create_room(room, &[1], &[1], &[], false, None)
                 .await
                 .unwrap()
                 .unwrap();
@@ -5158,7 +5186,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-            db.create_room(private, &[1], &[1], false, None)
+            db.create_room(private, &[1], &[1], &[], false, None)
                 .await
                 .unwrap()
                 .unwrap();
@@ -5177,7 +5205,7 @@ mod tests {
             .unwrap(),
             Ok(true)
         );
-        db.create_room(&e, &[1], &[1], false, None)
+        db.create_room(&e, &[1], &[1], &[], false, None)
             .await
             .unwrap()
             .unwrap();
@@ -5195,7 +5223,7 @@ mod tests {
 
         // Or started a group there, with no channel: it is started over.
         let f = room("F");
-        db.create_room(&f, &[1], &[1], true, None)
+        db.create_room(&f, &[1], &[1], &[], true, None)
             .await
             .unwrap()
             .unwrap();
@@ -5203,7 +5231,7 @@ mod tests {
         assert_eq!(moved, Ok(true));
         assert_eq!(db.room(&f).await.unwrap(), None);
         // A group in a room another channel has is not taken over.
-        db.create_room(&f, &[1], &[1], false, None)
+        db.create_room(&f, &[1], &[1], &[], false, None)
             .await
             .unwrap()
             .unwrap();
@@ -5212,7 +5240,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
-        db.create_room(&room("G"), &[1], &[1], false, None)
+        db.create_room(&room("G"), &[1], &[1], &[], false, None)
             .await
             .unwrap()
             .unwrap();

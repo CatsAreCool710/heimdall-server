@@ -1818,3 +1818,11 @@ LimitNOFILE=262144
 The push limits matter most when one push service, such as the one most
 Android phones use, carries most of the server's notifications: a big
 channel going live sends one push for each phone that asked for it.
+
+A large channel also moves its encryption tree around. The tree grows
+by about 570 bytes for each member device, to about 1.1 MB at 2,000.
+Each change to who is in the channel sends the server the whole new
+tree, and each device that joins fetches it, both in parts of 256 KiB.
+The server keeps one tree for each channel, of at most 4 MiB: about
+7,300 member devices. Past that, people can still leave or be taken
+out, and no one new can join until the tree fits again.

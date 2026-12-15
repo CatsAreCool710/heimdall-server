@@ -209,6 +209,9 @@ async fn send(ws: &mut Ws, msg: ClientMessage) {
 }
 
 async fn send_room(ws: &mut Ws, request: RoomRequest) {
+    if let Some(tree) = tree_before(&request) {
+        send(ws, ClientMessage::Room { request: tree }).await;
+    }
     send(
         ws,
         ClientMessage::Room {
@@ -219,9 +222,27 @@ async fn send_room(ws: &mut Ws, request: RoomRequest) {
 }
 
 /// As [`send_room`], with the request as it is: a `create_ticket`
-/// that nobody signed stays unsigned.
+/// that nobody signed stays unsigned, and a `create` or `commit` goes
+/// with no tree before it.
 async fn send_room_as_is(ws: &mut Ws, request: RoomRequest) {
     send(ws, ClientMessage::Room { request }).await;
+}
+
+/// The ratchet tree a device sends just before a `create` or `commit`
+/// for the epoch it makes ([`RoomRequest::Tree`]): one part, of bytes
+/// the server keeps as they come.
+fn tree_before(request: &RoomRequest) -> Option<RoomRequest> {
+    let (room, epoch) = match request {
+        RoomRequest::Create { room, .. } => (room, 0),
+        RoomRequest::Commit { room, epoch, .. } => (room, epoch + 1),
+        _ => return None,
+    };
+    Some(RoomRequest::Tree {
+        room: room.clone(),
+        epoch,
+        data: format!("tree {epoch}").into_bytes(),
+        more: false,
+    })
 }
 
 /// `request` as a member's device sends it: a `create_ticket` that the
@@ -2552,6 +2573,126 @@ async fn room_groups_are_kept_in_order() {
     );
 }
 
+/// A group's ratchet tree comes in parts before the change that makes
+/// it, and goes to a device that joins in parts after the GroupInfo. A
+/// change with no whole tree for its epoch is turned away; one whose
+/// tree is too large is taken, and the room keeps no tree.
+#[tokio::test]
+async fn a_groups_tree_comes_in_parts_around_its_change() {
+    use hermod_proto::{MAX_TREE, TREE_PART};
+    let server = start().await;
+    let mut kim = connect(&server.url, "Kim").await;
+    let key = RoomKey::random();
+    kim.open(&key).await;
+    let tree = |epoch: u64, data: &[u8], more: bool| RoomRequest::Tree {
+        room: key.id(),
+        epoch,
+        data: data.to_vec(),
+        more,
+    };
+    let create = RoomRequest::Create {
+        room: key.id(),
+        group_info: b"info 0".to_vec(),
+        closable: true,
+    };
+    let commit = |epoch: u64| RoomRequest::Commit {
+        room: key.id(),
+        epoch,
+        commit: b"c".to_vec(),
+        group_info: format!("info {}", epoch + 1).into_bytes(),
+        dues: Vec::new(),
+    };
+    let rejected = |event: RoomEvent| match event {
+        RoomEvent::Rejected { reason, .. } => reason,
+        other => panic!("not turned away: {other:?}"),
+    };
+
+    // No tree, half a tree, or another epoch's: turned away.
+    send_room_as_is(&mut kim.ws, create.clone()).await;
+    assert!(rejected(recv_room(&mut kim.ws).await).contains("tree"));
+    send_room_as_is(&mut kim.ws, tree(0, b"half", true)).await;
+    send_room_as_is(&mut kim.ws, create.clone()).await;
+    assert!(rejected(recv_room(&mut kim.ws).await).contains("tree"));
+    send_room_as_is(&mut kim.ws, tree(1, b"later", false)).await;
+    send_room_as_is(&mut kim.ws, create.clone()).await;
+    assert!(rejected(recv_room(&mut kim.ws).await).contains("tree"));
+
+    // A tree in three parts, the first two whole.
+    let whole: Vec<u8> = (0..2 * TREE_PART + 5).map(|n| n as u8).collect();
+    let parts: Vec<&[u8]> = whole.chunks(TREE_PART).collect();
+    for (n, part) in parts.iter().enumerate() {
+        send_room_as_is(&mut kim.ws, tree(0, part, n < 2)).await;
+    }
+    send_room_as_is(&mut kim.ws, create.clone()).await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::Accepted { epoch: 0, .. }
+    ));
+    // A device that joins gets the GroupInfo, then the tree in parts.
+    let fetch = RoomRequest::Fetch {
+        room: key.id(),
+        from_epoch: None,
+    };
+    send_room_as_is(&mut kim.ws, fetch.clone()).await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::State { group_info: Some(ref info), epoch: Some(0), .. } if info == b"info 0"
+    ));
+    let mut got = Vec::new();
+    loop {
+        match recv_room(&mut kim.ws).await {
+            RoomEvent::Tree {
+                epoch: 0,
+                data,
+                more,
+                ..
+            } => {
+                assert!(data.len() <= TREE_PART);
+                got.extend(data);
+                if !more {
+                    break;
+                }
+            }
+            other => panic!("not a part of the tree: {other:?}"),
+        }
+    }
+    assert_eq!(got, whole);
+
+    // A part larger than a part may be drops the tree, as does a tree
+    // over the cap: the change is taken all the same, and the room has
+    // no tree, which a joiner is given as one empty part.
+    send_room_as_is(&mut kim.ws, tree(1, &vec![1; TREE_PART + 1], false)).await;
+    send_room_as_is(&mut kim.ws, commit(0)).await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::Accepted { epoch: 1, .. }
+    ));
+    let part = vec![2; TREE_PART];
+    for _ in 0..MAX_TREE / TREE_PART {
+        send_room_as_is(&mut kim.ws, tree(2, &part, true)).await;
+    }
+    send_room_as_is(&mut kim.ws, tree(2, b"one byte too many", false)).await;
+    send_room_as_is(&mut kim.ws, commit(1)).await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::Accepted { epoch: 2, .. }
+    ));
+    send_room_as_is(&mut kim.ws, fetch).await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::State { epoch: Some(2), .. }
+    ));
+    assert_eq!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::Tree {
+            room: key.id(),
+            epoch: 2,
+            data: Vec::new(),
+            more: false,
+        }
+    );
+}
+
 #[tokio::test]
 async fn commits_are_rate_limited_per_account() {
     let server = start().await;
@@ -3995,7 +4136,7 @@ async fn channels_keep_banned_accounts_out() {
     // with a group).
     server
         .db
-        .create_room(&room, &channel.auth_key(), &[1], false, None)
+        .create_room(&room, &channel.auth_key(), &[1], &[], false, None)
         .await
         .unwrap()
         .unwrap();
@@ -5882,7 +6023,7 @@ async fn channels_move_to_a_new_key() {
     assert_eq!(
         server
             .db
-            .commit_room(&room, 1, &[1], &[2], None)
+            .commit_room(&room, 1, &[1], &[2], &[], None)
             .await
             .unwrap(),
         None

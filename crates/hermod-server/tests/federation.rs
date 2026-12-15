@@ -307,6 +307,9 @@ impl Person {
             }
             other => other,
         };
+        if let Some(tree) = tree_before(&request) {
+            self.send(ClientMessage::Room { request: tree }).await;
+        }
         self.send(ClientMessage::Room { request }).await;
     }
 
@@ -1156,6 +1159,16 @@ async fn two_people_on_two_servers_share_a_room() {
         })
         .await;
     assert_eq!(epoch, Some(0));
+    // The group's tree follows from the hub, as Kim's device sent it.
+    assert_eq!(
+        sam.event().await,
+        RoomEvent::Tree {
+            room: room.clone(),
+            epoch: 0,
+            data: b"tree 0".to_vec(),
+            more: false,
+        }
+    );
     sam.ask(RoomRequest::Commit {
         room: room.clone(),
         epoch: 0,
@@ -8509,4 +8522,21 @@ async fn a_guests_server_follows_the_channel_no_more_when_the_pass_ends() {
         followers().await.is_empty()
     })
     .await;
+}
+
+/// The ratchet tree a device sends just before a `create` or `commit`
+/// for the epoch it makes ([`RoomRequest::Tree`]): one part, of bytes
+/// the server keeps as they come.
+fn tree_before(request: &RoomRequest) -> Option<RoomRequest> {
+    let (room, epoch) = match request {
+        RoomRequest::Create { room, .. } => (room, 0),
+        RoomRequest::Commit { room, epoch, .. } => (room, epoch + 1),
+        _ => return None,
+    };
+    Some(RoomRequest::Tree {
+        room: room.clone(),
+        epoch,
+        data: format!("tree {epoch}").into_bytes(),
+        more: false,
+    })
 }

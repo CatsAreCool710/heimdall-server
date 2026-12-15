@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 
 use hermod_proto::{
     AudioDown, AudioUp, ECHO_STREAM, LookupProblem, MAX_GROUP_MESSAGE, MAX_HISTORY_BATCH,
-    MAX_MESSAGE, MAX_MOVE_NOTE, MAX_NOTE, MAX_SEALED_WELCOME, REMOTE_PROOF_SECONDS, Reach,
-    Retention, RoomEvent, RoomRequest, ServerMessage, ServerRole, room_id, valid_room,
-    verify_remote_room_proof, verify_room_proof,
+    MAX_MESSAGE, MAX_MOVE_NOTE, MAX_NOTE, MAX_SEALED_WELCOME, MAX_TREE, REMOTE_PROOF_SECONDS,
+    Reach, Retention, RoomEvent, RoomRequest, ServerMessage, ServerRole, TREE_PART, room_id,
+    valid_room, verify_remote_room_proof, verify_room_proof,
 };
 
 use hermod_proto::due::{ACTION_SKEW_SECONDS, ActionKind, Due, SignedChannelAction};
@@ -138,7 +138,28 @@ struct RoomConn {
     /// told this one opened or left, nor given its number when they open
     /// the room ([`RoomRequest::Visibility`]).
     hidden: bool,
+    /// The ratchet tree coming for this connection's next `Create` or
+    /// `Commit` ([`RoomRequest::Tree`]). One at a time: a part for
+    /// another room or epoch starts another.
+    tree: Option<StagedTree>,
 }
+
+/// A ratchet tree as its parts come in.
+struct StagedTree {
+    room: String,
+    epoch: u64,
+    data: Vec<u8>,
+    /// Its last part came.
+    whole: bool,
+    /// A part was too large, or all of them were: the tree is dropped.
+    /// Its `Create` or `Commit` is still taken, so a group past the cap
+    /// can still take people out, and the room keeps no tree, so no one
+    /// joins until a later commit's tree fits.
+    too_large: bool,
+}
+
+/// Why a `Create` or `Commit` is turned away for its tree.
+const NO_TREE: &str = "Something went wrong (the group's tree did not all come). Try again.";
 
 /// Whether a connection is of an account kept out of public channels:
 /// one of this server's by id, or one of another server's by address.
@@ -383,6 +404,7 @@ impl Rooms {
                 voice_timing: VoiceTiming::default(),
                 cut_at: None,
                 hidden: false,
+                tree: None,
             },
         );
         self.next_conn
@@ -741,6 +763,60 @@ impl Rooms {
     /// The auth key `conn` opened the room with.
     pub fn pending_key(&self, conn: RoomConnId, room: &str) -> Option<Vec<u8>> {
         self.conns.get(&conn)?.keys.get(room).cloned()
+    }
+
+    /// Takes a part of the ratchet tree a connection is sending for
+    /// `room` at `epoch` ([`RoomRequest::Tree`]). A part for another room
+    /// or epoch than the one coming, or after its last, starts another.
+    fn tree_part(&mut self, conn: RoomConnId, room: String, epoch: u64, data: &[u8], more: bool) {
+        let Some(c) = self.conns.get_mut(&conn) else {
+            return;
+        };
+        let same = c
+            .tree
+            .as_ref()
+            .is_some_and(|t| t.room == room && t.epoch == epoch && !t.whole);
+        if !same {
+            c.tree = Some(StagedTree {
+                room,
+                epoch,
+                data: Vec::new(),
+                whole: false,
+                too_large: false,
+            });
+        }
+        let tree = c.tree.as_mut().expect("just set");
+        tree.whole = !more;
+        if tree.too_large {
+            return;
+        }
+        if data.len() > TREE_PART || tree.data.len() + data.len() > MAX_TREE {
+            tree.too_large = true;
+            tree.data = Vec::new();
+            return;
+        }
+        tree.data.extend_from_slice(data);
+    }
+
+    /// The whole ratchet tree a connection sent for `room` at `epoch`,
+    /// taken, or why there is none. One too large to keep is empty.
+    fn take_tree(
+        &mut self,
+        conn: RoomConnId,
+        room: &str,
+        epoch: u64,
+    ) -> Result<Vec<u8>, &'static str> {
+        let Some(c) = self.conns.get_mut(&conn) else {
+            return Err(NO_TREE);
+        };
+        match c.tree.take() {
+            Some(t) if t.room == room && t.epoch == epoch && t.whole => Ok(t.data),
+            other => {
+                // A tree for another room or epoch stays for its own.
+                c.tree = other;
+                Err(NO_TREE)
+            }
+        }
     }
 
     /// Passes an accepted commit to the room's other connections, with
@@ -1920,6 +1996,7 @@ fn not_for_remote(request: &RoomRequest) -> Option<&'static str> {
         | R::Visibility { .. }
         | R::Close { .. }
         | R::Fetch { .. }
+        | R::Tree { .. }
         | R::Create { .. }
         | R::Commit { .. }
         | R::DueRefused { .. }
@@ -3714,7 +3791,7 @@ async fn handle_inner(
                 reject(state, conn, room, "Open the conversation first.");
                 return Ok(());
             }
-            let Some((_, epoch, info)) = db.room(&room).await? else {
+            let Some((epoch, info, tree)) = db.room_group(&room).await? else {
                 send(RoomEvent::State {
                     room,
                     epoch: None,
@@ -3738,11 +3815,42 @@ async fn handle_inner(
                 }
             }
             send(RoomEvent::State {
-                room,
+                room: room.clone(),
                 epoch: Some(epoch),
                 commits,
                 group_info: (!caught_up).then_some(info),
             });
+            // A device that joins needs the tree too, in parts.
+            // A room with no tree, as one that grew past the cap, sends
+            // one empty part.
+            if !caught_up {
+                let parts: Vec<&[u8]> = if tree.is_empty() {
+                    vec![&[]]
+                } else {
+                    tree.chunks(TREE_PART).collect()
+                };
+                let last = parts.len() - 1;
+                for (n, part) in parts.into_iter().enumerate() {
+                    send(RoomEvent::Tree {
+                        room: room.clone(),
+                        epoch,
+                        data: part.to_vec(),
+                        more: n < last,
+                    });
+                }
+            }
+        }
+        RoomRequest::Tree {
+            room,
+            epoch,
+            data,
+            more,
+        } => {
+            if !open(&room) {
+                reject(state, conn, room, "Open the conversation first.");
+                return Ok(());
+            }
+            state.rooms.lock().tree_part(conn, room, epoch, &data, more);
         }
         RoomRequest::Create {
             room,
@@ -3778,6 +3886,14 @@ async fn handle_inner(
                 reject(state, conn, room, "Open the conversation again.");
                 return Ok(());
             };
+            let taken = state.rooms.lock().take_tree(conn, &room, 0);
+            let tree = match taken {
+                Ok(tree) => tree,
+                Err(why) => {
+                    reject(state, conn, room, why);
+                    return Ok(());
+                }
+            };
             // An account elsewhere is held to the same number a day, by
             // its address.
             if who.remote {
@@ -3801,6 +3917,7 @@ async fn handle_inner(
                     &room,
                     &auth_key,
                     &group_info,
+                    &tree,
                     closable,
                     (!who.remote).then_some(user_id),
                 )
@@ -3831,6 +3948,14 @@ async fn handle_inner(
                 );
                 return Ok(());
             }
+            let taken = state.rooms.lock().take_tree(conn, &room, epoch + 1);
+            let tree = match taken {
+                Ok(tree) => tree,
+                Err(why) => {
+                    reject(state, conn, room, why);
+                    return Ok(());
+                }
+            };
             // Each commit goes to everyone in the room and is kept for a
             // while: one account may not make them faster than devices
             // joining and tidying ever need to.
@@ -3847,7 +3972,7 @@ async fn handle_inner(
                 .await?
                 .and_then(|(accept, ticket)| ticket.map(|_| accept));
             match db
-                .commit_room(&room, epoch, &commit, &group_info, accept.as_ref())
+                .commit_room(&room, epoch, &commit, &group_info, &tree, accept.as_ref())
                 .await?
             {
                 Some(new_epoch) => {

@@ -279,14 +279,15 @@ CREATE TABLE announcements (
 
 -- Rooms and what they keep --------------------------------------------
 
--- Conversations, by a random id. Their MLS group's epoch and latest
--- GroupInfo, and the commits that got there, sealed with a key only
--- their members have. Nothing says whose they are.
+-- Conversations, by a random id. Their MLS group's epoch, latest
+-- GroupInfo and ratchet tree, and the commits that got there, sealed
+-- with a key only their members have. Nothing says whose they are.
 CREATE TABLE rooms (
     id         TEXT PRIMARY KEY,
     auth_key   BLOB NOT NULL,
     epoch      INTEGER NOT NULL,
     group_info BLOB NOT NULL,
+    tree       BLOB NOT NULL,
     -- Rooms of two contacts may be closed by either; channels' may not.
     closable   INTEGER NOT NULL DEFAULT 0
 );

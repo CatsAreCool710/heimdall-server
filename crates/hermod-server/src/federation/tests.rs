@@ -1700,7 +1700,7 @@ async fn reports_from_another_server_are_checked_before_they_are_kept() {
         .unwrap()
         .unwrap();
     net.db
-        .create_room(&cellar.id(), &cellar.auth_key(), b"info", false, None)
+        .create_room(&cellar.id(), &cellar.auth_key(), b"info", &[], false, None)
         .await
         .unwrap()
         .unwrap();
@@ -1954,7 +1954,7 @@ async fn say(link: &mut Link, frame: &LinkFrame) {
 async fn started(hub: &Server, key: &RoomKey) {
     let made = hub
         .db
-        .create_room(&key.id(), &key.auth_key(), b"group", true, None)
+        .create_room(&key.id(), &key.auth_key(), b"group", &[], true, None)
         .await
         .unwrap();
     assert_eq!(made, Ok(true));

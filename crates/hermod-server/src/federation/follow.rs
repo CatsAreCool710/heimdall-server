@@ -381,6 +381,7 @@ fn room_of(request: &RoomRequest) -> Option<&str> {
         | R::LeaveChannel { room, .. }
         | R::Close { room }
         | R::Fetch { room, .. }
+        | R::Tree { room, .. }
         | R::Create { room, .. }
         | R::Commit { room, .. }
         | R::DueRefused { room, .. }
@@ -451,6 +452,7 @@ fn event_room(event: &RoomEvent) -> Result<Option<&str>, ()> {
         | E::Left { room, .. }
         | E::Closed { room }
         | E::State { room, .. }
+        | E::Tree { room, .. }
         | E::Accepted { room, .. }
         | E::Rejected { room, .. }
         | E::Committed { room, .. }
