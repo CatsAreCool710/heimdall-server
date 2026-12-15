@@ -142,6 +142,10 @@ struct RoomConn {
     /// with, until its commit is taken: its commit is a join, which waits
     /// out a talk ([`Rooms::hold`]).
     joining: HashSet<String>,
+    /// How long the account keeps history, as its device said when it
+    /// opened each room ([`RoomRequest::Open`]): what it is handed when
+    /// it joins is no more.
+    keeps: HashMap<String, Retention>,
 }
 
 /// A joiner's commit set aside while someone talks
@@ -418,9 +422,32 @@ impl Rooms {
                 hidden: false,
                 tree: None,
                 joining: HashSet::new(),
+                keeps: HashMap::new(),
             },
         );
         self.next_conn
+    }
+
+    /// How long `conn`'s account keeps the history of `room`, as its
+    /// device said when it opened the room.
+    pub fn keep_of(&self, conn: RoomConnId, room: &str) -> Option<Retention> {
+        self.conns.get(&conn)?.keeps.get(room).copied()
+    }
+
+    /// The connections in `room` of the account at `address`.
+    pub fn conns_of_account_in(&self, room: &str, address: &str) -> Vec<RoomConnId> {
+        let Some(live) = self.rooms.get(room) else {
+            return Vec::new();
+        };
+        live.subs
+            .values()
+            .filter(|conn| {
+                self.conns
+                    .get(conn)
+                    .is_some_and(|c| hermod_proto::same_address(&c.account, address))
+            })
+            .copied()
+            .collect()
     }
 
     /// Whether a connection's account is invisible.
@@ -1411,6 +1438,25 @@ impl Rooms {
         live.subs.values().all(|s| refused.contains(s))
     }
 
+    /// `conn` is not asked to carry the due `id` of `room`, as the device
+    /// a history hand-off is for, or the one whose hand-off opened
+    /// nothing. Unlike a refusal, the due is not given up when nobody
+    /// else is there: it waits for someone.
+    pub fn not_asked(&mut self, room: &str, id: u64, conn: RoomConnId) {
+        if let Some(live) = self.rooms.get_mut(room) {
+            live.carrying.refused.entry(id).or_default().insert(conn);
+        }
+    }
+
+    /// Whether `conn` is the one asked to carry the due `id` of `room`
+    /// now.
+    pub fn is_carrying(&self, room: &str, conn: RoomConnId, id: u64) -> bool {
+        self.rooms.get(room).is_some_and(|live| {
+            live.carrying.carrier.is_some_and(|(c, _)| c == conn)
+                && live.carrying.asked.contains(&id)
+        })
+    }
+
     /// `conn` carried out dues of `room`: whoever is asked next for the
     /// rest, if any, starts afresh.
     pub fn carried(&mut self, room: &str, conn: RoomConnId) {
@@ -2138,6 +2184,7 @@ fn not_for_remote(request: &RoomRequest) -> Option<&'static str> {
         | R::ListChannel { .. }
         | R::UnlistChannel { .. }
         | R::AnswerJoinRequest { .. }
+        | R::HistoryKey { .. }
         | R::HistoryBundle { .. }
         | R::HistoryBundleBad { .. } => None,
         R::Directory { .. }
@@ -3086,8 +3133,7 @@ async fn handle_inner(
             proof,
             watch,
             accept,
-            // What a joiner is handed, which comes with the hand-off.
-            keep: _,
+            keep,
         } => {
             // Push watches stay with a device's own server.
             let watch = watch.filter(|_| !who.remote);
@@ -3542,9 +3588,16 @@ async fn handle_inner(
                 ticket,
                 accept,
             });
+            if let Some(keep) = keep
+                && let Some(c) = state.rooms.lock().conns.get_mut(&conn)
+            {
+                c.keeps.insert(room.clone(), keep);
+            }
             // Changes to the group that wait are carried out, by this
             // device if it is asked.
             crate::dues::opened(state, &room).await?;
+            // History a member's device handed this account's device.
+            crate::handoffs::deliver(state, &room).await?;
             if is_channel {
                 // Every copy kept: the device takes the one the rules pin.
                 for (epoch, data) in db.welcomes(&room).await? {
@@ -4634,12 +4687,42 @@ async fn handle_inner(
             );
         }
         // The hand-off of history to a joiner comes with its due.
-        RoomRequest::HistoryBundle { .. } | RoomRequest::HistoryBundleBad { .. } => {
-            return Ok(send(RoomEvent::Error {
-                room: None,
-                request: None,
-                message: "No history is due here.".into(),
-            }));
+        RoomRequest::HistoryKey { room, key } => {
+            let answer = crate::handoffs::key_came(state, conn, who.user_id, &room, key).await?;
+            if let Err(message) = answer {
+                send(RoomEvent::Error {
+                    room: Some(room),
+                    request: Some("history_key".into()),
+                    message: message.into(),
+                });
+            }
+        }
+        RoomRequest::HistoryBundle {
+            room,
+            due,
+            leaf: _,
+            part,
+            parts,
+            data,
+        } => {
+            let answer =
+                crate::handoffs::bundle(state, conn, &room, due, part, parts, &data).await?;
+            if let Err(message) = answer {
+                send(RoomEvent::Error {
+                    room: Some(room),
+                    request: Some("history_bundle".into()),
+                    message: message.into(),
+                });
+            }
+        }
+        RoomRequest::HistoryBundleBad { room, due } => {
+            if let Err(message) = crate::handoffs::bad(state, conn, &room, due).await? {
+                send(RoomEvent::Error {
+                    room: Some(room),
+                    request: Some("history_bundle_bad".into()),
+                    message: message.into(),
+                });
+            }
         }
         RoomRequest::Message {
             room,

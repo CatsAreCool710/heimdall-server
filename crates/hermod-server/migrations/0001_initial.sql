@@ -615,6 +615,45 @@ CREATE TABLE room_dues (
     PRIMARY KEY (room, id)
 ) WITHOUT ROWID;
 
+-- The parts of history bundles a member's device sealed for a device
+-- that joined (`history_bundle`), for the joiner's account (`address`,
+-- as account_key spells it), each set by the one who sent it. A set is
+-- `complete` once all its parts are in; the first complete set of a due
+-- is kept, the others dropped. Kept 7 days.
+CREATE TABLE history_bundles (
+    room     TEXT NOT NULL,
+    due      INTEGER NOT NULL,
+    address  TEXT NOT NULL,
+    sender   TEXT NOT NULL,
+    part     INTEGER NOT NULL,
+    parts    INTEGER NOT NULL,
+    data     BLOB NOT NULL,
+    made_at  INTEGER NOT NULL,
+    complete INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (room, due, sender, part)
+) WITHOUT ROWID;
+CREATE INDEX history_bundles_by_address ON history_bundles(room, address);
+
+-- The hand-offs of history to each device that joined a room
+-- (`history_key`): the due that asks for the one waiting, if any, the
+-- due the last one answered, how many were made, whether the last one's bundle was reported to open
+-- nothing (`history_bundle_bad`), when it was made, and the connection
+-- that carried it, not asked for the one after. A device is handed
+-- history once, and once more after a bundle that opened nothing. Kept
+-- 7 days from the first.
+CREATE TABLE history_handoffs (
+    room     TEXT NOT NULL,
+    address  TEXT NOT NULL,
+    device   TEXT NOT NULL,
+    due      INTEGER,
+    handed   INTEGER,
+    count    INTEGER NOT NULL DEFAULT 0,
+    bad      INTEGER NOT NULL DEFAULT 0,
+    carrier  INTEGER,
+    first_at INTEGER NOT NULL,
+    PRIMARY KEY (room, address, device)
+) WITHOUT ROWID;
+
 CREATE TABLE room_due_ids (
     room TEXT PRIMARY KEY,
     next INTEGER NOT NULL

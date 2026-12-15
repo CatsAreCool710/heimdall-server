@@ -26,6 +26,7 @@ mod actions;
 mod dues;
 mod federation;
 mod guests;
+mod handoffs;
 mod listings;
 mod messages;
 mod reports;

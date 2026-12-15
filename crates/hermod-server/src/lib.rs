@@ -19,6 +19,7 @@ pub mod db;
 mod dues;
 pub mod federation;
 mod guests;
+mod handoffs;
 pub mod history;
 pub mod hub;
 pub mod logging;

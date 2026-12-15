@@ -45,6 +45,16 @@ intends, not as a guarantee.
   conversations something was said in since their keys were last
   renewed, and when they were, so that it asks for fresh keys only where
   they are needed.
+- **History handed to someone who joins**: when a device joins a
+  conversation, it sends a key it made for the purpose, and the server
+  asks one member's device to hand it the keys of the history the
+  channel's rules let newcomers have, sealed to that key. The server
+  keeps the key, which account and device it is for, and how many
+  times that device was handed history, for a week. It keeps the sealed
+  bundle until it gives it to one of the account's devices in the
+  conversation, for a week at most. It cannot open the bundle, and it
+  does not choose what goes in it: the member's device does, by the
+  channel's rules.
 - **Closed accounts**: for an account its staff deleted or disabled, the
   closure the server signed: the address, the time and which of the two.
   It is in the account's directory entry for anyone who looks the

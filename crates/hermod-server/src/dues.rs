@@ -230,6 +230,9 @@ pub(crate) async fn sweeper(state: AppState) {
             if let Err(e) = state.db.sweep_dues(history::now() - KEEP_SECONDS).await {
                 tracing::error!("giving up old dues: {e:#}");
             }
+            if let Err(e) = state.db.sweep_handoffs(history::now() - KEEP_SECONDS).await {
+                tracing::error!("dropping old history bundles: {e:#}");
+            }
         }
     }
 }

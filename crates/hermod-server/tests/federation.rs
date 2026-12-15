@@ -8578,3 +8578,108 @@ fn tree_before(request: &RoomRequest) -> Option<RoomRequest> {
         more: false,
     })
 }
+
+/// A device that joins a room on another server sends its hand-off key
+/// through its own server; a member's device at the hub is asked to
+/// hand it history and does; the bundle comes back the same way, and
+/// waits at the hub for the joiner if it is away.
+#[tokio::test]
+async fn a_followers_joiner_gets_its_history_bundle() {
+    let both = servers(&[ORG, NET], |_, _| {}).await;
+    let (org, net) = (&both[0], &both[1]);
+    let mut kim = Person::login(org, "Kim", "kim-device").await;
+    let mut sam = Person::login(net, "Sam", "sam-device").await;
+    let key = RoomKey::random();
+    let room = key.id();
+    start_room(&mut kim, &key).await;
+    sam.open(&key, Some(ORG)).await;
+    let handoff = |n: u8| hermod_proto::handoff::SignedHandoffKey {
+        room: room.clone(),
+        group: vec![1; 16],
+        epoch: 1,
+        address: at("Sam", NET),
+        device: "0123456789abcdef".into(),
+        key: vec![n; 32],
+        at: 1,
+        signature: vec![0; 64],
+    };
+    let asked = |e: RoomEvent| match e {
+        RoomEvent::Due {
+            id,
+            carry: true,
+            due: Due::History { address, .. },
+            ..
+        } => Some((id, address)),
+        _ => None,
+    };
+    let bundle = |e: RoomEvent| match e {
+        RoomEvent::HistoryBundle { due, data, .. } => Some((due, data)),
+        _ => None,
+    };
+
+    // A key in someone else's name is refused at the hub.
+    let mut forged = handoff(1);
+    forged.address = at("Kim", ORG);
+    sam.ask(RoomRequest::HistoryKey {
+        room: room.clone(),
+        key: forged,
+    })
+    .await;
+    let refused = loop {
+        if let RoomEvent::Error { message, .. } = sam.event().await {
+            break message;
+        }
+    };
+    assert_eq!(refused, "That hand-off key is not for this device here.");
+
+    sam.ask(RoomRequest::HistoryKey {
+        room: room.clone(),
+        key: handoff(1),
+    })
+    .await;
+    let (due, address) = kim.find(asked).await;
+    assert_eq!(address, at("Sam", NET));
+    kim.ask(RoomRequest::HistoryBundle {
+        room: room.clone(),
+        due,
+        leaf: 1,
+        part: 0,
+        parts: 1,
+        data: b"sealed for sam".to_vec(),
+    })
+    .await;
+    assert_eq!(sam.find(bundle).await, (due, b"sealed for sam".to_vec()));
+
+    // The keys opened nothing: Sam's device sends a new key, and the
+    // bundle comes while it is away. It gets it when it opens the room
+    // again.
+    sam.ask(RoomRequest::HistoryBundleBad {
+        room: room.clone(),
+        due,
+    })
+    .await;
+    sam.ask(RoomRequest::HistoryKey {
+        room: room.clone(),
+        key: handoff(2),
+    })
+    .await;
+    // Kim's device sent the first: with nobody else in the room, the
+    // second waits for someone. Kim's phone comes and is asked.
+    let mut bo = Person::login(org, "Kim", "kim-phone").await;
+    bo.open(&key, None).await;
+    let (second, _) = bo.find(asked).await;
+    assert_ne!(second, due);
+    drop(sam);
+    bo.ask(RoomRequest::HistoryBundle {
+        room: room.clone(),
+        due: second,
+        leaf: 1,
+        part: 0,
+        parts: 1,
+        data: b"again".to_vec(),
+    })
+    .await;
+    let mut sam = Person::login(net, "Sam", "sam-device").await;
+    sam.open(&key, Some(ORG)).await;
+    assert_eq!(sam.find(bundle).await, (second, b"again".to_vec()));
+}

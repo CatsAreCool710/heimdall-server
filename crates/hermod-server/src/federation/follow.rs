@@ -393,6 +393,7 @@ fn room_of(request: &RoomRequest) -> Option<&str> {
         | R::Kick { room, .. }
         | R::Nudge { room, .. }
         | R::Message { room, .. }
+        | R::HistoryKey { room, .. }
         | R::HistoryBundle { room, .. }
         | R::HistoryBundleBad { room, .. }
         | R::History { room, .. }
