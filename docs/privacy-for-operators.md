@@ -265,9 +265,13 @@ server, or someone who took it over, could:
 - See the metadata listed above, and log it if its code were changed.
 - Refuse to pass things on, or hold back updates.
 - Hand someone a false key for a person the first time they add that
-  contact. Comparing safety words, in the apps, shows it; a contact
-  verified that way whose keys change gets a warning, and their audio is
-  held.
+  contact. To be taken, the false key must be in the server's key log,
+  under that person's account, where their own devices find it and tell
+  them; and a server that shows two people two different logs is found
+  out when their apps compare them. This catches a false key rather
+  than stopping it. Comparing safety words, in the apps, shows it too; a
+  contact verified that way whose keys change gets a warning, and their
+  audio is held.
 
 It could not slip a device of its own into a conversation: each device is
 signed for by its account's identity key, and the members' apps take out

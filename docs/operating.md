@@ -290,6 +290,35 @@ What was said in a conversation after the copy was made is not in the
 copy. Your server no longer has it; the other servers and the apps keep
 what they already have.
 
+### Putting a copy back: the key log
+
+The server keeps a key log: every key and device list its accounts
+publish is added to it, and never taken out. The apps check every
+account's keys against the log of its server, and remember how far
+each log has come. A copy of the database has the log as it was when
+the copy was made, so putting back any copy older than the newest log
+the apps have seen makes the log go back, or grow again with other
+entries. That is what a server showing false keys would look like.
+
+Every app that saw the newer log then says once:
+
+> example.org's key log changed its past. Its owners may have restored
+> a backup, or it may be showing false keys. Keys you checked before
+> are kept.
+
+The apps carry on with the log as it is now. People whose apps were
+shown two different logs, one before the copy was put back and one
+after, may also be told that the server showed them different key logs,
+and have messages to a conversation held until their app starts again.
+
+So:
+
+- Back up often, and put back the newest copy you have.
+- If you do put back an older copy, tell the server's users before they
+  hear it from their apps, and why.
+- Never run two servers from copies of one database at once: that makes
+  two logs under one name.
+
 ### What is in the database, and what must stay secret
 
 The database holds what the server cannot do without, including secrets
@@ -302,6 +331,12 @@ of its own:
   accounts' records could try to guess passwords offline, so keep backups
   as private as the server.
 - **The VAPID key** that signs push notifications.
+- **The key log and its VRF key.** The log of every key and device
+  list the server's accounts published, and the key that makes the tags
+  under which they are logged. A database without them starts a new
+  log, and every app that saw the old one says the log went back; see
+  [putting a copy back: the key log](#putting-a-copy-back-the-key-log). Someone with the VRF key could
+  tell which entries are whose.
 - **The federation signing keys**, when federation is on. Someone with
   one could send other servers requests in your server's name. If a copy
   of the database may have leaked, revoke the key in use; see
