@@ -3,7 +3,7 @@
 //! the server's own announcements.
 
 use bytes::{Bytes, BytesMut};
-use hermod_proto::{MAX_HISTORY_BYTES, Retention, StoredMessage, TurnInfo};
+use hermod_proto::{HistoryItem, MAX_HISTORY_BYTES, Retention, StoredMessage, TurnInfo};
 use sqlx::Row;
 use tokio_util::codec::{Decoder, Encoder, LengthDelimitedCodec};
 
@@ -213,6 +213,7 @@ impl Db {
         room: &str,
         owner: Option<&[u8]>,
         at: i64,
+        epoch: u64,
         data: &[u8],
     ) -> anyhow::Result<Option<u64>> {
         self.store(NewItem {
@@ -222,7 +223,7 @@ impl Db {
             at,
             data,
             frames: None,
-            epoch: 0,
+            epoch,
             millis: 0,
         })
         .await
@@ -296,7 +297,7 @@ impl Db {
     ) -> anyhow::Result<(Vec<StoredMessage>, bool)> {
         let floor = self.floor(room, Kind::Text, window).await?;
         let rows = sqlx::query(
-            "SELECT seq, at, data FROM room_items
+            "SELECT seq, at, epoch, data FROM room_items
              WHERE room = ? AND kind = 0 AND seq > ? AND seq >= ? AND at >= ?
              ORDER BY seq LIMIT ?",
         )
@@ -310,9 +311,12 @@ impl Db {
         let rows = rows.into_iter().map(|r| StoredMessage {
             seq: r.get::<i64, _>(0) as u64,
             at: r.get(1),
-            data: r.get(2),
+            item: HistoryItem {
+                epoch: r.get::<i64, _>(2) as u64,
+                data: r.get(3),
+            },
         });
-        Ok(batch(rows, limit, |m| m.data.len()))
+        Ok(batch(rows, limit, |m| m.item.data.len()))
     }
 
     /// Stored voice turns after `after`, oldest first, at most `limit` and
@@ -706,7 +710,7 @@ mod tests {
         let now = 1_000_000;
         for i in 0..5 {
             let seq = db
-                .store_text("r", None, now - 10 + i, &[i as u8])
+                .store_text("r", None, now - 10 + i, 0, &[i as u8])
                 .await
                 .unwrap();
             assert_eq!(seq, Some(i as u64 + 1));
@@ -774,7 +778,9 @@ mod tests {
         assert!(db.missed("r", 0, 10, voice).await.unwrap().0.is_empty());
         // The sequence goes on after deletions.
         assert_eq!(
-            db.store_text("r", Some(&[9; 32]), now, b"x").await.unwrap(),
+            db.store_text("r", Some(&[9; 32]), now, 0, b"x")
+                .await
+                .unwrap(),
             Some(7)
         );
 
@@ -860,7 +866,7 @@ mod tests {
         let big = vec![7u8; hermod_proto::MAX_MESSAGE];
         let fit = MAX_HISTORY_BYTES / big.len();
         for _ in 0..fit + 5 {
-            db.store_text("r", None, now, &big).await.unwrap();
+            db.store_text("r", None, now, 0, &big).await.unwrap();
         }
         let all = Window::text(Retention::ANY, now);
         let (got, more) = db.history("r", 0, 200, all).await.unwrap();
@@ -907,13 +913,13 @@ mod tests {
         );
         let other = crate::db::hub_key(&room('c'), "example.com");
         // A conversation of this server's own, older than everything.
-        db.store_text(&ours, None, 0, &[0; 100]).await.unwrap();
+        db.store_text(&ours, None, 0, 0, &[0; 100]).await.unwrap();
         // Then one other server sends a lot, into two of its rooms.
         for at in 1..=6 {
             let to = if at % 2 == 0 { &a } else { &b };
-            db.store_text(to, None, at, &[0; 100]).await.unwrap();
+            db.store_text(to, None, at, 0, &[0; 100]).await.unwrap();
         }
-        db.store_text(&other, None, 7, &[0; 100]).await.unwrap();
+        db.store_text(&other, None, 7, 0, &[0; 100]).await.unwrap();
         // Room for five: a server's share is one.
         db.cap_text(500).await.unwrap();
         let all = Window::text(Retention::ANY, 10);
@@ -934,7 +940,7 @@ mod tests {
     async fn text_has_a_cap_too() {
         let db = Db::open_in_memory().await.unwrap();
         for at in 0..4 {
-            db.store_text(if at % 2 == 0 { "a" } else { "b" }, None, at, &[0; 100])
+            db.store_text(if at % 2 == 0 { "a" } else { "b" }, None, at, 0, &[0; 100])
                 .await
                 .unwrap();
         }
@@ -963,11 +969,11 @@ mod tests {
         .unwrap()
         .unwrap();
         let room = hermod_proto::channel_room_id("news", "example.org", hermod_proto::Reach::Local);
-        db.store_text(&room, None, 1, b"sealed").await.unwrap();
+        db.store_text(&room, None, 1, 0, b"sealed").await.unwrap();
         db.set_room_retention(&room, kim, keep(1, 1, 1, 1))
             .await
             .unwrap();
-        db.store_text("other", None, 1, b"sealed").await.unwrap();
+        db.store_text("other", None, 1, 0, b"sealed").await.unwrap();
         assert!(db.delete_channel("news", "example.org").await.unwrap());
         assert_eq!(db.rooms_with_items().await.unwrap(), ["other"]);
         assert_eq!(db.room_retention(&room).await.unwrap(), None);
@@ -977,7 +983,7 @@ mod tests {
     #[tokio::test]
     async fn closing_a_room_without_a_group_still_deletes_its_history() {
         let db = Db::open_in_memory().await.unwrap();
-        db.store_text("r", None, 1, b"sealed").await.unwrap();
+        db.store_text("r", None, 1, 0, b"sealed").await.unwrap();
         assert!(!db.delete_room("r").await.unwrap(), "there was no room");
         assert!(db.rooms_with_items().await.unwrap().is_empty());
     }

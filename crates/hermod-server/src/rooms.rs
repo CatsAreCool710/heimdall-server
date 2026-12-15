@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 
 use hermod_proto::{
     AudioDown, AudioUp, ECHO_STREAM, LookupProblem, MAX_GROUP_MESSAGE, MAX_HISTORY_BATCH,
-    MAX_MESSAGE, MAX_MOVE_NOTE, MAX_NOTE, MAX_SEALED_WELCOME, MAX_TREE, REMOTE_PROOF_SECONDS,
-    Reach, Retention, RoomEvent, RoomRequest, ServerMessage, ServerRole, TREE_PART, room_id,
-    valid_room, verify_remote_room_proof, verify_room_proof,
+    MAX_HISTORY_ITEM, MAX_MESSAGE, MAX_MOVE_NOTE, MAX_NOTE, MAX_SEALED_WELCOME, MAX_TREE,
+    REMOTE_PROOF_SECONDS, Reach, Retention, RoomEvent, RoomRequest, ServerMessage, ServerRole,
+    TREE_PART, room_id, valid_room, verify_remote_room_proof, verify_room_proof,
 };
 
 use hermod_proto::due::{ACTION_SKEW_SECONDS, ActionKind, Due, SignedChannelAction};
@@ -94,15 +94,11 @@ pub struct Relay {
 /// What of `event` goes to a room's followers through their delivery
 /// queues, and so not to their connections directly: a follower keeps it
 /// under a number of its own before its devices hear of it.
+///
+/// A text message is not here: its history item, which a follower keeps,
+/// is not in the event, so the message's handler queues it itself.
 fn kept_item(event: &RoomEvent) -> Option<(i64, DeliveryItem)> {
     Some(match event {
-        RoomEvent::Message { seq, at, data, .. } => (
-            *at,
-            DeliveryItem::Message {
-                seq: *seq,
-                data: data.clone(),
-            },
-        ),
         RoomEvent::Removed { seq, .. } => (history::now(), DeliveryItem::Removed { seq: *seq }),
         RoomEvent::RetentionChanged { retention, .. } => (
             history::now(),
@@ -492,7 +488,10 @@ impl Rooms {
         // That a room closed goes both ways: its devices hear at once,
         // and the queue has its follower delete what it kept.
         let queued = (kept.is_some() && !matches!(event, RoomEvent::Closed { .. }))
-            || matches!(event, RoomEvent::TurnStored { .. });
+            || matches!(
+                event,
+                RoomEvent::TurnStored { .. } | RoomEvent::Message { .. }
+            );
         if let Some((at, item)) = kept {
             self.relay(room, at, item);
         }
@@ -2138,7 +2137,9 @@ fn not_for_remote(request: &RoomRequest) -> Option<&'static str> {
         | R::ClearListener { .. }
         | R::ListChannel { .. }
         | R::UnlistChannel { .. }
-        | R::AnswerJoinRequest { .. } => None,
+        | R::AnswerJoinRequest { .. }
+        | R::HistoryBundle { .. }
+        | R::HistoryBundleBad { .. } => None,
         R::Directory { .. }
         | R::ChannelFind { .. }
         | R::ChannelList { .. }
@@ -3085,6 +3086,8 @@ async fn handle_inner(
             proof,
             watch,
             accept,
+            // What a joiner is handed, which comes with the hand-off.
+            keep: _,
         } => {
             // Push watches stay with a device's own server.
             let watch = watch.filter(|_| !who.remote);
@@ -4630,7 +4633,20 @@ async fn handle_inner(
                 },
             );
         }
-        RoomRequest::Message { room, data, owner } => {
+        // The hand-off of history to a joiner comes with its due.
+        RoomRequest::HistoryBundle { .. } | RoomRequest::HistoryBundleBad { .. } => {
+            return Ok(send(RoomEvent::Error {
+                room: None,
+                request: None,
+                message: "No history is due here.".into(),
+            }));
+        }
+        RoomRequest::Message {
+            room,
+            data,
+            item,
+            owner,
+        } => {
             let owner = owner.filter(|o| o.len() == OWNER_LEN);
             if !open(&room) {
                 return Ok(send(RoomEvent::Error {
@@ -4639,7 +4655,7 @@ async fn handle_inner(
                     message: "Open the conversation first.".into(),
                 }));
             }
-            if data.len() > MAX_MESSAGE {
+            if data.len() > MAX_MESSAGE || item.data.len() > MAX_HISTORY_ITEM {
                 return Ok(send(RoomEvent::Error {
                     room: None,
                     request: None,
@@ -4666,12 +4682,15 @@ async fn handle_inner(
             // limit; otherwise live only, with no number.
             let keep = retention.keeps_text()
                 && db.room(&room).await?.is_some()
-                && state.throttle.store(user_id, data.len());
+                && state.throttle.store(user_id, item.data.len());
             let seq = if keep {
                 // The room lock is not held for a message, so the channel
                 // may have moved away since it was checked: then it is not
                 // kept there, nor sent on.
-                let Some(seq) = db.store_text(&room, owner.as_deref(), at, &data).await? else {
+                let Some(seq) = db
+                    .store_text(&room, owner.as_deref(), at, item.epoch, &item.data)
+                    .await?
+                else {
                     return Ok(send(RoomEvent::Error {
                         room: None,
                         request: None,
@@ -4684,14 +4703,28 @@ async fn handle_inner(
                 0
             };
             db.note_said(&room, at).await?;
+            let kept = (seq != 0).then(|| hermod_proto::keys::item_hash(&item.data));
+            let rooms = state.rooms.lock();
+            // A follower keeps the history item, and passes the message
+            // on to its devices.
+            rooms.keep_for_followers(
+                &room,
+                at,
+                DeliveryItem::Message {
+                    seq,
+                    data: data.clone(),
+                    item,
+                },
+            );
             // The sender too: it learns the number its message got.
-            state.rooms.lock().broadcast_all(
+            rooms.broadcast_all(
                 &room,
                 &RoomEvent::Message {
                     room: room.clone(),
                     seq,
                     at,
                     data,
+                    kept,
                 },
             );
         }

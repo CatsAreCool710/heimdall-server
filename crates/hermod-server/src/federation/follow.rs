@@ -26,8 +26,8 @@ use hermod_proto::federation::{
 };
 use hermod_proto::moderation::{PacketLength, VoiceQuality};
 use hermod_proto::{
-    AudioDown, AudioUp, LookupProblem, MAX_FRAME, MAX_HISTORY_BATCH, MAX_MESSAGE, MAX_NOTE,
-    MAX_STORED_TURN, REMOTE_PROOF_SECONDS, RoomEvent, RoomRequest, room_id, valid_room,
+    AudioDown, AudioUp, LookupProblem, MAX_FRAME, MAX_HISTORY_BATCH, MAX_HISTORY_ITEM, MAX_MESSAGE,
+    MAX_NOTE, MAX_STORED_TURN, REMOTE_PROOF_SECONDS, RoomEvent, RoomRequest, room_id, valid_room,
     verify_remote_room_proof,
 };
 use parking_lot::Mutex;
@@ -393,6 +393,8 @@ fn room_of(request: &RoomRequest) -> Option<&str> {
         | R::Kick { room, .. }
         | R::Nudge { room, .. }
         | R::Message { room, .. }
+        | R::HistoryBundle { room, .. }
+        | R::HistoryBundleBad { room, .. }
         | R::History { room, .. }
         | R::Missed { room, .. }
         | R::FetchTurn { room, .. }
@@ -443,6 +445,7 @@ fn event_room(event: &RoomEvent) -> Result<Option<&str>, ()> {
         | E::TicketsRevoked { room, .. }
         | E::Passes { room, .. }
         | E::Due { room, .. }
+        | E::HistoryBundle { room, .. }
         | E::GuestEnded { room }
         | E::ListenOnly { room }
         | E::ChannelListed { room, .. }
@@ -506,6 +509,7 @@ pub(crate) async fn route(
             proof,
             watch,
             accept,
+            keep,
         } if !hermod_proto::same_domain(&hub, &state.config.domain) => {
             // An account that is local to this server opens nothing at
             // another. A failed lookup refuses too.
@@ -533,6 +537,7 @@ pub(crate) async fn route(
                 proof,
                 watch,
                 accept,
+                keep,
             };
             open(state, &federation, conn, challenge, wanted);
             None
@@ -632,6 +637,8 @@ struct Wanted {
     /// to check and keep: passed on as it came. The ticket itself is
     /// sent to no server.
     accept: Option<hermod_proto::JoinAccept>,
+    /// The most history the device keeps, passed on as it came.
+    keep: Option<hermod_proto::Retention>,
 }
 
 /// Opens a room at another server for `conn`, or says why not.
@@ -650,6 +657,7 @@ fn open(
         proof,
         watch,
         accept,
+        keep,
     } = wanted;
     let send = |event: RoomEvent| state.rooms.lock().send(conn, &event);
     let refuse = |message: &str| {
@@ -709,6 +717,7 @@ fn open(
         proof,
         watch: None,
         accept,
+        keep,
     };
     let intro = LinkFrame::Conn {
         conn,
@@ -2107,8 +2116,8 @@ async fn take(
         }
     };
     match item {
-        DeliveryItem::Message { seq, data } => {
-            if data.len() > MAX_MESSAGE {
+        DeliveryItem::Message { seq, data, item } => {
+            if data.len() > MAX_MESSAGE || item.data.len() > MAX_HISTORY_ITEM {
                 return Ok(());
             }
             // A hub's clock does not put a message in the future here.
@@ -2117,7 +2126,10 @@ async fn take(
             // Kept only if the hub keeps it, so that a deletion there
             // always reaches the copy here.
             let own = if seq != 0 && retention.keeps_text() {
-                let own = db.store_hub_text(&key, seq, at, &data).await?.unwrap_or(0);
+                let own = db
+                    .store_hub_text(&key, seq, at, item.epoch, &item.data)
+                    .await?
+                    .unwrap_or(0);
                 db.prune_room(&key, retention, now()).await?;
                 own
             } else {
@@ -2128,6 +2140,7 @@ async fn take(
                 seq: own,
                 at,
                 data,
+                kept: (own != 0).then(|| hermod_proto::keys::item_hash(&item.data)),
             });
         }
         DeliveryItem::Turn {

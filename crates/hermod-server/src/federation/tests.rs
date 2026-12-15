@@ -2045,6 +2045,7 @@ async fn a_follower_is_held_to_its_own_accounts_and_fresh_proofs() {
             proof: key.prove_remote(&challenge, ORG, account, at),
             watch: Some("a watch the hub must never keep".into()),
             accept: None,
+            keep: None,
         },
     };
 
@@ -2085,6 +2086,7 @@ async fn a_follower_is_held_to_its_own_accounts_and_fresh_proofs() {
                 proof: key.prove(&challenge),
                 watch: None,
                 accept: None,
+                keep: None,
             },
         },
     )
@@ -2192,6 +2194,7 @@ async fn a_follower_sends_dues_only_for_its_own_accounts() {
                     proof: key.prove_remote(&challenge, ORG, account, at),
                     watch: None,
                     accept: None,
+                    keep: None,
                 },
             },
         )
@@ -2425,6 +2428,10 @@ async fn a_hub_delivers_only_into_rooms_this_servers_people_opened_there() {
         at,
         item: DeliveryItem::Message {
             seq,
+            item: hermod_proto::HistoryItem {
+                epoch: 0,
+                data: data.to_vec(),
+            },
             data: data.to_vec(),
         },
     };
@@ -2554,6 +2561,10 @@ async fn a_hub_delivers_no_more_in_a_minute_than_it_may() {
                     at,
                     item: DeliveryItem::Message {
                         seq: id,
+                        item: hermod_proto::HistoryItem {
+                            epoch: 0,
+                            data: b"hello".to_vec(),
+                        },
                         data: b"hello".to_vec(),
                     },
                 })
@@ -2594,6 +2605,10 @@ async fn a_hub_posts_no_more_bytes_than_it_may() {
                 at,
                 item: DeliveryItem::Message {
                     seq: id,
+                    item: hermod_proto::HistoryItem {
+                        epoch: 0,
+                        data: vec![7; 4096],
+                    },
                     data: vec![7; 4096],
                 },
             }];
@@ -2684,6 +2699,10 @@ async fn a_hub_whose_numbers_fell_behind_still_delivers() {
     let message = |seq: u64, data: &[u8]| {
         serde_json::to_vec(&DeliveryItem::Message {
             seq,
+            item: hermod_proto::HistoryItem {
+                epoch: 0,
+                data: data.to_vec(),
+            },
             data: data.to_vec(),
         })
         .unwrap()
@@ -2851,6 +2870,10 @@ async fn a_hub_put_back_from_a_copy_loses_nothing_that_waits_for_its_followers()
     let message = |seq: u64, data: &[u8]| {
         serde_json::to_vec(&DeliveryItem::Message {
             seq,
+            item: hermod_proto::HistoryItem {
+                epoch: 0,
+                data: data.to_vec(),
+            },
             data: data.to_vec(),
         })
         .unwrap()
@@ -3111,6 +3134,7 @@ async fn an_account_the_operator_cut_off_leaves_no_notes_and_opens_no_rooms() {
                 proof: key.prove_remote(&challenge, ORG, account, at),
                 watch: None,
                 accept: None,
+                keep: None,
             },
         }
     };
@@ -3260,6 +3284,7 @@ async fn blocking_a_server_closes_its_link_and_drops_what_waited_for_it() {
                 proof: key.prove_remote(&challenge, ORG, &sam, at),
                 watch: None,
                 accept: None,
+                keep: None,
             },
         },
     )
@@ -3358,6 +3383,7 @@ async fn a_follower_is_held_to_the_floor_and_the_frame_rate() {
             proof: key.prove_remote(&challenge, ORG, account, at),
             watch: None,
             accept: None,
+            keep: None,
         };
         say(&mut hostile, &LinkFrame::Request { conn, request }).await;
         hears(&mut hostile, |frame| {
@@ -3737,6 +3763,7 @@ async fn open_as(link: &mut Link, conn: u64, account: &str, key: &RoomKey) {
                 proof: key.prove_remote(&challenge, ORG, account, at),
                 watch: None,
                 accept: None,
+                keep: None,
             },
         },
     )
@@ -3912,15 +3939,18 @@ async fn a_hubs_number_that_comes_round_keeps_the_new_item_and_spares_the_old() 
     let db = Db::open_in_memory().await.unwrap();
     let key = crate::db::hub_key("room", ORG);
     let at = crate::history::now();
-    let old = db.store_hub_text(&key, 5, at, b"old").await.unwrap();
+    let old = db.store_hub_text(&key, 5, at, 0, b"old").await.unwrap();
     assert!(old.is_some());
     // The same item again is the one already kept.
-    assert_eq!(db.store_hub_text(&key, 5, at, b"old").await.unwrap(), old);
+    assert_eq!(
+        db.store_hub_text(&key, 5, at, 0, b"old").await.unwrap(),
+        old
+    );
     // The hub's database was put back, and it numbers a new message as
     // it numbered an older one. The new one is kept, under that number;
     // the old one stays, and no longer answers to it, so that deleting
     // the new one at the hub leaves the old one alone.
-    let new = db.store_hub_text(&key, 5, at, b"new").await.unwrap();
+    let new = db.store_hub_text(&key, 5, at, 0, b"new").await.unwrap();
     assert!(new.is_some() && new != old, "{new:?} and {old:?}");
     assert_eq!(db.seq_of_hub_item(&key, 5).await.unwrap(), new);
     assert_eq!(db.hub_seq_of(&key, old.unwrap()).await.unwrap(), None);
@@ -4014,11 +4044,11 @@ async fn a_report_passed_on_names_items_by_the_numbers_of_the_server_it_goes_to(
     net.db.opened_hub_room(&room, ORG, at).await.unwrap();
     let key = crate::db::hub_key(&room, ORG);
     for filler in [b"a", b"b", b"c"] {
-        net.db.store_hub_text(&key, 0, at, filler).await.unwrap();
+        net.db.store_hub_text(&key, 0, at, 0, filler).await.unwrap();
     }
     let own = net
         .db
-        .store_hub_text(&key, 41, at, b"sealed")
+        .store_hub_text(&key, 41, at, 0, b"sealed")
         .await
         .unwrap()
         .unwrap();

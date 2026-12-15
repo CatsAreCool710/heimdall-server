@@ -511,6 +511,7 @@ impl Person {
             proof: key.prove(&self.challenge),
             watch: watch.map(Into::into),
             accept: self.accept(key, &test_ticket(key), 0, false),
+            keep: None,
         }
     }
 
@@ -2403,6 +2404,7 @@ async fn rooms_open_only_with_their_key() {
         proof: other.prove(&kim.challenge),
         watch: None,
         accept: None,
+        keep: None,
     };
     send_room(&mut kim.ws, squat).await;
     assert!(matches!(
@@ -4427,6 +4429,7 @@ async fn sleeping_devices_get_encrypted_push() {
         // Watched only once open, below: that counts as listening too.
         watch: None,
         accept: None,
+        keep: None,
     };
     send_room(&mut phone, open).await;
     recv_room(&mut phone).await;
@@ -4885,11 +4888,17 @@ async fn messages_are_stored_numbered_and_removed() {
         use sha2::Digest;
         sha2::Sha256::digest(&token).to_vec()
     };
-    for text in [b"one".as_slice(), b"two"] {
+    // What goes out live is the MLS message; what is kept is its
+    // history item, with the epoch it was sealed in.
+    for (epoch, text) in [(3, b"one".as_slice()), (4, b"two")] {
         send_room(
             &mut kim.ws,
             RoomRequest::Message {
                 room: room.clone(),
+                item: hermod_proto::HistoryItem {
+                    epoch,
+                    data: [b"item ", text].concat(),
+                },
                 data: text.to_vec(),
                 owner: Some(owner.clone()),
             },
@@ -4897,10 +4906,18 @@ async fn messages_are_stored_numbered_and_removed() {
         .await;
     }
     for (seq, text) in [(1, b"one".as_slice()), (2, b"two")] {
+        // Live, it names the item kept for it, by the item's hash.
+        let kept = hermod_proto::keys::item_hash(&[b"item ", text].concat());
         for ws in [&mut kim.ws, &mut sam.ws] {
             match recv_room(ws).await {
-                RoomEvent::Message { seq: got, data, .. } => {
+                RoomEvent::Message {
+                    seq: got,
+                    data,
+                    kept: named,
+                    ..
+                } => {
                     assert_eq!((got, data.as_slice()), (seq, text));
+                    assert_eq!(named.as_deref(), Some(kept.as_slice()));
                 }
                 other => panic!("expected a message, got {other:?}"),
             }
@@ -4922,8 +4939,12 @@ async fn messages_are_stored_numbered_and_removed() {
         RoomEvent::History { messages, more, .. } => {
             assert_eq!(messages.len(), 1);
             assert_eq!(
-                (messages[0].seq, messages[0].data.as_slice()),
-                (2, b"two".as_slice())
+                (
+                    messages[0].seq,
+                    messages[0].item.epoch,
+                    messages[0].item.data.as_slice()
+                ),
+                (2, 4, b"item two".as_slice())
             );
             assert!(!more);
         }
@@ -4982,6 +5003,10 @@ async fn messages_are_stored_numbered_and_removed() {
         &mut kim.ws,
         RoomRequest::Message {
             room: room.clone(),
+            item: hermod_proto::HistoryItem {
+                epoch: 0,
+                data: b"live only".to_vec(),
+            },
             data: b"live only".to_vec(),
             owner: None,
         },
@@ -5502,7 +5527,7 @@ async fn a_name_taken_back_starts_its_room_over() {
     start_group(&mut sam, &lobby).await;
     server
         .db
-        .store_text(&lobby.id(), None, 1, b"sealed")
+        .store_text(&lobby.id(), None, 1, 0, b"sealed")
         .await
         .unwrap();
 
@@ -6038,6 +6063,10 @@ async fn channels_move_to_a_new_key() {
         },
         RoomRequest::Message {
             room: room.clone(),
+            item: hermod_proto::HistoryItem {
+                epoch: 0,
+                data: vec![1],
+            },
             data: vec![1],
             owner: None,
         },
@@ -8618,6 +8647,10 @@ async fn a_suspended_channel_opens_for_nobody_until_it_is_lifted() {
         &mut sam.ws,
         RoomRequest::Message {
             room: club.id(),
+            item: hermod_proto::HistoryItem {
+                epoch: 0,
+                data: b"hello".to_vec(),
+            },
             data: b"hello".to_vec(),
             owner: None,
         },
@@ -9661,6 +9694,7 @@ async fn open_signed(
             proof: key.prove(&person.challenge),
             watch: None,
             accept,
+            keep: None,
         },
     )
     .await;
@@ -11329,6 +11363,10 @@ async fn a_listing_follows_its_channel_to_a_new_key_and_ends_when_it_goes_public
     // that a channel was ever there.
     let to_the_old_room = || RoomRequest::Message {
         room: room.clone(),
+        item: hermod_proto::HistoryItem {
+            epoch: 0,
+            data: b"anyone here".to_vec(),
+        },
         data: b"anyone here".to_vec(),
         owner: None,
     };
@@ -12493,6 +12531,10 @@ async fn a_listener_is_refused_the_floor_and_messages() {
     };
     let write = || RoomRequest::Message {
         room: room.clone(),
+        item: hermod_proto::HistoryItem {
+            epoch: 0,
+            data: b"text".to_vec(),
+        },
         data: b"text".to_vec(),
         owner: None,
     };

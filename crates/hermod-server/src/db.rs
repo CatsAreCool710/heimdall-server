@@ -3781,7 +3781,7 @@ mod tests {
         let db = Db::open_in_memory().await.unwrap();
         let made = db.create_room("kept", b"auth", b"info", &[], false, None);
         assert_eq!(made.await.unwrap(), Ok(true));
-        db.store_text("kept", None, 1, b"sealed").await.unwrap();
+        db.store_text("kept", None, 1, 0, b"sealed").await.unwrap();
         assert!(!db.delete_room("kept").await.unwrap());
         let all = Window {
             since: 0,
@@ -4995,7 +4995,7 @@ mod tests {
         let (a, b) = (room("A"), room("B"));
         assert_eq!(try_move(&db, &a, &b, Some("B"), &state).await, Ok(false));
         // A message on its way as the channel moved is not kept there.
-        assert_eq!(db.store_text(&a, None, 1, b"late").await.unwrap(), None);
+        assert_eq!(db.store_text(&a, None, 1, 0, b"late").await.unwrap(), None);
         assert!(db.rooms_with_items().await.unwrap().is_empty());
         let made = db
             .create_channel("a", "example.org", None, None, hermod_proto::Reach::Local)
@@ -5209,7 +5209,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        db.store_text(&e, None, 1, b"theirs").await.unwrap();
+        db.store_text(&e, None, 1, 0, b"theirs").await.unwrap();
         db.add_welcome(&e, 0, b"theirs", false).await.unwrap();
         let moved = try_move(&db, "p0", &e, Some("E"), &state).await;
         assert_eq!(moved, Ok(true), "taken over");

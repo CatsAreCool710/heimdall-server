@@ -596,6 +596,7 @@ impl Person {
                 proof: key.prove(&self.challenge),
                 watch: None,
                 accept: self.accept(key, ticket, 0, false),
+                keep: None,
             },
             Some(hub) => {
                 let at = unix_now();
@@ -607,6 +608,7 @@ impl Person {
                     proof: key.prove_remote(&self.challenge, hub, &self.address, at),
                     watch: None,
                     accept: self.accept(key, ticket, 0, false),
+                    keep: None,
                 }
             }
         };
@@ -626,11 +628,17 @@ impl Person {
         .await
     }
 
-    /// Sends a sealed text message that `token` deletes.
+    /// Sends a sealed text message that `token` deletes: `data` goes
+    /// out live, and its history item, which servers keep, says so in
+    /// epoch [`KEPT_EPOCH`] ([`Person::history`]).
     async fn say(&mut self, key: &RoomKey, data: &[u8], token: &[u8]) {
         use sha2::Digest;
         self.ask(RoomRequest::Message {
             room: key.id(),
+            item: hermod_proto::HistoryItem {
+                epoch: KEPT_EPOCH,
+                data: [KEPT, data].concat(),
+            },
             data: data.to_vec(),
             owner: Some(sha2::Sha256::digest(token).to_vec()),
         })
@@ -646,7 +654,8 @@ impl Person {
         .await
     }
 
-    /// What this person's server keeps of the room, as (number, data).
+    /// What this person's server keeps of the room, as (number, data):
+    /// the history items [`Person::say`] sent, as it said them.
     async fn history(&mut self, key: &RoomKey) -> Vec<(u64, Vec<u8>)> {
         self.ask(RoomRequest::History {
             room: key.id(),
@@ -655,9 +664,16 @@ impl Person {
         })
         .await;
         self.find(|e| match e {
-            RoomEvent::History { messages, .. } => {
-                Some(messages.into_iter().map(|m| (m.seq, m.data)).collect())
-            }
+            RoomEvent::History { messages, .. } => Some(
+                messages
+                    .into_iter()
+                    .map(|m| {
+                        assert_eq!(m.item.epoch, KEPT_EPOCH, "kept with its epoch");
+                        let said = m.item.data.strip_prefix(KEPT).expect("the history item");
+                        (m.seq, said.to_vec())
+                    })
+                    .collect(),
+            ),
             _ => None,
         })
         .await
@@ -673,6 +689,13 @@ impl Person {
         self.event().await
     }
 }
+
+/// What marks a history item [`Person::say`] sent, apart from its live
+/// MLS message.
+const KEPT: &[u8] = b"kept: ";
+
+/// The epoch [`Person::say`] seals history items in.
+const KEPT_EPOCH: u64 = 7;
 
 fn at(name: &str, domain: &str) -> String {
     format!("{name}@{domain}")
@@ -1427,6 +1450,7 @@ async fn a_device_is_told_when_the_hub_cannot_be_asked() {
         proof,
         watch: None,
         accept: None,
+        keep: None,
     };
     let challenge = sam.challenge.clone();
     let address = sam.address.clone();
@@ -2806,6 +2830,10 @@ async fn a_hub_that_sends_more_bytes_than_it_may_waits_and_then_loses_the_link()
                 at: now,
                 item: DeliveryItem::Message {
                     seq: id,
+                    item: hermod_proto::HistoryItem {
+                        epoch: 0,
+                        data: vec![9; hermod_proto::MAX_MESSAGE],
+                    },
                     data: vec![9; hermod_proto::MAX_MESSAGE],
                 },
             })
@@ -2841,6 +2869,7 @@ async fn a_hub_that_sends_more_bytes_than_it_may_waits_and_then_loses_the_link()
                 seq: 0,
                 at: now,
                 data: vec![1; hermod_proto::MAX_MESSAGE],
+                kept: None,
             },
         },
     )
@@ -3211,8 +3240,11 @@ async fn a_channels_staff_act_from_another_server() {
         admin: Some(admin),
         token: None,
     };
-    let removes = |sealed: &[u8]| {
-        hermod_proto::keys::remote_remove_action(&hermod_proto::keys::item_hash(sealed))
+    // Signed for the history item the server keeps.
+    let removes = |said: &[u8]| {
+        hermod_proto::keys::remote_remove_action(&hermod_proto::keys::item_hash(
+            &[KEPT, said].concat(),
+        ))
     };
     // Not with a signature of someone who is not staff.
     sam.ask(remove(
@@ -3848,7 +3880,7 @@ async fn a_report_is_passed_on_only_as_its_reporter_allows() {
     for (theirs, data) in [(39, b"a"), (40, b"b"), (41, b"c")] {
         own = org
             .db
-            .store_hub_text(&followed, theirs, 1_765_400_000, data)
+            .store_hub_text(&followed, theirs, 1_765_400_000, 0, data)
             .await
             .unwrap();
     }
@@ -6785,6 +6817,7 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
                 // the account has keys.
                 accept: accept
                     .or_else(|| ticket.and_then(|ticket| person.accept(key, ticket, 0, false))),
+                keep: None,
             })
             .await;
         person
@@ -7012,6 +7045,10 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
     };
     let write = || RoomRequest::Message {
         room: room.clone(),
+        item: hermod_proto::HistoryItem {
+            epoch: 0,
+            data: b"text".to_vec(),
+        },
         data: b"text".to_vec(),
         owner: None,
     };
@@ -8509,6 +8546,7 @@ async fn a_guests_server_follows_the_channel_no_more_when_the_pass_ends() {
                     .as_secs(),
             ),
         ),
+        keep: None,
     })
     .await;
     bo.find(|e| matches!(e, RoomEvent::Opened { .. }).then_some(()))

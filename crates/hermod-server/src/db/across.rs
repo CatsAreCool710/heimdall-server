@@ -734,12 +734,13 @@ impl Db {
         key: &str,
         hub_seq: u64,
         at: i64,
+        epoch: u64,
         data: &[u8],
     ) -> anyhow::Result<Option<u64>> {
         if let Some(seq) = self.kept_hub_item(key, hub_seq, data).await? {
             return Ok(Some(seq));
         }
-        let Some(seq) = self.store_text(key, None, at, data).await? else {
+        let Some(seq) = self.store_text(key, None, at, epoch, data).await? else {
             return Ok(None);
         };
         sqlx::query("UPDATE room_items SET hub_seq = ? WHERE room = ? AND seq = ?")
