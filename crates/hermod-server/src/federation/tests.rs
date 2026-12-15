@@ -803,19 +803,27 @@ async fn accounts_are_looked_up_on_another_server_and_answers_are_kept() {
             .version
     };
     assert_eq!(version(&again), 1);
-    // A device that asks for a fresh answer gets one, once the kept
-    // one is FRESH_LOOKUP_SECONDS old: not twice in that time.
-    assert_eq!(version(&org_fed.lookup("Kim", NET, true).await.unwrap()), 1);
-    org.db
-        .age_remote_accounts(hermod_proto::FRESH_LOOKUP_SECONDS)
-        .await;
+    // A device that asks for a fresh answer gets one asked for after it
+    // asked. The other server is asked at most once in
+    // FRESH_LOOKUP_SECONDS: a fresh lookup soon after another waits for
+    // the rest of that time.
     assert_eq!(version(&org_fed.lookup("Kim", NET, true).await.unwrap()), 2);
     publish_list(&net, kim, "Kim", &secret, 3).await;
-    assert_eq!(version(&org_fed.lookup("Kim", NET, true).await.unwrap()), 2);
-    org.db.age_remote_accounts(LOOKUP_FRESH).await;
+    let asked = std::time::Instant::now();
+    assert_eq!(version(&org_fed.lookup("Kim", NET, true).await.unwrap()), 3);
+    assert!(
+        asked.elapsed() >= Duration::from_secs(1),
+        "asked again at once"
+    );
+    publish_list(&net, kim, "Kim", &secret, 4).await;
     assert_eq!(
         version(&org_fed.lookup("Kim", NET, false).await.unwrap()),
         3
+    );
+    org.db.age_remote_accounts(LOOKUP_FRESH).await;
+    assert_eq!(
+        version(&org_fed.lookup("Kim", NET, false).await.unwrap()),
+        4
     );
 
     // An account made since is found once the old answer is stale.

@@ -142,9 +142,9 @@ impl Federation {
     /// certificates, signed device list and sealed profile. An account
     /// that is not there has no identity. What `domain` answered last is
     /// used again for [`LOOKUP_FRESH`] seconds, unless the asker wants a
-    /// `fresh` answer and that one is [`FRESH_LOOKUP_SECONDS`] old: a
-    /// device asks so when a member shows keys or a device the last
-    /// answer did not have.
+    /// `fresh` answer: a device asks so when a member shows keys or a
+    /// device the last answer did not have. `domain` is asked then, once
+    /// the last answer is [`FRESH_LOOKUP_SECONDS`] old.
     pub(crate) async fn lookup(self: &Arc<Self>, name: &str, domain: &str, fresh: bool) -> Asked {
         if !self.allows(domain) {
             return Err(LookupProblem::NotFederating);
@@ -155,10 +155,15 @@ impl Federation {
         let address = address_key(name, domain);
         let at = now();
         match self.db.remote_account(&address).await {
-            Ok(Some(stored))
-                if at < stored.fetched_at + LOOKUP_FRESH
-                    && !(fresh && stored.fetched_at + FRESH_LOOKUP_SECONDS <= at) =>
-            {
+            // A fresh answer is one asked for after the device asked: one
+            // asked for a moment ago waits until it may ask again.
+            Ok(Some(stored)) if fresh => {
+                let wait = stored.fetched_at + FRESH_LOOKUP_SECONDS - at;
+                if wait > 0 {
+                    tokio::time::sleep(Duration::from_secs(wait.unsigned_abs())).await;
+                }
+            }
+            Ok(Some(stored)) if at < stored.fetched_at + LOOKUP_FRESH => {
                 if let Some(answer) = stored.answer(name) {
                     if stored.asked_at + NOTE_ASKED < at
                         && let Err(e) = self.db.asked_remote_account(&address, at).await
