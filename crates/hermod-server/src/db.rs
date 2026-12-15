@@ -27,6 +27,7 @@ mod dues;
 mod federation;
 mod guests;
 mod handoffs;
+mod keylog;
 mod listings;
 mod messages;
 mod reports;
@@ -1870,6 +1871,9 @@ impl Db {
     /// signed, with its version) are kept in the same transaction, so a
     /// lookup never finds the new keys without them. The caller has
     /// checked both.
+    /// `logged` goes into the key log, from its place `log_size`, in the
+    /// same transaction ([`crate::keylog`]).
+    #[allow(clippy::too_many_arguments)]
     pub async fn replace_identity(
         &self,
         user_id: i64,
@@ -1877,6 +1881,8 @@ impl Db {
         identity: &IdentityInfo,
         cert: Option<&DeviceCert>,
         list: Option<(u64, &SignedDeviceList)>,
+        log_size: u64,
+        logged: &[Vec<u8>],
     ) -> anyhow::Result<bool> {
         let list = match list {
             Some((version, list)) => Some((i64::try_from(version)?, serde_json::to_string(list)?)),
@@ -1907,6 +1913,7 @@ impl Db {
                 .execute(&mut *tx)
                 .await?;
         }
+        keylog::log(&mut tx, log_size, logged).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -1993,16 +2000,21 @@ impl Db {
 
     /// Keeps the account's signed list of its devices, if `version` is
     /// newer than the one kept. False if it is not: an old list is never
-    /// put back. The caller has checked the signature.
+    /// put back. The caller has checked the signature. `logged` goes into
+    /// the key log, from its place `log_size`, in the same transaction
+    /// ([`crate::keylog`]).
     pub async fn set_device_list(
         &self,
         user_id: i64,
         version: u64,
         list: &SignedDeviceList,
+        log_size: u64,
+        logged: &[Vec<u8>],
     ) -> anyhow::Result<bool> {
         let Ok(version) = i64::try_from(version) else {
             return Ok(false);
         };
+        let mut tx = self.pool.begin().await?;
         let done = sqlx::query(
             "UPDATE users SET device_list = ?, device_list_version = ? \
               WHERE id = ? AND device_list_version < ?",
@@ -2011,9 +2023,14 @@ impl Db {
         .bind(version)
         .bind(user_id)
         .bind(version)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        Ok(done.rows_affected() == 1)
+        if done.rows_affected() != 1 {
+            return Ok(false);
+        }
+        keylog::log(&mut tx, log_size, logged).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// The directory: an account in use, by name, with its published keys,
@@ -4038,15 +4055,31 @@ mod tests {
             list: vec![tag],
             signature: vec![tag; 64],
         };
-        assert!(db.set_device_list(kim.id, 2, &list(2)).await.unwrap());
-        assert!(!db.set_device_list(kim.id, 2, &list(3)).await.unwrap());
-        assert!(!db.set_device_list(kim.id, 1, &list(1)).await.unwrap());
+        assert!(
+            db.set_device_list(kim.id, 2, &list(2), 0, &[])
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.set_device_list(kim.id, 2, &list(3), 0, &[])
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.set_device_list(kim.id, 1, &list(1), 0, &[])
+                .await
+                .unwrap()
+        );
         assert_eq!(db.device_list(kim.id).await.unwrap(), Some(list(2)));
         assert_eq!(
             db.directory("kim").await.unwrap().unwrap().device_list,
             Some(list(2))
         );
-        assert!(db.set_device_list(kim.id, 3, &list(3)).await.unwrap());
+        assert!(
+            db.set_device_list(kim.id, 3, &list(3), 0, &[])
+                .await
+                .unwrap()
+        );
         // Another account cannot take the device id.
         let sam = db.create_user("Sam", "sam password").await.unwrap();
         assert!(

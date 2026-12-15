@@ -415,6 +415,8 @@ fn room_of(request: &RoomRequest) -> Option<&str> {
         | R::Watch { room, .. }
         | R::Unwatch { room, .. } => room,
         R::Directory { .. }
+        | R::LogEntries { .. }
+        | R::LogConsistency { .. }
         | R::ChannelFind { .. }
         | R::ChannelList { .. }
         | R::AskToJoin { .. }
@@ -473,6 +475,8 @@ fn event_room(event: &RoomEvent) -> Result<Option<&str>, ()> {
         E::Error { room, .. } => return Ok(room.as_deref()),
         E::Ready { .. }
         | E::DirectoryEntry { .. }
+        | E::LogEntries { .. }
+        | E::LogConsistency { .. }
         | E::Channel { .. }
         | E::ChannelOpen { .. }
         | E::ChannelList { .. }

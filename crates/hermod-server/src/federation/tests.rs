@@ -764,7 +764,7 @@ async fn publish_list(server: &Server, id: i64, name: &str, secret: &AccountSecr
     assert!(
         server
             .db
-            .set_device_list(id, version, &device_list(secret, &address, version))
+            .set_device_list(id, version, &device_list(secret, &address, version), 0, &[])
             .await
             .unwrap()
     );
@@ -2121,6 +2121,7 @@ async fn a_follower_is_held_to_its_own_accounts_and_fresh_proofs() {
         RoomRequest::Directory {
             name: "kim".into(),
             fresh: false,
+            log_size: None,
         },
         RoomRequest::Deliver {
             to: "kim".into(),

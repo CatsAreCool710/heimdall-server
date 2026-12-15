@@ -731,6 +731,7 @@ async fn people_look_each_other_up_across_servers() {
     sam.ask(RoomRequest::Directory {
         name: at("kim", NET),
         fresh: false,
+        log_size: None,
     })
     .await;
     match sam.event().await {
@@ -750,6 +751,7 @@ async fn people_look_each_other_up_across_servers() {
     sam.ask(RoomRequest::Directory {
         name: at("Nobody", NET),
         fresh: false,
+        log_size: None,
     })
     .await;
     assert!(matches!(
@@ -761,6 +763,7 @@ async fn people_look_each_other_up_across_servers() {
         sam.ask(RoomRequest::Directory {
             name: at("Kim", domain),
             fresh: false,
+            log_size: None,
         })
         .await;
         assert!(
@@ -779,6 +782,7 @@ async fn people_look_each_other_up_across_servers() {
     sam.ask(RoomRequest::Directory {
         name: at("sam", ORG),
         fresh: false,
+        log_size: None,
     })
     .await;
     assert!(matches!(
@@ -837,6 +841,7 @@ async fn people_look_each_other_up_across_servers() {
     sam.ask(RoomRequest::Directory {
         name: channel_at("Book Club", NET),
         fresh: false,
+        log_size: None,
     })
     .await;
     assert_eq!(
@@ -848,6 +853,7 @@ async fn people_look_each_other_up_across_servers() {
     sam.ask(RoomRequest::Directory {
         name: format!("@kim@{NET}"),
         fresh: false,
+        log_size: None,
     })
     .await;
     assert!(matches!(
@@ -1090,6 +1096,7 @@ async fn servers_that_do_not_federate_say_so() {
             .ask(RoomRequest::Directory {
                 name: address,
                 fresh: false,
+                log_size: None,
             })
             .await;
         match person.event().await {
@@ -8026,6 +8033,7 @@ async fn an_account_local_to_its_server_reaches_no_other_server() {
     kim.ask(RoomRequest::Directory {
         name: at("Sam", NET),
         fresh: false,
+        log_size: None,
     })
     .await;
     assert!(matches!(
@@ -8149,6 +8157,7 @@ async fn an_account_local_to_its_server_reaches_no_other_server() {
     sam.ask(RoomRequest::Directory {
         name: at("Kim", ORG),
         fresh: false,
+        log_size: None,
     })
     .await;
     // What Sam heard of his rooms before is dropped on the way.
@@ -8190,6 +8199,7 @@ async fn an_account_local_to_its_server_reaches_no_other_server() {
     kim.ask(RoomRequest::Directory {
         name: at("Sam", NET),
         fresh: false,
+        log_size: None,
     })
     .await;
     assert!(matches!(
@@ -8400,6 +8410,7 @@ async fn an_owner_makes_a_pairing_ticket_in_an_app() {
     sam.ask(RoomRequest::Directory {
         name: format!("Kim@{NET}"),
         fresh: false,
+        log_size: None,
     })
     .await;
     let problem = sam

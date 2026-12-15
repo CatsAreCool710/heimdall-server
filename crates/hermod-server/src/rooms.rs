@@ -2188,6 +2188,8 @@ fn not_for_remote(request: &RoomRequest) -> Option<&'static str> {
         | R::HistoryBundle { .. }
         | R::HistoryBundleBad { .. } => None,
         R::Directory { .. }
+        | R::LogEntries { .. }
+        | R::LogConsistency { .. }
         | R::ChannelFind { .. }
         | R::ChannelList { .. }
         | R::AskToJoin { .. }
@@ -2304,7 +2306,11 @@ async fn handle_inner(
         }));
     }
     match request {
-        RoomRequest::Directory { name, fresh } => {
+        RoomRequest::Directory {
+            name,
+            fresh,
+            log_size,
+        } => {
             let (name, domain) = match state.config.place(&name) {
                 Ok(placed) => placed,
                 Err(message) => {
@@ -2324,6 +2330,7 @@ async fn handle_inner(
                 bot: false,
                 closed: None,
                 server_keys: Vec::new(),
+                log: None,
                 problem,
             };
             if let Some(domain) = domain {
@@ -2359,6 +2366,7 @@ async fn handle_inner(
                             bot: entry.bot,
                             closed: entry.closed,
                             server_keys,
+                            log: None,
                             problem: None,
                         },
                         Err(problem) => unknown(address, Some(problem)),
@@ -2368,17 +2376,32 @@ async fn handle_inner(
                 return Ok(());
             }
             let event = match db.directory(&name).await? {
-                Some(entry) => RoomEvent::DirectoryEntry {
-                    name: entry.name,
-                    identity: Some(entry.identity),
-                    devices: entry.devices,
-                    device_list: entry.device_list,
-                    profile: entry.profile,
-                    bot: entry.bot,
-                    closed: None,
-                    server_keys: Vec::new(),
-                    problem: None,
-                },
+                Some(entry) => {
+                    // That the keys and list are logged: an account's
+                    // devices find what the server shows others of it.
+                    let log = state
+                        .key_log
+                        .proof(
+                            &entry.name,
+                            &entry.identity,
+                            entry.device_list.as_ref(),
+                            log_size,
+                        )
+                        .await?
+                        .map(Box::new);
+                    RoomEvent::DirectoryEntry {
+                        name: entry.name,
+                        identity: Some(entry.identity),
+                        devices: entry.devices,
+                        device_list: entry.device_list,
+                        profile: entry.profile,
+                        bot: entry.bot,
+                        closed: None,
+                        server_keys: Vec::new(),
+                        log,
+                        problem: None,
+                    }
+                }
                 // Closed by this server's staff: no keys, and the closure
                 // it signed, for members anywhere to take its devices out.
                 None => {
@@ -2395,10 +2418,50 @@ async fn handle_inner(
                             closed: Some(closure),
                             server_keys: crate::federation::keys::published(db, history::now())
                                 .await?,
+                            log: None,
                             problem: None,
                         },
                         None => unknown(name, None),
                     }
+                }
+            };
+            send(event);
+        }
+        RoomRequest::LogEntries { from, frontier } => {
+            let (head, entries, frontier) = state.key_log.entries(from, frontier).await?;
+            send(RoomEvent::LogEntries {
+                head,
+                from,
+                entries,
+                frontier,
+            });
+        }
+        RoomRequest::LogConsistency { domain, sizes } => {
+            if sizes.len() > 2 {
+                return Ok(send(RoomEvent::Error {
+                    room: None,
+                    request: Some("log_consistency".into()),
+                    message: "Something went wrong (ask about two sizes at most). Try again."
+                        .into(),
+                }));
+            }
+            let event = if hermod_proto::same_domain(&domain, &state.config.domain) {
+                let (head, proofs) = state.key_log.consistency(&sizes).await?;
+                RoomEvent::LogConsistency {
+                    domain,
+                    sizes,
+                    head: Some(head),
+                    proofs,
+                    problem: None,
+                }
+            } else {
+                // Another server's log: asked through federation.
+                RoomEvent::LogConsistency {
+                    domain,
+                    sizes,
+                    head: None,
+                    proofs: Vec::new(),
+                    problem: Some(LookupProblem::NotFederating),
                 }
             };
             send(event);

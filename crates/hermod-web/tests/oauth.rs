@@ -506,6 +506,7 @@ async fn apps_may_talk_but_not_change_the_account() {
             request: RoomRequest::Directory {
                 name: "Kim".into(),
                 fresh: false,
+                log_size: None,
             },
         },
     )

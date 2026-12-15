@@ -9,7 +9,7 @@
 //! name: the invite-only channels the account is a member of. Members
 //! anywhere else find it in the account's directory entry.
 
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::Signer;
 use hermod_proto::due::{ClosureKind, Due, ServerAccountClosure};
 
 use crate::db::{Account, Db};
@@ -27,20 +27,10 @@ pub async fn close(
     kind: ClosureKind,
 ) -> anyhow::Result<Vec<String>> {
     let now = history::now();
-    let keys = federation::keys::load(db, &config.federation, now).await?;
-    let stored = db.federation_keys().await?;
-    let key = stored
-        .iter()
-        .find(|k| k.id == keys.signer.id)
-        .ok_or_else(|| anyhow::anyhow!("the server's signing key went away"))?;
-    let seed: [u8; 32] = key
-        .secret
-        .as_slice()
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("the stored signing key is unreadable"))?;
+    let (key_id, key) = federation::keys::signing_key(db, &config.federation, now).await?;
     let address = hermod_proto::address_key(&account.username, &config.domain);
     let at = u64::try_from(now)?;
-    let signature = SigningKey::from_bytes(&seed)
+    let signature = key
         .sign(&ServerAccountClosure::signed_message(&address, kind, at))
         .to_bytes()
         .to_vec();
@@ -48,7 +38,7 @@ pub async fn close(
         account: address,
         kind,
         at,
-        key: key.id.clone(),
+        key: key_id,
         signature,
     };
     db.set_closure(&closure, account.local).await?;

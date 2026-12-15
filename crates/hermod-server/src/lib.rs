@@ -22,6 +22,7 @@ mod guests;
 mod handoffs;
 pub mod history;
 pub mod hub;
+pub mod keylog;
 pub mod logging;
 mod login_limits;
 mod push;
@@ -358,6 +359,8 @@ pub struct AppState {
     restart_now: Arc<tokio::sync::Notify>,
     /// Talking to other servers, where it is turned on.
     federation: Option<Arc<federation::Federation>>,
+    /// The log of this server's accounts' keys ([`keylog`]).
+    key_log: Arc<keylog::KeyLog>,
 }
 
 /// The server stopping: nothing new is let in once `stopping` is
@@ -424,8 +427,10 @@ impl AppState {
             federation::keys::load(&db, &config.federation, history::now()).await?;
             None
         };
+        let key_log = Arc::new(keylog::KeyLog::open(&db, &config).await?);
         Ok(AppState {
             federation,
+            key_log,
             settings: Arc::new(parking_lot::RwLock::new(settings)),
             auth,
             push,
@@ -1580,8 +1585,16 @@ async fn handle_inner(
             let starting_over = old.is_some_and(|old| old != identity);
             // Only if nobody changed them since they were read: two devices
             // at once must not both think theirs were kept.
-            if !db
-                .replace_identity(user_id, stored.as_deref(), &identity, device.as_ref(), list)
+            if !state
+                .key_log
+                .replace_identity(
+                    user_id,
+                    name,
+                    stored.as_deref(),
+                    &identity,
+                    device.as_ref(),
+                    list,
+                )
                 .await?
             {
                 if let Some(now) = db.identity(user_id).await? {
@@ -1650,7 +1663,11 @@ async fn handle_inner(
             };
             // Not newer: another device got there first. Everyone gets
             // what is kept, and this device makes its change again.
-            if db.set_device_list(user_id, opened.version, &list).await? {
+            if state
+                .key_log
+                .set_device_list(user_id, name, opened.version, &list)
+                .await?
+            {
                 dues::devices_changed(state, user_id, &opened.address, &list).await?;
             }
             send_devices(state, user_id).await?;

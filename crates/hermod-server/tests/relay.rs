@@ -970,6 +970,7 @@ async fn login_rules() {
         RoomRequest::Directory {
             name: "Kim".into(),
             fresh: false,
+            log_size: None,
         },
     )
     .await;
@@ -1572,6 +1573,7 @@ async fn admins_approve_sign_ups_and_disable_accounts() {
         RoomRequest::Directory {
             name: "Sam".into(),
             fresh: false,
+            log_size: None,
         },
     )
     .await;
@@ -1603,6 +1605,7 @@ async fn admins_approve_sign_ups_and_disable_accounts() {
         RoomRequest::Directory {
             name: "Sam".into(),
             fresh: false,
+            log_size: None,
         },
     )
     .await;
@@ -1727,6 +1730,7 @@ async fn identities_and_signed_devices_are_published() {
         RoomRequest::Directory {
             name: "kim@example.org".into(),
             fresh: false,
+            log_size: None,
         },
     )
     .await;
@@ -1749,6 +1753,7 @@ async fn identities_and_signed_devices_are_published() {
         RoomRequest::Directory {
             name: "Nobody".into(),
             fresh: false,
+            log_size: None,
         },
     )
     .await;
@@ -1903,6 +1908,7 @@ async fn signed_device_lists_are_kept_as_they_come_and_never_go_back() {
         RoomRequest::Directory {
             name: "KIM".into(),
             fresh: false,
+            log_size: None,
         },
     )
     .await;
@@ -1991,6 +1997,7 @@ async fn signed_device_lists_are_kept_as_they_come_and_never_go_back() {
         RoomRequest::Directory {
             name: "Kim".into(),
             fresh: false,
+            log_size: None,
         },
     )
     .await;
@@ -2049,6 +2056,7 @@ async fn names_are_the_same_however_they_are_written() {
             RoomRequest::Directory {
                 name: spelling.into(),
                 fresh: false,
+                log_size: None,
             },
         )
         .await;
@@ -2956,6 +2964,7 @@ async fn profiles_are_kept_sealed_and_handed_out_with_the_directory() {
         RoomRequest::Directory {
             name: "Sam".into(),
             fresh: false,
+            log_size: None,
         },
     )
     .await;
@@ -2994,6 +3003,7 @@ async fn profiles_are_kept_sealed_and_handed_out_with_the_directory() {
         RoomRequest::Directory {
             name: "sam".into(),
             fresh: false,
+            log_size: None,
         },
     )
     .await;
@@ -6962,6 +6972,7 @@ async fn admins_approve_bots_after_reading_what_they_do() {
         RoomRequest::Directory {
             name: "Sam".into(),
             fresh: false,
+            log_size: None,
         },
     )
     .await;
@@ -6992,6 +7003,7 @@ async fn admins_approve_bots_after_reading_what_they_do() {
         RoomRequest::Directory {
             name: "Sam".into(),
             fresh: false,
+            log_size: None,
         },
     )
     .await;
@@ -8376,6 +8388,7 @@ async fn a_suspended_account_cannot_log_in_until_the_time_has_passed() {
         RoomRequest::Directory {
             name: "Sam".into(),
             fresh: false,
+            log_size: None,
         },
     )
     .await;
@@ -9156,6 +9169,7 @@ async fn channels_and_people_are_told_apart_by_how_they_are_written() {
         RoomRequest::Directory {
             name: "#Hiking@example.org".into(),
             fresh: false,
+            log_size: None,
         },
     )
     .await;
@@ -9172,6 +9186,7 @@ async fn channels_and_people_are_told_apart_by_how_they_are_written() {
             RoomRequest::Directory {
                 name: typed.into(),
                 fresh: false,
+                log_size: None,
             },
         )
         .await;
@@ -13076,4 +13091,204 @@ async fn a_talk_at_the_limit_holds_a_join_no_longer() {
     );
     // The server looks four times a second.
     assert!(started.elapsed() < limit + Duration::from_secs(1));
+}
+
+/// What the directory gives of an account is in the server's key log, and
+/// the proof of it checks out as a device checks it: the keys and list
+/// logged under the account's tag, the log grown from the size the device
+/// kept, and the same log after the server starts again.
+#[tokio::test]
+async fn the_key_log_proves_what_the_directory_gives() {
+    use hermod_proto::keylog::{self, Entry, Frontier};
+    use hermod_proto::keys::DeviceEntry;
+    let server = start().await;
+    let secret = AccountSecret::generate();
+    let (mut pc, _) = login_as(&server.url, "Kim", "kim-pc-0001").await;
+    let list = |version: u64| {
+        secret.sign_device_list(
+            "kim@example.org",
+            version,
+            (1..=version)
+                .map(|n| DeviceEntry {
+                    device: format!("kim-pc-000{n}"),
+                    key: vec![n as u8; 32],
+                })
+                .collect(),
+        )
+    };
+    let devices_now = |m| match m {
+        ServerMessage::Devices { device_list, .. } => Some(device_list),
+        _ => None,
+    };
+    send(
+        &mut pc,
+        ClientMessage::SetIdentity {
+            identity: secret.identity_info(),
+            replace: false,
+            device: None,
+            device_list: Some(list(1)),
+        },
+    )
+    .await;
+    assert_eq!(wait_for(&mut pc, devices_now).await, Some(list(1)));
+
+    let (mut sam, welcome) = login_as(&server.url, "Sam", "sam-pc-0001").await;
+    let ServerMessage::Welcome { server_keys, .. } = welcome else {
+        unreachable!()
+    };
+    let lookup = |log_size| RoomRequest::Directory {
+        name: "Kim".into(),
+        fresh: false,
+        log_size,
+    };
+    let entry_of = |event| match event {
+        RoomEvent::DirectoryEntry {
+            identity,
+            device_list,
+            log,
+            ..
+        } => (
+            identity.unwrap(),
+            device_list.unwrap(),
+            log.expect("a proof"),
+        ),
+        other => panic!("{other:?}"),
+    };
+    send_room(&mut sam, lookup(None)).await;
+    let (identity, listed, proof) = entry_of(recv_room(&mut sam).await);
+    let known = proof
+        .check(
+            "example.org",
+            "kim@example.org",
+            &identity,
+            Some(&listed),
+            &server_keys,
+            None,
+        )
+        .expect("it checks out");
+    // The start, Kim's keys and Kim's list.
+    assert_eq!(known.head.size, 3);
+    // Not for Sam.
+    assert!(
+        proof
+            .check(
+                "example.org",
+                "sam@example.org",
+                &identity,
+                Some(&listed),
+                &server_keys,
+                None
+            )
+            .is_err()
+    );
+
+    // A new list is logged; the next answer grows from the head kept.
+    send(&mut pc, ClientMessage::SetDeviceList { list: list(2) }).await;
+    assert_eq!(wait_for(&mut pc, devices_now).await, Some(list(2)));
+    send_room(&mut sam, lookup(Some(known.head.size))).await;
+    let (identity, listed, proof) = entry_of(recv_room(&mut sam).await);
+    assert_eq!(listed, list(2));
+    let kept = proof
+        .check(
+            "example.org",
+            "kim@example.org",
+            &identity,
+            Some(&listed),
+            &server_keys,
+            Some(&known),
+        )
+        .expect("the log grew");
+    assert_eq!(kept.head.size, 4);
+
+    // The entries add up to the head, and three are under Kim's tag.
+    send_room(
+        &mut sam,
+        RoomRequest::LogEntries {
+            from: 0,
+            frontier: false,
+        },
+    )
+    .await;
+    let RoomEvent::LogEntries { head, entries, .. } = recv_room(&mut sam).await else {
+        panic!()
+    };
+    let mut frontier = Frontier::default();
+    for entry in &entries {
+        frontier.push(entry);
+    }
+    assert!(frontier.matches(&head) && head.holds("example.org", &server_keys));
+    let kims = entries
+        .iter()
+        .filter_map(|e| Entry::from_bytes(e))
+        .filter(|e| e.tag() == Some(proof.tag.as_slice()))
+        .count();
+    assert_eq!(kims, 3);
+    // The frontier alone, where a first device starts.
+    send_room(
+        &mut sam,
+        RoomRequest::LogEntries {
+            from: 0,
+            frontier: true,
+        },
+    )
+    .await;
+    let RoomEvent::LogEntries {
+        head,
+        frontier: Some(given),
+        ..
+    } = recv_room(&mut sam).await
+    else {
+        panic!()
+    };
+    assert!(given.checked().expect("well formed").matches(&head));
+
+    // Two heads of one log, against the newest.
+    send_room(
+        &mut sam,
+        RoomRequest::LogConsistency {
+            domain: "example.org".into(),
+            sizes: vec![known.head.size, 99],
+        },
+    )
+    .await;
+    let RoomEvent::LogConsistency {
+        head: Some(head),
+        proofs,
+        ..
+    } = recv_room(&mut sam).await
+    else {
+        panic!()
+    };
+    assert!(keylog::consistent(&known.head, &head, &proofs[0]));
+    assert!(
+        proofs[1].is_empty(),
+        "no proof for a size bigger than the log"
+    );
+
+    // The server starts again on the same database: the same log.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let again = format!("ws://{}/ws", listener.local_addr().unwrap());
+    tokio::spawn(serve_with(
+        listener,
+        Config {
+            domain: "example.org".into(),
+            ..Config::default()
+        },
+        server.db.clone(),
+        None,
+    ));
+    let (mut sam, _) = login_as(&again, "Sam", "sam-pc-0001").await;
+    send_room(&mut sam, lookup(Some(kept.head.size))).await;
+    let (identity, listed, proof) = entry_of(recv_room(&mut sam).await);
+    let after = proof
+        .check(
+            "example.org",
+            "kim@example.org",
+            &identity,
+            Some(&listed),
+            &server_keys,
+            Some(&kept),
+        )
+        .expect("the same log");
+    assert_eq!(after.head.root, kept.head.root);
 }

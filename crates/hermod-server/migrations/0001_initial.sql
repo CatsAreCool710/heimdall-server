@@ -787,6 +787,22 @@ CREATE TABLE restricted_remote (
 -- The newest one that is neither retired, revoked nor expired signs;
 -- the others stay published until they expire, so what they signed just
 -- before a change still checks out.
+-- Key transparency: this server's log of its accounts' key events, each
+-- entry as it was made, at its place in the log from 0. Never changed or
+-- cut: devices that saw a longer log warn when it goes back.
+CREATE TABLE key_log (
+    seq   INTEGER PRIMARY KEY,
+    entry BLOB NOT NULL
+);
+
+-- The key of the VRF that makes the log's account tags, made with the
+-- log. Never leaves the server: anyone with it could tell whose entries
+-- are whose.
+CREATE TABLE key_log_vrf (
+    id     INTEGER PRIMARY KEY CHECK (id = 1),
+    secret BLOB NOT NULL
+);
+
 CREATE TABLE federation_keys (
     id         TEXT PRIMARY KEY,
     -- The Ed25519 seed. Never leaves the server.

@@ -46,6 +46,28 @@ pub const NEW_KEY_WAIT: i64 = 2 * DOCUMENT_MAX_AGE;
 /// A day, in seconds.
 const DAY: i64 = 86_400;
 
+/// The key the server signs with at `now`, its id and its Ed25519
+/// key, made first if none can sign: what signs closures of its accounts
+/// and its key log's heads, with federation on or off.
+pub(crate) async fn signing_key(
+    db: &Db,
+    section: &FederationSection,
+    now: i64,
+) -> anyhow::Result<(String, ed25519_dalek::SigningKey)> {
+    let keys = load(db, section, now).await?;
+    let stored = db.federation_keys().await?;
+    let key = stored
+        .iter()
+        .find(|k| k.id == keys.signer.id)
+        .ok_or_else(|| anyhow::anyhow!("the server's signing key went away"))?;
+    let seed: [u8; 32] = key
+        .secret
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("the stored signing key is unreadable"))?;
+    Ok((key.id.clone(), ed25519_dalek::SigningKey::from_bytes(&seed)))
+}
+
 /// Whether a stored key signs at `now`, or will: it is neither revoked,
 /// expired nor replaced.
 fn in_use(key: &StoredKey, now: i64) -> bool {
