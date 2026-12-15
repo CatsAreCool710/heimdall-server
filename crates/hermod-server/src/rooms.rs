@@ -8,7 +8,7 @@
 //! which accounts are in which room while they are connected, and keeps
 //! channels' rules: an account they ban is refused and put out.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -142,6 +142,19 @@ struct RoomConn {
     /// `Commit` ([`RoomRequest::Tree`]). One at a time: a part for
     /// another room or epoch starts another.
     tree: Option<StagedTree>,
+    /// The rooms this connection was given the GroupInfo of to join
+    /// with, until its commit is taken: its commit is a join, which waits
+    /// out a talk ([`Rooms::hold`]).
+    joining: HashSet<String>,
+}
+
+/// A joiner's commit set aside while someone talks
+/// ([`Rooms::hold`]), with what it needs to be handled later.
+pub(crate) struct Held {
+    conn: RoomConnId,
+    who: Who,
+    challenge: Vec<u8>,
+    request: RoomRequest,
 }
 
 /// A ratchet tree as its parts come in.
@@ -204,6 +217,9 @@ struct LiveRoom {
     welcome_from: Option<(u64, Vec<i64>)>,
     /// Who carries the room's dues ([`crate::dues`]).
     carrying: Carrying,
+    /// Joiners' commits that came while someone talked, in the order
+    /// they came ([`Rooms::hold`]).
+    held: VecDeque<Held>,
 }
 
 /// Who is asked to carry a room's dues: one connection at a time.
@@ -405,6 +421,7 @@ impl Rooms {
                 cut_at: None,
                 hidden: false,
                 tree: None,
+                joining: HashSet::new(),
             },
         );
         self.next_conn
@@ -699,6 +716,7 @@ impl Rooms {
         if let Some(c) = self.conns.get_mut(&conn) {
             c.rooms.remove(room);
             c.keys.remove(room);
+            c.joining.remove(room);
         }
         self.drop_sub(conn, room, hidden);
     }
@@ -1294,6 +1312,12 @@ impl Rooms {
             *c = Carrying::default();
             return false;
         }
+        // No commit lands in someone's voice message: the dues wait for
+        // the talk to end, and are asked for again then
+        // ([`Rooms::waiting_for_carrier`]).
+        if live.talker.is_some() {
+            return false;
+        }
         c.refused.retain(|id, _| dues.iter().any(|(d, _)| d == id));
         let current = c.carrier.filter(|(conn, at)| {
             live.subs.values().any(|s| s == conn)
@@ -1415,6 +1439,7 @@ impl Rooms {
             .filter(|(_, live)| {
                 let c = &live.carrying;
                 c.waiting
+                    && live.talker.is_none()
                     && c.carrier.is_none_or(|(conn, at)| {
                         !live.subs.values().any(|s| *s == conn)
                             || now.saturating_duration_since(at) >= crate::dues::CARRY
@@ -1722,6 +1747,70 @@ impl Rooms {
         }
     }
 
+    /// `conn` was given `room`'s GroupInfo to join with: its next
+    /// commit there is a join.
+    pub fn fetched_to_join(&mut self, conn: RoomConnId, room: &str) {
+        if let Some(c) = self.conns.get_mut(&conn) {
+            c.joining.insert(room.to_string());
+        }
+    }
+
+    /// `conn`'s commit in `room` was taken: it is in the group.
+    fn joined(&mut self, conn: RoomConnId, room: &str) {
+        if let Some(c) = self.conns.get_mut(&conn) {
+            c.joining.remove(room);
+        }
+    }
+
+    /// Sets a joiner's commit aside while someone else talks in its
+    /// room, or while others are set aside there, so that it lands after
+    /// the voice message and in the order they came. Gives it back to
+    /// be handled now otherwise. [`Rooms::released`] lets them through.
+    fn hold(&mut self, held: Held) -> Option<Held> {
+        let RoomRequest::Commit { room, .. } = &held.request else {
+            return Some(held);
+        };
+        let joining = self
+            .conns
+            .get(&held.conn)
+            .is_some_and(|c| c.joining.contains(room));
+        let Some(live) = self.rooms.get_mut(room) else {
+            return Some(held);
+        };
+        let talking = live
+            .talker
+            .as_ref()
+            .is_some_and(|(talker, _, _)| *talker != held.conn);
+        if joining && (talking || !live.held.is_empty()) {
+            live.held.push_back(held);
+            None
+        } else {
+            Some(held)
+        }
+    }
+
+    /// The commits set aside in rooms where nobody talks now, or where
+    /// the talk has gone on for the room's talk time limit
+    /// (`max_talk`, or the channel's if shorter): a talk at the limit
+    /// holds a join no longer than that.
+    pub(crate) fn released(&mut self, max_talk: Duration) -> Vec<Vec<Held>> {
+        let conns = &self.conns;
+        let mut out = Vec::new();
+        for live in self.rooms.values_mut().filter(|l| !l.held.is_empty()) {
+            let limit = live.talk_limit.map_or(max_talk, |l| l.min(max_talk));
+            let over = live.talker.as_ref().is_none_or(|(talker, _, _)| {
+                conns
+                    .get(talker)
+                    .and_then(|c| c.talk.as_ref())
+                    .is_none_or(|(_, _, started)| started.elapsed() >= limit)
+            });
+            if over {
+                out.push(live.held.drain(..).collect());
+            }
+        }
+        out
+    }
+
     pub fn expire_talks(&mut self, max_talk: Duration) {
         let rooms = &self.rooms;
         let expired: Vec<RoomConnId> = self
@@ -1850,7 +1939,35 @@ async fn answer(
     challenge: &[u8],
     request: RoomRequest,
 ) {
-    if let Err(e) = handle_inner(state, conn, who, challenge, request).await {
+    let held = Held {
+        conn,
+        who,
+        challenge: challenge.to_vec(),
+        request,
+    };
+    let Some(held) = state.rooms.lock().hold(held) else {
+        return;
+    };
+    let_through(state, held).await
+}
+
+/// Handles the joiners' commits set aside in one room while someone
+/// talked ([`Rooms::released`]), one after another in the order they
+/// came.
+pub(crate) async fn release(state: &AppState, held: Vec<Held>) {
+    for held in held {
+        let_through(state, held).await;
+    }
+}
+
+async fn let_through(state: &AppState, held: Held) {
+    let Held {
+        conn,
+        who,
+        challenge,
+        request,
+    } = held;
+    if let Err(e) = handle_inner(state, conn, who, &challenge, request).await {
         tracing::error!("room request: {e:#}");
         state.rooms.lock().send(
             conn,
@@ -3824,6 +3941,7 @@ async fn handle_inner(
             // A room with no tree, as one that grew past the cap, sends
             // one empty part.
             if !caught_up {
+                state.rooms.lock().fetched_to_join(conn, &room);
                 let parts: Vec<&[u8]> = if tree.is_empty() {
                     vec![&[]]
                 } else {
@@ -3977,7 +4095,8 @@ async fn handle_inner(
             {
                 Some(new_epoch) => {
                     {
-                        let rooms = state.rooms.lock();
+                        let mut rooms = state.rooms.lock();
+                        rooms.joined(conn, &room);
                         // The sender hears first, so its next commit cannot overtake.
                         rooms.send(
                             conn,

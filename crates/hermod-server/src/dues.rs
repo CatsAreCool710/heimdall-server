@@ -420,6 +420,36 @@ mod tests {
         out
     }
 
+    /// While someone talks, nobody is asked to carry a due, so that no
+    /// commit lands in the voice message; once it ends, one is asked.
+    #[tokio::test]
+    async fn no_due_is_carried_during_a_talk() {
+        use hermod_proto::moderation::{PacketLength, VoiceQuality};
+        let state = state(Db::open_in_memory().await.unwrap()).await;
+        let (kim, mut kim_rx) = connect(&state, "kim@example.org", "r");
+        let (_bo, mut bo_rx) = connect(&state, "bo@example.org", "r");
+        let limits = (VoiceQuality::High, PacketLength::default());
+        let talking = state.rooms.lock().talk_start(
+            kim,
+            "r",
+            Vec::new(),
+            None,
+            None,
+            None,
+            VoiceQuality::Standard,
+            limits,
+        );
+        assert!(talking.is_some());
+        let due = raise(&state, "r", Due::Refresh).await.unwrap();
+        retry(&state, Instant::now() + CARRY).await.unwrap();
+        assert!(dues(&mut kim_rx).is_empty());
+        assert!(dues(&mut bo_rx).is_empty());
+
+        state.rooms.lock().talk_end(kim, None);
+        retry(&state, Instant::now()).await.unwrap();
+        assert_eq!(dues(&mut kim_rx), [(due, true)]);
+    }
+
     /// One connection at a time carries a room's dues; another is asked
     /// when it takes too long or refuses; a commit that names them makes
     /// them done.
