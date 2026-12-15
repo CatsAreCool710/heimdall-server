@@ -62,6 +62,15 @@ const ENDED_KEPT: Duration = Duration::from_secs(3);
 /// server's devices have open there.
 const SPARE_STREAMS: usize = 16;
 
+/// How long audio from a hub waits for the start of its turn. Audio
+/// comes on the voice link and the start on the live link, so the first
+/// frames of a turn can come first.
+const EARLY_KEPT: Duration = Duration::from_secs(1);
+
+/// Most frames from one hub that wait for their turn's start at once:
+/// a second of audio in the shortest packets.
+const MOST_EARLY: usize = 100;
+
 /// What a talk may send in a room whose hub has not said what it
 /// allows: the most there is.
 const ANY_VOICE: (VoiceQuality, PacketLength) = (VoiceQuality::High, PacketLength::Ms10);
@@ -165,6 +174,9 @@ struct Uplink {
     waiting: HashSet<(RoomConnId, String)>,
     /// The turns going on there, by the hub's number for each stream.
     streams: HashMap<u32, Stream>,
+    /// Audio that came before the start of its turn, and when
+    /// ([`EARLY_KEPT`]).
+    early: Vec<(Instant, AudioDown)>,
     /// Told when no room is open on the link, or being opened.
     idle: Arc<tokio::sync::Notify>,
     /// The voice link beside it, where audio for the hub goes.
@@ -203,6 +215,51 @@ impl Follow {
 }
 
 impl Following {
+    /// Passes a frame of a turn the hub started to this server's
+    /// devices that have its room open, under this server's number for
+    /// the turn.
+    fn pass_audio(&self, state: &AppState, hub: &str, down: AudioDown) {
+        let Some(stream) = self
+            .links
+            .get(hub)
+            .and_then(|link| link.streams.get(&down.stream))
+        else {
+            return;
+        };
+        if stream.ended.is_some() || !stream.limit.fits(down.payload.len()) {
+            return;
+        }
+        let frame = AudioDown {
+            stream: stream.own,
+            seq: down.seq,
+            payload: down.payload,
+        }
+        .encode();
+        let frame = bytes::Bytes::from(frame);
+        if let Some(conns) = self.rooms.get(&stream.key) {
+            let rooms = state.rooms.lock();
+            for conn in conns {
+                rooms.send_audio(*conn, &frame);
+            }
+        }
+    }
+
+    /// Passes on the audio that came before the start of the hub's turn
+    /// `theirs`, now that its start has gone to the devices.
+    fn pass_early(&mut self, state: &AppState, hub: &str, theirs: u32) {
+        let Some(link) = self.links.get_mut(hub) else {
+            return;
+        };
+        let (waited, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut link.early)
+            .into_iter()
+            .filter(|(at, _)| at.elapsed() < EARLY_KEPT)
+            .partition(|(_, down)| down.stream == theirs);
+        link.early = rest;
+        for (_, down) in waited {
+            self.pass_audio(state, hub, down);
+        }
+    }
+
     /// The hub `conn` has `room` open at, if it is another server.
     fn hub_of(&self, conn: RoomConnId, room: &str) -> Option<Arc<str>> {
         self.opens.get(&conn)?.get(room).cloned()
@@ -666,6 +723,7 @@ fn open(
             open: HashSet::new(),
             waiting: HashSet::new(),
             streams: HashMap::new(),
+            early: Vec::new(),
             idle: Arc::default(),
             voice: Voice::default(),
         }
@@ -1070,30 +1128,19 @@ impl Federation {
         let Ok(down) = AudioDown::decode(bytes) else {
             return;
         };
-        let following = self.follow.state.lock();
-        let Some(stream) = following
-            .links
-            .get(hub)
-            .and_then(|link| link.streams.get(&down.stream))
-        else {
+        let mut following = self.follow.state.lock();
+        let Some(link) = following.links.get_mut(hub) else {
             return;
         };
-        if stream.ended.is_some() || !stream.limit.fits(down.payload.len()) {
+        if !link.streams.contains_key(&down.stream) {
+            // Its turn's start is still on its way: it waits a moment.
+            link.early.retain(|(at, _)| at.elapsed() < EARLY_KEPT);
+            if link.early.len() < MOST_EARLY {
+                link.early.push((Instant::now(), down));
+            }
             return;
         }
-        let frame = AudioDown {
-            stream: stream.own,
-            seq: down.seq,
-            payload: down.payload,
-        }
-        .encode();
-        let frame = bytes::Bytes::from(frame);
-        if let Some(conns) = following.rooms.get(&stream.key) {
-            let rooms = state.rooms.lock();
-            for conn in conns {
-                rooms.send_audio(*conn, &frame);
-            }
-        }
+        following.pass_audio(state, hub, down);
     }
 
     /// `hub` says someone started talking in `room`, which it hosts:
@@ -1707,6 +1754,9 @@ async fn pass_event(
                 let mut following = follow.state.lock();
                 // A turn's stream has a number of this server's own.
                 let mut granted = None;
+                // The hub's number for a turn that starts, whose early
+                // audio goes once the devices are told.
+                let mut started = None;
                 match &mut event {
                     RoomEvent::TalkGranted { room, stream } => {
                         let key = hub_key(room, hub);
@@ -1722,6 +1772,7 @@ async fn pass_event(
                         let Some(own) = following.own_stream(state, hub, *stream, key) else {
                             return Ok(());
                         };
+                        started = Some(*stream);
                         *stream = own;
                     }
                     RoomEvent::Limits {
@@ -1842,6 +1893,11 @@ async fn pass_event(
                             .lock()
                             .send(conn, &RoomEvent::Banned { room: room.clone() });
                     }
+                }
+                // The turn's audio that came before its start goes now,
+                // after the start.
+                if let Some(theirs) = started {
+                    following.pass_early(state, hub, theirs);
                 }
             }
             for (key, watch) in unwatch {

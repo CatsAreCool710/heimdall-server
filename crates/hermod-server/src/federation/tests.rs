@@ -778,7 +778,7 @@ async fn accounts_are_looked_up_on_another_server_and_answers_are_kept() {
     let org_fed = org.federation().await;
 
     // However the name is written, the account as it spells itself.
-    let found = org_fed.lookup("kim", NET).await.unwrap();
+    let found = org_fed.lookup("kim", NET, false).await.unwrap();
     assert_eq!(found.name, "Kim");
     assert_eq!(found.identity, Some(secret.identity_info()));
     assert_eq!(found.profile.as_deref(), Some(&b"sealed profile"[..]));
@@ -786,13 +786,13 @@ async fn accounts_are_looked_up_on_another_server_and_answers_are_kept() {
     assert_eq!(list.open(&secret.identity_key()).unwrap().version, 1);
 
     // Nobody by that name: the name as asked, and nothing else.
-    let nobody = org_fed.lookup("Nobody", NET).await.unwrap();
+    let nobody = org_fed.lookup("Nobody", NET, false).await.unwrap();
     assert_eq!((nobody.name.as_str(), nobody.identity), ("Nobody", None));
 
     // An answer is used again for five minutes: the other server is not
     // asked, so it does not show what changed since.
     publish_list(&net, kim, "Kim", &secret, 2).await;
-    let again = org_fed.lookup("KIM", NET).await.unwrap();
+    let again = org_fed.lookup("KIM", NET, false).await.unwrap();
     let version = |entry: &RemoteAccount| {
         entry
             .device_list
@@ -803,13 +803,25 @@ async fn accounts_are_looked_up_on_another_server_and_answers_are_kept() {
             .version
     };
     assert_eq!(version(&again), 1);
+    // A device that asks for a fresh answer gets one, once the kept
+    // one is FRESH_LOOKUP_SECONDS old: not twice in that time.
+    assert_eq!(version(&org_fed.lookup("Kim", NET, true).await.unwrap()), 1);
+    org.db
+        .age_remote_accounts(hermod_proto::FRESH_LOOKUP_SECONDS)
+        .await;
+    assert_eq!(version(&org_fed.lookup("Kim", NET, true).await.unwrap()), 2);
+    publish_list(&net, kim, "Kim", &secret, 3).await;
+    assert_eq!(version(&org_fed.lookup("Kim", NET, true).await.unwrap()), 2);
     org.db.age_remote_accounts(LOOKUP_FRESH).await;
-    assert_eq!(version(&org_fed.lookup("Kim", NET).await.unwrap()), 2);
+    assert_eq!(
+        version(&org_fed.lookup("Kim", NET, false).await.unwrap()),
+        3
+    );
 
     // An account made since is found once the old answer is stale.
     assert!(
         org_fed
-            .lookup("nobody", NET)
+            .lookup("nobody", NET, false)
             .await
             .unwrap()
             .identity
@@ -818,7 +830,7 @@ async fn accounts_are_looked_up_on_another_server_and_answers_are_kept() {
     account(&net, "Nobody", 1).await;
     assert!(
         org_fed
-            .lookup("nobody", NET)
+            .lookup("nobody", NET, false)
             .await
             .unwrap()
             .identity
@@ -827,7 +839,7 @@ async fn accounts_are_looked_up_on_another_server_and_answers_are_kept() {
     org.db.age_remote_accounts(LOOKUP_FRESH).await;
     assert!(
         org_fed
-            .lookup("nobody", NET)
+            .lookup("nobody", NET, false)
             .await
             .unwrap()
             .identity
@@ -844,9 +856,9 @@ async fn accounts_are_looked_up_on_another_server_and_answers_are_kept() {
         } else {
             format!("stranger{n}")
         };
-        asking.push(tokio::spawn(
-            async move { (n, fed.lookup(&name, NET).await) },
-        ));
+        asking.push(tokio::spawn(async move {
+            (n, fed.lookup(&name, NET, false).await)
+        }));
     }
     for asked in asking {
         let (n, found) = asked.await.unwrap();
@@ -854,10 +866,17 @@ async fn accounts_are_looked_up_on_another_server_and_answers_are_kept() {
     }
 
     // A name that is no name is nobody, without asking anyone.
-    assert!(org_fed.lookup("", NET).await.unwrap().identity.is_none());
     assert!(
         org_fed
-            .lookup("kim@elsewhere", NET)
+            .lookup("", NET, false)
+            .await
+            .unwrap()
+            .identity
+            .is_none()
+    );
+    assert!(
+        org_fed
+            .lookup("kim@elsewhere", NET, false)
             .await
             .unwrap()
             .identity
@@ -884,7 +903,7 @@ async fn a_closed_account_is_answered_with_its_closure() {
         assert!(net.db.delete_user(&closed.username).await.unwrap());
     }
 
-    let found = org_fed.lookup("kim", NET).await.unwrap();
+    let found = org_fed.lookup("kim", NET, false).await.unwrap();
     assert_eq!(found.identity, None);
     let closure = found.closed.expect("no closure");
     assert_eq!(closure.kind, ClosureKind::Deleted);
@@ -892,9 +911,16 @@ async fn a_closed_account_is_answered_with_its_closure() {
     assert!(closure.holds(NET, &keys));
     assert!(!closure.holds(ORG, &keys));
     // Asked again, not kept as an account that is not there.
-    assert!(org_fed.lookup("Kim", NET).await.unwrap().closed.is_some());
+    assert!(
+        org_fed
+            .lookup("Kim", NET, false)
+            .await
+            .unwrap()
+            .closed
+            .is_some()
+    );
 
-    let local = org_fed.lookup("bo", NET).await.unwrap();
+    let local = org_fed.lookup("bo", NET, false).await.unwrap();
     assert_eq!((local.identity, local.closed), (None, None));
 }
 
@@ -935,7 +961,11 @@ async fn a_lookup_says_why_a_server_could_not_be_asked() {
         (OFF, LookupProblem::Refused),
         (COM, LookupProblem::Unreachable),
     ] {
-        assert_eq!(fed.lookup("Kim", domain).await, Err(problem), "{domain}");
+        assert_eq!(
+            fed.lookup("Kim", domain, false).await,
+            Err(problem),
+            "{domain}"
+        );
         assert_eq!(
             fed.find_channel("General", domain).await,
             Err(problem),
@@ -1057,7 +1087,7 @@ async fn a_server_that_answers_wrongly_is_not_believed() {
 
     for name in ["swapped", "extra", "missing", "elsewhere", "huge"] {
         assert_eq!(
-            fed.lookup(name, COM).await,
+            fed.lookup(name, COM, false).await,
             Err(LookupProblem::Unreachable),
             "{name}"
         );
@@ -1097,7 +1127,7 @@ async fn a_server_that_answers_wrongly_is_not_believed() {
     assert_eq!(version(&says("Kim3").await.unwrap(), &secret), Some(5));
     // And it stays the one handed out from memory.
     assert_eq!(
-        version(&fed.lookup("Kim", COM).await.unwrap(), &secret),
+        version(&fed.lookup("Kim", COM, false).await.unwrap(), &secret),
         Some(5)
     );
     // A list for another account does not count as a newer one.
@@ -1226,7 +1256,7 @@ async fn lookups_from_another_server_are_bounded() {
     // The asking server's people are told to try later, not that there
     // is no such account.
     assert_eq!(
-        org.federation().await.lookup("Kim", NET).await,
+        org.federation().await.lookup("Kim", NET, false).await,
         Err(LookupProblem::Unreachable)
     );
 }
@@ -1395,7 +1425,11 @@ async fn notes_from_another_server_are_checked_before_they_are_kept() {
 
     // The operator blocks example.org: its notes go from the inboxes, and
     // what was looked up on it is forgotten.
-    net.federation().await.lookup("Sam", ORG).await.unwrap();
+    net.federation()
+        .await
+        .lookup("Sam", ORG, false)
+        .await
+        .unwrap();
     assert!(
         net.db
             .remote_account(&hermod_proto::address_key("Sam", ORG))
@@ -2057,7 +2091,10 @@ async fn a_follower_is_held_to_its_own_accounts_and_fresh_proofs() {
             after: 0,
             limit: 10,
         },
-        RoomRequest::Directory { name: "kim".into() },
+        RoomRequest::Directory {
+            name: "kim".into(),
+            fresh: false,
+        },
         RoomRequest::Deliver {
             to: "kim".into(),
             data: vec![1],
@@ -4506,7 +4543,12 @@ async fn an_account_local_to_its_server_is_answered_like_one_that_is_not_there()
         assert_eq!(waiting().await, 1);
     }
     // The other server's own lookup finds nobody, and says no more.
-    let asked = org.federation().await.lookup("Kim", NET).await.unwrap();
+    let asked = org
+        .federation()
+        .await
+        .lookup("Kim", NET, false)
+        .await
+        .unwrap();
     assert_eq!((asked.name.as_str(), asked.identity), ("Kim", None));
     assert!(asked.devices.is_empty() && asked.device_list.is_none() && asked.profile.is_none());
 

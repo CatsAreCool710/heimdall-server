@@ -11,11 +11,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use hermod_proto::Reach;
 use hermod_proto::federation::{
     AskAnswer, AskQuery, ChannelAnswer, ChannelListAnswer, ChannelListQuery, ChannelQuery,
     DirectoryAnswer, DirectoryQuery, MAX_DIRECTORY_BATCH, Note, RemoteAccount,
 };
+use hermod_proto::{FRESH_LOOKUP_SECONDS, Reach};
 use hermod_proto::{LookupProblem, address_key, user_key};
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
@@ -140,8 +140,12 @@ impl StoredRemote {
 impl Federation {
     /// What `domain` publishes of its account `name`: its keys, device
     /// certificates, signed device list and sealed profile. An account
-    /// that is not there has no identity.
-    pub(crate) async fn lookup(self: &Arc<Self>, name: &str, domain: &str) -> Asked {
+    /// that is not there has no identity. What `domain` answered last is
+    /// used again for [`LOOKUP_FRESH`] seconds, unless the asker wants a
+    /// `fresh` answer and that one is [`FRESH_LOOKUP_SECONDS`] old: a
+    /// device asks so when a member shows keys or a device the last
+    /// answer did not have.
+    pub(crate) async fn lookup(self: &Arc<Self>, name: &str, domain: &str, fresh: bool) -> Asked {
         if !self.allows(domain) {
             return Err(LookupProblem::NotFederating);
         }
@@ -151,7 +155,10 @@ impl Federation {
         let address = address_key(name, domain);
         let at = now();
         match self.db.remote_account(&address).await {
-            Ok(Some(stored)) if at < stored.fetched_at + LOOKUP_FRESH => {
+            Ok(Some(stored))
+                if at < stored.fetched_at + LOOKUP_FRESH
+                    && !(fresh && stored.fetched_at + FRESH_LOOKUP_SECONDS <= at) =>
+            {
                 if let Some(answer) = stored.answer(name) {
                     if stored.asked_at + NOTE_ASKED < at
                         && let Err(e) = self.db.asked_remote_account(&address, at).await

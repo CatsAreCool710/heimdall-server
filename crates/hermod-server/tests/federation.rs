@@ -691,6 +691,7 @@ async fn people_look_each_other_up_across_servers() {
     // she spells herself.
     sam.ask(RoomRequest::Directory {
         name: at("kim", NET),
+        fresh: false,
     })
     .await;
     match sam.event().await {
@@ -709,6 +710,7 @@ async fn people_look_each_other_up_across_servers() {
     // Nobody by that name there: no account, and no problem either.
     sam.ask(RoomRequest::Directory {
         name: at("Nobody", NET),
+        fresh: false,
     })
     .await;
     assert!(matches!(
@@ -719,6 +721,7 @@ async fn people_look_each_other_up_across_servers() {
     for domain in [COM, "not a domain"] {
         sam.ask(RoomRequest::Directory {
             name: at("Kim", domain),
+            fresh: false,
         })
         .await;
         assert!(
@@ -736,6 +739,7 @@ async fn people_look_each_other_up_across_servers() {
     // Sam's own server, named in full, is still just Sam's server.
     sam.ask(RoomRequest::Directory {
         name: at("sam", ORG),
+        fresh: false,
     })
     .await;
     assert!(matches!(
@@ -793,6 +797,7 @@ async fn people_look_each_other_up_across_servers() {
     // A channel is no person, and a person may have @ in front.
     sam.ask(RoomRequest::Directory {
         name: channel_at("Book Club", NET),
+        fresh: false,
     })
     .await;
     assert_eq!(
@@ -803,6 +808,7 @@ async fn people_look_each_other_up_across_servers() {
     );
     sam.ask(RoomRequest::Directory {
         name: format!("@kim@{NET}"),
+        fresh: false,
     })
     .await;
     assert!(matches!(
@@ -1041,7 +1047,12 @@ async fn servers_that_do_not_federate_say_so() {
     let mut ana = Person::login(quiet, "Ana", "ana-device").await;
 
     let looks_up = async |person: &mut Person, address: String| {
-        person.ask(RoomRequest::Directory { name: address }).await;
+        person
+            .ask(RoomRequest::Directory {
+                name: address,
+                fresh: false,
+            })
+            .await;
         match person.event().await {
             RoomEvent::DirectoryEntry {
                 identity: None,
@@ -2351,6 +2362,27 @@ async fn a_hub_that_is_not_what_it_should_be_is_not_believed() {
     )
     .await;
     sam.quiet().await;
+
+    // Audio that comes before its turn's start, as datagrams on the
+    // voice link can, waits a moment for the start on the live link,
+    // and reaches him after it.
+    for seq in 0..3 {
+        hub_audio(&voice, 6, seq, 6);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    hub_says(&mut hub, &to_sam(started(&room, 6))).await;
+    let (early, _) = sam.started().await;
+    sam.hears_frames(early, 0..3, 6).await;
+    hub_says(
+        &mut hub,
+        &to_sam(RoomEvent::TalkEnded {
+            room: room.clone(),
+            stream: 6,
+            reason: None,
+        }),
+    )
+    .await;
+    assert_eq!(sam.ended().await, (early, None));
 
     // A turn in his room reaches him under a number of his own server,
     // with its audio.
@@ -7930,6 +7962,7 @@ async fn an_account_local_to_its_server_reaches_no_other_server() {
     // channel looked for, a public list, a request to join.
     kim.ask(RoomRequest::Directory {
         name: at("Sam", NET),
+        fresh: false,
     })
     .await;
     assert!(matches!(
@@ -8052,6 +8085,7 @@ async fn an_account_local_to_its_server_reaches_no_other_server() {
     // for nobody is.
     sam.ask(RoomRequest::Directory {
         name: at("Kim", ORG),
+        fresh: false,
     })
     .await;
     // What Sam heard of his rooms before is dropped on the way.
@@ -8092,6 +8126,7 @@ async fn an_account_local_to_its_server_reaches_no_other_server() {
     assert_eq!(told_local(&mut phone).await, (false, false));
     kim.ask(RoomRequest::Directory {
         name: at("Sam", NET),
+        fresh: false,
     })
     .await;
     assert!(matches!(
@@ -8301,6 +8336,7 @@ async fn an_owner_makes_a_pairing_ticket_in_an_app() {
     // The two servers' people find each other now.
     sam.ask(RoomRequest::Directory {
         name: format!("Kim@{NET}"),
+        fresh: false,
     })
     .await;
     let problem = sam

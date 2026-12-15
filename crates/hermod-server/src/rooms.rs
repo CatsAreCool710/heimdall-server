@@ -2062,7 +2062,7 @@ async fn handle_inner(
         }));
     }
     match request {
-        RoomRequest::Directory { name } => {
+        RoomRequest::Directory { name, fresh } => {
             let (name, domain) = match state.config.place(&name) {
                 Ok(placed) => placed,
                 Err(message) => {
@@ -2094,7 +2094,9 @@ async fn handle_inner(
                         _ if who.local => Err(LookupProblem::LocalAccount),
                         (None, _) => Err(LookupProblem::NotFederating),
                         (Some(_), Err(_)) => Err(LookupProblem::Unreachable),
-                        (Some(federation), Ok(domain)) => federation.lookup(&name, &domain).await,
+                        (Some(federation), Ok(domain)) => {
+                            federation.lookup(&name, &domain, fresh).await
+                        }
                     };
                     // A closure comes with the keys it is checked against.
                     let server_keys = match (&found, &state.federation) {
@@ -5343,7 +5345,7 @@ async fn published_key(
         return Ok(None);
     };
     Ok(federation
-        .lookup(name, domain)
+        .lookup(name, domain, false)
         .await
         .ok()
         .and_then(|entry| entry.identity)

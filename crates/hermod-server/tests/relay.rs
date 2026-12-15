@@ -936,7 +936,14 @@ async fn login_rules() {
 
     // A room request before logging in gets nowhere.
     let mut ws = Ws::connect(&server.url).await;
-    send_room(&mut ws, RoomRequest::Directory { name: "Kim".into() }).await;
+    send_room(
+        &mut ws,
+        RoomRequest::Directory {
+            name: "Kim".into(),
+            fresh: false,
+        },
+    )
+    .await;
     assert!(matches!(recv(&mut ws).await, ServerMessage::Error { .. }));
 }
 
@@ -1531,7 +1538,14 @@ async fn admins_approve_sign_ups_and_disable_accounts() {
         matches!(m, ServerMessage::Devices { .. }).then_some(())
     })
     .await;
-    send_room(&mut sam.ws, RoomRequest::Directory { name: "Sam".into() }).await;
+    send_room(
+        &mut sam.ws,
+        RoomRequest::Directory {
+            name: "Sam".into(),
+            fresh: false,
+        },
+    )
+    .await;
     assert!(matches!(
         recv_room(&mut sam.ws).await,
         RoomEvent::DirectoryEntry {
@@ -1555,7 +1569,14 @@ async fn admins_approve_sign_ups_and_disable_accounts() {
     // Gone from the directory, with the server's signed word that it
     // banned him, so the others in his conversations take his devices
     // out on it.
-    send_room(&mut kim, RoomRequest::Directory { name: "Sam".into() }).await;
+    send_room(
+        &mut kim,
+        RoomRequest::Directory {
+            name: "Sam".into(),
+            fresh: false,
+        },
+    )
+    .await;
     let RoomEvent::DirectoryEntry {
         identity: None,
         closed: Some(closure),
@@ -1676,6 +1697,7 @@ async fn identities_and_signed_devices_are_published() {
         &mut phone,
         RoomRequest::Directory {
             name: "kim@example.org".into(),
+            fresh: false,
         },
     )
     .await;
@@ -1697,6 +1719,7 @@ async fn identities_and_signed_devices_are_published() {
         &mut phone,
         RoomRequest::Directory {
             name: "Nobody".into(),
+            fresh: false,
         },
     )
     .await;
@@ -1846,7 +1869,14 @@ async fn signed_device_lists_are_kept_as_they_come_and_never_go_back() {
     };
     assert_eq!(device_list, Some(second.clone()));
     let mut sam = connect(&server.url, "Sam").await;
-    send_room(&mut sam.ws, RoomRequest::Directory { name: "KIM".into() }).await;
+    send_room(
+        &mut sam.ws,
+        RoomRequest::Directory {
+            name: "KIM".into(),
+            fresh: false,
+        },
+    )
+    .await;
     let RoomEvent::DirectoryEntry {
         identity,
         device_list,
@@ -1927,7 +1957,14 @@ async fn signed_device_lists_are_kept_as_they_come_and_never_go_back() {
     .await;
     assert_eq!(certs, vec![cert]);
     assert_eq!(list, Some(with_keys.clone()));
-    send_room(&mut sam.ws, RoomRequest::Directory { name: "Kim".into() }).await;
+    send_room(
+        &mut sam.ws,
+        RoomRequest::Directory {
+            name: "Kim".into(),
+            fresh: false,
+        },
+    )
+    .await;
     let RoomEvent::DirectoryEntry {
         identity,
         device_list,
@@ -1982,6 +2019,7 @@ async fn names_are_the_same_however_they_are_written() {
             &mut kim.ws,
             RoomRequest::Directory {
                 name: spelling.into(),
+                fresh: false,
             },
         )
         .await;
@@ -2759,7 +2797,14 @@ async fn profiles_are_kept_sealed_and_handed_out_with_the_directory() {
 
     // No profile yet.
     let mut kim = connect(&server.url, "Kim").await;
-    send_room(&mut kim.ws, RoomRequest::Directory { name: "Sam".into() }).await;
+    send_room(
+        &mut kim.ws,
+        RoomRequest::Directory {
+            name: "Sam".into(),
+            fresh: false,
+        },
+    )
+    .await;
     assert!(matches!(
         recv_room(&mut kim.ws).await,
         RoomEvent::DirectoryEntry {
@@ -2790,7 +2835,14 @@ async fn profiles_are_kept_sealed_and_handed_out_with_the_directory() {
     .await;
 
     // The directory hands it out as it came; only the key opens it.
-    send_room(&mut kim.ws, RoomRequest::Directory { name: "sam".into() }).await;
+    send_room(
+        &mut kim.ws,
+        RoomRequest::Directory {
+            name: "sam".into(),
+            fresh: false,
+        },
+    )
+    .await;
     let RoomEvent::DirectoryEntry {
         profile: Some(data),
         identity: Some(identity),
@@ -6720,7 +6772,14 @@ async fn admins_approve_bots_after_reading_what_they_do() {
     assert_eq!(bots[0].name, "Sam");
     assert_eq!(bots[0].about, "A bridge to the weather radio, run by Sam.");
     // Not a bot until then.
-    send_room(&mut kim, RoomRequest::Directory { name: "Sam".into() }).await;
+    send_room(
+        &mut kim,
+        RoomRequest::Directory {
+            name: "Sam".into(),
+            fresh: false,
+        },
+    )
+    .await;
     assert!(matches!(
         recv_room(&mut kim).await,
         RoomEvent::DirectoryEntry { bot: false, .. }
@@ -6743,7 +6802,14 @@ async fn admins_approve_bots_after_reading_what_they_do() {
             pending: false
         }
     );
-    send_room(&mut kim, RoomRequest::Directory { name: "Sam".into() }).await;
+    send_room(
+        &mut kim,
+        RoomRequest::Directory {
+            name: "Sam".into(),
+            fresh: false,
+        },
+    )
+    .await;
     assert!(matches!(
         recv_room(&mut kim).await,
         RoomEvent::DirectoryEntry { bot: true, .. }
@@ -8120,7 +8186,14 @@ async fn a_suspended_account_cannot_log_in_until_the_time_has_passed() {
     );
 
     // Like a disabled account, it is not in the directory meanwhile.
-    send_room(&mut kim, RoomRequest::Directory { name: "Sam".into() }).await;
+    send_room(
+        &mut kim,
+        RoomRequest::Directory {
+            name: "Sam".into(),
+            fresh: false,
+        },
+    )
+    .await;
     assert!(matches!(
         recv_room(&mut kim).await,
         RoomEvent::DirectoryEntry { identity: None, .. }
@@ -8893,6 +8966,7 @@ async fn channels_and_people_are_told_apart_by_how_they_are_written() {
         &mut kim,
         RoomRequest::Directory {
             name: "#Hiking@example.org".into(),
+            fresh: false,
         },
     )
     .await;
@@ -8904,7 +8978,14 @@ async fn channels_and_people_are_told_apart_by_how_they_are_written() {
     // A person's whole address may have @ in front. It is never given
     // back that way.
     for typed in ["sam", "sam@example.org", "@sam@example.org"] {
-        send_room(&mut kim, RoomRequest::Directory { name: typed.into() }).await;
+        send_room(
+            &mut kim,
+            RoomRequest::Directory {
+                name: typed.into(),
+                fresh: false,
+            },
+        )
+        .await;
         let RoomEvent::DirectoryEntry { name, .. } = recv_room(&mut kim).await else {
             panic!("{typed}")
         };

@@ -503,7 +503,10 @@ async fn apps_may_talk_but_not_change_the_account() {
     ws_send(
         &mut ws,
         ClientMessage::Room {
-            request: RoomRequest::Directory { name: "Kim".into() },
+            request: RoomRequest::Directory {
+                name: "Kim".into(),
+                fresh: false,
+            },
         },
     )
     .await;
