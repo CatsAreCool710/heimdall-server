@@ -2344,12 +2344,17 @@ async fn handle_inner(
                         (None, _) => Err(LookupProblem::NotFederating),
                         (Some(_), Err(_)) => Err(LookupProblem::Unreachable),
                         (Some(federation), Ok(domain)) => {
-                            federation.lookup(&name, &domain, fresh).await
+                            federation
+                                .lookup_since(&name, &domain, fresh, log_size)
+                                .await
                         }
                     };
-                    // A closure comes with the keys it is checked against.
+                    // A closure, and a key log's head, come with the keys
+                    // they are checked against.
                     let server_keys = match (&found, &state.federation) {
-                        (Ok(entry), Some(federation)) if entry.closed.is_some() => {
+                        (Ok(entry), Some(federation))
+                            if entry.closed.is_some() || entry.log.is_some() =>
+                        {
                             federation.published_keys(&domain).await
                         }
                         _ => Vec::new(),
@@ -2366,7 +2371,7 @@ async fn handle_inner(
                             bot: entry.bot,
                             closed: entry.closed,
                             server_keys,
-                            log: None,
+                            log: entry.log,
                             problem: None,
                         },
                         Err(problem) => unknown(address, Some(problem)),
@@ -2386,6 +2391,7 @@ async fn handle_inner(
                             &entry.identity,
                             entry.device_list.as_ref(),
                             log_size,
+                            false,
                         )
                         .await?
                         .map(Box::new);
@@ -2455,14 +2461,35 @@ async fn handle_inner(
                     problem: None,
                 }
             } else {
-                // Another server's log: asked through federation.
-                RoomEvent::LogConsistency {
-                    domain,
-                    sizes,
-                    head: None,
-                    proofs: Vec::new(),
-                    problem: Some(LookupProblem::NotFederating),
-                }
+                // Another server's log: asked through federation, which
+                // may take its time.
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let answer = match (&state.federation, federation_domain(&domain)) {
+                        _ if who.local => Err(LookupProblem::LocalAccount),
+                        (None, _) => Err(LookupProblem::NotFederating),
+                        (Some(_), Err(_)) => Err(LookupProblem::Unreachable),
+                        (Some(federation), Ok(domain)) => federation.key_log(&domain, &sizes).await,
+                    };
+                    let event = match answer {
+                        Ok(answer) => RoomEvent::LogConsistency {
+                            domain,
+                            sizes,
+                            head: Some(answer.head),
+                            proofs: answer.proofs,
+                            problem: None,
+                        },
+                        Err(problem) => RoomEvent::LogConsistency {
+                            domain,
+                            sizes,
+                            head: None,
+                            proofs: Vec::new(),
+                            problem: Some(problem),
+                        },
+                    };
+                    state.rooms.lock().send(conn, &event);
+                });
+                return Ok(());
             };
             send(event);
         }

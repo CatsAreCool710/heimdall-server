@@ -1041,6 +1041,7 @@ async fn a_server_that_answers_wrongly_is_not_believed() {
             profile: None,
             bot: false,
             closed: None,
+            log: None,
         }
     }
     // What it answers depends on the name asked.
@@ -1081,6 +1082,7 @@ async fn a_server_that_answers_wrongly_is_not_believed() {
                         profile: None,
                         bot: false,
                         closed: None,
+                        log: None,
                     }],
                 })
                 .collect();
@@ -1122,6 +1124,7 @@ async fn a_server_that_answers_wrongly_is_not_believed() {
                     "/directory",
                     &DirectoryQuery {
                         names: vec![name.into()],
+                        log_size: None,
                     },
                 )
                 .await
@@ -1230,7 +1233,18 @@ async fn lookups_from_another_server_are_bounded() {
     account(&net, "Kim", 1).await;
     let ask = |names: Vec<String>| {
         let (org, net) = (&org, &net);
-        async move { signed_post(org, net, "/directory", &DirectoryQuery { names }).await }
+        async move {
+            signed_post(
+                org,
+                net,
+                "/directory",
+                &DirectoryQuery {
+                    names,
+                    log_size: None,
+                },
+            )
+            .await
+        }
     };
     // Between 1 and 32 names.
     assert_eq!(ask(vec![]).await.0, StatusCode::BAD_REQUEST);
@@ -4551,7 +4565,18 @@ async fn an_account_local_to_its_server_is_answered_like_one_that_is_not_there()
     let ask = |name: &str| {
         let (org, net) = (&org, &net);
         let names = vec![name.to_string()];
-        async move { signed_answer(org, net, "/directory", &DirectoryQuery { names }).await }
+        async move {
+            signed_answer(
+                org,
+                net,
+                "/directory",
+                &DirectoryQuery {
+                    names,
+                    log_size: None,
+                },
+            )
+            .await
+        }
     };
     let leave = |to: &str| {
         let (org, net) = (&org, &net);

@@ -9,8 +9,8 @@ use bytes::Bytes;
 use hermod_proto::Reach;
 use hermod_proto::federation::{
     AskAnswer, AskQuery, ChannelAnswer, ChannelListAnswer, ChannelListQuery, ChannelQuery,
-    DirectoryAnswer, DirectoryQuery, MAX_DIRECTORY_BATCH, Note, Ping, Pong, Refusal, RemoteAccount,
-    refusal,
+    DirectoryAnswer, DirectoryQuery, KeyLogAnswer, KeyLogQuery, MAX_DIRECTORY_BATCH, Note, Ping,
+    Pong, Refusal, RemoteAccount, refusal,
 };
 use http::StatusCode;
 
@@ -28,6 +28,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/s2s/1/pair", post(super::pair::pair))
         .route("/s2s/1/keys-changed", post(keys_changed))
         .route("/s2s/1/directory", post(directory))
+        .route("/s2s/1/key-log", post(key_log))
         .route("/s2s/1/channel", post(channel))
         .route("/s2s/1/channels", post(channels))
         .route("/s2s/1/ask", post(ask))
@@ -191,15 +192,32 @@ async fn directory(
         }
         .map_err(|e| failed("a directory lookup for another server", &e))?;
         entries.push(match found {
-            Some(entry) => RemoteAccount {
-                name: entry.name,
-                identity: Some(entry.identity),
-                devices: entry.devices,
-                device_list: entry.device_list,
-                profile: entry.profile,
-                bot: entry.bot,
-                closed: None,
-            },
+            Some(entry) => {
+                // With the log's first entry always: the answer is kept,
+                // and handed to devices that kept no head of the log.
+                let log = state
+                    .key_log
+                    .proof(
+                        &entry.name,
+                        &entry.identity,
+                        entry.device_list.as_ref(),
+                        query.log_size,
+                        true,
+                    )
+                    .await
+                    .map_err(|e| failed("a directory lookup for another server", &e))?
+                    .map(Box::new);
+                RemoteAccount {
+                    name: entry.name,
+                    identity: Some(entry.identity),
+                    devices: entry.devices,
+                    device_list: entry.device_list,
+                    profile: entry.profile,
+                    bot: entry.bot,
+                    closed: None,
+                    log,
+                }
+            }
             None => {
                 // The same work as for an account that is there, so how
                 // long the answer takes does not say which names exist.
@@ -220,11 +238,37 @@ async fn directory(
                     profile: None,
                     bot: false,
                     closed,
+                    log: None,
                 }
             }
         });
     }
     Ok(axum::Json(DirectoryAnswer { entries }))
+}
+
+/// This server's key log's newest head and a consistency proof from each
+/// size asked to it: for another server's people, who were shown heads of
+/// this log and compare them.
+async fn key_log(
+    State(state): State<AppState>,
+    signed: Signed,
+) -> Result<axum::Json<KeyLogAnswer>, Response> {
+    let query: KeyLogQuery = signed.json()?;
+    if query.sizes.is_empty() || query.sizes.len() > 2 {
+        return Err(bad_request("ask about 1 or 2 sizes"));
+    }
+    let Some(federation) = &state.federation else {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    };
+    federation
+        .may_look_up(&signed.origin, signed.new, 1)
+        .map_err(IntoResponse::into_response)?;
+    let (head, proofs) = state
+        .key_log
+        .consistency(&query.sizes)
+        .await
+        .map_err(|e| failed("a key log question from another server", &e))?;
+    Ok(axum::Json(KeyLogAnswer { head, proofs }))
 }
 
 /// Whether this server has a public channel by the name asked.

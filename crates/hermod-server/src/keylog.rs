@@ -206,13 +206,15 @@ impl KeyLog {
     /// directory gives them, are in the log, and that the log grew from
     /// `since` entries: `None` if they are not logged, as for an account
     /// whose keys came before the log, or another that changed them while
-    /// the directory was read, which a lookup again finds.
+    /// the directory was read, which a lookup again finds. With the log's
+    /// first entry for a device that kept no head, or with `start`.
     pub async fn proof(
         &self,
         name: &str,
         identity: &IdentityInfo,
         list: Option<&SignedDeviceList>,
         since: Option<u64>,
+        start: bool,
     ) -> anyhow::Result<Option<LogProof>> {
         let mut inner = self.inner.lock().await;
         let (tag, vrf_proof) = inner.tagger.tag(&self.address(name));
@@ -254,7 +256,9 @@ impl KeyLog {
             Some(size) => inner.log.consistency(size).unwrap_or_default(),
             None => Vec::new(),
         };
-        let start = since.is_none().then(|| inner.log.inclusion(0)).flatten();
+        let start = (start || since.is_none())
+            .then(|| inner.log.inclusion(0))
+            .flatten();
         Ok(Some(LogProof {
             head,
             tag,

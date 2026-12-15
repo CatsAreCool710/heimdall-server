@@ -13,7 +13,8 @@ use std::time::Duration;
 
 use hermod_proto::federation::{
     AskAnswer, AskQuery, ChannelAnswer, ChannelListAnswer, ChannelListQuery, ChannelQuery,
-    DirectoryAnswer, DirectoryQuery, MAX_DIRECTORY_BATCH, Note, RemoteAccount,
+    DirectoryAnswer, DirectoryQuery, KeyLogAnswer, KeyLogQuery, MAX_DIRECTORY_BATCH, Note,
+    RemoteAccount,
 };
 use hermod_proto::{FRESH_LOOKUP_SECONDS, Reach};
 use hermod_proto::{LookupProblem, address_key, user_key};
@@ -45,7 +46,9 @@ pub(crate) const MAX_ASKED_NAME: usize = 256;
 type Asked = Result<RemoteAccount, LookupProblem>;
 
 /// The names asked about on one server, and who waits for each.
-type Waiting = Vec<(String, oneshot::Sender<Asked>)>;
+/// The names asked about, the size of the other server's key log the
+/// device that asked kept, and who waits for each.
+type Waiting = Vec<(String, Option<u64>, oneshot::Sender<Asked>)>;
 
 /// A channel found, or not, on another server: when it was asked, and
 /// its name as spelled there, with whether it is an invite-only channel
@@ -100,6 +103,24 @@ fn nobody(name: &str) -> RemoteAccount {
         profile: None,
         bot: false,
         closed: None,
+        log: None,
+    }
+}
+
+/// An answer kept, as handed to a device that kept a head of the other
+/// server's log of `log_size` entries: its log's first entry only for a
+/// device that kept none. `None` if the answer cannot do for it: its
+/// head is of another size, and the device needs a consistency proof
+/// from its own, which only the other server can make.
+fn for_device(mut entry: RemoteAccount, log_size: Option<u64>) -> Option<RemoteAccount> {
+    match (&mut entry.log, log_size) {
+        (None, _) | (Some(_), None) => Some(entry),
+        (Some(log), Some(size)) if log.head.size == size => {
+            log.start = None;
+            log.consistency = Vec::new();
+            Some(entry)
+        }
+        (Some(_), Some(_)) => None,
     }
 }
 
@@ -146,6 +167,20 @@ impl Federation {
     /// device the last answer did not have. `domain` is asked then, once
     /// the last answer is [`FRESH_LOOKUP_SECONDS`] old.
     pub(crate) async fn lookup(self: &Arc<Self>, name: &str, domain: &str, fresh: bool) -> Asked {
+        self.lookup_since(name, domain, fresh, None).await
+    }
+
+    /// As [`Federation::lookup`], for a device that kept a head of
+    /// `domain`'s key log of `log_size` entries: the answer's proof grows
+    /// from it. An answer kept whose head is of another size does not do:
+    /// `domain` is asked again, as for a `fresh` answer.
+    pub(crate) async fn lookup_since(
+        self: &Arc<Self>,
+        name: &str,
+        domain: &str,
+        fresh: bool,
+        log_size: Option<u64>,
+    ) -> Asked {
         if !self.allows(domain) {
             return Err(LookupProblem::NotFederating);
         }
@@ -164,7 +199,17 @@ impl Federation {
                 }
             }
             Ok(Some(stored)) if at < stored.fetched_at + LOOKUP_FRESH => {
-                if let Some(answer) = stored.answer(name) {
+                let kept = stored.answer(name);
+                let usable = kept.clone().and_then(|a| for_device(a, log_size));
+                if kept.is_some() && usable.is_none() {
+                    // Kept with another head: asked again, at most as
+                    // often as a fresh answer is.
+                    let wait = stored.fetched_at + FRESH_LOOKUP_SECONDS - at;
+                    if wait > 0 {
+                        tokio::time::sleep(Duration::from_secs(wait.unsigned_abs())).await;
+                    }
+                }
+                if let Some(answer) = usable {
                     if stored.asked_at + NOTE_ASKED < at
                         && let Err(e) = self.db.asked_remote_account(&address, at).await
                     {
@@ -180,7 +225,7 @@ impl Federation {
         let first = {
             let mut waiting = self.lookups.waiting.lock();
             let list = waiting.entry(domain.to_string()).or_default();
-            list.push((name.trim().to_string(), tell));
+            list.push((name.trim().to_string(), log_size, tell));
             list.len() == 1
         };
         if first {
@@ -188,7 +233,14 @@ impl Federation {
             let domain = domain.to_string();
             tokio::spawn(async move { federation.ask_gathered(domain).await });
         }
-        told.await.unwrap_or(Err(LookupProblem::Unreachable))
+        let mut answer = told.await.unwrap_or(Err(LookupProblem::Unreachable));
+        // The log's first entry only for a device that kept no head.
+        if log_size.is_some()
+            && let Ok(RemoteAccount { log: Some(log), .. }) = &mut answer
+        {
+            log.start = None;
+        }
+        answer
     }
 
     /// Asks `domain` about the names gathered for it, a request's worth at
@@ -196,33 +248,37 @@ impl Federation {
     async fn ask_gathered(self: Arc<Self>, domain: String) {
         tokio::time::sleep(GATHER).await;
         loop {
-            // Each name once, however many wait for it.
+            // Each name once, however many wait for it. One request
+            // carries one size of the key log, for its proofs.
             let mut names: Vec<String> = Vec::new();
             let mut batch: Vec<(usize, oneshot::Sender<Asked>)> = Vec::new();
+            let log_size;
             {
                 let mut waiting = self.lookups.waiting.lock();
                 let Some(list) = waiting.get_mut(&domain) else {
                     return;
                 };
-                if list.is_empty() {
+                let Some((_, first_size, _)) = list.first() else {
                     waiting.remove(&domain);
                     return;
-                }
+                };
+                log_size = *first_size;
                 let mut later = Vec::new();
-                for (name, tell) in list.drain(..) {
+                for (name, size, tell) in list.drain(..) {
                     let key = user_key(&name);
                     match names.iter().position(|n| user_key(n) == key) {
+                        _ if size != log_size => later.push((name, size, tell)),
                         Some(at) => batch.push((at, tell)),
                         None if names.len() < MAX_DIRECTORY_BATCH => {
                             names.push(name);
                             batch.push((names.len() - 1, tell));
                         }
-                        None => later.push((name, tell)),
+                        None => later.push((name, size, tell)),
                     }
                 }
                 *list = later;
             }
-            let answers = self.ask(&domain, &names).await;
+            let answers = self.ask(&domain, &names, log_size).await;
             for (at, tell) in batch {
                 // Nobody waits any more: their connection went.
                 let _ = tell.send(answers[at].clone());
@@ -232,9 +288,10 @@ impl Federation {
 
     /// One request to `domain` about `names`: an answer for each, in
     /// order.
-    async fn ask(&self, domain: &str, names: &[String]) -> Vec<Asked> {
+    async fn ask(&self, domain: &str, names: &[String], log_size: Option<u64>) -> Vec<Asked> {
         let query = DirectoryQuery {
             names: names.to_vec(),
+            log_size,
         };
         let answer: DirectoryAnswer = match self.post(domain, "/directory", &query).await {
             Ok(answer) => answer,
@@ -313,7 +370,13 @@ impl Federation {
                 .and_then(|kept| serde_json::from_str(kept).ok())
                 .ok_or(LookupProblem::Unreachable);
         }
-        match serde_json::to_string(&entry) {
+        // Kept for others, whose devices kept other heads: without the
+        // proof from this device's.
+        let mut keep = entry.clone();
+        if let Some(log) = &mut keep.log {
+            log.consistency = Vec::new();
+        }
+        match serde_json::to_string(&keep) {
             Ok(json) => {
                 let newer = RemoteAnswer::Newer {
                     entry: &json,
@@ -327,6 +390,32 @@ impl Federation {
             Err(e) => tracing::warn!("keeping another server's answer: {e:#}"),
         }
         Ok(entry)
+    }
+
+    /// `domain`'s key log's newest head and a consistency proof from each
+    /// of `sizes` to it, as `domain` gives them: a device checks them
+    /// against heads `domain` signed.
+    pub(crate) async fn key_log(
+        &self,
+        domain: &str,
+        sizes: &[u64],
+    ) -> Result<KeyLogAnswer, LookupProblem> {
+        if !self.allows(domain) {
+            return Err(LookupProblem::NotFederating);
+        }
+        let query = KeyLogQuery {
+            sizes: sizes.to_vec(),
+        };
+        let answer: KeyLogAnswer = self.post(domain, "/key-log", &query).await.map_err(|e| {
+            tracing::debug!(peer = domain, "asking about a key log: {e}");
+            problem(&e)
+        })?;
+        if answer.proofs.len() != sizes.len()
+            || !hermod_proto::same_domain(&answer.head.domain, domain)
+        {
+            return Err(LookupProblem::Unreachable);
+        }
+        Ok(answer)
     }
 
     /// The public channel `name` on `domain`, as it is spelled there, if

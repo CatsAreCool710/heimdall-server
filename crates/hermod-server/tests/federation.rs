@@ -8707,3 +8707,116 @@ async fn a_followers_joiner_gets_its_history_bundle() {
     sam.open(&key, Some(ORG)).await;
     assert_eq!(sam.find(bundle).await, (second, b"again".to_vec()));
 }
+
+/// What one server gives of another's account carries the other server's
+/// key log proof as it came, with the keys to check its head against.
+/// A device that kept a head of that log gets the proof from it, though
+/// its server kept an answer with another head, and can ask whether two
+/// heads of that log are of one log.
+#[tokio::test]
+async fn key_log_proofs_cross_servers_as_they_came() {
+    use hermod_proto::keylog;
+    let both = servers(&[ORG, NET], |_, _| {}).await;
+    let (org, net) = (&both[0], &both[1]);
+    let (mut kim, kim_keys) = Person::with_keys(net, "Kim").await;
+    let (mut sam, _) = Person::with_keys(org, "Sam").await;
+    let address = at("kim", NET);
+    let list = |version: u64| {
+        kim_keys.sign_device_list(
+            &address,
+            version,
+            vec![hermod_proto::keys::DeviceEntry {
+                device: "kim-device".into(),
+                key: vec![version as u8; 32],
+            }],
+        )
+    };
+    let publish = async |kim: &mut Person, version| {
+        kim.send(ClientMessage::SetDeviceList {
+            list: list(version),
+        })
+        .await;
+        kim.wait(|m| {
+            matches!(m, ServerMessage::Devices { device_list: Some(l), .. } if l == list(version))
+                .then_some(())
+        })
+        .await;
+    };
+    publish(&mut kim, 1).await;
+    let lookup = |log_size| RoomRequest::Directory {
+        name: at("kim", NET),
+        fresh: false,
+        log_size,
+    };
+    let checked = |event, known: Option<&keylog::KnownLog>| match event {
+        RoomEvent::DirectoryEntry {
+            identity: Some(identity),
+            device_list,
+            server_keys,
+            log: Some(log),
+            ..
+        } => log.check(
+            NET,
+            &address,
+            &identity,
+            device_list.as_ref(),
+            &server_keys,
+            known,
+        ),
+        other => panic!("{other:?}"),
+    };
+
+    sam.ask(lookup(None)).await;
+    let known = checked(sam.event().await, None).expect("it checks out");
+    // The start, Kim's keys and her first list.
+    assert_eq!(known.head.size, 3);
+
+    // Kim's list changes. Sam's server still has the answer with the old
+    // head, which does for a device that kept that head...
+    publish(&mut kim, 2).await;
+    sam.ask(lookup(Some(known.head.size))).await;
+    let same = checked(sam.event().await, Some(&known)).expect("the same head");
+    assert_eq!(same.head, known.head);
+    // ...but not for one that kept another: it is asked again, and the
+    // proof grows from that one's head.
+    sam.ask(lookup(Some(2))).await;
+    let RoomEvent::DirectoryEntry { log: Some(log), .. } = sam.event().await else {
+        panic!()
+    };
+    assert_eq!(log.head.size, 4, "Kim's second list is logged");
+    assert!(log.start.is_none() && !log.consistency.is_empty());
+    sam.ask(lookup(Some(known.head.size))).await;
+    let newer = checked(sam.event().await, Some(&known)).expect("the log grew");
+    assert_eq!(newer.head.size, 4);
+
+    // Two heads of Kim's server's log, asked through Sam's server.
+    sam.ask(RoomRequest::LogConsistency {
+        domain: NET.into(),
+        sizes: vec![known.head.size],
+    })
+    .await;
+    let RoomEvent::LogConsistency {
+        head: Some(head),
+        proofs,
+        problem: None,
+        ..
+    } = sam.event().await
+    else {
+        panic!()
+    };
+    assert!(keylog::consistent(&known.head, &head, &proofs[0]));
+    // A server that cannot be asked says why.
+    sam.ask(RoomRequest::LogConsistency {
+        domain: COM.into(),
+        sizes: vec![1],
+    })
+    .await;
+    assert!(matches!(
+        sam.event().await,
+        RoomEvent::LogConsistency {
+            head: None,
+            problem: Some(LookupProblem::Unreachable),
+            ..
+        }
+    ));
+}
