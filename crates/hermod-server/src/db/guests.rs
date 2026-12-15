@@ -1,16 +1,11 @@
 //! Guest passes: members of an invite-only channel whose membership
-//! ends, and the move to a new key that is due once one has left. And
-//! the members who joined with a listen-only ticket.
+//! ends. And the members who joined with a listen-only ticket.
 
 use hermod_proto::due::SignedChannelAction;
-use hermod_proto::{GUEST_KEY_MOVE_SECONDS, GuestInfo, JoinAccept, TicketRecord, address_key};
+use hermod_proto::{GuestInfo, JoinAccept, TicketRecord, address_key};
 use sqlx::Row;
 
 use super::Db;
-
-/// How long after telling a channel's admins that a move to a new key
-/// is due they are told again, if it has not moved, in seconds.
-const TELL_AGAIN_SECONDS: i64 = 300;
 
 /// A guest of a channel: the account's number (negative for an account
 /// of another server), its address, and when its pass ends.
@@ -190,15 +185,6 @@ impl Db {
         .await?
         .rows_affected()
             > 0;
-        if ended {
-            sqlx::query(
-                "INSERT INTO guest_key_moves (room, due) VALUES (?, 1)
-                 ON CONFLICT (room) DO UPDATE SET due = 1",
-            )
-            .bind(room)
-            .execute(&mut *tx)
-            .await?;
-        }
         tx.commit().await?;
         Ok(ended)
     }
@@ -303,55 +289,6 @@ impl Db {
             })
             .collect())
     }
-
-    /// Whether `room` is due a move to a new key at `now`: a guest left
-    /// since its key last moved, and that was long enough ago.
-    pub async fn key_move_due(&self, room: &str, now: i64) -> anyhow::Result<bool> {
-        let due = sqlx::query(
-            "SELECT 1 FROM guest_key_moves WHERE room = ? AND due = 1 AND moved_at + ? <= ?",
-        )
-        .bind(room)
-        .bind(GUEST_KEY_MOVE_SECONDS as i64)
-        .bind(now)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(due.is_some())
-    }
-
-    /// The rooms that are due a move to a new key at `now`, and whose
-    /// admins were not told lately.
-    pub async fn key_moves_to_tell(&self, now: i64) -> anyhow::Result<Vec<String>> {
-        Ok(sqlx::query_scalar(
-            "SELECT room FROM guest_key_moves
-              WHERE due = 1 AND moved_at + ?1 <= ?2 AND told_at + ?3 <= ?2",
-        )
-        .bind(GUEST_KEY_MOVE_SECONDS as i64)
-        .bind(now)
-        .bind(TELL_AGAIN_SECONDS)
-        .fetch_all(&self.pool)
-        .await?)
-    }
-
-    /// The admins of `room` were told at `now` that a move is due.
-    pub async fn told_key_move(&self, room: &str, now: i64) -> anyhow::Result<()> {
-        sqlx::query("UPDATE guest_key_moves SET told_at = ? WHERE room = ?")
-            .bind(now)
-            .bind(room)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
-    /// Forgets the key moves of rooms that are no channel any more.
-    pub(crate) async fn sweep_key_moves(&self) -> anyhow::Result<()> {
-        sqlx::query(
-            "DELETE FROM guest_key_moves
-              WHERE room NOT IN (SELECT room_id FROM channels WHERE room_id IS NOT NULL)",
-        )
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -439,7 +376,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_guest_ends_on_time_and_leaves_a_key_move_due() {
+    async fn a_guest_ends_on_time() {
         let db = db().await;
         let kim = db.create_user("Kim", "kim password").await.unwrap().id;
         let sam = db.create_user("Sam", "sam password").await.unwrap().id;
@@ -477,7 +414,6 @@ mod tests {
         );
         assert!(!db.end_guest("r", sam, 999_999).await.unwrap());
         assert!(!db.end_guest("r", kim, 5_000_000).await.unwrap());
-        assert!(!db.key_move_due("r", 10_000_000).await.unwrap());
         assert_eq!(
             db.guests(None, Some(1_000_000), "example.org")
                 .await
@@ -489,58 +425,6 @@ mod tests {
         assert!(!db.is_member("r", sam).await.unwrap());
         assert!(db.is_member("r", kim).await.unwrap());
         assert!(!db.end_guest("r", sam, 1_000_000).await.unwrap());
-        // The key has never moved, so a move is due at once, and the
-        // admins are told again only after a while.
-        assert!(db.key_move_due("r", 1_000_000).await.unwrap());
-        assert_eq!(db.key_moves_to_tell(1_000_000).await.unwrap(), ["r"]);
-        db.told_key_move("r", 1_000_000).await.unwrap();
-        assert!(
-            db.key_moves_to_tell(1_000_000 + TELL_AGAIN_SECONDS - 1)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(
-            db.key_moves_to_tell(1_000_000 + TELL_AGAIN_SECONDS)
-                .await
-                .unwrap(),
-            ["r"]
-        );
-    }
-
-    /// Guests who leave within an hour of the key's last move are
-    /// covered by one move, once the hour is over.
-    #[tokio::test]
-    async fn key_moves_come_an_hour_apart_at_the_least() {
-        let db = db().await;
-        let sam = db.create_user("Sam", "sam password").await.unwrap().id;
-        let ana = db.create_user("Ana", "ana password").await.unwrap().id;
-        for (user, until) in [(sam, 1_100), (ana, 2_000)] {
-            db.note_member("r", user).await.unwrap();
-            db.set_guest("r", user, until).await.unwrap();
-        }
-        // The key moved at 1000.
-        sqlx::query("INSERT INTO guest_key_moves (room, due, moved_at) VALUES ('r', 0, 1000)")
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        assert!(!db.key_move_due("r", 9_000).await.unwrap());
-        // Two guests leave after it, and no move is due before 4600.
-        assert!(db.end_guest("r", sam, 1_100).await.unwrap());
-        assert!(db.end_guest("r", ana, 2_000).await.unwrap());
-        let hour = GUEST_KEY_MOVE_SECONDS as i64;
-        assert!(!db.key_move_due("r", 1_000 + hour - 1).await.unwrap());
-        assert!(
-            db.key_moves_to_tell(1_000 + hour - 1)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert!(db.key_move_due("r", 1_000 + hour).await.unwrap());
-        assert_eq!(db.key_moves_to_tell(1_000 + hour).await.unwrap(), ["r"]);
-        // A room that is no channel is forgotten.
-        db.sweep_key_moves().await.unwrap();
-        assert!(!db.key_move_due("r", 1_000 + hour).await.unwrap());
     }
 
     #[tokio::test]

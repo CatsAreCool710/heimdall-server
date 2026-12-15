@@ -1091,22 +1091,6 @@ impl Rooms {
         watches
     }
 
-    /// Sends `event` to the connections in `room` of those on the
-    /// channel's staff at `level` or above. Says whether there was one.
-    pub fn tell_staff(&self, room: &str, level: Level, event: &RoomEvent) -> bool {
-        let Some(live) = self.rooms.get(room) else {
-            return false;
-        };
-        let mut told = false;
-        for conn in live.subs.values() {
-            if self.level_of(room, *conn) >= Some(level) {
-                self.send(*conn, event);
-                told = true;
-            }
-        }
-        told
-    }
-
     /// Puts every connection of the account of another server with the
     /// address `address` out of `room`, telling each it was put out.
     pub fn put_out_address(&mut self, room: &str, address: &str) {
@@ -3390,13 +3374,6 @@ async fn handle_inner(
                     } else {
                         send(passes);
                     }
-                }
-                // Guests left with the key, and it is time it moved: one
-                // of the channel's admins or owners moves it.
-                if state.rooms.lock().level_of(&room, conn) >= Some(Level::Admin)
-                    && db.key_move_due(&room, history::now()).await?
-                {
-                    send(RoomEvent::KeyMoveDue { room: room.clone() });
                 }
                 // An invite-only channel on the public list: its members
                 // are told it is, and its admins who waits to be let in.

@@ -3085,14 +3085,14 @@ impl Db {
                 .execute(&mut *tx)
                 .await?;
         }
-        // The key is new: no move is due for the guests who left, and
-        // the next is due an hour from now at the earliest.
-        sqlx::query("DELETE FROM guest_key_moves WHERE room IN (?1, ?2)")
+        // The keys are new: the room it leaves is due no fresh ones, and
+        // the new room counts as given them now.
+        sqlx::query("DELETE FROM room_refreshes WHERE room IN (?1, ?2)")
             .bind(m.new_room)
             .bind(m.room)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("INSERT INTO guest_key_moves (room, due, moved_at) VALUES (?, 0, ?)")
+        sqlx::query("INSERT INTO room_refreshes (room, said, refreshed_at) VALUES (?, 0, ?)")
             .bind(m.new_room)
             .bind(crate::history::now())
             .execute(&mut *tx)
@@ -4589,6 +4589,70 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    /// A move gives a channel new keys: the room it leaves is due no
+    /// fresh ones, and the new room counts as given them at the move.
+    #[tokio::test]
+    async fn a_move_counts_as_fresh_keys() {
+        let db = Db::open_in_memory().await.unwrap();
+        let kim = db.create_user("Kim", "kim password").await.unwrap();
+        let state = new_channel_state(1);
+        let pool = Maker {
+            private_per_account: 1,
+            ..maker(kim.id)
+        };
+        db.create_channel(
+            "A",
+            "example.org",
+            Some(&state),
+            Some(pool),
+            hermod_proto::Reach::Local,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        let room = hermod_proto::channel_room_id("A", "example.org", hermod_proto::Reach::Local);
+        assert_eq!(
+            db.create_room(&room, &[1], &[1], false, None)
+                .await
+                .unwrap(),
+            Ok(true)
+        );
+        db.note_said(&room, 1_000).await.unwrap();
+        assert_eq!(
+            db.refreshes_due(1_000, 0).await.unwrap(),
+            std::slice::from_ref(&room)
+        );
+        let moved = db
+            .move_channel(&ChannelMove {
+                domain: "example.org",
+                open: false,
+                per_account: 1,
+                private_per_account: 1,
+                room: &room,
+                new_room: "private-a",
+                name: None,
+                state: &state,
+                epoch: 0,
+                data: b"note",
+                version: 1,
+                signature: b"signature",
+            })
+            .await
+            .unwrap();
+        assert_eq!(moved, Ok(false));
+        let now = crate::history::now();
+        assert!(db.refreshes_due(now + 1, 0).await.unwrap().is_empty());
+        // Something said in the new room is due fresh keys a full
+        // period after the move, not before.
+        db.note_said("private-a", now + 10).await.unwrap();
+        assert!(db.refreshes_due(now + 99, 100).await.unwrap().is_empty());
+        assert_eq!(
+            db.refreshes_due(now + 100, 100).await.unwrap(),
+            ["private-a"]
+        );
     }
 
     #[tokio::test]

@@ -386,7 +386,6 @@ fn event_room(event: &RoomEvent) -> Result<Option<&str>, ()> {
         | E::Passes { room, .. }
         | E::Due { room, .. }
         | E::GuestEnded { room }
-        | E::KeyMoveDue { room }
         | E::ListenOnly { room }
         | E::ChannelListed { room, .. }
         | E::JoinRequests { room, .. }

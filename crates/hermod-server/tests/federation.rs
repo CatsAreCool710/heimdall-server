@@ -6904,8 +6904,6 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
     assert_eq!(account, bo_address);
     assert_eq!(*accept, signed);
     assert!(signed.holds(&room, &bo_secret.identity_key()));
-    kim.find(|e| matches!(e, RoomEvent::KeyMoveDue { .. }).then_some(()))
-        .await;
     assert!(clock() <= before + 6, "the pass ended late");
     // Bo is no member any more, and the pass is used up.
     assert_eq!(

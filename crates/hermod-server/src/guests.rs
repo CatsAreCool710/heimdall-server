@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use hermod_proto::RoomEvent;
 use hermod_proto::due::Due;
-use hermod_proto::moderation::Level;
 
 use crate::{AppState, history};
 
@@ -24,9 +23,6 @@ pub(crate) async fn sweeper(state: AppState) {
         tick.tick().await;
         if let Err(e) = end_over(&state).await {
             tracing::error!("ending guest passes: {e:#}");
-        }
-        if let Err(e) = tell_key_moves(&state).await {
-            tracing::error!("telling of key moves that are due: {e:#}");
         }
     }
 }
@@ -227,24 +223,6 @@ async fn end_guests_at(
         state.db.unwatch(&room, &watch).await?;
     }
     Ok(out)
-}
-
-/// Tells the connected admins and owners of each channel that is due a
-/// move to a new key. A channel none of them has open is told of when
-/// one opens it. A move to a new key is taken from either.
-async fn tell_key_moves(state: &AppState) -> anyhow::Result<()> {
-    let now = history::now();
-    for room in state.db.key_moves_to_tell(now).await? {
-        let told = state.rooms.lock().tell_staff(
-            &room,
-            Level::Admin,
-            &RoomEvent::KeyMoveDue { room: room.clone() },
-        );
-        if told {
-            state.db.told_key_move(&room, now).await?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

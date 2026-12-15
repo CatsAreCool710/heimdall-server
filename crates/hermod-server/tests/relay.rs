@@ -11526,17 +11526,14 @@ async fn wait_room_long(ws: &mut Ws, pick: impl Fn(&RoomEvent) -> bool) -> RoomE
     }
 }
 
-/// A move to a new key is an admin's or an owner's. An admin who is in
-/// the channel when a guest pass ends is told that one is due, and the
-/// server takes the move from her. It does not take one from her that
-/// makes the channel public, nor a move from a moderator.
+/// A move to a new key is an admin's or an owner's. The server takes
+/// one from an admin. It does not take one from her that makes the
+/// channel public, nor a move from a moderator.
 #[tokio::test]
-async fn an_admin_moves_a_channel_to_a_new_key_after_a_guest_pass() {
-    use hermod_proto::JoinTicket;
+async fn an_admin_moves_a_channel_to_a_new_key() {
     use hermod_proto::moderation::Level;
     let server = start().await;
     let mut kim = connect(&server.url, "Kim").await;
-    let mut sam = connect(&server.url, "Sam").await;
     let mut ana = connect(&server.url, "Ana").await;
     server.db.create_user("Bo", PASSWORD).await.unwrap();
     let mut bo = connect(&server.url, "Bo").await;
@@ -11569,54 +11566,10 @@ async fn an_admin_moves_a_channel_to_a_new_key_after_a_guest_pass() {
     let opened = |event: RoomEvent| matches!(event, RoomEvent::Opened { .. });
     assert!(opened(open_with(&mut kim, &key, None).await));
     start_group(&mut kim, &key).await;
-    let ticket_for = |ticket: &JoinTicket, guest| RoomRequest::CreateTicket {
-        room: room.clone(),
-        hash: ticket.hash().to_vec(),
-        key: ticket.key(),
-        label: None,
-        expires_in: None,
-        uses: Some(1),
-        guest,
-        listener: false,
-        made: 0,
-        signature: Vec::new(),
-    };
     // Ana, an admin, and Bo, a moderator, are on the staff and need no
-    // ticket. Sam joins for two seconds.
-    let pass = JoinTicket::random();
-    send_room(
-        &mut kim.ws,
-        staff_signed(&kim_key, "kim@example.org", ticket_for(&pass, Some(2))),
-    )
-    .await;
-    assert!(matches!(
-        answer(&mut kim).await,
-        RoomEvent::TicketCreated { .. }
-    ));
+    // ticket.
     assert!(opened(open_with(&mut ana, &key, None).await));
     assert!(opened(open_with(&mut bo, &key, None).await));
-    let sam_keys = with_identity(&mut sam).await;
-    assert!(opened(
-        open_as_guest(&mut sam, &key, &pass, (&sam_keys, "sam@example.org"), 2).await
-    ));
-    // Kim, the only owner, leaves before the pass ends.
-    send_room(&mut kim.ws, RoomRequest::Leave { room: room.clone() }).await;
-    wait_room_long(&mut sam.ws, |e| matches!(e, RoomEvent::GuestEnded { .. })).await;
-
-    // Ana is told that a move is due. Bo, a moderator, is not.
-    assert_eq!(
-        wait_room_long(&mut ana.ws, |e| matches!(e, RoomEvent::KeyMoveDue { .. })).await,
-        RoomEvent::KeyMoveDue { room: room.clone() }
-    );
-    bo.ws.pull(Duration::from_millis(500)).await;
-    assert!(
-        !bo.ws
-            .room
-            .iter()
-            .any(|e| matches!(e, RoomEvent::KeyMoveDue { .. })),
-        "{:?}",
-        bo.ws.room
-    );
 
     // A moderator's move is refused, and so is an admin's that would
     // make the channel public: that is an owner's.
@@ -12207,8 +12160,6 @@ async fn a_guest_is_put_out_when_the_pass_ends() {
         let passes = wait_room(&mut person.ws, |e| matches!(e, RoomEvent::Passes { .. })).await;
         assert!(guests_of(passes).is_empty());
     }
-    let due = wait_room_long(&mut kim.ws, |e| matches!(e, RoomEvent::KeyMoveDue { .. })).await;
-    assert_eq!(due, RoomEvent::KeyMoveDue { room: room.clone() });
 
     // Sam is no member any more: the key alone opens nothing, and the
     // pass lets nobody in twice, though it has a use left. Ana stays,
@@ -12229,13 +12180,6 @@ async fn a_guest_is_put_out_when_the_pass_ends() {
     );
     send_room(&mut ana.ws, RoomRequest::Leave { room: room.clone() }).await;
     assert!(opened(open_with(&mut ana, &key, None).await));
-    // Kim, who opens the channel again while the move is due, is told.
-    send_room(&mut kim.ws, RoomRequest::Leave { room: room.clone() }).await;
-    assert!(opened(open_with(&mut kim, &key, None).await));
-    assert_eq!(
-        wait_room(&mut kim.ws, |e| matches!(e, RoomEvent::KeyMoveDue { .. })).await,
-        RoomEvent::KeyMoveDue { room: room.clone() }
-    );
     // A new pass lets Sam in again, as a guest again.
     let again = JoinTicket::random();
     send_room(

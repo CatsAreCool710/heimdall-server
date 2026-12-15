@@ -947,8 +947,7 @@ until when.
 
 In the database, `join_tickets.guest` is the number of seconds a guest
 pass gives, and `channel_members.guest_until` is when a guest's
-membership ends. The table `guest_key_moves` says which channels are
-due a move to a new key. For every join with a link your server keeps
+membership ends. For every join with a link your server keeps
 `join_tickets.record`, the link as its maker signed it,
 `channel_members.join_ticket`, the signed link a member joined with,
 and `channel_members.join_accept`, what the member's app signed to

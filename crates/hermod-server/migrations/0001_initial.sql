@@ -602,16 +602,6 @@ CREATE TABLE ticket_uses (
     PRIMARY KEY (ticket, who)
 );
 
--- Channels whose guests left with the key: whether a move to a new key
--- is due, when the key last moved, and when the channel's Admins were
--- last told.
-CREATE TABLE guest_key_moves (
-    room     TEXT PRIMARY KEY,
-    due      INTEGER NOT NULL DEFAULT 0,
-    moved_at INTEGER NOT NULL DEFAULT 0,
-    told_at  INTEGER NOT NULL DEFAULT 0
-) WITHOUT ROWID;
-
 -- Changes to rooms' encrypted groups that are due, until a commit that
 -- carries them out is taken: each with its number in the room and the
 -- due as the protocol writes it (JSON). The next number of each room is
@@ -642,8 +632,8 @@ CREATE TABLE account_closures (
     sent INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 
--- When each room's members were last asked for fresh keys, and whether
--- anything was said there since.
+-- When each room's members were last asked for fresh keys or the
+-- channel moved to new ones, and whether anything was said there since.
 CREATE TABLE room_refreshes (
     room         TEXT PRIMARY KEY,
     said         INTEGER NOT NULL DEFAULT 0,
