@@ -36,18 +36,22 @@ logging in, accounts and running the server, and OAuth for other apps.
   web pages unless it is built without them.
 - `protocol/`: the wire protocol and encryption shared with the apps, a
   git submodule (the hermod-protocol repository).
-- `packaging/`: the Arch package, the systemd unit, user and folders, a
-  sample nginx site and a certbot deploy hook.
+- `packaging/`: the systemd unit, user and folders, a sample nginx site
+  and a certbot deploy hook. The Arch packages are in their own
+  repository, [hermod-pkgbuilds](https://github.com/CatsAreCool710/hermod-pkgbuilds).
 - `scripts/install.sh`: builds and installs the server as a service on any
   systemd Linux.
 - `docs/`: the guides for running a server.
 
 ## Quick start
 
-On Arch Linux, from a clone made with `git clone --recursive`:
+On Arch Linux, with the package from
+[hermod-pkgbuilds](https://github.com/CatsAreCool710/hermod-pkgbuilds)
+(there is no stable release yet, so the newest dev build):
 
 ```sh
-cd packaging/arch
+git clone https://github.com/CatsAreCool710/hermod-pkgbuilds.git
+cd hermod-pkgbuilds/hermod-server-dev-bin
 makepkg -si
 ```
 

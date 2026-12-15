@@ -115,11 +115,26 @@ jobs:
           if-no-files-found: error
 
   linux-package:
-    name: Linux download
+    name: Linux download (${{ matrix.arch }})
     needs: changes
     # Only for a dev build or a release.
     if: needs.changes.outputs.code == 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main')
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          # 64-bit ARM, such as a Raspberry Pi 3, 4 or 5 running a 64-bit system.
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      # To sign the download's build provenance (attest-build-provenance),
+      # which anyone can check with gh attestation verify.
+      id-token: write
+      attestations: write
     env:
       # main holds only releases, so its download is a release build, named
       # X.Y.Z rather than X.Y.Z-dev.N (hermod-build).
@@ -131,11 +146,25 @@ jobs:
           # The whole history: the build number counts the commits, and
           # the tags say whether this version is out yet (hermod-build).
           fetch-depth: 0
+      # The ARM runner's image may come without rustup; rust-toolchain.toml
+      # then picks the toolchain.
+      - name: Rust
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
+              sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >>"$GITHUB_PATH"
+          fi
       - uses: Swatinem/rust-cache@v2
       - run: scripts/package-linux.sh
+      - name: Check it is built for ${{ matrix.arch }}
+        run: ls dist/*-linux-${{ matrix.arch }}.tar.gz
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*.tar.gz
       - uses: actions/upload-artifact@v4
         with:
-          name: hermod-server-linux
+          name: hermod-server-linux-${{ matrix.arch }}
           path: dist/*.tar.gz*
           if-no-files-found: error
 
@@ -158,15 +187,16 @@ jobs:
           fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
-          name: hermod-server-linux
+          pattern: hermod-server-linux-*
           path: dist
+          merge-multiple: true
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -eu
-          package=$(cd dist && ls hermod-server-*-linux-*.tar.gz)
+          package=$(cd dist && ls hermod-server-*-linux-x86_64.tar.gz)
           version=${package#hermod-server-}
           version=${version%-linux-*}
           tag=v$version
@@ -190,7 +220,7 @@ jobs:
           awk '/^## \[[0-9.]+\] Unreleased/ { on = 1; next } on && /^## \[/ { exit } on { print }' CHANGELOG.md \
             >unreleased.md
           {
-            echo "A dev build of commit $GITHUB_SHA, made from the dev branch once its checks passed. It is not a release: it may break, and a database it updates may not open in an older Hermod server. Stable releases are the ones not marked pre-release. Each download has its checksum beside it (.sha256)."
+            echo "A dev build of commit $GITHUB_SHA, made from the dev branch once its checks passed. It is not a release: it may break, and a database it updates may not open in an older Hermod server. Stable releases are the ones not marked pre-release. The Linux downloads are for x86_64 and for 64-bit ARM (aarch64), such as a Raspberry Pi. Each download has its checksum beside it (.sha256), and each Linux download has a build attestation: check it with gh attestation verify FILE --repo $GITHUB_REPOSITORY."
             echo
             echo "## In this build"
             echo
@@ -248,7 +278,8 @@ jobs:
       - name: Check the downloads' version
         run: |
           set -eu
-          for f in "hermod-server-$VERSION-linux-x86_64.tar.gz" "hermod-server-$VERSION-src.tar.gz"; do
+          for f in "hermod-server-$VERSION-linux-x86_64.tar.gz" "hermod-server-$VERSION-linux-aarch64.tar.gz" \
+            "hermod-server-$VERSION-src.tar.gz"; do
             if [ ! -f "dist/$f" ] || [ ! -f "dist/$f.sha256" ]; then
               echo "dist/$f or its .sha256 is missing: the builds aren't named $VERSION." >&2
               ls dist >&2
@@ -268,7 +299,7 @@ jobs:
           fi
           {
             echo
-            echo "Each download has its checksum beside it (.sha256). The source release holds the protocol submodule too."
+            echo "The Linux downloads are for x86_64 and for 64-bit ARM (aarch64), such as a Raspberry Pi. Each download has its checksum beside it (.sha256), and each Linux download has a build attestation: check it with gh attestation verify FILE --repo $GITHUB_REPOSITORY. The source release holds the protocol submodule too."
           } >>notes.md
           cat notes.md
       - name: Publish

@@ -36,14 +36,32 @@ In a clone made without `--recursive`, fetch the submodule with:
 git submodule update --init
 ```
 
-## The Arch Linux package
+## The Arch Linux packages
+
+The Arch packages live in their own repository,
+[hermod-pkgbuilds](https://github.com/CatsAreCool710/hermod-pkgbuilds),
+for x86_64 and 64-bit ARM (aarch64, such as a Raspberry Pi):
+
+| Package | What it installs |
+|---------|------------------|
+| `hermod-server` | built from the source of the newest stable release |
+| `hermod-server-git` | built from the newest commit on the dev branch |
+| `hermod-server-bin` | the newest stable release's Linux download |
+| `hermod-server-dev-bin` | the newest dev pre-release's Linux download |
+
+They do not need a clone of this repository. To build and install one:
 
 ```sh
-cd packaging/arch
+git clone https://github.com/CatsAreCool710/hermod-pkgbuilds.git
+cd hermod-pkgbuilds/hermod-server-dev-bin
 makepkg -si
 ```
 
-The package builds the server from your clone and installs:
+There is no stable release yet, so for now use `hermod-server-git` or
+`hermod-server-dev-bin`. The repository's README has the details,
+including how to check where a download was built.
+
+Each package installs:
 
 | What | Where |
 |------|-------|
@@ -66,16 +84,16 @@ After installing, the package prints the first steps:
 
 1. Set your domain in `/etc/hermod/hermod.toml`, then run
    `hermod-server config check`.
-2. Add yourself as an Admin, as the server's own user:
-   `sudo -u hermod hermod-server user add yourname --admin`
+2. Add yourself as the Owner, as the server's own user:
+   `sudo -u hermod hermod-server user add yourname --owner`
 3. `sudo systemctl enable --now hermod`
 4. Put nginx in front for TLS, from
    `/usr/share/doc/hermod-server/nginx.conf`.
 5. Open UDP port 7373 for QUIC, and set up the certbot deploy hook for
    your certificate.
 
-In step 2, use `--owner` instead of `--admin` to be the server's Owner,
-who also changes its settings and chooses its staff from the apps. See
+The Owner also changes the server's settings and chooses its staff from
+the apps; use `--admin` instead for an Admin who is not the Owner. See
 [server roles](accounts.md#server-roles).
 
 After an upgrade, while the server runs, the package says to restart it
@@ -107,8 +125,11 @@ the domain people are addressed under. The script:
 
 `scripts/package-linux.sh` makes a release archive,
 `dist/hermod-server-VERSION-linux-ARCH.tar.gz`, with a `.sha256` file
-beside it. The archive holds the built program, the install script and
-the packaging files. Unpack it on the server and run `scripts/install.sh
+beside it; ARCH is `x86_64` or `aarch64`. The archive holds the built
+program, the install script, the packaging files and the protocol's
+privacy and encryption documents. Each release on GitHub has one for
+both, built by CI with a build attestation you can check:
+`gh attestation verify FILE --repo CatsAreCool710/hermod-server`. Unpack it on the server and run `scripts/install.sh
 DOMAIN` from inside: it installs the program in the archive instead of
 building one.
 

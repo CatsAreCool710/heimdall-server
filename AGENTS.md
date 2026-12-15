@@ -15,7 +15,8 @@ end-to-end encrypted push-to-talk system, and very experimental.
   operator commands (clap). Build it with `-p hermod-server-bin`.
 - `protocol/`: the hermod-protocol repository as a submodule, pinned to
   one commit. Change the protocol there first, then move the pin here.
-- `docs/`: operator docs. `packaging/`: Arch package, systemd units, nginx.
+- `docs/`: operator docs. `packaging/`: systemd units, nginx. The Arch
+  packages are in the hermod-pkgbuilds repository.
 
 ## Commands
 

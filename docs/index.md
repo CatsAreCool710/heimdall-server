@@ -13,7 +13,7 @@ before relying on it.
 
 ## Guides
 
-- [Installing the server](install.md): the Arch package, other systemd
+- [Installing the server](install.md): the Arch packages, other systemd
   Linux, building by hand, the `hermod` user, where files go, the
   service and the ports to open.
 - [Configuration](configuration.md): every section and key of

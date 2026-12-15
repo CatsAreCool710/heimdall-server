@@ -417,8 +417,9 @@ schedule that matches your stored history settings.
    link their devices again.
 2. Back up the database (above), or rely on the copy the server makes
    itself (below).
-3. Install the new version: `makepkg -si` again, `scripts/install.sh`
-   again, or the new program by hand.
+3. Install the new version: `git pull` in hermod-pkgbuilds and
+   `makepkg -si` again, `scripts/install.sh` again, or the new program by
+   hand.
 4. See what the update will do to the database:
    `sudo -u hermod hermod-server server status`.
 5. Schedule the restart:

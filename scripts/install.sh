@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds the Hermod server from this checkout and installs it as a systemd
 # service running as its own user, hermod, on any systemd Linux.
-# On Arch, packaging/arch/PKGBUILD makes a proper package instead.
+# On Arch, the hermod-pkgbuilds repository makes a proper package instead.
 # From a release archive (scripts/package-linux.sh), it installs the server
 # in the archive instead of building one.
 #

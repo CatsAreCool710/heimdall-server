@@ -117,11 +117,19 @@ released versions; everything else happens on `dev`.
 | Dev | `dev` | Every push to `dev` that passes CI publishes a pre-release, `vX.Y.Z-dev.N`, with the Linux download (the `dev-build` job in `ci.yml`) |
 | Stable | `main` | A push to `main` with a version not released yet publishes a release, `vX.Y.Z`, with the Linux download and the source release (the `release` job in `ci.yml`) |
 
-The Linux download is `scripts/package-linux.sh`'s. CI builds the source
+The Linux download is `scripts/package-linux.sh`'s, built by CI for x86_64
+and for 64-bit ARM (aarch64) on GitHub's ARM runner, each with a build
+attestation (`actions/attest-build-provenance`). The Arch packages in
+[hermod-pkgbuilds](https://github.com/CatsAreCool710/hermod-pkgbuilds)
+follow these releases on their own: a scheduled workflow there checks
+the attestations, pins the checksums and test-installs each package.
+Keep the download's layout (the program, `packaging/systemd/`,
+`packaging/nginx.conf`, `packaging/certbot-deploy-hook.sh`, `README.md`
+and `docs/`) or change the `-bin` packages there with it. CI builds the source
 release on every push: `scripts/source-archive.sh` makes
 `dist/hermod-server-VERSION-src.tar.gz`, with the protocol submodule
 inside, and its SHA-256, the same bytes for the same commit. Operators
-build from source, or use the Linux download or the Arch package. The
+build from source, or use the Linux download or the Arch packages. The
 newest three dev builds are kept, each with its own tag, so one that
 breaks something can be stepped back from.
 

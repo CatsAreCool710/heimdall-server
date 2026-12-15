@@ -1,4 +1,4 @@
-# Keep LF everywhere: the shell scripts and PKGBUILDs must run on Linux
+# Keep LF everywhere: the shell scripts and systemd files must run on Linux
 # whatever the checkout machine prefers.
 * text=auto eol=lf
 *.sh text eol=lf

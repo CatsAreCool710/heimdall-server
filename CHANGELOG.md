@@ -191,7 +191,7 @@ Start with an empty database and a configuration file that `hermod-server config
 - QUIC first, on its own UDP port, with the WebSocket as the fallback; TLS 1.3 with post-quantum key exchange, with a certificate from an authority or one the server makes and pins.
 - Stopping gracefully and crash reports. When a later version changes the layout of the database, the server updates it when it starts, after copying it beside itself (`backup_before_migrate` in `[database]`, on by default). Stop the server before restoring a copy.
 - Proxies may name the client's address in `X-Forwarded-For` or `Forwarded`.
-- Runs as its own system user and refuses to run as root, with a locked down systemd unit, an Arch package, an install script and a Linux download.
+- Runs as its own system user and refuses to run as root, with a locked down systemd unit, an install script, and a Linux download for x86_64 and 64-bit ARM (aarch64, such as a Raspberry Pi) with a GitHub build attestation. Arch packages, from source or from the downloads, are in the hermod-pkgbuilds repository.
 - Domains are held to what DNS takes, by the `idna` crate's strict rules. The server does not start with a `[server] domain` that has a label of more than 63 bytes, a name of more than 253 bytes, a label that starts or ends with a hyphen, or a number that reads as an IPv4 address written another way, such as `0x7f000001`. `hermod-server config init` refuses the same.
 - Each build's version, commit and protocol, in `hermod-server --version`.
 - Documentation for operators, in docs/.
