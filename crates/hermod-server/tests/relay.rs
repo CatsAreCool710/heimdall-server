@@ -6828,6 +6828,10 @@ async fn devices_are_listed_and_forgotten_from_another() {
     assert_eq!(devices.len(), 2);
     // Newest first, and this one marked.
     assert_eq!(devices[0].name, "Phone");
+    // Each names its encryption device, for the apps to name a new one
+    // on the signed device list by.
+    assert_eq!(devices[0].key_device.as_deref(), Some("kim-phone"));
+    assert_eq!(devices[1].key_device.as_deref(), Some("kim-laptop"));
     assert!(!devices[0].this_device && devices[1].this_device);
 
     send(

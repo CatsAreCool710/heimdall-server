@@ -463,6 +463,7 @@ pub async fn devices(db: &Db, user_id: i64, this: Option<i64>) -> anyhow::Result
             created_at: d.created_at,
             last_seen: d.last_used_at,
             this_device: Some(d.id) == this,
+            key_device: d.key_device,
         })
         .collect())
 }

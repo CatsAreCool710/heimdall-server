@@ -200,6 +200,8 @@ pub struct Device {
     pub label: String,
     pub created_at: i64,
     pub last_used_at: Option<i64>,
+    /// Its encryption device, once it has one.
+    pub key_device: Option<String>,
 }
 
 /// A new random secret: 256 bits, URL-safe text.
@@ -1644,8 +1646,11 @@ impl Db {
     /// An account's logged-in devices, newest first.
     pub async fn devices(&self, user_id: i64) -> anyhow::Result<Vec<Device>> {
         let rows = sqlx::query(
-            "SELECT id, label, created_at, last_used_at FROM tokens
-              WHERE user_id = ? AND kind = 'device' AND expires_at > unixepoch() ORDER BY created_at DESC, id DESC",
+            "SELECT t.id, t.label, t.created_at, t.last_used_at,
+                    (SELECT d.id FROM devices d WHERE d.token_id = t.id LIMIT 1) AS key_device
+               FROM tokens t
+              WHERE t.user_id = ? AND t.kind = 'device' AND t.expires_at > unixepoch()
+              ORDER BY t.created_at DESC, t.id DESC",
         )
         .bind(user_id)
         .fetch_all(&self.pool)
@@ -1657,6 +1662,7 @@ impl Db {
                 label: r.get("label"),
                 created_at: r.get("created_at"),
                 last_used_at: r.get("last_used_at"),
+                key_device: r.get("key_device"),
             })
             .collect())
     }
