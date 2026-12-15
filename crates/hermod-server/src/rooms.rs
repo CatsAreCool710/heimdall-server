@@ -3032,11 +3032,13 @@ async fn handle_inner(
             );
         }
         RoomRequest::Deliver { to, data } => {
-            if data.len() > MAX_NOTE {
+            // Every inbox note is padded to one size, so that its size
+            // says nothing of what it is: one that is not, no app made.
+            if data.len() != MAX_NOTE {
                 send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: "That request is too large.".into(),
+                    message: "That note is not the size every note is. Update the app.".into(),
                 });
                 return Ok(());
             }

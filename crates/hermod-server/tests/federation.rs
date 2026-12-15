@@ -391,10 +391,20 @@ impl Person {
         .await
     }
 
-    /// The sealed notes in the next inbox message.
+    /// The sealed notes in the next inbox message, without the padding
+    /// [`Person::deliver`] gave them.
     async fn notes(&mut self) -> Vec<Vec<u8>> {
+        let unpadded = |mut data: Vec<u8>| {
+            assert_eq!(data.len(), hermod_proto::MAX_NOTE);
+            while data.last() == Some(&0) {
+                data.pop();
+            }
+            data
+        };
         self.wait(|m| match m {
-            ServerMessage::Inbox { items } => Some(items.into_iter().map(|i| i.data).collect()),
+            ServerMessage::Inbox { items } => {
+                Some(items.into_iter().map(|i| unpadded(i.data)).collect())
+            }
             _ => None,
         })
         .await
@@ -679,11 +689,14 @@ impl Person {
         .await
     }
 
-    /// Leaves a note and gives what the server says of it.
+    /// Leaves a note, padded as every inbox note is, and gives what the
+    /// server says of it.
     async fn deliver(&mut self, to: &str, data: &[u8]) -> RoomEvent {
+        let mut data = data.to_vec();
+        data.resize(hermod_proto::MAX_NOTE, 0);
         self.ask(RoomRequest::Deliver {
             to: to.into(),
-            data: data.to_vec(),
+            data,
         })
         .await;
         self.event().await

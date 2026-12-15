@@ -160,6 +160,13 @@ impl ChannelAdmin {
 }
 
 /// The identity keys of a channel's admins, from its newest roster.
+/// A note for an inbox, padded to the size every inbox note is.
+fn inbox_note(what: &[u8]) -> Vec<u8> {
+    let mut note = what.to_vec();
+    note.resize(hermod_proto::MAX_NOTE, 0);
+    note
+}
+
 fn admins_of(state: &hermod_proto::moderation::ChannelState) -> Vec<Vec<u8>> {
     let admins = state
         .admins(None)
@@ -2258,7 +2265,7 @@ async fn notes_for_one_account_are_rate_limited() {
     let mut sam = connect(&server.url, "Sam").await;
     let deliver = |to: &str| RoomRequest::Deliver {
         to: to.into(),
-        data: b"note".to_vec(),
+        data: inbox_note(b"note"),
     };
     let mut delivered = 0;
     loop {
@@ -2296,7 +2303,7 @@ async fn notes_wait_in_the_inbox_and_reach_every_device() {
         &mut sam.ws,
         RoomRequest::Deliver {
             to: "Kim".into(),
-            data: b"sealed invite".to_vec(),
+            data: inbox_note(b"sealed invite"),
         },
     )
     .await;
@@ -2310,7 +2317,7 @@ async fn notes_wait_in_the_inbox_and_reach_every_device() {
         _ => None,
     })
     .await;
-    assert_eq!(item.data, b"sealed invite");
+    assert_eq!(item.data, inbox_note(b"sealed invite"));
 
     // Online, every device gets the next one at once.
     let (mut phone, _) = login_as(&server.url, "Kim", "kim-phone-01").await;
@@ -2322,7 +2329,7 @@ async fn notes_wait_in_the_inbox_and_reach_every_device() {
         &mut sam.ws,
         RoomRequest::Deliver {
             to: "kim@example.org".into(),
-            data: b"second".to_vec(),
+            data: inbox_note(b"second"),
         },
     )
     .await;
@@ -2333,7 +2340,7 @@ async fn notes_wait_in_the_inbox_and_reach_every_device() {
             _ => None,
         })
         .await;
-        assert_eq!(items[0].data, b"second");
+        assert_eq!(items[0].data, inbox_note(b"second"));
     }
 
     // Read notes are deleted.
@@ -2351,12 +2358,14 @@ async fn notes_wait_in_the_inbox_and_reach_every_device() {
     }
     assert_eq!(left, 1);
 
-    // Nobody to deliver to, or too large.
+    // Nobody to deliver to, or a note that is not the size every inbox
+    // note is: shorter, as an invitation that says how long a channel's
+    // name is, or longer.
     send_room(
         &mut sam.ws,
         RoomRequest::Deliver {
             to: "Nobody".into(),
-            data: b"x".to_vec(),
+            data: inbox_note(b"x"),
         },
     )
     .await;
@@ -2364,18 +2373,20 @@ async fn notes_wait_in_the_inbox_and_reach_every_device() {
         recv_room(&mut sam.ws).await,
         RoomEvent::Error { .. }
     ));
-    let huge = vec![0; hermod_proto::MAX_NOTE + 1];
-    send_room(
-        &mut sam.ws,
-        RoomRequest::Deliver {
-            to: "Kim".into(),
-            data: huge,
-        },
-    )
-    .await;
-    assert!(
-        matches!(recv_room(&mut sam.ws).await, RoomEvent::Error { room: None, request: None, message } if message.contains("too large"))
-    );
+    for size in [hermod_proto::MAX_NOTE - 1, hermod_proto::MAX_NOTE + 1] {
+        send_room(
+            &mut sam.ws,
+            RoomRequest::Deliver {
+                to: "Kim".into(),
+                data: vec![0; size],
+            },
+        )
+        .await;
+        assert!(
+            matches!(recv_room(&mut sam.ws).await, RoomEvent::Error { room: None, request: None, message } if message.contains("not the size every note is")),
+            "{size}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -4521,7 +4532,7 @@ async fn sleeping_devices_get_encrypted_push() {
         &mut sam.ws,
         RoomRequest::Deliver {
             to: "Kim".into(),
-            data: b"sealed".to_vec(),
+            data: inbox_note(b"sealed"),
         },
     )
     .await;

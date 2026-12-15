@@ -369,8 +369,9 @@ async fn inbox(
     signed: Signed,
 ) -> Result<axum::Json<serde_json::Value>, Response> {
     let note: Note = signed.json()?;
-    if note.data.len() > hermod_proto::MAX_NOTE {
-        return Err(bad_request("the note is too large"));
+    // Every inbox note is padded to one size.
+    if note.data.len() != hermod_proto::MAX_NOTE {
+        return Err(bad_request("the note is not the size every note is"));
     }
     // A server speaks only for its own accounts.
     let Some(sender) = hermod_proto::account_of_server(&note.from, &signed.origin) else {

@@ -1344,10 +1344,14 @@ async fn notes_from_another_server_are_checked_before_they_are_kept() {
     })
     .await;
     let (kim, _) = account(&net, "Kim", 1).await;
-    let note = |to: &str, from: &str, data: Vec<u8>| Note {
-        to: to.into(),
-        from: from.into(),
-        data,
+    // Padded, as every inbox note is; a longer one is left as it is.
+    let note = |to: &str, from: &str, mut data: Vec<u8>| {
+        data.resize(data.len().max(hermod_proto::MAX_NOTE), 0);
+        Note {
+            to: to.into(),
+            from: from.into(),
+            data,
+        }
     };
     let leave = |note: Note| {
         let (org, net) = (&org, &net);
@@ -1376,7 +1380,15 @@ async fn notes_from_another_server_are_checked_before_they_are_kept() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{from}");
         assert!(reason.contains("not an account of yours"), "{reason}");
     }
-    // Too large, and for nobody.
+    // Not the size every inbox note is: shorter, longer; and for nobody.
+    let (status, reason) = leave(Note {
+        to: "Kim".into(),
+        from: sam.clone(),
+        data: b"short".to_vec(),
+    })
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(reason.contains("not the size every note is"), "{reason}");
     assert_eq!(
         leave(note("Kim", &sam, vec![0; hermod_proto::MAX_NOTE + 1]))
             .await
@@ -1764,8 +1776,13 @@ async fn a_blocked_sender_is_answered_like_any_other_and_dropped() {
     let leave = |from: &'static str, to: &'static str| {
         let fed = fed.clone();
         async move {
-            fed.leave_note(&format!("{from}@{ORG}"), to, NET, b"sealed".to_vec())
-                .await
+            fed.leave_note(
+                &format!("{from}@{ORG}"),
+                to,
+                NET,
+                vec![0; hermod_proto::MAX_NOTE],
+            )
+            .await
         }
     };
     // Sam is told the note was left; Kim never sees it. Bo's arrives.
@@ -3141,7 +3158,7 @@ async fn an_account_the_operator_cut_off_leaves_no_notes_and_opens_no_rooms() {
     let note = |from: &str| Note {
         to: "kim".into(),
         from: from.into(),
-        data: b"sealed".to_vec(),
+        data: vec![0; hermod_proto::MAX_NOTE],
     };
     let waiting = || async { org.db.inbox(kim).await.unwrap().len() };
 
@@ -4540,7 +4557,7 @@ async fn an_account_local_to_its_server_is_answered_like_one_that_is_not_there()
         let note = Note {
             to: to.into(),
             from: format!("Sam@{ORG}"),
-            data: b"sealed".to_vec(),
+            data: vec![0; hermod_proto::MAX_NOTE],
         };
         async move { signed_post(org, net, "/inbox", &note).await }
     };
