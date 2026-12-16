@@ -24,3 +24,11 @@ license = "AGPL-3.0-or-later"
 opt-level = 3
 [profile.dev.package.blake2]
 opt-level = 3
+
+# Faster builds and smaller build folders: line numbers only for this
+# workspace (backtraces still name the file and line), and no debug info
+# for dependencies.
+[profile.dev]
+debug = "line-tables-only"
+[profile.dev.package."*"]
+debug = false
