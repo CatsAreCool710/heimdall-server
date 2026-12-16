@@ -1361,4 +1361,33 @@ mod tests {
             .unwrap();
         assert_eq!(left, 0, "the account on another server was kept");
     }
+
+    /// The last member of an invite-only channel to leave it deletes it
+    /// ([`Db::private_channel_empty`]). A member on another server whose
+    /// server has not connected them for 30 days is still a member: the
+    /// last one here leaving does not leave the channel empty.
+    #[tokio::test]
+    async fn a_member_on_another_server_counts_when_the_last_one_here_leaves() {
+        let db = db().await;
+        sqlx::query("INSERT INTO channels (name, room_id) VALUES (NULL, 'den')")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let ago = crate::history::now() - 40 * 86_400;
+        let ana = hermod_proto::address_key("Ana", "example.net");
+        let ana = -db.remote_member(&ana, ago, || true).await.unwrap().unwrap();
+        for member in [7, ana] {
+            db.note_member("den", member).await.unwrap();
+        }
+        db.tidy_followers(crate::history::now() - hermod_proto::federation::FOLLOWER_SECONDS)
+            .await
+            .unwrap();
+        assert!(db.forget_member("den", 7).await.unwrap());
+        assert!(
+            !db.private_channel_empty("den").await.unwrap(),
+            "Den would be deleted with Ana still in it"
+        );
+        assert!(db.forget_member("den", ana).await.unwrap());
+        assert!(db.private_channel_empty("den").await.unwrap());
+    }
 }
