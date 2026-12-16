@@ -4698,6 +4698,9 @@ mod tests {
             db.refreshes_due(1_000, 0).await.unwrap(),
             std::slice::from_ref(&room)
         );
+        // The move takes its own time: a second may tick over while it
+        // runs, so it is somewhere between these two.
+        let before = crate::history::now();
         let moved = db
             .move_channel(&ChannelMove {
                 domain: "example.org",
@@ -4716,14 +4719,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(moved, Ok(false));
-        let now = crate::history::now();
-        assert!(db.refreshes_due(now + 1, 0).await.unwrap().is_empty());
+        let after = crate::history::now();
+        assert!(db.refreshes_due(after + 1, 0).await.unwrap().is_empty());
         // Something said in the new room is due fresh keys a full
         // period after the move, not before.
-        db.note_said("private-a", now + 10).await.unwrap();
-        assert!(db.refreshes_due(now + 99, 100).await.unwrap().is_empty());
+        db.note_said("private-a", after + 10).await.unwrap();
+        assert!(db.refreshes_due(before + 99, 100).await.unwrap().is_empty());
         assert_eq!(
-            db.refreshes_due(now + 100, 100).await.unwrap(),
+            db.refreshes_due(after + 100, 100).await.unwrap(),
             ["private-a"]
         );
     }
