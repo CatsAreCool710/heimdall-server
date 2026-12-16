@@ -100,7 +100,7 @@ repository: [encryption](protocol/docs/encryption.md),
 Much of Hermod's code and documentation is written with AI coding
 tools, directed by its maintainer, a programmer who uses a screen reader
 every day. The maintainer reviews the AI's changes before they go in, and
-changes are formatted, linted and tested on Windows and Linux before they
+changes are formatted, linted and tested on Linux before they
 are committed. Security-sensitive parts are built on established
 libraries instead of being written from scratch, and AI reviews of the
 design and code are run along the way, but none of that replaces an

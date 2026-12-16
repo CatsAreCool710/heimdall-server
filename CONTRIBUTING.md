@@ -36,9 +36,10 @@ scripts/dev.sh reset --yes
 The apps take `.test` names and `127.0.0.1` as a test server and connect
 without TLS, so `kim@hermod.test` logs in straight away. The web pages
 are at `http://127.0.0.1:7373/`. `hermod-server -c dev/hermod.toml`
-runs any operator command against it, for example `user list`. On
-Windows, stop the test server before building: a running program's file
-is locked.
+runs any operator command against it, for example `user list`. The server is
+made for Linux only, but it builds on Windows too, as a local test server
+for working on the apps there; stop it before building again, since a
+running program's file is locked.
 
 ## License
 
@@ -80,7 +81,7 @@ three places:
   actionlint on the workflows. A lint tool that is not installed is
   skipped with a note; CI always runs it.
 - **CI** (GitHub Actions, `.github/workflows/ci.yml`): the same check on
-  Linux and Windows, a build with the oldest supported Rust, `cargo deny`
+  Linux, a build with the oldest supported Rust, `cargo deny`
   (security advisories, licenses, where crates come from), the secrets,
   scripts and workflows check, and the commit messages of each pull
   request.

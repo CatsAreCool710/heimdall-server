@@ -1,9 +1,8 @@
 # Installing the server
 
 The server is one program, `hermod-server`. It is made for Linux with
-systemd, and runs there as a service under its own user. It also runs on
-Windows, for trying it out, but the packaging, the service and this guide
-are for Linux.
+systemd, and runs there as a service under its own user, behind nginx.
+Linux is the only system it is made and tested for.
 
 However you install it, you then need nginx in front for TLS (see
 [TLS and the reverse proxy](tls-and-nginx.md)) and an account for
