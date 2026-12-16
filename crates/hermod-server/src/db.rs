@@ -2134,6 +2134,52 @@ impl Db {
         Ok(Err(self.vault(user_id).await?))
     }
 
+    /// The account's sealed read marks and their version, 0 with none.
+    pub async fn marks(&self, user_id: i64) -> anyhow::Result<(u64, Option<Vec<u8>>)> {
+        let row = sqlx::query("SELECT version, data FROM read_marks WHERE user_id = ?")
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map_or((0, None), |r| {
+            (r.get::<i64, _>("version") as u64, Some(r.get("data")))
+        }))
+    }
+
+    /// Saves read marks made from version `base`. If another device saved
+    /// since, nothing changes and the current marks come back as the
+    /// error, as for the vault.
+    pub async fn put_marks(
+        &self,
+        user_id: i64,
+        base: u64,
+        data: &[u8],
+    ) -> anyhow::Result<Result<u64, (u64, Option<Vec<u8>>)>> {
+        let done = if base == 0 {
+            sqlx::query(
+                "INSERT OR IGNORE INTO read_marks (user_id, version, data, at)
+                 VALUES (?, 1, ?, unixepoch())",
+            )
+            .bind(user_id)
+            .bind(data)
+            .execute(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                "UPDATE read_marks SET version = version + 1, data = ?, at = unixepoch()
+                 WHERE user_id = ? AND version = ?",
+            )
+            .bind(data)
+            .bind(user_id)
+            .bind(base as i64)
+            .execute(&self.pool)
+            .await?
+        };
+        if done.rows_affected() == 1 {
+            return Ok(Ok(base + 1));
+        }
+        Ok(Err(self.marks(user_id).await?))
+    }
+
     /// What another server is told of an account: as
     /// [`Db::directory`], but nothing of an account that is local to
     /// this server, with the same work done as for a name no account
@@ -3438,7 +3484,11 @@ mod tests {
     /// to the schema goes in a new migration, added here.
     #[test]
     fn shipped_migrations_are_never_edited() {
-        const SHIPPED: &[(i64, &str)] = &[(1, "8db20360c7f083e7"), (2, "d931d73b7b40de1b")];
+        const SHIPPED: &[(i64, &str)] = &[
+            (1, "8db20360c7f083e7"),
+            (2, "d931d73b7b40de1b"),
+            (3, "4b3bc446dc538776"),
+        ];
         let found = MIGRATOR
             .iter()
             .map(|m| {
@@ -3812,6 +3862,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_marks_go_with_the_account() {
+        let db = Db::open_in_memory().await.unwrap();
+        let kim = db.create_user("Kim", "kim password").await.unwrap();
+        assert_eq!(db.put_marks(kim.id, 0, b"marks").await.unwrap(), Ok(1));
+        assert!(db.delete_user("Kim").await.unwrap());
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM read_marks")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[tokio::test]
     async fn a_channel_room_made_early_cannot_be_closed() {
         let db = Db::open_in_memory().await.unwrap();
         let room =
@@ -4133,6 +4196,21 @@ mod tests {
             Err((1, Some(b"one".to_vec())))
         );
         assert_eq!(db.put_vault(kim.id, 1, b"two").await.unwrap(), Ok(2));
+
+        // The read marks are versioned as the vault is, apart from it.
+        assert_eq!(db.marks(kim.id).await.unwrap(), (0, None));
+        assert_eq!(db.put_marks(kim.id, 0, b"read").await.unwrap(), Ok(1));
+        assert_eq!(
+            db.put_marks(kim.id, 0, b"stale").await.unwrap(),
+            Err((1, Some(b"read".to_vec())))
+        );
+        assert_eq!(db.put_marks(kim.id, 1, b"heard").await.unwrap(), Ok(2));
+        assert_eq!(
+            db.marks(kim.id).await.unwrap(),
+            (2, Some(b"heard".to_vec()))
+        );
+        assert_eq!(db.vault(kim.id).await.unwrap(), (2, Some(b"two".to_vec())));
+        assert_eq!(db.marks(sam.id).await.unwrap(), (0, None));
 
         assert_eq!(db.inbox_owner("kim").await.unwrap(), Some(kim.id));
         let item = db

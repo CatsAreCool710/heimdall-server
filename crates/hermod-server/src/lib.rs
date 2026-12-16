@@ -62,8 +62,8 @@ use axum::serve::ListenerExt;
 use db::{Account, Db, TokenKind};
 use futures_util::{SinkExt, StreamExt};
 use hermod_proto::{
-    AudioDown, ClientMessage, MAX_VAULT, PROTOCOL_VERSION, RoomEvent, ServerMessage, address_key,
-    split_address,
+    AudioDown, ClientMessage, MAX_MARKS, MAX_VAULT, PROTOCOL_VERSION, RoomEvent, ServerMessage,
+    address_key, split_address,
 };
 use hub::{ConnId, ECHO_DELAY, EchoPlayback, Hub, OutTx, Outbound, out_queue};
 use rooms::Rooms;
@@ -1273,6 +1273,8 @@ fn app_may(msg: &ClientMessage) -> bool {
         | ClientMessage::SetDeviceList { .. }
         | ClientMessage::VaultGet
         | ClientMessage::VaultPut { .. }
+        | ClientMessage::MarksGet
+        | ClientMessage::MarksPut { .. }
         | ClientMessage::RecoveryGet
         | ClientMessage::RecoveryPut { .. }
         | ClientMessage::InboxAck { .. }
@@ -1701,6 +1703,31 @@ async fn handle_inner(
                     );
                 }
                 Err((version, data)) => send(ServerMessage::VaultConflict { version, data }),
+            }
+        }
+        ClientMessage::MarksGet => {
+            let (version, data) = db.marks(user_id).await?;
+            send(ServerMessage::Marks { version, data });
+        }
+        ClientMessage::MarksPut { version, data } => {
+            if data.len() > MAX_MARKS {
+                return Ok(send(error("Your read marks are too large.")));
+            }
+            if !state.throttle.marks(user_id) {
+                return Ok(send(error(
+                    "Your devices are saving what you read too often. Wait a minute.",
+                )));
+            }
+            match db.put_marks(user_id, version, &data).await? {
+                Ok(version) => {
+                    send(ServerMessage::MarksSaved { version });
+                    state.hub.lock().send_account(
+                        user_id,
+                        Some(conn),
+                        &ServerMessage::MarksChanged { version },
+                    );
+                }
+                Err((version, data)) => send(ServerMessage::MarksConflict { version, data }),
             }
         }
         ClientMessage::InboxAck { id } => db.ack_inbox(user_id, id).await?,

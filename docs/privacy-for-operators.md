@@ -233,6 +233,14 @@ intends, not as a guarantee.
   data encrypted with the account's key; the server stores only its size.
   Contact requests go to an inbox, encrypted for the person they are sent
   to.
+- **What people have read and heard.** Each account's read marks, how
+  far it has read and heard each conversation, are encrypted with the
+  account's key. The server stores them apart from the lists, with their
+  size, rounded up to 1 KiB, and when they were last saved. It sees which
+  connection saves them, and when, so it could guess from timing which
+  conversation someone just read when only one was busy; it cannot tell
+  from the marks themselves. Nobody else is told that anyone read
+  anything.
 - **Display names and status messages.** Each account's profile is
   encrypted with a key that only its contacts and fellow members get. The
   server stores and hands out the encrypted copy, and knows people only by

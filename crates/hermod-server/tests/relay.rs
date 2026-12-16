@@ -2268,6 +2268,96 @@ async fn vaults_sync_between_devices() {
 }
 
 #[tokio::test]
+async fn read_marks_sync_between_devices() {
+    let server = start().await;
+    let mut pc = login_as(&server.url, "Kim", "kim-pc-0001").await.0;
+    let mut phone = login_as(&server.url, "Kim", "kim-phone-01").await.0;
+
+    send(&mut pc, ClientMessage::MarksGet).await;
+    assert_eq!(
+        recv(&mut pc).await,
+        ServerMessage::Marks {
+            version: 0,
+            data: None
+        }
+    );
+    send(
+        &mut pc,
+        ClientMessage::MarksPut {
+            version: 0,
+            data: b"sealed marks".to_vec(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv(&mut pc).await,
+        ServerMessage::MarksSaved { version: 1 }
+    );
+    assert_eq!(
+        recv(&mut phone).await,
+        ServerMessage::MarksChanged { version: 1 }
+    );
+    // The device that saved is not told of its own save.
+    send(&mut pc, ClientMessage::MarksGet).await;
+    assert_eq!(
+        recv(&mut pc).await,
+        ServerMessage::Marks {
+            version: 1,
+            data: Some(b"sealed marks".to_vec())
+        }
+    );
+
+    // A stale save is told what is there; the vault is not touched.
+    send(
+        &mut phone,
+        ClientMessage::MarksPut {
+            version: 0,
+            data: b"stale".to_vec(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv(&mut phone).await,
+        ServerMessage::MarksConflict {
+            version: 1,
+            data: Some(b"sealed marks".to_vec())
+        }
+    );
+    send(&mut phone, ClientMessage::VaultGet).await;
+    assert_eq!(
+        recv(&mut phone).await,
+        ServerMessage::Vault {
+            version: 0,
+            data: None
+        }
+    );
+
+    // Marks too large are refused.
+    send(
+        &mut phone,
+        ClientMessage::MarksPut {
+            version: 1,
+            data: vec![0; hermod_proto::MAX_MARKS + 1],
+        },
+    )
+    .await;
+    assert!(
+        matches!(recv(&mut phone).await, ServerMessage::Error { message } if message.contains("too large"))
+    );
+
+    // Other accounts' marks are their own.
+    let mut sam = login(&server.url, "Sam").await;
+    send(&mut sam, ClientMessage::MarksGet).await;
+    assert_eq!(
+        recv(&mut sam).await,
+        ServerMessage::Marks {
+            version: 0,
+            data: None
+        }
+    );
+}
+
+#[tokio::test]
 async fn notes_for_one_account_are_rate_limited() {
     let server = start().await;
     let mut sam = connect(&server.url, "Sam").await;

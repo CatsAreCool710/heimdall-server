@@ -103,6 +103,7 @@ Start with an empty database and a configuration file that `hermod-server config
 ### Text and history
 
 - Messages, nudges, replies, reactions and stored history, sealed so only members can read them, with how much is kept set by the server and each channel, and by each account for itself with **Keep my history for**. A voice message as long as the longest talk time limit, at the highest quality, is kept whole, about 6 MiB, and a device downloads it in parts.
+- Read marks: each account's encrypted record of how far it has read and heard each conversation, which its devices share so that what is heard on one is not missed on another. The server keeps one per account, at most 64 KiB, apart from the account's lists, takes at most 60 saves a minute from an account, and tells the account's other connections when it changes. A new migration, 0003, adds its table.
 
 ### Channel staff
 

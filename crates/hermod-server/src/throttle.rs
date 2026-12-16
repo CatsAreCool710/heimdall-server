@@ -51,6 +51,11 @@ pub(crate) const FRAME_BURST: u32 = 200;
 /// Text messages one account may send per minute.
 pub(crate) const MESSAGES_PER_MINUTE: u32 = 30;
 
+/// Saves of an account's read marks a minute, from all its devices: a
+/// device gathers changes for 10 seconds, so a few devices stay well
+/// within it.
+pub(crate) const MARKS_PER_MINUTE: u32 = 60;
+
 /// One nudge per account this often.
 const NUDGE_EVERY: Duration = Duration::from_secs(5);
 
@@ -158,6 +163,7 @@ pub(crate) struct Throttle {
     history: DefaultKeyedRateLimiter<i64>,
     edits: DefaultKeyedRateLimiter<i64>,
     tickets: DefaultKeyedRateLimiter<i64>,
+    marks: DefaultKeyedRateLimiter<i64>,
     stored: DefaultKeyedRateLimiter<i64>,
     /// Reports to the server's admins, per account: an hour, a day,
     /// and for an account made in the last day.
@@ -218,6 +224,7 @@ impl Throttle {
             edits: RateLimiter::keyed(
                 Quota::per_minute(nz(EDITS_PER_MINUTE)).allow_burst(nz(EDIT_BURST)),
             ),
+            marks: RateLimiter::keyed(Quota::per_minute(nz(MARKS_PER_MINUTE))),
             tickets: RateLimiter::keyed(
                 Quota::per_hour(nz(TICKETS_PER_HOUR)).allow_burst(nz(TICKET_BURST)),
             ),
@@ -296,6 +303,11 @@ impl Throttle {
     /// conversation's history setting now.
     pub(crate) fn edit(&self, user_id: i64) -> bool {
         self.edits.check_key(&user_id).is_ok()
+    }
+
+    /// Whether account `user_id` may save its read marks now.
+    pub(crate) fn marks(&self, user_id: i64) -> bool {
+        self.marks.check_key(&user_id).is_ok()
     }
 
     /// Whether account `user_id` may make another invite link or
@@ -420,6 +432,7 @@ impl Throttle {
         self.nudges.retain_recent();
         self.channel_nudges.retain_recent();
         self.history.retain_recent();
+        self.marks.retain_recent();
         self.edits.retain_recent();
         self.tickets.retain_recent();
         self.stored.retain_recent();
@@ -506,6 +519,16 @@ mod tests {
         let frames = (0..FRAME_BURST * 3).filter(|_| t.frame(1)).count();
         assert_eq!(frames as u32, FRAME_BURST);
         assert!(t.frame(2));
+    }
+
+    #[test]
+    fn read_marks_saves_are_limited_per_account() {
+        let t = Throttle::default();
+        for _ in 0..MARKS_PER_MINUTE {
+            assert!(t.marks(1));
+        }
+        assert!(!t.marks(1));
+        assert!(t.marks(2));
     }
 
     #[test]
