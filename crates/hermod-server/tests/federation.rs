@@ -3035,10 +3035,12 @@ async fn a_hub_that_sends_more_bytes_than_it_may_waits_and_then_loses_the_link()
     assert_eq!(taken_through(&mut hub).await, 5);
     assert_eq!(all[0].db.hub_items(&room, EDU).await.unwrap(), 5);
     // A room event cannot wait. One that does not fit closes the link.
-    // It is as long as a message may be, which the link lets through
-    // after four seconds: a short one fits again some hundredths of a
-    // second after the batch, and a busy machine takes longer than
-    // that to send it.
+    // It is longer than the link lets through at once, so it counts as
+    // all of that, and fits only once the link has let nothing through
+    // for ten seconds: more than the steps since the batch take on any
+    // machine, each waited for at most five. (One as long as a message
+    // fit again some five seconds after the batch, which a busy machine
+    // took to get here.)
     hub_says(
         &mut hub,
         &LinkFrame::Events {
@@ -3047,7 +3049,7 @@ async fn a_hub_that_sends_more_bytes_than_it_may_waits_and_then_loses_the_link()
                 room: room.clone(),
                 seq: 0,
                 at: now,
-                data: vec![1; hermod_proto::MAX_MESSAGE],
+                data: vec![1; 3 * hermod_proto::MAX_MESSAGE],
                 kept: None,
             },
         },
