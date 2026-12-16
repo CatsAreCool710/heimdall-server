@@ -330,6 +330,9 @@ impl Person {
                         event: RoomEvent::Ready { challenge },
                     } => self.challenge = challenge,
                     ServerMessage::Room { event } => self.room.push_back(event),
+                    // Said when another device of the account comes or
+                    // goes: no test here reads it.
+                    ServerMessage::AccountConnections { .. } => {}
                     other => self.account.push_back(other),
                 },
                 Message::Binary(frame) => self.audio.push_back(frame.to_vec()),

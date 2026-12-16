@@ -62,8 +62,8 @@ use axum::serve::ListenerExt;
 use db::{Account, Db, TokenKind};
 use futures_util::{SinkExt, StreamExt};
 use hermod_proto::{
-    AudioDown, ClientMessage, MAX_MARKS, MAX_VAULT, PROTOCOL_VERSION, RoomEvent, ServerMessage,
-    address_key, split_address,
+    AudioDown, ClientMessage, MARKS_NOTE, MAX_MARKS, MAX_VAULT, PROTOCOL_VERSION, RoomEvent,
+    ServerMessage, address_key, split_address,
 };
 use hub::{ConnId, ECHO_DELAY, EchoPlayback, Hub, OutTx, Outbound, out_queue};
 use rooms::Rooms;
@@ -1275,6 +1275,7 @@ fn app_may(msg: &ClientMessage) -> bool {
         | ClientMessage::VaultPut { .. }
         | ClientMessage::MarksGet
         | ClientMessage::MarksPut { .. }
+        | ClientMessage::MarksNote { .. }
         | ClientMessage::RecoveryGet
         | ClientMessage::RecoveryPut { .. }
         | ClientMessage::InboxAck { .. }
@@ -1708,6 +1709,20 @@ async fn handle_inner(
         ClientMessage::MarksGet => {
             let (version, data) = db.marks(user_id).await?;
             send(ServerMessage::Marks { version, data });
+        }
+        ClientMessage::MarksNote { data } => {
+            if data.len() != MARKS_NOTE {
+                return Ok(send(error("A read note must be 256 bytes.")));
+            }
+            // A note is a hint the marks bring later anyway: past the
+            // limit it is dropped, with nothing said.
+            if state.throttle.marks_note(user_id) {
+                state.hub.lock().send_account(
+                    user_id,
+                    Some(conn),
+                    &ServerMessage::MarksNote { data },
+                );
+            }
         }
         ClientMessage::MarksPut { version, data } => {
             if data.len() > MAX_MARKS {

@@ -37,7 +37,8 @@ async fn send(ws: &mut Ws, msg: ClientMessage) {
 }
 
 /// The next message that is about logging in or the account (not the
-/// notices and lists a server sends after a welcome).
+/// notices and lists a server sends after a welcome, and what it says of
+/// the account's other connections).
 async fn recv(ws: &mut Ws) -> ServerMessage {
     loop {
         let msg = tokio::time::timeout(WAIT, ws.next())
@@ -50,6 +51,7 @@ async fn recv(ws: &mut Ws) -> ServerMessage {
             match msg {
                 ServerMessage::Notice { .. }
                 | ServerMessage::Devices { .. }
+                | ServerMessage::AccountConnections { .. }
                 | ServerMessage::Room { .. } => continue,
                 _ => return msg,
             }

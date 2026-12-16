@@ -182,6 +182,7 @@ async fn talking_to_echo_over_quic() {
                 msg,
                 ServerMessage::Notice { .. }
                     | ServerMessage::Devices { .. }
+                    | ServerMessage::AccountConnections { .. }
                     | ServerMessage::Room { .. }
             ) {
                 return msg;

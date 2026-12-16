@@ -596,6 +596,17 @@ impl Hub {
                 echo: Echo::default(),
             },
         );
+        // Read notes go only where another of the account's devices is.
+        let others = self.conns_of_id(who.id);
+        if others.len() >= 2 {
+            let told = ServerMessage::AccountConnections { others: true };
+            self.send(conn, &told);
+            if others.len() == 2 {
+                for other in others.into_iter().filter(|c| *c != conn) {
+                    self.send(other, &told);
+                }
+            }
+        }
         conn
     }
 
@@ -618,6 +629,9 @@ impl Hub {
             if set.is_empty() {
                 self.ids.remove(&user.id);
             }
+        }
+        if let [last] = self.conns_of_id(user.id).as_slice() {
+            self.send(*last, &ServerMessage::AccountConnections { others: false });
         }
         if self.waiting.get(&user.id).is_some_and(|w| w.conn == conn) {
             self.waiting.remove(&user.id);

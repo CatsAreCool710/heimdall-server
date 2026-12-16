@@ -241,6 +241,12 @@ intends, not as a guarantee.
   conversation someone just read when only one was busy; it cannot tell
   from the marks themselves. Nobody else is told that anyone read
   anything.
+- **Read notes.** While two or more of an account's devices are
+  connected, a device that reads or hears something tells the others
+  within 2 seconds, in an encrypted note of 256 bytes that the server
+  passes on and does not keep. It sees when each note goes, which makes
+  that guess from timing sharper, and that the account has more than one
+  device connected, as it sees from the connections themselves.
 - **Display names and status messages.** Each account's profile is
   encrypted with a key that only its contacts and fellow members get. The
   server stores and hands out the encrypted copy, and knows people only by

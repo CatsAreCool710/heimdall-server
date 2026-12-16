@@ -30,6 +30,11 @@ struct Ws {
     audio: VecDeque<Vec<u8>>,
     /// The challenge from `Ready`, sent right after login.
     challenge: Option<Vec<u8>>,
+    /// What the server last said of the account's other connections,
+    /// apart from the account messages: it comes whenever a device of
+    /// the account comes or goes, and only the tests of read notes read
+    /// it.
+    others: Option<bool>,
 }
 
 impl Ws {
@@ -42,6 +47,7 @@ impl Ws {
             dues: VecDeque::new(),
             audio: VecDeque::new(),
             challenge: None,
+            others: None,
         }
     }
 
@@ -61,6 +67,7 @@ impl Ws {
                         event: event @ RoomEvent::Due { .. },
                     } => self.dues.push_back(event),
                     ServerMessage::Room { event } => self.room.push_back(event),
+                    ServerMessage::AccountConnections { others } => self.others = Some(others),
                     other => self.account.push_back(other),
                 },
                 Message::Binary(b) => self.audio.push_back(b.to_vec()),
@@ -708,6 +715,7 @@ async fn login_from(server: &Server, addr: &str, name: &str, password: &str) -> 
         dues: VecDeque::new(),
         audio: VecDeque::new(),
         challenge: None,
+        others: None,
     };
     let answer = if password == PASSWORD {
         hello_on(&mut ws, password_login(name, None, None)).await
@@ -2355,6 +2363,52 @@ async fn read_marks_sync_between_devices() {
             data: None
         }
     );
+}
+
+/// What the server says next of the account's other connections.
+async fn others_connected(ws: &mut Ws) -> bool {
+    loop {
+        if let Some(others) = ws.others.take() {
+            return others;
+        }
+        assert!(ws.pull(WAIT).await, "timed out waiting for others");
+    }
+}
+
+#[tokio::test]
+async fn read_notes_go_to_the_accounts_other_connections_and_nowhere_else() {
+    let server = start().await;
+    let mut pc = login_as(&server.url, "Kim", "kim-pc-0001").await.0;
+    let mut sam = login(&server.url, "Sam").await;
+    // Alone, a device is told nothing.
+    send(&mut pc, ClientMessage::MarksGet).await;
+    recv(&mut pc).await;
+    assert_eq!(pc.others, None);
+    let mut phone = login_as(&server.url, "Kim", "kim-phone-01").await.0;
+    assert!(others_connected(&mut pc).await);
+    assert!(others_connected(&mut phone).await);
+
+    let note = vec![7; hermod_proto::MARKS_NOTE];
+    send(&mut pc, ClientMessage::MarksNote { data: note.clone() }).await;
+    assert_eq!(
+        recv(&mut phone).await,
+        ServerMessage::MarksNote { data: note }
+    );
+    // Not back to the device that sent it, nor to anyone else.
+    quiet(&mut pc).await;
+    assert!(pc.account.is_empty(), "{:?}", pc.account);
+    quiet(&mut sam).await;
+    assert!(sam.account.is_empty(), "{:?}", sam.account);
+
+    // A note of another size is refused.
+    send(&mut pc, ClientMessage::MarksNote { data: vec![7; 100] }).await;
+    assert!(
+        matches!(recv(&mut pc).await, ServerMessage::Error { message } if message.contains("256 bytes"))
+    );
+
+    // Once the phone is gone, the device is alone again.
+    drop(phone);
+    assert!(!others_connected(&mut pc).await);
 }
 
 #[tokio::test]
