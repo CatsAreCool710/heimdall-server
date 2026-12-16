@@ -131,6 +131,9 @@ struct Person {
     /// The account's secret, if it published keys
     /// ([`Person::with_keys`]).
     secret: Option<AccountSecret>,
+    /// Whether the connection was told yet that its account is local to
+    /// the server ([`told_local`]).
+    told_local: bool,
 }
 
 /// The join ticket these tests use for the invite-only channel of
@@ -219,6 +222,7 @@ impl Person {
             challenge: Vec::new(),
             address: hermod_proto::address_key(name, server.domain),
             secret: None,
+            told_local: false,
         };
         let (client, request) = hermod_opaque::login_start(PASSWORD).unwrap();
         person
@@ -8067,13 +8071,25 @@ async fn a_server_that_does_not_federate_makes_channels_for_itself_only() {
 }
 
 /// What the server says next of the account being local to it.
+///
+/// The server checks every connection now and then, and one that logs
+/// in meanwhile can be told that its account is not local before its
+/// welcome, which then leaves that out. That word is no answer: until a
+/// connection was first told its account is local, it is passed over.
 async fn told_local(person: &mut Person) -> (bool, bool) {
-    person
-        .wait(|m| match m {
-            ServerMessage::LocalAccount { on, locked } => Some((on, locked)),
-            _ => None,
-        })
-        .await
+    loop {
+        let word = person
+            .wait(|m| match m {
+                ServerMessage::LocalAccount { on, locked } => Some((on, locked)),
+                _ => None,
+            })
+            .await;
+        if word == (false, false) && !person.told_local {
+            continue;
+        }
+        person.told_local |= word.0;
+        return word;
+    }
 }
 
 /// The next room this person is told cannot be reached, with the server
