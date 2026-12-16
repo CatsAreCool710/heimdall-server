@@ -14,9 +14,10 @@ use std::time::{Duration, Instant};
 
 use hermod_proto::{
     AudioDown, AudioUp, ECHO_STREAM, LookupProblem, MAX_GROUP_MESSAGE, MAX_HISTORY_BATCH,
-    MAX_HISTORY_ITEM, MAX_MESSAGE, MAX_MOVE_NOTE, MAX_NOTE, MAX_SEALED_WELCOME, MAX_TREE,
-    REMOTE_PROOF_SECONDS, Reach, Retention, RoomEvent, RoomRequest, ServerMessage, ServerRole,
-    TREE_PART, room_id, valid_room, verify_remote_room_proof, verify_room_proof,
+    MAX_HISTORY_ITEM, MAX_MESSAGE, MAX_MOVE_NOTE, MAX_NOTE, MAX_SEALED_WELCOME, MAX_SEEN_ITEM,
+    MAX_TREE, REMOTE_PROOF_SECONDS, Reach, Retention, RoomEvent, RoomRequest, SEEN_CONTACTS_ONLY,
+    ServerMessage, ServerRole, TREE_PART, room_id, valid_room, verify_remote_room_proof,
+    verify_room_proof,
 };
 
 use hermod_proto::due::{ACTION_SKEW_SECONDS, ActionKind, Due, SignedChannelAction};
@@ -2191,6 +2192,8 @@ fn not_for_remote(request: &RoomRequest) -> Option<&'static str> {
         | R::Message { .. }
         | R::SetRetention { .. }
         | R::Nudge { .. }
+        | R::Seen { .. }
+        | R::SeenGet { .. }
         | R::Remove { .. }
         | R::TalkStart { .. }
         | R::TalkEnd
@@ -4764,6 +4767,57 @@ async fn handle_inner(
                 state.rooms.lock().listen(conn, &room, None);
             }
         }
+        RoomRequest::Seen { room, item } => {
+            if !open(&room) {
+                return Ok(send(RoomEvent::Error {
+                    room: None,
+                    request: None,
+                    message: "Open the conversation first.".into(),
+                }));
+            }
+            if item.data.len() > MAX_SEEN_ITEM {
+                return Ok(send(RoomEvent::Error {
+                    room: None,
+                    request: None,
+                    message: "That request is too large.".into(),
+                }));
+            }
+            if is_channel_room(db, &room).await? {
+                return Ok(send(RoomEvent::Error {
+                    room: Some(room),
+                    request: Some("seen".into()),
+                    message: SEEN_CONTACTS_ONLY.into(),
+                }));
+            }
+            // Past the limit, dropped: the next one says as much.
+            if !state.throttle.seen(user_id) {
+                return Ok(());
+            }
+            let at = history::now();
+            db.put_seen(&room, user_id, at, item.epoch, &item.data)
+                .await?;
+            state.rooms.lock().broadcast_except(
+                &room,
+                conn,
+                &RoomEvent::Seen {
+                    room: room.clone(),
+                    at,
+                    item,
+                },
+            );
+        }
+        RoomRequest::SeenGet { room } => {
+            if !open(&room) || !state.throttle.history(user_id) {
+                return Ok(());
+            }
+            for (at, epoch, data) in db.seen(&room, user_id).await? {
+                send(RoomEvent::Seen {
+                    room: room.clone(),
+                    at,
+                    item: hermod_proto::HistoryItem { epoch, data },
+                });
+            }
+        }
         RoomRequest::Nudge { room, data, admin } => {
             if !open(&room) {
                 return Ok(send(RoomEvent::Error {
@@ -5474,6 +5528,7 @@ fn refused_if_moved(request: &RoomRequest) -> Option<(&str, bool)> {
         | R::MoveChannel { room, .. }
         | R::Watch { room, .. }
         | R::Nudge { room, .. }
+        | R::Seen { room, .. }
         | R::Message { room, .. }
         | R::Remove { room, .. }
         | R::Close { room }

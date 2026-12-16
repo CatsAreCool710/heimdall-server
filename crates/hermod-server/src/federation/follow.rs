@@ -398,6 +398,8 @@ fn room_of(request: &RoomRequest) -> Option<&str> {
         | R::CloseChannel { room, .. }
         | R::Kick { room, .. }
         | R::Nudge { room, .. }
+        | R::Seen { room, .. }
+        | R::SeenGet { room }
         | R::Message { room, .. }
         | R::HistoryKey { room, .. }
         | R::HistoryBundle { room, .. }
@@ -474,6 +476,7 @@ fn event_room(event: &RoomEvent) -> Result<Option<&str>, ()> {
         | E::TalkStarted { room, .. }
         | E::TalkEnded { room, .. }
         | E::Nudged { room, .. }
+        | E::Seen { room, .. }
         | E::Moved { room, .. }
         | E::PrivateChannel { room }
         | E::Welcome { room, .. }

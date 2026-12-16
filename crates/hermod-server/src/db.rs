@@ -2180,6 +2180,50 @@ impl Db {
         Ok(Err(self.marks(user_id).await?))
     }
 
+    /// Keeps `user_id`'s newest read receipt in `room`, in place of the
+    /// one before. Nothing for a room this server does not have.
+    pub async fn put_seen(
+        &self,
+        room: &str,
+        user_id: i64,
+        at: i64,
+        epoch: u64,
+        data: &[u8],
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO read_receipts (room_id, user_id, epoch, data, at)
+             SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM rooms WHERE id = ?)
+             ON CONFLICT (room_id, user_id)
+             DO UPDATE SET epoch = excluded.epoch, data = excluded.data, at = excluded.at",
+        )
+        .bind(room)
+        .bind(user_id)
+        .bind(epoch as i64)
+        .bind(data)
+        .bind(at)
+        .bind(room)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The read receipts kept in `room` but `user_id`'s: when each came,
+    /// its epoch and its sealed data.
+    pub async fn seen(&self, room: &str, user_id: i64) -> anyhow::Result<Vec<(i64, u64, Vec<u8>)>> {
+        let rows = sqlx::query(
+            "SELECT at, epoch, data FROM read_receipts
+             WHERE room_id = ? AND user_id != ? ORDER BY at",
+        )
+        .bind(room)
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| (r.get("at"), r.get::<i64, _>("epoch") as u64, r.get("data")))
+            .collect())
+    }
+
     /// What another server is told of an account: as
     /// [`Db::directory`], but nothing of an account that is local to
     /// this server, with the same work done as for a name no account
@@ -3488,6 +3532,7 @@ mod tests {
             (1, "8db20360c7f083e7"),
             (2, "d931d73b7b40de1b"),
             (3, "4b3bc446dc538776"),
+            (4, "334dfb8b5ea1c379"),
         ];
         let found = MIGRATOR
             .iter()
@@ -3872,6 +3917,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[tokio::test]
+    async fn the_newest_read_receipt_of_each_account_is_kept_for_the_others() {
+        let db = Db::open_in_memory().await.unwrap();
+        let kim = db.create_user("Kim", "kim password").await.unwrap();
+        let sam = db.create_user("Sam", "sam password").await.unwrap();
+        // None for a room this server does not have.
+        db.put_seen("room", kim.id, 1, 1, b"none").await.unwrap();
+        assert_eq!(
+            db.create_room("room", &[1; 32], &[1], &[], false, None)
+                .await
+                .unwrap(),
+            Ok(true)
+        );
+        db.put_seen("room", kim.id, 2, 1, b"old").await.unwrap();
+        db.put_seen("room", kim.id, 3, 2, b"new").await.unwrap();
+        db.put_seen("room", sam.id, 4, 2, b"sam's").await.unwrap();
+        assert_eq!(
+            db.seen("room", sam.id).await.unwrap(),
+            vec![(3, 2, b"new".to_vec())]
+        );
+        assert_eq!(
+            db.seen("room", kim.id).await.unwrap(),
+            vec![(4, 2, b"sam's".to_vec())]
+        );
+        // They go with the account.
+        assert!(db.delete_user("Kim").await.unwrap());
+        assert!(db.seen("room", sam.id).await.unwrap().is_empty());
     }
 
     #[tokio::test]

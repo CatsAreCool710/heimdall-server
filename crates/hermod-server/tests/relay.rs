@@ -5046,6 +5046,79 @@ async fn nudges_reach_contacts_and_channels_only_from_admins() {
 }
 
 #[tokio::test]
+async fn read_receipts_reach_the_contact_now_or_later_and_never_a_channel() {
+    let server = start().await;
+    let (mut kim, mut sam, key) = two_in_a_room(&server).await;
+    let room = key.id();
+    let seen = |data: &[u8]| RoomRequest::Seen {
+        room: room.clone(),
+        item: hermod_proto::HistoryItem {
+            epoch: 0,
+            data: data.to_vec(),
+        },
+    };
+    // Live to the room's others, not back to the sender.
+    send_room(&mut sam.ws, seen(b"old")).await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::Seen { item, .. } if item.data == b"old"
+    ));
+    send_room(&mut sam.ws, seen(b"new")).await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::Seen { item, .. } if item.data == b"new"
+    ));
+    quiet(&mut sam.ws).await;
+    // Kept for later: the newest of each account but the asker's.
+    send_room(&mut kim.ws, seen(b"kim's")).await;
+    recv_room(&mut sam.ws).await;
+    send_room(&mut kim.ws, RoomRequest::SeenGet { room: room.clone() }).await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::Seen { item, .. } if item.data == b"new"
+    ));
+    quiet(&mut kim.ws).await;
+    // Too large.
+    send_room(&mut sam.ws, seen(&[0; hermod_proto::MAX_SEEN_ITEM + 1])).await;
+    assert!(matches!(
+        recv_room(&mut sam.ws).await,
+        RoomEvent::Error { message, .. } if message.contains("too large")
+    ));
+    quiet(&mut kim.ws).await;
+
+    // None in a channel.
+    let admin = ChannelAdmin::generate();
+    send_room(
+        &mut kim.ws,
+        RoomRequest::ChannelCreate {
+            federated: false,
+            name: "Hiking".into(),
+            roster: Some(admin.first(&channel_room("Hiking"))),
+            rules: None,
+        },
+    )
+    .await;
+    recv_room(&mut kim.ws).await;
+    let channel = RoomKey::for_channel("Hiking", "example.org", hermod_proto::Reach::Local);
+    sam.open(&channel).await;
+    send_room(
+        &mut sam.ws,
+        RoomRequest::Seen {
+            room: channel.id(),
+            item: hermod_proto::HistoryItem {
+                epoch: 0,
+                data: vec![1],
+            },
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_room(&mut sam.ws).await,
+        RoomEvent::Error { message, .. } if message == hermod_proto::SEEN_CONTACTS_ONLY
+    ));
+}
+
+#[tokio::test]
 async fn messages_are_stored_numbered_and_removed() {
     let server = start().await;
     let (mut kim, mut sam, key) = two_in_a_room(&server).await;

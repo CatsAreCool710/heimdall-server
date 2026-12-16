@@ -59,6 +59,11 @@ pub(crate) const MARKS_PER_MINUTE: u32 = 60;
 /// one at most every 2 seconds while it reads.
 pub(crate) const MARKS_NOTES_PER_MINUTE: u32 = 90;
 
+/// Read receipts an account may send a minute, over all its rooms: one
+/// a couple of seconds in each of a few conversations. Past it, they are
+/// dropped: the next one says as much.
+pub(crate) const SEEN_PER_MINUTE: u32 = 60;
+
 /// One nudge per account this often.
 const NUDGE_EVERY: Duration = Duration::from_secs(5);
 
@@ -168,6 +173,7 @@ pub(crate) struct Throttle {
     tickets: DefaultKeyedRateLimiter<i64>,
     marks: DefaultKeyedRateLimiter<i64>,
     marks_notes: DefaultKeyedRateLimiter<i64>,
+    seen: DefaultKeyedRateLimiter<i64>,
     stored: DefaultKeyedRateLimiter<i64>,
     /// Reports to the server's admins, per account: an hour, a day,
     /// and for an account made in the last day.
@@ -230,6 +236,7 @@ impl Throttle {
             ),
             marks: RateLimiter::keyed(Quota::per_minute(nz(MARKS_PER_MINUTE))),
             marks_notes: RateLimiter::keyed(Quota::per_minute(nz(MARKS_NOTES_PER_MINUTE))),
+            seen: RateLimiter::keyed(Quota::per_minute(nz(SEEN_PER_MINUTE))),
             tickets: RateLimiter::keyed(
                 Quota::per_hour(nz(TICKETS_PER_HOUR)).allow_burst(nz(TICKET_BURST)),
             ),
@@ -318,6 +325,11 @@ impl Throttle {
     /// Whether account `user_id` may send a read note now.
     pub(crate) fn marks_note(&self, user_id: i64) -> bool {
         self.marks_notes.check_key(&user_id).is_ok()
+    }
+
+    /// Whether account `user_id` may send a read receipt now.
+    pub(crate) fn seen(&self, user_id: i64) -> bool {
+        self.seen.check_key(&user_id).is_ok()
     }
 
     /// Whether account `user_id` may make another invite link or
@@ -444,6 +456,7 @@ impl Throttle {
         self.history.retain_recent();
         self.marks.retain_recent();
         self.marks_notes.retain_recent();
+        self.seen.retain_recent();
         self.edits.retain_recent();
         self.tickets.retain_recent();
         self.stored.retain_recent();
@@ -551,6 +564,17 @@ mod tests {
         assert!(!t.marks_note(1));
         assert!(t.marks(1), "saves are counted apart");
         assert!(t.marks_note(2));
+    }
+
+    #[test]
+    fn read_receipts_are_limited_per_account() {
+        let t = Throttle::default();
+        for _ in 0..SEEN_PER_MINUTE {
+            assert!(t.seen(1));
+        }
+        assert!(!t.seen(1));
+        assert!(t.marks_note(1), "read notes are counted apart");
+        assert!(t.seen(2));
     }
 
     #[test]

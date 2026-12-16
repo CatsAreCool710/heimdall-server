@@ -247,6 +247,14 @@ intends, not as a guarantee.
   passes on and does not keep. It sees when each note goes, which makes
   that guess from timing sharper, and that the account has more than one
   device connected, as it sees from the connections themselves.
+- **Read receipts.** Off unless an account turns them on, and only in
+  conversations between two contacts. A receipt goes in the
+  conversation's room within 2 seconds of reading or hearing there, so
+  the server sees when each account read or heard in which conversation,
+  and that it has receipts on. How far it read is encrypted for the two
+  accounts. The server keeps the newest receipt of each account in each
+  conversation, in place of the one before, until the conversation or
+  the account is deleted, and takes at most 60 a minute from an account.
 - **Display names and status messages.** Each account's profile is
   encrypted with a key that only its contacts and fellow members get. The
   server stores and hands out the encrypted copy, and knows people only by
