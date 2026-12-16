@@ -121,9 +121,16 @@ impl Db {
         // and the setting left under the old one would hold the room
         // to it for good, with nobody able to change it. Dropping the
         // setting instead would keep the room's history longer than
-        // that person chose.
+        // that person chose. One with a place in an invite-only channel
+        // keeps it, and its number, as long as a local member would
+        // ([`hermod_proto::JOINED_MEMBER_DAYS`], by `Db::sweep`): its
+        // place goes with its number, and it could not come back in
+        // without an invitation.
         let forgotten = "seen_at < ?1
-             AND NOT EXISTS (SELECT 1 FROM room_retention WHERE user_id = -remote_members.id)";
+             AND NOT EXISTS (SELECT 1 FROM room_retention WHERE user_id = -remote_members.id)
+             AND NOT EXISTS (SELECT 1 FROM channel_members m
+                              JOIN channels c ON c.room_id = m.room
+                              WHERE m.user_id = -remote_members.id AND c.name IS NULL)";
         sqlx::query(&format!(
             "DELETE FROM channel_members WHERE user_id < 0 AND -user_id IN
              (SELECT id FROM remote_members WHERE {forgotten})"

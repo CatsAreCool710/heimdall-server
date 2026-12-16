@@ -1304,4 +1304,61 @@ mod tests {
         let again = db.use_pair_ticket(&ticket).await.unwrap();
         assert_eq!(again, Err(TicketRefusal::UsedUp));
     }
+
+    /// A member of an invite-only channel opens it again without a
+    /// ticket for a year after they last did
+    /// ([`hermod_proto::JOINED_MEMBER_DAYS`]): the daily sweep keeps
+    /// their place that long. A member on another server keeps it as
+    /// long, though their server has not connected them for 30 days and
+    /// the hub forgets other accounts by then.
+    #[tokio::test]
+    async fn a_member_on_another_server_keeps_their_place_as_long_as_a_local_one() {
+        let db = db().await;
+        sqlx::query("INSERT INTO channels (name, room_id) VALUES (NULL, 'den')")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        // Kim is the hub's own; Ana is on another server. Both last
+        // opened the channel 40 days ago.
+        let ago = crate::history::now() - 40 * 86_400;
+        let ana = hermod_proto::address_key("Ana", "example.net");
+        let ana = -db.remote_member(&ana, ago, || true).await.unwrap().unwrap();
+        for member in [7, ana] {
+            db.note_member("den", member).await.unwrap();
+            sqlx::query("UPDATE channel_members SET last_open = ? WHERE user_id = ?")
+                .bind(ago)
+                .bind(member)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+        // The daily sweep, and the hourly tidy of other servers' accounts.
+        db.sweep().await.unwrap();
+        db.tidy_followers(crate::history::now() - hermod_proto::federation::FOLLOWER_SECONDS)
+            .await
+            .unwrap();
+        assert!(db.is_member("den", 7).await.unwrap());
+        assert!(
+            db.is_member("den", ana).await.unwrap(),
+            "the member on another server lost their place after 40 days"
+        );
+        // A year on, both places go, and the account with its.
+        let long_ago = crate::history::now() - 400 * 86_400;
+        sqlx::query("UPDATE channel_members SET last_open = ?")
+            .bind(long_ago)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        db.sweep().await.unwrap();
+        db.tidy_followers(crate::history::now() - hermod_proto::federation::FOLLOWER_SECONDS)
+            .await
+            .unwrap();
+        assert!(!db.is_member("den", 7).await.unwrap());
+        assert!(!db.is_member("den", ana).await.unwrap());
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM remote_members")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(left, 0, "the account on another server was kept");
+    }
 }
