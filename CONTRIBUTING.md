@@ -184,8 +184,10 @@ program. The server applies any it has not run yet when it opens the
 database, each once, in order, and refuses a database that a newer server
 has migrated.
 
-- A schema change is always a new migration. Never edit one that has been
-  released: sqlx checksums them and will refuse to start.
+- A schema change is always a new migration. Never edit one that has
+  shipped: sqlx checksums them, and a server that ran the old one refuses
+  to start. The test `shipped_migrations_are_never_edited` in `db.rs`
+  lists each migration's checksum; add yours there.
 - Make one with sqlx-cli (`cargo install --locked sqlx-cli
   --no-default-features --features sqlite`), in `crates/hermod-server`:
   `sqlx migrate add short_description`. Write plain SQLite SQL.

@@ -3433,6 +3433,32 @@ mod tests {
         (later, next)
     }
 
+    /// A migration that has shipped is never edited: a server that ran it
+    /// keeps its checksum and refuses to start on a changed one. A change
+    /// to the schema goes in a new migration, added here.
+    #[test]
+    fn shipped_migrations_are_never_edited() {
+        const SHIPPED: &[(i64, &str)] = &[(1, "8db20360c7f083e7"), (2, "d931d73b7b40de1b")];
+        let found = MIGRATOR
+            .iter()
+            .map(|m| {
+                let hex: String = m.checksum[..8].iter().map(|b| format!("{b:02x}")).collect();
+                (m.version, hex)
+            })
+            .collect::<Vec<_>>();
+        for (version, checksum) in SHIPPED {
+            assert!(
+                found.iter().any(|(v, c)| v == version && c == checksum),
+                "migration {version} was edited after it shipped: put the change in a new migration"
+            );
+        }
+        assert_eq!(
+            found.len(),
+            SHIPPED.len(),
+            "a new migration: add its version and checksum to SHIPPED"
+        );
+    }
+
     #[tokio::test]
     async fn a_copy_is_kept_before_migrating_and_only_the_last_three() {
         let dir = tempfile::tempdir().unwrap();
