@@ -3399,9 +3399,14 @@ async fn a_talk_is_held_to_the_servers_highest_voice_quality() {
     sam.talk_at(&key, b"", VoiceQuality::VeryLow).await;
     recv_room(&mut kim.ws).await;
     recv_room(&mut ana.ws).await;
+    // The limit fills again as the packets go: by as many as come to the
+    // time the server took over them, which on a busy machine is more
+    // than an instant. The end of the talk reaches Kim after them all.
+    let sending = std::time::Instant::now();
     send_sound(&mut sam.ws, 100, 165).await;
     send_room(&mut sam.ws, RoomRequest::TalkEnd).await;
     recv_room(&mut kim.ws).await;
+    let took = sending.elapsed();
     recv_room(&mut ana.ws).await;
     ana.ws.audio.clear();
     assert!(!kim.ws.pull(Duration::from_millis(300)).await);
@@ -3411,7 +3416,14 @@ async fn a_talk_is_held_to_the_servers_highest_voice_quality() {
         .drain(..)
         .map(|frame| AudioDown::decode(&frame).unwrap().seq)
         .collect();
-    assert!((most..=most + 3).contains(&heard.len()), "{}", heard.len());
+    let refilled = (took.as_secs_f64()
+        * f64::from(VoiceQuality::VeryLow.most_packets_a_second(Default::default())))
+    .ceil() as usize;
+    assert!(
+        (most..=most + 3 + refilled).contains(&heard.len()),
+        "{} in {took:?}",
+        heard.len()
+    );
     assert_eq!(heard[..most], (0..most as u32).collect::<Vec<u32>>());
 
     // A talk at Very low itself is whole: 33 packets of 165 bytes are
