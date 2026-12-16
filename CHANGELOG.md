@@ -179,6 +179,7 @@ Start with an empty database and a configuration file that `hermod-server config
 ### Push
 
 - Push notifications for phones through a push app of the person's choice.
+- Room for a channel of about 1,000 phones to be woken at once: 128 pushes at once, and 200 a second to one push service after a burst of 1,000. A push past these is dropped, and the log says how many, and which `[limits]` setting to raise, at most once a minute.
 
 ### Web pages
 
@@ -195,6 +196,7 @@ Start with an empty database and a configuration file that `hermod-server config
 - Domains are held to what DNS takes, by the `idna` crate's strict rules. The server does not start with a `[server] domain` that has a label of more than 63 bytes, a name of more than 253 bytes, a label that starts or ends with a hyphen, or a number that reads as an IPv4 address written another way, such as `0x7f000001`. `hermod-server config init` refuses the same.
 - Each build's version, commit and protocol, in `hermod-server --version`.
 - Documentation for operators, in docs/.
+- The defaults leave room for about 1,000 people on 2 cores and 2 GB of memory. Hermod hasn't been tested with many people yet, and the docs say so; the old tuning for tens of thousands is gone.
 
 ### Changed
 

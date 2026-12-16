@@ -11,8 +11,9 @@ yourself as the server's Owner (see [Accounts and staff](accounts.md)).
 
 ## What you need
 
-- A Linux machine with systemd. The defaults suit a few thousand people on
-  2 cores and 2 GB of memory; see
+- A Linux machine with systemd, of 2 cores and 2 GB of memory or more.
+  Hermod hasn't been tested with many people yet; the defaults leave room
+  for about 1,000. See
   [what a server needs](operating.md#what-a-server-needs).
 - A domain for people's addresses, such as `example.org` in
   `kim@example.org`, and a host name for the server itself, which may be
@@ -235,7 +236,7 @@ tells systemd when it is ready, and pings it while it runs. If the server
 is stopped for going over its memory, crashes or hangs for 30 seconds,
 systemd starts it again, waiting longer each time, from 2 seconds up to a
 minute on systemd 254 and later, and never gives up. Change these with
-`systemctl edit hermod`; see [large servers](operating.md#large-servers).
+`systemctl edit hermod`; see [what a server needs](operating.md#what-a-server-needs).
 
 Stopping or restarting the service tells connected apps the server is
 restarting; they keep their sessions and reconnect by themselves.

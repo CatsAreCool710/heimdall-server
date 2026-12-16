@@ -302,8 +302,10 @@ itself.
 ## Memory or many connections
 
 If the journal says the service was killed for memory, systemd restarts
-it by itself. For a server that has outgrown the defaults, see
-[large servers](operating.md#large-servers).
+it by itself. For a server that has outgrown the defaults, raise
+`MemoryMax` with `systemctl edit hermod`, and keep `total_send_queue_mb`
+in [`[limits]`](configuration.md#limits) well under it. See
+[what a server needs](operating.md#what-a-server-needs).
 
 ## The server stopped, or keeps restarting
 

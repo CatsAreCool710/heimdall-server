@@ -1787,14 +1787,18 @@ restarts. The ones that depend on the server's size are in
   server's document again for a key it does not know at most once a
   minute.
 - **Push**: a device's request for push in a conversation lasts 30 days
-  unless renewed, and one account may make 600 an hour. 32 pushes at
-  once, and 10 a second to one push host after a burst of 100. Push
+  unless renewed, and one account may make 600 an hour. 128 pushes at
+  once, and 200 a second to one push host after a burst of 1,000. A push
+  past these is dropped, and the log says how many, at most once a
+  minute. Push
   addresses must be `https` on public addresses.
 
 ## What a server needs
 
-The defaults suit a few thousand people on a small machine: 2 cores and
-2 GB of memory. What grows with a server:
+Hermod hasn't been tested with many people yet. Its defaults leave room
+for about 1,000 people, on a machine of 2 cores and 2 GB of memory. If the
+log says a limit was reached, raise that one in
+[`[limits]`](configuration.md#limits). What grows with a server:
 
 - **Bandwidth, mostly.** Audio at standard quality in 10 ms packets is
   about 113 kbit/s for each person listening to someone talk, with all
@@ -1823,42 +1827,12 @@ The defaults suit a few thousand people on a small machine: 2 cores and
   person's device: an OPAQUE login costs the server a few elliptic-curve
   operations.
 - **Open files.** One per connection; the service allows 65,536.
+- **Channel size.** A channel's encryption tree grows by about 570 bytes
+  for each member device, to about 1.1 MB at 2,000. The server keeps one
+  tree for each channel, of at most 4 MiB: about 7,300 member devices.
+  Past that, people can still leave or be taken out, and no one new can
+  join until the tree fits again.
 - **Disk.** Stored history, up to `voice_total_mb` and `text_total_mb`
   together, and accounts and groups. Put the database on an SSD. It writes
   on logins, contact and channel changes, group changes and stored
   history, never for live audio.
-
-### Large servers
-
-For tens of thousands of people, on 8 cores and 8 GB:
-
-```toml
-[limits]
-total_send_queue_mb = 2048
-database_connections = 16
-quic_waiting = 4096
-pushes_at_once = 256
-pushes_per_second_per_service = 200
-push_burst = 2000
-```
-
-and in the service, with `sudo systemctl edit hermod`:
-
-```ini
-[Service]
-MemoryMax=6G
-TasksMax=4096
-LimitNOFILE=262144
-```
-
-The push limits matter most when one push service, such as the one most
-Android phones use, carries most of the server's notifications: a big
-channel going live sends one push for each phone that asked for it.
-
-A large channel also moves its encryption tree around. The tree grows
-by about 570 bytes for each member device, to about 1.1 MB at 2,000.
-Each change to who is in the channel sends the server the whole new
-tree, and each device that joins fetches it, both in parts of 256 KiB.
-The server keeps one tree for each channel, of at most 4 MiB: about
-7,300 member devices. Past that, people can still leave or be taken
-out, and no one new can join until the tree fits again.

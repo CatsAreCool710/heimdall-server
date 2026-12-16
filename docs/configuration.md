@@ -541,9 +541,10 @@ with the reason, and runs with the WebSocket alone.
 
 ## `[limits]`
 
-What depends on the server's size. The defaults suit a few thousand
-people on a small machine. Read [large servers](operating.md#large-servers)
-before raising them. Each must be at least 1. In the file `config init`
+What depends on the server's size. Hermod hasn't been tested with many
+people yet; the defaults leave room for about 1,000. If the log says a
+limit was reached, raise that one, and keep `total_send_queue_mb` well
+under the service's `MemoryMax`. Each must be at least 1. In the file `config init`
 writes, these lines are commented out.
 
 - `connections_per_account` (`20` to start with, at most 1,000):
@@ -562,12 +563,12 @@ writes, these lines are commented out.
   connections that have not logged in yet, from everywhere together.
 - `quic_waiting_per_address` (`16` to start with, at most 1,048,576): the
   same, from one address. An IPv6 /64 counts as one address.
-- `pushes_at_once` (`32` to start with, at most 100,000): push
+- `pushes_at_once` (`128` to start with, at most 100,000): push
   notifications being sent at once.
-- `pushes_per_second_per_service` (`10` to start with, at most
+- `pushes_per_second_per_service` (`200` to start with, at most
   1,000,000): push notifications a second to one push service host, after
   a burst of `push_burst`.
-- `push_burst` (`100` to start with, at most 1,000,000): the burst allowed
+- `push_burst` (`1000` to start with, at most 1,000,000): the burst allowed
   before that rate applies.
 
 ## `[federation]`

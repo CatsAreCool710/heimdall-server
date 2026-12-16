@@ -51,14 +51,55 @@ const COOLDOWN: Duration = Duration::from_secs(60);
 /// server's flood never holds back another's.
 pub(crate) const HUB_WAKE_GAP: Duration = Duration::from_secs(30);
 
-/// Pushes being sent at once, whatever they are for.
-pub(crate) const CONCURRENT: usize = 32;
+/// Pushes being sent at once, whatever they are for. With
+/// [`PER_HOST_PER_SECOND`] and [`PER_HOST_BURST`], room for a channel of
+/// about 1,000 phones going live at once.
+pub(crate) const CONCURRENT: usize = 128;
 /// How long a push waits for its turn before it is dropped.
 const QUEUE_WAIT: Duration = Duration::from_secs(10);
 /// Pushes to one host per second, after a burst. Endpoints come from users,
 /// so without this many watches on one URL would have the server flood it.
-pub(crate) const PER_HOST_PER_SECOND: u32 = 10;
-pub(crate) const PER_HOST_BURST: u32 = 100;
+pub(crate) const PER_HOST_PER_SECOND: u32 = 200;
+pub(crate) const PER_HOST_BURST: u32 = 1_000;
+/// The least time between two warnings that pushes were dropped.
+const DROP_WARNING_GAP: Duration = Duration::from_secs(60);
+
+/// Pushes dropped for one limit, said in the log at most once a
+/// [`DROP_WARNING_GAP`], with how many and which setting to raise.
+struct Dropped {
+    setting: &'static str,
+    since_warning: std::sync::Mutex<(u64, Option<std::time::Instant>)>,
+}
+
+impl Dropped {
+    fn new(setting: &'static str) -> Dropped {
+        Dropped {
+            setting,
+            since_warning: std::sync::Mutex::new((0, None)),
+        }
+    }
+
+    /// Counts one dropped push, and says so when the last warning is
+    /// old enough. Returns the number said, for tests.
+    fn one(&self) -> Option<u64> {
+        let mut held = self.since_warning.lock().unwrap_or_else(|e| e.into_inner());
+        held.0 += 1;
+        let now = std::time::Instant::now();
+        if held
+            .1
+            .is_some_and(|last| now.duration_since(last) < DROP_WARNING_GAP)
+        {
+            return None;
+        }
+        let count = std::mem::take(&mut held.0);
+        held.1 = Some(now);
+        tracing::warn!(
+            "{count} push notifications were dropped: more than [limits] {} allows. Raise it if this goes on.",
+            self.setting
+        );
+        Some(count)
+    }
+}
 
 pub(crate) struct Push {
     key: ES256KeyPair,
@@ -78,6 +119,8 @@ pub(crate) struct Push {
     /// Pushes one event sends at once.
     at_once: usize,
     per_host: DefaultKeyedRateLimiter<String>,
+    dropped_per_host: Dropped,
+    dropped_at_once: Dropped,
 }
 
 impl Push {
@@ -128,6 +171,8 @@ impl Push {
                 )
                 .allow_burst(NonZeroU32::new(config.limits.push_burst).unwrap_or(NonZeroU32::MIN)),
             ),
+            dropped_per_host: Dropped::new("pushes_per_second_per_service and push_burst"),
+            dropped_at_once: Dropped::new("pushes_at_once"),
         })
     }
 
@@ -235,11 +280,11 @@ impl Push {
         };
         let host = request.url().host_str().unwrap_or_default().to_lowercase();
         if self.per_host.check_key(&host).is_err() {
-            tracing::debug!("too many pushes to one host; dropping one");
+            self.dropped_per_host.one();
             return;
         }
         let Ok(Ok(_permit)) = tokio::time::timeout(QUEUE_WAIT, self.sending.acquire()).await else {
-            tracing::debug!("too many pushes at once; dropping one");
+            self.dropped_at_once.one();
             return;
         };
         match self.http.execute(request).await {
@@ -449,6 +494,26 @@ pub(crate) async fn inbox(state: AppState, user_id: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropped_pushes_are_said_once_a_minute_with_the_count() {
+        let dropped = Dropped::new("pushes_at_once");
+        assert_eq!(dropped.one(), Some(1), "the first is said at once");
+        for _ in 0..5 {
+            assert_eq!(dropped.one(), None, "then held back for a minute");
+        }
+        // As if the minute had passed: the five held back are said together.
+        dropped.since_warning.lock().unwrap().1 =
+            Some(std::time::Instant::now() - DROP_WARNING_GAP);
+        assert_eq!(dropped.one(), Some(6));
+    }
+
+    #[test]
+    fn defaults_leave_room_for_a_channel_of_a_thousand() {
+        assert!(PER_HOST_BURST >= 1_000);
+        assert!(PER_HOST_PER_SECOND >= 200);
+        assert!(CONCURRENT >= 128);
+    }
 
     #[test]
     fn only_public_https_endpoints() {

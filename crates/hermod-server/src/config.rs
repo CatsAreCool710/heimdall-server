@@ -585,9 +585,9 @@ impl WebSection {
     }
 }
 
-/// What depends on the server's size. The defaults suit a few thousand
-/// people on a small machine (2 cores, 2 GB); see "Large servers" in
-/// docs/operating.md for more.
+/// What depends on the server's size. The defaults leave room for about
+/// 1,000 people on 2 cores and 2 GB, untested yet at that size; see "What a
+/// server needs" in docs/operating.md.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct LimitsSection {
@@ -1309,9 +1309,9 @@ bind = "[::]:{port}"
 # key = "/etc/hermod/tls/privkey.pem"
 
 [limits]
-# The defaults suit a few thousand people on a small machine. For a large
-# server, raise them with the machine: see "Large servers", under "What a
-# server needs", in docs/operating.md.
+# Untested yet with many people, the defaults leave room for about 1,000.
+# Raise one if the log says it was reached: see "What a server needs" in
+# docs/operating.md.
 # connections_per_account = {connections}
 # rooms_per_connection = {rooms}
 # Megabytes waiting to go out to one slow client, and to all of them.
