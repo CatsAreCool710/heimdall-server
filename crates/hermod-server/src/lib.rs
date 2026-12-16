@@ -361,6 +361,10 @@ pub struct AppState {
     federation: Option<Arc<federation::Federation>>,
     /// The log of this server's accounts' keys ([`keylog`]).
     key_log: Arc<keylog::KeyLog>,
+    /// Held from reading which accounts are local to telling their
+    /// connections ([`actions::tell_local`], and a login's welcome): a
+    /// reading taken before a change can then not reach them after it.
+    local_telling: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// The server stopping: nothing new is let in once `stopping` is
@@ -447,6 +451,7 @@ impl AppState {
             stop: Arc::default(),
             restart: Arc::default(),
             restart_now: Arc::default(),
+            local_telling: Arc::default(),
             config,
         })
     }
@@ -2401,6 +2406,7 @@ async fn login(
     welcome.extend(restart::at_login(state));
     // An account that is local to this server is told so at each login;
     // one that is not hears of it only when that changes.
+    let telling = state.local_telling.lock().await;
     let (local, local_locked) = state
         .db
         .local_account(account.id)
@@ -2412,6 +2418,7 @@ async fn login(
             locked: local_locked,
         });
     }
+    drop(telling);
     // That the staff looked at a report it made, for the person's own
     // apps.
     let reviewed = if first_party {

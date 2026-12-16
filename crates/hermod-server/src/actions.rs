@@ -769,12 +769,20 @@ pub(crate) async fn enforce(state: &AppState) -> anyhow::Result<()> {
 /// Tells each logged-in connection whether its account is local to this
 /// server, where that changed since it was last told: set by an admin,
 /// from the command line, or by the person on another device.
+///
+/// One at a time, with a login's welcome: each reads the database and
+/// then tells the connections, and one that read before a change would
+/// otherwise tell them after a later one had told them of it. The last
+/// word is then always the newest reading.
 pub(crate) async fn tell_local(state: &AppState) -> anyhow::Result<()> {
+    let _telling = state.local_telling.lock().await;
     let sessions = state.hub.lock().sessions();
     let mut ids: Vec<i64> = sessions.iter().map(|s| s.user_id).collect();
     ids.sort_unstable();
     ids.dedup();
     let local = state.db.local_accounts_among(&ids).await?;
+    #[cfg(test)]
+    tests::held_after_reading().await;
     let mut became: Vec<i64> = Vec::new();
     {
         let mut hub = state.hub.lock();
@@ -1087,5 +1095,96 @@ pub(crate) async fn at_login(state: &AppState, user_id: i64) -> (Vec<i64>, Vec<S
             tracing::error!("reading waiting warnings: {e:#}");
             Default::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hub::{LoginInfo, Outbound, SendBudget, out_queue};
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    /// The next [`tell_local`] to read the database stops after reading,
+    /// says so on the first, and goes on when the second is notified.
+    static HOLD: parking_lot::Mutex<Option<Arc<(Notify, Notify)>>> = parking_lot::Mutex::new(None);
+
+    pub(super) async fn held_after_reading() {
+        let hold = HOLD.lock().take();
+        if let Some(hold) = hold {
+            hold.0.notify_one();
+            hold.1.notified().await;
+        }
+    }
+
+    /// A sweep that read the database before the account became local,
+    /// and reaches the connections after the change was told, does not
+    /// tell them it is not local: the newest reading is the last word.
+    #[tokio::test]
+    async fn a_sweep_read_before_a_change_does_not_undo_it() {
+        let config = crate::Config {
+            domain: "example.org".into(),
+            ..crate::Config::default()
+        };
+        let db = Db::open_in_memory().await.unwrap();
+        let kim = db.create_user("kim", "a long secret").await.unwrap();
+        let state = AppState::open(Arc::new(config), db, false).await.unwrap();
+        let global = SendBudget::new(1 << 20);
+        let (tx, mut rx) = out_queue(1 << 20, &global);
+        let conn = state.hub.lock().login(
+            tx,
+            LoginInfo {
+                id: kim.id,
+                name: "kim".into(),
+                role: None,
+                may_admin: false,
+                device: None,
+                auth_generation: 0,
+                first_party: true,
+            },
+        );
+        // Its login found it not local, and said nothing.
+        assert!(state.hub.lock().told_local(conn, false, false));
+        assert!(state.hub.lock().welcome(conn, &[]));
+
+        // The sweep reads: not local. It is held there.
+        let hold = Arc::new((Notify::new(), Notify::new()));
+        *HOLD.lock() = Some(hold.clone());
+        let sweep = tokio::spawn({
+            let state = state.clone();
+            async move { tell_local(&state).await.unwrap() }
+        });
+        hold.0.notified().await;
+
+        // The person makes the account local, and its devices are told.
+        state
+            .db
+            .set_local_account(kim.id, true, false)
+            .await
+            .unwrap();
+        let mut told = tokio::spawn({
+            let state = state.clone();
+            async move { tell_local(&state).await.unwrap() }
+        });
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), &mut told).await;
+
+        // The sweep goes on with what it read.
+        hold.1.notify_one();
+        sweep.await.unwrap();
+        if !told.is_finished() {
+            told.await.unwrap();
+        }
+
+        let mut last = None;
+        while let Some(Outbound::Text(text)) = rx.try_next() {
+            if let Ok(ServerMessage::LocalAccount { on, .. }) = ServerMessage::from_json(&text) {
+                last = Some(on);
+            }
+        }
+        assert_eq!(
+            last,
+            Some(true),
+            "the devices were last told it is not local"
+        );
     }
 }
