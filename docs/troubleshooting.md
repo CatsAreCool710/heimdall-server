@@ -84,6 +84,25 @@ WebSocket. If it is always the WebSocket:
 The WebSocket works without QUIC, so the apps still connect; only lost
 audio is handled less well.
 
+## Apps keep saying "Connection lost. Reconnecting."
+
+Now and then is normal: a phone changing networks, or the server
+restarting. If it happens every few minutes:
+
+- Over the WebSocket, check `proxy_read_timeout` and
+  `proxy_send_timeout` in nginx's `/ws` location. They must be 60 seconds
+  or more (see [nginx in front](tls-and-nginx.md#nginx-in-front)): the
+  server pings every 25 seconds, and a shorter timeout ends quiet
+  connections.
+- Over QUIC, UDP port 7373, or the port in `[quic] bind`, must be open,
+  in the firewall and in any cloud provider's rules; QUIC does not go
+  through nginx. The server sends a QUIC keep-alive every 25 seconds and
+  ends a connection silent for 90. Apps from before this release asked
+  for 20 seconds, so a phone that slept with its screen off lost its
+  connection each time: update the apps.
+- On phones, battery settings that stop the app look the same. See the
+  app's own troubleshooting.
+
 ## Logging in
 
 ### Nobody can log in with a password after a restore

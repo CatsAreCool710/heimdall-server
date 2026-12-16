@@ -70,7 +70,11 @@ What the sample site does:
   HTTP/1.1 over TCP.
 - Passes `/ws` to Hermod as a WebSocket, unbuffered, with read and send
   timeouts of an hour. Hermod pings every 25 seconds, so idle
-  connections stay up. It keeps no access log for `/ws`, which would hold
+  connections stay up. If you set your own, keep both at 60 seconds or
+  more: nginx ends a WebSocket that is quiet for longer than
+  `proxy_read_timeout`, and with less than about two pings' time, one
+  ping late on a slow phone network ends the connection, and the app
+  says "Connection lost. Reconnecting." It keeps no access log for `/ws`, which would hold
   everyone's IP address.
 - Passes the discovery document, with `Access-Control-Allow-Origin: *`.
 - Passes the web pages, and gives the addresses that check a password,
