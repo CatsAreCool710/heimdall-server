@@ -1088,6 +1088,12 @@ time to look into it without deleting anything.
   staff did, at most 500 characters. Nobody in the channel is shown it.
 - `channel unsuspend NAME` lifts it: "General can be opened again."
 
+Lifting a suspension gives the channel back to its own Owners, as it
+was. You can suspend, lift and delete a channel, but never take it
+over or give it to another account: its Owners are named on a staff
+list they sign, which the server cannot sign or change. Only an Owner
+hands a channel to someone else, from their app.
+
 `NAME` is a public channel's name, or an invite-only channel's room id.
 The server knows an invite-only channel only by its room id.
 `channel list --rooms` shows the room ids, and a report about an
