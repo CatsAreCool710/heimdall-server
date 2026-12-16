@@ -1401,12 +1401,32 @@ fn start_federating_with(
         .unwrap();
     let running = Running(child);
     for _ in 0..300 {
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+        if answers(port) {
             return running;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     panic!("{domain} did not start");
+}
+
+/// Whether the server on `port` answers a request. Its port takes
+/// connections as soon as it is bound, before the server has opened its
+/// database and made what it makes the first time, such as its signing
+/// key for federation: those wait unanswered until it serves.
+fn answers(port: u16) -> bool {
+    use std::io::{Read, Write};
+    let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+    if stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .is_err()
+    {
+        return false;
+    }
+    let mut byte = [0; 1];
+    matches!(stream.read(&mut byte), Ok(1))
 }
 
 /// The first word after `marker` in `text`, without punctuation after it.
