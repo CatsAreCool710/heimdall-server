@@ -61,6 +61,10 @@ const QUEUE_WAIT: Duration = Duration::from_secs(10);
 /// so without this many watches on one URL would have the server flood it.
 pub(crate) const PER_HOST_PER_SECOND: u32 = 200;
 pub(crate) const PER_HOST_BURST: u32 = 1_000;
+// The defaults leave room for a channel of about 1,000 phones woken at
+// once, as the docs say; checked when the server is built.
+const _: () = assert!(PER_HOST_BURST >= 1_000 && PER_HOST_PER_SECOND >= 200 && CONCURRENT >= 128);
+
 /// The least time between two warnings that pushes were dropped.
 const DROP_WARNING_GAP: Duration = Duration::from_secs(60);
 
@@ -506,13 +510,6 @@ mod tests {
         dropped.since_warning.lock().unwrap().1 =
             Some(std::time::Instant::now() - DROP_WARNING_GAP);
         assert_eq!(dropped.one(), Some(6));
-    }
-
-    #[test]
-    fn defaults_leave_room_for_a_channel_of_a_thousand() {
-        assert!(PER_HOST_BURST >= 1_000);
-        assert!(PER_HOST_PER_SECOND >= 200);
-        assert!(CONCURRENT >= 128);
     }
 
     #[test]
