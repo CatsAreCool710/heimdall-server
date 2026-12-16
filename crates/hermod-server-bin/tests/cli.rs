@@ -175,6 +175,10 @@ fn admin_commands() {
         .await
         .unwrap()
         .unwrap();
+        // Closed before the command line opens it: the runtime goes
+        // with this block, and the connections it leaves open can keep
+        // the database locked, as on Windows.
+        db.close().await;
     });
     // A channel is named by its name, with # in front, or by its whole
     // address.
@@ -384,6 +388,10 @@ fn admin_commands() {
                     .unwrap(),
             );
         }
+        // Closed before the command line opens it: the runtime goes
+        // with this block, and the connections it leaves open can keep
+        // the database locked, as on Windows.
+        db.close().await;
         ids
     });
     let listed = ok(&config, &["channel", "link", "list", &den], None);
@@ -450,6 +458,10 @@ fn admin_commands() {
             .await
             .unwrap();
         assert_eq!(asked, hermod_proto::AskResult::Sent);
+        // Closed before the command line opens it: the runtime goes
+        // with this block, and the connections it leaves open can keep
+        // the database locked, as on Windows.
+        db.close().await;
     });
     let den_address = format!("#Den@{}", file.server.domain);
     let all = ok(&config, &["channel", "list"], None);
@@ -696,6 +708,10 @@ fn admin_commands() {
             .await
             .unwrap();
         assert!(added);
+        // Closed before the command line opens it: the runtime goes
+        // with this block, and the connections it leaves open can keep
+        // the database locked, as on Windows.
+        db.close().await;
     });
     let list = ok(&config, &["report", "list"], None);
     assert!(
@@ -1091,6 +1107,10 @@ fn channels_on_this_server_only_from_the_command_line() {
                 .unwrap()
                 .unwrap();
         }
+        // Closed before the command line opens it: the runtime goes
+        // with this block, and the connections it leaves open can keep
+        // the database locked, as on Windows.
+        db.close().await;
     });
     assert_eq!(
         ok(&config, &["channel", "list"], None).trim(),
