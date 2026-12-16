@@ -153,6 +153,18 @@ impl Db {
         Ok(true)
     }
 
+    /// Whether `room` is an invite-only channel with no members left, of
+    /// this server or another.
+    pub async fn private_channel_empty(&self, room: &str) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM channels WHERE room_id = ?1 AND name IS NULL)
+                AND NOT EXISTS (SELECT 1 FROM channel_members WHERE room = ?1)",
+        )
+        .bind(room)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     /// Forgets the members of channel `room` whose address `allowed`
     /// says no to: the channel's rules ban them, and a banned account
     /// holds no place. `domain` is this server's, for the addresses of

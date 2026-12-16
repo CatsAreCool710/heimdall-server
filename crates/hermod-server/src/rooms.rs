@@ -4049,7 +4049,7 @@ async fn handle_inner(
             }
             // Held as an open of the room holds it: the place is given
             // up before anyone else is counted for it.
-            let _writing = state.room_locks.lock(&room).await;
+            let writing = state.room_locks.lock(&room).await;
             state.rooms.lock().leave(conn, &room);
             if is_channel_room(db, &room).await? && db.forget_member(&room, user_id).await? {
                 // A ticket ends with its maker's place.
@@ -4058,6 +4058,15 @@ async fn handle_inner(
                 // A server whose last account in the channel left has
                 // nobody to follow it for.
                 drop_emptied(state, &room).await?;
+                // An invite-only channel nobody is a member of any more
+                // takes nobody in again: its last member's devices were
+                // the only ones that could. It goes, as if deleted.
+                if db.private_channel_empty(&room).await? {
+                    drop(writing);
+                    if close_channel(state, &room).await? {
+                        tracing::info!("an invite-only channel's last member left; it was deleted");
+                    }
+                }
             }
         }
         RoomRequest::Visibility { hidden } => state.rooms.lock().set_hidden(conn, hidden),

@@ -177,6 +177,11 @@ Moderators keep order:
 - **Delete channel**: its conversation, history, rules and members are
   deleted for everyone, and those in it are told. A public channel's name
   can be used again afterward, unless it is blocked.
+
+An invite-only channel is also deleted when its last member leaves, so
+it frees its place in its creator's count: nobody is left to let anyone
+in. A public channel stays when everyone leaves, for others to find,
+until its Owner or a Moderator deletes it.
 - Block an account from a channel: its connections there are removed at
   once, and it cannot open the channel again until a Moderator lets it
   back in. The channel's own members still hold it in their encrypted

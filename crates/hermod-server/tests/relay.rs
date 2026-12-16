@@ -13298,3 +13298,53 @@ async fn the_key_log_proves_what_the_directory_gives() {
         .expect("the same log");
     assert_eq!(after.head.root, kept.head.root);
 }
+
+/// An invite-only channel whose last member leaves is deleted: nobody's
+/// device is left to let anyone in. A public channel stays, for anyone
+/// to open by its name.
+#[tokio::test]
+async fn an_invite_only_channel_goes_with_its_last_member() {
+    let server = start().await;
+    let mut kim = connect(&server.url, "Kim").await;
+    let (admin, den) = (ChannelAdmin::generate(), RoomKey::random());
+    private_channel(&mut kim, &den, &admin).await;
+    kim.open(&den).await;
+    let open = plain_channel(&mut kim, "Club").await;
+    let leave = |room: &RoomKey| RoomRequest::LeaveChannel {
+        room: room.id(),
+        leave: None,
+    };
+    send_room(&mut kim.ws, leave(&open)).await;
+    send_room(&mut kim.ws, leave(&den)).await;
+    for _ in 0..200 {
+        if server
+            .db
+            .channel_by_room(&den.id())
+            .await
+            .unwrap()
+            .is_none()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        server
+            .db
+            .channel_by_room(&den.id())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        server
+            .db
+            .channel_by_room(&open.id())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // Her slot is free again.
+    let (_, private) = channel_limits(&mut kim.ws).await;
+    assert_eq!(private.used, 0);
+}
