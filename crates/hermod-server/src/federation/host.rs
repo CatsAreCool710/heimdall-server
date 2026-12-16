@@ -28,7 +28,7 @@ use futures_util::{SinkExt, StreamExt};
 use hermod_proto::due::Due;
 use hermod_proto::federation::{
     DELIVERY_SECONDS, Deliveries, DeliveriesAnswer, Delivery, DeliveryItem, LinkFrame,
-    MAX_DELIVERIES, WAKE_SECONDS, Wake,
+    MAX_DELIVERIES, TALK_END_WAIT_MS, WAKE_SECONDS, Wake,
 };
 use hermod_proto::{MAX_FRAME, RoomEvent, RoomRequest, split_address};
 use http::{HeaderMap, Method, StatusCode};
@@ -113,12 +113,63 @@ impl Host {
             .clone()
     }
 
-    /// The room connection and account number of the device `origin`
-    /// knows as `conn`, on its live link.
-    pub(super) fn talker(&self, origin: &str, conn: u64) -> Option<(RoomConnId, i64)> {
+    /// A frame of the device `origin` knows as `conn` came on its voice
+    /// link: counted, for a turn the link is ending ([`Talker::heard`]).
+    /// The room connection and account number of the device.
+    pub(super) fn heard_frame(&self, origin: &str, conn: u64) -> Option<(RoomConnId, i64)> {
         let links = self.links.lock();
-        let talkers = links.get(origin)?.talkers.lock();
-        talkers.get(&conn).copied()
+        let link = links.get(origin)?;
+        let talker = {
+            let mut talkers = link.talkers.lock();
+            let talker = talkers.get_mut(&conn)?;
+            talker.heard = talker.heard.saturating_add(1);
+            (talker.room_conn, talker.user_id)
+        };
+        link.frames.notify_one();
+        Some(talker)
+    }
+}
+
+/// A device that a follower told of on its live link: whose audio its
+/// voice link may carry.
+#[derive(Clone, Copy)]
+struct Talker {
+    room_conn: RoomConnId,
+    user_id: i64,
+    /// The frames of its turn read off the voice link, since its last
+    /// `talk_start`: a `talk_end` from the follower waits for as many
+    /// as the follower sent.
+    heard: u32,
+}
+
+type Talkers = Arc<Mutex<HashMap<u64, Talker>>>;
+
+/// How long a follower's `talk_end` waits for frames of the turn that
+/// have not come.
+const TALK_END_WAIT: Duration = Duration::from_millis(TALK_END_WAIT_MS);
+
+/// Ends the turn of the device a follower knows as `conn`, if it has one.
+async fn end_talk(state: &AppState, conns: &HashMap<u64, Remote>, conn: u64) {
+    if let Some(remote) = conns.get(&conn) {
+        rooms::handle_remote(
+            state,
+            remote.conn,
+            remote.user_id,
+            &remote.challenge,
+            RoomRequest::TalkEnd,
+        )
+        .await;
+    }
+}
+
+/// The device a frame from a follower is about, if it names one.
+fn conn_of(frame: &LinkFrame) -> Option<u64> {
+    match frame {
+        LinkFrame::Conn { conn, .. }
+        | LinkFrame::Request { conn, .. }
+        | LinkFrame::TalkEnd { conn, .. }
+        | LinkFrame::Gone { conn } => Some(*conn),
+        _ => None,
     }
 }
 
@@ -149,9 +200,10 @@ struct HostLink {
     acked: Arc<watch::Sender<(u64, u64)>>,
     /// How many batches were sent over this link.
     asked: Arc<AtomicU64>,
-    /// The devices it has told of, by its number for each: whose audio
-    /// its voice link may carry.
-    talkers: Arc<Mutex<HashMap<u64, (RoomConnId, i64)>>>,
+    /// The devices it has told of, by its number for each.
+    talkers: Talkers,
+    /// Told each time a frame of one of them comes.
+    frames: Arc<Notify>,
 }
 
 /// Wakes the task that sends one server its queue.
@@ -850,7 +902,8 @@ async fn serve(
     let id = federation.host.next_link.fetch_add(1, Ordering::SeqCst) + 1;
     let (acked, _) = watch::channel((0u64, 0u64));
     let acked = Arc::new(acked);
-    let talkers: Arc<Mutex<HashMap<u64, (RoomConnId, i64)>>> = Arc::default();
+    let talkers: Talkers = Arc::default();
+    let frames = Arc::new(Notify::new());
     let older = federation.host.links.lock().insert(
         origin.clone(),
         HostLink {
@@ -859,6 +912,7 @@ async fn serve(
             acked: acked.clone(),
             asked: Arc::default(),
             talkers: talkers.clone(),
+            frames: frames.clone(),
         },
     );
     // A server has one link here. The one before this is closed, so
@@ -902,6 +956,9 @@ async fn serve(
     };
     let mut lists = federation.lists_read.load(Ordering::SeqCst);
     let mut kept_at_it = false;
+    // Turns the follower let go of, waiting for their last frames: how
+    // many frames the follower sent, and until when ([`TALK_END_WAIT`]).
+    let mut ending: HashMap<u64, (u32, tokio::time::Instant)> = HashMap::new();
     let why = loop {
         if kept_at_it {
             let seconds = federation.bar(&origin);
@@ -913,8 +970,42 @@ async fn serve(
             );
             break "it kept sending past its limits";
         }
+        let first_due = ending.values().map(|(_, until)| *until).min();
         let msg = tokio::select! {
             msg = tokio::time::timeout(LINK_IDLE, stream.next()) => msg,
+            // A turn being ended has had its frames, or waited long enough.
+            _ = frames.notified(), if !ending.is_empty() => {
+                let now = tokio::time::Instant::now();
+                let done: Vec<u64> = {
+                    let talkers = talkers.lock();
+                    ending
+                        .iter()
+                        .filter(|(conn, (sent, until))| {
+                            *until <= now
+                                || talkers.get(conn).is_some_and(|t| t.heard >= *sent)
+                        })
+                        .map(|(conn, _)| *conn)
+                        .collect()
+                };
+                for conn in done {
+                    ending.remove(&conn);
+                    end_talk(&state, &conns, conn).await;
+                }
+                continue;
+            }
+            _ = tokio::time::sleep_until(first_due.unwrap_or_else(tokio::time::Instant::now)), if first_due.is_some() => {
+                let now = tokio::time::Instant::now();
+                let done: Vec<u64> = ending
+                    .iter()
+                    .filter(|(_, (_, until))| *until <= now)
+                    .map(|(conn, _)| *conn)
+                    .collect();
+                for conn in done {
+                    ending.remove(&conn);
+                    end_talk(&state, &conns, conn).await;
+                }
+                continue;
+            }
             _ = &mut writer => {
                 writer_done = true;
                 break "its queue closed";
@@ -979,6 +1070,13 @@ async fn serve(
             !within(text.len())
         };
         let error = |conn: u64, message: &str| link_error(&tx, conn, message.into());
+        // Nothing from a device is taken before the end of its turn
+        // that came first.
+        if let Some(conn) = conn_of(&frame)
+            && ending.remove(&conn).is_some()
+        {
+            end_talk(&state, &conns, conn).await;
+        }
         match frame {
             LinkFrame::Conn {
                 conn,
@@ -1051,7 +1149,14 @@ async fn serve(
                     rooms.set_hidden(room_conn, hidden);
                     room_conn
                 };
-                talkers.lock().insert(conn, (room_conn, user_id));
+                talkers.lock().insert(
+                    conn,
+                    Talker {
+                        room_conn,
+                        user_id,
+                        heard: 0,
+                    },
+                );
                 conns.insert(
                     conn,
                     Remote {
@@ -1063,6 +1168,10 @@ async fn serve(
                 );
             }
             LinkFrame::Request { conn, request } => {
+                // The end of a turn says how many frames it had.
+                if matches!(request, RoomRequest::TalkEnd) {
+                    break "it ended a turn without saying how many frames it sent";
+                }
                 // A change to a group that is turned away is answered
                 // for its room, or its device waits on it.
                 let refuse = |message: &str| {
@@ -1085,6 +1194,12 @@ async fn serve(
                     continue;
                 }
                 federation.count(&origin, |t| t.requests_in += 1);
+                // Its frames are counted from here.
+                if matches!(request, RoomRequest::TalkStart { .. })
+                    && let Some(talker) = talkers.lock().get_mut(&conn)
+                {
+                    talker.heard = 0;
+                }
                 rooms::handle_remote(
                     &state,
                     remote.conn,
@@ -1093,6 +1208,22 @@ async fn serve(
                     request,
                 )
                 .await;
+            }
+            LinkFrame::TalkEnd { conn, frames: sent } => {
+                // Taken whatever the limits say, as a device going is:
+                // a turn must be able to end.
+                if over {
+                    strike(&mut kept_at_it);
+                }
+                if !conns.contains_key(&conn) {
+                    continue;
+                }
+                let heard = talkers.lock().get(&conn).map_or(0, |t| t.heard);
+                if heard >= sent {
+                    end_talk(&state, &conns, conn).await;
+                } else {
+                    ending.insert(conn, (sent, tokio::time::Instant::now() + TALK_END_WAIT));
+                }
             }
             LinkFrame::Gone { conn } => {
                 if over {

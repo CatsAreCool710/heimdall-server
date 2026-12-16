@@ -18,7 +18,7 @@ use hermod_server::db::Db;
 use hermod_server::{Config, serve_with};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 
 const ORG: &str = "example.org.hermod.test";
 const NET: &str = "example.net.hermod.test";
@@ -206,7 +206,11 @@ fn let_in_request(key: &RoomKey) -> RoomRequest {
 impl Person {
     /// Logs in as `name` on `server` with device `device`.
     async fn login(server: &Server, name: &str, device: &str) -> Person {
-        let (ws, _) = connect_async(&server.url).await.unwrap();
+        // Each frame goes when it is sent, as an app's do: not held back
+        // to go with the next.
+        let (ws, _) = connect_async_with_config(&server.url, None, true)
+            .await
+            .unwrap();
         let mut person = Person {
             ws,
             account: VecDeque::new(),
@@ -1991,6 +1995,45 @@ async fn people_on_three_servers_talk_in_one_room() {
         removed(at_ana.seq)
     );
     assert!(ana.missed(&key).await.is_empty());
+}
+
+/// A talker on a follower who lets go straight after talking, as a busy
+/// app does: the turn's frames go to the hub on the voice link and its
+/// end on the live link, and the end must not overtake them. Each turn
+/// is heard whole at the hub.
+#[tokio::test(flavor = "multi_thread")]
+async fn frames_sent_just_before_letting_go_are_heard() {
+    let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
+    let key = RoomKey::random();
+    let ([mut kim, mut sam, mut tablet, mut ana], _) = three_in_a_room(&all, &key).await;
+    let mut lost = Vec::new();
+    for round in 0..30u32 {
+        sam.talk(&key, b"note", b"token").await;
+        let (kim_stream, _) = kim.started().await;
+        sam.frames(0..5, 1).await;
+        sam.ask(RoomRequest::TalkEnd).await;
+        assert_eq!(kim.ended().await.0, kim_stream);
+        // What is on its way still counts.
+        while kim.pull(Duration::from_millis(300)).await {}
+        let heard = kim
+            .audio
+            .drain(..)
+            .filter(|f| AudioDown::decode(f).is_ok_and(|d| d.stream == kim_stream))
+            .count();
+        if heard < 5 {
+            lost.push((round, heard));
+        }
+        for person in [&mut sam, &mut tablet, &mut ana] {
+            while person.pull(Duration::from_millis(50)).await {}
+            person.room.clear();
+            person.audio.clear();
+        }
+        kim.room.clear();
+    }
+    assert!(
+        lost.is_empty(),
+        "turns not heard whole (round, frames of 5): {lost:?}"
+    );
 }
 
 #[tokio::test]

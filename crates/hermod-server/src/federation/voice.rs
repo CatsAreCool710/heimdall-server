@@ -106,13 +106,16 @@ impl Voice {
     /// Sends one audio frame, if the link is up: as a datagram, or on
     /// the stream when it is too large for one. Never waits: a frame
     /// that cannot go now is dropped, as late audio is worth nothing.
-    pub fn send(&self, frame: Bytes) {
+    /// Whether it went.
+    pub fn send(&self, frame: Bytes) -> bool {
         let up = self.0.up.read();
         let Some(up) = up.as_ref() else {
-            return;
+            return false;
         };
-        if let Err(quinn::SendDatagramError::TooLarge) = up.conn.send_datagram(frame.clone()) {
-            let _ = up.big.try_send(frame);
+        match up.conn.send_datagram(frame.clone()) {
+            Ok(()) => true,
+            Err(quinn::SendDatagramError::TooLarge) => up.big.try_send(frame).is_ok(),
+            Err(_) => false,
         }
     }
 
@@ -325,9 +328,9 @@ pub(crate) async fn accept(
         }
         // A talking device's audio: dropped unless its connection holds
         // the floor, and held to the frame rate a device of this
-        // server's own has.
+        // server's own has. Counted first, for the end of its turn.
         if let Some((conn, frame)) = split_link_audio_up(audio)
-            && let Some((room_conn, user_id)) = federation.host.talker(&origin, conn)
+            && let Some((room_conn, user_id)) = federation.host.heard_frame(&origin, conn)
             && state.throttle.frame(user_id)
         {
             state

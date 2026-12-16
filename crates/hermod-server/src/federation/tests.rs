@@ -3608,9 +3608,9 @@ async fn a_follower_is_held_to_the_floor_and_the_frame_rate() {
     tokio::time::sleep(Duration::from_millis(600)).await;
     say(
         &mut hostile,
-        &LinkFrame::Request {
+        &LinkFrame::TalkEnd {
             conn: 1,
-            request: RoomRequest::TalkEnd,
+            frames: 605,
         },
     )
     .await;
@@ -3646,6 +3646,157 @@ async fn a_follower_is_held_to_the_floor_and_the_frame_rate() {
         "{} frames were taken",
         frames.len()
     );
+}
+
+/// Two devices of a follower's in a room at the hub, on a link and a
+/// voice link the test holds: the first has the floor, the second
+/// listens.
+async fn one_talking(org: &Server, net: &Server, key: &RoomKey) -> (Link, super::voice::Dialed) {
+    started(org, key).await;
+    let room = key.id();
+    let challenge = vec![7u8; 32];
+    let mut link = link(net, ORG).await;
+    let voice = voice_link(net, ORG).await;
+    for (conn, name) in [(1, "Sam"), (2, "Ana")] {
+        let account = hermod_proto::address_key(name, NET);
+        say(
+            &mut link,
+            &LinkFrame::Conn {
+                conn,
+                account: account.clone(),
+                challenge: challenge.clone(),
+                hidden: false,
+            },
+        )
+        .await;
+        let at = clock();
+        let request = RoomRequest::Open {
+            room: room.clone(),
+            hub: Some(ORG.into()),
+            at: Some(at),
+            auth_key: key.auth_key(),
+            proof: key.prove_remote(&challenge, ORG, &account, at),
+            watch: None,
+            accept: None,
+            keep: None,
+        };
+        say(&mut link, &LinkFrame::Request { conn, request }).await;
+        hears(&mut link, |frame| {
+            matches!(frame, LinkFrame::Events { to, event: RoomEvent::Opened { .. } } if to == [conn])
+                .then_some(())
+        })
+        .await;
+    }
+    say(
+        &mut link,
+        &LinkFrame::Request {
+            conn: 1,
+            request: RoomRequest::TalkStart {
+                room,
+                note: b"note".to_vec(),
+                quality: hermod_proto::moderation::VoiceQuality::High,
+                admin: None,
+                owner: None,
+            },
+        },
+    )
+    .await;
+    hears(&mut link, |frame| {
+        matches!(
+            frame,
+            LinkFrame::Events {
+                event: RoomEvent::TalkGranted { .. },
+                ..
+            }
+        )
+        .then_some(())
+    })
+    .await;
+    (link, voice)
+}
+
+/// The frames of the next turn the hub keeps, as its delivery to the
+/// follower shows them.
+async fn kept_frames(link: &mut Link) -> Vec<Vec<u8>> {
+    loop {
+        let Some(LinkFrame::Deliver { deliveries }) = heard(link).await else {
+            continue;
+        };
+        if deliveries.is_empty() {
+            say(link, &LinkFrame::Delivered { through: 0 }).await;
+            continue;
+        }
+        let turn = deliveries.into_iter().find_map(|d| match d.item {
+            DeliveryItem::Turn { frames, .. } => Some(frames),
+            _ => None,
+        });
+        if let Some(frames) = turn {
+            return frames;
+        }
+    }
+}
+
+/// A follower's `talk_end` and the turn's audio come on two
+/// connections, and the end can come first: the hub waits for as many
+/// frames as the follower says it sent.
+#[tokio::test]
+async fn a_hub_waits_for_the_frames_a_talk_end_says_were_sent() {
+    let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
+    let key = RoomKey::random();
+    let (mut link, voice) = one_talking(&org, &net, &key).await;
+    say_audio(&voice, 1, 0, 1);
+    // Long enough to be kept.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    // The end comes before the last three frames.
+    say(&mut link, &LinkFrame::TalkEnd { conn: 1, frames: 4 }).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    for seq in 1..4 {
+        say_audio(&voice, 1, seq, 1);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(kept_frames(&mut link).await, vec![vec![1u8; 20]; 4]);
+}
+
+/// A frame lost on the way never comes: the turn ends all the same,
+/// [`TALK_END_WAIT_MS`] after the follower let go.
+#[tokio::test]
+async fn a_talk_end_whose_frames_never_come_ends_the_turn_soon() {
+    let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
+    let key = RoomKey::random();
+    let (mut link, voice) = one_talking(&org, &net, &key).await;
+    say_audio(&voice, 1, 0, 1);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let let_go = std::time::Instant::now();
+    say(&mut link, &LinkFrame::TalkEnd { conn: 1, frames: 4 }).await;
+    hears(&mut link, |frame| {
+        matches!(frame, LinkFrame::Events { to, event: RoomEvent::TalkEnded { .. } } if to.contains(&2))
+            .then_some(())
+    })
+    .await;
+    let waited = let_go.elapsed();
+    let most = Duration::from_millis(hermod_proto::federation::TALK_END_WAIT_MS);
+    assert!(
+        waited >= most - Duration::from_millis(20) && waited < most * 4,
+        "the turn ended {waited:?} after the follower let go"
+    );
+}
+
+/// The end of a turn says how many frames it had: a device's own
+/// `talk_end`, passed on as a request, closes the link.
+#[tokio::test]
+async fn a_talk_end_request_on_the_link_closes_it() {
+    let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
+    let key = RoomKey::random();
+    let (mut link, _voice) = one_talking(&org, &net, &key).await;
+    say(
+        &mut link,
+        &LinkFrame::Request {
+            conn: 1,
+            request: RoomRequest::TalkEnd,
+        },
+    )
+    .await;
+    while heard(&mut link).await.is_some() {}
 }
 
 /// Why the hub closed a voice link.

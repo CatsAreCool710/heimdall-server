@@ -146,6 +146,9 @@ struct Talking {
     /// room. The hub holds what it passes on to this; this server
     /// holds what it gives its own devices to it.
     limit: Option<Arc<crate::throttle::TalkLimit>>,
+    /// The frames of the turn sent on the hub's voice link, for the
+    /// hub to wait for when the turn ends ([`LinkFrame::TalkEnd`]).
+    sent: u32,
 }
 
 /// A talk turn going on in a room another server hosts.
@@ -574,9 +577,9 @@ pub(crate) async fn route(
                 let asked = following.asked.remove(&conn);
                 if let Some(talk) = following.talking.remove(&conn) {
                     if let Some(link) = following.links.get(&talk.hub) {
-                        link.send(&LinkFrame::Request {
+                        link.send(&LinkFrame::TalkEnd {
                             conn,
-                            request: RoomRequest::TalkEnd,
+                            frames: talk.sent,
                         });
                     }
                     return None;
@@ -584,10 +587,7 @@ pub(crate) async fn route(
                 if let Some((hub, _)) = asked
                     && let Some(link) = following.links.get(&hub)
                 {
-                    link.send(&LinkFrame::Request {
-                        conn,
-                        request: RoomRequest::TalkEnd,
-                    });
+                    link.send(&LinkFrame::TalkEnd { conn, frames: 0 });
                 }
             }
             Some(RoomRequest::TalkEnd)
@@ -1103,7 +1103,7 @@ impl Federation {
     /// Audio goes on the hub's voice link and nowhere else: with none,
     /// the hub hears nothing, and the device was refused the floor.
     pub(crate) fn audio(&self, state: &AppState, conn: RoomConnId, bytes: &[u8]) -> bool {
-        let following = self.follow.state.lock();
+        let mut following = self.follow.state.lock();
         let Some(talk) = following.talking.get(&conn) else {
             return false;
         };
@@ -1119,9 +1119,10 @@ impl Federation {
         {
             return true;
         }
-        if let Some(link) = following.links.get(&talk.hub) {
-            link.voice.send(link_audio_up(conn, bytes).into());
-        }
+        let sent = following
+            .links
+            .get(&talk.hub)
+            .is_some_and(|link| link.voice.send(link_audio_up(conn, bytes).into()));
         let frame = AudioDown {
             stream: talk.stream,
             seq: up.seq,
@@ -1134,6 +1135,9 @@ impl Federation {
             for other in conns.iter().filter(|c| **c != conn) {
                 rooms.send_audio(*other, &frame);
             }
+        }
+        if sent && let Some(talk) = following.talking.get_mut(&conn) {
+            talk.sent = talk.sent.saturating_add(1);
         }
         true
     }
@@ -1903,6 +1907,7 @@ async fn pass_event(
                                 key: key.clone(),
                                 stream: *stream,
                                 limit,
+                                sent: 0,
                             },
                         );
                     }
