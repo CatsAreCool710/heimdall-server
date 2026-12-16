@@ -2382,6 +2382,110 @@ async fn a_follower_is_held_to_its_limits_on_the_link() {
 }
 
 #[tokio::test]
+async fn a_change_to_a_group_turned_away_on_the_link_is_answered_for_its_room() {
+    // A device waits for `Accepted` or `Rejected` for its room before it
+    // sends anything else for it: an error for no room would leave it
+    // waiting.
+    let (_org, net) = two(|_, section| {
+        section.limits.new_peer_percent = 100;
+        section.limits.link_requests_per_second = 1;
+    })
+    .await;
+    let mut hostile = link(&net, ORG).await;
+    let room = RoomKey::random().id();
+    let commit = |conn: u64| LinkFrame::Request {
+        conn,
+        request: RoomRequest::Commit {
+            room: room.clone(),
+            epoch: 3,
+            commit: vec![1],
+            group_info: vec![2],
+            dues: Vec::new(),
+        },
+    };
+    let rejected = |event: RoomEvent| match event {
+        RoomEvent::Rejected { room, reason } => (room, reason),
+        other => panic!("not rejected for its room: {other:?}"),
+    };
+    // From a device the hub does not know of.
+    say(&mut hostile, &commit(5)).await;
+    assert_eq!(
+        rejected(event(&mut hostile, 5).await),
+        (room.clone(), "Open the conversation again.".to_string())
+    );
+    // Over the link's limit for requests.
+    say(
+        &mut hostile,
+        &LinkFrame::Conn {
+            conn: 1,
+            account: hermod_proto::address_key("Sam", NET),
+            challenge: vec![7u8; 32],
+            hidden: false,
+        },
+    )
+    .await;
+    for _ in 0..10 {
+        say(&mut hostile, &commit(1)).await;
+    }
+    let too_fast = loop {
+        let (to, reason) = rejected(event(&mut hostile, 1).await);
+        assert_eq!(to, room);
+        if reason != "Open the conversation first." {
+            break reason;
+        }
+        say(&mut hostile, &commit(1)).await;
+    };
+    assert_eq!(too_fast, "Your server is sending too fast. Slow down.");
+}
+
+/// A group's ratchet tree on the link, for a device that joins with it,
+/// counts against `tree_kilobytes_per_second` and not the link's bytes:
+/// a tree near the largest is megabytes, more than ten seconds of the
+/// link's bytes, and was refused for being too fast.
+#[tokio::test]
+async fn a_large_tree_on_the_link_counts_apart_from_its_bytes() {
+    let (_org, net) = two(|_, section| {
+        section.limits.new_peer_percent = 100;
+        section.limits.link_kilobytes_per_second = 1;
+    })
+    .await;
+    let mut hostile = link(&net, ORG).await;
+    say(
+        &mut hostile,
+        &LinkFrame::Conn {
+            conn: 1,
+            account: hermod_proto::address_key("Sam", NET),
+            challenge: vec![7u8; 32],
+            hidden: false,
+        },
+    )
+    .await;
+    let room = RoomKey::random().id();
+    for part in 0..3 {
+        say(
+            &mut hostile,
+            &LinkFrame::Request {
+                conn: 1,
+                request: RoomRequest::Tree {
+                    room: room.clone(),
+                    epoch: 1,
+                    data: vec![part; 200 * 1024],
+                    more: part < 2,
+                },
+            },
+        )
+        .await;
+        // Taken, and turned away for itself: the room is not open.
+        match event(&mut hostile, 1).await {
+            RoomEvent::Rejected { reason, .. } => {
+                assert_eq!(reason, "Open the conversation first.")
+            }
+            other => panic!("part {part}: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_long_voice_message_comes_in_parts_and_is_kept_whole() {
     let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
     let room = RoomKey::random().id();

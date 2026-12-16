@@ -1168,6 +1168,68 @@ async fn start_room(kim: &mut Person, key: &RoomKey) -> u32 {
     sub
 }
 
+/// A message sealed in an epoch the room's group has left is turned
+/// away, with a refusal for its room that its device knows, and nobody
+/// gets it: whoever the change took out still holds that epoch's keys.
+/// Sealed again in the group's epoch, it goes.
+#[tokio::test]
+async fn a_message_sealed_in_an_epoch_the_group_left_is_turned_away() {
+    let both = servers(&[ORG, NET], |_, _| {}).await;
+    let (org, net) = (&both[0], &both[1]);
+    let mut kim = Person::login(org, "Kim", "kim-device").await;
+    let mut sam = Person::login(net, "Sam", "sam-device").await;
+    let key = RoomKey::random();
+    let room = key.id();
+    start_room(&mut kim, &key).await;
+    sam.open(&key, Some(ORG)).await;
+    kim.ask(RoomRequest::Commit {
+        room: room.clone(),
+        epoch: 0,
+        commit: b"commit 1".to_vec(),
+        group_info: b"info 1".to_vec(),
+        dues: Vec::new(),
+    })
+    .await;
+    kim.find(|e| matches!(e, RoomEvent::Accepted { epoch: 1, .. }).then_some(()))
+        .await;
+    let write = |epoch: u64, text: &[u8]| RoomRequest::Message {
+        room: room.clone(),
+        item: hermod_proto::HistoryItem {
+            epoch,
+            data: text.to_vec(),
+        },
+        data: text.to_vec(),
+        owner: None,
+    };
+    sam.ask(write(0, b"old")).await;
+    let refused = loop {
+        if let RoomEvent::Error {
+            room,
+            request,
+            message,
+        } = sam.event().await
+        {
+            break (room, request, message);
+        }
+    };
+    assert_eq!(
+        refused,
+        (
+            Some(room.clone()),
+            Some("message".to_string()),
+            hermod_proto::MESSAGE_EPOCH_LEFT.to_string()
+        )
+    );
+    sam.ask(write(1, b"new")).await;
+    let got = kim
+        .find(|e| match e {
+            RoomEvent::Message { data, .. } => Some(data),
+            _ => None,
+        })
+        .await;
+    assert_eq!(got, b"new");
+}
+
 #[tokio::test]
 async fn two_people_on_two_servers_share_a_room() {
     let both = servers(&[ORG, NET], |_, _| {}).await;
@@ -1716,6 +1778,53 @@ async fn an_accounts_server_tells_the_rooms_it_is_in_elsewhere() {
     assert!(carry);
     assert_eq!(closure.account, sam.address);
     assert_eq!(closure.kind, hermod_proto::due::ClosureKind::Banned);
+}
+
+/// An account signs a new device list while its server has no link up
+/// to a server that hosts a room it is in: the room's server gets it once
+/// a link is up again, instead of never.
+#[tokio::test]
+async fn a_device_list_signed_while_no_link_is_up_reaches_the_rooms_server_later() {
+    let both = servers(&[ORG, NET], |_, _| {}).await;
+    let (org, net) = (&both[0], &both[1]);
+    let mut kim = Person::login(org, "Kim", "kim-device").await;
+    let (mut sam, secret) = Person::with_keys(net, "Sam").await;
+    let key = RoomKey::random();
+    start_room(&mut kim, &key).await;
+    sam.open(&key, Some(ORG)).await;
+    let due = |e: RoomEvent| match e {
+        RoomEvent::Due { carry, due, .. } => Some((carry, due)),
+        _ => None,
+    };
+
+    // Sam leaves the room: nothing is open at the hub, and the link
+    // closes a moment later.
+    sam.ask(RoomRequest::Leave { room: key.id() }).await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let list = secret.sign_device_list(
+        &sam.address,
+        1,
+        vec![hermod_proto::keys::DeviceEntry {
+            device: "sam-device".into(),
+            key: vec![7; 32],
+        }],
+    );
+    sam.send(ClientMessage::SetDeviceList { list: list.clone() })
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // He opens it again: the link is up, and the list goes with it.
+    sam.open(&key, Some(ORG)).await;
+    assert_eq!(
+        kim.find(due).await,
+        (
+            true,
+            Due::Devices {
+                address: sam.address.clone(),
+                list
+            }
+        )
+    );
 }
 
 #[tokio::test]

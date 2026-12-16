@@ -936,6 +936,17 @@ CREATE TABLE hub_rooms (
 ) WITHOUT ROWID;
 CREATE INDEX hub_rooms_by_hub ON hub_rooms(hub);
 
+-- Dues about this server's accounts (a new device list, an account
+-- closed) for a hub no link was up to when they were raised: sent when
+-- one is, oldest first.
+CREATE TABLE hub_dues (
+    id  INTEGER PRIMARY KEY,
+    hub TEXT NOT NULL,
+    due TEXT NOT NULL,
+    at  INTEGER NOT NULL
+);
+CREATE INDEX hub_dues_by_hub ON hub_dues(hub, id);
+
 -- Times for which a hub says it dropped what it held for this server.
 CREATE TABLE hub_gaps (
     room    TEXT NOT NULL,

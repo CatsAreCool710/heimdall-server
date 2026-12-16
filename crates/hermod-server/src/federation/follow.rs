@@ -205,12 +205,15 @@ fn frame(frame: &LinkFrame) -> Outbound {
 
 impl Follow {
     /// Sends `due`, about one of this server's accounts, to every hub
-    /// this server has a live link up to.
-    pub(crate) fn tell_hubs(&self, due: &hermod_proto::due::Due) {
+    /// this server has a live link up to, and says which took it.
+    pub(crate) fn tell_hubs(&self, due: &hermod_proto::due::Due) -> HashSet<String> {
         let following = self.state.lock();
-        for link in following.links.values() {
-            link.send(&LinkFrame::Due { due: due.clone() });
-        }
+        following
+            .links
+            .iter()
+            .filter(|(_, link)| link.send(&LinkFrame::Due { due: due.clone() }))
+            .map(|(hub, _)| hub.to_string())
+            .collect()
     }
 }
 
@@ -438,7 +441,7 @@ fn event_room(event: &RoomEvent) -> Result<Option<&str>, ()> {
         | E::Limits { room, .. }
         | E::ChannelChanged { room, .. }
         | E::RulesOutdated { room, .. }
-        | E::Banned { room }
+        | E::Banned { room, .. }
         | E::Restricted { room, .. }
         | E::ChannelSuspended { room, .. }
         | E::ChannelFull { room, .. }
@@ -615,13 +618,10 @@ pub(crate) async fn route(
                 following.drop_open(conn, room, &hub);
                 return Some(request);
             }
+            let change = rooms::changed_room(&request).map(str::to_string);
             if let Err(e) = for_hub(state, &federation, conn, user_id, &hub, request).await {
                 tracing::error!("a request about a room on another server: {e:#}");
-                send(RoomEvent::Error {
-                    room: None,
-                    request: None,
-                    message: "server error".into(),
-                });
+                send(rooms::turned_away(change, "server error".into()));
             }
             None
         }
@@ -791,6 +791,7 @@ async fn for_hub(
     let db = &state.db;
     let send = |event: RoomEvent| state.rooms.lock().send(conn, &event);
     let pass = |request: RoomRequest| {
+        let change = rooms::changed_room(&request).map(str::to_string);
         let following = federation.follow.state.lock();
         let sent = following
             .links
@@ -798,11 +799,10 @@ async fn for_hub(
             .is_some_and(|link| link.send(&LinkFrame::Request { conn, request }));
         drop(following);
         if !sent {
-            send(RoomEvent::Error {
-                room: None,
-                request: None,
-                message: format!("Could not reach {hub}. Try again later."),
-            });
+            send(rooms::turned_away(
+                change,
+                format!("Could not reach {hub}. Try again later."),
+            ));
         }
     };
     // What this server keeps of the room for this person.
@@ -1319,6 +1319,7 @@ const HUB_STRIKE_WINDOW: Duration = Duration::from_secs(60);
 /// this server takes from one server.
 const OVER_EVENTS: &str = "it sent more room events than hub_events_per_second allows";
 const OVER_BYTES: &str = "it sent more than hub_kilobytes_per_second allows";
+const OVER_TREES: &str = "it sent more trees than tree_kilobytes_per_second allows";
 
 /// Serves an open link to `hub` until it closes. True if this server
 /// closed it because the hub sent more than its limits allow.
@@ -1376,6 +1377,20 @@ where
         (link.idle.clone(), voice)
     };
     tracing::info!(peer = %hub, "opened a link to another server");
+    // What was owed the hub while no link was up to it.
+    match state.db.take_hub_dues(hub).await {
+        Ok(dues) => {
+            for due in dues {
+                match serde_json::from_str::<hermod_proto::due::Due>(&due) {
+                    Ok(due) => {
+                        let _ = tx.send(frame(&LinkFrame::Due { due }));
+                    }
+                    Err(e) => tracing::warn!("a due kept for another server: {e}"),
+                }
+            }
+        }
+        Err(e) => tracing::error!("reading what was owed another server: {e:#}"),
+    }
     // The voice link lives as long as this one.
     let voice_task = tokio::spawn(super::voice::run(
         state.clone(),
@@ -1424,16 +1439,26 @@ where
         if !federation.allows(hub) {
             break "this server no longer talks to it";
         }
-        // What one hub may send, whatever it is.
-        let bytes = u32::try_from(text.len()).unwrap_or(u32::MAX);
-        let over = federation
-            .limits
-            .hub_bytes
-            .check(&hub_name, bytes, false)
-            .is_err();
         let Ok(frame_) = serde_json::from_str::<LinkFrame>(text.as_str()) else {
             break "it sent what could not be read";
         };
+        // What one hub may send, whatever it is; a group's ratchet tree
+        // for a device that joins it apart, as one near the largest is
+        // several megabytes, and not as a room event.
+        let bytes = u32::try_from(text.len()).unwrap_or(u32::MAX);
+        let tree = matches!(
+            frame_,
+            LinkFrame::Events {
+                event: RoomEvent::Tree { .. },
+                ..
+            }
+        );
+        let limit = if tree {
+            &federation.limits.hub_tree_bytes
+        } else {
+            &federation.limits.hub_bytes
+        };
+        let over = limit.check(&hub_name, bytes, false).is_err();
         let taken = match frame_ {
             // What a room keeps waits at the hub, which sends it again:
             // nothing is lost by not taking it now. A hub that goes on
@@ -1449,13 +1474,15 @@ where
             }
             // A room event cannot be left out: this server's people
             // would see another conversation than everyone else.
+            _ if over && tree => break OVER_TREES,
             _ if over => break OVER_BYTES,
             LinkFrame::Events { to, event } => {
-                if federation
-                    .limits
-                    .hub_events
-                    .check(&hub_name, 1, false)
-                    .is_err()
+                if !tree
+                    && federation
+                        .limits
+                        .hub_events
+                        .check(&hub_name, 1, false)
+                        .is_err()
                 {
                     break OVER_EVENTS;
                 }
@@ -1477,7 +1504,7 @@ where
             break "the database failed";
         }
     };
-    let over = why == OVER_EVENTS || why == OVER_BYTES;
+    let over = why == OVER_EVENTS || why == OVER_BYTES || why == OVER_TREES;
     if over {
         // Dropping part of what a room sends would leave this server's
         // people with another conversation than everyone else: the
@@ -1575,10 +1602,13 @@ async fn pass_event(
                         link.went_idle();
                     }
                     drop(following);
-                    state
-                        .rooms
-                        .lock()
-                        .send(conn, &RoomEvent::Banned { room: room.clone() });
+                    state.rooms.lock().send(
+                        conn,
+                        &RoomEvent::Banned {
+                            room: room.clone(),
+                            state: channel.clone(),
+                        },
+                    );
                     continue;
                 }
                 // A public channel, for an account this server's staff
@@ -1904,10 +1934,13 @@ async fn pass_event(
                             });
                         }
                         following.drop_open(conn, room, hub);
-                        state
-                            .rooms
-                            .lock()
-                            .send(conn, &RoomEvent::Banned { room: room.clone() });
+                        state.rooms.lock().send(
+                            conn,
+                            &RoomEvent::Banned {
+                                room: room.clone(),
+                                state: None,
+                            },
+                        );
                     }
                 }
                 // The turn's audio that came before its start goes now,

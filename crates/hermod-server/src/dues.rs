@@ -105,7 +105,7 @@ pub(crate) async fn devices_changed(
             .await?
             .is_some_and(|account| account.local)
     {
-        federation.tell_hubs(&due);
+        federation.tell_hubs(&state.db, &due).await?;
     }
     in_rooms_of(state, user_id, address, due).await
 }
@@ -143,7 +143,9 @@ pub(crate) async fn send_closures(state: &AppState) -> anyhow::Result<()> {
         return Ok(());
     };
     for closure in state.db.take_unsent_closures().await? {
-        federation.tell_hubs(&Due::Closed { closure });
+        federation
+            .tell_hubs(&state.db, &Due::Closed { closure })
+            .await?;
     }
     Ok(())
 }

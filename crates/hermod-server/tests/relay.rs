@@ -4208,7 +4208,10 @@ async fn channels_keep_banned_accounts_out() {
     ));
     assert_eq!(
         recv_room(&mut ana.ws).await,
-        RoomEvent::Banned { room: room.clone() }
+        RoomEvent::Banned {
+            room: room.clone(),
+            state: None
+        }
     );
     assert!(matches!(
         recv_room(&mut kim.ws).await,
@@ -4222,10 +4225,10 @@ async fn channels_keep_banned_accounts_out() {
     assert!(server.db.watches(&room).await.unwrap().is_empty());
     let open = ana.open_request(&channel, None);
     send_room(&mut ana.ws, open).await;
-    assert_eq!(
+    assert!(matches!(
         recv_room(&mut ana.ws).await,
-        RoomEvent::Banned { room: room.clone() }
-    );
+        RoomEvent::Banned { room: r, state: Some(_) } if r == room
+    ));
     // Nor can she talk or commit there.
     send_room(
         &mut ana.ws,
@@ -4344,10 +4347,10 @@ async fn channels_keep_banned_accounts_out() {
     ));
     let open = ana.open_request(&channel, None);
     send_room(&mut ana.ws, open).await;
-    assert_eq!(
+    assert!(matches!(
         recv_room(&mut ana.ws).await,
-        RoomEvent::Banned { room: room.clone() }
-    );
+        RoomEvent::Banned { room: r, state: Some(_) } if r == room
+    ));
 
     // Unbanned, Ana is back in.
     send_room(
@@ -5450,14 +5453,17 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
     ));
     assert_eq!(
         recv_room(&mut ana.ws).await,
-        RoomEvent::Banned { room: room.clone() }
+        RoomEvent::Banned {
+            room: room.clone(),
+            state: None
+        }
     );
     let open = ana.open_request(&channel, None);
     send_room(&mut ana.ws, open).await;
-    assert_eq!(
+    assert!(matches!(
         recv_room(&mut ana.ws).await,
-        RoomEvent::Banned { room: room.clone() }
-    );
+        RoomEvent::Banned { room: r, state: Some(_) } if r == room
+    ));
     // Its admins nudge it, as any channel's.
     sam.open(&channel).await;
     send_room(

@@ -2599,6 +2599,15 @@ impl Db {
     // --- rooms ----------------------------------------------------------
 
     /// A room's auth key, epoch and latest sealed GroupInfo.
+    /// The epoch room `id`'s group is in, if it has one.
+    pub async fn room_epoch(&self, id: &str) -> anyhow::Result<Option<u64>> {
+        let epoch: Option<i64> = sqlx::query_scalar("SELECT epoch FROM rooms WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(epoch.map(|e| e as u64))
+    }
+
     pub async fn room(&self, id: &str) -> anyhow::Result<Option<(Vec<u8>, u64, Vec<u8>)>> {
         let row = sqlx::query("SELECT auth_key, epoch, group_info FROM rooms WHERE id = ?")
             .bind(id)

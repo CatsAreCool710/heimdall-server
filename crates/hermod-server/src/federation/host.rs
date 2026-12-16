@@ -30,7 +30,7 @@ use hermod_proto::federation::{
     DELIVERY_SECONDS, Deliveries, DeliveriesAnswer, Delivery, DeliveryItem, LinkFrame,
     MAX_DELIVERIES, WAKE_SECONDS, Wake,
 };
-use hermod_proto::{MAX_FRAME, RoomEvent, split_address};
+use hermod_proto::{MAX_FRAME, RoomEvent, RoomRequest, split_address};
 use http::{HeaderMap, Method, StatusCode};
 use parking_lot::Mutex;
 use tokio::sync::{Notify, watch};
@@ -220,13 +220,22 @@ struct Remote {
 
 /// Tells one device at the other end of a link that something failed.
 fn link_error(tx: &OutTx, conn: u64, message: String) {
-    let frame = LinkFrame::Events {
-        to: vec![conn],
-        event: RoomEvent::Error {
+    link_event(
+        tx,
+        conn,
+        RoomEvent::Error {
             room: None,
             request: None,
             message,
         },
+    );
+}
+
+/// Sends one event to one device at the other end of a link.
+fn link_event(tx: &OutTx, conn: u64, event: RoomEvent) {
+    let frame = LinkFrame::Events {
+        to: vec![conn],
+        event,
     };
     if let Ok(frame) = serde_json::to_string(&frame) {
         let _ = tx.send(Outbound::Text(frame));
@@ -948,9 +957,26 @@ async fn serve(
         // What tells this server that a device went, or that deliveries
         // arrived, is taken whatever the link's limits say, and counted
         // against the server all the same.
-        let over = !within(text.len());
         let Ok(frame) = serde_json::from_str::<LinkFrame>(text.as_str()) else {
             break "it sent what could not be read";
+        };
+        // A group's ratchet tree, for a device that joins it, counts
+        // apart: one near the largest is several megabytes.
+        let over = if matches!(
+            frame,
+            LinkFrame::Request {
+                request: RoomRequest::Tree { .. },
+                ..
+            }
+        ) {
+            let bytes = u32::try_from(text.len()).unwrap_or(u32::MAX);
+            federation
+                .limits
+                .link_tree_bytes
+                .check(&origin, bytes, new)
+                .is_err()
+        } else {
+            !within(text.len())
         };
         let error = |conn: u64, message: &str| link_error(&tx, conn, message.into());
         match frame {
@@ -1037,8 +1063,14 @@ async fn serve(
                 );
             }
             LinkFrame::Request { conn, request } => {
+                // A change to a group that is turned away is answered
+                // for its room, or its device waits on it.
+                let refuse = |message: &str| {
+                    let change = rooms::changed_room(&request).map(str::to_string);
+                    link_event(&tx, conn, rooms::turned_away(change, message.into()));
+                };
                 let Some(remote) = conns.get(&conn) else {
-                    error(conn, "Open the conversation again.");
+                    refuse("Open the conversation again.");
                     continue;
                 };
                 if over
@@ -1049,7 +1081,7 @@ async fn serve(
                         .is_err()
                 {
                     strike(&mut kept_at_it);
-                    error(conn, TOO_FAST);
+                    refuse(TOO_FAST);
                     continue;
                 }
                 federation.count(&origin, |t| t.requests_in += 1);

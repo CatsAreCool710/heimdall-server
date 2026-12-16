@@ -167,6 +167,13 @@ pub struct FederationLimits {
     /// Stored messages, voice messages and deletions it may deliver a
     /// minute.
     pub hub_deliveries_per_minute: u32,
+    /// Kilobytes a second of encrypted groups' ratchet trees one server
+    /// may send over a link, either way, after a burst of ten seconds'
+    /// worth: apart from `link_kilobytes_per_second` and
+    /// `hub_kilobytes_per_second`, so that a large group's tree, sent to
+    /// a device that joins it or from one, does not close the link for
+    /// everyone else on it.
+    pub tree_kilobytes_per_second: u32,
 }
 
 impl Default for FederationLimits {
@@ -186,6 +193,7 @@ impl Default for FederationLimits {
             hub_events_per_second: 500,
             hub_kilobytes_per_second: 1024,
             hub_deliveries_per_minute: 6000,
+            tree_kilobytes_per_second: 8192,
         }
     }
 }
@@ -220,6 +228,11 @@ impl FederationLimits {
         within("reports_per_hour", self.reports_per_hour, 100_000)?;
         within("queue_megabytes", self.queue_megabytes, 100_000)?;
         within("hub_events_per_second", self.hub_events_per_second, 100_000)?;
+        within(
+            "tree_kilobytes_per_second",
+            self.tree_kilobytes_per_second,
+            1_000_000,
+        )?;
         within(
             "hub_kilobytes_per_second",
             self.hub_kilobytes_per_second,
@@ -1390,6 +1403,10 @@ mode = "open"
 # hub_events_per_second = {fed_hub_events}
 # hub_kilobytes_per_second = {fed_hub_kilobytes}
 # hub_deliveries_per_minute = {fed_hub_deliveries}
+# Kilobytes a second of encrypted groups' ratchet trees over a link,
+# either way, after a burst of ten seconds' worth, apart from the
+# limits above: a large group's tree for one device that joins.
+# tree_kilobytes_per_second = {fed_tree_kilobytes}
 "#,
         port = hermod_proto::DEFAULT_PORT,
         restart = crate::RESTART_SECONDS,
@@ -1427,6 +1444,7 @@ mode = "open"
         fed_queue_total = FederationLimits::default().queue_total_megabytes,
         fed_hub_events = FederationLimits::default().hub_events_per_second,
         fed_hub_kilobytes = FederationLimits::default().hub_kilobytes_per_second,
+        fed_tree_kilobytes = FederationLimits::default().tree_kilobytes_per_second,
         fed_hub_deliveries = FederationLimits::default().hub_deliveries_per_minute,
     )
 }
@@ -1632,6 +1650,8 @@ domain = \"example.org\"
             "[federation.limits]\nhub_events_per_second = 0",
             "[federation.limits]\nhub_kilobytes_per_second = 100001",
             "[federation.limits]\nhub_deliveries_per_minute = 0",
+            "[federation.limits]\ntree_kilobytes_per_second = 0",
+            "[federation.limits]\ntree_kilobytes_per_second = 1000001",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }

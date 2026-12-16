@@ -1722,8 +1722,8 @@ the seconds. A server that keeps sending audio past the limit is logged
 at the `warn` level as "closed the voice link of a server that kept
 sending audio past its limits; it may open a link again after that
 long". A server that hosts conversations for your people and
-sends more than `hub_events_per_second` or `hub_kilobytes_per_second`
-allow is logged at the `warn` level too: "closed the link to a server
+sends more than `hub_events_per_second`, `hub_kilobytes_per_second` or
+`tree_kilobytes_per_second` allow is logged at the `warn` level too: "closed the link to a server
 that hosts conversations; trying again in a minute", with the domain
 and which limit it was. See
 [configuration](configuration.md#federationlimits). "a report was passed on to another server" and "another

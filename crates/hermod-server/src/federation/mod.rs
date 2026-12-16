@@ -335,6 +335,11 @@ struct Limits {
     hub_bytes: Limit<String>,
     /// Stored items it delivers, by domain.
     hub_deliveries: Limit<String>,
+    /// Bytes of ratchet trees one server sends over its link, by domain:
+    /// as a follower ([`hermod_proto::RoomRequest::Tree`]) and as a hub
+    /// ([`hermod_proto::RoomEvent::Tree`]).
+    link_tree_bytes: Limit<String>,
+    hub_tree_bytes: Limit<String>,
     /// Conversations started here by one account on another server, by
     /// its address: as many a day as this server's own accounts may.
     rooms_made: DefaultKeyedRateLimiter<String>,
@@ -382,6 +387,18 @@ impl Limits {
                 100,
             ),
             hub_deliveries: Limit::new(limits.hub_deliveries_per_minute, minute, 1, 100),
+            link_tree_bytes: Limit::new(
+                limits.tree_kilobytes_per_second.saturating_mul(1024),
+                second,
+                10,
+                percent,
+            ),
+            hub_tree_bytes: Limit::new(
+                limits.tree_kilobytes_per_second.saturating_mul(1024),
+                second,
+                10,
+                100,
+            ),
             rooms_made: {
                 let a_day = u32::try_from(crate::db::MAX_ROOMS_PER_DAY).unwrap_or(u32::MAX);
                 let a_day = NonZeroU32::new(a_day).unwrap_or(NonZeroU32::MIN);
@@ -483,9 +500,23 @@ pub fn endpoint(config: &Config) -> String {
 
 impl Federation {
     /// Sends `due`, about one of this server's accounts, to every hub
-    /// this server has a live link up to.
-    pub(crate) fn tell_hubs(&self, due: &hermod_proto::due::Due) {
-        self.follow.tell_hubs(due);
+    /// that hosts rooms this server's people opened: now, over a live
+    /// link, or once a link is up to it again, as it is kept until then.
+    /// Otherwise a device list signed while the hub could not be
+    /// reached would leave a delisted device in its groups.
+    pub(crate) async fn tell_hubs(
+        &self,
+        db: &crate::db::Db,
+        due: &hermod_proto::due::Due,
+    ) -> anyhow::Result<()> {
+        let told = self.follow.tell_hubs(due);
+        let json = serde_json::to_string(due)?;
+        for hub in db.hubs().await? {
+            if !told.contains(&hub) {
+                db.keep_hub_due(&hub, &json, crate::history::now()).await?;
+            }
+        }
+        Ok(())
     }
 
     /// The keys `domain` publishes in its discovery document: what its

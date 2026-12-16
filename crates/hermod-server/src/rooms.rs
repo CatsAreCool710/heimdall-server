@@ -667,6 +667,7 @@ impl Rooms {
                 conn,
                 &RoomEvent::Banned {
                     room: room.to_string(),
+                    state: None,
                 },
             );
         }
@@ -2012,16 +2013,40 @@ async fn let_through(state: &AppState, held: Held) {
         challenge,
         request,
     } = held;
+    let change = changed_room(&request).map(str::to_string);
     if let Err(e) = handle_inner(state, conn, who, &challenge, request).await {
         tracing::error!("room request: {e:#}");
-        state.rooms.lock().send(
-            conn,
-            &RoomEvent::Error {
-                room: None,
-                request: None,
-                message: "server error".into(),
-            },
-        );
+        state
+            .rooms
+            .lock()
+            .send(conn, &turned_away(change, "server error".into()));
+    }
+}
+
+/// The room whose group `request` changes, if it is a `Create` or a
+/// `Commit`: the device that sent it waits for `Accepted` or `Rejected`
+/// for that room, and sends nothing else for it until then.
+pub(crate) fn changed_room(request: &RoomRequest) -> Option<&str> {
+    match request {
+        RoomRequest::Create { room, .. } | RoomRequest::Commit { room, .. } => Some(room),
+        _ => None,
+    }
+}
+
+/// What a device hears when its request was not handled: for a change to
+/// a room's group ([`changed_room`]), `Rejected` for that room, so it
+/// stops waiting and tries again; otherwise an error.
+pub(crate) fn turned_away(change: Option<String>, message: String) -> RoomEvent {
+    match change {
+        Some(room) => RoomEvent::Rejected {
+            room,
+            reason: message,
+        },
+        None => RoomEvent::Error {
+            room: None,
+            request: None,
+            message,
+        },
     }
 }
 
@@ -3383,7 +3408,12 @@ async fn handle_inner(
                     if let Some(watch) = &watch {
                         db.unwatch(&room, watch).await?;
                     }
-                    send(RoomEvent::Banned { room });
+                    // With the channel's signed state: the device need
+                    // not take this server's word for the ban.
+                    send(RoomEvent::Banned {
+                        room,
+                        state: channel.clone(),
+                    });
                     return Ok(());
                 }
             }
@@ -4255,8 +4285,12 @@ async fn handle_inner(
                         );
                         rooms.committed(conn, &room, epoch, commit, accept);
                     }
-                    if !dues.is_empty() {
-                        crate::dues::carried(state, conn, &room, &dues).await?;
+                    // The commit is taken and its sender told so: a
+                    // failure here must not reach it as a refusal.
+                    if !dues.is_empty()
+                        && let Err(e) = crate::dues::carried(state, conn, &room, &dues).await
+                    {
+                        tracing::error!("counting dues carried out: {e:#}");
                     }
                 }
                 None => reject(
@@ -4823,29 +4857,37 @@ async fn handle_inner(
             owner,
         } => {
             let owner = owner.filter(|o| o.len() == OWNER_LEN);
+            // Each message is answered once, in the order they came:
+            // with itself, numbered, or with a refusal for its room.
+            let refuse = |room: String, message: &str| {
+                send(RoomEvent::Error {
+                    room: Some(room),
+                    request: Some("message".into()),
+                    message: message.into(),
+                })
+            };
             if !open(&room) {
-                return Ok(send(RoomEvent::Error {
-                    room: None,
-                    request: None,
-                    message: "Open the conversation first.".into(),
-                }));
+                return Ok(refuse(room, "Open the conversation first."));
             }
             if data.len() > MAX_MESSAGE || item.data.len() > MAX_HISTORY_ITEM {
-                return Ok(send(RoomEvent::Error {
-                    room: None,
-                    request: None,
-                    message: "That message is too long.".into(),
-                }));
+                return Ok(refuse(room, "That message is too long."));
             }
             if state.rooms.lock().listens_only(&room, conn) {
                 return Ok(send(RoomEvent::ListenOnly { room }));
             }
             if !state.throttle.message(user_id) {
-                return Ok(send(RoomEvent::Error {
-                    room: None,
-                    request: None,
-                    message: "You are sending messages too fast. Wait a minute.".into(),
-                }));
+                return Ok(refuse(
+                    room,
+                    "You are sending messages too fast. Wait a minute.",
+                ));
+            }
+            // Sealed in an epoch the group has left, as by a device that
+            // has not taken in the last change yet: whoever that change
+            // took out still holds that epoch's keys. The device seals
+            // it again once it has.
+            let epoch = db.room_epoch(&room).await?;
+            if epoch.is_some_and(|epoch| item.epoch < epoch) {
+                return Ok(refuse(room, hermod_proto::MESSAGE_EPOCH_LEFT));
             }
             let at = history::now();
             let retention = state
@@ -4856,7 +4898,7 @@ async fn handle_inner(
             // Kept only for a room that exists, and within the sender's
             // limit; otherwise live only, with no number.
             let keep = retention.keeps_text()
-                && db.room(&room).await?.is_some()
+                && epoch.is_some()
                 && state.throttle.store(user_id, item.data.len());
             let seq = if keep {
                 // The room lock is not held for a message, so the channel
@@ -4866,11 +4908,7 @@ async fn handle_inner(
                     .store_text(&room, owner.as_deref(), at, item.epoch, &item.data)
                     .await?
                 else {
-                    return Ok(send(RoomEvent::Error {
-                        room: None,
-                        request: None,
-                        message: "The channel moved. Open it again.".into(),
-                    }));
+                    return Ok(refuse(room, "The channel moved. Open it again."));
                 };
                 db.prune_room(&room, retention, at).await?;
                 seq

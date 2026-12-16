@@ -728,6 +728,18 @@ the rate of one voice.
   server may deliver a minute. Past that, the rest is not taken: that
   server keeps it for up to 24 hours and sends it again after a wait.
 
+- `tree_kilobytes_per_second` (`8192` to start with, from 1 to
+  1,000,000): the kilobytes of encrypted groups' ratchet trees one
+  server may send a second over its link, either way, after a burst of
+  ten seconds' worth. A device that joins a conversation's group gets
+  the group's tree, and sends the tree of the group with it in: near
+  the largest, that is several megabytes. Trees count here only, not
+  toward `link_kilobytes_per_second`, `hub_kilobytes_per_second` or
+  `hub_events_per_second`, so that a few joins at once do not close the
+  link for everyone else on it. Past this limit, as past those, a
+  server that hosts conversations has its link closed and opened again
+  after a minute, and a request from another server is refused.
+
 ## Environment variables
 
 - `HERMOD_CONFIG`: the config file, as `--config`.
