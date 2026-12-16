@@ -16,6 +16,10 @@ For the lint checks, install [gitleaks](https://github.com/gitleaks/gitleaks),
 [actionlint](https://github.com/rhysd/actionlint) if you can; the hooks and
 `scripts/check.sh` use them when they are there.
 
+To make rebuilds faster (a compiler cache, a faster linker), see "Faster
+rebuilds" in hermod-client's `docs/install.md`; the settings go in Cargo's
+own config, not in this repository.
+
 ## A local test server
 
 `scripts/dev.sh` keeps a test server in `dev/`, which git ignores: its
