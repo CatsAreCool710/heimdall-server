@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- End a voice turn when a join advances the group. Remove the queue that kept a join waiting for the speaker to release.
+
 - Require a signed existing membership claim and room access before stopping retirement. Check the deadline under the database lock whichever arrives first.
 
 - Deliver the first commit after device confirmation even when it arrives before the next background check.

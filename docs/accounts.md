@@ -35,6 +35,12 @@ one expires. The server rechecks its place and permission to
 speak. A missed deadline cuts off audio and discards the unfinished
 recording. The device needs a fresh press to speak again.
 
+A join or other group change during speech ends the turn. The
+server stops relaying the old audio before advancing the epoch
+and drops the unfinished recording. Both the speaker and listeners
+get the end of the turn before the change. After checking the new
+group the speaker can press again.
+
 ## Leaving a channel
 
 Only an Owner's current group device can see eligible handover

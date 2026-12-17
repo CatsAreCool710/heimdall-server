@@ -516,15 +516,7 @@ pub async fn serve_until(
         loop {
             tick.tick().await;
             let max_talk = sweeper_state.max_talk();
-            let released = {
-                let mut rooms = sweeper_rooms.lock();
-                rooms.expire_talks(max_talk);
-                rooms.released(max_talk)
-            };
-            for held in released {
-                let state = sweeper_state.clone();
-                tokio::spawn(async move { rooms::release(&state, held).await });
-            }
+            sweeper_rooms.lock().expire_talks(max_talk);
             let echo = max_talk.min(Duration::from_secs(hub::ECHO_SECONDS));
             let playbacks = sweeper_hub.lock().expire(echo);
             playbacks.into_iter().for_each(spawn_echo);

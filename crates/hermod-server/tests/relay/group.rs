@@ -7,14 +7,14 @@ use hermod_e2ee::{
 };
 use hermod_proto::{
     Reach,
-    binding::{Group, Id, Proof},
+    binding::{Channel, Group, Id, Proof},
     federation::ServerKey,
-    keylog::Discovery,
+    keylog::{Discovery, VerifiedProposer},
     keys::DeviceEntry,
     moderation::{Admin, ChannelState, Level, NextRoster},
     objects::{Assembly, Manifest, Object},
     proposed::{Outcome, Position, Reason, Status},
-    wire::{Event, Request},
+    wire::{Event, Mutation, Request},
 };
 use hermod_server::history::now;
 
@@ -111,14 +111,17 @@ impl Peer {
             .then_some(self.proof.binding.challenge.session);
         exchange(&mut self.person.ws, session, action).await
     }
-    async fn submit(&mut self, draft: &Draft) -> Event {
+    async fn upload(&mut self, draft: &Draft) -> Mutation {
         for part in draft.parts() {
             assert!(matches!(
                 self.ask(Request::Upload { part }).await,
                 Event::Received { .. }
             ));
         }
-        let mutation = draft.authorize(&self.device, &self.proof).unwrap();
+        draft.authorize(&self.device, &self.proof).unwrap()
+    }
+    async fn submit(&mut self, draft: &Draft) -> Event {
+        let mutation = self.upload(draft).await;
         self.ask(Request::Submit { mutation }).await
     }
     async fn commit(&mut self, draft: &Draft) -> anyhow::Result<Box<Status>> {
@@ -179,17 +182,28 @@ async fn den(server: &Server, owner: &AccountSecret) -> anyhow::Result<RoomKey> 
     Ok(key)
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn room_groups_are_kept_in_order() -> anyhow::Result<()> {
-    let server = start().await;
-    let owner = identity(&server, "Kim").await?;
-    let key = den(&server, &owner).await?;
+struct Prepared {
+    kim: Peer,
+    sam: Peer,
+    // Keep the competing connection open until the end of the test.
+    _ana: Peer,
+    key: RoomKey,
+    channel: Channel,
+    verified: VerifiedProposer,
+    first: Draft,
+    at: Position,
+    join: Draft,
+}
+
+async fn prepare(server: &Server) -> anyhow::Result<Prepared> {
+    let owner = identity(server, "Kim").await?;
+    let key = den(server, &owner).await?;
     let scope = Device::open(None).await?.fresh_group(&key, 1)?;
-    let mut kim = Peer::connect(&server, "Kim", owner, &scope, &key).await?;
-    let sam = identity(&server, "Sam").await?;
-    let mut sam = Peer::connect(&server, "Sam", sam, &scope, &key).await?;
-    let ana = identity(&server, "Ana").await?;
-    let mut ana = Peer::connect(&server, "Ana", ana, &scope, &key).await?;
+    let mut kim = Peer::connect(server, "Kim", owner, &scope, &key).await?;
+    let sam = identity(server, "Sam").await?;
+    let mut sam = Peer::connect(server, "Sam", sam, &scope, &key).await?;
+    let ana = identity(server, "Ana").await?;
+    let mut ana = Peer::connect(server, "Ana", ana, &scope, &key).await?;
     let lookup = Discovery::begin(HOST, None, None, now()).unwrap();
     let Event::Proposer { proof } = kim
         .ask(Request::Proposer {
@@ -251,7 +265,7 @@ async fn room_groups_are_kept_in_order() -> anyhow::Result<()> {
         .await;
     assert!(matches!(saved,Event::Status {status:s} if s==status));
 
-    // Prepare two real changes at the same position.
+    // Confirm Kim before Sam prepares a join at the same position.
     let Event::State { state: own } = kim.ask(read()).await else {
         panic!("missing state")
     };
@@ -263,7 +277,6 @@ async fn room_groups_are_kept_in_order() -> anyhow::Result<()> {
     };
     kim.device
         .synchronize(&base, &kim.origin.origin(HOST), &own, |_, _| false)?;
-    let late = kim.device.renew_group(&key, &base, &occupied[0])?;
     let Event::State { state } = sam.ask(read()).await else {
         panic!("missing join state")
     };
@@ -302,6 +315,42 @@ async fn room_groups_are_kept_in_order() -> anyhow::Result<()> {
             state: &state,
         },
     )?;
+    Ok(Prepared {
+        kim,
+        sam,
+        _ana: ana,
+        key,
+        channel,
+        verified,
+        first,
+        at: status.current,
+        join,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn room_groups_are_kept_in_order() -> anyhow::Result<()> {
+    let server = start().await;
+    let Prepared {
+        mut kim,
+        mut sam,
+        _ana,
+        key,
+        channel,
+        verified,
+        first,
+        at,
+        join,
+    } = prepare(&server).await?;
+    let previous = first.head().open(&first.actor().device_key).unwrap();
+    let base = Base {
+        channel: &channel,
+        at: &at,
+        installed: verified.active(),
+        occupied: std::slice::from_ref(first.actor()),
+        previous: Some((first.head(), &previous)),
+    };
+    let late = kim.device.renew_group(&key, &base, first.actor())?;
     let accepted = sam.commit(&join).await?;
     assert_eq!(accepted.current.epoch, 2);
     let notification = wait_room(&mut kim.person.ws, |event| {
@@ -391,4 +440,117 @@ async fn room_groups_are_kept_in_order() -> anyhow::Result<()> {
     let updated = kim.fetch(snapshot, &sealed_info).await?;
     assert_eq!(updated, join.object(Object::SealedInfo).unwrap());
     Ok(())
+}
+
+/// Ignore duplicate state announcements but never skip a commit or receipt.
+async fn next_change(ws: &mut Ws) -> RoomEvent {
+    wait_room(ws, |e| {
+        !matches!(e, RoomEvent::Group { answer }
+        if matches!(answer.as_ref(), Event::State { .. }))
+    })
+    .await
+}
+
+async fn talk_and_join(limit_first: bool) -> anyhow::Result<()> {
+    let limit = Duration::from_secs(1);
+    let server = if limit_first {
+        start_with(Config {
+            domain: HOST.into(),
+            max_talk: limit,
+            ..Config::default()
+        })
+        .await
+    } else {
+        start().await
+    };
+    let mut p = prepare(&server).await?;
+    let mutation = p.sam.upload(&p.join).await;
+    let kim = &mut p.kim.person;
+    let sam = &mut p.sam.person;
+    let started = std::time::Instant::now();
+    kim.ask_to_talk(&p.key, b"", hermod_proto::moderation::VoiceQuality::High)
+        .await;
+    let RoomEvent::TalkGranted { stream, .. } = next_change(&mut kim.ws).await else {
+        panic!("no floor for confirmed member")
+    };
+    assert!(
+        matches!(next_change(&mut sam.ws).await, RoomEvent::TalkStarted{stream: s, ..} if s==stream)
+    );
+    send_frames(&mut kim.ws, 1, 7).await;
+    assert_eq!(recv_audio(&mut sam.ws).await.stream, stream);
+    let change = RoomRequest::Group {
+        session: Some(p.sam.proof.binding.challenge.session),
+        action: Box::new(Request::Submit { mutation }),
+    };
+    let reason = if limit_first {
+        "talk time limit reached"
+    } else {
+        send_room_as_is(&mut sam.ws, change.clone()).await;
+        "Sending is paused until the room's devices finish updating its keys."
+    };
+    let ended = RoomEvent::TalkEnded {
+        room: p.key.id(),
+        stream,
+        reason: Some(reason.into()),
+    };
+    assert_eq!(next_change(&mut kim.ws).await, ended);
+    assert_eq!(next_change(&mut sam.ws).await, ended);
+    if limit_first {
+        // A completed turn can be archived in the epoch it used. Both
+        // subscriptions see the same record before Sam changes the keys.
+        let saved = next_change(&mut kim.ws).await;
+        assert_eq!(saved, next_change(&mut sam.ws).await);
+        assert!(matches!(saved, RoomEvent::TurnStored { room, turn }
+            if room == p.key.id() && turn.epoch == 1 && turn.millis >= 1000));
+        send_room_as_is(&mut sam.ws, change).await;
+    }
+    let answer = next_change(&mut sam.ws).await;
+    let RoomEvent::Group { answer } = answer else {
+        panic!("expected join receipt, got {answer:?}")
+    };
+    let Event::Status { status } = *answer else {
+        panic!("no join receipt")
+    };
+    assert_eq!(status.outcome, Outcome::Accepted);
+    assert!(status.answers(p.join.attempt(), p.join.submission()));
+    assert_eq!(status.current.epoch, 2);
+    if limit_first {
+        assert!(started.elapsed() < limit + Duration::from_secs(1));
+    }
+    assert!(
+        matches!(next_change(&mut kim.ws).await,RoomEvent::Group{answer}
+        if matches!(answer.as_ref(), Event::Commit{head, ..} if head == p.join.head()))
+    );
+    // No release from Kim. Later packets on the old turn must not get through.
+    send_frames(&mut kim.ws, 1, 9).await;
+    for peer in [&mut p.kim, &mut p.sam] {
+        assert!(
+            matches!(peer.ask(Request::Snapshot{position: status.current.clone()}).await,
+            Event::Snapshot{position, ..} if position == status.current)
+        );
+    }
+    assert!(p.sam.person.ws.audio.is_empty());
+    send_room(
+        &mut p.sam.person.ws,
+        RoomRequest::Missed {
+            room: p.key.id(),
+            after: 0,
+        },
+    )
+    .await;
+    assert!(
+        matches!(next_change(&mut p.sam.person.ws).await, RoomEvent::Missed { turns, .. }
+        if turns.len() == usize::from(limit_first))
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_revokes_the_floor_before_delivering_the_epoch() -> anyhow::Result<()> {
+    talk_and_join(false).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_after_the_time_limit_needs_no_release() -> anyhow::Result<()> {
+    talk_and_join(true).await
 }
