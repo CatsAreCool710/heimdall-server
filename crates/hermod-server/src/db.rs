@@ -570,6 +570,7 @@ pub enum AuthError {
 #[derive(Clone)]
 pub struct Db {
     pool: SqlitePool,
+    pub(crate) commits: crate::throttle::CommitLimit,
     permits: groups::permits::Permits,
 }
 impl Db {
@@ -577,6 +578,7 @@ impl Db {
         Self {
             pool,
             permits: Default::default(),
+            commits: Default::default(),
         }
     }
 }

@@ -306,6 +306,14 @@ impl Db {
         if let Some(answer) = outcome(&mut tx, session, a, digest).await? {
             return Ok(Some(answer));
         }
+        // Creation has its own daily quota. A retry of an accepted
+        // change returned above, even if the next change must wait.
+        if a.operation != Operation::Create && !self.commits.take(user) {
+            return Ok(Some(Event::Refused {
+                request: digest,
+                reason: Reason::Unavailable,
+            }));
+        }
         if !super::rotation::current(&mut tx, key).await? {
             return Ok(None);
         }

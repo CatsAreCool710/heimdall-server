@@ -14,8 +14,7 @@ use parking_lot::Mutex;
 
 use crate::db::AuthError;
 
-/// Commits one account may make per minute. A device makes one when it
-/// joins a room or tidies it, so even a busy account makes a few.
+/// New group changes per account. Checking an existing receipt is free.
 pub(crate) const COMMITS_PER_MINUTE: u32 = 30;
 
 /// Notes one account may leave for any one other account per minute, after
@@ -158,10 +157,31 @@ fn nz(n: u32) -> NonZeroU32 {
     NonZeroU32::new(n).expect("limits are not zero")
 }
 
+/// Shared by every writer on this database, including room restarts.
+/// Charge only after verifying the request and checking for a receipt.
+#[derive(Clone)]
+pub(crate) struct CommitLimit(std::sync::Arc<DefaultKeyedRateLimiter<i64>>);
+
+impl Default for CommitLimit {
+    fn default() -> Self {
+        Self(std::sync::Arc::new(RateLimiter::keyed(Quota::per_minute(
+            nz(COMMITS_PER_MINUTE),
+        ))))
+    }
+}
+
+impl CommitLimit {
+    pub(crate) fn take(&self, user: i64) -> bool {
+        self.0.check_key(&user).is_ok()
+    }
+    pub(crate) fn tidy(&self) {
+        self.0.retain_recent();
+    }
+}
+
 pub(crate) struct Throttle {
     requests: DefaultKeyedRateLimiter<i64>,
     frames: DefaultKeyedRateLimiter<i64>,
-    commits: DefaultKeyedRateLimiter<i64>,
     delivery_pairs: DefaultKeyedRateLimiter<(i64, String)>,
     deliveries: DefaultKeyedRateLimiter<i64>,
     watches: DefaultKeyedRateLimiter<i64>,
@@ -212,7 +232,6 @@ impl Throttle {
             frames: RateLimiter::keyed(
                 Quota::per_second(nz(FRAMES_PER_SECOND)).allow_burst(nz(FRAME_BURST)),
             ),
-            commits: RateLimiter::keyed(Quota::per_minute(nz(COMMITS_PER_MINUTE))),
             delivery_pairs: RateLimiter::keyed(
                 Quota::per_minute(nz(DELIVERIES_PER_PAIR_PER_MINUTE))
                     .allow_burst(nz(DELIVERY_PAIR_BURST)),
@@ -272,11 +291,6 @@ impl Throttle {
     /// Whether account `user_id` may send another audio frame now.
     pub(crate) fn frame(&self, user_id: i64) -> bool {
         self.frames.check_key(&user_id).is_ok()
-    }
-
-    /// Whether account `user_id` may make another commit now.
-    pub(crate) fn commit(&self, user_id: i64) -> bool {
-        self.commits.check_key(&user_id).is_ok()
     }
 
     /// Whether account `from` may leave another note for `to` now.
@@ -446,7 +460,6 @@ impl Throttle {
     pub(crate) fn tidy(&self) {
         self.requests.retain_recent();
         self.frames.retain_recent();
-        self.commits.retain_recent();
         self.delivery_pairs.retain_recent();
         self.deliveries.retain_recent();
         self.watches.retain_recent();
@@ -591,12 +604,14 @@ mod tests {
 
     #[test]
     fn commits_are_limited_per_account() {
-        let t = Throttle::default();
+        let t = CommitLimit::default();
+        let other_login = t.clone();
         for _ in 0..COMMITS_PER_MINUTE {
-            assert!(t.commit(1));
+            assert!(t.take(1));
         }
-        assert!(!t.commit(1));
-        assert!(t.commit(2));
+        assert!(!t.take(1));
+        assert!(!other_login.take(1));
+        assert!(t.take(2));
     }
 
     #[test]

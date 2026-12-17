@@ -197,6 +197,80 @@ async fn start_public() -> anyhow::Result<Started> {
     public_room("bo", true).await
 }
 
+async fn renewal(server: &AppState, kim: &mut Member, room: &RoomKey) -> anyhow::Result<Draft> {
+    let db = &server.db;
+    let keys = crate::federation::keys::published(db, crate::history::now()).await?;
+    let state = kim.state(server).await?;
+    let live = live::Live::load(&mut *db.pool.acquire().await?, &room.id())
+        .await?
+        .unwrap();
+    let base = Base {
+        at: &live.at,
+        occupied: &live.places,
+        installed: Some(&live.key),
+        previous: Some((&live.signed, &live.head)),
+        channel: &live.head.channel,
+    };
+    kim.device
+        .synchronize(&base, &keys[0].origin(HOST), &state, |_, _| false)?;
+    kim.device.renew_group(room, &base, &live.places[0])
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_commit_budget_still_returns_the_saved_result() -> anyhow::Result<()> {
+    use crate::throttle::COMMITS_PER_MINUTE;
+    use hermod_proto::proposed::Reason;
+    let Started {
+        server,
+        room,
+        mut kim,
+        bo,
+        key,
+        ..
+    } = start_public().await?;
+    let db = &server.db;
+    let draft = renewal(&server, &mut kim, &room).await?;
+    let first = draft.authorize(&kim.device, &kim.proof).unwrap();
+    let at = kim.commit(db, &room, &key, &draft).await?;
+    let later = renewal(&server, &mut kim, &room).await?;
+    for part in later.parts() {
+        assert!(matches!(
+            db.stage_part(kim.user, &kim.session, part).await?,
+            Some(Event::Received { .. })
+        ));
+    }
+    let next = later.authorize(&kim.device, &kim.proof).unwrap();
+    let another = db.clone();
+    // Drain the remaining burst directly through the shared governor.
+    // The exact quota is checked independently of MLS execution time.
+    let left = (0..=COMMITS_PER_MINUTE)
+        .take_while(|_| another.commits.take(kim.user))
+        .count();
+    assert!(u32::try_from(left)? <= COMMITS_PER_MINUTE);
+    assert!(another.commits.take(bo.user));
+    let auth = room.auth_key();
+    let submit = |change| db.group_submit(kim.user, &kim.session, change, &auth, &key);
+    assert!(
+        matches!(submit(&next).await?, Some(Event::Refused { request, reason:Reason::Unavailable }) if request == next.digest())
+    );
+    let prior = submit(&first).await?;
+    assert!(
+        matches!(&prior, Some(Event::Status{status}) if status.current == at && status.outcome == Outcome::Accepted)
+    );
+    assert!(
+        db.group_status(kim.user, &kim.session, draft.attempt(), draft.submission())
+            .await?
+            == prior
+    );
+    assert!(
+        db.group_status(kim.user, &kim.session, later.attempt(), later.submission())
+            .await?
+            .is_none()
+    );
+    assert_eq!(db.room(&room.id()).await?.unwrap().1, at.epoch);
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn idle_proofs_wake_only_on_change_and_late_answers_never_restart_a_turn()
 -> anyhow::Result<()> {

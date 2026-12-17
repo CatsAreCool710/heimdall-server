@@ -4331,7 +4331,7 @@ async fn handle_inner(
             // Each commit goes to everyone in the room and is kept for a
             // while: one account may not make them faster than devices
             // joining and tidying ever need to.
-            if !state.throttle.commit(user_id) {
+            if !db.commits.take(user_id) {
                 reject(state, conn, room, "Too many member changes. Wait a minute.");
                 return Ok(());
             }

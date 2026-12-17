@@ -199,7 +199,7 @@ pub(crate) async fn control(
             };
             let room = &session.binding().challenge.room;
             let _writing = state.room_locks.lock(room).await;
-            if !state.rooms.lock().is_open(conn, room) || !state.throttle.commit(user) {
+            if !state.rooms.lock().is_open(conn, room) || !state.db.commits.take(user) {
                 return Ok(Some(Event::Refused {
                     request: report.digest(),
                     reason: hermod_proto::proposed::Reason::Unavailable,

@@ -394,6 +394,9 @@ impl AppState {
             tx.commit().await?;
             return Ok(event.or_else(|| refuse(Reason::Stale)));
         }
+        if !self.db.commits.take(user) {
+            return Ok(refuse(Reason::Unavailable));
+        }
         let Some(live) = Live::load(&mut tx, old).await? else {
             return Ok(refuse(Reason::Stale));
         };

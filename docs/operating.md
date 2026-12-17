@@ -1693,7 +1693,10 @@ restarts. The ones that depend on the server's size are in
   in bursts of up to 300.
 - **Stored history**: 64 MiB an hour per account, in bursts of up to
   16 MiB. Past that, nothing more is stored.
-- **Group changes**: 30 a minute per account; each room keeps its last 64.
+- **Group changes** cost one of 30 requests a minute per account
+  across all logins. This includes a restart, a repair and reporting
+  a refused admission. A retry that recovers a saved result costs
+  no extra change. New rooms have their own daily limit.
 - **Reports**: 10 an hour per account.
 - **Channels**: besides `[channels] private_per_account` for invite-only ones, at most 100
   channels created in all per account, staff aside.

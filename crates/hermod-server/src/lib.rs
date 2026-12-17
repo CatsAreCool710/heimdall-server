@@ -554,6 +554,7 @@ pub async fn serve_until(
             tick.tick().await;
             sweeper_limits.tidy();
             sweeper_throttle.tidy();
+            sweeper_db.commits.tidy();
             sweeper_logins.tidy_logins();
             if let Some(push) = &sweeper_push {
                 push.tidy();
