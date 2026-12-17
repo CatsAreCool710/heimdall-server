@@ -3259,6 +3259,7 @@ impl Db {
             .await?;
         for sql in [
             "DELETE FROM deletion_results WHERE expires<=unixepoch()",
+            "DELETE FROM identity_staging WHERE expires<=unixepoch()",
             "DELETE FROM owner_end_receipts WHERE expires<=unixepoch()",
             "DELETE FROM deletion_plans WHERE touched<=unixepoch()-30*86400",
             // A moved room's are kept as long as it is: members who were
@@ -3586,6 +3587,7 @@ mod tests {
             (37, "a3aef1699aa65bf3"),
             (38, "d138130ec14e40d1"),
             (39, "900dc5ba4123e7a6"),
+            (40, "ffb187fd60018f07"),
         ];
         let found = MIGRATOR
             .iter()

@@ -1395,19 +1395,45 @@ async fn handle_inner(
     }
     match msg {
         ClientMessage::AccountControl { action } => match *action {
-            hermod_proto::wire::AccountRequest::ReviewIdentity { operation, mode } => {
+            hermod_proto::wire::AccountRequest::ReviewIdentity {
+                operation,
+                mode,
+                cursor,
+            } => {
                 match db
                     .identity_review(session, &state.config.domain, mode, operation)
                     .await
+                    .ok()
+                    .and_then(|review| review.page(cursor))
                 {
-                    Ok(review) => send(ServerMessage::AccountControl {
+                    Some(page) => send(ServerMessage::AccountControl {
                         answer: Box::new(hermod_proto::wire::AccountResult::IdentityReview {
-                            review: Box::new(review),
+                            page: Box::new(page),
                         }),
                     }),
-                    Err(_) => send(error(
+                    None => send(error(
                         "Log in again and review your channels before changing keys.",
                     )),
+                }
+            }
+            hermod_proto::wire::AccountRequest::StageIdentity {
+                proof,
+                continuation,
+            } => {
+                match Box::pin(db.stage_identity(
+                    session,
+                    &state.config.domain,
+                    &proof,
+                    &continuation,
+                ))
+                .await
+                {
+                    Ok(approval) => send(ServerMessage::AccountControl {
+                        answer: Box::new(hermod_proto::wire::AccountResult::IdentityStaged {
+                            approval,
+                        }),
+                    }),
+                    Err(_) => send(error("Review your channels before changing keys.")),
                 }
             }
             hermod_proto::wire::AccountRequest::ReplaceIdentity { change } => {

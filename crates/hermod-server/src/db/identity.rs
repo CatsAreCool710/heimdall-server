@@ -179,7 +179,7 @@ impl Db {
         .await?;
         let device = session.key_device.context(CHANGED)?;
         ensure!(change.confirms(&current, device), CHANGED);
-        let checked = renewal::check(&mut tx, &current, change).await?;
+        let checked = renewal::check(&mut tx, &current, change, device, at).await?;
         let old = &current.account;
         let lifetime = old.incarnation.0.as_slice();
         let spent: bool = sqlx::query_scalar(

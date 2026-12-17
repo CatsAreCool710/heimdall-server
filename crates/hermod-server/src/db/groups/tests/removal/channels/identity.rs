@@ -92,26 +92,70 @@ async fn identity_continuation_requires_the_current_owner_and_unchanged_bans() -
     } = channel_room("bo", true, true).await?;
     let db = &server.db;
     let new = AccountSecret::generate();
-    let (session, review, change) = prepare(&server, "kim", Some(&kim.secret), &new).await?;
+    let (session, review, change, approvals) =
+        prepare(&server, "kim", Some(&kim.secret), &new).await?;
     assert_eq!(review.holdings.len(), 1);
-    let mut bad = change.clone();
-    bad.holdings[0].next.rules.as_mut().unwrap().signature[0] ^= 1;
+    let good = &approvals[0];
+    let mut bad = good.clone();
+    bad.next.rules.as_mut().unwrap().signature[0] ^= 1;
     assert!(
-        Box::pin(server.key_log.change_identity(&session, &bad))
+        Box::pin(db.stage_identity(&session, HOST, &change.proof, &bad))
             .await
             .is_err()
     );
-    bad.holdings.clear();
     assert!(
-        Box::pin(server.key_log.change_identity(&session, &bad))
+        Box::pin(server.key_log.change_identity(&session, &change))
             .await
             .is_err()
     );
+    let upload = || Box::pin(db.stage_identity(&session, HOST, &change.proof, good));
+    let receipt = upload().await?;
+    assert_eq!(receipt, good.approval.digest());
+    assert_eq!(upload().await?, receipt);
+    assert!(
+        Box::pin(db.stage_identity(&session, HOST, &change.proof, &bad))
+            .await
+            .is_err()
+    );
+    let stored: Vec<u8> = sqlx::query_scalar("SELECT continuation FROM identity_staging")
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(stored, serde_json::to_vec(good)?);
+    // A damaged upload cannot become authority even after staging.
+    sqlx::query("UPDATE identity_staging SET continuation=?")
+        .bind(serde_json::to_vec(&bad)?)
+        .execute(&db.pool)
+        .await?;
+    assert!(
+        Box::pin(server.key_log.change_identity(&session, &change))
+            .await
+            .is_err()
+    );
+    assert!(upload().await.is_err());
+    sqlx::query("UPDATE identity_staging SET continuation=?,expires=0")
+        .bind(stored)
+        .execute(&db.pool)
+        .await?;
+    assert!(
+        Box::pin(server.key_log.change_identity(&session, &change))
+            .await
+            .is_err()
+    );
+    db.sweep().await?;
+    let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM identity_staging")
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(remaining, 0);
+    assert_eq!(upload().await?, receipt);
     assert_eq!(
         db.identity(kim.user).await?,
         Some(kim.secret.identity_info())
     );
     let new = Box::pin(replace(&server, "kim", Some(&kim.secret))).await?;
+    let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM identity_staging")
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(remaining, 0);
     db.reconcile_authority(HOST).await?;
     let state = db.channel_by_room(&room.id()).await?.unwrap().1.unwrap();
     assert_eq!(
@@ -142,7 +186,7 @@ async fn identity_loss_without_a_successor_ends_the_last_holding_only_on_confirm
         } = channel_room("bo", true, private).await?;
         let db = &server.db;
         let next = AccountSecret::generate();
-        let (session, review, request) = prepare(&server, "kim", None, &next).await?;
+        let (session, review, request, _) = prepare(&server, "kim", None, &next).await?;
         assert_eq!(
             review.holdings[0].outcome,
             hermod_proto::identity::Outcome::Delete

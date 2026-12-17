@@ -15,6 +15,13 @@ can release a pending removal.
 
 ## Changing account keys
 
+The home supplies the review in pages. An Owner's device submits
+one signed continuation per channel. An approval expires after
+ten minutes. Changing the rules during review invalidates the
+confirmation. Nothing changes until the home verifies and applies
+the whole set together. If the answer is lost, check the signed
+receipt before trying again.
+
 Try linking or recovery first. A linked change requires both signatures
 and a continuation of each owned channel with the same staff and rules.
 Without the old secret, sign in again with the password and confirm the

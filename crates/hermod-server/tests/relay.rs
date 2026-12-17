@@ -723,10 +723,18 @@ async fn replace_keys(
     let control = |action| ClientMessage::AccountControl {
         action: Box::new(action),
     };
-    send(ws, control(Ask::ReviewIdentity { operation, mode })).await;
+    send(
+        ws,
+        control(Ask::ReviewIdentity {
+            operation,
+            mode,
+            cursor: None,
+        }),
+    )
+    .await;
     let review = wait_for(ws, |m| match m {
         ServerMessage::AccountControl { answer } => match *answer {
-            Reply::IdentityReview { review } => Some(review),
+            Reply::IdentityReview { page } => hermod_proto::identity::Review::assemble([*page]),
             _ => None,
         },
         _ => None,
@@ -747,7 +755,6 @@ async fn replace_keys(
         certificate,
         first,
         identity: new.identity_info(),
-        holdings: vec![],
     };
     let submit = |change| {
         control(Ask::ReplaceIdentity {

@@ -2083,7 +2083,8 @@ pub(super) mod tests {
                 );
             }
             let new = AccountSecret::generate();
-            let (session, review, change) = prepare(&server, "kim", None, &new).await?;
+            let (session, review, change, approvals) = prepare(&server, "kim", None, &new).await?;
+            assert!(approvals.is_empty());
             if suspended {
                 assert_eq!(review.holdings[0].outcome, Outcome::Delete);
             } else {

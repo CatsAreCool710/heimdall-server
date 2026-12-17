@@ -13,7 +13,7 @@ pub(in crate::db) async fn prepare<'a>(
     name: &'a str,
     previous: Option<&AccountSecret>,
     next: &AccountSecret,
-) -> anyhow::Result<(Session<'a>, Review, Replace)> {
+) -> anyhow::Result<(Session<'a>, Review, Replace, Vec<Continuation>)> {
     let db = &state.db;
     let user = db.find_user(name).await?.unwrap();
     assert!(db.register_device(DEVICE, user.id, None, true).await?);
@@ -86,8 +86,8 @@ pub(in crate::db) async fn prepare<'a>(
             identity: next.identity_info(),
             first,
             certificate,
-            holdings,
         },
+        holdings,
     ))
 }
 
@@ -97,7 +97,17 @@ pub(in crate::db) async fn replace(
     previous: Option<&AccountSecret>,
 ) -> anyhow::Result<AccountSecret> {
     let next = AccountSecret::generate();
-    let (session, review, request) = prepare(state, name, previous, &next).await?;
+    let (session, review, request, holdings) = prepare(state, name, previous, &next).await?;
+    for continuation in &holdings {
+        let approval = Box::pin(state.db.stage_identity(
+            &session,
+            HOST,
+            &request.proof,
+            continuation,
+        ))
+        .await?;
+        assert_eq!(approval, continuation.approval.digest());
+    }
     let db = &state.db;
     let old = &review.account;
     let result = Box::pin(state.key_log.change_identity(&session, &request)).await?;
@@ -161,7 +171,7 @@ async fn identity_change_preserves_standing_and_rejects_old_keys_even_after_reop
         );
     }
     let next = AccountSecret::generate();
-    let (session, review, request) = prepare(&state, "sam", None, &next).await?;
+    let (session, review, request, _) = prepare(&state, "sam", None, &next).await?;
     let consent = request.proof.consent.digest();
     let stale = Session {
         fresh: None,
@@ -216,7 +226,7 @@ async fn identity_change_preserves_standing_and_rejects_old_keys_even_after_reop
             .await?,
         event
     );
-    let (session, _, rollback) = prepare(&state, "sam", Some(&next), &old).await?;
+    let (session, _, rollback, _) = prepare(&state, "sam", Some(&next), &old).await?;
     assert!(
         state
             .key_log
