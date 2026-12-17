@@ -485,17 +485,21 @@ struct Prepared {
     join: Draft,
 }
 
-async fn prepare(server: &Server) -> anyhow::Result<Prepared> {
+struct FirstChange {
+    kim: Peer,
+    key: RoomKey,
+    channel: Channel,
+    verified: VerifiedProposer,
+    at: Position,
+    first: Draft,
+}
+
+async fn first_change(server: &Server) -> anyhow::Result<FirstChange> {
     let owner = identity(server, "Kim").await?;
     let key = den(server, &owner).await?;
     let scope = Device::open(None).await?.fresh_group(&key, 1)?;
     let mut kim = Peer::connect(server, "Kim", owner, &scope, &key).await?;
-    let sam = identity(server, "Sam").await?;
-    let mut sam = Peer::connect(server, "Sam", sam, &scope, &key).await?;
-    let ana = identity(server, "Ana").await?;
-    let mut ana = Peer::connect(server, "Ana", ana, &scope, &key).await?;
     let verified = kim.discover().await;
-    let read = || Request::State { room: key.id() };
     let Event::Preparation {
         channel: Some(channel),
         generation: 1,
@@ -503,7 +507,7 @@ async fn prepare(server: &Server) -> anyhow::Result<Prepared> {
         control_revision,
         frozen: None,
         ..
-    } = kim.ask(read()).await
+    } = kim.ask(Request::State { room: key.id() }).await
     else {
         panic!("room not empty")
     };
@@ -522,6 +526,179 @@ async fn prepare(server: &Server) -> anyhow::Result<Prepared> {
         previous: None,
     };
     let first = kim.device.start_group(&key, &base, &kim.slot)?;
+    Ok(FirstChange {
+        kim,
+        key,
+        channel,
+        verified,
+        at,
+        first,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_start_needs_the_whole_tree_for_this_attempt() -> anyhow::Result<()> {
+    use hermod_proto::{MAX_TREE, TREE_PART, objects::Transfer};
+    let server = start().await;
+    let FirstChange {
+        mut kim,
+        key,
+        first,
+        ..
+    } = first_change(&server).await?;
+    let mutation = first.authorize(&kim.device, &kim.proof).unwrap();
+    let missing = || Request::Submit {
+        mutation: mutation.clone(),
+    };
+    assert!(matches!(kim.ask(missing()).await,
+        Event::Refused { reason: Reason::MissingProof, request } if request == first.submission()));
+    let tree = first
+        .parts()
+        .find(|p| p.manifest.object == Object::PublicTree)
+        .unwrap();
+    // An oversized or corrupt part must fail before any bytes are
+    // passed to OpenMLS. A complete object must match the signed hash.
+    for len in [0, TREE_PART + 1] {
+        let mut bad = tree.clone();
+        bad.bytes.resize(len, 0);
+        assert!(matches!(
+            kim.ask(Request::Upload { part: bad }).await,
+            Event::Refused {
+                reason: Reason::Invalid,
+                ..
+            }
+        ));
+    }
+    let mut corrupt = tree.clone();
+    corrupt.bytes[0] ^= 1;
+    assert!(matches!(
+        kim.ask(Request::Upload { part: corrupt }).await,
+        Event::Refused {
+            reason: Reason::Invalid,
+            ..
+        }
+    ));
+    let mut oversize = tree.clone();
+    oversize.manifest.length = u32::try_from(MAX_TREE + 1)?;
+    send_room_as_is(
+        &mut kim.person.ws,
+        RoomRequest::Group {
+            session: Some(kim.proof.binding.challenge.session),
+            action: Box::new(Request::Upload { part: oversize }),
+        },
+    )
+    .await;
+    error_saying(&mut kim.person.ws, "current device").await;
+    let bytes = vec![7; TREE_PART * 2 + 5];
+    let mut part = tree.clone();
+    part.manifest = Manifest::describe(
+        first.attempt().clone(),
+        Transfer::Submit,
+        Object::PublicTree,
+        &bytes,
+    )
+    .unwrap();
+    for (index, chunk) in bytes.chunks(TREE_PART).enumerate() {
+        part.index = index.try_into()?;
+        part.bytes = chunk.to_vec();
+        for _ in 0..2 {
+            assert!(matches!(
+                kim.ask(Request::Upload { part: part.clone() }).await,
+                Event::Received { .. }
+            ));
+        }
+        if index == 0 {
+            let mut other = part.clone();
+            other.manifest.scope.attempt = Id::fresh();
+            assert!(matches!(
+                kim.ask(Request::Upload { part: other }).await,
+                Event::Refused {
+                    reason: Reason::Conflict,
+                    ..
+                }
+            ));
+        }
+        assert!(matches!(
+            kim.ask(missing()).await,
+            Event::Refused {
+                reason: Reason::MissingProof,
+                ..
+            }
+        ));
+    }
+    // A conflicting part clears the staged bytes. Withhold just the
+    // real tree and check that all the other objects are insufficient.
+    assert!(matches!(
+        kim.ask(Request::Upload { part: tree }).await,
+        Event::Refused {
+            reason: Reason::Conflict,
+            ..
+        }
+    ));
+    for part in first
+        .parts()
+        .filter(|p| p.manifest.object != Object::PublicTree)
+    {
+        assert!(matches!(
+            kim.ask(Request::Upload { part }).await,
+            Event::Received { .. }
+        ));
+    }
+    assert!(matches!(
+        kim.ask(missing()).await,
+        Event::Refused {
+            reason: Reason::MissingProof,
+            ..
+        }
+    ));
+    assert!(matches!(
+        kim.ask(Request::State { room: key.id() }).await,
+        Event::Preparation { .. }
+    ));
+    let saved = kim.commit(&first).await?;
+    let Event::Snapshot {
+        tree,
+        sealed_info,
+        snapshot,
+        ..
+    } = kim
+        .ask(Request::Snapshot {
+            position: saved.current,
+        })
+        .await
+    else {
+        panic!("missing accepted tree")
+    };
+    assert_eq!(
+        kim.fetch(snapshot, &sealed_info).await?,
+        first.object(Object::SealedInfo).unwrap()
+    );
+    let encoded = kim.fetch(snapshot, &tree).await?;
+    assert!(!encoded.is_empty());
+    Ok(())
+}
+
+async fn prepare(server: &Server) -> anyhow::Result<Prepared> {
+    let FirstChange {
+        mut kim,
+        key,
+        channel,
+        verified,
+        at,
+        first,
+    } = first_change(server).await?;
+    let sam = identity(server, "Sam").await?;
+    let mut sam = Peer::connect(server, "Sam", sam, &at.group, &key).await?;
+    let ana = identity(server, "Ana").await?;
+    let mut ana = Peer::connect(server, "Ana", ana, &at.group, &key).await?;
+    let read = || Request::State { room: key.id() };
+    let base = Base {
+        channel: &channel,
+        at: &at,
+        installed: verified.active(),
+        occupied: std::slice::from_ref(first.actor()),
+        previous: None,
+    };
     let other = [ana.slot.admission(0, Some(0))?];
     let competing = ana.device.start_group(
         &key,
