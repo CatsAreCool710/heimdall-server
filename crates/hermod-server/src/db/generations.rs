@@ -138,6 +138,10 @@ impl Db {
             .bind(now)
             .execute(&mut *tx)
             .await?;
+        sqlx::query("DELETE FROM restart_requests WHERE expires<=?")
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
         let cutoff = now.saturating_sub(i64::try_from(hermod_proto::objects::REPLAY_DAYS)? * 86400);
         sqlx::query("DELETE FROM group_attempts WHERE at<=?")
             .bind(cutoff)

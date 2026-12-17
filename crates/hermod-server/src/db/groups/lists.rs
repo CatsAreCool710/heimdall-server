@@ -11,11 +11,18 @@ pub(super) async fn current(
     conn: &mut SqliteConnection,
     p: &Admission,
 ) -> anyhow::Result<Option<SignedDeviceList>> {
+    for_account(conn, &p.account).await
+}
+
+pub(super) async fn for_account(
+    conn: &mut SqliteConnection,
+    account: &hermod_proto::binding::Account,
+) -> anyhow::Result<Option<SignedDeviceList>> {
     let json: Option<String> = sqlx::query_scalar(
         "SELECT u.device_list FROM users u JOIN account_lifetimes l ON l.account=u.id
         WHERE l.incarnation=? AND u.device_list IS NOT NULL",
     )
-    .bind(p.account.incarnation.0.as_slice())
+    .bind(account.incarnation.0.as_slice())
     .fetch_optional(conn)
     .await?;
     Ok(json.map(|s| serde_json::from_str(&s)).transpose()?)

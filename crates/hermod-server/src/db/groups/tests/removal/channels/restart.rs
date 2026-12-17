@@ -24,6 +24,8 @@ impl hermod_mls::coverage::Review for Delisted<'_> {
 }
 
 struct Prepared {
+    proof: Proof,
+    verified: hermod_mls::coverage::Verified,
     draft: Draft,
     room: RoomKey,
     session: Session,
@@ -167,6 +169,7 @@ async fn with_directory(
         issuer: origin.key.key.as_slice().try_into()?,
         current: &list,
     };
+    let verified = recovery.verify(&starter.device, &mut Delisted(changed, &origin))?;
     let (room, draft) = starter.device.start_over(
         &recovery,
         &right,
@@ -189,6 +192,8 @@ async fn with_directory(
     let session = pending.accept(proof.clone(), &list, time).unwrap();
     let mutation = draft.authorize(&starter.device, &proof).unwrap();
     Ok(Prepared {
+        proof,
+        verified,
         draft,
         room,
         session,
@@ -409,6 +414,353 @@ async fn owner_returns_two_starters_compete_and_the_receipt_survives_an_interrup
         assert_eq!(live.places, [one.draft.actor().clone()]);
         assert!(db.channel_by_room(&one.room.id()).await?.is_some());
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_returning_owner_reviews_the_old_group_before_obtaining_the_new_room()
+-> anyhow::Result<()> {
+    use hermod_e2ee::{
+        admission::{Gate, Review as AdmissionReview},
+        grant::{Checkpoint, Transition},
+        round::restart::{Recovery, Right},
+    };
+    use hermod_mls::coverage::Frozen;
+    use hermod_proto::{
+        objects::Transfer,
+        restart::{Basis, approval::Review},
+    };
+    let s = channel_room("bo", true, true).await?;
+    let server = &s.server;
+    let db = &server.db;
+    let mut member = invite(&s, false).await?;
+    let mut owner = replace(server, &s.kim, &s.at.group).await?;
+    let draft = prepare(&s, &mut member).await?;
+    assert!(matches!(
+        draft.send(server, member.user).await?,
+        Some(Event::WaitingForOwner { .. })
+    ));
+    let approved = draft.approve(server, &s.staff, &owner).await?;
+    let Some(Event::Status { status }) = draft.send(server, member.user).await? else {
+        panic!("missing start status")
+    };
+    let lookup = Request::RestartFollow {
+        channel: s.channel.clone(),
+        previous: s.at.group.clone(),
+    };
+    assert!(
+        server
+            .restart_state(s.kim.user, &s.kim.session, &lookup)
+            .await?
+            .is_none()
+    );
+    let mut wrong = s.channel.clone();
+    wrong.creation = Id::fresh();
+    let other = Request::RestartFollow {
+        channel: wrong,
+        previous: s.at.group.clone(),
+    };
+    assert!(
+        server
+            .restart_state(owner.user, &owner.session, &other)
+            .await?
+            .is_none()
+    );
+    let Some(Event::Restarted { receipt, approval }) = server
+        .restart_state(owner.user, &owner.session, &lookup)
+        .await?
+    else {
+        panic!("no winning receipt on prior binding")
+    };
+    assert_eq!(approval.as_ref(), Some(&approved));
+    let ask = Request::RestartProof {
+        attempt: status.attempt.clone(),
+    };
+    let Some(Event::RestartProof { headers, recipient }) = server
+        .restart_state(owner.user, &owner.session, &ask)
+        .await?
+    else {
+        panic!("no checkpoint")
+    };
+    let keys = crate::federation::keys::published(db, crate::history::now()).await?;
+    let origin = keys[0].origin(HOST);
+    assert_eq!(headers.state, draft.signed);
+    assert_eq!(&headers.head, draft.draft.head());
+    let prior = s.start.head().open(&s.start.actor().device_key).unwrap();
+    let old = Base {
+        at: &draft.state.position,
+        channel: &s.channel,
+        installed: Some(&s.key),
+        occupied: std::slice::from_ref(s.start.actor()),
+        previous: Some((s.start.head(), &prior)),
+    };
+    let place = recipient.open(&origin.key.key).unwrap();
+    let Basis::Owner { assignment, .. } = &place.basis else {
+        panic!("wrong assignment")
+    };
+    let list = db.device_list(owner.user).await?.unwrap();
+    let right = Right {
+        place: &place,
+        signed: &recipient,
+        issuer: origin.key.key.as_slice().try_into()?,
+        current: &list,
+    };
+    let review = Review {
+        state: &draft.state,
+        channel: &s.staff,
+        assignment,
+        frozen: headers.state.digest(),
+        request: &headers.request,
+        next: &headers.head,
+        starter: &headers.starter,
+    };
+    let checkpoint = Checkpoint {
+        review: &review,
+        anchor: &prior,
+        state: &headers.state,
+        issuer: &origin,
+        approval: &approved,
+        receipt: &receipt,
+        origin: &origin,
+    };
+    let request = owner.device.request_restart_evidence(&checkpoint, &right)?;
+    let query = Request::RestartKey {
+        request: request.clone(),
+    };
+    for _ in 0..2 {
+        assert!(
+            matches!(server.restart_state(owner.user,&owner.session,&query).await?,Some(Event::Received{request:d}) if d==request.digest())
+        );
+    }
+    let poll = Request::NextRestartKey {
+        position: status.current.clone(),
+        after: None,
+    };
+    let Some(Event::RestartKeyRequested {
+        request: pending,
+        recipient: who,
+        place: confirmed,
+    }) = server
+        .restart_state(member.user, &draft.session, &poll)
+        .await?
+    else {
+        panic!("missing request")
+    };
+    assert_eq!(pending, request);
+    assert_eq!(confirmed, recipient);
+    let transition = Transition {
+        channel: &s.staff,
+        assignment,
+        approval: &approved,
+        verified: &draft.verified,
+        origin: &origin,
+        receipt: &receipt,
+        start: &headers.request,
+        next: &headers.head,
+        starter: draft.draft.actor(),
+    };
+    assert!(member.device.settle_private_restart(&status, &transition)?);
+    let first = headers.head.open(&headers.starter.key).unwrap();
+    let base = Base {
+        at: &status.current,
+        channel: &s.channel,
+        installed: Some(&s.key),
+        occupied: std::slice::from_ref(draft.draft.actor()),
+        previous: Some((&headers.head, &first)),
+    };
+    let Some(Event::State { state }) = server.group_state(member.user, &draft.session).await?
+    else {
+        panic!("missing live state")
+    };
+    member
+        .device
+        .synchronize(&base, &origin, &state, |_, _| false)?;
+    let starter_list = db.device_list(member.user).await?.unwrap();
+    assert_eq!(
+        member
+            .device
+            .review(&base, true, |_| AdmissionReview::Authorized(&starter_list))?,
+        Gate::Released
+    );
+    let grant =
+        member
+            .device
+            .grant_restart_key(&transition, &base, &draft.room, &request, &who, &right)?;
+    let mut a = status.attempt.clone();
+    a.attempt = Id::fresh();
+    a.base = status.current.epoch;
+    a.revision = status.current.revision;
+    a.control_revision = status.current.control_revision;
+    a.operation = Operation::Control;
+    let m = member
+        .device
+        .authorize_change(
+            &draft.proof,
+            a,
+            serde_json::to_vec(&Change::Grant {
+                grant: grant.clone(),
+            })?,
+        )
+        .unwrap();
+    for _ in 0..2 {
+        assert!(
+            matches!(db.owner_submit(member.user,&draft.session,&m).await?,Some(Event::Received{request:d}) if d==grant.digest())
+        );
+    }
+    let Some(Event::RestartKeyGranted { grant: answer }) = server
+        .restart_state(owner.user, &owner.session, &query)
+        .await?
+    else {
+        panic!("missing grant")
+    };
+    assert_eq!(grant, answer);
+    let mut sealed = Vec::new();
+    let start = headers.request.open(&headers.starter.key).unwrap();
+    for mut manifest in start.create.objects {
+        manifest.transfer = Transfer::Fetch {
+            snapshot: draft.state.snapshot,
+        };
+        if manifest.object == Object::InitialInfo {
+            let fetch = Request::Fetch { manifest, index: 0 };
+            assert!(
+                server
+                    .restart_state(owner.user, &owner.session, &fetch)
+                    .await?
+                    .is_none()
+            );
+        } else if manifest.object == Object::RestartEvidence {
+            sealed.push(read(server, &owner, &manifest).await?);
+        }
+    }
+    let opened = owner.device.open_restart_evidence(
+        &checkpoint,
+        &right,
+        &request,
+        draft.draft.actor(),
+        &answer,
+        sealed.iter().map(Vec::as_slice),
+    )?;
+    let frozen = Frozen {
+        anchor: &prior,
+        origin: &origin,
+        signed: &opened.state,
+        tree: &opened.tree,
+        sealed_info: &opened.info,
+        pages: &opened.pages,
+    };
+    let checked = Recovery {
+        old_room: &s.room,
+        base: &old,
+        frozen: &frozen,
+    }
+    .verify(&owner.device, &mut Delisted(&list, &origin))?;
+    let trusted = Transition {
+        verified: &checked,
+        ..transition
+    };
+    let next = owner.device.request_restart_key(&trusted, &right)?;
+    let key = Request::RestartKey {
+        request: next.clone(),
+    };
+    assert!(matches!(
+        server
+            .restart_state(owner.user, &owner.session, &key)
+            .await?,
+        Some(Event::Received { .. })
+    ));
+    assert!(
+        matches!(server.restart_state(member.user,&draft.session,&poll).await?,Some(Event::RestartKeyRequested{request,..}) if request==next)
+    );
+    assert!(
+        server
+            .restart_state(owner.user, &owner.session, &query)
+            .await?
+            .is_none()
+    );
+    assert!(
+        db.owner_submit(member.user, &draft.session, &m)
+            .await?
+            .is_none()
+    );
+    let room_grant =
+        member
+            .device
+            .grant_restart_key(&transition, &base, &draft.room, &next, &who, &right)?;
+    let mut deliver = m.attempt.clone();
+    deliver.attempt = Id::fresh();
+    let change = member
+        .device
+        .authorize_change(
+            &draft.proof,
+            deliver,
+            serde_json::to_vec(&Change::Grant {
+                grant: room_grant.clone(),
+            })?,
+        )
+        .unwrap();
+    assert!(
+        matches!(db.owner_submit(member.user,&draft.session,&change).await?,Some(Event::Received{request:d}) if d==room_grant.digest())
+    );
+    let Some(Event::RestartKeyGranted { grant: received }) = server
+        .restart_state(owner.user, &owner.session, &key)
+        .await?
+    else {
+        panic!("missing room grant")
+    };
+    assert_eq!(received, room_grant);
+    assert_eq!(
+        owner
+            .device
+            .open_restart_key(&trusted, &right, &next, draft.draft.actor(), &received)?,
+        draft.room
+    );
+    assert!(!owner.device.is_ready(&draft.room.id()));
+    let time = crate::history::now();
+    sqlx::query("UPDATE group_replay SET accepted=? WHERE epoch=1")
+        .bind(time - i64::try_from(hermod_proto::objects::REPLAY_DAYS)? * 86400)
+        .execute(&db.pool)
+        .await?;
+    db.retire_unopened(time).await?;
+    assert!(
+        server
+            .restart_state(owner.user, &owner.session, &ask)
+            .await?
+            .is_none()
+    );
+    assert!(matches!(
+        server
+            .restart_state(owner.user, &owner.session, &lookup)
+            .await?,
+        Some(Event::Restarted { .. })
+    ));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM restart_evidence")
+            .fetch_one(&db.pool)
+            .await?,
+        0
+    );
+    let empty = owner.secret.sign_device_list("kim@example.org", 4, vec![]);
+    assert!(db.set_device_list(owner.user, 4, &empty, 0, &[]).await?);
+    assert!(
+        server
+            .restart_state(member.user, &draft.session, &poll)
+            .await?
+            .is_none()
+    );
+    assert!(
+        server
+            .restart_state(owner.user, &owner.session, &key)
+            .await?
+            .is_none()
+    );
+    db.retire_unopened(time + hermod_proto::restart::GRANT_SECONDS)
+        .await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM restart_requests")
+            .fetch_one(&db.pool)
+            .await?,
+        0
+    );
     Ok(())
 }
 

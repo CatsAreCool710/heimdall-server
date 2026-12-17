@@ -189,6 +189,10 @@ pub(crate) async fn control(
                 .await
         }
         Request::RestartState { .. }
+        | Request::RestartFollow { .. }
+        | Request::RestartProof { .. }
+        | Request::RestartKey { .. }
+        | Request::NextRestartKey { .. }
         | Request::RestartReview { .. }
         | Request::RestartResult { .. }
         | Request::ApproveRestart { .. }
@@ -214,10 +218,14 @@ pub(crate) async fn control(
             if matches!(
                 &ask,
                 Request::RestartState { .. }
+                    | Request::RestartFollow { .. }
+                    | Request::RestartProof { .. }
+                    | Request::RestartKey { .. }
+                    | Request::NextRestartKey { .. }
                     | Request::RestartReview { .. }
                     | Request::ApproveRestart { .. }
                     | Request::RestartResult { .. }
-            ) || matches!(&ask, Request::Fetch{manifest,..} if manifest.scope.operation==hermod_proto::binding::Operation::StartOver && manifest.scope.base>0)
+            ) || matches!(&ask, Request::Fetch{manifest,..} if manifest.scope.operation==hermod_proto::binding::Operation::StartOver && (manifest.scope.base>0 || manifest.object==hermod_proto::objects::Object::RestartEvidence))
             {
                 return state.restart_state(user, &session, &ask).await;
             }
@@ -374,7 +382,8 @@ pub(crate) async fn control(
                 .await;
             if mutation.attempt.operation == hermod_proto::binding::Operation::Control {
                 let event = state.db.owner_submit(user, &session, &mutation).await?;
-                if matches!(event, Some(Event::Received { .. })) {
+                if matches!(event, Some(Event::Received { request }) if request==mutation.digest())
+                {
                     state.rooms.lock().stop_paused();
                     let room = &session.binding().challenge.room;
                     if let Some((_, Some(current))) = state.db.channel_by_room(room).await? {
@@ -399,7 +408,6 @@ pub(crate) async fn control(
             }
             Ok(event)
         }
-        _ => Ok(None),
     }
 }
 

@@ -2,7 +2,9 @@
 //! Removes deferred to later batches. No amount of waiting is evidence.
 use super::{channels::Rules, live::Live, *};
 mod activate;
+mod delivery;
 use crate::{AppState, federation::keys, history::now};
+pub(in crate::db) use delivery::grant;
 use ed25519_dalek::SigningKey;
 use hermod_mls::coverage::{Frozen, Review, Verified};
 use hermod_proto::{
@@ -289,6 +291,11 @@ impl AppState {
         };
         if directory(&mut tx, user, session).await?.is_none() {
             return Ok(None);
+        }
+        if delivery::handles(ask) {
+            let event = delivery::answer(&mut tx, session, ask, &signer).await?;
+            tx.commit().await?;
+            return Ok(event);
         }
         if let Request::RestartResult { attempt } = ask {
             return activate::result(&mut tx, session, attempt).await;

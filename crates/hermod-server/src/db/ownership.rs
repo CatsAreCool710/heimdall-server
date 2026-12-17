@@ -684,6 +684,11 @@ impl Db {
         let Some(action) = mutation.verified(session, &list, crate::history::now()) else {
             return Ok(None);
         };
+        if let wire::Change::Grant { grant } = &action {
+            let result = super::groups::grant(&mut tx, session, a, grant).await?;
+            tx.commit().await?;
+            return Ok(result);
+        }
         let Some(at)=sqlx::query("SELECT g.epoch,g.revision,h.mls_group FROM room_generations g JOIN public_heads h
             ON g.room=h.room AND g.generation=h.generation WHERE g.room=? AND g.generation=? AND g.phase='active'")
             .bind(room).bind(i64::try_from(a.group.generation)?).fetch_optional(&mut *tx).await? else{return Ok(None)};

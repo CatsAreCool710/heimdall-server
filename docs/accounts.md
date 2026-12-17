@@ -1086,6 +1086,21 @@ fresh start. An active account suspension at closure ends the private
 channel even with an accepted successor. Lifting the suspension before
 closure restores the usual succession rules.
 
+An eligible device returning to the old room can find the signed
+outcome using the original channel creation and group. The server
+checks its current device list and continuing place. It refuses the
+excluded devices even if a new device uses an old identifier or key.
+Only a current member of the new group can answer a key request.
+The two devices use separate requests for the evidence and the new
+private key. The server can see each purpose and relay the sealed
+answer. It cannot open the answer.
+
+Requests expire within seven days. The encrypted verification bundle
+and its headers expire with the first replay entry, after at most
+30 days or 64 changes. A signed receipt survives that cleanup.
+Without the old evidence or a trusted member checkpoint, the device
+must wait. The receipt alone cannot establish a new membership.
+
 Locking joins stops new accounts, including attempts to join directly
 with an encrypted group change. An existing member can keep using the
 room. To join from another phone, the account must prove a current

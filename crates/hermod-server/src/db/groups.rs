@@ -32,6 +32,7 @@ mod removals;
 mod repair;
 mod replay;
 mod restart;
+pub(super) use restart::grant;
 mod snapshot;
 pub(super) mod terminal;
 

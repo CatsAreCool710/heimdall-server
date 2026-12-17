@@ -284,12 +284,17 @@ async fn completed(
     Ok(Some(event))
 }
 
-async fn entitled(conn: &mut SqliteConnection, live: &Live, who: &Device) -> anyhow::Result<bool> {
+pub(super) async fn entitled(
+    conn: &mut SqliteConnection,
+    live: &Live,
+    who: &Device,
+) -> anyhow::Result<bool> {
     let room = &live.at.group.room;
     let Some(rules) = Rules::load(conn, live).await? else {
         return Ok(false);
     };
     Ok(rules.head.revision == live.at.control_revision
+        && !delivery::excluded(conn, room, who).await?
         && rules
             .state
             .rules_for(room, None)
@@ -572,6 +577,19 @@ impl AppState {
             starting: true,
         }
         .persist(&mut tx, time)
+        .await?;
+        delivery::install(
+            &mut tx,
+            room,
+            &checked,
+            hermod_proto::restart::RestartHeaders {
+                state: checked.view.signed.clone(),
+                request,
+                head,
+                starter,
+                place: checked.place.clone(),
+            },
+        )
         .await?;
         for (digest, sealed) in pages {
             sqlx::query("INSERT INTO restart_evidence(room,object,sealed,epoch) VALUES(?,?,?,1)")
