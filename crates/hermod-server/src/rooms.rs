@@ -464,9 +464,10 @@ impl Rooms {
     pub(crate) fn bound_user(
         &self,
         conn: RoomConnId,
+        room: &str,
     ) -> Option<(i64, Option<std::sync::Arc<hermod_proto::binding::Session>>)> {
         let c = self.conns.get(&conn)?;
-        Some((c.user_id, c.binding.session()))
+        Some((c.user_id, c.binding.session(room)))
     }
 
     /// The connections in `room` of the account at `address`.
@@ -2349,13 +2350,13 @@ async fn handle_inner(
     let db = &state.db;
     let send = |event: RoomEvent| state.rooms.lock().send(conn, &event);
     let open = |room: &str| state.rooms.lock().is_open(conn, room);
-    let session = || {
+    let session = |room: &str| {
         state
             .rooms
             .lock()
             .conns
             .get(&conn)
-            .and_then(|c| c.binding.session())
+            .and_then(|c| c.binding.session(room))
     };
     let paused = |room: &str, request: &str| {
         send(RoomEvent::Error {
@@ -2394,8 +2395,8 @@ async fn handle_inner(
         }));
     }
     match request {
-        RoomRequest::Group { action } => {
-            match binding::control(state, conn, user_id, *action).await? {
+        RoomRequest::Group { session, action } => {
+            match binding::control(state, conn, user_id, session, *action).await? {
                 Some(answer) => send(RoomEvent::Group {
                     answer: Box::new(answer),
                 }),
@@ -3184,7 +3185,7 @@ async fn handle_inner(
                 return Ok(());
             }
             let Some(permit) = db
-                .send_permit(&room, user_id, session().as_deref(), Some(epoch))
+                .send_permit(&room, user_id, session(&room).as_deref(), Some(epoch))
                 .await?
             else {
                 return Ok(paused(&room, "set_welcome"));
@@ -3433,7 +3434,7 @@ async fn handle_inner(
             if !fits
                 || (found.is_none()
                     && !db
-                        .can_open_contact(&room, user_id, session().as_deref())
+                        .can_open_contact(&room, user_id, session(&room).as_deref())
                         .await?)
             {
                 return Ok(send(RoomEvent::Error {
@@ -4141,7 +4142,7 @@ async fn handle_inner(
             // Channels' rooms are made so nobody can close them.
             if is_channel_room(db, &room).await?
                 || !db
-                    .close_conversation(&room, user_id, session().as_deref())
+                    .close_conversation(&room, user_id, session(&room).as_deref())
                     .await?
             {
                 send(RoomEvent::Error {
@@ -4375,7 +4376,7 @@ async fn handle_inner(
                 return Ok(());
             }
             let Some(permit) = db
-                .send_permit(&room, user_id, session().as_deref(), None)
+                .send_permit(&room, user_id, session(&room).as_deref(), None)
                 .await?
             else {
                 return Ok(paused(&room, "post"));
@@ -4423,7 +4424,7 @@ async fn handle_inner(
                 (settings.voice_quality, settings.voice_packet_ms)
             };
             let Some(permit) = db
-                .send_permit(&room, user_id, session().as_deref(), epoch)
+                .send_permit(&room, user_id, session(&room).as_deref(), epoch)
                 .await?
             else {
                 return Ok(paused(&room, "talk_start"));
@@ -4849,7 +4850,7 @@ async fn handle_inner(
             }
             let at = history::now();
             let Some(permit) = db
-                .send_permit(&room, user_id, session().as_deref(), Some(item.epoch))
+                .send_permit(&room, user_id, session(&room).as_deref(), Some(item.epoch))
                 .await?
             else {
                 return Ok(paused(&room, "seen"));
@@ -4929,7 +4930,7 @@ async fn handle_inner(
                 }));
             }
             let Some(permit) = db
-                .send_permit(&room, user_id, session().as_deref(), None)
+                .send_permit(&room, user_id, session(&room).as_deref(), None)
                 .await?
             else {
                 return Ok(paused(&room, "nudge"));
@@ -4970,7 +4971,7 @@ async fn handle_inner(
             data,
         } => {
             let Some(_permit) = db
-                .send_permit(&room, user_id, session().as_deref(), None)
+                .send_permit(&room, user_id, session(&room).as_deref(), None)
                 .await?
             else {
                 return Ok(paused(&room, "history_bundle"));
@@ -5034,7 +5035,7 @@ async fn handle_inner(
                 return Ok(refuse(room, hermod_proto::MESSAGE_EPOCH_LEFT));
             }
             let Some(permit) = db
-                .send_permit(&room, user_id, session().as_deref(), Some(item.epoch))
+                .send_permit(&room, user_id, session(&room).as_deref(), Some(item.epoch))
                 .await?
             else {
                 return Ok(refuse(room, PAUSED));
@@ -5447,7 +5448,7 @@ async fn handle_inner(
                     .into(),
             };
             let _writing = state.room_locks.lock(&room).await;
-            let Some(binding) = session() else {
+            let Some(binding) = session(&room) else {
                 return Ok(send(refused()));
             };
             if !db

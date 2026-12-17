@@ -61,9 +61,9 @@ impl Rooms {
         live.subs
             .values()
             .filter_map(|&id| {
-                let (user, session) = self.bound_user(id)?;
+                let (user, session) = self.bound_user(id, room)?;
                 let session = session?;
-                if !self.conns.get(&id)?.binding.confirmed {
+                if !self.conns.get(&id)?.binding.confirmed(room) {
                     return None;
                 }
                 let c = &session.binding().challenge;
@@ -74,9 +74,12 @@ impl Rooms {
 
     fn still_here(&self, conn: RoomConnId, s: &Arc<Session>) -> bool {
         self.is_open(conn, &s.binding().challenge.room)
-            && self.conns.get(&conn).is_some_and(|c| c.binding.confirmed)
             && self
-                .bound_user(conn)
+                .conns
+                .get(&conn)
+                .is_some_and(|c| c.binding.confirmed(&s.binding().challenge.room))
+            && self
+                .bound_user(conn, &s.binding().challenge.room)
                 .and_then(|(_, current)| current)
                 .is_some_and(|it| Arc::ptr_eq(&it, s))
     }
@@ -183,17 +186,12 @@ pub(super) async fn volunteer(
     state: &AppState,
     conn: RoomConnId,
     user: i64,
+    s: Arc<Session>,
     at: &Position,
     batch: Id,
 ) -> anyhow::Result<Option<Event>> {
     let room = &at.group.room;
     let _guard = state.room_locks.lock(room).await;
-    let Some((who, Some(s))) = state.rooms.lock().bound_user(conn) else {
-        return Ok(None);
-    };
-    if user != who || s.binding().challenge.room != *room {
-        return Ok(None);
-    }
     let Some(p) = state.db.publication(user, &s, history::now()).await? else {
         return Ok(None);
     };
@@ -207,14 +205,9 @@ pub(super) async fn refused(
     state: &AppState,
     conn: RoomConnId,
     user: i64,
+    s: Arc<Session>,
     signed: &Signed<DueRefused>,
 ) -> anyhow::Result<Option<Event>> {
-    let Some((who, Some(s))) = state.rooms.lock().bound_user(conn) else {
-        return Ok(None);
-    };
-    if who != user {
-        return Ok(None);
-    }
     let Some(answer) = signed.open(&s.binding().membership.cert.key) else {
         return Ok(None);
     };

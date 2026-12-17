@@ -8,6 +8,10 @@ conversations or listen in: the server does not have that to show. See
 
 ## Leaving a channel
 
+Each open channel has its own device proof. Leaving it clears that
+proof without disturbing the device's other channels. On disconnect
+the device must authenticate again for every room.
+
 Only an Owner's current group device can see eligible handover
 names. If the app asks to delete because this is the last account,
 the server checks the tree and membership records again before

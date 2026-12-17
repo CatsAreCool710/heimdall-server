@@ -66,7 +66,11 @@ pub(crate) async fn key_came(
     if user_id > 0 {
         keep = history::person(keep, db.keep(user_id).await?);
     }
-    let session = state.rooms.lock().bound_user(conn).and_then(|(_, s)| s);
+    let session = state
+        .rooms
+        .lock()
+        .bound_user(conn, room)
+        .and_then(|(_, s)| s);
     let Some(permit) = db
         .send_permit(room, user_id, session.as_deref(), None)
         .await?
@@ -156,7 +160,7 @@ pub(crate) async fn bad(
         }
         account_key(&rooms.account(conn))
     };
-    let Some((user, session)) = state.rooms.lock().bound_user(conn) else {
+    let Some((user, session)) = state.rooms.lock().bound_user(conn, room) else {
         return Ok(Err("Open the conversation first."));
     };
     let Some(permit) = state
@@ -186,7 +190,7 @@ pub(crate) async fn deliver(state: &AppState, room: &str) -> anyhow::Result<()> 
             .lock()
             .conns_of_account_in(room, &answer.address);
         for conn in conns {
-            let Some((user, session)) = state.rooms.lock().bound_user(conn) else {
+            let Some((user, session)) = state.rooms.lock().bound_user(conn, room) else {
                 continue;
             };
             let Some(permit) = state

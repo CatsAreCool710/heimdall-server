@@ -13653,6 +13653,7 @@ async fn the_key_log_proves_what_the_directory_gives() {
     send_room(
         &mut sam,
         RoomRequest::Group {
+            session: None,
             action: Box::new(hermod_proto::wire::Request::Proposer {
                 lookup: challenge.request().clone(),
             }),

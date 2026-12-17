@@ -44,11 +44,12 @@ async fn receive(ws: &mut Ws) -> ServerMessage {
     .expect("no Owner answer")
 }
 
-async fn group(ws: &mut Ws, action: Request) -> Event {
+async fn group(ws: &mut Ws, session: Option<Id>, action: Request) -> Event {
     send(
         ws,
         ClientMessage::Room {
             request: RoomRequest::Group {
+                session,
                 action: Box::new(action),
             },
         },
@@ -120,7 +121,7 @@ impl Owner {
         ));
         let room = key.id();
         let Event::Challenge { challenge } =
-            group(&mut ws, Request::Challenge { room: room.clone() }).await
+            group(&mut ws, None, Request::Challenge { room: room.clone() }).await
         else {
             panic!()
         };
@@ -131,6 +132,7 @@ impl Owner {
         assert!(matches!(
             group(
                 &mut ws,
+                None,
                 Request::Bind {
                     proof: Box::new(proof)
                 }
@@ -140,6 +142,7 @@ impl Owner {
         ));
         let Event::Ownership { view } = group(
             &mut ws,
+            Some(challenge.session),
             Request::Ownership {
                 candidate: None,
                 offer: None,
