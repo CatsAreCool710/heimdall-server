@@ -99,17 +99,11 @@ impl Db {
         .await?)
     }
 
-    /// The channels another server follows that this server's staff
-    /// keep one of that server's accounts out of: by a block from the
-    /// one channel, or, for a public channel, by keeping the account
-    /// out of public channels.
+    /// Public channels followed by a server with restricted accounts.
     pub async fn followed_with_kept_out(&self) -> anyhow::Result<Vec<String>> {
         Ok(sqlx::query_scalar(
             "SELECT DISTINCT f.room FROM room_followers f
-              WHERE EXISTS (SELECT 1 FROM channel_removals_remote r
-                             WHERE r.room = f.room
-                               AND substr(r.address, instr(r.address, '@') + 1) = f.domain)
-                 OR (EXISTS (SELECT 1 FROM channels c
+              WHERE (EXISTS (SELECT 1 FROM channels c
                               WHERE c.room_id = f.room AND c.name IS NOT NULL)
                      AND EXISTS (SELECT 1 FROM restricted_remote r
                                   WHERE substr(r.address, instr(r.address, '@') + 1) = f.domain))",
@@ -209,16 +203,12 @@ impl Db {
     /// How many accounts of the server `domain`, another than this one,
     /// opened channel `room` in the last [`ACTIVE_MEMBER_DAYS`] days:
     /// what counts against that server's share of the channel's places.
-    /// As in [`Db::member_status`], an account this server's staff
-    /// block from the channel holds no place while it is blocked.
     pub async fn members_of_server(&self, room: &str, domain: &str) -> anyhow::Result<u32> {
         let members: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM channel_members m
                JOIN remote_members r ON r.id = -m.user_id
               WHERE m.room = ?1 AND m.user_id < 0 AND m.last_open >= ?2
-                AND lower(substr(r.address, instr(r.address, '@') + 1)) = ?3
-                AND NOT EXISTS (SELECT 1 FROM channel_removals_remote x
-                                 WHERE x.room = m.room AND x.address = r.address)",
+                AND lower(substr(r.address, instr(r.address, '@') + 1)) = ?3",
         )
         .bind(room)
         .bind(members_since())
@@ -230,18 +220,11 @@ impl Db {
 
     /// How many accounts opened channel `room` in the last
     /// [`ACTIVE_MEMBER_DAYS`] days, and whether `user_id` is one of them.
-    /// An account this server's staff block from the channel holds no
-    /// place while it is blocked.
     pub async fn member_status(&self, room: &str, user_id: i64) -> anyhow::Result<(u32, bool)> {
         let row = sqlx::query(
             "SELECT COUNT(*) AS members, COALESCE(SUM(m.user_id = ?2), 0) AS me
                FROM channel_members m
-               LEFT JOIN remote_members r ON r.id = -m.user_id
-              WHERE m.room = ?1 AND m.last_open >= ?3
-                AND NOT EXISTS (SELECT 1 FROM channel_removals x
-                                 WHERE x.room = m.room AND x.user_id = m.user_id)
-                AND NOT EXISTS (SELECT 1 FROM channel_removals_remote x
-                                 WHERE x.room = m.room AND x.address = r.address)",
+              WHERE m.room = ?1 AND m.last_open >= ?3",
         )
         .bind(room)
         .bind(user_id)
@@ -252,56 +235,6 @@ impl Db {
             u32::try_from(row.get::<i64, _>("members")).unwrap_or(u32::MAX),
             row.get::<i64, _>("me") > 0,
         ))
-    }
-
-    // --- kept out ---------------------------------------------------------
-
-    // Pre-cutover exclusions still deny admission. No staff mutation remains.
-    #[cfg(test)]
-    pub(crate) async fn seed_old_exclusion(&self, room: &str, user: i64) -> anyhow::Result<bool> {
-        Ok(
-            sqlx::query("INSERT INTO channel_removals(room, user_id) VALUES (?,?)")
-                .bind(room)
-                .bind(user)
-                .execute(&self.pool)
-                .await?
-                .rows_affected()
-                == 1,
-        )
-    }
-
-    /// Whether the account of another server with the address
-    /// `address` is kept out of `room`.
-    pub async fn remote_removed_from(&self, room: &str, address: &str) -> anyhow::Result<bool> {
-        Ok(sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM channel_removals_remote WHERE room = ? AND address = ?)",
-        )
-        .bind(room)
-        .bind(hermod_proto::account_key(address))
-        .fetch_one(&self.pool)
-        .await?)
-    }
-
-    /// Everyone the staff keep out of a channel: the room with the id
-    /// of an account of this server, and the room with the address of
-    /// an account of another.
-    #[allow(clippy::type_complexity)]
-    pub async fn channel_removals(
-        &self,
-    ) -> anyhow::Result<(Vec<(String, i64)>, Vec<(String, String)>)> {
-        let local = sqlx::query("SELECT room, user_id FROM channel_removals")
-            .fetch_all(&self.pool)
-            .await?
-            .into_iter()
-            .map(|r| (r.get("room"), r.get("user_id")))
-            .collect();
-        let remote = sqlx::query("SELECT room, address FROM channel_removals_remote")
-            .fetch_all(&self.pool)
-            .await?
-            .into_iter()
-            .map(|r| (r.get("room"), r.get("address")))
-            .collect();
-        Ok((local, remote))
     }
 
     // --- suspended channels ----------------------------------------------
@@ -322,17 +255,6 @@ impl Db {
             "SELECT room_id FROM channels WHERE room_id IS NOT NULL AND suspended_at != 0",
         )
         .fetch_all(&self.pool)
-        .await?)
-    }
-
-    /// Whether account `user_id` is kept out of `room`.
-    pub async fn removed_from(&self, room: &str, user_id: i64) -> anyhow::Result<bool> {
-        Ok(sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM channel_removals WHERE room = ? AND user_id = ?)",
-        )
-        .bind(room)
-        .bind(user_id)
-        .fetch_one(&self.pool)
         .await?)
     }
 
@@ -616,26 +538,7 @@ mod tests {
         );
         assert_eq!(db.member_status("room", local[0]).await.unwrap(), (5, true));
 
-        // An exclusion from before the change still counts during review.
-        assert!(db.seed_old_exclusion("room", local[2]).await.unwrap());
-        sqlx::query("INSERT INTO channel_removals_remote(room,address) VALUES('room',?)")
-            .bind(hermod_proto::account_key("Bo@Example.net"))
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        assert_eq!(members(db.clone()).await, 3);
-        // Nor does Bo count against his server's share of the places.
-        assert_eq!(
-            db.members_of_server("room", "example.net").await.unwrap(),
-            1
-        );
-        for sql in [
-            "DELETE FROM channel_removals",
-            "DELETE FROM channel_removals_remote",
-        ] {
-            sqlx::query(sql).execute(&db.pool).await.unwrap();
-        }
-        assert_eq!(members(db.clone()).await, 5);
+        // Staff restrictions never change the capacity count.
         assert_eq!(
             db.members_of_server("room", "example.net").await.unwrap(),
             2

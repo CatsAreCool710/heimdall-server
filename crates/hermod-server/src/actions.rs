@@ -492,7 +492,6 @@ pub(crate) async fn enforce(state: &AppState) -> anyhow::Result<()> {
     end_suspended(state).await?;
     put_out_restricted(state).await?;
     empty_suspended(state).await?;
-    put_out_removed(state).await?;
     tell_local(state).await?;
     tell_warnings(state).await;
     Ok(())
@@ -726,6 +725,11 @@ async fn put_out_restricted(state: &AppState) -> anyhow::Result<()> {
     {
         crate::federation::put_out_restricted(state, federation, &local).await?;
     }
+    if state.federation.is_some() && !remote.is_empty() {
+        for room in db.followed_with_kept_out().await? {
+            crate::rooms::drop_emptied_alone(state, &room).await?;
+        }
+    }
     Ok(())
 }
 
@@ -739,34 +743,6 @@ pub(crate) async fn empty_suspended(state: &AppState) -> anyhow::Result<()> {
     let mut rooms = state.rooms.lock();
     for room in &suspended {
         rooms.suspended(room, &state.config.domain);
-    }
-    Ok(())
-}
-
-/// Puts the accounts the staff keep out of a channel out of its room,
-/// for those kept out from the command line while they had it open.
-async fn put_out_removed(state: &AppState) -> anyhow::Result<()> {
-    let (local, remote) = state.db.channel_removals().await?;
-    let mut unwatch = Vec::new();
-    {
-        let mut rooms = state.rooms.lock();
-        for (room, user_id) in &local {
-            let watches = rooms.put_out(room, *user_id);
-            unwatch.extend(watches.into_iter().map(|w| (room.clone(), w)));
-        }
-        for (room, address) in &remote {
-            rooms.put_out_address(room, address);
-        }
-    }
-    for (room, watch) in unwatch {
-        state.db.unwatch(&room, &watch).await?;
-    }
-    // A server whose only people in a channel are kept out of it by
-    // this server's staff follows it no more.
-    if state.federation.is_some() {
-        for room in state.db.followed_with_kept_out().await? {
-            crate::rooms::drop_emptied_alone(state, &room).await?;
-        }
     }
     Ok(())
 }

@@ -129,9 +129,11 @@ intends, not as a guarantee.
   server forgets that they were a member. That they left, and when, is
   kept for a week, so that a device of theirs that was not connected
   can still say it left the channel's encryption.
-- **Blocked channel names** and any individual exclusions stored
-  before the change to staff access. The server still enforces those
-  exclusions. Staff cannot see or edit individual exclusions.
+- **Blocked channel names** and which channels need a review of
+  admissions. At upgrade, the server stops new joins to channels that
+  had individual staff exclusions. It discards the individual entries
+  and cancels unused invites. The channel's own authorities must
+  review the rules. A staff unlock cannot end that review.
 - **Channel actions** use public references or a verified report.
   Staff still see a public channel that has been removed from the
   directory. Locking joins cancels outstanding tickets and requests.

@@ -1145,36 +1145,6 @@ impl Rooms {
         watches
     }
 
-    /// Puts every connection of account `user_id` out of `room`, telling
-    /// each it was put out. Returns the push watches they listened with,
-    /// to be deleted.
-    #[must_use]
-    pub fn put_out(&mut self, room: &str, user_id: i64) -> Vec<String> {
-        let Some(live) = self.rooms.get(room) else {
-            return Vec::new();
-        };
-        let out: Vec<RoomConnId> = live
-            .subs
-            .values()
-            .copied()
-            .filter(|c| self.conns.get(c).is_some_and(|c| c.user_id == user_id))
-            .collect();
-        let watches = out
-            .iter()
-            .filter_map(|c| live.watching.get(c).cloned())
-            .collect();
-        for conn in out {
-            self.leave(conn, room);
-            self.send(
-                conn,
-                &RoomEvent::Kicked {
-                    room: room.to_string(),
-                },
-            );
-        }
-        watches
-    }
-
     /// Puts every connection of account `user_id`, whose address is
     /// `address`, out of `room`, telling each with `event`. Returns the
     /// push watches they listened with, to be deleted.
@@ -1211,33 +1181,6 @@ impl Rooms {
             self.send(conn, event);
         }
         watches
-    }
-
-    /// Puts every connection of the account of another server with the
-    /// address `address` out of `room`, telling each it was put out.
-    pub fn put_out_address(&mut self, room: &str, address: &str) {
-        let Some(live) = self.rooms.get(room) else {
-            return;
-        };
-        let out: Vec<RoomConnId> = live
-            .subs
-            .values()
-            .copied()
-            .filter(|c| {
-                self.conns.get(c).is_some_and(|c| {
-                    c.user_id < 0 && hermod_proto::same_address(&c.account, address)
-                })
-            })
-            .collect();
-        for conn in out {
-            self.leave(conn, room);
-            self.send(
-                conn,
-                &RoomEvent::Kicked {
-                    room: room.to_string(),
-                },
-            );
-        }
     }
 
     /// How much of an open room's history is kept.
@@ -3434,27 +3377,9 @@ async fn handle_inner(
                     request: Some("open".into()),
                     message: message.into(),
                 };
-                if db.joins_locked(&room).await? && !db.is_member(&room, user_id).await? {
+                if db.joins_locked(&room).await? && !continuing(state, conn, user_id, &room).await?
+                {
                     return Ok(send(refuse("New joins are locked for this channel.")));
-                }
-                // Someone the staff keep out of this channel: one of
-                // this server's accounts, or one of another server's.
-                let kept_out = if user_id > 0 {
-                    db.removed_from(&room, user_id).await?
-                } else {
-                    let account = state.rooms.lock().account(conn);
-                    db.remote_removed_from(&room, &account).await?
-                };
-                if kept_out {
-                    // Nor woken about it: the watch names no account,
-                    // so it was not found when the account was blocked
-                    // while this device was away.
-                    if let Some(watch) = &watch {
-                        db.unwatch(&room, watch).await?;
-                    }
-                    return Ok(send(refuse(
-                        "Server staff have blocked you from this channel.",
-                    )));
                 }
                 // An account the staff keep out of public channels: its
                 // own, for one of this server's; this server's public
@@ -5497,16 +5422,11 @@ async fn kept_out_since(
         }));
     }
     let account = state.rooms.lock().account(conn);
-    let removed = if user_id > 0 {
-        db.removed_from(&room, user_id).await?
-    } else {
-        db.remote_removed_from(&room, &account).await?
-    };
-    if removed {
+    if db.joins_locked(&room).await? && !continuing(state, conn, user_id, &room).await? {
         return Ok(Some(RoomEvent::Error {
             room: Some(room),
             request: Some("open".into()),
-            message: "Server staff have blocked you from this channel.".into(),
+            message: "New joins are locked for this channel.".into(),
         }));
     }
     let restricted = public
@@ -5915,6 +5835,48 @@ async fn published_key(
         .map(|i| i.identity_key))
 }
 
+/// A ticket awaiting use, or an entry in the capacity count, never
+/// establishes a continuing place. Recheck both signatures and terms.
+async fn continuing(
+    state: &AppState,
+    conn: RoomConnId,
+    user_id: i64,
+    room: &str,
+) -> anyhow::Result<bool> {
+    let Some(key) = published_key(state, conn, user_id).await? else {
+        return Ok(false);
+    };
+    let account = state.rooms.lock().account(conn);
+    let Some((_, Some(channel))) = state.db.channel_by_room(room).await? else {
+        return Ok(false);
+    };
+    let Some(admins) = channel.admins(None) else {
+        return Ok(false);
+    };
+    if channel.policy.is_some()
+        && !channel
+            .rules_for(room, None)
+            .is_some_and(|p| p.allows(&account))
+    {
+        return Ok(false);
+    }
+    if admins.roster.admin(&key).is_some_and(|staff| {
+        staff.level == Level::Owner && hermod_proto::same_address(&staff.address, &account)
+    }) {
+        return Ok(true);
+    }
+    let Some((accept, Some(ticket))) = state.db.join_of(room, user_id).await? else {
+        return Ok(false);
+    };
+    Ok(hermod_proto::same_address(&accept.address, &account)
+        && accept.holds(room, &key)
+        && (!accept.is_guest() || accept.until() > history::now() as u64)
+        && ticket.taken_with(room, &accept)
+        && admins.roster.admins.iter().any(|a| {
+            hermod_proto::same_address(&a.address, &ticket.by) && ticket.holds(room, &a.key)
+        }))
+}
+
 /// Whether `accept` is the signature of the account at `account` for
 /// joining `room` with the ticket it names: with what that ticket
 /// makes of its holder, signed just now by the key the account
@@ -6140,7 +6102,7 @@ async fn drop_untaken(
 /// Stops following the channel in `room` for each server that has
 /// nobody left who may be in it: every account of that server that
 /// opened the channel is banned by its rules, cut off by this server's
-/// operator, blocked from the channel by this server's staff or, for a
+/// operator or, for a
 /// public channel, kept out of public channels by them. Such a server
 /// would go on being sent what the channel keeps, encrypted, and when,
 /// for nobody. What waited for it of the room is dropped, and it is
@@ -6179,7 +6141,6 @@ pub(crate) async fn drop_emptied(state: &AppState, room: &str) -> anyhow::Result
         }
         let out = rules.as_ref().is_some_and(|r| !r.allows(&address))
             || federation.blocks_account(&address)
-            || db.remote_removed_from(room, &address).await?
             || (public && db.is_restricted_remote(&address).await?);
         if !out {
             stays.insert(domain);
@@ -6466,12 +6427,12 @@ mod tests {
         );
         assert_eq!(look("den", true, false).await, None);
         assert!(db.set_restricted("Kim", false).await.unwrap());
-        // Kept out of one channel: out of that one.
-        assert!(db.seed_old_exclusion("den", kim).await.unwrap());
+        // A capacity row alone never proves continuity through a join lock.
+        db.hold_for_review("den").await;
+        db.note_member("den", kim).await.unwrap();
         assert!(matches!(
             look("den", true, false).await,
-            Some(RoomEvent::Error { message, .. })
-                if message == "Server staff have blocked you from this channel."
+            Some(RoomEvent::Error { message, .. }) if message=="New joins are locked for this channel."
         ));
         assert_eq!(look("lobby", true, true).await, None);
         // Made local to the server: out of what other servers reach,

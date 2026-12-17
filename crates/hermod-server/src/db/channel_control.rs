@@ -34,8 +34,7 @@ pub(super) async fn bind_case(
     let Some(row) = sqlx::query(
         "SELECT c.id, c.state, m.join_accept, m.join_ticket
            FROM channels c JOIN channel_members m ON m.room=c.room_id AND m.user_id=?2
-          WHERE c.room_id=?1 AND c.name IS NULL AND (m.guest_until IS NULL OR m.guest_until>?3)
-            AND NOT EXISTS (SELECT 1 FROM channel_removals WHERE room=?1 AND user_id=?2)",
+          WHERE c.room_id=?1 AND c.name IS NULL AND (m.guest_until IS NULL OR m.guest_until>?3)",
     )
     .bind(room)
     .bind(user)
@@ -91,7 +90,6 @@ async fn private_target(
     let Some(row) = row else { return Ok(None) };
     let continuing = row.get::<Option<&str>, _>("suspension_case") == Some(id);
     if continuing && !lift
-        || lift && !continuing && row.get::<Option<&str>, _>("suspension_case").is_some()
         || row
             .get::<Option<&str>, _>("from_address")
             .is_some_and(|from| hermod_proto::same_address(from, actor))
@@ -193,11 +191,26 @@ impl Db {
     pub(super) async fn locked(conn: &mut SqliteConnection, room: &str) -> anyhow::Result<bool> {
         Ok(sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM channels c JOIN channel_controls x
-          ON c.id=x.channel WHERE c.room_id=? AND x.locked)",
+          ON c.id=x.channel WHERE c.room_id=? AND (x.locked OR EXISTS
+          (SELECT 1 FROM admission_reviews h WHERE h.channel=c.id)))",
         )
         .bind(room)
         .fetch_one(conn)
         .await?)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn hold_for_review(&self, room: &str) {
+        sqlx::query("INSERT INTO channels(room_id) VALUES(?)")
+            .bind(room)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO admission_reviews SELECT id FROM channels WHERE room_id=?")
+            .bind(room)
+            .execute(&self.pool)
+            .await
+            .unwrap();
     }
 
     pub async fn joins_locked(&self, room: &str) -> anyhow::Result<bool> {

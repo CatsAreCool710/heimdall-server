@@ -428,8 +428,6 @@ async fn forget_room(conn: &mut sqlx::SqliteConnection, room: &str) -> anyhow::R
         "DELETE FROM join_tickets WHERE room = ?",
         "DELETE FROM channel_listings WHERE room = ?",
         "DELETE FROM join_requests WHERE room = ?",
-        "DELETE FROM channel_removals WHERE room = ?",
-        "DELETE FROM channel_removals_remote WHERE room = ?",
         "DELETE FROM channel_servers WHERE room = ?",
     ] {
         sqlx::query(sql).bind(room).execute(&mut *conn).await?;
@@ -2668,8 +2666,6 @@ impl Db {
             "DELETE FROM join_tickets WHERE room = ?",
             "DELETE FROM channel_listings WHERE room = ?",
             "DELETE FROM join_requests WHERE room = ?",
-            "DELETE FROM channel_removals WHERE room = ?",
-            "DELETE FROM channel_removals_remote WHERE room = ?",
             "DELETE FROM channel_servers WHERE room = ?",
         ] {
             sqlx::query(sql).bind(&room).execute(&mut *conn).await?;
@@ -3214,12 +3210,10 @@ impl Db {
                 .execute(&mut *tx)
                 .await?;
         }
-        // Its members, those kept out of it, and the servers its
+        // Its members and the servers its
         // operator takes people from go along.
         for sql in [
             "UPDATE channel_members SET room = ?1 WHERE room = ?2",
-            "UPDATE channel_removals SET room = ?1 WHERE room = ?2",
-            "UPDATE channel_removals_remote SET room = ?1 WHERE room = ?2",
             "UPDATE channel_servers SET room = ?1 WHERE room = ?2",
         ] {
             sqlx::query(sql)
@@ -3523,6 +3517,66 @@ mod tests {
         (later, next)
     }
 
+    #[tokio::test]
+    async fn old_exclusions_hold_only_new_admissions_and_never_single_out_an_account()
+    -> anyhow::Result<()> {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        let old = sqlx::migrate::Migrator {
+            migrations: MIGRATOR
+                .iter()
+                .filter(|m| m.version < 7)
+                .cloned()
+                .collect::<Vec<_>>()
+                .into(),
+            ..sqlx::migrate::Migrator::DEFAULT
+        };
+        old.run(&pool).await?;
+        let db = Db { pool };
+        let kim = db.create_user("Kim", "a password").await?.id;
+        sqlx::query("INSERT INTO channels(room_id) VALUES('club'),('den'),('elsewhere')")
+            .execute(&db.pool)
+            .await?;
+        sqlx::query("INSERT INTO channel_removals VALUES('club',?)")
+            .bind(kim)
+            .execute(&db.pool)
+            .await?;
+        sqlx::query("INSERT INTO channel_removals_remote VALUES('den','sam@example.net'),('club','ana@example.org')").execute(&db.pool).await?;
+        db.note_member("club", kim).await?;
+        db.migrate().await?;
+        db.migrate().await?;
+        assert!(db.joins_locked("club").await?);
+        assert!(db.joins_locked("den").await?);
+        assert!(!db.joins_locked("elsewhere").await?);
+        assert_eq!(db.member_status("club", kim).await?, (1, true));
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'channel_removals%'"
+            )
+            .fetch_one(&db.pool)
+            .await?,
+            0
+        );
+        sqlx::query("UPDATE channel_controls SET locked=1")
+            .execute(&db.pool)
+            .await?;
+        sqlx::query("UPDATE channel_controls SET locked=0")
+            .execute(&db.pool)
+            .await?;
+        assert!(db.joins_locked("club").await?);
+        assert!(!db.joins_locked("elsewhere").await?);
+        sqlx::query("DELETE FROM channels WHERE room_id='club'")
+            .execute(&db.pool)
+            .await?;
+        sqlx::query("INSERT INTO channels(room_id) VALUES('club')")
+            .execute(&db.pool)
+            .await?;
+        assert!(!db.joins_locked("club").await?);
+        Ok(())
+    }
+
     /// A migration that has shipped is never edited: a server that ran it
     /// keeps its checksum and refuses to start on a changed one. A change
     /// to the schema goes in a new migration, added here.
@@ -3535,6 +3589,7 @@ mod tests {
             (4, "334dfb8b5ea1c379"),
             (5, "4183b5f3282ac150"),
             (6, "673f456d1c506afc"),
+            (7, "f4432b213954a596"),
         ];
         let found = MIGRATOR
             .iter()
