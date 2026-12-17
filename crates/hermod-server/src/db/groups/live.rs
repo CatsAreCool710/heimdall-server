@@ -183,6 +183,11 @@ impl AppState {
             return Ok(None);
         }
         let Some(mut live) = Live::load(&mut tx, room).await? else {
+            if let Some(window) = moves::window(&mut tx, session).await? {
+                return Ok(Some(Event::MoveReplay {
+                    window: Box::new(window),
+                }));
+            }
             return prepare(&mut tx, ch).await;
         };
         let mut access_check = live.head.attempt.clone();

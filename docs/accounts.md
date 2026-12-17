@@ -41,6 +41,20 @@ and drops the unfinished recording. Both the speaker and listeners
 get the end of the turn before the change. After checking the new
 group the speaker can press again.
 
+## Following a channel move
+
+The device that moves a channel must hold a place in the current
+group. A pending removal or a device the new rules would exclude
+stops the move. Remove those devices in the old group first.
+
+The host drops the old tree and joining material when it accepts
+the move. A device from the final group can fetch missed changes
+after proving its current keys. Each change lasts at most 30 days
+from acceptance, with at most 64 changes in total. The host keeps
+a digest for each eligible reader until the last change expires.
+The sealed move note can stay for 90 days. A device too far behind
+needs a new invitation or a public join. The old room cannot send.
+
 ## Leaving a channel
 
 Only an Owner's current group device can see eligible handover

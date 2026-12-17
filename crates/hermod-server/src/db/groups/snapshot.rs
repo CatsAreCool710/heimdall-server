@@ -114,7 +114,10 @@ impl Db {
             return Ok(None);
         }
         let Some(live) = Live::load(&mut tx, room).await? else {
-            return Ok(None);
+            let Some(window) = moves::window(&mut tx, session).await? else {
+                return Ok(None);
+            };
+            return replay::moved(&mut tx, &window, ask).await;
         };
         let mut scope = live.head.attempt.clone();
         scope.control_revision = live.at.control_revision;

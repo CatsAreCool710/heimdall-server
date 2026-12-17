@@ -332,6 +332,8 @@ pub struct NewChannel {
 
 /// A channel's move to a new room, as [`Db::move_channel`] makes it.
 pub struct ChannelMove<'a> {
+    /// Authenticated device proposing the move of an active group.
+    pub actor: Option<(i64, &'a hermod_proto::binding::Session)>,
     /// The room it is in now.
     pub room: &'a str,
     /// The room it moves to.
@@ -3060,6 +3062,16 @@ impl Db {
                 )));
             }
         }
+        if !authority::preserves(&mut tx, m.room, m.state).await? {
+            return Ok(Err(authority::REFUSED.into()));
+        }
+        // Record the original group before disposing of its observer.
+        retirements::remember(&mut tx, m.room, false).await?;
+        if !groups::moves::freeze(&mut tx, m).await? {
+            return Ok(Err(
+                "Check this device and finish updating the channel's keys before moving it.".into(),
+            ));
+        }
         // One statement, so a commit cannot slip in between checking the
         // epoch and keeping the note sealed in it.
         let kept = sqlx::query(
@@ -3081,10 +3093,6 @@ impl Db {
                 "This conversation changed while you were sending. Try again.".into(),
             ));
         }
-        if !authority::preserves(&mut tx, m.room, m.state).await? {
-            return Ok(Err(authority::REFUSED.into()));
-        }
-        retirements::remember(&mut tx, m.room, false).await?;
         // Opened to other servers, it stays open.
         sqlx::query(
             "UPDATE channels SET room_id = ?, name = ?, skeleton = ?, state = ?,
@@ -3164,6 +3172,7 @@ impl Db {
         if !authority::verified(&mut tx, m.new_room).await? {
             return Ok(Err(authority::REFUSED.into()));
         }
+        self.permits.pause(m.room);
         tx.commit().await?;
         Ok(Ok(took_over))
     }
@@ -3591,6 +3600,7 @@ mod tests {
             (39, "900dc5ba4123e7a6"),
             (40, "ffb187fd60018f07"),
             (41, "40a55b4851df2aa2"),
+            (42, "8385dbc86fe32d43"),
         ];
         let found = MIGRATOR
             .iter()
@@ -4933,6 +4943,7 @@ mod tests {
         state: &ChannelState,
     ) -> Result<bool, String> {
         db.move_channel(&ChannelMove {
+            actor: None,
             domain: "example.org",
             open: false,
             room: from,
@@ -4984,6 +4995,7 @@ mod tests {
         let before = crate::history::now();
         let moved = db
             .move_channel(&ChannelMove {
+                actor: None,
                 domain: "example.org",
                 open: false,
                 room: &room,
@@ -5107,6 +5119,7 @@ mod tests {
             let (db, state) = (db.clone(), state.clone());
             async move {
                 db.move_channel(&ChannelMove {
+                    actor: None,
                     domain: ORG,
                     open,
                     room: &from,

@@ -28,6 +28,7 @@ mod idle;
 pub(super) mod leaving;
 mod lists;
 mod live;
+pub(super) mod moves;
 mod nomination;
 pub(super) mod permits;
 pub(super) use lists::changed as directory_changed;

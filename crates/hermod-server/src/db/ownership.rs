@@ -1554,6 +1554,7 @@ pub(super) mod tests {
         assert_eq!(
             pair.db
                 .move_channel(&super::super::ChannelMove {
+                    actor: None,
                     domain: HOST,
                     open: false,
                     room: room(),

@@ -174,6 +174,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             db.move_channel(&ChannelMove {
+                actor: None,
                 domain: host,
                 open: false,
                 room: &room,

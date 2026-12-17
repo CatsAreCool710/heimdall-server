@@ -40,7 +40,7 @@ async fn retire(conn: &mut SqliteConnection, start: &Adoption, now: i64) -> anyh
 
 /// Retire through the library so queued external proposals go before
 /// their group. Never delete the adapter's rows by a guessed SQL layout.
-pub(super) async fn end(conn: &mut SqliteConnection, room: &str) -> anyhow::Result<()> {
+pub(super) async fn retire_public(conn: &mut SqliteConnection, room: &str) -> anyhow::Result<()> {
     let public = sqlx::query("SELECT generation,mls_group FROM public_heads WHERE room=?")
         .bind(room)
         .fetch_optional(&mut *conn)
@@ -57,6 +57,11 @@ pub(super) async fn end(conn: &mut SqliteConnection, room: &str) -> anyhow::Resu
             .execute(&mut *conn)
             .await?;
     }
+    Ok(())
+}
+
+pub(super) async fn end(conn: &mut SqliteConnection, room: &str) -> anyhow::Result<()> {
+    retire_public(conn, room).await?;
     remove_sealed(conn, room).await?;
     for sql in [
         "DELETE FROM removal_causes WHERE room=?",
@@ -160,6 +165,10 @@ impl Db {
             .execute(&mut *tx)
             .await?;
         let cutoff = now.saturating_sub(i64::try_from(hermod_proto::objects::REPLAY_DAYS)? * 86400);
+        sqlx::query("DELETE FROM move_changes WHERE accepted<=?")
+            .bind(cutoff)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM group_attempts WHERE at<=?")
             .bind(cutoff)
             .execute(&mut *tx)

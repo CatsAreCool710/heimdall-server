@@ -32,7 +32,24 @@ pub(super) async fn read(
     snapshot: Id,
     request: &Request,
 ) -> anyhow::Result<Option<Event>> {
-    let position = &live.at;
+    changes(conn, &live.at, snapshot, request, false).await
+}
+
+pub(super) async fn moved(
+    conn: &mut SqliteConnection,
+    window: &hermod_proto::wire::MoveReplay,
+    request: &Request,
+) -> anyhow::Result<Option<Event>> {
+    changes(conn, &window.position, window.snapshot, request, true).await
+}
+
+async fn changes(
+    conn: &mut SqliteConnection,
+    position: &Position,
+    snapshot: Id,
+    request: &Request,
+    moved: bool,
+) -> anyhow::Result<Option<Event>> {
     let room = &position.group.room;
     let (after, fetch) = match request {
         Request::Replay {
@@ -72,9 +89,11 @@ pub(super) async fn read(
     }
     let next = after + 1;
     let cutoff = crate::history::now().saturating_sub(i64::try_from(REPLAY_DAYS)? * 86400);
-    let Some(row) = sqlx::query(
-        "SELECT change,evidence FROM group_replay WHERE room=? AND epoch=? AND accepted>?",
-    )
+    let Some(row) = sqlx::query(if moved {
+        "SELECT change,evidence FROM move_changes WHERE room=? AND epoch=? AND accepted>?"
+    } else {
+        "SELECT change,evidence FROM group_replay WHERE room=? AND epoch=? AND accepted>?"
+    })
     .bind(room)
     .bind(i64::try_from(next)?)
     .bind(cutoff)

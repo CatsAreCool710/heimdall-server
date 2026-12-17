@@ -5299,6 +5299,7 @@ async fn handle_inner(
             };
             let took_over = match db
                 .move_channel(&crate::db::ChannelMove {
+                    actor: session(&room).as_deref().map(|s| (user_id, s)),
                     room: &room,
                     new_room: &new_room,
                     name: name.as_deref(),

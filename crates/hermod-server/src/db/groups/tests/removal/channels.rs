@@ -2,6 +2,7 @@ use super::*;
 mod guests;
 mod identity;
 mod leaving;
+mod moves;
 mod restart;
 use hermod_proto::{
     Reach,
