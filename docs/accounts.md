@@ -1042,6 +1042,13 @@ start again. Returning members can fetch missed commits and their
 evidence from the same snapshot. A gap in that record requires a
 fresh check of the group. The server never returns a former joining key.
 
+For each current self-join the server keeps the signed head and the
+sealed copies of the admission note and commit. Current members can
+check these after the replay window closes. Only members can judge a
+private invitation. A signed report pauses the room while a member
+checks the failed rule. It cannot make the server remove anyone on its
+own. Replacing or removing that admission erases its working proof.
+
 The device that leaves signs its exact place in the group. It can
 deliver that request again after a disconnect. The host records the
 reason before acknowledging it. The remaining devices can verify the

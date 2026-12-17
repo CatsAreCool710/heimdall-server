@@ -1,6 +1,7 @@
 use super::*;
 mod channels;
 mod nominations;
+mod refusals;
 use crate::AppState;
 use hermod_e2ee::{
     Applied,
@@ -112,18 +113,29 @@ fn delivery<'a>(draft: &'a Draft, proposals: &'a [Proposed]) -> Delivery<'a> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn signed_departure_is_durable_exact_and_carried_by_another_member() -> anyhow::Result<()> {
-    departure(None).await
+    exercise(Scenario::Departure).await
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn ordinary_rotation_drains_only_previously_signed_removes() -> anyhow::Result<()> {
-    departure(Some(false)).await
+    exercise(Scenario::Rotate).await
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn revocation_invalidates_pending_references_and_reissues_the_same_cause()
 -> anyhow::Result<()> {
-    departure(Some(true)).await
+    exercise(Scenario::Revoke).await
 }
-async fn departure(rotation: Option<bool>) -> anyhow::Result<()> {
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_admission_survives_a_replay_gap_and_needs_an_independent_check()
+-> anyhow::Result<()> {
+    exercise(Scenario::Refusal).await
+}
+enum Scenario {
+    Departure,
+    Rotate,
+    Revoke,
+    Refusal,
+}
+async fn exercise(scenario: Scenario) -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("depart.db");
     let config = Arc::new(Config {
@@ -190,6 +202,12 @@ async fn departure(rotation: Option<bool>) -> anyhow::Result<()> {
         Applied::Merged
     );
     let place = join.actor();
+    let rotation = match scenario {
+        Scenario::Departure => None,
+        Scenario::Rotate => Some(false),
+        Scenario::Revoke => Some(true),
+        Scenario::Refusal => return refusals::exercise(&server, &room, &mut kim, &bo, place).await,
+    };
     let signed = bo.device.depart(place).unwrap();
     // Login, device signature and the full occupied place must all agree.
     assert!(

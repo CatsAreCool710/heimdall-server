@@ -51,6 +51,31 @@ pub(crate) async fn control(
         Request::DueRefused { refusal } => {
             super::nomination::refused(state, conn, user, &refusal).await
         }
+        Request::RemoveWanted { report } => {
+            let Some(session) = state
+                .rooms
+                .lock()
+                .conns
+                .get(&conn)
+                .and_then(|c| c.binding.session())
+            else {
+                return Ok(None);
+            };
+            let room = &session.binding().challenge.room;
+            let _writing = state.room_locks.lock(room).await;
+            if !state.rooms.lock().is_open(conn, room) || !state.throttle.commit(user) {
+                return Ok(Some(Event::Refused {
+                    request: report.digest(),
+                    reason: hermod_proto::proposed::Reason::Unavailable,
+                }));
+            }
+            let event = state.db.refused_admission(user, &session, &report).await?;
+            if matches!(event, Event::Received { .. }) {
+                state.rooms.lock().stop_paused();
+                super::nomination::publish(state, room, history::now(), false).await?;
+            }
+            Ok(Some(event))
+        }
         Request::Leave { place, departure } => {
             let _writing = state.room_locks.lock(&place.group.room).await;
             let event = state.db.departure(&place, departure, user, host).await?;
@@ -166,6 +191,7 @@ pub(crate) async fn control(
         Request::Replay { .. }
         | Request::Snapshot { .. }
         | Request::Admissions { .. }
+        | Request::AdmissionProof { .. }
         | Request::Fetch { .. } => {
             let Some(session) = state
                 .rooms

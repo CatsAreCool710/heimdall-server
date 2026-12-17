@@ -12,6 +12,8 @@ Start with an empty database and a configuration file that `hermod-server config
 
 ### Accounts and logging in
 
+- Retain a sealed proof for each self-join while its place is occupied. Check signed reports of a failed admission against that proof.
+
 - Ask one confirmed device to carry a removal. Another eligible sender can act at once, including after a refusal.
 
 - Check signed bans and kicks against the channel's staff at the time. Lifting a ban preserves any separate reason a device must leave.

@@ -69,7 +69,7 @@ pub(super) async fn causes(
     conn: &mut SqliteConnection,
     live: &Live,
 ) -> anyhow::Result<Vec<(Admission, Evidence)>> {
-    let rows = sqlx::query("SELECT cause,source,roster FROM removal_causes WHERE room=?")
+    let rows = sqlx::query("SELECT cause,source,roster,witness FROM removal_causes WHERE room=?")
         .bind(&live.at.group.room)
         .fetch_all(&mut *conn)
         .await?;
@@ -78,6 +78,10 @@ pub(super) async fn causes(
         let evidence: Evidence = serde_json::from_slice(row.try_get("cause")?)?;
         let target: Admission = serde_json::from_slice(row.try_get("source")?)?;
         let valid = match &evidence.source {
+            Cause::Refused { .. } => {
+                let witness = serde_json::from_slice(row.try_get("witness")?)?;
+                admissions::verified(conn, live, &target, &witness, &evidence.source).await?
+            }
             Cause::Delisted { .. } => lists::current(&mut *conn, &target)
                 .await?
                 .is_some_and(|list| evidence.source.covers_delisting(&target, &list)),

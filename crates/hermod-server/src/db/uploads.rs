@@ -35,7 +35,7 @@ fn permitted(m: &Manifest) -> bool {
             }
             Object::SealedJoin => m.scope.operation == Join,
             Object::RestartEvidence => m.scope.operation == StartOver,
-            Object::ReplayEvidence | Object::RemovalState => false,
+            Object::ReplayEvidence | Object::RemovalState | Object::AdmissionProof => false,
         }
 }
 

@@ -138,6 +138,14 @@ impl Db {
             live,
             info: row.try_get("sealed_info")?,
         };
+        if matches!(ask, Request::AdmissionProof { .. })
+            || matches!(ask, Request::Fetch {manifest,..} if manifest.object == Object::AdmissionProof)
+        {
+            if !existing {
+                return Ok(None);
+            }
+            return admissions::read(&mut tx, &snap.live, snap.id, ask).await;
+        }
         if let Request::Fetch { manifest, index } = ask
             && manifest.object == Object::RemovalState
             && existing

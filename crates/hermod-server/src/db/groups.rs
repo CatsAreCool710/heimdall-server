@@ -18,6 +18,7 @@ use hermod_proto::{
     wire::{Change, Event, Mutation},
 };
 use sqlx::{Row, SqliteConnection};
+mod admissions;
 mod announcement;
 pub(super) mod channels;
 mod lists;
@@ -337,6 +338,7 @@ impl Db {
         let mut resulting = key.clone();
         let mut proposals = Vec::new();
         let mut rosters = Vec::new();
+        let mut proof = None;
         let occupied = if !starting {
             let Some(previous) = live::Live::load(&mut tx, room).await? else {
                 return Ok(refuse(Reason::Stale));
@@ -405,16 +407,21 @@ impl Db {
                 installed: Some(&previous.key),
             };
             let crypto = Default::default();
-            if previous
-                .observer
-                .advance(&Provider::new(&mut tx, &crypto), &current, &change)
-                .is_err()
-            {
+            let Ok(data) =
+                previous
+                    .observer
+                    .advance(&Provider::new(&mut tx, &crypto), &current, &change)
+            else {
                 return Ok(refuse(Reason::Invalid));
-            }
+            };
             let mut places = previous.places;
             removals::settle(&mut tx, &mut places, &proposals).await?;
             if a.operation == Operation::Join {
+                proof = Some(hermod_proto::restart::AdmissionProof {
+                    head: head.clone(),
+                    sealed_join: bytes[&Object::SealedJoin].clone(),
+                    sealed_note: data.sealed_note().context("Missing join note")?.to_vec(),
+                });
                 if let Some(index) = places
                     .iter()
                     .position(|p| p.membership_key == signed.actor.membership_key)
@@ -536,11 +543,13 @@ impl Db {
         }
         .persist(&mut tx, now)
         .await?;
-        if a.operation == Operation::Join {
-            sqlx::query("UPDATE group_admissions SET history_until=? WHERE room=? AND leaf=? AND admission=?")
+        if let Some(proof) = proof {
+            let done = sqlx::query("UPDATE group_admissions SET history_until=?, join_proof=? WHERE room=? AND leaf=? AND admission=?")
                 .bind(now.saturating_add(i64::try_from(hermod_proto::handoff::HANDOFF_SECONDS)?))
+                .bind(serde_json::to_vec(&proof)?)
                 .bind(room).bind(signed.actor.leaf).bind(serde_json::to_vec(&signed.actor)?)
                 .execute(&mut *tx).await?;
+            ensure!(done.rows_affected() == 1, "Missing joining admission");
         }
         if adopting {
             for place in &occupied {
