@@ -170,10 +170,11 @@ Moderators keep order:
 
 - Read the reports people send, say what came of each, and delete one;
   see [reports](#reports).
-- List the server's channels: each public one's name, when it was
-  created, its Owners, how many accounts opened it in the last 30 days,
-  how many connections are in it now (not counting invisible ones), and
-  who is blocked from it. Never what is said in it.
+- See public channels, their Owners, when each was created, recent
+  member counts and how many visible connections are open.
+- Suspend or delete a public channel, or lift its suspension. For an
+  invite-only channel, open a verified member report to act on that
+  channel. Staff never see its id or a list of private channels.
 - **Delete channel**: its conversation, history, rules and members are
   deleted for everyone, and those in it are told. A public channel's name
   can be used again afterward, unless it is blocked.
@@ -182,13 +183,10 @@ An invite-only channel is also deleted when its last member leaves, so
 it frees its place in its creator's count: nobody is left to let anyone
 in. A public channel stays when everyone leaves, for others to find,
 until its Owner or a Moderator deletes it.
-- Block an account from a channel: its connections there are removed at
-  once, and it cannot open the channel again until a Moderator lets it
-  back in. The channel's own members still hold it in their encrypted
-  group until one of the channel's staff bans it.
-- Warn an account, and keep an account out of public channels or let it
-  back in; see
-  [warnings, suspensions and public channels](#warnings-suspensions-and-public-channels).
+
+Server staff cannot select someone for removal from a channel. They
+can warn an account or restrict access to public channels as a whole.
+See [warnings, suspensions and public channels](#warnings-suspensions-and-public-channels).
 
 Admins also look after accounts:
 

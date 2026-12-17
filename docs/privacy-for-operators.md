@@ -122,16 +122,19 @@ intends, not as a guarantee.
 - **Who created each channel**, for the Owners' limit on channels per
   account, and **which accounts opened each channel in the last 30
   days**, with the last time only, for the limit on members per channel
-  and for the staff's list of channels. Older ones are forgotten. For
+  and for the staff list of public channels. Older ones are forgotten. For
   an invite-only channel they are kept for 365 days, so that a member
   who was away opens it again without a new invite link. When someone
   leaves a channel in their app, or the channel's rules ban them, the
   server forgets that they were a member. That they left, and when, is
   kept for a week, so that a device of theirs that was not connected
   can still say it left the channel's encryption.
-- **Accounts blocked from a channel** by the server's Moderators, and
-  **blocked channel names**. An account of another server that is
-  blocked from a channel is kept by its full address.
+- **Blocked channel names** and any individual exclusions stored
+  before the change to staff access. The server still enforces those
+  exclusions. Staff cannot see or edit individual exclusions.
+- **Channel actions** use public references or a verified report.
+  A suspension keeps the reference needed to lift that hold. Neither
+  the staff list nor the audit view shows private channel ids.
 - **The servers a channel takes people from**: the domains its staff
   list in its signed rules, and the domains you list for it with
   `channel allow-server`. Neither names a person.

@@ -211,8 +211,8 @@ enum UserCommand {
         /// staff.
         #[arg(long)]
         owner: bool,
-        /// Make it a Moderator: Moderators handle reports, delete channels
-        /// and block someone from one.
+        /// Make it a Moderator. Moderators handle reports and can suspend
+        /// or delete public channels and reported invite-only channels.
         #[arg(long, conflicts_with_all = ["admin", "owner"])]
         moderator: bool,
         /// Read the password from the first line of standard input instead
@@ -242,7 +242,8 @@ enum UserCommand {
     /// Remove an account's Owner role; it stays an Admin.
     RemoveOwner { name: String },
     /// Make an account one of the server's Moderators: they handle
-    /// reports, delete channels and block someone from one.
+    /// reports and can suspend or delete public channels and reported
+    /// invite-only channels.
     MakeModerator { name: String },
     /// Remove an account's Moderator role. An Admin or Owner keeps
     /// theirs.
