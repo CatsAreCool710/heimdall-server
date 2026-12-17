@@ -1902,10 +1902,13 @@ async fn a_report_is_written_down_before_it_is_answered() {
     let waiting = net.db.report_jobs(10).await.unwrap().len();
     let kept = net.db.reports(true).await.unwrap().len();
     assert!(waiting + kept >= 1, "answered, and not written down");
-    eventually("the report is kept", || async {
-        net.db.reports(true).await.unwrap().len() == 1
+    // The worker commits the report before it removes the job. Wait
+    // for the second write, then check the final count independently.
+    eventually("the report worker has removed its job", || async {
+        net.db.report_jobs(10).await.unwrap().is_empty()
     })
     .await;
+    assert_eq!(net.db.reports(true).await.unwrap().len(), 1);
     assert!(net.db.report_jobs(10).await.unwrap().is_empty());
 }
 
