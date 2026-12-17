@@ -985,3 +985,8 @@ key. A failed write publishes nothing. After a lost reply the same
 device can check the exact request without submitting the clear
 starting state again. The host keeps the public tree, including device
 membership, and sees key renewals. Staff receive no room key.
+
+A renewal keeps the device's existing place. A self-join carries a
+second copy sealed with the room key for members to check. A device
+returning to an occupied place must retain the same membership signer.
+Waiting removals hold new joins and renewals.

@@ -18,6 +18,7 @@ use hermod_proto::{
     wire::{Change, Event, Mutation},
 };
 use sqlx::{Row, SqliteConnection};
+mod live;
 
 fn actor(session: &Session) -> anyhow::Result<Vec<u8>> {
     let b = session.binding();
@@ -48,6 +49,34 @@ async fn outcome(
         matches!(&result,Event::Status{status} if status.answers(a,digest)),
         "Conflicting attempt"
     );
+    Ok(Some(result))
+}
+
+async fn finish(
+    mut tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+    session: &Session,
+    m: &Mutation,
+    current: Position,
+    outcome: Outcome,
+    winner: Option<Id>,
+) -> anyhow::Result<Option<Event>> {
+    let a = &m.attempt;
+    let digest = m.digest();
+    let status = Status {
+        attempt: a.clone(),
+        submission: digest,
+        current,
+        outcome,
+        winner,
+    };
+    ensure!(status.answers(a, digest), "Mismatched change result");
+    let result = Event::Status {
+        status: Box::new(status),
+    };
+    sqlx::query("INSERT INTO group_attempts(room,generation,attempt,actor,digest,result,at) VALUES(?,?,?,?,?,?,?)")
+        .bind(&a.group.room).bind(i64::try_from(a.group.generation)?).bind(a.attempt.0.as_slice()).bind(actor(session)?)
+        .bind(digest.0.as_slice()).bind(serde_json::to_vec(&result)?).bind(crate::history::now()).execute(&mut *tx).await?;
+    tx.commit().await?;
     Ok(Some(result))
 }
 
@@ -116,6 +145,8 @@ struct Accepted<'a> {
     key: &'a Proposer,
     info: &'a [u8],
     commit: &'a [u8],
+    sealed_join: Option<&'a Vec<u8>>,
+    starting: bool,
 }
 
 impl Accepted<'_> {
@@ -140,12 +171,18 @@ impl Accepted<'_> {
         let signed = serde_json::to_vec(&(self.head, &self.signer.device_key))?;
         let key = serde_json::to_vec(self.key)?;
         sqlx::query("INSERT INTO public_heads(room,generation,mls_group,position,signed_head,proposer,snapshot,sealed_info)
-            VALUES(?,?,?,?,?,?,?,?)")
+            VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(room) DO UPDATE SET position=excluded.position,
+            signed_head=excluded.signed_head,proposer=excluded.proposer,snapshot=excluded.snapshot,
+            sealed_info=excluded.sealed_info")
             .bind(room).bind(generation).bind(&at.group.group).bind(serde_json::to_vec(at)?)
             .bind(&signed).bind(&key).bind(Id::fresh().0.as_slice()).bind(self.info).execute(&mut *conn).await?;
         for p in self.occupied {
+            if !self.starting && p != self.signer {
+                continue;
+            }
             sqlx::query("INSERT INTO group_admissions(room,leaf,address,lifetime,device,admission,idle_since)
-                VALUES(?,?,?,?,?,?,?)")
+                VALUES(?,?,?,?,?,?,?) ON CONFLICT(room,leaf) DO UPDATE SET
+                idle_since=excluded.idle_since")
                 .bind(room).bind(p.leaf).bind(&p.account.address).bind(p.account.incarnation.0.as_slice())
                 .bind(&p.device).bind(serde_json::to_vec(p)?).bind(now).execute(&mut *conn).await?;
         }
@@ -158,9 +195,18 @@ impl Accepted<'_> {
         .bind(epoch)
         .bind(now)
         .bind(self.commit)
-        .bind(serde_json::to_vec(&(self.head, self.signer, self.key))?)
-        .execute(conn)
+        .bind(serde_json::to_vec(&(
+            self.head,
+            self.signer,
+            self.key,
+            self.sealed_join.map(|s| hermod_proto::to_b64(s)),
+        ))?)
+        .execute(&mut *conn)
         .await?;
+        sqlx::query("DELETE FROM group_batches WHERE room=?")
+            .bind(room)
+            .execute(conn)
+            .await?;
         Ok(())
     }
 }
@@ -236,6 +282,10 @@ impl Db {
                     && r.try_get::<i64, _>("epoch")? == base
                     && r.try_get::<Option<&[u8]>, _>("auth_key")? == Some(auth)
             }
+            (Operation::Join | Operation::Rotate | Operation::Renew, Some(r)) => {
+                r.try_get::<&str, _>("phase")? == "active"
+                    && r.try_get::<Option<&[u8]>, _>("auth_key")? == Some(auth)
+            }
             _ => false,
         };
         let refuse = |reason| {
@@ -256,65 +306,133 @@ impl Db {
             revision: a.revision,
             control_revision: a.control_revision,
         };
-        let info = &bytes[&Object::InitialInfo];
-        let tree = &bytes[&Object::PublicTree];
         let wire = &bytes[&Object::Commit];
         let adopting = a.operation == Operation::Adopt;
-        let occupied = if adopting {
-            let Ok(old) = Predecessor::verify(&at, info, tree) else {
+        let starting = adopting || a.operation == Operation::Create;
+        let occupied = if !starting {
+            let Some(previous) = live::Live::load(&mut tx, room).await? else {
+                return Ok(refuse(Reason::Stale));
+            };
+            let rotating = a.operation == Operation::Rotate;
+            if previous.at != at
+                || previous.head.channel != signed.channel
+                || (previous.key != *key) != rotating
+                || previous.held(&mut tx).await?
+            {
+                let prior = &previous.head.attempt;
+                let winner =
+                    (prior.group == a.group && prior.base == a.base).then_some(prior.attempt);
+                return finish(
+                    tx,
+                    session,
+                    m,
+                    previous.at,
+                    Outcome::Rejected {
+                        reason: Reason::Stale,
+                    },
+                    winner,
+                )
+                .await;
+            }
+            let change = Submission {
+                channel: &signed.channel,
+                attempt: a,
+                actor: &signed.actor,
+                head: &head,
+                prior: Some((&previous.signed, &previous.head)),
+                next_key: rotating.then_some(key),
+                batch: None,
+                wire,
+            };
+            let current = Current {
+                at: &previous.at,
+                occupied: &previous.places,
+                installed: Some(&previous.key),
+            };
+            let crypto = Default::default();
+            if previous
+                .observer
+                .advance(&Provider::new(&mut tx, &crypto), &current, &change)
+                .is_err()
+            {
                 return Ok(refuse(Reason::Invalid));
-            };
-            // The resolver runs synchronously over authenticated members,
-            // using this transaction's view of the local directory.
-            let places = tokio::task::block_in_place(|| {
-                old.admissions(|address, identity| {
-                    tokio::runtime::Handle::current()
-                        .block_on(authority::principal(&mut tx, address, &key.domain))
-                        .ok()
-                        .flatten()
-                        .filter(|owner| owner.identity == identity)
-                })
-            });
-            let Ok(places) = places else {
-                return Ok(refuse(Reason::MissingProof));
-            };
+            }
+            let mut places = previous.places;
+            if a.operation == Operation::Join {
+                if let Some(index) = places
+                    .iter()
+                    .position(|p| p.membership_key == signed.actor.membership_key)
+                {
+                    let old = places.remove(index);
+                    sqlx::query("DELETE FROM group_admissions WHERE room=? AND leaf=?")
+                        .bind(room)
+                        .bind(old.leaf)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                places.push(signed.actor.clone());
+            }
             places
         } else {
-            vec![signed.actor.clone()]
+            let info = &bytes[&Object::InitialInfo];
+            let tree = &bytes[&Object::PublicTree];
+            let initial = if adopting {
+                let Ok(old) = Predecessor::verify(&at, info, tree) else {
+                    return Ok(refuse(Reason::Invalid));
+                };
+                // The resolver runs synchronously over authenticated members,
+                // using this transaction's view of the local directory.
+                let places = tokio::task::block_in_place(|| {
+                    old.admissions(|address, identity| {
+                        tokio::runtime::Handle::current()
+                            .block_on(authority::principal(&mut tx, address, &key.domain))
+                            .ok()
+                            .flatten()
+                            .filter(|owner| owner.identity == identity)
+                    })
+                });
+                let Ok(places) = places else {
+                    return Ok(refuse(Reason::MissingProof));
+                };
+                places
+            } else {
+                vec![signed.actor.clone()]
+            };
+            let current = Current {
+                at: &at,
+                occupied: &initial,
+                installed: (!adopting).then_some(key),
+            };
+            let change = Submission {
+                channel: &signed.channel,
+                attempt: a,
+                actor: &signed.actor,
+                head: &head,
+                prior: None,
+                next_key: adopting.then_some(key),
+                batch: None,
+                wire,
+            };
+            let crypto = Default::default();
+            if Observer::start(
+                &Provider::new(&mut tx, &crypto),
+                &current,
+                info,
+                tree,
+                &change,
+            )
+            .is_err()
+            {
+                return Ok(refuse(Reason::Invalid));
+            }
+            initial
         };
-        let current = Current {
-            at: &at,
-            occupied: &occupied,
-            installed: (!adopting).then_some(key),
-        };
-        let change = Submission {
-            channel: &signed.channel,
-            attempt: a,
-            actor: &signed.actor,
-            head: &head,
-            prior: None,
-            next_key: adopting.then_some(key),
-            batch: None,
-            wire,
-        };
-        let crypto = Default::default();
-        if Observer::start(
-            &Provider::new(&mut tx, &crypto),
-            &current,
-            info,
-            tree,
-            &change,
-        )
-        .is_err()
-        {
-            return Ok(refuse(Reason::Invalid));
-        }
         let next = Position {
             epoch: a.base.checked_add(1).context("Epoch exhausted")?,
             revision: a.revision.checked_add(1).context("Revision exhausted")?,
             ..at
         };
-        if adopting {
+        if a.operation != Operation::Create {
             let done = sqlx::query(
                 "UPDATE rooms SET epoch=?,tree=X'',group_info=X'' WHERE id=? AND epoch=?",
             )
@@ -323,7 +441,7 @@ impl Db {
             .bind(base)
             .execute(&mut *tx)
             .await?;
-            ensure!(done.rows_affected() == 1, "Frozen group changed");
+            ensure!(done.rows_affected() == 1, "Group changed");
         } else {
             if !super::count_room(&mut tx, user).await? {
                 return Ok(refuse(Reason::Unavailable));
@@ -348,23 +466,12 @@ impl Db {
             key,
             info: &bytes[&Object::SealedInfo],
             commit: wire,
+            sealed_join: bytes.get(&Object::SealedJoin),
+            starting,
         }
         .persist(&mut tx, now)
         .await?;
-        let result = Event::Status {
-            status: Box::new(Status {
-                attempt: a.clone(),
-                submission: digest,
-                current: next,
-                outcome: Outcome::Accepted,
-                winner: Some(a.attempt),
-            }),
-        };
-        sqlx::query("INSERT INTO group_attempts(room,generation,attempt,actor,digest,result,at) VALUES(?,?,?,?,?,?,?)")
-            .bind(room).bind(generation).bind(a.attempt.0.as_slice()).bind(actor(session)?)
-            .bind(digest.0.as_slice()).bind(serde_json::to_vec(&result)?).bind(now).execute(&mut *tx).await?;
-        tx.commit().await?;
-        Ok(Some(result))
+        finish(tx, session, m, next, Outcome::Accepted, Some(a.attempt)).await
     }
 }
 

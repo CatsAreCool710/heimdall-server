@@ -194,5 +194,98 @@ async fn public_start_requires_all_parts_and_rolls_back_with_its_receipt() -> an
             .await?,
         1
     );
+    let server = crate::AppState::open(config, db.clone(), false).await?;
+    let Some(Event::State { state }) = server.group_state(user, &session).await? else {
+        panic!("missing state")
+    };
+    let Some(Event::State { state: again }) = server.group_state(user, &session).await? else {
+        panic!("missing retry")
+    };
+    assert_eq!(state, again);
+    let keys = crate::federation::keys::published(&db, crate::history::now()).await?;
+    let origin = keys[0].origin(HOST);
+    let first = draft.head().open(&occupied[0].device_key).unwrap();
+    let base = Base {
+        channel: &channel,
+        at: &status.current,
+        occupied: &occupied,
+        installed: Some(&key),
+        previous: Some((draft.head(), &first)),
+    };
+    device.synchronize(&base, &origin, &state, |_, _| false)?;
+    let renewal = device.renew_group(&room, &base, &occupied[0])?;
+    for part in renewal.parts() {
+        assert!(matches!(
+            db.stage_part(user, &session, part).await?,
+            Some(Event::Received { .. })
+        ));
+    }
+    let change = renewal.authorize(&device, &proof).unwrap();
+    let Some(Event::Status { status: second }) = db
+        .group_submit(user, &session, &change, &auth, &key)
+        .await?
+    else {
+        panic!("renewal rejected")
+    };
+    assert!(device.settle(&second)?);
+    assert_eq!(second.current.epoch, 2);
+    let current = live::Live::load(&mut *db.pool.acquire().await?, &name)
+        .await?
+        .unwrap();
+    assert_eq!(current.places, occupied);
+    assert_eq!(current.signed, *renewal.head());
+    let Some(Event::State { state: clear }) = server.group_state(user, &session).await? else {
+        panic!("missing renewed state")
+    };
+    assert!(!clear.open(&origin.key.key).unwrap().held);
+    let renewed = Base {
+        channel: &channel,
+        at: &current.at,
+        occupied: &current.places,
+        installed: Some(&key),
+        previous: Some((&current.signed, &current.head)),
+    };
+    device.synchronize(&renewed, &origin, &clear, |_, _| false)?;
+    let late = device.renew_group(&room, &renewed, &occupied[0])?;
+    for part in late.parts() {
+        assert!(matches!(
+            db.stage_part(user, &session, part).await?,
+            Some(Event::Received { .. })
+        ));
+    }
+    let pending = late.authorize(&device, &proof).unwrap();
+    db.add_due(&name, &hermod_proto::due::Due::Banned { version: 1 }, now)
+        .await?;
+    let Some(Event::State { state: held }) = server.group_state(user, &session).await? else {
+        panic!("missing hold")
+    };
+    let held = held.open(&origin.key.key).unwrap();
+    assert!(held.held);
+    assert_eq!(held.position.epoch, second.current.epoch);
+    assert_eq!(held.position.revision, second.current.revision + 1);
+    let Some(Event::Status { status: rejected }) = db
+        .group_submit(user, &session, &pending, &auth, &key)
+        .await?
+    else {
+        panic!("missing stale outcome")
+    };
+    assert_eq!(rejected.current, held.position);
+    assert_eq!(
+        rejected.outcome,
+        Outcome::Rejected {
+            reason: Reason::Stale
+        }
+    );
+    assert!(device.settle(&rejected)?);
+    assert!(
+        matches!(db.group_status(user,&session,late.attempt(),late.submission()).await?,
+        Some(Event::Status{status:s}) if s==rejected)
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM group_replay")
+            .fetch_one(&db.pool)
+            .await?,
+        2
+    );
     Ok(())
 }

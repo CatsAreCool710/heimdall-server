@@ -6,7 +6,10 @@ use hermod_mls::storage::Storage;
 use hermod_proto::{binding::Session, wire::Adoption};
 use sqlx::{Row, SqliteConnection};
 
-async fn awaiting(conn: &mut SqliteConnection, room: &str) -> anyhow::Result<Option<Adoption>> {
+pub(super) async fn awaiting(
+    conn: &mut SqliteConnection,
+    room: &str,
+) -> anyhow::Result<Option<Adoption>> {
     let Some(row)=sqlx::query("SELECT generation,epoch,cutover,opened FROM room_generations WHERE room=? AND phase='awaiting'")
         .bind(room).fetch_optional(conn).await? else {return Ok(None)};
     Ok(Some(Adoption {

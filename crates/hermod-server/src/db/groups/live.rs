@@ -1,0 +1,187 @@
+//! Check the accepted head and the OpenMLS store together before using
+//! either for the next commit or for a snapshot.
+use super::*;
+use crate::{AppState, federation::keys, history::now};
+use hermod_proto::{control::Issuance, proposed::State};
+
+pub(super) struct Live {
+    pub at: Position,
+    pub key: Proposer,
+    pub signed: Signed<Head>,
+    pub head: Head,
+    pub places: Vec<Admission>,
+    pub observer: Observer,
+}
+
+impl Live {
+    pub async fn load(conn: &mut SqliteConnection, room: &str) -> anyhow::Result<Option<Self>> {
+        let Some(row) = sqlx::query(
+            "SELECT p.position,p.proposer,p.signed_head,p.mls_group,g.generation,g.revision,g.epoch
+            FROM public_heads p JOIN room_generations g USING(room,generation)
+            WHERE p.room=? AND g.phase='active'",
+        )
+        .bind(room)
+        .fetch_optional(&mut *conn)
+        .await?
+        else {
+            return Ok(None);
+        };
+        let at: Position = serde_json::from_slice(row.try_get("position")?)?;
+        let key: Proposer = serde_json::from_slice(row.try_get("proposer")?)?;
+        let (signed, signer): (Signed<Head>, [u8; 32]) =
+            serde_json::from_slice(row.try_get("signed_head")?)?;
+        let head = signed.open(&signer).context("Unreadable public head")?;
+        ensure!(
+            at.group.room == room
+                && at.group.group == row.try_get::<&[u8], _>("mls_group")?
+                && at.group.generation == u64::try_from(row.try_get::<i64, _>("generation")?)?
+                && at.epoch == u64::try_from(row.try_get::<i64, _>("epoch")?)?
+                && at.revision == u64::try_from(row.try_get::<i64, _>("revision")?)?
+                && head.epoch == at.epoch
+                && head.attempt.group == at.group
+                && head.actor.device_key == signer
+                && head.channel.host == key.domain,
+            "Inconsistent public head"
+        );
+        let rows = sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT admission FROM group_admissions WHERE room=? ORDER BY leaf",
+        )
+        .bind(room)
+        .fetch_all(&mut *conn)
+        .await?;
+        let places = rows
+            .iter()
+            .map(|data| serde_json::from_slice(data))
+            .collect::<Result<Vec<Admission>, _>>()?;
+        let observer = Observer::load(
+            &Storage::new(conn),
+            &Current {
+                at: &at,
+                occupied: &places,
+                installed: Some(&key),
+            },
+        )?;
+        ensure!(places.contains(&head.actor), "Missing committing member");
+        Ok(Some(Self {
+            at,
+            key,
+            signed,
+            head,
+            places,
+            observer,
+        }))
+    }
+
+    pub async fn held(&self, conn: &mut SqliteConnection) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM removal_causes WHERE room=?1)
+            OR EXISTS(SELECT 1 FROM room_dues WHERE room=?1)
+            OR EXISTS(SELECT 1 FROM group_batches WHERE room=?1 AND length(backing)>0)",
+        )
+        .bind(&self.at.group.room)
+        .fetch_one(conn)
+        .await?)
+    }
+}
+
+impl AppState {
+    pub(crate) async fn group_state(
+        &self,
+        user: i64,
+        session: &Session,
+    ) -> anyhow::Result<Option<Event>> {
+        let ch = &session.binding().challenge;
+        let room = &ch.room;
+        let time = now();
+        let (id, signer) = keys::signing_key(&self.db, &self.config.federation, time).await?;
+        let Some(key) = keys::published(&self.db, time)
+            .await?
+            .into_iter()
+            .find(|k| k.id == id && k.valid_at(time))
+        else {
+            return Ok(None);
+        };
+        let active = self.key_log.current_proposer().await?;
+        let mut tx = self.db.begin_write().await?;
+        if directory(&mut tx, user, session).await?.is_none() {
+            return Ok(None);
+        }
+        let Some(mut live) = Live::load(&mut tx, room).await? else {
+            let answer = super::super::generations::awaiting(&mut tx, room).await?;
+            return Ok(answer.map(|frozen| Event::AwaitingAdoption { frozen }));
+        };
+        let mut access_check = live.head.attempt.clone();
+        access_check.control_revision = live.at.control_revision;
+        access_check.operation = Operation::Renew;
+        if !access(&mut tx, session, &live.head.channel, &access_check).await? {
+            return Ok(None);
+        }
+        let held = live.held(&mut tx).await? || active != live.key;
+        if let Some(row) = sqlx::query("SELECT state,backing FROM group_batches WHERE room=?")
+            .bind(room)
+            .fetch_optional(&mut *tx)
+            .await?
+        {
+            let state: Signed<State> = serde_json::from_slice(row.try_get("state")?)?;
+            if state.open(&key.key).is_some_and(|s| {
+                s.position == live.at
+                    && s.generation == live.key.generation
+                    && s.held == held
+                    && s.matches_roster(&live.places)
+                    && key.origin(&ch.hub).issued(&s.issuer, time)
+            }) {
+                return Ok(Some(Event::State { state }));
+            }
+            // A change of issuer or hold must not contradict an already
+            // observed revision. Never overwrite a pending decision.
+            if !row.try_get::<&[u8], _>("backing")?.is_empty() {
+                return Ok(None);
+            }
+            live.at.revision = live
+                .at
+                .revision
+                .checked_add(1)
+                .context("Revision exhausted")?;
+            sqlx::query("UPDATE room_generations SET revision=? WHERE room=?")
+                .bind(i64::try_from(live.at.revision)?)
+                .bind(room)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE public_heads SET position=? WHERE room=?")
+                .bind(serde_json::to_vec(&live.at)?)
+                .bind(room)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let issuer = Issuance {
+            domain: ch.hub.clone(),
+            generation: key.generation,
+            key: id,
+            at: time,
+        };
+        let batch = Id::fresh();
+        let state = Signed::sign(
+            &State {
+                issuer,
+                position: live.at.clone(),
+                generation: live.key.generation,
+                batch,
+                held,
+                remaining: 0,
+                deferred: vec![],
+                proposals: vec![],
+                available: vec![],
+                missing: vec![],
+                canceled: vec![],
+            },
+            &signer,
+        )
+        .context("Cannot sign removal state")?;
+        sqlx::query("INSERT INTO group_batches(room,batch,revision,state,backing) VALUES(?,?,?,?,X'')
+            ON CONFLICT(room) DO UPDATE SET batch=excluded.batch,revision=excluded.revision,state=excluded.state")
+            .bind(room).bind(batch.0.as_slice()).bind(i64::try_from(live.at.revision)?)
+            .bind(serde_json::to_vec(&state)?).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(Some(Event::State { state }))
+    }
+}
