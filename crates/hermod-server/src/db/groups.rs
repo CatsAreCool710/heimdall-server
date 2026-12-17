@@ -22,6 +22,7 @@ mod announcement;
 pub(super) mod channels;
 mod lists;
 mod live;
+mod nomination;
 pub(super) mod permits;
 pub(super) use lists::changed as directory_changed;
 mod removals;

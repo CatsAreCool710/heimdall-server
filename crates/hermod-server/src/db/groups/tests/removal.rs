@@ -1,5 +1,6 @@
 use super::*;
 mod channels;
+mod nominations;
 use crate::AppState;
 use hermod_e2ee::{
     Applied,
@@ -403,6 +404,10 @@ async fn departure(rotation: Option<bool>) -> anyhow::Result<()> {
     assert_eq!(batch.proposals.len(), 1);
     assert_eq!(batch.proposals[0].target.place, *place);
     assert!(batch.available[0].source.covers_departure(place));
+    if rotation.is_none() {
+        nominations::exercise(&server, &room, &mut kim, &bo, &first[0], &batch).await?;
+        assert_eq!(kim.state(&server).await?, pending);
+    }
     drop(server);
     db.close().await;
     let db = Db::open(&path).await?;

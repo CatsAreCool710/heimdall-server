@@ -216,6 +216,7 @@ pub(crate) async fn sweeper(state: AppState) {
     let mut looked = Instant::now();
     loop {
         tick.tick().await;
+        crate::rooms::nomination::pending(&state).await;
         if let Err(e) = retry(&state, Instant::now()).await {
             tracing::error!("asking for dues to be carried: {e:#}");
         }

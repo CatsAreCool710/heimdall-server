@@ -115,7 +115,8 @@ fn kept_item(event: &RoomEvent) -> Option<(i64, DeliveryItem)> {
     })
 }
 
-mod binding;
+pub(crate) mod binding;
+pub(crate) mod nomination;
 
 struct RoomConn {
     /// The local login's registered device, never taken from a room request.
@@ -195,6 +196,7 @@ fn restricted(conn: &RoomConn, local: &[i64], remote: &[String]) -> bool {
 
 #[derive(Default)]
 struct LiveRoom {
+    delivery: nomination::Delivery,
     /// Held only while the current talk turn may still be relayed.
     permit: Option<crate::db::Permit>,
     next_sub: u32,

@@ -12,6 +12,8 @@ Start with an empty database and a configuration file that `hermod-server config
 
 ### Accounts and logging in
 
+- Ask one confirmed device to carry a removal. Another eligible sender can act at once, including after a refusal.
+
 - Check signed bans and kicks against the channel's staff at the time. Lifting a ban preserves any separate reason a device must leave.
 
 - Check holds before granting a turn, forwarding voice and text or keeping a recording. End a turn if a new removal makes its keys unsafe.

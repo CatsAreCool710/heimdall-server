@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 #[derive(Default)]
 pub(super) struct Binding {
+    pub(super) confirmed: bool,
     pending: Option<Pending>,
     current: Option<Arc<Session>>,
 }
@@ -33,7 +34,7 @@ impl Binding {
     }
 }
 
-pub(super) async fn control(
+pub(crate) async fn control(
     state: &AppState,
     conn: RoomConnId,
     user: i64,
@@ -44,10 +45,19 @@ pub(super) async fn control(
     }
     let host = &state.config.domain;
     match ask {
+        Request::Volunteer { position, batch } => {
+            super::nomination::volunteer(state, conn, user, &position, batch).await
+        }
+        Request::DueRefused { refusal } => {
+            super::nomination::refused(state, conn, user, &refusal).await
+        }
         Request::Leave { place, departure } => {
             let _writing = state.room_locks.lock(&place.group.room).await;
             let event = state.db.departure(&place, departure, user, host).await?;
             state.rooms.lock().stop_paused();
+            if event.is_some() {
+                super::nomination::publish(state, &place.group.room, history::now(), false).await?;
+            }
             Ok(event)
         }
         Request::Proposer { lookup } => {
@@ -90,6 +100,7 @@ pub(super) async fn control(
                 return Ok(None);
             };
             c.binding = Binding {
+                confirmed: false,
                 pending: Some(next),
                 current: None,
             };
@@ -248,7 +259,21 @@ pub(super) async fn control(
             let Some(session) = session.filter(|s| s.binding().challenge.room == room) else {
                 return Ok(None);
             };
-            state.group_state(user, &session).await
+            let answer = state.group_state(user, &session).await?;
+            if matches!(answer, Some(Event::State { .. } | Event::Evidence { .. }))
+                && state.db.acknowledge_place(user, &session).await?
+            {
+                let mut rooms = state.rooms.lock();
+                if let Some(c) = rooms.conns.get_mut(&conn)
+                    && c.binding
+                        .current
+                        .as_ref()
+                        .is_some_and(|s| Arc::ptr_eq(s, &session))
+                {
+                    c.binding.confirmed = true;
+                }
+            }
+            Ok(answer)
         }
         Request::Status {
             attempt,
@@ -313,6 +338,10 @@ pub(super) async fn control(
                 .group_submit(user, &session, &mutation, &auth, &proposer)
                 .await?;
             state.rooms.lock().stop_paused();
+            if matches!(&event,Some(Event::Status{status}) if status.outcome==hermod_proto::proposed::Outcome::Accepted)
+            {
+                super::nomination::publish(state, room, history::now(), false).await?;
+            }
             Ok(event)
         }
         _ => Ok(None),

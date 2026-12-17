@@ -1030,6 +1030,12 @@ group when the action was signed. It keeps the signed staff record
 with the change so a device which missed it can check the action.
 Lifting a ban cancels that reason alone.
 
+The host asks one connected device to apply the pending batch for
+up to 15 seconds. Disconnecting or declining lets it ask another.
+A device due to leave cannot carry a removal. Other eligible
+devices can volunteer without waiting. A room stays paused until
+the causes are resolved, including across a server restart.
+
 Each page of a tree, sealed joining key or list of occupied places
 belongs to one snapshot. If the revision changes during the read,
 start again. Returning members can fetch missed commits and their
