@@ -4036,28 +4036,12 @@ async fn a_planned_restart_stops_the_server_when_it_comes() {
 
 // --- closing rooms and channels ----------------------------------------------------
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn contact_rooms_close_and_channel_rooms_do_not() {
     let server = start().await;
     server.db.set_admin("Kim", true).await.unwrap();
     server.db.set_admin("Sam", true).await.unwrap();
-    let mut kim = connect(&server.url, "Kim").await;
-    let mut sam = connect(&server.url, "Sam").await;
-
-    let direct = RoomKey::random();
-    kim.open(&direct).await;
-    sam.open(&direct).await;
-    recv_room(&mut kim.ws).await;
-    send_room(
-        &mut kim.ws,
-        RoomRequest::Create {
-            room: direct.id(),
-            group_info: vec![1],
-            closable: true,
-        },
-    )
-    .await;
-    recv_room(&mut kim.ws).await;
+    let (mut kim, mut sam, direct) = two_in_a_room(&server).await;
     send_room(&mut sam.ws, RoomRequest::Close { room: direct.id() }).await;
     assert_eq!(
         recv_room(&mut kim.ws).await,
@@ -4631,7 +4615,7 @@ async fn next_push(pushed: &mut Pushed) -> (axum::http::HeaderMap, Vec<u8>) {
         .unwrap()
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sleeping_devices_get_encrypted_push() {
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -4652,20 +4636,13 @@ async fn sleeping_devices_get_encrypted_push() {
 
     // Kim's phone logs in to stay, subscribes for its inbox, and watches a
     // room; then it goes to sleep.
-    let (mut phone, welcome) = first_reply(
-        &server.url,
-        password_login("Kim", Some("Phone"), Some("kim-phone-01")),
-    )
-    .await;
-    let ServerMessage::Welcome {
-        push_key: Some(vapid),
-        ..
-    } = &welcome
-    else {
-        panic!("{welcome:?}")
-    };
+    let pair = group::signed_contact(&server).await.unwrap();
+    let room = pair.key;
+    let mut phone = pair.kim.person.ws;
+    let mut sam = pair.sam.person;
+    let vapid = pair.kim.push_key.expect("no push key");
     assert_eq!(
-        URL_SAFE_NO_PAD.decode(vapid).unwrap().len(),
+        URL_SAFE_NO_PAD.decode(&vapid).unwrap().len(),
         65,
         "uncompressed P-256 key"
     );
@@ -4676,32 +4653,6 @@ async fn sleeping_devices_get_encrypted_push() {
     };
     // Taken without a word; a problem would be an error.
     send(&mut phone, subscribe).await;
-    let challenge = challenge(&mut phone).await;
-    let room = RoomKey::random();
-    let open = RoomRequest::Open {
-        hub: None,
-        at: None,
-        room: room.id(),
-        auth_key: room.auth_key(),
-        proof: room.prove(&challenge),
-        // Watched only once open, below: that counts as listening too.
-        watch: None,
-        accept: None,
-        keep: None,
-    };
-    send_room(&mut phone, open).await;
-    recv_room(&mut phone).await;
-    // Watches are only kept for rooms that exist.
-    let create = RoomRequest::Create {
-        room: room.id(),
-        group_info: vec![1],
-        closable: false,
-    };
-    send_room(&mut phone, create).await;
-    assert!(matches!(
-        recv_room(&mut phone).await,
-        RoomEvent::Accepted { .. }
-    ));
     let watch = RoomRequest::Watch {
         room: room.id(),
         watch: "watch-1".into(),
@@ -4712,7 +4663,6 @@ async fn sleeping_devices_get_encrypted_push() {
     send_room(&mut phone, watch).await;
 
     // Without a device token there is nothing to attach inbox push to.
-    let mut sam = connect(&server.url, "Sam").await;
     send(
         &mut sam.ws,
         ClientMessage::PushSubscribe {
@@ -4727,8 +4677,15 @@ async fn sleeping_devices_get_encrypted_push() {
     );
 
     // While the phone listens, talk in its room wakes nobody.
-    sam.open(&room).await;
-    recv_room(&mut phone).await; // Sam joined
+    send_room(
+        &mut phone,
+        RoomRequest::Missed {
+            room: room.id(),
+            after: 0,
+        },
+    )
+    .await;
+    assert!(matches!(recv_room(&mut phone).await,RoomEvent::Missed{turns,..} if turns.is_empty()));
     sam.talk_start(&room, b"").await;
     send_room(&mut sam.ws, RoomRequest::TalkEnd).await;
     assert!(
@@ -5035,31 +4992,9 @@ async fn the_server_wide_send_budget_closes_the_fullest_queue() {
 
 // --- messages, nudges, stored history --------------------------------------
 
-/// Kim and Sam in a contact conversation whose group exists.
-async fn two_in_a_room(server: &Server) -> (Person, Person, RoomKey) {
-    let mut kim = connect(&server.url, "Kim").await;
-    let mut sam = connect(&server.url, "Sam").await;
-    let key = RoomKey::random();
-    kim.open(&key).await;
-    send_room(
-        &mut kim.ws,
-        RoomRequest::Create {
-            room: key.id(),
-            group_info: b"group info".to_vec(),
-            closable: true,
-        },
-    )
-    .await;
-    assert!(matches!(
-        recv_room(&mut kim.ws).await,
-        RoomEvent::Accepted { .. }
-    ));
-    sam.open(&key).await;
-    recv_room(&mut kim.ws).await; // Sam joined
-    (kim, sam, key)
-}
+use group::contact as two_in_a_room;
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nudges_reach_contacts_and_channels_only_from_admins() {
     let server = start().await;
     server.db.set_admin("Kim", true).await.unwrap();
@@ -5136,7 +5071,7 @@ async fn nudges_reach_contacts_and_channels_only_from_admins() {
     assert!(matches!(recv_room(&mut ana.ws).await, RoomEvent::Nudged { data, .. } if data == [2]));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn read_receipts_reach_the_contact_now_or_later_and_never_a_channel() {
     let server = start().await;
     server.db.set_admin("Kim", true).await.unwrap();
@@ -5145,7 +5080,7 @@ async fn read_receipts_reach_the_contact_now_or_later_and_never_a_channel() {
     let seen = |data: &[u8]| RoomRequest::Seen {
         room: room.clone(),
         item: hermod_proto::HistoryItem {
-            epoch: 0,
+            epoch: 2,
             data: data.to_vec(),
         },
     };
@@ -5210,11 +5145,11 @@ async fn read_receipts_reach_the_contact_now_or_later_and_never_a_channel() {
     ));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn messages_are_stored_numbered_and_removed() {
     let server = start().await;
-    let (mut kim, mut sam, key) = two_in_a_room(&server).await;
-    let room = key.id();
+    let mut pair = group::signed_contact(&server).await.unwrap();
+    let room = pair.key.id();
     // Kim's device alone knows the token; the server keeps its hash.
     let token = b"kim's deletion token".to_vec();
     let owner = {
@@ -5224,8 +5159,9 @@ async fn messages_are_stored_numbered_and_removed() {
     // What goes out live is the MLS message; what is kept is its
     // history item, with the epoch it was sealed in.
     for (epoch, text) in [(3, b"one".as_slice()), (4, b"two")] {
+        assert_eq!(pair.renew().await.unwrap(), epoch);
         send_room(
-            &mut kim.ws,
+            &mut pair.kim.person.ws,
             RoomRequest::Message {
                 room: room.clone(),
                 item: hermod_proto::HistoryItem {
@@ -5237,11 +5173,10 @@ async fn messages_are_stored_numbered_and_removed() {
             },
         )
         .await;
-    }
-    for (seq, text) in [(1, b"one".as_slice()), (2, b"two")] {
+        let seq = epoch - 2;
         // Live, it names the item kept for it, by the item's hash.
         let kept = hermod_proto::keys::item_hash(&[b"item ", text].concat());
-        for ws in [&mut kim.ws, &mut sam.ws] {
+        for ws in [&mut pair.kim.person.ws, &mut pair.sam.person.ws] {
             match recv_room(ws).await {
                 RoomEvent::Message {
                     seq: got,
@@ -5256,11 +5191,11 @@ async fn messages_are_stored_numbered_and_removed() {
             }
         }
     }
-    // Ana joins later and catches up; nothing past what was asked.
-    let mut ana = connect(&server.url, "Ana").await;
-    ana.open(&key).await;
+    // A later authenticated connection catches up from the requested position.
+    let mut later = pair.later(&server).await.unwrap();
+    let (kim, sam) = (&mut pair.kim.person, &mut pair.sam.person);
     send_room(
-        &mut ana.ws,
+        &mut later.ws,
         RoomRequest::History {
             room: room.clone(),
             after: 1,
@@ -5268,7 +5203,7 @@ async fn messages_are_stored_numbered_and_removed() {
         },
     )
     .await;
-    match recv_room(&mut ana.ws).await {
+    match recv_room(&mut later.ws).await {
         RoomEvent::History { messages, more, .. } => {
             assert_eq!(messages.len(), 1);
             assert_eq!(
@@ -5337,7 +5272,7 @@ async fn messages_are_stored_numbered_and_removed() {
         RoomRequest::Message {
             room: room.clone(),
             item: hermod_proto::HistoryItem {
-                epoch: 0,
+                epoch: 4,
                 data: b"live only".to_vec(),
             },
             data: b"live only".to_vec(),
@@ -5350,7 +5285,7 @@ async fn messages_are_stored_numbered_and_removed() {
         RoomEvent::Message { seq: 0, .. }
     ));
     send_room(
-        &mut ana.ws,
+        &mut later.ws,
         RoomRequest::History {
             room,
             after: 0,
@@ -5359,7 +5294,7 @@ async fn messages_are_stored_numbered_and_removed() {
     )
     .await;
     assert!(matches!(
-        wait_room(&mut ana.ws, |e| matches!(e, RoomEvent::History { .. })).await,
+        wait_room(&mut later.ws, |e| matches!(e, RoomEvent::History { .. })).await,
         RoomEvent::History { messages, .. } if messages.is_empty()
     ));
 }
@@ -5374,12 +5309,13 @@ async fn wait_room(ws: &mut Ws, pick: impl Fn(&RoomEvent) -> bool) -> RoomEvent 
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn turns_are_recorded_for_those_who_miss_them() {
     let server = start().await;
-    let (mut kim, mut sam, key) = two_in_a_room(&server).await;
+    let mut pair = group::signed_contact(&server).await.unwrap();
+    let (kim, sam, key) = (&mut pair.kim.person, &mut pair.sam.person, &pair.key);
     let room = key.id();
-    kim.talk_start(&key, b"sealed talk note").await;
+    kim.talk_start(key, b"sealed talk note").await;
     send_frames(&mut kim.ws, 3, 9).await;
     for _ in 0..3 {
         recv_audio(&mut sam.ws).await;
@@ -5394,33 +5330,32 @@ async fn turns_are_recorded_for_those_who_miss_them() {
     wait_room(&mut kim.ws, |e| matches!(e, RoomEvent::TurnStored { .. })).await;
 
     // A stray key press is not kept.
-    kim.talk_start(&key, b"oops").await;
+    kim.talk_start(key, b"oops").await;
     send_frames(&mut kim.ws, 1, 1).await;
     send_room(&mut kim.ws, RoomRequest::TalkEnd).await;
 
-    let mut ana = connect(&server.url, "Ana").await;
-    ana.open(&key).await;
+    let mut later = pair.later(&server).await.unwrap();
     send_room(
-        &mut ana.ws,
+        &mut later.ws,
         RoomRequest::Missed {
             room: room.clone(),
             after: 0,
         },
     )
     .await;
-    match recv_room(&mut ana.ws).await {
+    match recv_room(&mut later.ws).await {
         RoomEvent::Missed { turns, .. } => assert_eq!(turns, std::slice::from_ref(&turn)),
         other => panic!("expected missed turns, got {other:?}"),
     }
     send_room(
-        &mut ana.ws,
+        &mut later.ws,
         RoomRequest::FetchTurn {
             room: room.clone(),
             seq: turn.seq,
         },
     )
     .await;
-    match recv_room(&mut ana.ws).await {
+    match recv_room(&mut later.ws).await {
         RoomEvent::Turn {
             note,
             frames,
@@ -5429,7 +5364,7 @@ async fn turns_are_recorded_for_those_who_miss_them() {
         } => {
             assert_eq!(note, b"sealed talk note");
             assert_eq!(frames, vec![vec![9u8; 20]; 3]);
-            assert_eq!(epoch, 0);
+            assert_eq!(epoch, 2);
         }
         other => panic!("expected the turn, got {other:?}"),
     }
@@ -5638,7 +5573,7 @@ async fn refused(ws: &mut Ws, room: &str, request: &str, says: &str) {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invite_only_channels_are_moderated_but_never_listed() {
     use hermod_proto::moderation::Policy;
     let server = start().await;
@@ -5911,7 +5846,7 @@ async fn public_creation_leaves_an_open_private_channel_and_its_history_alone() 
     let state = open_channel(&mut sam, &lobby).await;
     assert_eq!(admins_of(&state), [admin.public()]);
 }
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn channel_welcome_messages_are_kept_sealed() {
     use hermod_proto::moderation::Policy;
     let server = start().await;
@@ -6152,7 +6087,7 @@ async fn open_channel(
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn channels_move_to_a_new_key() {
     use hermod_proto::moderation::Policy;
     let server = start().await;

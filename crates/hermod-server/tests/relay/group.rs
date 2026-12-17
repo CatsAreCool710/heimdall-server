@@ -20,8 +20,9 @@ use hermod_server::history::now;
 
 const HOST: &str = "example.org";
 
-struct Peer {
-    person: Person,
+pub(super) struct Peer {
+    pub(super) person: Person,
+    pub(super) push_key: Option<String>,
     origin: ServerKey,
     device: Device,
     slot: Enrollment,
@@ -30,6 +31,10 @@ struct Peer {
 
 async fn exchange(ws: &mut Ws, session: Option<Id>, action: Request) -> Event {
     let reading = matches!(action, Request::State { .. });
+    let sent = match &action {
+        Request::Submit { mutation } => Some(mutation.attempt.clone()),
+        _ => None,
+    };
     send_room_as_is(
         ws,
         RoomRequest::Group {
@@ -43,6 +48,10 @@ async fn exchange(ws: &mut Ws, session: Option<Id>, action: Request) -> Event {
             RoomEvent::Group { answer } => match *answer {
                 // State also arrives unsolicited after confirmation.
                 Event::State { .. } if !reading => continue,
+                // A confirmed subscriber also gets its own live change before the receipt.
+                Event::Commit { record, .. } if Some(&record.commit.attempt) == sent.as_ref() => {
+                    continue;
+                }
                 event => return event,
             },
             RoomEvent::Joined { .. } => continue,
@@ -59,6 +68,18 @@ impl Peer {
         scope: &Group,
         key: &RoomKey,
     ) -> anyhow::Result<Self> {
+        let mut peer = Self::bound(server, name, secret, scope, key, None).await?;
+        peer.open(key).await;
+        Ok(peer)
+    }
+    async fn bound(
+        server: &Server,
+        name: &str,
+        secret: AccountSecret,
+        scope: &Group,
+        key: &RoomKey,
+        remember: Option<&str>,
+    ) -> anyhow::Result<Self> {
         let mut device = Device::open(None).await?;
         let address = format!("{}@{HOST}", name.to_lowercase());
         device.bind(&address).await?;
@@ -72,8 +93,17 @@ impl Peer {
                 key: device.device_key(),
             }],
         );
-        let (mut ws, welcome) = login_as(&server.url, name, device.id()).await;
-        let ServerMessage::Welcome { server_keys, .. } = welcome else {
+        let (mut ws, welcome) = first_reply(
+            &server.url,
+            password_login(name, remember, Some(device.id())),
+        )
+        .await;
+        let ServerMessage::Welcome {
+            server_keys,
+            push_key,
+            ..
+        } = welcome
+        else {
             unreachable!()
         };
         let origin = server_keys.into_iter().find(|k| k.valid_at(now())).unwrap();
@@ -89,21 +119,84 @@ impl Peer {
         assert!(
             matches!(exchange(&mut ws,None,Request::Bind{proof:Box::new(proof.clone())}).await,Event::Bound{session, expires} if session==ch.session && expires==ch.expires)
         );
-        let mut person = Person {
+        let person = Person {
             ws,
             name: name.to_string(),
             challenge: login,
-            secret: None,
+            secret: Some(secret),
         };
-        person.open(key).await;
-        person.secret = Some(secret);
         Ok(Self {
             person,
+            push_key,
             origin,
             device,
             slot,
             proof,
         })
+    }
+    async fn open(&mut self, key: &RoomKey) {
+        let secret = self.person.secret.take();
+        self.person.open(key).await;
+        self.person.secret = secret;
+    }
+    async fn discover(&mut self) -> VerifiedProposer {
+        let lookup = Discovery::begin(HOST, None, None, now()).unwrap();
+        let Event::Proposer { proof } = self
+            .ask(Request::Proposer {
+                lookup: lookup.request().clone(),
+            })
+            .await
+        else {
+            panic!("missing logged key")
+        };
+        lookup
+            .verify(&proof, &self.origin.origin(HOST), now())
+            .unwrap()
+    }
+    async fn join(
+        &mut self,
+        key: &RoomKey,
+        base: &Base<'_>,
+        first: &Draft,
+    ) -> anyhow::Result<Draft> {
+        let Event::State { state } = self.ask(Request::State { room: key.id() }).await else {
+            panic!("missing join state")
+        };
+        let Event::Snapshot {
+            position,
+            snapshot,
+            tree,
+            sealed_info,
+            head,
+            signer_leaf,
+        } = self
+            .ask(Request::Snapshot {
+                position: base.at.clone(),
+            })
+            .await
+        else {
+            panic!("missing tree")
+        };
+        assert_eq!(&position, base.at);
+        assert_eq!(signer_leaf, 0);
+        assert_eq!(head, *first.head());
+        let info = self.fetch(snapshot, &sealed_info).await?;
+        assert_eq!(info, first.object(Object::SealedInfo).unwrap());
+        let tree = self.fetch(snapshot, &tree).await?;
+        self.device.join_group(
+            key,
+            base,
+            &self.slot,
+            Join {
+                snapshot: Snapshot {
+                    info: &info,
+                    tree: &tree,
+                },
+                note: b"",
+                origin: &self.origin.origin(HOST),
+                state: &state,
+            },
+        )
     }
     async fn ask(&mut self, action: Request) -> Event {
         let session = action
@@ -182,6 +275,200 @@ async fn den(server: &Server, owner: &AccountSecret) -> anyhow::Result<RoomKey> 
     Ok(key)
 }
 
+pub(super) struct Contact {
+    pub(super) kim: Peer,
+    pub(super) sam: Peer,
+    pub(super) key: RoomKey,
+    installed: VerifiedProposer,
+    channel: Channel,
+    position: Position,
+    places: Vec<hermod_proto::binding::Admission>,
+    last: Draft,
+}
+
+impl Contact {
+    pub(super) async fn renew(&mut self) -> anyhow::Result<u64> {
+        let room = self.key.id();
+        let Event::State { state } = self.kim.ask(Request::State { room }).await else {
+            panic!("no current state")
+        };
+        let previous = self
+            .last
+            .head()
+            .open(&self.last.actor().device_key)
+            .unwrap();
+        let base = Base {
+            at: &self.position,
+            channel: &self.channel,
+            installed: self.installed.active(),
+            occupied: &self.places,
+            previous: Some((self.last.head(), &previous)),
+        };
+        self.kim
+            .device
+            .synchronize(&base, &self.kim.origin.origin(HOST), &state, |_, _| false)?;
+        let change = self
+            .kim
+            .device
+            .renew_group(&self.key, &base, &self.places[0])?;
+        let status = self.kim.commit(&change).await?;
+        self.position = status.current;
+        self.last = change;
+        Ok(self.position.epoch)
+    }
+
+    // A later connection must prove the same authenticated account and
+    // device. An unrelated account cannot request a contact's history.
+    pub(super) async fn later(&self, server: &Server) -> anyhow::Result<Person> {
+        let mut ana = connect(&server.url, "Ana").await;
+        let stolen = ana.open_request(&self.key, None);
+        send_room(&mut ana.ws, stolen).await;
+        error_saying(&mut ana.ws, "do not have access").await;
+        let device = &self.sam.device;
+        let (mut ws, _) = login_as(&server.url, "Sam", device.id()).await;
+        let login = challenge(&mut ws).await;
+        let user = server.db.find_user("Sam").await?.unwrap().id;
+        let list = server.db.device_list(user).await?.unwrap();
+        let Event::Challenge { challenge: ch } = exchange(
+            &mut ws,
+            None,
+            Request::Challenge {
+                room: self.key.id(),
+            },
+        )
+        .await
+        else {
+            panic!("no challenge")
+        };
+        let proof = self.sam.slot.proof(device, HOST, &ch, &list)?;
+        assert!(
+            matches!(exchange(&mut ws,None,Request::Bind{proof:Box::new(proof)}).await,Event::Bound{session,..} if session==ch.session)
+        );
+        let mut person = Person {
+            ws,
+            challenge: login,
+            name: "Sam".into(),
+            secret: None,
+        };
+        person.open(&self.key).await;
+        Ok(person)
+    }
+}
+
+pub(super) async fn signed_contact(server: &Server) -> anyhow::Result<Contact> {
+    use hermod_proto::{contact::Pair, moderation::first_link};
+    let key = RoomKey::random();
+    let scope = Device::open(None).await?.fresh_group(&key, 1)?;
+    let owner = identity(server, "Kim").await?;
+    let peer = identity(server, "Sam").await?;
+    let mut kim = Peer::bound(server, "Kim", owner.clone(), &scope, &key, Some("Phone")).await?;
+    kim.open(&key).await;
+    let mut sam = Peer::bound(server, "Sam", peer.clone(), &scope, &key, None).await?;
+    let verified = kim.discover().await;
+    let Event::Preparation {
+        channel: None,
+        generation: 1,
+        revision,
+        control_revision,
+        frozen: None,
+        ..
+    } = kim.ask(Request::State { room: key.id() }).await
+    else {
+        panic!("missing contact start")
+    };
+    let channel = Channel {
+        host: HOST.into(),
+        creation: Id::fresh(),
+        origin_hash: first_link(&key.id()),
+    };
+    let position = Position {
+        group: scope,
+        epoch: 0,
+        revision,
+        control_revision,
+    };
+    let occupied = [kim.slot.admission(0, Some(0))?];
+    let initial = Base {
+        channel: &channel,
+        at: &position,
+        installed: verified.active(),
+        occupied: &occupied,
+        previous: None,
+    };
+    let first = kim.device.start_group(&key, &initial, &kim.slot)?;
+    let created = kim.commit(&first).await?;
+    // Knowing the key while the invitation is pending does not suffice.
+    let open = sam.person.open_request(&key, None);
+    send_room(&mut sam.person.ws, open).await;
+    error_saying(&mut sam.person.ws, "do not have access").await;
+    let pair = Pair {
+        inviter: kim.proof.binding.challenge.account.clone(),
+        recipient: sam.proof.binding.challenge.account.clone(),
+        room: key.id(),
+        channel: channel.clone(),
+        generation: 1,
+    };
+    let offer = owner.offer_contact(&pair).unwrap();
+    let grant = peer.accept_contact(&pair, &offer).unwrap();
+    let Event::ContactConfirmed { confirmed } = sam
+        .ask(Request::ConfirmContact {
+            agreement: Box::new(grant.clone()),
+        })
+        .await
+    else {
+        panic!("no contact receipt")
+    };
+    assert!(confirmed.verified(&pair, &sam.origin.origin(HOST), now()));
+    assert_eq!(confirmed.agreement, grant);
+    assert!(
+        matches!(kim.ask(Request::ContactStatus{invitation:offer.digest()}).await,
+        Event::ContactConfirmed{confirmed:other} if other==confirmed)
+    );
+    sam.open(&key).await;
+    let prev = first.head().open(&first.actor().device_key).unwrap();
+    let base = Base {
+        at: &created.current,
+        previous: Some((first.head(), &prev)),
+        ..initial
+    };
+    let join = sam.join(&key, &base, &first).await?;
+    let accepted = sam.commit(&join).await?;
+    assert_eq!(accepted.current.epoch, 2);
+    // No subscription was confirmed while the pair was pending.
+    assert!(
+        matches!(recv_room(&mut kim.person.ws).await,RoomEvent::Joined{room,..} if room==key.id())
+    );
+    let incoming = hermod_e2ee::replay::Delivery {
+        attempt: join.attempt(),
+        actor: join.actor(),
+        head: join.head(),
+        wire: join.object(Object::Commit).unwrap(),
+        sealed_join: join.object(Object::SealedJoin),
+        proposals: &[],
+        replacement: None,
+    };
+    assert_eq!(
+        kim.device
+            .receive_change(&key, &base, &incoming, |_, _| unreachable!())?,
+        hermod_e2ee::Applied::Merged
+    );
+    Ok(Contact {
+        kim,
+        sam,
+        key,
+        channel,
+        position: accepted.current,
+        installed: verified,
+        places: vec![first.actor().clone(), join.actor().clone()],
+        last: join,
+    })
+}
+
+pub(super) async fn contact(server: &Server) -> (Person, Person, RoomKey) {
+    let pair = signed_contact(server).await.unwrap();
+    (pair.kim.person, pair.sam.person, pair.key)
+}
+
 struct Prepared {
     kim: Peer,
     sam: Peer,
@@ -204,18 +491,7 @@ async fn prepare(server: &Server) -> anyhow::Result<Prepared> {
     let mut sam = Peer::connect(server, "Sam", sam, &scope, &key).await?;
     let ana = identity(server, "Ana").await?;
     let mut ana = Peer::connect(server, "Ana", ana, &scope, &key).await?;
-    let lookup = Discovery::begin(HOST, None, None, now()).unwrap();
-    let Event::Proposer { proof } = kim
-        .ask(Request::Proposer {
-            lookup: lookup.request().clone(),
-        })
-        .await
-    else {
-        panic!("missing logged key")
-    };
-    let verified = lookup
-        .verify(&proof, &kim.origin.origin(HOST), now())
-        .unwrap();
+    let verified = kim.discover().await;
     let read = || Request::State { room: key.id() };
     let Event::Preparation {
         channel: Some(channel),
@@ -277,44 +553,7 @@ async fn prepare(server: &Server) -> anyhow::Result<Prepared> {
     };
     kim.device
         .synchronize(&base, &kim.origin.origin(HOST), &own, |_, _| false)?;
-    let Event::State { state } = sam.ask(read()).await else {
-        panic!("missing join state")
-    };
-    let Event::Snapshot {
-        position,
-        snapshot,
-        tree,
-        sealed_info,
-        head,
-        signer_leaf,
-    } = sam
-        .ask(Request::Snapshot {
-            position: status.current.clone(),
-        })
-        .await
-    else {
-        panic!("missing tree")
-    };
-    assert_eq!(position, status.current);
-    assert_eq!(signer_leaf, 0);
-    assert_eq!(head, *first.head());
-    let info = sam.fetch(snapshot, &sealed_info).await?;
-    assert_eq!(info, first.object(Object::SealedInfo).unwrap());
-    let tree = sam.fetch(snapshot, &tree).await?;
-    let join = sam.device.join_group(
-        &key,
-        &base,
-        &sam.slot,
-        Join {
-            snapshot: Snapshot {
-                info: &info,
-                tree: &tree,
-            },
-            note: b"",
-            origin: &sam.origin.origin(HOST),
-            state: &state,
-        },
-    )?;
+    let join = sam.join(&key, &base, &first).await?;
     Ok(Prepared {
         kim,
         sam,

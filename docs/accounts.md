@@ -41,6 +41,15 @@ and drops the unfinished recording. Both the speaker and listeners
 get the end of the turn before the change. After checking the new
 group the speaker can press again.
 
+## Confirming a contact
+
+The recipient proves its device before opening the conversation.
+The host checks the invitation and acceptance for this exact pair
+of accounts, room and generation. Both accounts can recover the
+same signed confirmation. A later connection must authenticate
+again. Knowing the room key alone cannot open a confirmed contact
+or retrieve its history.
+
 ## Following a channel move
 
 The device that moves a channel must hold a place in the current
