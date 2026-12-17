@@ -2650,10 +2650,20 @@ impl Db {
         &self,
         room: &str,
     ) -> anyhow::Result<Option<(Option<String>, Option<ChannelState>)>> {
-        let row = sqlx::query("SELECT name, state FROM channels WHERE room_id = ?")
-            .bind(room)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row = sqlx::query(
+            "SELECT c.name, c.state, h.status FROM channels c
+            JOIN authority_heads h ON h.channel=c.id WHERE c.room_id = ?",
+        )
+        .bind(room)
+        .fetch_optional(&self.pool)
+        .await?;
+        // Do not confer authority from a rejected historical roster.
+        // Treating it as absent could also bypass the signed bans.
+        anyhow::ensure!(
+            !row.as_ref()
+                .is_some_and(|r| r.get::<&str, _>("status") == "unknown"),
+            "Channel authority needs verification."
+        );
         Ok(row.map(|row| {
             let state: Option<String> = row.get("state");
             let name: Option<String> = row.get("name");

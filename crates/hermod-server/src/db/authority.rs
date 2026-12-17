@@ -79,6 +79,27 @@ pub(super) async fn preserves(
     Ok(no_new_owners(&before.roster.admins, &after.roster.admins))
 }
 
+// Preserve a local settlement dispute without activating any role.
+// Never infer the chosen Owner from the creator, order or last signer.
+async fn dispute(
+    conn: &mut SqliteConnection,
+    id: i64,
+    domain: &str,
+    admins: &[Admin],
+) -> anyhow::Result<()> {
+    for a in admins.iter().filter(|a| a.level == Level::Owner) {
+        if let Some(local) = principal(conn, &a.address, domain)
+            .await?
+            .filter(|v| v.identity.as_slice() == a.key)
+        {
+            sqlx::query("INSERT OR IGNORE INTO channel_owners(channel,address,identity,incarnation,active) VALUES(?,?,?,?,0)")
+                        .bind(id).bind(local.address).bind(a.key.as_slice()).bind(local.incarnation.0.as_slice()).execute(&mut *conn).await?;
+        }
+    }
+
+    Ok(())
+}
+
 async fn unknown(conn: &mut SqliteConnection, id: i64) -> anyhow::Result<()> {
     sqlx::query("UPDATE authority_heads SET status='unknown' WHERE channel=?")
         .bind(id)
@@ -123,15 +144,7 @@ pub(super) async fn index(
             && let Ok(raw) =
                 serde_json::from_slice::<hermod_proto::moderation::Roster>(&last.roster)
         {
-            for a in raw.admins.iter().filter(|a| a.level == Level::Owner) {
-                if let Some(local) = principal(conn, &a.address, domain)
-                    .await?
-                    .filter(|v| v.identity.as_slice() == a.key)
-                {
-                    sqlx::query("INSERT OR IGNORE INTO channel_owners(channel,address,identity,incarnation,active) VALUES(?,?,?,?,0)")
-                        .bind(id).bind(local.address).bind(a.key.as_slice()).bind(local.incarnation.0.as_slice()).execute(&mut *conn).await?;
-                }
-            }
+            dispute(conn, id, domain, &raw.admins).await?;
         }
         return unknown(conn, id).await;
     };
@@ -153,6 +166,7 @@ pub(super) async fn index(
         .filter(|a| a.level == Level::Owner)
         .collect::<Vec<_>>();
     if !valid_owners(&admins.roster.admins, domain, private) {
+        dispute(conn, id, domain, &admins.roster.admins).await?;
         return unknown(conn, id).await;
     }
     let authority = Authority {
@@ -502,6 +516,73 @@ mod tests {
                 .await?,
             "unknown"
         );
+        Ok(())
+    }
+    #[tokio::test]
+    async fn a_signed_old_handoff_is_not_a_choice_of_private_owner() -> anyhow::Result<()> {
+        let db = Db::open_in_memory().await?;
+        let (kim, key, k) = owner(&db, "Kim").await?;
+        let (sam, _, s) = owner(&db, "Sam").await?;
+        let (ana, _, _) = owner(&db, "Ana").await?;
+        // The former handoff added the recipient while retaining the
+        // departing Owner. The old chain and its signatures are valid.
+        let mut state = ChannelState::start(
+            "den",
+            key.sign_roster(&NextRoster::first("den").roster(vec![k.clone()])),
+        )
+        .unwrap();
+        let next = state
+            .admins(None)
+            .unwrap()
+            .next()
+            .unwrap()
+            .roster(vec![k.clone(), s.clone()]);
+        assert!(state.extend(key.sign_roster(&next)));
+        assert_eq!(state.admins(None).unwrap().roster.admins.len(), 2);
+        existing(&db, "den", &state, kim).await?;
+        // The old rules also let an Owner select a sole foreign Owner.
+        let mut state = ChannelState::start(
+            "other",
+            key.sign_roster(&NextRoster::first("other").roster(vec![k])),
+        )
+        .unwrap();
+        let mut foreign = s;
+        foreign.address = "sam@hermod.test".into();
+        let next = state
+            .admins(None)
+            .unwrap()
+            .next()
+            .unwrap()
+            .roster(vec![foreign]);
+        assert!(state.extend(key.sign_roster(&next)));
+        assert!(state.admins(None).is_some());
+        existing(&db, "other", &state, kim).await?;
+        db.reconcile_authority(HOST).await?;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM authority_heads WHERE status='unknown'"
+            )
+            .fetch_one(&db.pool)
+            .await?,
+            2
+        );
+        assert!(db.channel_by_room("den").await.is_err());
+        assert!(db.channel_by_room("other").await.is_err());
+        let disputed = assignments(&db).await?;
+        assert_eq!(
+            disputed
+                .iter()
+                .map(|(address, _, state)| (address.as_str(), state.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("kim@example.org", "disputed"),
+                ("sam@example.org", "disputed")
+            ]
+        );
+        assert!(db.begin_settlement(kim, HOST).await.is_err());
+        assert!(db.begin_settlement(sam, HOST).await.is_err());
+        db.begin_settlement(ana, HOST).await?;
+        db.erase_settled(ana).await?;
         Ok(())
     }
 }
