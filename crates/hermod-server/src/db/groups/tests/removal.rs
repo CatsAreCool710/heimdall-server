@@ -1,5 +1,6 @@
 use super::*;
 mod channels;
+mod inactivity;
 mod nominations;
 mod refusals;
 use crate::AppState;
@@ -129,7 +130,13 @@ async fn refused_admission_survives_a_replay_gap_and_needs_an_independent_check(
 -> anyhow::Result<()> {
     exercise(Scenario::Refusal).await
 }
+#[tokio::test(flavor = "multi_thread")]
+async fn renewal_invalidates_an_idle_scan_and_a_signed_interval_needs_corroboration()
+-> anyhow::Result<()> {
+    exercise(Scenario::Idle).await
+}
 enum Scenario {
+    Idle,
     Departure,
     Rotate,
     Revoke,
@@ -207,6 +214,9 @@ async fn exercise(scenario: Scenario) -> anyhow::Result<()> {
         Scenario::Rotate => Some(false),
         Scenario::Revoke => Some(true),
         Scenario::Refusal => return refusals::exercise(&server, &room, &mut kim, &bo, place).await,
+        Scenario::Idle => {
+            return inactivity::exercise(&server, &room, &mut kim, &mut bo, place).await;
+        }
     };
     let signed = bo.device.depart(place).unwrap();
     // Login, device signature and the full occupied place must all agree.

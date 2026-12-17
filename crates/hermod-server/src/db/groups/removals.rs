@@ -69,15 +69,27 @@ pub(super) async fn causes(
     conn: &mut SqliteConnection,
     live: &Live,
 ) -> anyhow::Result<Vec<(Admission, Evidence)>> {
-    let rows = sqlx::query("SELECT cause,source,roster,witness FROM removal_causes WHERE room=?")
-        .bind(&live.at.group.room)
-        .fetch_all(&mut *conn)
-        .await?;
+    let rows = sqlx::query(
+        "SELECT cause,source,roster,witness,idle_signer FROM removal_causes WHERE room=?",
+    )
+    .bind(&live.at.group.room)
+    .fetch_all(&mut *conn)
+    .await?;
     let mut all = Vec::new();
     for row in rows {
         let evidence: Evidence = serde_json::from_slice(row.try_get("cause")?)?;
         let target: Admission = serde_json::from_slice(row.try_get("source")?)?;
         let valid = match &evidence.source {
+            Cause::Idle { .. } => {
+                idle::verified(
+                    conn,
+                    live,
+                    &target,
+                    &evidence.source,
+                    row.try_get("idle_signer")?,
+                )
+                .await?
+            }
             Cause::Refused { .. } => {
                 let witness = serde_json::from_slice(row.try_get("witness")?)?;
                 admissions::verified(conn, live, &target, &witness, &evidence.source).await?

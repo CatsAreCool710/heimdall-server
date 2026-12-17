@@ -21,6 +21,7 @@ use sqlx::{Row, SqliteConnection};
 mod admissions;
 mod announcement;
 pub(super) mod channels;
+mod idle;
 mod lists;
 mod live;
 mod nomination;

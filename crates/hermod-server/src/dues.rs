@@ -262,7 +262,13 @@ pub(crate) async fn ask_refreshes(state: &AppState, now: i64) -> anyhow::Result<
         if !waiting.iter().any(|(_, due)| *due == Due::Refresh) {
             raise(state, &room, Due::Refresh).await?;
         }
-        if !waiting
+        if state.db.observes(&room).await? {
+            let _writing = state.room_locks.lock(&room).await;
+            state
+                .observe_idle(&room, now, crate::clock::may_delete_by_time())
+                .await?;
+            state.rooms.lock().stop_paused();
+        } else if !waiting
             .iter()
             .any(|(_, due)| matches!(due, Due::Idle { .. }))
         {

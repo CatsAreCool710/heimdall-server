@@ -1889,7 +1889,7 @@ impl Rooms {
         }
     }
 
-    fn stop_paused(&mut self) {
+    pub(crate) fn stop_paused(&mut self) {
         let stopped: Vec<_> = self
             .rooms
             .values_mut()

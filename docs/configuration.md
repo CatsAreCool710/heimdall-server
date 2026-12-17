@@ -355,9 +355,12 @@ itself.
   change this from the apps.
 - `idle_days` (`90` to start with): days a device may stay away before
   the members' devices take it out of the conversations it is in, from 30
-  to 365. Owners can change this from the apps. Each member's device takes out only devices it saw nothing
-  from for that long itself, so a device in use is never taken out. One
-  that was taken out comes back by itself when it is used again.
+  to 365. Owners can change this from the apps. The server signs an
+  observation for each affected device, measured from the last key
+  renewal or from adoption if the earlier time is unknown. A device
+  carrying the removal must also have evidence for the full interval.
+  A missing observation leaves the conversation paused. An eligible
+  device that was taken out can join again when it is used.
 
 ## `[channels]`
 

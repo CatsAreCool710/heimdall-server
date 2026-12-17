@@ -12,6 +12,8 @@ Start with an empty database and a configuration file that `hermod-server config
 
 ### Accounts and logging in
 
+- Sign an idle observation for each unrenewed admission. Check the last renewal again before accepting a removal.
+
 - Retain a sealed proof for each self-join while its place is occupied. Check signed reports of a failed admission against that proof.
 
 - Ask one confirmed device to carry a removal. Another eligible sender can act at once, including after a refusal.
