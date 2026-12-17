@@ -846,12 +846,17 @@ Every `hermod-server user` command:
   channel can have several. Changing the room key never changes owners.
   Members of other servers can moderate federated channels.
   On first startup the server deletes a channel if the signed roster
-  has several private Owners, a foreign Owner or no local Owner. It
-  closes the current and earlier rooms and queues final notices in
+  has several private Owners, a foreign Owner or no local Owner.
+  It also deletes an old channel whose frozen room still has a pending
+  account deletion, because that deletion cannot identify which
+  registration ended. A completed removal or a server ban does not
+  trigger this rule. The server closes the current and earlier rooms
+  and queues final notices to proven members and following servers in
   one write. Restarting does not repeat the deletion. The offline
   account command never performs startup deletion. Unreadable data
   alone cannot authorize deletion. Staff cannot choose a replacement
-  or list private channels.
+  or list private channels. Offline devices check for retirement on
+  reconnect. A device asks before erasing an old copy it cannot match.
   Handing over a private channel requires a signed acceptance from a
   current local member. Naming a successor offers no early privileges.
   Leaving the channel or server cancels the nomination. The Owner gets

@@ -280,6 +280,44 @@ async fn check_head(
     Ok(())
 }
 
+/// A pre-upgrade deletion did not name an account lifetime. Only the
+/// migration can schedule this closure. Recheck both identities, even
+/// when an offline command already verified this channel's ownership.
+async fn close_old_deletions(conn: &mut SqliteConnection, domain: &str) -> anyhow::Result<()> {
+    let rooms: Vec<String> = sqlx::query_scalar(
+        "SELECT c.room_id FROM pending_old_deletions d
+         JOIN authority_heads h ON h.creation=d.creation
+         JOIN channels c ON c.id=h.channel AND c.room_id=d.room
+         JOIN room_generations g ON g.room=d.room AND g.generation=d.generation
+         WHERE g.phase='awaiting' AND (h.host IS NULL OR h.host=?) ORDER BY c.id",
+    )
+    .bind(domain)
+    .fetch_all(&mut *conn)
+    .await?;
+    for room in rooms {
+        // Keep a verified origin across moves. A room without a signed
+        // roster has only its initial link and no observed MLS group.
+        // That retirement can ask about an old copy, never erase it.
+        sqlx::query(
+            "UPDATE authority_heads SET host=?,origin=COALESCE(origin,?)
+            WHERE channel=(SELECT id FROM channels WHERE room_id=?)",
+        )
+        .bind(domain)
+        .bind(first_link(&room).as_slice())
+        .bind(&room)
+        .execute(&mut *conn)
+        .await?;
+        Db::close_in(conn, &room)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Channel closure failed."))?;
+    }
+    // A moved or replaced room must never inherit a skipped decision.
+    sqlx::query("DELETE FROM pending_old_deletions")
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 impl Db {
     /// Run inside startup, before serving any account requests. The same
     /// write lock serializes reconciliation with creation and settlement.
@@ -315,6 +353,9 @@ impl Db {
             if startup && !super::moved_from(&mut tx, &room).await?.is_empty() {
                 super::retirements::remember(&mut tx, &room, false).await?;
             }
+        }
+        if startup {
+            close_old_deletions(&mut tx, domain).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -596,21 +637,13 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn startup_closes_incompatible_signed_channels_once_and_notifies_members()
-    -> anyhow::Result<()> {
-        use hermod_proto::{
-            JoinTicket, ServerMessage, TicketTerms, control::settlement::ChannelNotice,
-            wire::AccountResult,
-        };
+    async fn before_upgrade(path: &std::path::Path) -> anyhow::Result<Db> {
         use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("hermod.db");
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(
                 SqliteConnectOptions::new()
-                    .filename(&path)
+                    .filename(path)
                     .create_if_missing(true)
                     .foreign_keys(true),
             )
@@ -626,7 +659,125 @@ mod tests {
         }
         .run(&pool)
         .await?;
-        let db = Db { pool };
+        Ok(Db { pool })
+    }
+
+    #[tokio::test]
+    async fn only_a_pending_pre_upgrade_deletion_closes_a_compliant_channel_once()
+    -> anyhow::Result<()> {
+        use ed25519_dalek::{Signer, SigningKey};
+        use hermod_proto::due::{ClosureKind, Due, ServerAccountClosure};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("hermod.db");
+        let db = before_upgrade(&path).await?;
+        let (kim, owner_key, admin) = owner(&db, "Kim").await?;
+        let (sam, _, _) = owner(&db, "Sam").await?;
+        let signer = SigningKey::from_bytes(&rand::random());
+        let public = signer.verifying_key().to_bytes();
+        let id = hermod_proto::federation::key_id(&public);
+        sqlx::query("INSERT INTO federation_keys(id,secret,public,created_at,expires_at) VALUES(?,?,?,1,500)")
+            .bind(&id).bind(signer.to_bytes().to_vec()).bind(public.to_vec()).execute(&db.pool).await?;
+        let signed = |account: &str, kind| Due::Closed {
+            closure: ServerAccountClosure {
+                account: account.into(),
+                kind,
+                at: 100,
+                key: id.clone(),
+                signature: signer
+                    .sign(&ServerAccountClosure::signed_message(account, kind, 100))
+                    .to_bytes()
+                    .to_vec(),
+            },
+        };
+        let deleted = signed("sam@example.org", ClosureKind::Deleted);
+        let roster = |room| {
+            ChannelState::start(
+                room,
+                owner_key.sign_roster(&NextRoster::first(room).roster(vec![admin.clone()])),
+            )
+            .unwrap()
+        };
+        for room in ["pending", "done", "ban", "clear"] {
+            existing(&db, room, &roster(room), kim).await?;
+            db.create_room(room, b"auth", b"sealed", b"tree", false, None)
+                .await?
+                .unwrap();
+        }
+        db.note_member("pending", sam).await?;
+        db.add_due("pending", &Due::Rules, 90).await?;
+        db.add_due("pending", &deleted, 100).await?;
+        let done = db.add_due("done", &deleted, 100).await?;
+        assert_eq!(
+            db.dues_done("done", &[done]).await?,
+            [(done, deleted.clone())]
+        );
+        db.add_due("ban", &signed("ana@example.org", ClosureKind::Banned), 100)
+            .await?;
+        sqlx::query("DELETE FROM users WHERE id=?")
+            .bind(sam)
+            .execute(&db.pool)
+            .await?;
+        db.follow_room("pending", "hermod.test", 100).await?;
+        db.close().await;
+
+        let db = Db::open(&path).await?;
+        db.index_stored(HOST, false).await?;
+        assert_eq!(assignments(&db).await?.len(), 4);
+        assert!(db.channel_by_room("pending").await?.is_some());
+        db.reconcile_authority(HOST).await?;
+        assert!(db.channel_by_room("pending").await?.is_none());
+        assert!(db.dues("pending").await?.is_empty());
+        assert!(db.next_notice(kim, None).await?.is_some());
+        let queued = db.waiting_deliveries("hermod.test", 10).await?;
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].room, "pending");
+        let retirement: Vec<u8> = sqlx::query_scalar(
+            "SELECT creation FROM channel_retirements
+            WHERE host=? AND ended AND generation=1 AND group_digest IS NULL",
+        )
+        .bind(HOST)
+        .fetch_one(&db.pool)
+        .await?;
+        // A later due, even at the same room address, is outside the
+        // frozen decision. A fresh channel gets a fresh creation.
+        existing(&db, "pending", &roster("pending"), kim).await?;
+        db.add_due("pending", &deleted, 200).await?;
+        db.add_due("clear", &deleted, 200).await?;
+        db.close().await;
+        let db = Db::open(&path).await?;
+        db.reconcile_authority(HOST).await?;
+        for room in ["pending", "done", "ban", "clear"] {
+            assert!(db.channel_by_room(room).await?.is_some());
+        }
+        assert_eq!(assignments(&db).await?.len(), 4);
+        assert_eq!(
+            sqlx::query_scalar::<_, Vec<u8>>("SELECT creation FROM member_notices")
+                .fetch_all(&db.pool)
+                .await?,
+            [retirement]
+        );
+        let pending = db.waiting_deliveries("hermod.test", 10).await?;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, queued[0].id);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM channel_retirements")
+                .fetch_one(&db.pool)
+                .await?,
+            1
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn startup_closes_incompatible_signed_channels_once_and_notifies_members()
+    -> anyhow::Result<()> {
+        use hermod_proto::{
+            JoinTicket, ServerMessage, TicketTerms, control::settlement::ChannelNotice,
+            wire::AccountResult,
+        };
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("hermod.db");
+        let db = before_upgrade(&path).await?;
         let (kim, key, k) = owner(&db, "Kim").await?;
         let (sam, _, s) = owner(&db, "Sam").await?;
         let (ana, member, _) = owner(&db, "Ana").await?;
