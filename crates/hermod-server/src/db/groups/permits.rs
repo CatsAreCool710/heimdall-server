@@ -13,9 +13,12 @@ type ActiveRooms = HashMap<String, Weak<RwLock<bool>>>;
 pub(crate) struct Permits(Arc<Mutex<ActiveRooms>>);
 
 #[derive(Clone)]
-pub(crate) struct Permit(Arc<RwLock<bool>>);
+pub(crate) struct Permit(Arc<RwLock<bool>>, Option<Arc<Admission>>);
 
 impl Permit {
+    pub(crate) fn admission(&self) -> Option<&Admission> {
+        self.1.as_deref()
+    }
     pub(crate) fn send<R>(&self, send: impl FnOnce() -> R) -> Option<R> {
         let allowed = self.0.read();
         if !*allowed {
@@ -25,15 +28,15 @@ impl Permit {
     }
 }
 impl Permits {
-    fn issue(&self, room: &str) -> Permit {
+    fn issue(&self, room: &str, member: Option<Arc<Admission>>) -> Permit {
         let mut rooms = self.0.lock();
         if let Some(active) = rooms.get(room).and_then(Weak::upgrade) {
-            return Permit(active);
+            return Permit(active, member);
         }
         rooms.retain(|_, v| v.strong_count() != 0);
         let active = Arc::new(RwLock::new(true));
         rooms.insert(room.into(), Arc::downgrade(&active));
-        Permit(active)
+        Permit(active, member)
     }
     pub(in crate::db) fn pause(&self, room: &str) {
         if let Some(live) = self.0.lock().remove(room).and_then(|w| w.upgrade()) {
@@ -61,6 +64,7 @@ impl Db {
                 .bind(room)
                 .fetch_one(&mut *tx)
                 .await?;
+        let mut member = None;
         if exists {
             let Some(s) = session.filter(|s| s.binding().challenge.room == room) else {
                 return Ok(None);
@@ -74,16 +78,19 @@ impl Db {
             let mut check = live.head.attempt.clone();
             check.operation = Operation::Renew;
             check.control_revision = live.at.control_revision;
+            let Some(place) = live.member(s) else {
+                return Ok(None);
+            };
             if epoch.is_some_and(|e| e != live.at.epoch)
-                || live.member(s).is_none()
                 || live.held(&mut tx).await?
                 || !super::super::rotation::current(&mut tx, &live.key).await?
                 || !access(&mut tx, s, &live.head.channel, &check).await?
             {
                 return Ok(None);
             }
+            member = Some(Arc::new(place.clone()));
         }
-        let permit = self.permits.issue(room);
+        let permit = self.permits.issue(room, member);
         tx.commit().await?;
         Ok(Some(permit))
     }

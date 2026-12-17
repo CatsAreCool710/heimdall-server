@@ -10,6 +10,20 @@ impl Db {
     /// room: one never used there before.
     pub async fn add_due(&self, room: &str, due: &Due, now: i64) -> anyhow::Result<u64> {
         let mut tx = self.begin_write().await?;
+        let id = Self::insert_due(&mut tx, room, due, now).await?;
+        if !matches!(due, Due::History { .. } | Due::Refresh | Due::Rules) {
+            self.permits.pause(room);
+        }
+        tx.commit().await?;
+        Ok(u64::try_from(id)?)
+    }
+
+    pub(super) async fn insert_due(
+        tx: &mut sqlx::SqliteConnection,
+        room: &str,
+        due: &Due,
+        now: i64,
+    ) -> anyhow::Result<i64> {
         let id: i64 = sqlx::query_scalar(
             "INSERT INTO room_due_ids (room, next) VALUES (?, 2)
              ON CONFLICT (room) DO UPDATE SET next = next + 1
@@ -25,18 +39,7 @@ impl Db {
             .bind(now)
             .execute(&mut *tx)
             .await?;
-        if !matches!(due, Due::History { .. } | Due::Refresh | Due::Rules)
-            && sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM room_generations WHERE room=?)",
-            )
-            .bind(room)
-            .fetch_one(&mut *tx)
-            .await?
-        {
-            self.permits.pause(room);
-        }
-        tx.commit().await?;
-        Ok(u64::try_from(id)?)
+        Ok(id)
     }
 
     /// The dues of `room` not carried out yet, oldest first.

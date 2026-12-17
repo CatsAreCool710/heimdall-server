@@ -13,6 +13,7 @@ Start with an empty database and a configuration file that `hermod-server config
 ### Accounts and logging in
 
 - Check holds before granting a turn, forwarding voice and text or keeping a recording. End a turn if a new removal makes its keys unsafe.
+- Deliver sealed history to the device that joined. Removing that device cancels outstanding requests and drops any waiting parts.
 
 - Show and rotate the server's Remove key by generation. Finish existing signed removals on ordinary rotation. Revoke and reissue them after an emergency replacement.
 

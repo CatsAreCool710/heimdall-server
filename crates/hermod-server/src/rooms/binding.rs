@@ -122,15 +122,19 @@ pub(super) async fn control(
                     .record_member_open(user, &session, history::now())
                     .await?;
             }
-            let mut rooms = state.rooms.lock();
-            let Some(c) = rooms
-                .conns
-                .get_mut(&conn)
-                .filter(|c| c.user_id == user && c.account == ch.account.address)
-            else {
-                return Ok(None);
-            };
-            c.binding.current = Some(Arc::new(session));
+            let room = ch.room.clone();
+            {
+                let mut rooms = state.rooms.lock();
+                let Some(c) = rooms
+                    .conns
+                    .get_mut(&conn)
+                    .filter(|c| c.user_id == user && c.account == ch.account.address)
+                else {
+                    return Ok(None);
+                };
+                c.binding.current = Some(Arc::new(session));
+            }
+            crate::handoffs::deliver(state, &room).await?;
             Ok(Some(answer))
         }
         Request::Ownership { candidate, offer } => {

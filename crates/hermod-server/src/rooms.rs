@@ -459,6 +459,14 @@ impl Rooms {
         self.conns.get(&conn)?.keeps.get(room).copied()
     }
 
+    pub(crate) fn bound_user(
+        &self,
+        conn: RoomConnId,
+    ) -> Option<(i64, Option<std::sync::Arc<hermod_proto::binding::Session>>)> {
+        let c = self.conns.get(&conn)?;
+        Some((c.user_id, c.binding.session()))
+    }
+
     /// The connections in `room` of the account at `address`.
     pub fn conns_of_account_in(&self, room: &str, address: &str) -> Vec<RoomConnId> {
         let Some(live) = self.rooms.get(room) else {
@@ -4961,12 +4969,6 @@ async fn handle_inner(
         }
         // The hand-off of history to a joiner comes with its due.
         RoomRequest::HistoryKey { room, key } => {
-            let Some(_permit) = db
-                .send_permit(&room, user_id, session().as_deref(), None)
-                .await?
-            else {
-                return Ok(paused(&room, "history_key"));
-            };
             let answer = crate::handoffs::key_came(state, conn, who.user_id, &room, key).await?;
             if let Err(message) = answer {
                 send(RoomEvent::Error {

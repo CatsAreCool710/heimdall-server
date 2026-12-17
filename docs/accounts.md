@@ -1019,6 +1019,12 @@ stops forwarding voice in progress. It checks the current epoch
 again before storing a recording or message. A device must check
 the room's keys again before sending.
 
+Only a new self-join opens a window for sharing past messages.
+The device signs its own handoff key. For up to seven days from
+the join, the host keeps sealed replies for that admission alone.
+Removing it also erases incomplete replies. Rejoining on the same
+phone does not recover an earlier reply.
+
 Each page of a tree, sealed joining key or list of occupied places
 belongs to one snapshot. If the revision changes during the read,
 start again. Returning members can fetch missed commits and their

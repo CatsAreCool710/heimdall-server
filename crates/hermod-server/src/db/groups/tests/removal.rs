@@ -210,6 +210,72 @@ async fn departure(rotation: Option<bool>) -> anyhow::Result<()> {
     let before = kim.state(&server).await?.open(&origin.key.key).unwrap();
     assert_eq!(before.position, at);
     assert!(!before.held);
+    let history = if rotation.is_none() {
+        use hermod_e2ee::admission::{Gate, Review};
+        let group = live::Live::load(&mut *db.pool.acquire().await?, &room.id())
+            .await?
+            .unwrap();
+        let joined = Base {
+            at: &at,
+            occupied: &group.places,
+            previous: Some((&group.signed, &group.head)),
+            ..base
+        };
+        let state = bo.state(&server).await?;
+        bo.device
+            .synchronize(&joined, &origin, &state, |_, _| false)?;
+        let kim_list = db.device_list(kim.user).await?.unwrap();
+        let bo_list = db.device_list(bo.user).await?.unwrap();
+        assert_eq!(
+            bo.device.review(&joined, true, |p| Review::Authorized(
+                if p.account == place.account {
+                    &bo_list
+                } else {
+                    &kim_list
+                }
+            ))?,
+            Gate::Released
+        );
+        let key = bo.device.make_handoff_key(&room.id())?;
+        let request = hermod_proto::due::Due::History {
+            address: key.address.clone(),
+            device: key.device.clone(),
+            epoch: key.epoch,
+            key: Box::new(key),
+            keep: hermod_proto::Retention::ANY,
+        };
+        let now = crate::history::now();
+        let recipient = db
+            .send_permit(&room.id(), bo.user, Some(&bo.session), None)
+            .await?
+            .unwrap();
+        let other = db
+            .send_permit(&room.id(), kim.user, Some(&kim.session), None)
+            .await?
+            .unwrap();
+        assert!(
+            db.request_history(&room.id(), &request, &other, now)
+                .await?
+                .is_none()
+        );
+        assert!(
+            db.request_history(&room.id(), &request, &recipient, now + 7 * 86400)
+                .await?
+                .is_none()
+        );
+        let id = db
+            .request_history(&room.id(), &request, &recipient, now)
+            .await?
+            .unwrap();
+        let address = hermod_proto::account_key(&place.account.address);
+        assert!(
+            !db.add_bundle_part(&room.id(), id, &address, 1, 0, 2, b"part", now)
+                .await?
+        );
+        Some((id, address))
+    } else {
+        None
+    };
     let send = db
         .send_permit(&room.id(), kim.user, Some(&kim.session), Some(at.epoch))
         .await?
@@ -262,6 +328,22 @@ async fn departure(rotation: Option<bool>) -> anyhow::Result<()> {
         );
     }
     let receipt = db.departure(place, signed.clone(), bo.user, HOST).await?;
+    if let Some((id, address)) = &history {
+        assert!(
+            !db.add_bundle_part(
+                &room.id(),
+                *id,
+                address,
+                1,
+                1,
+                2,
+                b"held",
+                crate::history::now()
+            )
+            .await?
+        );
+        assert!(db.waiting_bundles(&room.id()).await?.is_empty());
+    }
     server
         .rooms
         .lock()
@@ -458,6 +540,20 @@ async fn departure(rotation: Option<bool>) -> anyhow::Result<()> {
         .await?
         .unwrap();
     assert_eq!(after.places, first);
+    if let Some((_, address)) = history {
+        assert!(
+            db.handoff(&room.id(), &address, &place.device)
+                .await?
+                .is_none()
+        );
+        assert!(db.dues(&room.id()).await?.is_empty());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM history_bundles")
+                .fetch_one(&db.pool)
+                .await?,
+            0
+        );
+    }
     assert!(
         db.send_permit(&room.id(), kim.user, Some(&kim.session), Some(at.epoch))
             .await?

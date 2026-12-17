@@ -530,6 +530,12 @@ impl Db {
         }
         .persist(&mut tx, now)
         .await?;
+        if a.operation == Operation::Join {
+            sqlx::query("UPDATE group_admissions SET history_until=? WHERE room=? AND leaf=? AND admission=?")
+                .bind(now.saturating_add(i64::try_from(hermod_proto::handoff::HANDOFF_SECONDS)?))
+                .bind(room).bind(signed.actor.leaf).bind(serde_json::to_vec(&signed.actor)?)
+                .execute(&mut *tx).await?;
+        }
         if adopting {
             for place in &occupied {
                 if place.account.at_home(&key.domain) {

@@ -4,8 +4,8 @@
 //! due and asks one connection at a time, never the joiner's, to carry
 //! it, as it does other dues ([`crate::dues`]). The carrier sends the
 //! keys it holds, sealed to that key, in parts (`history_bundle`): the
-//! first whole set is kept, and given to the account's connections in
-//! the room, now or when one opens it, for 7 days at most. A device is
+//! first whole set waits for that device in that admission for at
+//! most seven days from its join. A device is
 //! handed history once, and once more if it says the keys opened
 //! nothing (`history_bundle_bad`), by another connection. The server
 //! sees none of what is handed.
@@ -66,21 +66,24 @@ pub(crate) async fn key_came(
     if user_id > 0 {
         keep = history::person(keep, db.keep(user_id).await?);
     }
-    // A new key from the same device stands for the one before.
-    if let Some(old) = before.as_ref().and_then(|h| h.due) {
-        db.dues_done(room, &[old]).await?;
-    }
-    let device = key.device.clone();
+    let session = state.rooms.lock().bound_user(conn).and_then(|(_, s)| s);
+    let Some(permit) = db
+        .send_permit(room, user_id, session.as_deref(), None)
+        .await?
+    else {
+        return Ok(Err("History is waiting for the room's keys."));
+    };
     let due = Due::History {
         address: key.address.clone(),
-        device: device.clone(),
+        device: key.device.clone(),
         epoch: key.epoch,
         key: Box::new(key),
         keep,
     };
     let now = history::now();
-    let id = db.add_due(room, &due, now).await?;
-    db.handoff_asked(room, &address, &device, id, now).await?;
+    let Some(id) = db.request_history(room, &due, &permit, now).await? else {
+        return Ok(Err("That hand-off key is not for this device here."));
+    };
     {
         let mut rooms = state.rooms.lock();
         // Never the joiner itself, and after keys that opened nothing,
@@ -152,38 +155,73 @@ pub(crate) async fn bad(
         }
         account_key(&rooms.account(conn))
     };
-    if state.db.bundle_was_bad(room, &address, due).await? {
+    let Some((user, session)) = state.rooms.lock().bound_user(conn) else {
+        return Ok(Err("Open the conversation first."));
+    };
+    let Some(permit) = state
+        .db
+        .send_permit(room, user, session.as_deref(), None)
+        .await?
+    else {
+        return Ok(Err("History is waiting for the room's keys."));
+    };
+    if state
+        .db
+        .bundle_was_bad(room, &address, due, &permit)
+        .await?
+    {
         Ok(Ok(()))
     } else {
         Ok(Err("No history was handed here."))
     }
 }
 
-/// Gives the bundles of `room` that wait to the connections there of
-/// the accounts they are for, and drops them once given.
+/// Each waiting answer goes only to its own bound joiner. An account's
+/// other devices have separate requests even when they join together.
 pub(crate) async fn deliver(state: &AppState, room: &str) -> anyhow::Result<()> {
-    for (address, parts) in state.db.waiting_bundles(room).await? {
-        let given = {
-            let rooms = state.rooms.lock();
-            let conns = rooms.conns_of_account_in(room, &address);
-            for conn in &conns {
-                for p in &parts {
-                    rooms.send(
-                        *conn,
-                        &RoomEvent::HistoryBundle {
-                            room: room.to_string(),
-                            due: p.due,
-                            part: p.part,
-                            parts: p.parts,
-                            data: p.data.clone(),
-                        },
-                    );
-                }
+    for answer in state.db.waiting_bundles(room).await? {
+        let conns = state
+            .rooms
+            .lock()
+            .conns_of_account_in(room, &answer.address);
+        for conn in conns {
+            let Some((user, session)) = state.rooms.lock().bound_user(conn) else {
+                continue;
+            };
+            let Some(permit) = state
+                .db
+                .send_permit(room, user, session.as_deref(), None)
+                .await?
+            else {
+                continue;
+            };
+            if permit.admission() != answer.admission.as_ref() {
+                continue;
             }
-            !conns.is_empty()
-        };
-        if given {
-            state.db.bundles_handed(room, &address).await?;
+            let given = {
+                let rooms = state.rooms.lock();
+                rooms.is_open(conn, room)
+                    && permit
+                        .send(|| {
+                            for p in &answer.parts {
+                                rooms.send(
+                                    conn,
+                                    &RoomEvent::HistoryBundle {
+                                        room: room.to_string(),
+                                        due: p.due,
+                                        part: p.part,
+                                        parts: p.parts,
+                                        data: p.data.clone(),
+                                    },
+                                );
+                            }
+                        })
+                        .is_some()
+            };
+            if given {
+                state.db.bundles_handed(room, answer.due).await?;
+                break;
+            }
         }
     }
     Ok(())
@@ -391,5 +429,39 @@ mod tests {
             .unwrap();
         state.db.sweep_handoffs(history::now() + 1).await.unwrap();
         assert!(state.db.waiting_bundles("r").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn handing_one_reply_to_an_account_keeps_the_other_devices_reply() -> anyhow::Result<()> {
+        let db = Db::open_in_memory().await?;
+        let permit = db.send_permit("r", 1, None, None).await?.unwrap();
+        let mut ids = Vec::new();
+        for n in [1, 2] {
+            let mut k = key(n);
+            k.device = format!("{n:016x}");
+            let due = Due::History {
+                address: k.address.clone(),
+                device: k.device.clone(),
+                epoch: k.epoch,
+                key: Box::new(k),
+                keep: Retention::ANY,
+            };
+            let id = db
+                .request_history("r", &due, &permit, history::now())
+                .await?
+                .unwrap();
+            ids.push(id);
+            assert!(
+                db.add_bundle_part("r", id, "kim@example.org", 1, 0, 1, &[n], history::now())
+                    .await?
+            );
+        }
+        assert_eq!(db.waiting_bundles("r").await?.len(), 2);
+        db.bundles_handed("r", ids[0]).await?;
+        let other = db.waiting_bundles("r").await?;
+        assert_eq!(other.len(), 1);
+        assert_eq!(other[0].due, ids[1]);
+        assert_eq!(other[0].parts[0].data, [2]);
+        Ok(())
     }
 }
