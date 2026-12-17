@@ -12,6 +12,9 @@ Start with an empty database and a configuration file that `hermod-server config
 
 ### Accounts and logging in
 
+- Keep signed local ticket evidence through a move or an expired
+  capacity count. A departure or identity change ends that place.
+
 - Returning devices can check a channel's closure across servers even
   after notices expire or another device has acknowledged.
 

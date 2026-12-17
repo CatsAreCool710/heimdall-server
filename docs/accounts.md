@@ -934,3 +934,13 @@ Linking devices, the recovery key and changing an account's encryption
 keys happen between a person's own devices; the server only passes
 encrypted data along. See the apps' guides, and
 [devices and recovery](../protocol/docs/encryption.md#devices-and-recovery).
+
+## Evidence for a local channel member
+
+A recent open only counts against capacity. The host checks the
+account signature, ticket key, issuer on the verified roster and
+ticket terms separately. The place follows the same channel across
+moves. Signatures still refer to the room where the member joined.
+A guest cannot take ownership. A departure or identity change
+revokes the place and cancels nominations. A later open alone cannot
+restore either. The server deletes this evidence with the channel.

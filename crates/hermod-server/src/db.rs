@@ -36,6 +36,7 @@ mod messages;
 mod name_controls;
 mod notices;
 mod ownership;
+mod places;
 mod reports;
 mod retirements;
 mod security;
@@ -3403,6 +3404,10 @@ impl Db {
             .await?;
         if crate::clock::may_delete_by_time() {
             self.retire_unopened(crate::history::now()).await?;
+            sqlx::query("DELETE FROM account_places WHERE guest_until<=?")
+                .bind(crate::history::now())
+                .execute(&self.pool)
+                .await?;
             sqlx::query("DELETE FROM member_notices WHERE expires<=?")
                 .bind(crate::history::now())
                 .execute(&self.pool)

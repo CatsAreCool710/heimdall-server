@@ -303,6 +303,9 @@ impl Db {
         .await?;
         for room in pending {
             check_head(&mut tx, &room, domain, startup).await?;
+            if startup {
+                super::places::recover(&mut tx, &room, None).await?;
+            }
             if startup && !super::moved_from(&mut tx, &room).await?.is_empty() {
                 super::retirements::remember(&mut tx, &room, false).await?;
             }
@@ -668,8 +671,10 @@ mod tests {
             &TicketTerms::default(),
             90,
         );
-        db.join_with_ticket("den", ana, &accept, &grant, None, false)
-            .await?;
+        // Write the pre-upgrade fixture through the columns in 0004.
+        sqlx::query("INSERT INTO channel_members(room,user_id,last_open,join_accept,join_ticket) VALUES('den',?,unixepoch(),?,?)")
+            .bind(ana).bind(serde_json::to_string(&accept)?).bind(serde_json::to_string(&grant)?)
+            .execute(&db.pool).await?;
         db.follow_room("foreign", "hermod.test", 100).await?;
         db.follow_room("kept", "hermod.test", 100).await?;
         db.note_member("den", visitor).await?;

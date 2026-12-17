@@ -49,6 +49,7 @@ impl Db {
         guest_until: Option<i64>,
         listener: bool,
     ) -> anyhow::Result<()> {
+        let mut tx = self.begin_write().await?;
         sqlx::query(
             "INSERT INTO channel_members
                  (room, user_id, last_open, join_accept, join_ticket, guest_until, listener)
@@ -65,8 +66,11 @@ impl Db {
         .bind(serde_json::to_string(ticket)?)
         .bind(guest_until)
         .bind(listener)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        super::places::revoke(&mut tx, user_id, Some(room)).await?;
+        super::places::recover(&mut tx, room, Some(user_id)).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -185,6 +189,9 @@ impl Db {
         .await?
         .rows_affected()
             > 0;
+        if ended {
+            super::places::revoke(&mut tx, user_id, Some(room)).await?;
+        }
         tx.commit().await?;
         Ok(ended)
     }

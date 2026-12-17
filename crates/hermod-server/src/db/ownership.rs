@@ -8,7 +8,6 @@ use super::{
     notices,
 };
 use hermod_proto::{
-    JoinAccept, TicketRecord,
     binding::{Account, Channel, Id, Session},
     control::{
         Accepted, Assignment, Authority, Change, Consent, CurrentMember, OwnerChange, Reply,
@@ -18,7 +17,6 @@ use hermod_proto::{
     keys::SignedDeviceList,
     moderation::ChannelState,
     record::{Digest, Signed},
-    same_address,
     wire::{self, Mutation},
 };
 use sqlx::{Row, SqliteConnection};
@@ -110,36 +108,7 @@ impl Live {
         {
             return Ok(false);
         }
-        let Some(row) = sqlx::query(
-            "SELECT m.join_accept,m.join_ticket
-            FROM account_lifetimes a JOIN users u ON a.account=u.id
-            JOIN channel_members m ON m.user_id=a.account
-            WHERE a.incarnation=? AND NOT a.fenced AND NOT u.disabled AND m.room=?
-            AND m.guest_until IS NULL AND m.join_accept IS NOT NULL AND m.join_ticket IS NOT NULL",
-        )
-        .bind(who.incarnation.0.as_slice())
-        .bind(room)
-        .fetch_optional(conn)
-        .await?
-        else {
-            return Ok(false);
-        };
-        let Ok(accept) = serde_json::from_str::<JoinAccept>(row.try_get("join_accept")?) else {
-            return Ok(false);
-        };
-        let Ok(ticket) = serde_json::from_str::<TicketRecord>(row.try_get("join_ticket")?) else {
-            return Ok(false);
-        };
-        Ok(!accept.is_guest()
-            && same_address(&accept.address, &who.address)
-            && accept.holds(room, &who.identity)
-            && ticket.taken_with(room, &accept)
-            && self.state.admins(None).is_some_and(|a| {
-                a.roster
-                    .admins
-                    .iter()
-                    .any(|s| same_address(&s.address, &ticket.by) && ticket.holds(room, &s.key))
-            }))
+        super::places::eligible(conn, self.id, who).await
     }
 
     async fn pending(
@@ -392,6 +361,7 @@ pub(super) async fn lapse(
     user: i64,
     room: Option<&str>,
 ) -> anyhow::Result<bool> {
+    let revoked = super::places::revoke(conn, user, room).await?;
     let grants = sqlx::query(
         "SELECT d.offer,d.grant_record,d.channel,o.identity,o.incarnation,o.address,h.creation,h.host,h.origin
         FROM channel_designations d JOIN account_lifetimes a ON a.incarnation=d.candidate
@@ -439,7 +409,7 @@ pub(super) async fn lapse(
             .bind(r.try_get::<&str,_>("address")?).bind(&notice.channel.host).bind(serde_json::to_vec(&notice)?)
             .execute(&mut *conn).await?;
     }
-    Ok(!grants.is_empty())
+    Ok(revoked || !grants.is_empty())
 }
 
 impl Db {
@@ -900,6 +870,84 @@ mod tests {
             state.admins(None).unwrap().roster.admins,
             [admin(&pair.candidate)]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn verified_membership_follows_the_channel_across_a_move() -> anyhow::Result<()> {
+        let pair = Pair::setup().await?;
+        pair.join().await?;
+        let live = pair.live().await?;
+        let new_room = hermod_e2ee::RoomKey::random().id();
+        assert!(
+            pair.db
+                .create_room(room(), b"auth", b"sealed", b"tree", false, None)
+                .await?
+                .unwrap()
+        );
+        assert_eq!(
+            pair.db
+                .move_channel(&super::super::ChannelMove {
+                    domain: HOST,
+                    open: false,
+                    per_account: 0,
+                    private_per_account: 0,
+                    room: room(),
+                    new_room: &new_room,
+                    name: None,
+                    state: &live.state,
+                    epoch: 0,
+                    data: b"sealed note",
+                    version: 1,
+                    signature: b"signature",
+                })
+                .await?,
+            Ok(false)
+        );
+        pair.db.sweep_moved_rooms(crate::history::now() + 1).await?;
+        {
+            let mut conn = pair.db.pool.acquire().await?;
+            let moved = Live::load(&mut conn, &new_room, HOST, pair.holding)
+                .await?
+                .unwrap();
+            assert_eq!(moved.head.channel, live.head.channel);
+            assert!(moved.admits(&mut conn, &new_room, &pair.candidate).await?);
+        }
+        assert!(pair.db.close_channel(&new_room).await?.is_some());
+        assert!(pair.db.next_notice(pair.sam, None).await?.is_some());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM account_places")
+                .fetch_one(&pair.db.pool)
+                .await?,
+            0
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn signed_membership_outlasts_capacity_but_never_a_departure() -> anyhow::Result<()> {
+        let pair = Pair::setup().await?;
+        let live = pair.live().await?;
+        pair.join().await?;
+        sqlx::query("UPDATE channel_members SET last_open=1")
+            .execute(&pair.db.pool)
+            .await?;
+        pair.db.sweep().await?;
+        assert!(pair.db.join_of(room(), pair.sam).await?.is_none());
+        let eligible = || async {
+            live.admits(&mut *pair.db.pool.acquire().await?, room(), &pair.candidate)
+                .await
+        };
+        assert!(eligible().await?);
+        pair.db
+            .suspend("Sam", crate::history::now() + 3600, "review")
+            .await?;
+        assert!(!eligible().await?);
+        pair.db.unsuspend("Sam", crate::history::now()).await?;
+        assert!(eligible().await?);
+        assert!(pair.db.forget_member(room(), pair.sam).await?);
+        pair.db.note_member(room(), pair.sam).await?;
+        assert!(!eligible().await?);
         Ok(())
     }
 
