@@ -130,6 +130,10 @@ pub(crate) async fn in_rooms_of(
     rooms.sort_unstable();
     rooms.dedup();
     for room in rooms {
+        if user_id > 0 && matches!(due, Due::Devices { .. }) && state.db.observes(&room).await? {
+            // The directory transaction covered all hosted admissions.
+            continue;
+        }
         raise(state, &room, due.clone()).await?;
     }
     Ok(())

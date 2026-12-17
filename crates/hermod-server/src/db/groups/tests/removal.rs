@@ -12,6 +12,7 @@ use hermod_proto::{
 };
 
 struct Member {
+    secret: AccountSecret,
     user: i64,
     slot: Enrollment,
     device: Device,
@@ -52,6 +53,7 @@ impl Member {
         let proof = slot.proof(&device, HOST, pending.challenge(), &list)?;
         let session = pending.accept(proof.clone(), &list, now).unwrap();
         Ok(Self {
+            secret,
             user,
             slot,
             device,
@@ -269,5 +271,147 @@ async fn signed_departure_is_durable_exact_and_carried_by_another_member() -> an
         })?,
         Applied::Removed
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directory_change_covers_offline_places_and_withdraws_only_its_own_cause()
+-> anyhow::Result<()> {
+    use hermod_proto::proposed::Superseding;
+    let db = Db::open_in_memory().await?;
+    let server = AppState::open(
+        Arc::new(Config {
+            domain: HOST.into(),
+            ..Default::default()
+        }),
+        db.clone(),
+        false,
+    )
+    .await?;
+    let key = server.key_log.current_proposer().await?;
+    let room = RoomKey::random();
+    let group = Device::open(None).await?.fresh_group(&room, 1)?;
+    let mut kim = Member::new(&db, &group, "kim").await?;
+    let observer = Member::new(&db, &group, "bo").await?;
+    let channel = Channel {
+        host: HOST.into(),
+        creation: Id::fresh(),
+        origin_hash: first_link(&group.room),
+    };
+    let at = Position {
+        group,
+        epoch: 0,
+        revision: 1,
+        control_revision: 0,
+    };
+    let first = [kim.slot.admission(0, Some(0))?];
+    let place = &first[0];
+    let base = Base {
+        channel: &channel,
+        at: &at,
+        occupied: &first,
+        installed: Some(&key),
+        previous: None,
+    };
+    let start = kim.device.start_group(&room, &base, &kim.slot)?;
+    let at = kim.commit(&db, &room, &key, &start).await?;
+    let state = kim.state(&server).await?;
+    let keys = crate::federation::keys::published(&db, crate::history::now()).await?;
+    let origin = keys[0].origin(HOST);
+    assert!(!state.open(&origin.key.key).unwrap().held);
+    let head = start.head().open(&place.device_key).unwrap();
+    let base = Base {
+        at: &at,
+        previous: Some((start.head(), &head)),
+        ..base
+    };
+    kim.device
+        .synchronize(&base, &origin, &state, |_, _| false)?;
+    let sign = |version, key| {
+        kim.secret.sign_device_list(
+            &place.account.address,
+            version,
+            vec![DeviceEntry {
+                device: place.device.clone(),
+                key,
+            }],
+        )
+    };
+    let changed = sign(2, observer.device.device_key());
+    let restored = sign(3, place.device_key.to_vec());
+    let again = sign(4, observer.device.device_key());
+    let latest = sign(5, place.device_key.to_vec());
+    // A late failure writing the transparency log must leave the room
+    // and the previously verified list untouched.
+    sqlx::query("CREATE TRIGGER fail_list BEFORE INSERT ON key_log BEGIN SELECT RAISE(ABORT,'test list failure'); END")
+        .execute(&db.pool).await?;
+    let error = db
+        .set_device_list(kim.user, 2, &changed, 100, &[vec![7]])
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("test list failure"));
+    sqlx::query("DROP TRIGGER fail_list")
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(kim.state(&server).await?, state);
+    assert!(db.set_device_list(kim.user, 2, &changed, 0, &[]).await?);
+    assert!(server.group_state(kim.user, &kim.session).await?.is_none());
+    let pending = observer.state(&server).await?;
+    let held = pending.open(&origin.key.key).unwrap();
+    assert!(held.held);
+    assert_eq!(held.proposals.len(), 1);
+    assert_eq!(held.proposals[0].target.place, *place);
+    assert!(held.available[0].source.covers_delisting(place, &changed));
+    assert_eq!(held.position.revision, at.revision + 1);
+    let base = Base {
+        at: &held.position,
+        ..base
+    };
+    kim.device
+        .synchronize(&base, &origin, &pending, |_, _| false)?;
+    assert!(db.set_device_list(kim.user, 3, &restored, 0, &[]).await?);
+    assert!(!db.set_device_list(kim.user, 2, &changed, 0, &[]).await?);
+    let released = observer.state(&server).await?;
+    let clear = released.open(&origin.key.key).unwrap();
+    assert!(!clear.held);
+    assert!(clear.proposals.is_empty());
+    assert_eq!(clear.canceled.len(), 1);
+    let base = Base {
+        at: &clear.position,
+        ..base
+    };
+    kim.device.synchronize(
+        &base,
+        &origin,
+        &released,
+        |_, c| matches!(&c.superseding,Superseding::Devices{list} if list==&restored),
+    )?;
+    let left = kim.device.depart(place).unwrap();
+    assert!(db.departure(place, left, kim.user, HOST).await?.is_some());
+    let leave = observer
+        .state(&server)
+        .await?
+        .open(&origin.key.key)
+        .unwrap();
+    assert_eq!(leave.proposals.len(), 1);
+    assert!(db.set_device_list(kim.user, 4, &again, 0, &[]).await?);
+    let both = observer
+        .state(&server)
+        .await?
+        .open(&origin.key.key)
+        .unwrap();
+    assert_eq!(both.proposals.len(), 1);
+    assert_eq!(both.proposals[0].proposal, leave.proposals[0].proposal);
+    assert_eq!(both.proposals[0].target.overlaps.len(), 1);
+    assert!(db.set_device_list(kim.user, 5, &latest, 0, &[]).await?);
+    let still = observer
+        .state(&server)
+        .await?
+        .open(&origin.key.key)
+        .unwrap();
+    assert!(still.held);
+    assert_eq!(still.proposals, leave.proposals);
+    assert_eq!(still.available, leave.available);
+    assert_eq!(still.canceled.len(), 2);
     Ok(())
 }

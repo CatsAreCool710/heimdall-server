@@ -182,7 +182,7 @@ impl AppState {
             return Ok(None);
         }
         let held = live.held(&mut tx).await? || active != live.key;
-        let mut prior = Vec::new();
+        let mut prior = removals::Queue::default();
         if let Some(row) =
             sqlx::query("SELECT revision,state,backing FROM group_batches WHERE room=?")
                 .bind(room)

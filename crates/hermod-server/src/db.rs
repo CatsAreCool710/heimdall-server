@@ -2064,6 +2064,7 @@ impl Db {
         if done.rows_affected() != 1 {
             return Ok(false);
         }
+        groups::directory_changed(&mut tx, user_id, version, list).await?;
         keylog::log(&mut tx, log_size, logged).await?;
         tx.commit().await?;
         Ok(true)

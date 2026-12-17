@@ -12,6 +12,8 @@ Start with an empty database and a configuration file that `hermod-server config
 
 ### Accounts and logging in
 
+- Check every local group admission when a signed device list changes. Keep proof when a later list restores the device.
+
 - A signed departure affects just the named admission. Hold the group until a remaining device commits the host's verified Remove.
 
 - Bind tree, sealed joining key and admission pages to a single group revision. Return the original change and its backing for offline replay.

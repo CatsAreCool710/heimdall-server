@@ -1003,3 +1003,9 @@ reason before acknowledging it. The remaining devices can verify the
 host's proposed removal against that signed request. Only a member
 outside the target set can commit. The host saves the original
 proposal with the commit for returning devices.
+
+A signed device list takes effect in all the account's hosted groups
+at once, including rooms nobody has open. The server compares both
+the device identifier and its key. A newer signed list that restores
+both cancels only that reason for removal. The server retains the
+signed correction for devices that missed it during the same epoch.

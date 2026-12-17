@@ -70,15 +70,21 @@ pub(super) async fn causes(
 ) -> anyhow::Result<Vec<(Admission, Evidence)>> {
     let rows = sqlx::query("SELECT cause,source FROM removal_causes WHERE room=?")
         .bind(&live.at.group.room)
-        .fetch_all(conn)
+        .fetch_all(&mut *conn)
         .await?;
     let mut all = Vec::new();
     for row in rows {
         let evidence: Evidence = serde_json::from_slice(row.try_get("cause")?)?;
         let target: Admission = serde_json::from_slice(row.try_get("source")?)?;
+        let valid = match &evidence.source {
+            Cause::Delisted { .. } => lists::current(&mut *conn, &target)
+                .await?
+                .is_some_and(|list| evidence.source.covers_delisting(&target, &list)),
+            _ => evidence.source.covers_departure(&target),
+        };
         ensure!(
-            live.places.contains(&target) && evidence.source.covers_departure(&target),
-            "Unverified departure"
+            live.places.contains(&target) && valid,
+            "Unverified removal source"
         );
         all.push((target, evidence));
     }
@@ -109,14 +115,20 @@ fn fits(state: &State) -> bool {
     .is_some()
 }
 
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct Queue {
+    pub items: Vec<Proposed>,
+    pub canceled: Vec<hermod_proto::proposed::Cancellation>,
+}
+
 pub(super) async fn batch(
     conn: &mut SqliteConnection,
     live: &mut Live,
     issuer: Issuance,
     held: bool,
     active: &Proposer,
-    prior: Vec<Proposed>,
-) -> anyhow::Result<(State, Vec<Proposed>)> {
+    prior: Queue,
+) -> anyhow::Result<(State, Queue)> {
     let mut state = State {
         issuer,
         position: live.at.clone(),
@@ -128,12 +140,15 @@ pub(super) async fn batch(
         proposals: vec![],
         available: vec![],
         missing: vec![],
-        canceled: vec![],
+        canceled: prior.canceled.clone(),
     };
     let all = causes(conn, live).await?;
-    let mut saved = Vec::new();
+    let mut saved = Queue {
+        items: vec![],
+        canceled: prior.canceled,
+    };
     let storage = Storage::new(conn);
-    for old in &prior {
+    for old in &prior.items {
         live.observer.cancel(&storage, old.target.reference)?;
     }
     if all.is_empty() || &live.key != active {
@@ -149,7 +164,7 @@ pub(super) async fn batch(
     let mut full = false;
     for chunk in all.chunk_by(|a, b| a.0.leaf == b.0.leaf) {
         let (place, e) = &chunk[0];
-        let proposal = match prior.iter().find(|item| item.target.place == *place) {
+        let proposal = match prior.items.iter().find(|item| item.target.place == *place) {
             Some(item) => item.proposal.clone(),
             None => signer.remove(live.observer.target(&current, place)?)?,
         };
@@ -162,7 +177,7 @@ pub(super) async fn batch(
             reference: result.reference,
             overlaps: chunk[1..].iter().map(|(_, e)| e.id).collect(),
         };
-        saved.push(Proposed {
+        saved.items.push(Proposed {
             proposal: proposal.clone(),
             target: target.clone(),
         });

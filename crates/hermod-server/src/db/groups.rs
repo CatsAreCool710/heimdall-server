@@ -18,7 +18,9 @@ use hermod_proto::{
     wire::{Change, Event, Mutation},
 };
 use sqlx::{Row, SqliteConnection};
+mod lists;
 mod live;
+pub(super) use lists::changed as directory_changed;
 mod removals;
 mod replay;
 mod snapshot;
@@ -505,6 +507,16 @@ impl Db {
         }
         .persist(&mut tx, now)
         .await?;
+        if adopting {
+            for place in &occupied {
+                if place.account.at_home(&key.domain) {
+                    let Some(list) = lists::current(&mut tx, place).await? else {
+                        return Ok(refuse(Reason::MissingProof));
+                    };
+                    lists::apply(&mut tx, place, &list).await?;
+                }
+            }
+        }
         finish(tx, session, m, next, Outcome::Accepted, Some(a.attempt)).await
     }
 }
