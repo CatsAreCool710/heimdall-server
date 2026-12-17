@@ -1038,6 +1038,99 @@ fn token_login(token: &str, device: Option<&str>) -> ClientMessage {
     }
 }
 
+#[tokio::test]
+async fn only_fresh_logins_can_delete_and_the_result_survives_lost_delivery_and_name_reuse() {
+    use hermod_proto::{
+        binding::Id,
+        control::settlement::{DeleteAccount, DeletionResult},
+        record::Digest,
+        wire::{AccountRequest, AccountResult},
+    };
+    let server = start().await;
+    let db = &server.db;
+    let kim = db.find_user("Kim").await.unwrap().unwrap();
+    let owner = ChannelAdmin::named(db, "Kim").await;
+    let token = db
+        .issue_token(kim.id, TokenKind::Device, "a device")
+        .await
+        .unwrap();
+    let (mut saved, welcome) = first_reply(&server.url, token_login(&token, None)).await;
+    assert!(matches!(welcome, ServerMessage::Welcome { .. }));
+    let control = |action| ClientMessage::AccountControl {
+        action: Box::new(action),
+    };
+    let request = Id::fresh();
+    send(
+        &mut saved,
+        control(AccountRequest::DeletionPlan { request }),
+    )
+    .await;
+    assert!(
+        matches!(recv(&mut saved).await,ServerMessage::Error{message} if message.contains("password"))
+    );
+    let mut a = login_as(&server.url, "Kim", "kim-review-01").await.0;
+    let mut b = login_as(&server.url, "Kim", "kim-review-02").await.0;
+    let mut reviews = Vec::new();
+    for (socket, id) in [(&mut a, request), (&mut b, Id::fresh())] {
+        send(
+            socket,
+            control(AccountRequest::DeletionPlan { request: id }),
+        )
+        .await;
+        let ServerMessage::AccountControl { answer } = recv(socket).await else {
+            panic!("expected review")
+        };
+        let AccountResult::DeletionPlan { plan, challenge } = *answer else {
+            panic!()
+        };
+        assert_eq!(plan.plan, request);
+        assert_eq!(plan.total, 0);
+        reviews.push((plan, challenge));
+    }
+    assert_eq!(reviews[0].0, reviews[1].0);
+    assert_ne!(reviews[0].1, reviews[1].1);
+    let request = Id::fresh();
+    let confirmation = owner
+        .0
+        .confirm_deletion(&DeleteAccount {
+            reviewed: reviews[0].0.clone(),
+            request,
+            challenge: reviews[0].1,
+            confirmed: true,
+        })
+        .unwrap();
+    let proof = confirmation.digest();
+    let lookup = |proof| ClientMessage::DeletionReceipt {
+        proof,
+        protocol: PROTOCOL_VERSION,
+    };
+    let finish = control(AccountRequest::DeleteAccount { confirmation });
+    assert!(matches!(
+        first_reply(&server.url, lookup(proof)).await.1,
+        ServerMessage::Error { .. }
+    ));
+    send(&mut b, finish.clone()).await;
+    assert!(matches!(recv(&mut b).await, ServerMessage::Error { .. }));
+    assert!(db.find_user("Kim").await.unwrap().is_some());
+    send(&mut a, finish).await;
+    let reply = recv(&mut a).await;
+    let ServerMessage::AccountControl { answer } = &reply else {
+        panic!("missing deletion result {reply:?}")
+    };
+    assert!(
+        matches!(**answer,AccountResult::DeletionResult{decision:DeletionResult::Deleted{request:id,..}} if id==request)
+    );
+    assert!(db.find_user("Kim").await.unwrap().is_none());
+    let new = db.create_user("Kim", PASSWORD).await.unwrap().id;
+    assert_ne!(kim.id, new);
+    assert_eq!(first_reply(&server.url, lookup(proof)).await.1, reply);
+    assert!(matches!(
+        first_reply(&server.url, lookup(Digest([0; 32]))).await.1,
+        ServerMessage::Error { .. }
+    ));
+    assert_eq!(db.find_user("Kim").await.unwrap().unwrap().id, new);
+}
+
 /// Many logins at the same moment: no more than the limit get in, however
 /// they interleave.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

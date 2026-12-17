@@ -258,6 +258,13 @@ async fn check_head(
     for current in old {
         let address = current.try_get::<&str, _>("address")?;
         if !owners.iter().any(|o| account_key(&o.address) == address) {
+            super::deletion::settled(
+                conn,
+                room,
+                Some(current.try_get("holding")?),
+                &authority.roster.0,
+            )
+            .await?;
             sqlx::query("DELETE FROM channel_owners WHERE holding=?")
                 .bind(current.try_get::<&[u8], _>("holding")?)
                 .execute(&mut *conn)

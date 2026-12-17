@@ -452,6 +452,7 @@ impl Db {
         room: &str,
     ) -> anyhow::Result<Option<Vec<String>>> {
         super::retirements::remember(conn, room, true).await?;
+        super::deletion::settled(conn, room, None, b"channel closed").await?;
         super::notices::record(conn, room, None).await?;
         let done = sqlx::query("DELETE FROM channels WHERE room_id = ?")
             .bind(room)

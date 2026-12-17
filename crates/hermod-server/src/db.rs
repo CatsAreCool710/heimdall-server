@@ -25,6 +25,7 @@ mod across;
 mod actions;
 pub(crate) mod authority;
 mod channel_control;
+pub(crate) mod deletion;
 mod dues;
 mod federation;
 mod freezes;
@@ -3386,6 +3387,8 @@ impl Db {
             .execute(&self.pool)
             .await?;
         for sql in [
+            "DELETE FROM deletion_results WHERE expires<=unixepoch()",
+            "DELETE FROM deletion_plans WHERE touched<=unixepoch()-30*86400",
             // A moved room's are kept as long as it is: members who were
             // away need them to read where the channel went.
             "DELETE FROM room_commits WHERE created_at < unixepoch() - 30 * 86400
@@ -3696,6 +3699,7 @@ mod tests {
             (25, "ae23ef4f49f01235"),
             (26, "a31e1bb1bd00a3b9"),
             (27, "22a39eb4a5b2057b"),
+            (28, "1cd43b9315dd1acb"),
         ];
         let found = MIGRATOR
             .iter()

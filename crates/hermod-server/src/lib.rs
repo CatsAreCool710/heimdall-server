@@ -1059,7 +1059,25 @@ pub(crate) async fn run_session(
         }
     };
 
+    if let ClientMessage::DeletionReceipt { protocol, proof } = first {
+        let answer = if protocol == PROTOCOL_VERSION && state.limits.allow(&addr) {
+            state.db.deletion_result(proof).await.ok().flatten()
+        } else {
+            None
+        };
+        let message = match answer {
+            Some(answer) => ServerMessage::AccountControl {
+                answer: Box::new(answer),
+            },
+            None => ServerMessage::Error {
+                message: "No deletion receipt is available.".into(),
+            },
+        };
+        let _ = tx.send(Outbound::Text(message.to_json()));
+        return finish(tx, writer).await;
+    }
     let Some(LoggedIn {
+        fresh,
         conn,
         user_id,
         name,
@@ -1175,6 +1193,7 @@ pub(crate) async fn run_session(
                 }
                 Ok(msg) => {
                     let session = Session {
+                        fresh,
                         staff_login,
                         conn,
                         user_id,
@@ -1258,6 +1277,7 @@ async fn finish_with(tx: OutTx, mut writer: tokio::task::JoinHandle<()>, close: 
 /// Who a logged-in connection is.
 #[derive(Clone, Copy)]
 pub(crate) struct Session<'a> {
+    fresh: Option<db::deletion::Fresh>,
     pub(crate) staff_login: hermod_proto::binding::Id,
     pub(crate) conn: ConnId,
     pub(crate) user_id: i64,
@@ -1320,6 +1340,7 @@ fn app_may(msg: &ClientMessage) -> bool {
         | ClientMessage::BotRequest { .. }
         | ClientMessage::ForgetDevice { device: Some(_) }
         | ClientMessage::ListDevices
+        | ClientMessage::DeletionReceipt {..}
         | ClientMessage::LoginLink
         | ClientMessage::ChangePasswordStart { .. }
         | ClientMessage::ChangePasswordFinish { .. }
@@ -1353,6 +1374,7 @@ async fn handle_inner(
     msg: ClientMessage,
 ) -> anyhow::Result<()> {
     let Session {
+        fresh,
         staff_login,
         conn,
         user_id,
@@ -1388,7 +1410,44 @@ async fn handle_inner(
                     state.hub.lock().send_first_party(user_id, &next);
                 }
             }
-            _ => send(error("Ownership reconciliation is pending.")),
+            action => {
+                let Some(fresh) = fresh else {
+                    return Ok(send(error(
+                        "Log in with your password again to review account deletion.",
+                    )));
+                };
+                let _publishing = state.account_changes.lock().await;
+                match db.settlement(state, user_id, fresh, action).await {
+                    Ok(Some(answer)) => {
+                        let deleted = matches!(
+                            answer,
+                            hermod_proto::wire::AccountResult::DeletionResult {
+                                decision:
+                                    hermod_proto::control::settlement::DeletionResult::Deleted { .. }
+                            }
+                        );
+                        let message = ServerMessage::AccountControl {
+                            answer: Box::new(answer),
+                        };
+                        if deleted {
+                            {
+                                let mut hub = state.hub.lock();
+                                hub.kick_others(user_id, conn, "Your account was deleted.");
+                                hub.end_conn(conn, &message);
+                            }
+                            admin::broadcast_state(state).await;
+                        } else {
+                            send(message)
+                        }
+                    }
+                    Ok(None) => send(error(
+                        "Log in again and review your channels before deleting your account.",
+                    )),
+                    Err(_) => send(error(
+                        "Account settlement is incomplete. Review your channels again.",
+                    )),
+                }
+            }
         },
         // Handled by the connection loop, which keeps the room budget.
         ClientMessage::Room { .. } => {}
@@ -2033,7 +2092,8 @@ async fn handle_inner(
                     .kick_device(user_id, id, "You were logged out.");
             }
         }
-        ClientMessage::LoginStart { .. }
+        ClientMessage::DeletionReceipt { .. }
+        | ClientMessage::LoginStart { .. }
         | ClientMessage::LoginFinish { .. }
         | ClientMessage::LoginCode { .. }
         | ClientMessage::TokenLogin { .. }
@@ -2094,6 +2154,7 @@ async fn push_subscribe(
 }
 
 struct LoggedIn {
+    fresh: Option<db::deletion::Fresh>,
     conn: ConnId,
     user_id: i64,
     name: String,
@@ -2162,6 +2223,7 @@ async fn login(
     // OAuth token; and whether it may take over a device id another device
     // token holds (a login with the password or a one-time link may).
     let (mut first_party, mut take_over) = (true, true);
+    let password = matches!(first, ClientMessage::LoginStart { .. });
     let (mut account, device, mut device_token): (Account, Option<String>, Option<i64>) =
         match first {
             ClientMessage::LoginStart {
@@ -2579,6 +2641,7 @@ async fn login(
         }
     }
     Some(LoggedIn {
+        fresh: password.then(|| db::deletion::Fresh::password(account.auth_generation)),
         conn,
         user_id: account.id,
         name: account.username,

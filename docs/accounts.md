@@ -610,6 +610,24 @@ gives no reason; see [account commands](#account-commands). A suspension
 takes the account out of no conversation's encryption: the server keeps
 its devices out of every conversation while it lasts.
 
+#### Deleting your own account
+
+Log in again with your password and any second factor. A saved device
+login or one-time link cannot open the checklist. The login stays
+fresh for five minutes. The same checklist is available from another
+device after a fresh login. Confirmations belong to one login only.
+
+Settle every channel you own. A future successor does not complete
+an immediate handoff. A new holding invalidates the review. Canceling
+the checklist leaves completed actions in force. The server drops
+an inactive checklist after 30 days.
+
+The server checks the complete current list again under the write
+lock. It revokes logins and records the receipt in the same write
+that deletes the account. For 30 days a device with the exact secret
+from its signed confirmation can recover the reply. A name cannot
+retrieve it. A missing reply leaves the outcome unknown.
+
 #### Closed accounts
 
 In Server admin choose **Review closing** beside an account below

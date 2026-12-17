@@ -1290,6 +1290,190 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn settlement_rechecks_every_holding_and_keeps_a_completed_transfer_on_cancel()
+    -> anyhow::Result<()> {
+        use crate::db::deletion::Fresh;
+        use hermod_proto::{
+            control::settlement::{AssignmentState, DeleteAccount, DeletionResult, OwnedChannels},
+            wire::{AccountRequest as Ask, AccountResult as Answer},
+        };
+        let pair = Pair::setup().await?;
+        pair.join().await?;
+        let db = &pair.db;
+        let state = crate::AppState::open(std::sync::Arc::new(config()), db.clone(), false).await?;
+        let fresh = Fresh::password(0);
+        let call = |user, action| db.settlement(&state, user, fresh, action);
+        let request = Id::fresh();
+        let plan = || Ask::DeletionPlan { request };
+        let sam_id = Id::fresh();
+        let Some(Answer::DeletionPlan {
+            plan: empty,
+            challenge: old,
+        }) = call(pair.sam, Ask::DeletionPlan { request: sam_id }).await?
+        else {
+            panic!()
+        };
+        let finish = |reviewed, challenge| Ask::DeleteAccount {
+            confirmation: pair
+                .incoming
+                .confirm_deletion(&DeleteAccount {
+                    reviewed,
+                    challenge,
+                    confirmed: true,
+                    request: Id::fresh(),
+                })
+                .unwrap(),
+        };
+        let Some(Answer::DeletionPlan { plan: before, .. }) = call(pair.kim, plan()).await? else {
+            panic!()
+        };
+        assert_eq!(before.total, 1);
+        let page = |snapshot| Ask::OwnedChannels {
+            page: OwnedChannels {
+                plan: request,
+                snapshot,
+                offset: 0,
+            },
+        };
+        let Some(Answer::OwnedPage { page: first }) = call(pair.kim, page(before.snapshot)).await?
+        else {
+            panic!()
+        };
+        let live = pair.live().await?;
+        assert_eq!(first.rows[0].channel, live.head.channel);
+        assert!(first.rows[0].public_name.is_none());
+        assert_eq!(first.rows[0].state, AssignmentState::Active);
+        let roster = live
+            .state
+            .admins(None)
+            .unwrap()
+            .next()
+            .unwrap()
+            .roster(vec![admin(&pair.candidate)]);
+        let next = Carried {
+            roster: pair.owner.sign_roster(&roster),
+            rules: None,
+        };
+        let grant = pair
+            .sign(
+                Change::HandoverOffer {
+                    candidate: pair.candidate.clone(),
+                    next_roster: next.roster.clone(),
+                },
+                true,
+            )
+            .await?;
+        assert!(
+            pair.run(
+                &Action::Owner {
+                    request: grant.clone()
+                },
+                true
+            )
+            .await?
+        );
+        assert!(call(pair.kim, page(before.snapshot)).await?.is_none());
+        let Some(Answer::DeletionPlan { plan: pending, .. }) = call(pair.kim, plan()).await? else {
+            panic!()
+        };
+        let Some(Answer::OwnedPage { page: offered }) =
+            call(pair.kim, page(pending.snapshot)).await?
+        else {
+            panic!()
+        };
+        assert_eq!(offered.rows[0].state, AssignmentState::AwaitingConsent);
+        let reply = pair
+            .sign(
+                Change::HandoverReply {
+                    offer: grant.digest(),
+                    answer: Reply::Accept,
+                    carried_rules: None,
+                },
+                false,
+            )
+            .await?;
+        let transfer = TransferComplete {
+            consent: Consent {
+                offer: grant,
+                reply,
+            },
+            next,
+        };
+        assert!(
+            pair.run(
+                &Action::TransferComplete {
+                    transfer: Box::new(transfer)
+                },
+                false
+            )
+            .await?
+        );
+        assert!(call(pair.sam, finish(empty, old)).await?.is_none());
+        assert!(db.account_by_id(pair.sam).await?.is_some());
+        let Some(Answer::DeletionPlan { plan: done, .. }) = call(pair.kim, plan()).await? else {
+            panic!()
+        };
+        let Some(Answer::OwnedPage { page: last }) = call(pair.kim, page(done.snapshot)).await?
+        else {
+            panic!()
+        };
+        assert_eq!(last.rows[0].holding, pair.holding);
+        assert!(matches!(
+            last.rows[0].state,
+            AssignmentState::Settled { .. }
+        ));
+        assert!(
+            call(pair.sam, Ask::CancelDeletion { plan: request })
+                .await?
+                .is_none()
+        );
+        assert!(matches!(
+            call(pair.kim, Ask::CancelDeletion { plan: request }).await?,
+            Some(Answer::DeletionResult {
+                decision: DeletionResult::Canceled { .. }
+            })
+        ));
+        assert!(db.begin_settlement(pair.sam, HOST).await.is_err());
+        let Some(Answer::DeletionPlan {
+            plan: again,
+            challenge,
+        }) = call(pair.kim, plan()).await?
+        else {
+            panic!()
+        };
+        assert_eq!(again.total, 0);
+        let confirmation = pair
+            .owner
+            .confirm_deletion(&DeleteAccount {
+                reviewed: again,
+                request: Id::fresh(),
+                challenge,
+                confirmed: true,
+            })
+            .unwrap();
+        let digest = confirmation.digest();
+        assert!(matches!(
+            call(pair.kim, Ask::DeleteAccount { confirmation }).await?,
+            Some(Answer::DeletionResult {
+                decision: DeletionResult::Deleted { .. }
+            })
+        ));
+        assert!(db.deletion_result(digest).await?.is_some());
+        sqlx::query("UPDATE deletion_results SET expires=0")
+            .execute(&db.pool)
+            .await?;
+        assert!(db.deletion_result(digest).await?.is_none());
+        db.sweep().await?;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM deletion_results")
+                .fetch_one(&db.pool)
+                .await?,
+            0
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn staff_confirmation_cannot_follow_a_reused_name_or_login() -> anyhow::Result<()> {
         use crate::admin::{Answer, apply};
         use hermod_proto::{AdminRequest, ServerMessage, ServerRole};
