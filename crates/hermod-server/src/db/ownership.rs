@@ -1290,6 +1290,119 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn staff_confirmation_cannot_follow_a_reused_name_or_login() -> anyhow::Result<()> {
+        use crate::admin::{Answer, apply};
+        use hermod_proto::{AdminRequest, ServerMessage, ServerRole};
+        let pair = Pair::setup().await?;
+        pair.designate().await?;
+        let db = &pair.db;
+        let server =
+            crate::AppState::open(std::sync::Arc::new(config()), db.clone(), false).await?;
+        let staff = db.create_user("Pat", "a password").await?.id;
+        let login = Some(Id::fresh());
+        let first = Id::fresh();
+        let second = Id::fresh();
+        let request = |name: &str, operation| AdminRequest::ReviewClosure {
+            name: name.into(),
+            operation,
+        };
+        db.set_role("Pat", Some(ServerRole::Moderator)).await?;
+        assert!(
+            apply(&server, staff, request("Kim", first), login)
+                .await
+                .is_err()
+        );
+        db.set_role("Pat", Some(ServerRole::Admin)).await?;
+        assert!(
+            apply(&server, staff, request("Pat", first), login)
+                .await
+                .is_err()
+        );
+        let server = &server;
+        let review = |operation| async move {
+            let Ok(Answer::Review(review)) =
+                apply(server, staff, request("kim", operation), login).await
+            else {
+                panic!("expected a review")
+            };
+            let ServerMessage::ClosureReview {
+                name,
+                operation: seen,
+                subject,
+            } = *review
+            else {
+                panic!()
+            };
+            assert_eq!(seen, operation);
+            assert_eq!(name, "Kim");
+            subject
+        };
+        let subject = review(first).await;
+        let stale = review(second).await;
+        let finish = |operation, subject, confirmed| AdminRequest::FinalClosure {
+            name: "Kim".into(),
+            operation,
+            subject,
+            confirmed,
+        };
+        for (action, session) in [
+            (finish(first, subject, false), login),
+            (finish(second, subject, true), login),
+            (finish(first, subject, true), Some(Id::fresh())),
+            (finish(first, subject, true), None),
+        ] {
+            assert!(apply(server, staff, action, session).await.is_err());
+        }
+        assert!(db.account_by_id(pair.kim).await?.is_some());
+        assert!(matches!(
+            apply(server, staff, finish(first, subject, true), login).await,
+            Ok(Answer::Done(_))
+        ));
+        assert!(db.account_by_id(pair.kim).await?.is_none());
+        assert_eq!(
+            db.channel_by_room(room())
+                .await?
+                .unwrap()
+                .1
+                .unwrap()
+                .admins(None)
+                .unwrap()
+                .roster
+                .admins,
+            [admin(&pair.candidate)]
+        );
+        let later = db.create_user("Kim", "a password").await?.id;
+        db.set_identity(later, &pair.owner.identity_info()).await?;
+        assert!(
+            apply(server, staff, finish(second, stale, true), login)
+                .await
+                .is_err()
+        );
+        assert!(
+            apply(
+                server,
+                staff,
+                finish(first, subject, true),
+                Some(Id::fresh())
+            )
+            .await
+            .is_err()
+        );
+        assert!(matches!(
+            apply(server, staff, finish(first, subject, true), login).await,
+            Ok(Answer::Done(_))
+        ));
+        assert!(db.account_by_id(later).await?.is_some());
+        let audit = sqlx::query_as::<_, (String, String)>(
+            "SELECT about,detail FROM admin_actions WHERE action='closed the account'",
+        )
+        .fetch_all(&db.pool)
+        .await?;
+        assert_eq!(audit, [(format!("kim@{HOST}"), String::new())]);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_suspended_successor_inherits_the_freeze_and_continues_the_unchanged_roster()
     -> anyhow::Result<()> {
         use hermod_proto::control::transfer::ContinueRoster;

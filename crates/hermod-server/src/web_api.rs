@@ -7,7 +7,7 @@
 //! anything added here is something the web pages can do to the server.
 
 use axum::Router;
-use hermod_proto::AdminRequest;
+use hermod_proto::{AdminRequest, ServerMessage, binding::Id, record::Digest};
 use tokio::net::TcpListener;
 
 use crate::db::Db;
@@ -23,6 +23,16 @@ pub struct WebPages {
     /// A listener of their own; `None` serves them on the main listener,
     /// beside `/ws`.
     pub listener: Option<TcpListener>,
+}
+
+/// Shown only to the staff member who requested the review.
+pub enum Closure {
+    Review {
+        name: String,
+        operation: Id,
+        subject: Digest,
+    },
+    Completed(String),
 }
 
 impl AppState {
@@ -89,13 +99,58 @@ impl AppState {
         actor_id: i64,
         request: AdminRequest,
     ) -> Result<Option<String>, String> {
-        Ok(match admin::apply(self, actor_id, request).await? {
+        Ok(match admin::apply(self, actor_id, request, None).await? {
             admin::Answer::Done(said) | admin::Answer::Deleted(said, _) => Some(said),
             admin::Answer::State
+            | admin::Answer::Review(_)
             | admin::Answer::Detail(_)
             | admin::Answer::Channels(_)
             | admin::Answer::PairTicket { .. } => None,
         })
+    }
+
+    /// Bind both form submissions to the same checked browser session.
+    pub async fn staff_closure(
+        &self,
+        session: &crate::db::TokenUse,
+        request: AdminRequest,
+    ) -> Result<Closure, String> {
+        if session.app
+            || session.csrf.is_empty()
+            || !matches!(
+                request,
+                AdminRequest::ReviewClosure { .. } | AdminRequest::FinalClosure { .. }
+            )
+        {
+            return Err("Review the account before closing it.".into());
+        }
+        let login = Digest::of(
+            "staff web login",
+            &[&session.token_id.to_be_bytes(), session.csrf.as_bytes()],
+        );
+        let login = Id(login.0[..16].try_into().expect("half a digest"));
+        match admin::apply(self, session.account.id, request, Some(login)).await? {
+            admin::Answer::Review(answer) => {
+                if let ServerMessage::ClosureReview {
+                    name,
+                    operation,
+                    subject,
+                } = *answer
+                {
+                    return Ok(Closure::Review {
+                        name,
+                        operation,
+                        subject,
+                    });
+                }
+            }
+            admin::Answer::Done(message) => {
+                self.broadcast_admin_state().await;
+                return Ok(Closure::Completed(message));
+            }
+            _ => {}
+        }
+        Err("Review the account again.".into())
     }
 
     /// Sends every member of staff who is online the state for their role.

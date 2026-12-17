@@ -1135,6 +1135,8 @@ struct AdminForm {
     #[serde(default)]
     operation: String,
     #[serde(default)]
+    subject: String,
+    #[serde(default)]
     amount: String,
 }
 
@@ -1177,6 +1179,54 @@ fn channel_line(c: &hermod_proto::ServerChannel, domain: &str, server: u32) -> S
     line
 }
 
+async fn closure_page(state: &AppState, s: &TokenUse, form: AdminForm) -> Response {
+    use hermod_proto::{binding::Id, from_b64, record::Digest, to_b64};
+    use hermod_server::web_api::Closure;
+    let name = form.name;
+    let request = if form.action == "review_closure" {
+        AdminRequest::ReviewClosure {
+            name,
+            operation: Id::fresh(),
+        }
+    } else {
+        let operation = from_b64(&form.operation)
+            .and_then(|value| value.try_into().ok())
+            .map(Id);
+        let subject = from_b64(&form.subject)
+            .and_then(|value| value.try_into().ok())
+            .map(Digest);
+        let (Some(operation), Some(subject)) = (operation, subject) else {
+            return admin_view(state, s, Flash::Problem("Review the account again.".into())).await;
+        };
+        AdminRequest::FinalClosure {
+            name,
+            operation,
+            subject,
+            confirmed: true,
+        }
+    };
+    match state.staff_closure(s,request).await {
+        Ok(Closure::Review{name,operation,subject})=>page("Close account",Some(s),html!{
+            section class="card" {
+                h2 { "Permanently close " (name) "?" }
+                p { "This signs them out and deletes their account. Channels without another Owner or an accepted successor end for everyone. This cannot be undone." }
+                p { "To stop access temporarily, disable the account instead." }
+                a href="/admin" { "Cancel" }
+                form method="post" action="/admin" {
+                    (csrf_field(s))
+                    input type="hidden" name="action" value="confirm_closure";
+                    input type="hidden" name="name" value=(name);
+                    input type="hidden" name="operation" value=(to_b64(&operation.0));
+                    input type="hidden" name="subject" value=(to_b64(&subject.0));
+                    button type="submit" class="danger" { "Permanently close " (name) }
+                }
+            }
+        }).into_response(),
+        Ok(Closure::Completed(message))=>admin_view(state,s,Flash::Ok(message)).await,
+        Err(problem)=>admin_view(state,s,Flash::Problem(problem)).await,
+    }
+}
+
 async fn admin_action(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1192,6 +1242,7 @@ async fn admin_action(
     }
     let name = form.name.clone();
     let request = match form.action.as_str() {
+        "review_closure" | "confirm_closure" => return closure_page(&state, &s, form).await,
         "set_signups" => match SignupMode::parse(&form.mode) {
             Some(mode) => AdminRequest::SetSettings {
                 change: hermod_proto::SettingsChange {
@@ -1447,6 +1498,9 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
                                     (action_form("enable", &a.name, format!("Enable {}", a.name), "compact"))
                                 } @else {
                                     (action_form("disable", &a.name, format!("Disable {}", a.name), "danger compact"))
+                                }
+                                @if a.role < s.account.role {
+                                    (action_form("review_closure", &a.name, format!("Review closing {}", a.name), "compact"))
                                 }
                             }
                         }

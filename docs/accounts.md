@@ -612,6 +612,12 @@ its devices out of every conversation while it lasts.
 
 #### Closed accounts
 
+In Server admin choose **Review closing** beside an account below
+your staff level. Review the warning and choose **Permanently close**
+or **Cancel**. For temporary loss of access use **Disable**. The
+review shows no list of channels. It applies only to that account in
+that login. Changing browsers or reconnecting requires another review.
+
 Running `user delete NAME` explains the consequences. Add `--confirm`
 to close the account permanently. The warning is the same for every
 account. The command reveals no channel list or count.

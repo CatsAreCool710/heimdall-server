@@ -12,6 +12,8 @@ Start with an empty database and a configuration file that `hermod-server config
 
 ### Accounts and logging in
 
+- Review permanent account closure separately in the app protocol or on the web. A confirmation works for just that account and staff login.
+
 - Require `user delete NAME --confirm` for final closure. Keep public co-owners, transfer to a verified successor or end the channel for everyone in the same transaction as account erasure.
 
 - Refresh the room when staff change access or an ownership offer changes. A join lock admits a replacement phone only for a verified continuing account.

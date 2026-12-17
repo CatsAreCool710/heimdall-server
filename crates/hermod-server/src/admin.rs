@@ -2,7 +2,7 @@
 //!
 //! The server's staff each have a role ([`ServerRole`]), and each role may
 //! do what the roles below it may ([`AdminRequest::needs`]). Moderators
-//! handle reports, close channels and keep someone out of one. Admins
+//! handle reports and act on public channels or a reported channel. Admins
 //! manage accounts too: which sign-up requests get in, which accounts are
 //! bots, which are disabled, which channel names are blocked, and what
 //! everyone is told. Owners also run the server itself: its settings
@@ -24,6 +24,7 @@ pub(crate) enum Answer {
     State,
     /// Done: a line for the one who asked.
     Done(String),
+    Review(Box<ServerMessage>),
     Deleted(String, Box<ServerMessage>),
     Detail(Box<hermod_proto::CaseDetail>),
     /// Hosted public channels.
@@ -51,6 +52,7 @@ pub(crate) async fn apply(
     state: &AppState,
     actor_id: i64,
     request: AdminRequest,
+    login: Option<hermod_proto::binding::Id>,
 ) -> Result<Answer, String> {
     // Look the actor up again every time: their role may have changed
     // since they logged in, or they may be suspended.
@@ -67,7 +69,7 @@ pub(crate) async fn apply(
     if actor.role < Some(needs) {
         return Err(needs_words(needs).into());
     }
-    let result = run(state, &actor, request).await;
+    let result = run(state, &actor, request, login).await;
     match &result {
         Ok(Answer::Done(_)) => tracing::info!("an admin request was carried out"),
         Ok(_) => {}
@@ -92,7 +94,12 @@ async fn may_handle(state: &AppState, actor: &Account, id: &str) -> Result<(), S
         .map_err(failed)?
 }
 
-async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result<Answer, String> {
+async fn run(
+    state: &AppState,
+    actor: &Account,
+    request: AdminRequest,
+    login: Option<hermod_proto::binding::Id>,
+) -> Result<Answer, String> {
     let db = &state.db;
     let internal = |e: anyhow::Error| {
         tracing::error!("admin request: {e:#}");
@@ -109,8 +116,18 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
         domain: &state.config.domain,
     };
     Ok(Answer::Done(match request {
-        AdminRequest::FinalClosure { .. } => {
-            return Err("Ownership reconciliation is pending.".into());
+        AdminRequest::ReviewClosure { .. } | AdminRequest::FinalClosure { .. } => {
+            let Some(login) = login else {
+                return Err("Review the account before closing it.".into());
+            };
+            let _publishing = state.account_changes.lock().await;
+            return db
+                .staff_closure(state, actor, login, &request)
+                .await
+                .map_err(|_| "The closure could not be verified. Nothing changed.".to_string())?
+                .ok_or_else(|| {
+                    "That account closure is unavailable. Review the account again.".into()
+                });
         }
         AdminRequest::State => return Ok(Answer::State),
         AdminRequest::PublicChannels => {

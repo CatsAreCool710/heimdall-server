@@ -317,6 +317,57 @@ async fn sign_up_with_approval() {
 }
 
 #[tokio::test]
+async fn final_closure_needs_a_review_in_this_browser() {
+    let site = start().await;
+    let first = site.log_in("Rae").await;
+    let second = site.log_in("Rae").await;
+    let (_, page) = site.get("/admin", Some(&first)).await;
+    assert!(page.contains("Review closing Kim"));
+    assert!(!page.contains("Review closing Rae"));
+    let review = site
+        .post(
+            "/admin",
+            Some(&first),
+            &[
+                ("csrf", &first.csrf),
+                ("name", "Kim"),
+                ("action", "review_closure"),
+            ],
+        )
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(review.contains("Permanently close Kim?") && review.contains("end for everyone"));
+    let operation = field(&review, "operation");
+    let subject = field(&review, "subject");
+    for (who, csrf, closed) in [
+        (&second, second.csrf.as_str(), false),
+        (&first, "invalid", false),
+        (&first, first.csrf.as_str(), true),
+    ] {
+        let page = site
+            .post(
+                "/admin",
+                Some(who),
+                &[
+                    ("csrf", csrf),
+                    ("action", "confirm_closure"),
+                    ("name", "Kim"),
+                    ("operation", &operation),
+                    ("subject", &subject),
+                ],
+            )
+            .await
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(page.contains("Closed the account Kim."), closed);
+        assert_eq!(site.db.find_user("Kim").await.unwrap().is_none(), closed);
+    }
+}
+
+#[tokio::test]
 async fn admin_page_is_for_admins_and_needs_csrf() {
     let site = start().await;
     let kim = site.log_in("Kim").await;

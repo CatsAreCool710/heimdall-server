@@ -1121,6 +1121,7 @@ pub(crate) async fn run_session(
         }
     });
 
+    let staff_login = hermod_proto::binding::Id::fresh();
     let mut writer_done = false;
     loop {
         let msg = tokio::select! {
@@ -1174,6 +1175,7 @@ pub(crate) async fn run_session(
                 }
                 Ok(msg) => {
                     let session = Session {
+                        staff_login,
                         conn,
                         user_id,
                         addr: &addr,
@@ -1256,6 +1258,7 @@ async fn finish_with(tx: OutTx, mut writer: tokio::task::JoinHandle<()>, close: 
 /// Who a logged-in connection is.
 #[derive(Clone, Copy)]
 pub(crate) struct Session<'a> {
+    pub(crate) staff_login: hermod_proto::binding::Id,
     pub(crate) conn: ConnId,
     pub(crate) user_id: i64,
     /// The client's address, for the limits on password attempts.
@@ -1350,6 +1353,7 @@ async fn handle_inner(
     msg: ClientMessage,
 ) -> anyhow::Result<()> {
     let Session {
+        staff_login,
         conn,
         user_id,
         addr,
@@ -1818,35 +1822,38 @@ async fn handle_inner(
         ClientMessage::Admin(_) if !may_admin => send(error(
             "This app is not allowed to do admin tasks. Approve it again and allow admin access.",
         )),
-        ClientMessage::Admin(request) => match admin::apply(state, user_id, request).await {
-            Ok(admin::Answer::Deleted(message, receipt)) => {
-                send(*receipt);
-                send(ServerMessage::Notice { message });
-                admin::broadcast_state(state).await;
+        ClientMessage::Admin(request) => {
+            match admin::apply(state, user_id, request, Some(staff_login)).await {
+                Ok(admin::Answer::Review(review)) => send(*review),
+                Ok(admin::Answer::Deleted(message, receipt)) => {
+                    send(*receipt);
+                    send(ServerMessage::Notice { message });
+                    admin::broadcast_state(state).await;
+                }
+                Ok(admin::Answer::Done(message)) => {
+                    send(ServerMessage::Notice { message });
+                    // All staff online, this one included, get the new state.
+                    admin::broadcast_state(state).await;
+                }
+                Ok(admin::Answer::State) => {
+                    let account = db.account_by_id(user_id).await?;
+                    let role = account
+                        .as_ref()
+                        .and_then(|a| a.role)
+                        .unwrap_or(hermod_proto::ServerRole::Moderator);
+                    let name = account.map(|a| a.username).unwrap_or_default();
+                    send(admin::admin_state(state, role, &name).await?)
+                }
+                Ok(admin::Answer::Detail(detail)) => send(ServerMessage::CaseDetail { detail }),
+                Ok(admin::Answer::Channels(channels)) => {
+                    send(ServerMessage::ServerChannels { channels })
+                }
+                Ok(admin::Answer::PairTicket { hash, expires_at }) => {
+                    send(ServerMessage::PairTicketCreated { hash, expires_at })
+                }
+                Err(message) => send(error(&message)),
             }
-            Ok(admin::Answer::Done(message)) => {
-                send(ServerMessage::Notice { message });
-                // All staff online, this one included, get the new state.
-                admin::broadcast_state(state).await;
-            }
-            Ok(admin::Answer::State) => {
-                let account = db.account_by_id(user_id).await?;
-                let role = account
-                    .as_ref()
-                    .and_then(|a| a.role)
-                    .unwrap_or(hermod_proto::ServerRole::Moderator);
-                let name = account.map(|a| a.username).unwrap_or_default();
-                send(admin::admin_state(state, role, &name).await?)
-            }
-            Ok(admin::Answer::Detail(detail)) => send(ServerMessage::CaseDetail { detail }),
-            Ok(admin::Answer::Channels(channels)) => {
-                send(ServerMessage::ServerChannels { channels })
-            }
-            Ok(admin::Answer::PairTicket { hash, expires_at }) => {
-                send(ServerMessage::PairTicketCreated { hash, expires_at })
-            }
-            Err(message) => send(error(&message)),
-        },
+        }
         ClientMessage::Report { report } => {
             // A refusal names the report, so that the app knows which
             // one to keep as a draft. An id that is none is not echoed.

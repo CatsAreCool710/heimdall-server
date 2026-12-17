@@ -194,33 +194,205 @@ impl Db {
         let (key, signer) =
             crate::federation::keys::signing_key(self, &config.federation, now).await?;
         let mut tx = self.begin_write().await?;
+        let ending = EndAccount {
+            id,
+            host,
+            key: &key,
+            signer: &signer,
+            admin: crate::reports::OPERATOR,
+            operation: None,
+        };
+        self.close_account_in(&mut tx, ending).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn staff_closure(
+        &self,
+        state: &crate::AppState,
+        actor: &super::Account,
+        login: Id,
+        request: &hermod_proto::AdminRequest,
+    ) -> anyhow::Result<Option<crate::admin::Answer>> {
+        use crate::admin::Answer;
+        use hermod_proto::{AdminRequest, ServerMessage, ServerRole};
+        let (name, op, confirmed) = match request {
+            AdminRequest::ReviewClosure { name, operation } => (name, operation, None),
+            AdminRequest::FinalClosure {
+                name,
+                operation,
+                confirmed: true,
+                subject,
+            } => (name, operation, Some(subject)),
+            _ => return Ok(None),
+        };
+        let config = &state.config;
+        let host = &config.domain;
+        let signing = if confirmed.is_some() {
+            Some(
+                crate::federation::keys::signing_key(
+                    self,
+                    &config.federation,
+                    crate::history::now(),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        let mut tx = self.begin_write().await?;
+        let now = crate::history::now();
+        let columns = super::ACCOUNT_COLUMNS;
+        let Some(row) = sqlx::query(&format!(
+            "SELECT {columns} FROM users WHERE id=? AND NOT pending"
+        ))
+        .bind(actor.id)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            return Ok(None);
+        };
+        let current = super::account_from(&row);
+        if current.role < Some(ServerRole::Admin)
+            || current.disabled
+            || current.suspension(now).is_some()
+            || current.auth_generation != actor.auth_generation
+            || current.username != actor.username
+        {
+            return Ok(None);
+        }
+        let by = format!("{}@{host}", current.username);
+        let operation = format!("closure.{}", hermod_proto::to_b64(&op.0));
+        let digest = Digest::of(
+            "staff final closure",
+            &[
+                &login.0,
+                &current.id.to_be_bytes(),
+                &current.auth_generation.to_be_bytes(),
+                &serde_json::to_vec(request)?,
+            ],
+        );
+        if let Some(old) =
+            sqlx::query("SELECT admin,request_digest FROM admin_actions WHERE operation=?")
+                .bind(&operation)
+                .fetch_optional(&mut *tx)
+                .await?
+        {
+            return Ok((confirmed.is_some()
+                && old.try_get::<&str, _>("admin")? == by
+                && old.try_get::<&[u8], _>("request_digest")? == digest.0)
+                .then(|| Answer::Done("This account closure was already completed.".into())));
+        }
+        let Some(row)=sqlx::query(&format!("SELECT {columns},identity,(SELECT incarnation FROM account_lifetimes WHERE account=users.id) AS lifetime
+            FROM users WHERE name_key=? AND NOT pending"))
+            .bind(hermod_proto::user_key(name)).fetch_optional(&mut *tx).await?
+        else{return Ok(None)};
+        let target = super::account_from(&row);
+        if actor.id == target.id
+            || target.is_owner()
+            || crate::actions::below(&current, &target).is_err()
+        {
+            return Ok(None);
+        }
+        let subject = Digest::of(
+            "staff closure review",
+            &[
+                host.as_bytes(),
+                &op.0,
+                &login.0,
+                &current.id.to_be_bytes(),
+                &current.auth_generation.to_be_bytes(),
+                target.username.as_bytes(),
+                row.try_get("lifetime")?,
+                row.try_get::<Option<&str>, _>("identity")?
+                    .unwrap_or_default()
+                    .as_bytes(),
+            ],
+        );
+        let Some(confirmation) = confirmed else {
+            return Ok(Some(Answer::Review(Box::new(
+                ServerMessage::ClosureReview {
+                    name: target.username,
+                    operation: *op,
+                    subject,
+                },
+            ))));
+        };
+        if confirmation != &subject || name != &target.username {
+            return Ok(None);
+        }
+        let before =
+            sqlx::query_scalar::<_, i64>("SELECT COALESCE(MAX(sequence),0) FROM member_notices")
+                .fetch_one(&mut *tx)
+                .await?;
+        let (key, signer) = signing.context(UNVERIFIED)?;
+        let ending = EndAccount {
+            id: target.id,
+            host,
+            key: &key,
+            signer: &signer,
+            admin: &by,
+            operation: Some((&operation, digest)),
+        };
+        let ended = self.close_account_in(&mut tx, ending).await?;
+        let messages = notices::ready(&mut tx, before).await?;
+        tx.commit().await?;
+        {
+            let mut hub = state.hub.lock();
+            for conn in hub.conns_of_id(target.id) {
+                hub.kick_conn(conn, "An Admin closed your account.");
+            }
+        }
+        for room in ended {
+            state.rooms.lock().closed(&room)
+        }
+        state.rooms.lock().stop_paused();
+        notices::deliver(state, messages);
+        Ok(Some(Answer::Done(format!("Closed the account {name}."))))
+    }
+
+    async fn close_account_in(
+        &self,
+        tx: &mut sqlx::Transaction<'static, sqlx::Sqlite>,
+        ending: EndAccount<'_>,
+    ) -> anyhow::Result<Vec<String>> {
+        let EndAccount {
+            id,
+            host,
+            key,
+            signer,
+            admin,
+            operation,
+        } = ending;
+        let now = crate::history::now();
+        let mut ended = Vec::new();
         let account = sqlx::query(
             "UPDATE account_lifetimes SET fenced=1 WHERE account=?
             AND EXISTS (SELECT 1 FROM users u WHERE u.id=account AND NOT u.pending)
             RETURNING incarnation",
         )
         .bind(id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
         let lifetime = Id(account.try_get::<&[u8], _>("incarnation")?.try_into()?);
         let username: String = sqlx::query_scalar("SELECT name_key FROM users WHERE id=?")
             .bind(id)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
-        groups::terminal::close(&mut tx, id, host, &key, &signer, &self.permits).await?;
+        groups::terminal::close(tx, id, host, key, signer, &self.permits).await?;
         let held = sqlx::query(
             "SELECT o.holding,o.active,o.address,o.identity,c.room_id FROM channel_owners o
             JOIN channels c ON c.id=o.channel WHERE o.incarnation=? ORDER BY o.channel",
         )
         .bind(lifetime.0.as_slice())
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut **tx)
         .await?;
         if !held.is_empty() {
             let row =
                 sqlx::query("SELECT signed FROM closed_lifetimes WHERE lifetime=? AND signer=?")
                     .bind(lifetime.0.as_slice())
-                    .bind(&key)
-                    .fetch_one(&mut *tx)
+                    .bind(key)
+                    .fetch_one(&mut **tx)
                     .await?;
             let event: Signed<AccountStanding> = serde_json::from_slice(row.try_get("signed")?)?;
             let status = event
@@ -236,7 +408,7 @@ impl Db {
                 )
                 .bind(lifetime.0.as_slice())
                 .bind(i64::try_from(status.sequence - 1)?)
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut **tx)
                 .await?;
                 Some((
                     r.try_get::<String, _>("signer")?,
@@ -258,25 +430,24 @@ impl Db {
                 let closure = Closing {
                     event: &event,
                     previous: previous.clone(),
-                    signer: &signer,
+                    signer,
                     operation: id,
                 };
-                self.dispose(&mut tx, room, holding, &status, closure)
-                    .await?;
+                ended.extend(self.dispose(tx, room, holding, &status, closure).await?);
             }
         }
-        self.erase(&mut tx, id).await?;
-        sqlx::query("INSERT INTO admin_actions(at,admin,action,about,detail) VALUES(?,?,?,?, '')")
+        self.erase(tx, id).await?;
+        sqlx::query("INSERT INTO admin_actions(at,admin,action,about,detail,operation,request_digest) VALUES(?,?,?,?, '',?,?)")
             .bind(now)
-            .bind(crate::reports::OPERATOR)
+            .bind(admin)
             .bind("closed the account")
             .bind(format!("{username}@{host}"))
-            .execute(&mut *tx)
+            .bind(operation.map(|(op,_)|op))
+            .bind(operation.map(|(_,d)|d.0.to_vec()))
+            .execute(&mut **tx)
             .await?;
-        tx.commit().await?;
-        Ok(())
+        Ok(ended)
     }
-
     async fn dispose(
         &self,
         conn: &mut SqliteConnection,
@@ -284,7 +455,7 @@ impl Db {
         holding: Id,
         status: &AccountStanding,
         closing: Closing<'_>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Vec<String>> {
         let domain = &status.issuer.domain;
         ensure!(authority::verified(conn, room).await?, UNVERIFIED);
         let row=sqlx::query("SELECT c.id,c.state,c.name IS NULL AS private,h.creation,h.origin,h.host,h.roster,h.policy,h.transition,x.revision
@@ -354,7 +525,7 @@ impl Db {
         self.permits.pause(room);
         match applied {
             Resolution::End => {
-                Self::close_in(conn, room).await?.context(UNVERIFIED)?;
+                return Self::close_in(conn, room).await?.context(UNVERIFIED);
             }
             Resolution::Inherit { head: next, .. } => {
                 let decision = next.transition.context(UNVERIFIED)?;
@@ -377,8 +548,17 @@ impl Db {
                 notices::record(conn, room, Some(MemberReason::Ownership)).await?;
             }
         }
-        Ok(())
+        Ok(Vec::new())
     }
+}
+
+struct EndAccount<'a> {
+    id: i64,
+    host: &'a str,
+    key: &'a str,
+    signer: &'a ed25519_dalek::SigningKey,
+    admin: &'a str,
+    operation: Option<(&'a str, Digest)>,
 }
 
 struct Closing<'a> {
