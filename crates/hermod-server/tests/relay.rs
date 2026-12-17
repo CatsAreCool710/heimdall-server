@@ -5741,8 +5741,10 @@ async fn public_creation_leaves_an_open_private_channel_and_its_history_alone() 
 async fn channel_welcome_messages_are_kept_sealed() {
     use hermod_proto::moderation::Policy;
     let server = start().await;
-    let (mut kim, mut sam, contact) = two_in_a_room(&server).await;
-    let admin = ChannelAdmin::local(&server.db).await;
+    use sha2::{Digest, Sha256};
+    let mut pair = group::signed_contact(&server).await.unwrap();
+    let contact = pair.key.clone();
+    let kim = &mut pair.kim.person;
     let channel = RoomKey::random();
     let room = channel.id();
     let welcome = |epoch, data: &[u8], admin: Option<Vec<u8>>| RoomRequest::SetWelcome {
@@ -5757,7 +5759,7 @@ async fn channel_welcome_messages_are_kept_sealed() {
         &mut kim.ws,
         RoomRequest::SetWelcome {
             room: contact.id(),
-            epoch: 0,
+            epoch: 2,
             data: vec![1],
             admin: None,
         },
@@ -5767,15 +5769,22 @@ async fn channel_welcome_messages_are_kept_sealed() {
     send_room(&mut kim.ws, welcome(0, b"hi", None)).await;
     error_saying(&mut kim.ws, "Open the conversation").await;
 
-    private_channel(&mut kim, &channel, &admin).await;
-    kim.open(&channel).await;
-    let_in(&mut kim, &channel).await;
-    start_group(&mut kim, &channel).await;
-    sam.open(&channel).await;
-    recv_room(&mut kim.ws).await; // Sam joined
+    let mut pair = group::private_pair(&server, pair, channel.clone())
+        .await
+        .unwrap();
+    let admin = ChannelAdmin(pair.kim.person.secret.clone().unwrap());
+    let plain = serde_json::to_vec(&hermod_proto::WelcomeNote {
+        text: "Welcome to practice".into(),
+        nonce: hermod_proto::binding::Id::fresh().0.to_vec(),
+    })
+    .unwrap();
+    let sealed = pair.welcome(&plain).unwrap();
+    let kim = &mut pair.kim.person;
+    let sam = &mut pair.sam.person;
+    let_in_as(kim, &channel, &admin.0).await;
 
     // Rules that pin no welcome message: none is kept, from anyone.
-    send_room(&mut sam.ws, welcome(0, b"unasked", None)).await;
+    send_room(&mut sam.ws, welcome(2, b"unasked", None)).await;
     error_saying(&mut sam.ws, "no welcome message").await;
     let rules = |version, welcome: Option<Vec<u8>>| RoomRequest::SetPolicy {
         room: room.clone(),
@@ -5787,39 +5796,39 @@ async fn channel_welcome_messages_are_kept_sealed() {
             ..Policy::default()
         }),
     };
-    send_room(&mut kim.ws, rules(1, Some(vec![7; 32]))).await;
+    send_room(&mut kim.ws, rules(1, Some(Sha256::digest(&plain).to_vec()))).await;
     for ws in [&mut kim.ws, &mut sam.ws] {
         wait_room(ws, |e| matches!(e, RoomEvent::ChannelChanged { .. })).await;
     }
 
     // A copy is taken from any member, and goes to the room.
-    send_room(&mut sam.ws, welcome(0, b"sealed 0", None)).await;
+    send_room(&mut sam.ws, welcome(2, &sealed, None)).await;
     for ws in [&mut kim.ws, &mut sam.ws] {
         assert_eq!(
-            recv_room(ws).await,
+            group::next_change(ws).await,
             RoomEvent::Welcome {
                 room: room.clone(),
-                epoch: 0,
-                data: b"sealed 0".to_vec()
+                epoch: 2,
+                data: sealed.clone()
             }
         );
     }
     // The server cannot tell which copy is right, so one sent first does
     // not keep out another: Kim's is taken too. But one each per epoch.
-    send_room(&mut sam.ws, welcome(0, b"sam again", None)).await;
-    send_room(&mut kim.ws, welcome(0, b"other", None)).await;
+    send_room(&mut sam.ws, welcome(2, b"sam again", None)).await;
+    send_room(&mut kim.ws, welcome(2, b"other", None)).await;
     for ws in [&mut kim.ws, &mut sam.ws] {
         assert!(matches!(
-            recv_room(ws).await,
-            RoomEvent::Welcome { epoch: 0, data, .. } if data == b"other"
+            group::next_change(ws).await,
+            RoomEvent::Welcome { epoch: 2, data, .. } if data == b"other"
         ));
     }
     // Not the room's epoch: refused.
-    send_room(&mut kim.ws, welcome(3, b"ahead", None)).await;
+    send_room(&mut kim.ws, welcome(4, b"ahead", None)).await;
     error_saying(&mut kim.ws, "changed while you were sending").await;
     send_room(
         &mut kim.ws,
-        welcome(0, &vec![0; hermod_proto::MAX_SEALED_WELCOME + 1], None),
+        welcome(2, &vec![0; hermod_proto::MAX_SEALED_WELCOME + 1], None),
     )
     .await;
     error_saying(&mut kim.ws, "too long").await;
@@ -5827,45 +5836,33 @@ async fn channel_welcome_messages_are_kept_sealed() {
     // In the same epoch, an admin's new message is taken, in place of
     // every other copy.
     let signed = admin.sign_action(&sam.challenge, &room, "welcome");
-    send_room(&mut sam.ws, welcome(0, b"new", Some(signed))).await;
+    send_room(&mut sam.ws, welcome(2, b"new", Some(signed))).await;
     assert!(matches!(
-        recv_room(&mut kim.ws).await,
-        RoomEvent::Welcome { epoch: 0, data, .. } if data == b"new"
+        group::next_change(&mut kim.ws).await,
+        RoomEvent::Welcome { epoch: 2, data, .. } if data == b"new"
     ));
-    recv_room(&mut sam.ws).await;
+    group::next_change(&mut sam.ws).await;
     assert_eq!(
         server.db.welcomes(&room).await.unwrap(),
-        [(0, b"new".to_vec())]
+        [(2, b"new".to_vec())]
     );
 
     // The group moves on: the old epoch is stale, a copy for the new one
     // is taken from any member, and the older copies go.
-    send_room(
-        &mut kim.ws,
-        RoomRequest::Commit {
-            room: room.clone(),
-            epoch: 0,
-            commit: vec![1],
-            group_info: vec![2],
-        },
-    )
-    .await;
-    assert!(matches!(
-        recv_room(&mut kim.ws).await,
-        RoomEvent::Accepted { epoch: 1, .. }
-    ));
-    recv_room(&mut sam.ws).await; // the commit
-    send_room(&mut sam.ws, welcome(0, b"stale", None)).await;
+    assert_eq!(pair.renew().await.unwrap(), 3);
+    let kim = &mut pair.kim.person;
+    let sam = &mut pair.sam.person;
+    send_room(&mut sam.ws, welcome(2, b"stale", None)).await;
     error_saying(&mut sam.ws, "changed while you were sending").await;
-    send_room(&mut sam.ws, welcome(1, b"sealed 1", None)).await;
+    send_room(&mut sam.ws, welcome(3, b"sealed 3", None)).await;
     assert!(matches!(
-        recv_room(&mut kim.ws).await,
-        RoomEvent::Welcome { epoch: 1, .. }
+        group::next_change(&mut kim.ws).await,
+        RoomEvent::Welcome { epoch: 3, .. }
     ));
-    recv_room(&mut sam.ws).await;
+    group::next_change(&mut sam.ws).await;
     assert_eq!(
         server.db.welcomes(&room).await.unwrap(),
-        [(1, b"sealed 1".to_vec())]
+        [(3, b"sealed 3".to_vec())]
     );
 
     // Whoever opens the room next hears every copy right after Opened.
@@ -5875,8 +5872,8 @@ async fn channel_welcome_messages_are_kept_sealed() {
         recv_room(&mut ana.ws).await,
         RoomEvent::Welcome {
             room: room.clone(),
-            epoch: 1,
-            data: b"sealed 1".to_vec()
+            epoch: 3,
+            data: b"sealed 3".to_vec()
         }
     );
     // Only a few copies are kept for an epoch.
@@ -5884,20 +5881,40 @@ async fn channel_welcome_messages_are_kept_sealed() {
     let mut bo = connect(&server.url, "Bo").await;
     bo.open(&channel).await;
     recv_room(&mut bo.ws).await; // the copy kept
-    for (who, data) in [
-        (&mut ana, b"ana 1"),
-        (&mut kim, b"kim 1"),
-        (&mut bo, b"bo 1!"),
-    ] {
-        send_room(&mut who.ws, welcome(1, data, None)).await;
+    // The two new accounts know the channel key but have no
+    // membership in this epoch. Neither can displace a valid copy.
+    for member in [&mut ana, &mut bo] {
+        send_room(&mut member.ws, welcome(3, b"forged", None)).await;
+        let event = answer(member).await;
+        assert!(
+            matches!(event,RoomEvent::Error {request:Some(request),message,..} if request=="set_welcome" && message.contains("paused"))
+        );
     }
-    for ws in [&mut kim.ws, &mut sam.ws, &mut ana.ws, &mut bo.ws] {
-        while ws.pull(Duration::from_millis(250)).await {}
-        ws.room.clear();
-    }
+    send_room(&mut kim.ws, welcome(3, b"kim 1", None)).await;
+    wait_room(
+        &mut kim.ws,
+        |e| matches!(e,RoomEvent::Welcome{data,..} if data==b"kim 1"),
+    )
+    .await;
+    assert_eq!(server.db.welcomes(&room).await.unwrap().len(), 2);
+    // Exercise the storage cap independently of room admission.
+    assert!(
+        server
+            .db
+            .add_welcome(&room, 3, b"third", false)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !server
+            .db
+            .add_welcome(&room, 3, b"fourth", false)
+            .await
+            .unwrap()
+    );
     let kept = server.db.welcomes(&room).await.unwrap();
     assert_eq!(kept.len(), hermod_server::db::MAX_WELCOME_COPIES as usize);
-    assert_eq!(kept[0], (1, b"sealed 1".to_vec()), "the first stays");
+    assert_eq!(kept[0], (3, b"sealed 3".to_vec()), "the first stays");
 
     // Rules with no welcome message take the kept ones away, and no more
     // are taken.
@@ -5911,13 +5928,13 @@ async fn channel_welcome_messages_are_kept_sealed() {
         matches!(e, RoomEvent::ChannelChanged { .. })
     })
     .await;
-    send_room(&mut sam.ws, welcome(1, b"again", None)).await;
+    send_room(&mut sam.ws, welcome(3, b"again", None)).await;
     error_saying(&mut sam.ws, "no welcome message").await;
     // Channel deletion retires every copy sealed under the old keys.
     assert!(
         server
             .db
-            .add_welcome(&room, 1, b"kept", false)
+            .add_welcome(&room, 3, b"kept", false)
             .await
             .unwrap()
     );

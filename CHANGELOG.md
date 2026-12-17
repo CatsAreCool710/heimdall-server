@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Verify the welcome message with two member devices and a real renewal. Refuse copies from accounts that opened the room but have no device in the group.
+
 - Tell the sender when the group advanced before its move arrived. Verify sealed redirects, late signed changes and replay expiry on the same connection.
 
 - Test a labeled private invitation through a signed self-join and replay. The joining note stays sealed and the next renewal carries no invitation.

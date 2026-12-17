@@ -308,11 +308,29 @@ pub(super) struct JoinedPair {
 }
 
 impl JoinedPair {
+    pub(super) fn welcome(&mut self, plain: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let (epoch, sealed) = self.kim.device.seal_welcome(&self.key.id(), plain)?;
+        assert_eq!(epoch, self.position.epoch);
+        assert_ne!(sealed, plain);
+        assert_eq!(
+            self.sam
+                .device
+                .open_welcome(&self.key.id(), epoch, &sealed)
+                .as_deref(),
+            Some(plain)
+        );
+        Ok(sealed)
+    }
+
     async fn renewal(&mut self) -> anyhow::Result<Draft> {
         let room = self.key.id();
         let Event::State { state } = self.kim.ask(Request::State { room }).await else {
             panic!("no current state")
         };
+        let current = state.open(&self.kim.origin.key).unwrap().position;
+        assert_eq!(current.group, self.position.group);
+        assert_eq!(current.epoch, self.position.epoch);
+        self.position = current;
         let previous = self
             .last
             .head()
@@ -1163,7 +1181,7 @@ async fn a_join_with_a_ticket_carries_what_the_members_devices_check() -> anyhow
 }
 
 /// Ignore duplicate state announcements but never skip a commit or receipt.
-async fn next_change(ws: &mut Ws) -> RoomEvent {
+pub(super) async fn next_change(ws: &mut Ws) -> RoomEvent {
     wait_room(ws, |e| {
         !matches!(e, RoomEvent::Group { answer }
         if matches!(answer.as_ref(), Event::State { .. }))
