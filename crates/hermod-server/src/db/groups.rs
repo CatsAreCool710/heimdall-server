@@ -155,7 +155,6 @@ async fn access(
         || u64::try_from(row.try_get::<i64, _>("revision")?)? != a.control_revision
         || row.try_get::<bool, _>("held")?
         || row.try_get::<i64, _>("suspended_at")? != 0
-        || (a.operation == Operation::Join && row.try_get::<bool, _>("locked")?)
     {
         return Ok(false);
     }
@@ -168,7 +167,14 @@ async fn access(
     {
         return Ok(false);
     }
-    if row.try_get::<bool, _>("private")? || rules.is_some_and(|p| p.private) {
+    let admission = matches!(
+        a.operation,
+        Operation::Join | Operation::Create | Operation::Adopt | Operation::StartOver
+    );
+    if row.try_get::<bool, _>("private")?
+        || rules.is_some_and(|p| p.private)
+        || (admission && row.try_get::<bool, _>("locked")?)
+    {
         return places::admitted(conn, row.try_get("id")?, &ch.account, true).await;
     }
     Ok(true)

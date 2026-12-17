@@ -472,10 +472,12 @@ impl Db {
         let action_id=sqlx::query("INSERT INTO admin_actions(at,admin,action,about,report,operation,request_digest) VALUES(?,?,?,?,?,?,?)")
             .bind(now()).bind(&actor).bind(action).bind(t.about).bind(&t.case).bind(op).bind(digest).execute(&mut *tx).await?.last_insert_rowid();
         let effective = if deleted {
+            self.permits.pause(&t.room);
             i64::try_from(revision)?
                 .checked_add(1)
                 .ok_or_else(|| anyhow::anyhow!("Control revision exhausted"))?
         } else {
+            super::groups::channels::access_changed(&mut tx, &t.room, &self.permits).await?;
             super::notices::record(&mut tx, &t.room, Some(reason)).await?;
             sqlx::query_scalar::<_, i64>("SELECT revision FROM channel_controls WHERE channel=?")
                 .bind(t.channel)

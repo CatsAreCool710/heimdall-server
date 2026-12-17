@@ -187,7 +187,11 @@ impl AppState {
         };
         let mut access_check = live.head.attempt.clone();
         access_check.control_revision = live.at.control_revision;
-        access_check.operation = Operation::Renew;
+        access_check.operation = if live.member(session).is_some() {
+            Operation::Renew
+        } else {
+            Operation::Join
+        };
         if !access(&mut tx, session, &live.head.channel, &access_check).await? {
             return Ok(None);
         }

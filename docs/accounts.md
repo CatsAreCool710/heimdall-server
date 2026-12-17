@@ -1010,6 +1010,16 @@ second copy sealed with the room key for members to check. A device
 returning to an occupied place must retain the same membership signer.
 Waiting removals hold new joins and renewals.
 
+Locking joins stops new accounts, including attempts to join directly
+with an encrypted group change. An existing member can keep using the
+room. To join from another phone, the account must prove a current
+place through ownership or a signed admission. A name in the capacity
+count is insufficient. Unlocking never revives old invitations.
+
+A staff action or a change to an ownership offer can make a pending
+request stale without changing the encryption keys. The host updates
+the room in the same write. Read its current state before trying again.
+
 When a device leaves or is taken off the account list, the host
 stops forwarding voice in progress. It checks the current epoch
 again before storing a recording or message. A device must check

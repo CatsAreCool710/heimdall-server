@@ -1108,7 +1108,7 @@ impl Db {
         let Some(id) = id else {
             return Ok(false);
         };
-        Self::erase(&mut tx, id).await?;
+        self.erase(&mut tx, id).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -1127,12 +1127,13 @@ impl Db {
         anyhow::ensure!(fenced, "Account settlement is incomplete.");
         Self::check_settled(&mut tx, id).await?;
         groups::terminal::close(&mut tx, id, &config.domain, &key, &signer, &self.permits).await?;
-        Self::erase(&mut tx, id).await?;
+        self.erase(&mut tx, id).await?;
         tx.commit().await?;
         Ok(())
     }
 
     async fn erase(
+        &self,
         conn: &mut sqlx::Transaction<'static, sqlx::Sqlite>,
         id: i64,
     ) -> anyhow::Result<()> {
@@ -1146,7 +1147,7 @@ impl Db {
         .fetch_one(&mut **conn)
         .await?;
         anyhow::ensure!(!occupied, "Account settlement is incomplete.");
-        ownership::lapse(conn, id, None).await?;
+        self.lapse_all(conn, id).await?;
         Self::forget_reporter(conn, id).await?;
         sqlx::query("DELETE FROM users WHERE id = ?")
             .bind(id)
@@ -1947,7 +1948,7 @@ impl Db {
                 .ok()
                 .is_none_or(|i| i.identity_key != identity.identity_key)
         }) {
-            ownership::lapse(&mut tx, user_id, None).await?;
+            self.lapse_all(&mut tx, user_id).await?;
         }
         if let Some(cert) = cert {
             sqlx::query("UPDATE devices SET cert = ? WHERE id = ? AND user_id = ?")

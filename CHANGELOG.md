@@ -12,6 +12,8 @@ Start with an empty database and a configuration file that `hermod-server config
 
 ### Accounts and logging in
 
+- Refresh the room when staff change access or an ownership offer changes. A join lock admits a replacement phone only for a verified continuing account.
+
 - Sign and order independent account restrictions together with their channel holds. Disabling an account no longer sends requests to remove its devices.
 
 - Sign final account closure for the exact account lifetime. Pause every affected hosted group and commit the removal work with the deletion, including for contact groups.

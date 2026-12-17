@@ -428,6 +428,28 @@ pub(super) async fn lapse(
 }
 
 impl Db {
+    /// Identity changes and account closure can lapse several grants
+    /// without a channel edit. Keep each affected group in step.
+    pub(super) async fn lapse_all(
+        &self,
+        conn: &mut SqliteConnection,
+        user: i64,
+    ) -> anyhow::Result<()> {
+        let rooms = sqlx::query_scalar::<_, String>(
+            "SELECT DISTINCT c.room_id FROM channel_designations d
+             JOIN account_lifetimes a ON d.candidate=a.incarnation
+             JOIN channels c ON d.channel=c.id WHERE a.account=?",
+        )
+        .bind(user)
+        .fetch_all(&mut *conn)
+        .await?;
+        lapse(conn, user, None).await?;
+        for room in rooms {
+            super::groups::channels::access_changed(conn, &room, &self.permits).await?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn offers(
         &self,
         user: i64,
@@ -513,6 +535,7 @@ impl Db {
         {
             return Ok(None);
         }
+        super::groups::channels::access_changed(&mut tx, room, &self.permits).await?;
         let result = wire::Event::Received { request: digest };
         sqlx::query("INSERT INTO group_attempts(room,generation,attempt,actor,digest,result,at) VALUES(?,?,?,?,?,?,?)")
             .bind(room).bind(i64::try_from(a.group.generation)?).bind(a.attempt.0.as_slice())
@@ -1341,11 +1364,47 @@ mod tests {
                 .await?
                 .is_some()
         );
-        // These control writes use only the public group's identity and position.
-        sqlx::query("INSERT INTO room_generations(room,generation,revision,phase,epoch) VALUES(?,1,2,'active',3)")
-            .bind(&group.room).execute(&pair.db.pool).await?;
-        sqlx::query("INSERT INTO public_heads(room,generation,mls_group,position,signed_head,proposer,snapshot,sealed_info)
-            VALUES(?,1,?,x'',x'',x'',x'',x'')").bind(&group.room).bind(&group.group).execute(&pair.db.pool).await?;
+        // A real group lets us verify the control revision delivered to
+        // the next reader, as well as the idempotent control receipt.
+        let server = crate::AppState::open(
+            std::sync::Arc::new(crate::Config {
+                domain: HOST.into(),
+                ..Default::default()
+            }),
+            pair.db.clone(),
+            false,
+        )
+        .await?;
+        let proposer = server.key_log.current_proposer().await?;
+        let initial = hermod_proto::proposed::Position {
+            group: group.clone(),
+            epoch: 0,
+            revision: 1,
+            control_revision: live.head.revision,
+        };
+        let base = hermod_e2ee::round::Base {
+            at: &initial,
+            occupied: &[slot.admission(0, Some(0))?],
+            channel: &live.head.channel,
+            installed: Some(&proposer),
+            previous: None,
+        };
+        let start = device.start_group(&key, &base, &slot)?;
+        for part in start.parts() {
+            assert!(matches!(
+                pair.db.stage_part(pair.kim, &session, part).await?,
+                Some(wire::Event::Received { .. })
+            ));
+        }
+        let submit = start.authorize(&device, &proof).unwrap();
+        let Some(wire::Event::Status { status }) = pair
+            .db
+            .group_submit(pair.kim, &session, &submit, &key.auth_key(), &proposer)
+            .await?
+        else {
+            panic!("missing start receipt")
+        };
+        assert!(device.settle(&status)?);
         let grant = pair
             .sign(
                 Change::SuccessorOffer {
@@ -1357,9 +1416,9 @@ mod tests {
         let body = serde_json::to_vec(&Action::Owner { request: grant })?;
         let mut a = Attempt {
             group,
-            revision: 2,
+            revision: status.current.revision,
             control_revision: live.head.revision,
-            base: 3,
+            base: status.current.epoch,
             attempt: Id::fresh(),
             operation: Operation::Control,
         };
@@ -1379,12 +1438,26 @@ mod tests {
         }
         a.attempt = Id::fresh();
         let stale = device.authorize_change(&proof, a, body).unwrap();
+        let position = || {
+            sqlx::query_scalar::<_, Vec<u8>>("SELECT position FROM public_heads")
+                .fetch_one(&pair.db.pool)
+        };
+        let latest: hermod_proto::proposed::Position = serde_json::from_slice(&position().await?)?;
+        assert_eq!(latest.epoch, status.current.epoch);
+        assert_eq!(latest.revision, status.current.revision + 1);
+        assert_eq!(latest.control_revision, pair.live().await?.head.revision);
+        assert!(server.group_state(pair.kim, &session).await?.is_some());
         assert!(
             pair.db
                 .owner_submit(pair.kim, &session, &stale)
                 .await?
                 .is_none()
         );
+        assert!(pair.db.forget_member(room(), pair.sam).await?);
+        let lapsed: hermod_proto::proposed::Position = serde_json::from_slice(&position().await?)?;
+        assert_eq!(lapsed.control_revision, latest.control_revision + 1);
+        assert_eq!(lapsed.revision, latest.revision + 1);
+        assert!(server.group_state(pair.kim, &session).await?.is_some());
         let revoked = pair.owner.sign_device_list(device.address(), 2, vec![]);
         assert!(
             pair.db

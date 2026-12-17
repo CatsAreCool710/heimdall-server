@@ -129,6 +129,9 @@ impl Db {
     pub async fn forget_member(&self, room: &str, user_id: i64) -> anyhow::Result<bool> {
         let mut tx = self.begin_write().await?;
         let changed = Self::forget_member_in(&mut tx, room, user_id).await?;
+        if changed {
+            super::groups::channels::access_changed(&mut tx, room, &self.permits).await?;
+        }
         tx.commit().await?;
         Ok(changed)
     }
@@ -171,6 +174,9 @@ impl Db {
     ) -> anyhow::Result<u64> {
         let mut tx = self.begin_write().await?;
         let count = Self::forget_members_in(&mut tx, room, domain, allowed).await?;
+        if count > 0 {
+            super::groups::channels::access_changed(&mut tx, room, &self.permits).await?;
+        }
         tx.commit().await?;
         Ok(count)
     }

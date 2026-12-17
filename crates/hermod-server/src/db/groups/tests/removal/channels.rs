@@ -32,9 +32,164 @@ async fn fetch(
     Ok(Some(serde_json::from_slice(&bytes)?))
 }
 
+struct Started {
+    server: AppState,
+    room: RoomKey,
+    channel: Channel,
+    kim: Member,
+    bo: Member,
+    owner: Admin,
+    staff: ChannelState,
+    start: Draft,
+    at: Position,
+    key: Proposer,
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_lifted_ban_cannot_cancel_a_kick_and_replay_keeps_the_original_staff()
+async fn a_join_lock_changes_the_position_without_evicting_an_existing_account()
 -> anyhow::Result<()> {
+    use hermod_proto::{AdminRequest, ChannelAction, ServerRole};
+    let Started {
+        server,
+        room,
+        kim,
+        bo,
+        at,
+        start,
+        key,
+        ..
+    } = start_public().await?;
+    let db = &server.db;
+    db.create_user("Pat", "a password").await?;
+    assert!(db.set_role("Pat", Some(ServerRole::Admin)).await?);
+    let pat = db.find_user("Pat").await?.unwrap();
+    let permit = db
+        .send_permit(&room.id(), kim.user, Some(&kim.session), Some(at.epoch))
+        .await?
+        .unwrap();
+    let lock = |c: hermod_proto::ServerChannel, locked| AdminRequest::PublicChannelAction {
+        reference: c.reference,
+        revision: c.revision,
+        operation: uuid::Uuid::now_v7().to_string(),
+        change: ChannelAction::LockJoins { locked },
+    };
+    let request = lock(db.server_channels(|_| 0).await?.pop().unwrap(), true);
+    for _ in 0..2 {
+        assert!(db.control_channel(&server, &pat, &request).await?.is_ok());
+    }
+    assert!(permit.send(|| ()).is_none());
+    let current = live::Live::load(&mut *db.pool.acquire().await?, &room.id())
+        .await?
+        .unwrap();
+    assert_eq!(current.at.revision, at.revision + 1);
+    assert_eq!(current.at.control_revision, at.control_revision + 1);
+    assert_eq!(current.at.epoch, at.epoch);
+    assert!(
+        db.send_permit(&room.id(), kim.user, Some(&kim.session), Some(at.epoch))
+            .await?
+            .is_some()
+    );
+    assert!(server.group_state(bo.user, &bo.session).await?.is_none());
+    let mut check = current.head.attempt.clone();
+    check.operation = Operation::Join;
+    check.control_revision = current.at.control_revision;
+    // The account must independently qualify, even for a direct commit.
+    for (member, expected) in [(&kim, true), (&bo, false)] {
+        assert_eq!(
+            access(
+                &mut *db.pool.acquire().await?,
+                &member.session,
+                &current.head.channel,
+                &check
+            )
+            .await?,
+            expected
+        );
+    }
+    // A second device must be able to finish the complete external
+    // join. A directory entry alone did not suffice for Bo above.
+    let mut phone = another_phone(db, &kim, &at.group).await?;
+    let state = phone.state(&server).await?;
+    let keys = crate::federation::keys::published(db, crate::history::now()).await?;
+    let base = Base {
+        at: &current.at,
+        previous: Some((&current.signed, &current.head)),
+        installed: Some(&key),
+        channel: &current.head.channel,
+        occupied: &current.places,
+    };
+    let join = phone.device.join_group(
+        &room,
+        &base,
+        &phone.slot,
+        Join {
+            snapshot: Snapshot {
+                info: start.object(Object::SealedInfo).unwrap(),
+                tree: &current.observer.tree()?,
+            },
+            note: b"",
+            origin: &keys[0].origin(HOST),
+            state: &state,
+        },
+    )?;
+    let next = phone.commit(db, &room, &key, &join).await?;
+    assert_eq!(next.epoch, at.epoch + 1);
+    assert_eq!(next.control_revision, current.at.control_revision);
+    let release = lock(db.server_channels(|_| 0).await?.pop().unwrap(), false);
+    assert!(db.control_channel(&server, &pat, &release).await?.is_ok());
+    assert!(server.group_state(bo.user, &bo.session).await?.is_some());
+    assert!(
+        !access(
+            &mut *db.pool.acquire().await?,
+            &kim.session,
+            &current.head.channel,
+            &check
+        )
+        .await?
+    );
+    Ok(())
+}
+
+async fn another_phone(db: &Db, kim: &Member, group: &Group) -> anyhow::Result<Member> {
+    let actor = kim.session.binding().challenge.account.clone();
+    let mut device = Device::open(None).await?;
+    device.bind(&actor.address).await?;
+    device.set_secret(kim.secret.clone()).await?;
+    let list = kim.secret.sign_device_list(
+        &actor.address,
+        2,
+        [&kim.device, &device]
+            .map(|d| DeviceEntry {
+                device: d.id().into(),
+                key: d.device_key(),
+            })
+            .to_vec(),
+    );
+    assert!(db.set_device_list(kim.user, 2, &list, 0, &[]).await?);
+    let slot = device.enroll(&actor, group)?;
+    let now = crate::history::now();
+    let pending = Pending::issue(
+        HOST.into(),
+        HOST.into(),
+        actor,
+        group.room.clone(),
+        Id::fresh(),
+        now,
+    )
+    .unwrap();
+    let proof = slot.proof(&device, HOST, pending.challenge(), &list)?;
+    let session = pending.accept(proof.clone(), &list, now).unwrap();
+    Ok(Member {
+        secret: kim.secret.clone(),
+        user: kim.user,
+        device,
+        slot,
+        proof,
+        session,
+    })
+}
+
+async fn start_public() -> anyhow::Result<Started> {
     let db = Db::open_in_memory().await?;
     let server = AppState::open(
         Arc::new(Config {
@@ -49,7 +204,7 @@ async fn a_lifted_ban_cannot_cancel_a_kick_and_replay_keeps_the_original_staff()
     let room = RoomKey::for_channel("den", HOST, Reach::Federated);
     let group = Device::open(None).await?.fresh_group(&room, 1)?;
     let mut kim = Member::new(&db, &group, "kim").await?;
-    let mut bo = Member::new(&db, &group, "bo").await?;
+    let bo = Member::new(&db, &group, "bo").await?;
     let owner = Admin {
         address: "kim@example.org".into(),
         key: kim.secret.identity_key(),
@@ -57,7 +212,6 @@ async fn a_lifted_ban_cannot_cancel_a_kick_and_replay_keeps_the_original_staff()
     };
     let roster = NextRoster::first(&room.id()).roster(vec![owner.clone()]);
     let mut staff = ChannelState::start(&room.id(), kim.secret.sign_roster(&roster)).unwrap();
-    let first_roster = staff.rosters[0].clone();
     let rules = |version, roster, banned| Policy {
         room: room.id(),
         roster,
@@ -97,13 +251,54 @@ async fn a_lifted_ban_cannot_cancel_a_kick_and_replay_keeps_the_original_staff()
     };
     let start = kim.device.start_group(&room, &base, &kim.slot)?;
     let at = kim.commit(&db, &room, &key, &start).await?;
+    Ok(Started {
+        server,
+        room,
+        channel,
+        kim,
+        bo,
+        owner,
+        staff,
+        start,
+        at,
+        key,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lifted_ban_cannot_cancel_a_kick_and_replay_keeps_the_original_staff()
+-> anyhow::Result<()> {
+    let Started {
+        server,
+        room,
+        channel,
+        mut kim,
+        mut bo,
+        owner,
+        mut staff,
+        start,
+        at,
+        key,
+    } = start_public().await?;
+    let db = server.db.clone();
+    let first_roster = staff.rosters[0].clone();
+    let first = [kim.slot.admission(0, Some(0))?];
+    let rules = |version, roster, banned| Policy {
+        room: room.id(),
+        roster,
+        version,
+        banned,
+        ..Default::default()
+    };
     let before = live::Live::load(&mut *db.pool.acquire().await?, &room.id())
         .await?
         .unwrap();
     let base = Base {
         at: &at,
         previous: Some((&before.signed, &before.head)),
-        ..base
+        occupied: &first,
+        channel: &channel,
+        installed: Some(&key),
     };
     let keys = crate::federation::keys::published(&db, crate::history::now()).await?;
     let origin = keys[0].origin(HOST);
