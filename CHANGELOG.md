@@ -12,6 +12,8 @@ Start with an empty database and a configuration file that `hermod-server config
 
 ### Accounts and logging in
 
+- Show and rotate the server's Remove key by generation. Finish existing signed removals on ordinary rotation. Revoke and reissue them after an emergency replacement.
+
 - An authorized member can replace a damaged sealed joining key for the same head. A repair never replaces the tree or advances the epoch.
 
 - Check every local group admission when a signed device list changes. Keep proof when a later list restores the device.

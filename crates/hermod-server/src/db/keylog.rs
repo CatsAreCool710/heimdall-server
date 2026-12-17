@@ -36,6 +36,7 @@ impl Db {
                 known.domain == domain && known.key == key && known.status == KeyStatus::Active,
                 "The active proposer does not match this server's log."
             );
+            super::rotation::register(&mut tx, known).await?;
             tx.commit().await?;
             return Ok(None);
         }
@@ -50,6 +51,7 @@ impl Db {
             .entry()
             .ok_or_else(|| anyhow::anyhow!("Invalid proposer entry"))?;
         log(&mut tx, size, std::slice::from_ref(&entry)).await?;
+        super::rotation::register(&mut tx, &proposer).await?;
         tx.commit().await?;
         Ok(Some(entry))
     }

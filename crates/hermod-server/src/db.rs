@@ -41,6 +41,7 @@ mod ownership;
 mod places;
 mod reports;
 mod retirements;
+mod rotation;
 mod security;
 mod staff;
 mod tickets;
@@ -3671,6 +3672,7 @@ mod tests {
             (16, "1414a7f34f602d64"),
             (17, "fc9d9391a6a2324a"),
             (18, "fc19084e7e0b7ca0"),
+            (19, "03cb3a0aabc6b7d0"),
         ];
         let found = MIGRATOR
             .iter()

@@ -7,6 +7,7 @@ use hermod_proto::{control::Issuance, proposed::State};
 pub(super) struct Live {
     pub at: Position,
     pub key: Proposer,
+    pub status: Proposer,
     pub signed: Signed<Head>,
     pub head: Head,
     pub places: Vec<Admission>,
@@ -72,9 +73,11 @@ impl Live {
             },
         )?;
         ensure!(places.contains(&head.actor), "Missing committing member");
+        let status = super::super::rotation::installed(conn, &key).await?;
         Ok(Some(Self {
             at,
             key,
+            status,
             signed,
             head,
             places,
@@ -83,6 +86,9 @@ impl Live {
     }
 
     pub async fn held(&self, conn: &mut SqliteConnection) -> anyhow::Result<bool> {
+        if self.status.status != KeyStatus::Active {
+            return Ok(true);
+        }
         Ok(sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM removal_causes WHERE room=?1)
             OR EXISTS(SELECT 1 FROM room_dues WHERE room=?1)",
@@ -191,7 +197,10 @@ impl AppState {
         if !access(&mut tx, session, &live.head.channel, &access_check).await? {
             return Ok(None);
         }
-        let held = live.held(&mut tx).await? || active != live.key;
+        if !super::super::rotation::current(&mut tx, &active).await? {
+            return Ok(None);
+        }
+        let held = live.held(&mut tx).await?;
         let mut prior = removals::Queue::default();
         if let Some(row) =
             sqlx::query("SELECT revision,state,backing FROM group_batches WHERE room=?")
@@ -200,16 +209,18 @@ impl AppState {
                 .await?
         {
             let state: Signed<State> = serde_json::from_slice(row.try_get("state")?)?;
-            if state.open(&key.key).is_some_and(|s| {
-                s.position == live.at
-                    && s.generation == live.key.generation
-                    && s.held == held
-                    && s.matches_roster(&live.places)
-                    && key.origin(&ch.hub).issued(&s.issuer, time)
-            }) {
+            prior = serde_json::from_slice(row.try_get("backing")?)?;
+            if prior.status.as_ref() == Some(&live.status)
+                && state.open(&key.key).is_some_and(|s| {
+                    s.position == live.at
+                        && s.generation == live.key.generation
+                        && s.held == held
+                        && s.matches_roster(&live.places)
+                        && key.origin(&ch.hub).issued(&s.issuer, time)
+                })
+            {
                 return Ok(Some(Event::State { state }));
             }
-            prior = serde_json::from_slice(row.try_get("backing")?)?;
             // Reuse same-epoch references. Source changes already
             // advanced the revision, an issuer change alone must too.
             if row.try_get::<i64, _>("revision")? == i64::try_from(live.at.revision)? {

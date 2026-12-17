@@ -931,6 +931,47 @@ fn invitations_from_the_command_line() {
 }
 
 #[test]
+fn a_replayed_proposer_command_never_changes_the_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("hermod.toml");
+    ok(
+        &config,
+        &["config", "init", "--domain", "example.org"],
+        None,
+    );
+    let reopen = || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let file = hermod_server::config::FileConfig::load(&config).unwrap();
+            let db = hermod_server::db::Db::open_with_backup(
+                &file.database.path,
+                hermod_server::db::DATABASE_CONNECTIONS,
+                true,
+            )
+            .await
+            .unwrap();
+            let cfg = std::sync::Arc::new(hermod_server::Config {
+                domain: file.server.domain.clone(),
+                ..Default::default()
+            });
+            let log = hermod_server::keylog::KeyLog::open(&db, &cfg)
+                .await
+                .unwrap();
+            drop(log);
+            db.close().await;
+        })
+    };
+    reopen();
+    assert!(ok(&config, &["server", "proposer"], None).contains("generation 1"));
+    let replace = ["server", "proposer", "--rotate", "1", "--revoke"];
+    assert!(ok(&config, &replace, None).contains("generation 1"));
+    assert!(fails(&config, &["server", "proposer", "--rotate", "1"]).contains("revocation"));
+    reopen();
+    assert!(fails(&config, &replace).contains("no longer active"));
+    assert!(ok(&config, &["server", "proposer"], None).contains("generation 2"));
+    fails(&config, &["server", "proposer", "--revoke"]);
+}
+
+#[test]
 fn server_status_and_migrate() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("hermod.toml");

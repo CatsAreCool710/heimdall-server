@@ -977,6 +977,23 @@ identity requires a fresh check before another change.
 
 ## Starting an encrypted group
 
+### Changing the server's Remove key
+
+Run `hermod-server server proposer` to see the current generation.
+For generation 3, request a replacement with
+`hermod-server server proposer --rotate 3`. Add `--revoke` for
+a compromised key. The server applies the request before using the
+proposer again or at startup. The request names one generation so
+repeating it cannot replace its successor.
+
+On ordinary rotation a room finishes removals already signed.
+Revocation invalidates those proposals immediately. The reasons
+remain pending. A current member updates the group's sender, then
+the host signs outstanding removals under the new key. The old
+signing material is deleted. Its public record stays in the log.
+
+### Creating and repairing the group
+
 If the joining key cannot be opened, report that snapshot. The host
 asks current members to seal the joining key again. It accepts one
 answer for the unchanged group and retires all pages of the old

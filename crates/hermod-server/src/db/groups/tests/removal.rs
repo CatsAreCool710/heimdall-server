@@ -110,6 +110,18 @@ fn delivery<'a>(draft: &'a Draft, proposals: &'a [Proposed]) -> Delivery<'a> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn signed_departure_is_durable_exact_and_carried_by_another_member() -> anyhow::Result<()> {
+    departure(None).await
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn ordinary_rotation_drains_only_previously_signed_removes() -> anyhow::Result<()> {
+    departure(Some(false)).await
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn revocation_invalidates_pending_references_and_reissues_the_same_cause()
+-> anyhow::Result<()> {
+    departure(Some(true)).await
+}
+async fn departure(rotation: Option<bool>) -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("depart.db");
     let config = Arc::new(Config {
@@ -233,6 +245,103 @@ async fn signed_departure_is_durable_exact_and_carried_by_another_member() -> an
         .synchronize(&base, &origin, &pending, |_, _| false)?;
     bo.device
         .synchronize(&base, &origin, &pending, |_, _| false)?;
+    if let Some(revoke) = rotation {
+        use hermod_proto::keylog::Discovery;
+        assert!(db.request_proposer_rotation(key.generation, revoke).await?);
+        let q = Discovery::begin(HOST, None, None, crate::history::now())
+            .unwrap()
+            .inspect(key.generation)
+            .unwrap();
+        let answer = server.key_log.proposer(q.request().clone()).await?.unwrap();
+        let checked = q.verify(&answer, &origin, crate::history::now()).unwrap();
+        let next = checked.active().unwrap();
+        let state = kim.state(&server).await?;
+        let changed = state.open(&origin.key.key).unwrap();
+        assert!(changed.held);
+        assert_eq!(changed.position.epoch, base.at.epoch);
+        assert!(changed.position.revision > base.at.revision);
+        let base = Base {
+            at: &changed.position,
+            ..base
+        };
+        kim.device
+            .synchronize(&base, &origin, &state, |_, c| c.revoked_by(&key, &checked))?;
+        if revoke {
+            assert_eq!(changed.canceled.len(), 1);
+            assert!(changed.proposals.is_empty());
+            assert!(
+                kim.device
+                    .carry_batch(&room, &base, &first[0], true, |_, _| true)
+                    .is_err()
+            );
+            let change = kim.device.rotate(&room, &base, &first[0], next)?;
+            let at = kim.commit(&db, &room, next, &change).await?;
+            assert_eq!(at.epoch, 3);
+            let revised = kim.state(&server).await?;
+            let queue = revised.open(&origin.key.key).unwrap();
+            assert_eq!(queue.generation, next.generation);
+            assert_eq!(queue.available, batch.available);
+            assert_eq!(queue.proposals.len(), 1);
+            assert_ne!(
+                queue.proposals[0].target.reference,
+                batch.proposals[0].target.reference
+            );
+            let h = change.head().open(&first[0].device_key).unwrap();
+            let base = Base {
+                at: &queue.position,
+                installed: Some(next),
+                previous: Some((change.head(), &h)),
+                ..base
+            };
+            kim.device
+                .synchronize(&base, &origin, &revised, |_, _| false)?;
+            let remove = kim
+                .device
+                .carry_batch(&room, &base, &first[0], true, |a, e| {
+                    e.source.covers_departure(a)
+                })?;
+            kim.commit(&db, &room, next, &remove).await?;
+        } else {
+            assert_eq!(changed.proposals, batch.proposals);
+            assert!(changed.canceled.is_empty());
+            assert!(kim.device.rotate(&room, &base, &first[0], next).is_err());
+            let remove = kim
+                .device
+                .carry_batch(&room, &base, &first[0], true, |a, e| {
+                    e.source.covers_departure(a)
+                })?;
+            let at = kim.commit(&db, &room, next, &remove).await?;
+            assert_eq!(at.epoch, 3);
+            let waiting = kim.state(&server).await?;
+            let held = waiting.open(&origin.key.key).unwrap();
+            assert!(held.held && held.proposals.is_empty());
+            let h = remove.head().open(&first[0].device_key).unwrap();
+            let base = Base {
+                at: &held.position,
+                occupied: &first,
+                previous: Some((remove.head(), &h)),
+                ..base
+            };
+            kim.device
+                .synchronize(&base, &origin, &waiting, |_, _| false)?;
+            let change = kim.device.rotate(&room, &base, &first[0], next)?;
+            kim.commit(&db, &room, next, &change).await?;
+        }
+        let after = live::Live::load(&mut *db.pool.acquire().await?, &room.id())
+            .await?
+            .unwrap();
+        assert_eq!(after.key, *next);
+        assert_eq!(after.at.epoch, 4);
+        assert_eq!(after.places, first);
+        assert!(
+            !kim.state(&server)
+                .await?
+                .open(&origin.key.key)
+                .unwrap()
+                .held
+        );
+        return Ok(());
+    }
     assert!(
         bo.device
             .carry_batch(&room, &base, place, true, |_, _| true)

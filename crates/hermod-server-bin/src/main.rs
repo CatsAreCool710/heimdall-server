@@ -103,6 +103,15 @@ enum Command {
 
 #[derive(Subcommand)]
 enum ServerCommand {
+    /// Show the Remove key generation or request rotation of that exact generation.
+    Proposer {
+        /// Replace this generation. The server logs the change before its next use.
+        #[arg(long)]
+        rotate: Option<u64>,
+        /// Revoke the old key immediately instead of finishing its signed work.
+        #[arg(long, requires = "rotate")]
+        revoke: bool,
+    },
     /// Show this program's version, the database it uses, and the changes
     /// to the database's layout (migrations) it would make on starting.
     /// Changes nothing.
@@ -509,6 +518,21 @@ async fn server_command(cmd: ServerCommand, config_path: &Path) -> anyhow::Resul
         None
     };
     match cmd {
+        ServerCommand::Proposer { rotate, revoke } => {
+            let db = open_db(config_path).await?;
+            if let Some(generation) = rotate {
+                if !db.request_proposer_rotation(generation, revoke).await? {
+                    bail!("That generation is no longer active or already marked for revocation.")
+                }
+                say!(
+                    "Replacement requested for Remove key generation {generation}. The server applies it before the next proposer use."
+                );
+            } else if let Some(generation) = db.proposer_generation().await? {
+                say!("Remove key generation {generation}.");
+            } else {
+                say!("The server has not created its first Remove key yet.");
+            }
+        }
         ServerCommand::Status => {
             say!("Hermod server {BUILD_INFO}");
             say!("Config: {}", config_path.display());

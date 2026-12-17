@@ -117,6 +117,7 @@ fn fits(state: &State) -> bool {
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Queue {
+    pub status: Option<Proposer>,
     pub items: Vec<Proposed>,
     pub canceled: Vec<hermod_proto::proposed::Cancellation>,
 }
@@ -144,6 +145,7 @@ pub(super) async fn batch(
     };
     let all = causes(conn, live).await?;
     let mut saved = Queue {
+        status: Some(live.status.clone()),
         items: vec![],
         canceled: prior.canceled,
     };
@@ -151,7 +153,29 @@ pub(super) async fn batch(
     for old in &prior.items {
         live.observer.cancel(&storage, old.target.reference)?;
     }
-    if all.is_empty() || &live.key != active {
+    if live.status.status == KeyStatus::Revoked {
+        for old in prior.items {
+            let target = old.target;
+            for cause in std::iter::once(target.cause).chain(target.overlaps) {
+                if !saved
+                    .canceled
+                    .iter()
+                    .any(|c| c.reference == target.reference && c.cause == cause)
+                {
+                    saved.canceled.push(hermod_proto::proposed::Cancellation {
+                        reference: target.reference,
+                        cause,
+                        superseding: hermod_proto::proposed::Superseding::Revoked {
+                            proposer: live.status.clone(),
+                        },
+                    });
+                }
+            }
+        }
+        state.canceled = saved.canceled.clone();
+        return Ok((state, saved));
+    }
+    if all.is_empty() {
         return Ok((state, saved));
     }
     let current = Current {
@@ -159,14 +183,21 @@ pub(super) async fn batch(
         occupied: &live.places,
         installed: Some(&live.key),
     };
-    let signer = Signer::load(&Storage::new(conn), &live.key.key)?;
+    let signer = (&live.key == active)
+        .then(|| Signer::load(&Storage::new(conn), &live.key.key))
+        .transpose()?;
     let crypto = Default::default();
     let mut full = false;
     for chunk in all.chunk_by(|a, b| a.0.leaf == b.0.leaf) {
         let (place, e) = &chunk[0];
         let proposal = match prior.items.iter().find(|item| item.target.place == *place) {
             Some(item) => item.proposal.clone(),
-            None => signer.remove(live.observer.target(&current, place)?)?,
+            None => {
+                // A retiring key drains only already signed work. Keep
+                // every later source held for the successor epoch.
+                let Some(signer) = &signer else { continue };
+                signer.remove(live.observer.target(&current, place)?)?
+            }
         };
         let result =
             live.observer
@@ -214,7 +245,7 @@ pub(super) async fn authorized(
     actor: &Admission,
 ) -> anyhow::Result<Option<State>> {
     let room = &live.at.group.room;
-    if !live.places.contains(actor) {
+    if !live.places.contains(actor) || live.status.status == KeyStatus::Revoked {
         return Ok(None);
     }
     let Some(row) =
@@ -258,15 +289,19 @@ pub(super) async fn authorized(
             return Ok(None);
         }
         let all = causes(conn, live).await?;
-        if !all.iter().all(|(a, e)| {
-            state
-                .excluded()
-                .any(|t| t.place == *a && (t.cause == e.id || t.overlaps.contains(&e.id)))
-        }) || !state.proposals.iter().all(|p| {
-            all.iter().any(|(a, e)| {
-                p.target.place == *a && p.target.cause == e.id && state.available.contains(e)
+        if all.iter().any(|(a, _)| a == actor)
+            || (live.status.status != KeyStatus::Retiring
+                && !all.iter().all(|(a, e)| {
+                    state
+                        .excluded()
+                        .any(|t| t.place == *a && (t.cause == e.id || t.overlaps.contains(&e.id)))
+                }))
+            || !state.proposals.iter().all(|p| {
+                all.iter().any(|(a, e)| {
+                    p.target.place == *a && p.target.cause == e.id && state.available.contains(e)
+                })
             })
-        }) {
+        {
             return Ok(None);
         }
         return Ok(Some(state));

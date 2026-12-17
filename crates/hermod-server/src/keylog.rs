@@ -47,6 +47,7 @@ struct Inner {
     identities: HashMap<Vec<u8>, u64>,
     lists: HashMap<Vec<u8>, u64>,
     proposer: Option<(u64, Proposer)>,
+    generations: HashMap<u64, (u64, Proposer)>,
     /// The newest head signed, for this size.
     head: Option<TreeHead>,
 }
@@ -60,7 +61,11 @@ impl Inner {
             Some(Entry::Devices { tag, .. }) => {
                 self.lists.insert(tag, index);
             }
-            Some(Entry::Proposer { proposer }) => self.proposer = Some((index, proposer)),
+            Some(Entry::Proposer { proposer }) => {
+                self.generations
+                    .insert(proposer.generation, (index, proposer.clone()));
+                self.proposer = Some((index, proposer));
+            }
             _ => {}
         }
     }
@@ -99,6 +104,7 @@ impl KeyLog {
             identities: HashMap::new(),
             lists: HashMap::new(),
             proposer: None,
+            generations: HashMap::new(),
             head: None,
         };
         for entry in db.key_log_entries().await? {
@@ -114,17 +120,29 @@ impl KeyLog {
         {
             inner.push(entry);
         }
-        Ok(KeyLog {
+        let log = KeyLog {
             db: db.clone(),
             config: config.clone(),
             inner: Mutex::new(inner),
-        })
+        };
+        log.current_proposer().await?;
+        Ok(log)
+    }
+
+    async fn apply_rotation(&self, inner: &mut Inner) -> anyhow::Result<()> {
+        let Some((_, old)) = &inner.proposer else {
+            anyhow::bail!("No Remove proposer")
+        };
+        for entry in self.db.rotate_proposer(old, inner.log.size()).await? {
+            inner.push(entry);
+        }
+        Ok(())
     }
 
     pub(crate) async fn current_proposer(&self) -> anyhow::Result<Proposer> {
-        self.inner
-            .lock()
-            .await
+        let mut inner = self.inner.lock().await;
+        self.apply_rotation(&mut inner).await?;
+        inner
             .proposer
             .as_ref()
             .map(|(_, p)| p.clone())
@@ -137,7 +155,8 @@ impl KeyLog {
         if query.domain != self.config.domain {
             return Ok(None);
         }
-        let inner = self.inner.lock().await;
+        let mut inner = self.inner.lock().await;
+        self.apply_rotation(&mut inner).await?;
         let Some(consistency) = inner.log.consistency(query.from) else {
             return Ok(None);
         };
@@ -171,15 +190,25 @@ impl KeyLog {
         let Some(inclusion) = inner.log.inclusion(*index) else {
             return Ok(None);
         };
+        let (inspected, path) = if let Some(n) = query.inspect {
+            let Some((index, record)) = inner.generations.get(&n) else {
+                return Ok(None);
+            };
+            (Some(record.clone()), inner.log.inclusion(*index))
+        } else {
+            (None, None)
+        };
         let latest = Latest {
             issuer,
             query,
             head,
             proposer: proposer.clone(),
+            inspected,
         };
         Ok(Signed::sign(&latest, &signer).map(|answer| ProposerProof {
             answer,
             inclusion,
+            inspected: path,
             start,
             consistency,
         }))
@@ -387,6 +416,49 @@ impl KeyLog {
 mod tests {
     use super::*;
     use hermod_proto::keylog::Discovery;
+
+    #[tokio::test]
+    async fn rotation_is_atomic_single_use_and_proves_every_generation() -> anyhow::Result<()> {
+        use hermod_proto::keylog::KeyStatus;
+
+        let db = Db::open_in_memory().await?;
+        let host = "example.org";
+        let config = Arc::new(Config {
+            domain: host.into(),
+            ..Default::default()
+        });
+        let mut log = KeyLog::open(&db, &config).await?;
+        let mut old = log.current_proposer().await?;
+        for (n, status) in [(1, KeyStatus::Retiring), (2, KeyStatus::Revoked)] {
+            assert_eq!(db.proposer_generation().await?, Some(n as i64));
+            assert!(
+                db.request_proposer_rotation(n, status == KeyStatus::Revoked)
+                    .await?
+            );
+            if n == 2 {
+                assert!(!db.request_proposer_rotation(n, false).await?);
+            }
+            let new = log.current_proposer().await?;
+            assert_ne!(old.key, new.key);
+            assert_eq!(new.generation, n + 1);
+            assert!(!db.request_proposer_rotation(n, true).await?);
+            drop(log);
+            log = KeyLog::open(&db, &config).await?;
+            let q = Discovery::begin(host, None, None, history::now())
+                .unwrap()
+                .inspect(n)
+                .unwrap();
+            let proof = log.proposer(q.request().clone()).await?.unwrap();
+            let keys = federation::keys::published(&db, history::now()).await?;
+            let checked = q
+                .verify(&proof, &keys[0].origin(host), history::now())
+                .unwrap();
+            assert_eq!(checked.active(), Some(&new));
+            assert_eq!(checked.status_of(&old).unwrap().status, status);
+            old = new;
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn proposer_proof_survives_restart_but_never_a_fresh_challenge() -> anyhow::Result<()> {

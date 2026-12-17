@@ -261,6 +261,9 @@ impl Db {
         if let Some(answer) = outcome(&mut tx, session, a, digest).await? {
             return Ok(Some(answer));
         }
+        if !super::rotation::current(&mut tx, key).await? {
+            return Ok(None);
+        }
         let Change::Advance { commit, head } = change else {
             return repair::replace(tx, session, m, change, key, now).await;
         };
@@ -327,17 +330,23 @@ impl Db {
         let adopting = a.operation == Operation::Adopt;
         let starting = adopting || a.operation == Operation::Create;
         let mut installed = (!adopting).then(|| key.clone());
+        let mut resulting = key.clone();
         let mut proposals = Vec::new();
         let occupied = if !starting {
             let Some(previous) = live::Live::load(&mut tx, room).await? else {
                 return Ok(refuse(Reason::Stale));
             };
             let rotating = a.operation == Operation::Rotate;
+            let draining =
+                a.operation == Operation::Remove && previous.status.status == KeyStatus::Retiring;
+            if draining {
+                resulting = previous.key.clone();
+            }
             installed = Some(previous.key.clone());
             if previous.at != at
                 || previous.head.channel != signed.channel
-                || (previous.key != *key) != rotating
-                || (a.operation != Operation::Remove && previous.held(&mut tx).await?)
+                || (previous.key != *key) != (rotating || draining)
+                || (!rotating && a.operation != Operation::Remove && previous.held(&mut tx).await?)
             {
                 let prior = &previous.head.attempt;
                 let winner =
@@ -353,6 +362,15 @@ impl Db {
                     winner,
                 )
                 .await;
+            }
+            if rotating
+                && (previous.member(session) != Some(&signed.actor)
+                    || removals::causes(&mut tx, &previous)
+                        .await?
+                        .iter()
+                        .any(|(a, _)| a == &signed.actor))
+            {
+                return Ok(refuse(Reason::Unavailable));
             }
             let backing = if a.operation == Operation::Remove {
                 let Some(state) = removals::authorized(&mut tx, &previous, &signed.actor).await?
@@ -495,7 +513,7 @@ impl Db {
             head: &head,
             signer: &signed.actor,
             occupied: &occupied,
-            key,
+            key: &resulting,
             info: &bytes[&Object::SealedInfo],
             commit: wire,
             sealed_join: bytes.get(&Object::SealedJoin),
