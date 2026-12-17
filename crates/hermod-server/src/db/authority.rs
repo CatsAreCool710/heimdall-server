@@ -528,10 +528,13 @@ mod tests {
             .unwrap()
             .roster(vec![s.clone(), a.clone()]);
         assert!(state.extend(key.sign_roster(&next)));
-        existing(&db, "den", &state, kim).await?;
-        sqlx::query("UPDATE channels SET name='Public' WHERE room_id='den'")
-            .execute(&db.pool)
-            .await?;
+        sqlx::query(
+            "INSERT INTO channels(room_id,state,created_by,name) VALUES('den',?,?,'Public')",
+        )
+        .bind(serde_json::to_string(&state)?)
+        .bind(kim)
+        .execute(&db.pool)
+        .await?;
         db.note_member("den", kim).await?;
         db.reconcile_authority(HOST).await?;
         let before = assignments(&db).await?;
@@ -643,7 +646,6 @@ mod tests {
         let (_, _, sam) = owner(&db, "Sam").await?;
         let maker = Maker {
             user_id: kim,
-            per_account: 0,
             private_per_account: 0,
             staff: false,
         };

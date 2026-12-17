@@ -875,6 +875,7 @@ mod tests {
         }
     }
     struct Pair {
+        room: String,
         db: Db,
         kim: i64,
         sam: i64,
@@ -885,14 +886,14 @@ mod tests {
     }
     impl Pair {
         async fn setup() -> anyhow::Result<Self> {
+            let id = room().to_owned();
             let db = Db::open_in_memory().await?;
             let (kim, owner, account) = local(&db, "Kim").await?;
             let (sam, incoming, candidate) = local(&db, "Sam").await?;
-            let roster = NextRoster::first(room()).roster(vec![admin(&account)]);
-            let state = ChannelState::start(room(), owner.sign_roster(&roster)).unwrap();
+            let roster = NextRoster::first(&id).roster(vec![admin(&account)]);
+            let state = ChannelState::start(&id, owner.sign_roster(&roster)).unwrap();
             let maker = super::super::Maker {
                 user_id: kim,
-                per_account: 0,
                 private_per_account: 0,
                 staff: false,
             };
@@ -907,6 +908,14 @@ mod tests {
                 .await?,
                 Ok(true)
             );
+            Self::pair(db, id, (kim, owner), (sam, incoming, candidate)).await
+        }
+        async fn pair(
+            db: Db,
+            id: String,
+            (kim, owner): (i64, AccountSecret),
+            (sam, incoming, candidate): (i64, AccountSecret, Account),
+        ) -> anyhow::Result<Self> {
             let holding = Id(sqlx::query_scalar::<_, Vec<u8>>(
                 "SELECT holding FROM channel_owners",
             )
@@ -915,6 +924,7 @@ mod tests {
             .as_slice()
             .try_into()?);
             Ok(Self {
+                room: id,
                 db,
                 kim,
                 sam,
@@ -927,7 +937,7 @@ mod tests {
         async fn live(&self) -> anyhow::Result<Live> {
             Ok(Live::load(
                 &mut *self.db.pool.acquire().await?,
-                room(),
+                &self.room,
                 HOST,
                 self.holding,
             )
@@ -937,7 +947,7 @@ mod tests {
         async fn join(&self) -> anyhow::Result<()> {
             let ticket = JoinTicket::random();
             let accepted = self.incoming.sign_join_accept(
-                room(),
+                &self.room,
                 &self.candidate.address,
                 &ticket,
                 0,
@@ -945,14 +955,14 @@ mod tests {
                 100,
             );
             let grant = self.owner.sign_ticket(
-                room(),
+                &self.room,
                 "kim@example.org",
                 (&ticket.hash(), &ticket.key()),
                 &TicketTerms::default(),
                 90,
             );
             self.db
-                .join_with_ticket(room(), self.sam, &accepted, &grant, None, false)
+                .join_with_ticket(&self.room, self.sam, &accepted, &grant, None, false)
                 .await
         }
         async fn sign(
@@ -984,7 +994,8 @@ mod tests {
                 &self.candidate
             };
             let mut tx = self.db.begin_write().await?;
-            let accepted = apply(&mut tx, room(), HOST, actor, action, live.head.revision).await?;
+            let accepted =
+                apply(&mut tx, &self.room, HOST, actor, action, live.head.revision).await?;
             if accepted {
                 tx.commit().await?
             }
@@ -992,7 +1003,8 @@ mod tests {
         }
     }
 
-    async fn accepted_promotion() -> anyhow::Result<Pair> {
+    #[tokio::test]
+    async fn a_private_owner_cannot_promote_a_second_owner() -> anyhow::Result<()> {
         let pair = Pair::setup().await?;
         pair.join().await?;
         let live = pair.live().await?;
@@ -1010,11 +1022,67 @@ mod tests {
         };
         let request = pair.sign(promote(), true).await?;
         assert!(!pair.run(&Action::Owner { request }, true).await?);
-        // Same signed authority after a move to public visibility.
-        sqlx::query("UPDATE channels SET name='Club' WHERE room_id=?")
-            .bind(room())
-            .execute(&pair.db.pool)
+        assert!(pair.db.offers(pair.sam).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn public_confirmation_cannot_reinstate_a_lapsed_place() -> anyhow::Result<()> {
+        use super::super::places;
+        let (db, _, _, session) = super::super::groups::tests::public_candidate().await?;
+        let who = &session.binding().challenge.account;
+        let room = &session.binding().challenge.room;
+        let sam = db.find_user("Sam").await?.unwrap().id;
+        let id = sqlx::query_scalar("SELECT id FROM channels WHERE room_id=?")
+            .bind(room)
+            .fetch_one(&db.pool)
             .await?;
+        let mut later = who.clone();
+        later.incarnation = Id::fresh();
+        assert!(db.acknowledge_place(sam, &session).await?);
+        let mut conn = db.pool.acquire().await?;
+        assert!(places::eligible(&mut conn, id, who).await?);
+        assert!(!places::eligible(&mut conn, id, &later).await?);
+        let proof = places::succession(&mut conn, id, who).await?;
+        let mut channel = super::super::groups::tests::public_channel_head(&mut conn, room).await?;
+        assert!(proof.valid(&channel, false, who)?);
+        assert!(!proof.valid(&channel, true, who)?);
+        assert!(!proof.valid(&channel, false, &later)?);
+        channel.creation = Id::fresh();
+        assert!(!proof.valid(&channel, false, who)?);
+        assert!(places::revoke(&mut conn, sam, Some(room)).await?);
+        drop(conn);
+        assert!(db.acknowledge_place(sam, &session).await?);
+        assert!(!places::eligible(&mut *db.pool.acquire().await?, id, who).await?);
+        Ok(())
+    }
+
+    async fn accepted_promotion() -> anyhow::Result<Pair> {
+        let (db, owner, incoming, session) =
+            super::super::groups::tests::public_candidate().await?;
+        let who = session.binding().challenge.clone();
+        let kim = db.find_user("Kim").await?.unwrap().id;
+        let sam = db.find_user("Sam").await?.unwrap().id;
+        let pair = Pair::pair(db, who.room, (kim, owner), (sam, incoming, who.account)).await?;
+        pair.db.note_member(&pair.room, pair.sam).await?;
+        let live = pair.live().await?;
+        let next = live
+            .state
+            .admins(None)
+            .unwrap()
+            .next()
+            .unwrap()
+            .roster(vec![admin(&live.assignment.owner), admin(&pair.candidate)]);
+        let roster = pair.owner.sign_roster(&next);
+        let promote = || Change::PromoteOwner {
+            candidate: pair.candidate.clone(),
+            next_roster: roster.clone(),
+        };
+        // Neither a capacity row nor an unconfirmed leaf confers a place.
+        let early = pair.sign(promote(), true).await?;
+        assert!(!pair.run(&Action::Owner { request: early }, true).await?);
+        assert!(pair.db.acknowledge_place(pair.sam, &session).await?);
+        assert!(pair.db.join_of(&pair.room, pair.sam).await?.is_none());
         let offer = pair.sign(promote(), true).await?;
         assert!(
             pair.run(
@@ -1059,7 +1127,7 @@ mod tests {
         Ok(pair)
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_public_owner_can_leave_only_the_actual_coowners_and_replay_retains_their_roles()
     -> anyhow::Result<()> {
         let pair = accepted_promotion().await?;
@@ -1070,7 +1138,7 @@ mod tests {
         assert!(
             !live
                 .state
-                .can_end_channel(room(), &live.head, &live.assignment, &end)
+                .can_end_channel(&pair.room, &live.head, &live.assignment, &end)
         );
         let mut later = pair.candidate.clone();
         later.incarnation = Id::fresh();
@@ -1082,7 +1150,13 @@ mod tests {
         }
         assert!(pair.db.find_user("Kim").await?.is_some());
         pair.db.reconcile_authority(HOST).await?;
-        let current = pair.db.channel_by_room(room()).await?.unwrap().1.unwrap();
+        let current = pair
+            .db
+            .channel_by_room(&pair.room)
+            .await?
+            .unwrap()
+            .1
+            .unwrap();
         assert_eq!(current.rosters, live.state.rosters);
         assert_eq!(
             current.admins(None).unwrap().roster.admins,
@@ -1094,7 +1168,7 @@ mod tests {
         pair.db.reconcile_authority(HOST).await?;
         assert_eq!(
             pair.db
-                .channel_by_room(room())
+                .channel_by_room(&pair.room)
                 .await?
                 .unwrap()
                 .1
@@ -1108,11 +1182,11 @@ mod tests {
         sqlx::query("DELETE FROM owner_departures")
             .execute(&pair.db.pool)
             .await?;
-        assert!(pair.db.channel_by_room(room()).await.is_err());
+        assert!(pair.db.channel_by_room(&pair.room).await.is_err());
         Ok(())
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_public_promotion_keeps_the_owner_and_requires_fresh_signed_consent()
     -> anyhow::Result<()> {
         let pair = accepted_promotion().await?;
@@ -1136,11 +1210,11 @@ mod tests {
         pair.db
             .unsuspend(crate::db::RestrictionBy::fixture(), "Sam", now)
             .await?;
-        assert!(pair.db.channel_suspended(room()).await?);
+        assert!(pair.db.channel_suspended(&pair.room).await?);
         pair.db
             .unsuspend(crate::db::RestrictionBy::fixture(), "Kim", now)
             .await?;
-        assert!(!pair.db.channel_suspended(room()).await?);
+        assert!(!pair.db.channel_suspended(&pair.room).await?);
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM channel_owners WHERE active")
                 .fetch_one(&pair.db.pool)
@@ -1148,7 +1222,13 @@ mod tests {
             2
         );
         pair.db.operator_closure(pair.kim, &config()).await?;
-        let kept = pair.db.channel_by_room(room()).await?.unwrap().1.unwrap();
+        let kept = pair
+            .db
+            .channel_by_room(&pair.room)
+            .await?
+            .unwrap()
+            .1
+            .unwrap();
         assert_eq!(
             kept.admins(None).unwrap().roster.admins,
             [admin(&pair.candidate)]
@@ -1371,8 +1451,6 @@ mod tests {
                 .move_channel(&super::super::ChannelMove {
                     domain: HOST,
                     open: false,
-                    per_account: 0,
-                    private_per_account: 0,
                     room: room(),
                     new_room: &new_room,
                     name: None,

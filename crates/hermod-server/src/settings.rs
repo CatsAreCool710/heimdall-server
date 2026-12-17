@@ -286,7 +286,7 @@ fn describe_channels(before: &ChannelRules, after: &ChannelRules) -> Vec<String>
     let mut said = Vec::new();
     if before.public != after.public {
         said.push(format!(
-            "Public channels can now be created by {}.",
+            "Private channels can now be listed by {}.",
             makers_words(after.public)
         ));
     }
@@ -294,12 +294,6 @@ fn describe_channels(before: &ChannelRules, after: &ChannelRules) -> Vec<String>
         said.push(format!(
             "Invite-only channels can now be created by {}.",
             makers_words(after.private)
-        ));
-    }
-    if before.per_account != after.per_account {
-        said.push(format!(
-            "Public channels per account: {}.",
-            limit_words(after.per_account)
         ));
     }
     if before.private_per_account != after.private_per_account {
@@ -385,11 +379,10 @@ mod tests {
         config.public_members = 400;
         config.auto_join = vec!["Lobby".into()];
         // Stored rules that name only some of the settings.
-        let some = r#"{"public":"staff","private":"staff","per_account":3}"#;
+        let some = r#"{"public":"staff","private":"staff"}"#;
         let rules = stored_channels(some, &config);
         assert_eq!(rules.public, ChannelMakers::Staff);
         assert_eq!(rules.private, ChannelMakers::Staff);
-        assert_eq!(rules.per_account, 3);
         // Never chosen by the owners: the configuration's, not the
         // numbers a server starts with.
         assert_eq!(rules.private_per_account, 7);
@@ -426,7 +419,7 @@ mod tests {
             first.channels.auto_join.is_empty(),
             "none joined by default"
         );
-        // As it starts, the staff make the public channels, and each
+        // Initially staff can list private channels, and each
         // account has a pool of invite-only ones.
         assert_eq!(first.channels.public, ChannelMakers::Staff);
         assert_eq!(first.channels.private_per_account, 25);
@@ -443,7 +436,7 @@ mod tests {
         assert_eq!(load(&db, &config).await.unwrap().channels, next.channels);
         let said = describe(&first, &next);
         assert!(
-            said.contains("Public channels can now be created by everyone."),
+            said.contains("Private channels can now be listed by everyone."),
             "{said}"
         );
         assert!(

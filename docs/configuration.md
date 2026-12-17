@@ -369,23 +369,15 @@ joins. "Staff" here are the server's Moderators, Admins and Owners; see
 [server roles](accounts.md#server-roles). Owners can change these from the
 apps.
 
-- `public` (`"staff"` to start with): who may create public channels,
-  on this server only or open to other servers. The same rule covers
-  making an invite-only channel public, and putting an invite-only
-  channel on the server's [public list](operating.md#the-public-list).
-  A new server's public channels are its staff's to create. The values:
-  - `"everyone"`: every account.
-  - `"staff"`: the server's Owners, Admins and Moderators.
-  - `"admins"`: the server's Owners and Admins. A Moderator is refused
-    with "Only the server's Admins and Owners can create public
-    channels here."
-  - `"nobody"`: no account, the Owners included.
-- `private` (`"everyone"` to start with): who may create invite-only
-  channels, with the same choices. The same rule covers making a public
-  channel invite-only.
-- `per_account` (`0` to start with, no limit): the most public channels
-  one account may have created and still have, at most 100,000. It does
-  not count invite-only channels. Staff are not limited.
+Public channels belong to the server. Only its Admins and Owners create
+them, even when everyone may list a private channel. A channel keeps
+its kind when it changes key or opens to other servers.
+
+- `public` controls who may put an invite-only channel on the
+  [public list](operating.md#the-public-list). It defaults to `"staff"`.
+- `private` controls who may create invite-only channels. It defaults to
+  `"everyone"`. Both settings take `"everyone"`, `"staff"`, `"admins"`
+  (Admins and Owners) or `"nobody"`.
 - `private_per_account` (`25` to start with): the most invite-only
   channels one account may have created and still have, at most 100,000;
   `0` is no limit. It does not count public channels. Staff are not
@@ -395,15 +387,9 @@ apps.
   its own number with `hermod-server user channels NAME N`; see
   [account commands](accounts.md#account-commands).
 
-Both limits count the channels an account created on this server and that
-still exist. A channel the account joined, and a channel on another
-server, are not counted. A channel that is made public or made
-invite-only is counted with the channels of its new kind, for the account
-that created it, and the change is refused when that account has no room:
-"The account that made this channel has 25 invite-only channels, the most
-this server allows one account. Deleting one frees a slot." Separately,
-each account other than staff may create at most 100 channels in all, of
-both kinds together; deleting a channel does not give one of those back.
+The limit counts existing private channels created here by the account.
+Separately, each account outside the staff may create at most 100
+channels in all. Deleting one does not give one of those back.
 
 - `private_members` (`100` to start with): the most members one
   invite-only channel may have, at most 100,000; `0` is no limit.
@@ -469,7 +455,6 @@ Admins can also block public channel names from the apps; see
 [channels]
 public = "everyone"
 private = "staff"
-per_account = 5
 private_per_account = 10
 private_members = 50
 public_members = 500
@@ -802,7 +787,6 @@ idle_days = 90
 [channels]
 public = "staff"
 private = "everyone"
-per_account = 0
 private_per_account = 25
 private_members = 100
 public_members = 1000

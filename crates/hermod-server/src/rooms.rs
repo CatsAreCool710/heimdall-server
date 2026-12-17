@@ -2305,7 +2305,6 @@ impl Who {
     fn maker(self, state: &AppState, role: Option<ServerRole>) -> crate::db::Maker {
         crate::db::Maker {
             user_id: self.user_id,
-            per_account: state.settings().channels.per_account,
             private_per_account: state.settings().channels.private_per_account,
             staff: role.is_some(),
         }
@@ -2736,7 +2735,7 @@ async fn handle_inner(
                     &state.config.domain,
                 ))));
             }
-            // Whoever may make public channels here may list one.
+            // Listing does not change access or grant public creation.
             let role = who.role(state).await?;
             let makers = state.settings().channels.public;
             if !makers.allow(role) {
@@ -2975,11 +2974,11 @@ async fn handle_inner(
                 }));
             }
             let role = who.role(state).await?;
-            if !state.settings().channels.public.allow(role) {
+            if !hermod_proto::ChannelRules::can_create_public(role) {
                 return Ok(send(RoomEvent::Error {
                     room: None,
                     request: None,
-                    message: makers_refusal(state.settings().channels.public, "public"),
+                    message: "Only server Admins and Owners can create public channels.".into(),
                 }));
             }
             let _writing = state.room_locks.lock(&room).await;
@@ -3773,7 +3772,7 @@ async fn handle_inner(
             // With it, what the account signed to join: the device
             // shows both, and the members' devices check both.
             let (ticket, accept) = match db.join_of(&room, user_id).await? {
-                Some((accept, Some(ticket))) if is_channel => {
+                Some((accept, Some(ticket))) if is_channel && !public_channel => {
                     (Some(ticket), Some(Box::new(accept)))
                 }
                 _ => (None, None),
@@ -5285,17 +5284,6 @@ async fn handle_inner(
             if policy.policy.len() > MAX_POLICY_BYTES {
                 return Ok(send(err("Those channel settings are too long.".into())));
             }
-            // The new room's id is a hash of its auth key, as for Open.
-            let kind = if name.is_some() {
-                RoomKind::Public
-            } else {
-                RoomKind::Private
-            };
-            if !kind.matches(&auth_key, &new_room) {
-                return Ok(send(err(
-                    "Something went wrong (that key is not the new room's). Try again.".into(),
-                )));
-            }
             // Checked before both rooms are locked: one room twice would
             // wait on itself.
             if new_room == room {
@@ -5327,11 +5315,11 @@ async fn handle_inner(
             // this server only have.
             if who.remote && name.is_some() {
                 return Ok(send(err(format!(
-                    "Only an account of {} can make a channel public there.",
+                    "Only a local Owner on {} can rename a public channel.",
                     state.config.domain
                 ))));
             }
-            // Made public, its room must be the one its name gives.
+            // Resolve a public rename against the channel's reach.
             let name = match name {
                 None => None,
                 Some(name) => {
@@ -5345,10 +5333,6 @@ async fn handle_inner(
                             return Ok(send(err(e)));
                         }
                     };
-                    if hermod_proto::channel_room_id(&name, &state.config.domain, reach) != new_room
-                    {
-                        return Ok(send(err("Something went wrong (a public channel's room must be the one its name gives). Try again.".into())));
-                    }
                     Some(name)
                 }
             };
@@ -5367,26 +5351,27 @@ async fn handle_inner(
             let Some(admins) = current.admins(None) else {
                 return Ok(send(err("This channel has no staff.".into())));
             };
-            // Made public or made invite-only, it is a channel of a kind
-            // its mover must be allowed to make: moving one is not a way
-            // around the owners' rule. One that keeps its kind moves as
-            // before, as when someone is banned and it takes a new key.
+            let kind = if old_name.is_some() {
+                RoomKind::Public
+            } else {
+                RoomKind::Private
+            };
             if old_name.is_some() != name.is_some() {
-                let role = who.role(state).await?;
-                let (makers, kind) = match name {
-                    Some(_) => (state.settings().channels.public, "public"),
-                    None => (state.settings().channels.private, "invite-only"),
-                };
-                if !makers.allow(role) {
-                    return Ok(send(err(makers_refusal(makers, kind))));
-                }
+                return Ok(send(err("A channel cannot change kind.".into())));
             }
-            // An account the staff keep out of public channels makes
-            // none, and makes none of the one it has either.
-            if name.is_some() && old_name.is_none() && db.is_restricted(user_id).await? {
-                return Ok(send(err(crate::actions::restricted_words(
-                    &state.config.domain,
-                ))));
+            if !kind.allows_move(
+                name.as_deref(),
+                &state.config.domain,
+                reach,
+                &auth_key,
+                &new_room,
+            ) {
+                let reason = if kind.matches(&auth_key, &new_room) {
+                    "Something went wrong (a public channel's room must be the one its name gives). Try again."
+                } else {
+                    "Something went wrong (that key is not the new room's). Try again."
+                };
+                return Ok(send(err(reason.into())));
             }
             // The rules for the new room, signed by one of the admins:
             // the same admin signs the request and the move itself.
@@ -5406,14 +5391,9 @@ async fn handle_inner(
                 return Ok(send(err(BAN_REFUSED.into())));
             }
             let key = policy.by.clone();
-            // A move of an invite-only channel to a new key, which
-            // keeps it as it is, is an admin's or an owner's: after a
-            // ban, or when a guest pass ended. Any move with a public
-            // name in it is an owner's: one that makes the channel
-            // public or invite-only, one that opens it to other
-            // servers, and one from a public room to another, which
-            // gives the channel another name and frees the one it had.
-            let (least, refusal) = if opens || old_name.is_some() || name.is_some() {
+            // A private rotation may be signed by an Admin. Widening
+            // reach or changing a public name requires an Owner.
+            let (least, refusal) = if opens || old_name.is_some() {
                 (Level::Owner, "Only a channel Owner can do that.")
             } else {
                 (Level::Admin, KEY_MOVE_REFUSED)
@@ -5474,8 +5454,6 @@ async fn handle_inner(
                     data: &data,
                     version,
                     signature: &move_signature,
-                    per_account: state.settings().channels.per_account,
-                    private_per_account: state.settings().channels.private_per_account,
                 })
                 .await?
             {

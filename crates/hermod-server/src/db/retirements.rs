@@ -156,7 +156,6 @@ mod tests {
         .unwrap();
         let maker = Maker {
             user_id: owner,
-            per_account: 0,
             private_per_account: 0,
             staff: false,
         };
@@ -177,8 +176,6 @@ mod tests {
             db.move_channel(&ChannelMove {
                 domain: host,
                 open: false,
-                per_account: 0,
-                private_per_account: 0,
                 room: &room,
                 new_room: &to,
                 name: None,

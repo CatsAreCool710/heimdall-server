@@ -287,7 +287,6 @@ fn admin_commands() {
         let kim = db.find_user("Kim").await.unwrap().unwrap();
         let maker = hermod_server::db::Maker {
             user_id: kim.id,
-            per_account: 0,
             private_per_account: 0,
             staff: false,
         };

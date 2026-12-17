@@ -1945,9 +1945,9 @@ async fn handle_inner(
             let most = |most: u32| if role.is_some() { 0 } else { most };
             send(ServerMessage::ChannelLimits {
                 public: hermod_proto::ChannelPool {
-                    allowed: rules.public.allow(role),
+                    allowed: hermod_proto::ChannelRules::can_create_public(role),
                     used: public,
-                    most: most(rules.per_account),
+                    most: 0,
                 },
                 private: hermod_proto::ChannelPool {
                     allowed: rules.private.allow(role),

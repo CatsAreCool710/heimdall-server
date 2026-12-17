@@ -39,13 +39,30 @@ impl Db {
         if !access(&mut tx, s, &group.head.channel, &scope).await? {
             return Ok(false);
         }
-        sqlx::query(
+        let confirmed = sqlx::query(
             "UPDATE group_admissions SET confirmed=1 WHERE room=? AND leaf=? AND confirmed=0",
         )
         .bind(room)
         .bind(member.leaf)
         .execute(&mut *tx)
         .await?;
+        if confirmed.rows_affected() == 1
+            && let Some(proof) = admissions::stored(&mut tx, member).await?
+            && proof.scope(&group.head.channel, member).is_some()
+            && !removals::causes(&mut tx, &group)
+                .await?
+                .iter()
+                .any(|(a, _)| a == member)
+        {
+            places::confirm_public(
+                &mut tx,
+                &group.head.channel,
+                member,
+                &s.binding().membership,
+                proof.head,
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(true)
     }

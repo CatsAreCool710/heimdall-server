@@ -50,6 +50,15 @@ impl Db {
         listener: bool,
     ) -> anyhow::Result<()> {
         let mut tx = self.begin_write().await?;
+        anyhow::ensure!(
+            !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM channels WHERE room_id=? AND name IS NOT NULL)"
+            )
+            .bind(room)
+            .fetch_one(&mut *tx)
+            .await?,
+            "A public channel takes no private ticket"
+        );
         sqlx::query(
             "INSERT INTO channel_members
                  (room, user_id, last_open, join_accept, join_ticket, guest_until, listener)
@@ -83,7 +92,8 @@ impl Db {
         user_id: i64,
     ) -> anyhow::Result<Option<(JoinAccept, Option<TicketRecord>)>> {
         let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
-            "SELECT join_accept, join_ticket FROM channel_members WHERE room = ? AND user_id = ?",
+            "SELECT join_accept, join_ticket FROM channel_members m WHERE m.room = ? AND user_id = ?
+            AND NOT EXISTS(SELECT 1 FROM channels c WHERE c.room_id=m.room AND c.name IS NOT NULL)",
         )
         .bind(room)
         .bind(user_id)
@@ -370,7 +380,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             db.join_of("r", sam).await.unwrap(),
-            Some((plain, Some(record(3, false))))
+            Some((plain.clone(), Some(record(3, false))))
         );
         assert_eq!(
             db.guests(Some("r"), None, "example.org").await.unwrap()[0].until,
@@ -379,6 +389,18 @@ mod tests {
         assert_eq!(
             db.ticket_listeners("r", "example.org").await.unwrap().len(),
             1
+        );
+        // Even a stale row cannot send a private ticket back in Opened
+        // for a public room.
+        sqlx::query("INSERT INTO channels(name,room_id) VALUES('Garden','r')")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(db.join_of("r", sam).await.unwrap().is_none());
+        assert!(
+            db.join_with_ticket("r", sam, &plain, &record(3, false), None, false)
+                .await
+                .is_err()
         );
     }
 

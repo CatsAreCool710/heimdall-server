@@ -74,7 +74,7 @@ impl Step {
         let successor = match (&facts, &self.place) {
             (Some((candidate, offered, accepted)), Some(place)) => {
                 ensure!(
-                    place.valid(expected.channel.creation, candidate)
+                    place.valid(&expected.channel, expected.private, candidate)?
                         && (state.policy.is_none()
                             || state
                                 .rules_for(room, None)

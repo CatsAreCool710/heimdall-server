@@ -90,7 +90,7 @@ async fn servers(
                 key: None,
             }),
             federation,
-            // Its owners opened public channels to everyone.
+            // Everyone may list a private channel.
             channels: hermod_proto::ChannelRules {
                 public: hermod_proto::ChannelMakers::Everyone,
                 ..Default::default()
@@ -3278,6 +3278,7 @@ async fn refused(person: &mut Person) -> String {
 async fn a_channels_staff_act_from_another_server() {
     use hermod_proto::moderation::{Admin, Level, NextRoster, Policy};
     let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
+    all[0].db.set_admin("Kim", true).await.unwrap();
     let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
     let (mut sam, sam_secret) = Person::with_keys(&all[1], "Sam").await;
     let (mut ana, ana_secret) = Person::with_keys(&all[2], "Ana").await;
@@ -3576,17 +3577,16 @@ async fn a_channels_staff_act_from_another_server() {
     // Only the local Owner moves the channel to a new key. What
     // each server kept of the old room goes.
     assert_eq!(all[1].db.hub_items(&room, ORG).await.unwrap(), 2);
-    let new_key = RoomKey::random();
+    let new_key = RoomKey::for_channel("Garden", ORG, hermod_proto::Reach::Federated);
     let new_room = new_key.id();
     let moving = |signer: &AccountSecret, signature: Vec<u8>| {
-        let mut policy = rules(&new_room, 4, &[&format!("@{EDU}")]);
-        policy.private = true;
+        let policy = rules(&new_room, 4, &[&format!("@{EDU}")]);
         RoomRequest::MoveChannel {
             open: false,
             room: room.clone(),
             new_room: new_room.clone(),
             auth_key: new_key.auth_key(),
-            name: None,
+            name: Some("Garden".into()),
             policy: signer.sign_policy(&policy),
             version: 4,
             move_signature: signer.sign_move(&room, &new_room, 4),
@@ -3639,7 +3639,7 @@ async fn a_channels_staff_act_from_another_server() {
     kim.open(&new_key, None).await;
     sam.open(&new_key, Some(ORG)).await;
 
-    // An Admin on another server gives the channel no public name:
+    // An Admin on another server cannot rename the channel:
     // names are example.org's, and its own accounts give them out. The
     // answer is the same for a name a channel on that server only has
     // and for a name nothing has.
@@ -3688,7 +3688,7 @@ async fn a_channels_staff_act_from_another_server() {
     }
     assert_eq!(
         answers[0],
-        format!("Only an account of {ORG} can make a channel public there.")
+        format!("Only a local Owner on {ORG} can rename a public channel.")
     );
     assert!(answers.iter().all(|a| *a == answers[0]), "{answers:?}");
 
@@ -3718,6 +3718,7 @@ async fn a_channels_staff_act_from_another_server() {
 async fn staff_on_another_server_do_not_act_on_those_above_them() {
     use hermod_proto::moderation::{Admin, Level, NextRoster, Policy};
     let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
+    all[0].db.set_admin("Kim", true).await.unwrap();
     let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
     let (mut sam, sam_secret) = Person::with_keys(&all[1], "Sam").await;
     let (mut ana, ana_secret) = Person::with_keys(&all[2], "Ana").await;
@@ -5235,6 +5236,7 @@ async fn gets_in(person: &mut Person, key: &RoomKey) -> Result<(), String> {
 async fn a_channel_takes_people_only_from_the_servers_on_its_list() {
     use hermod_proto::moderation::{Admin, Level, NextRoster, Policy};
     let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
+    all[0].db.set_admin("Kim", true).await.unwrap();
     let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
     let (mut sam, sam_secret) = Person::with_keys(&all[1], "Sam").await;
     let mut eve = Person::login(&all[2], "Ana", "ana-device").await;
@@ -5442,6 +5444,7 @@ async fn an_account_kept_out_of_public_channels_is_kept_out_across_servers() {
     use hermod_proto::AdminRequest;
     use hermod_proto::moderation::{Admin, Level, NextRoster};
     let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
+    all[0].db.set_admin("Kim", true).await.unwrap();
     let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
     let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
     let mut eve = Person::login(&all[2], "Ana", "ana-device").await;
@@ -6126,6 +6129,7 @@ async fn a_server_with_nobody_left_in_a_channel_follows_it_no_more() {
 async fn a_server_whose_people_are_kept_out_of_public_channels_follows_none() {
     use hermod_proto::moderation::{Admin, Level, NextRoster};
     let all = servers(&[ORG, NET], |_, _| {}).await;
+    all[0].db.set_admin("Kim", true).await.unwrap();
     let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
     let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
     let mut ana = Person::login(&all[1], "Ana", "ana-device").await;
@@ -6199,6 +6203,7 @@ async fn a_server_whose_people_are_kept_out_of_public_channels_follows_none() {
 async fn staff_on_another_server_do_not_act_on_those_of_their_own_rank() {
     use hermod_proto::moderation::{Admin, Level, NextRoster, Policy};
     let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
+    all[0].db.set_admin("Kim", true).await.unwrap();
     let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
     let (mut sam, sam_secret) = Person::with_keys(&all[1], "Sam").await;
     let (mut ana, ana_secret) = Person::with_keys(&all[2], "Ana").await;
@@ -6755,6 +6760,7 @@ async fn an_account_of_another_server_uses_none_of_this_servers_channels() {
 async fn one_other_server_holds_half_of_a_channels_places() {
     use hermod_proto::{AdminRequest, SettingsChange};
     let all = servers(&[ORG, NET], |_, _| {}).await;
+    all[0].db.set_admin("Kim", true).await.unwrap();
     all[0].db.set_owner("Ana", true).await.unwrap();
     let mut owner = Person::login(&all[0], "Ana", "owner-device").await;
     owner
@@ -6838,6 +6844,7 @@ async fn one_other_server_holds_half_of_a_channels_places() {
 async fn the_hosting_server_counts_members_of_every_server() {
     use hermod_proto::{AdminRequest, SettingsChange};
     let all = servers(&[ORG, NET], |_, _| {}).await;
+    all[0].db.set_admin("Kim", true).await.unwrap();
     // Two members to a public channel on example.org, one on
     // example.net.
     for (server, most) in [(&all[0], 2), (&all[1], 1)] {
@@ -7591,6 +7598,7 @@ async fn a_channel_on_one_server_only_is_not_there_for_another_server() {
     use hermod_proto::moderation::{Admin, Level, NextRoster, Policy};
     use hermod_proto::{AskResult, ListedChannel, Reach};
     let all = servers(&[ORG, NET], |_, _| {}).await;
+    all[0].db.set_admin("Kim", true).await.unwrap();
     let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
     let (mut ana, ana_secret) = Person::with_keys(&all[0], "Ana").await;
     let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
@@ -8027,6 +8035,7 @@ async fn a_server_that_does_not_federate_makes_channels_for_itself_only() {
     use hermod_proto::Reach;
     use hermod_proto::moderation::{Admin, Level, NextRoster};
     let all = servers(&[ORG], |_, federation| federation.enabled = false).await;
+    all[0].db.set_admin("Kim", true).await.unwrap();
     let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
     for (name, federated) in [("#Lobby", false), ("Lobby", true)] {
         let room = RoomKey::for_channel("Lobby", ORG, Reach::Federated).id();
@@ -8109,6 +8118,7 @@ async fn an_account_local_to_its_server_reaches_no_other_server() {
     use hermod_proto::{AdminRequest, Reach};
     let both = servers(&[ORG, NET], |_, _| {}).await;
     let (org, net) = (&both[0], &both[1]);
+    org.db.set_admin("Kim", true).await.unwrap();
     let (mut kim, kim_secret) = Person::with_keys(org, "Kim").await;
     let mut ana = Person::login(org, "Ana", "ana-device").await;
     let mut sam = Person::login(net, "Sam", "sam-device").await;
@@ -8385,6 +8395,7 @@ async fn an_account_local_to_its_server_reaches_no_other_server() {
 
     // Only admins and owners set it for someone else, not for
     // themselves, and it is on the staff's record.
+    org.db.set_admin("Kim", false).await.unwrap();
     org.db.set_admin("Ana", true).await.unwrap();
     org.db.set_moderator("Sam", true).await.unwrap();
     let mut admin = Person::login(org, "Ana", "staff-device").await;
@@ -8623,6 +8634,7 @@ async fn another_servers_account_cannot_tell_a_local_channel_from_no_channel() {
     use hermod_proto::moderation::{Admin, Level, NextRoster};
     const NO_ACCESS: &str = "You do not have access to that conversation.";
     let all = servers(&[ORG, NET], |_, _| {}).await;
+    all[0].db.set_admin("Kim", true).await.unwrap();
     let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
     let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
     let key = RoomKey::for_channel("Crew", ORG, Reach::Local);

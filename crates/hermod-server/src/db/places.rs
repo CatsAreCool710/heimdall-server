@@ -1,11 +1,13 @@
-//! Evidence for local ticket admissions. A capacity row can disappear
+//! Evidence for private tickets and confirmed public self-joins. A capacity row can disappear
 //! while the signed place continues. A move changes the room in which
 //! we enforce it, never the room against which signatures are checked.
 
 use hermod_proto::{
     IdentityInfo, JoinAccept, TicketRecord,
-    binding::{Account, Id},
+    binding::{Account, Admission as Leaf, Channel, Id, Membership, Operation},
     moderation::ChannelState,
+    record::Signed,
+    restart::Head,
     same_address,
 };
 use sqlx::{Row, SqliteConnection};
@@ -45,7 +47,7 @@ pub(super) async fn recover(
     let Some(row) = sqlx::query(
         "SELECT c.id,c.state,h.creation,h.host,h.roster,x.revision FROM channels c
         JOIN authority_heads h ON c.id=h.channel JOIN channel_controls x ON c.id=x.channel
-        WHERE c.room_id=? AND h.status='verified'",
+        WHERE c.room_id=? AND c.name IS NULL AND h.status='verified'",
     )
     .bind(room)
     .fetch_optional(&mut *conn)
@@ -121,19 +123,95 @@ pub(super) async fn recover(
     Ok(())
 }
 
+/// A public place needs neither a ticket nor any room-sealed bytes.
+/// Retain the certified admission and signed head checked at the
+/// accepted MLS transition. A later key rotation preserves the place.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct PublicProof {
+    membership: Membership,
+    head: Signed<Head>,
+}
+
+impl PublicProof {
+    fn valid(&self, channel: &Channel, leaf: &Leaf, who: &Account) -> bool {
+        let cert = &self.membership.cert;
+        let Some(head) = self.head.open(&leaf.device_key) else {
+            return false;
+        };
+        head.actor == *leaf
+            && head.channel == *channel
+            && head.previous.is_some()
+            && head.attempt.operation == Operation::Join
+            && head.attempt.base.checked_add(1) == Some(head.epoch)
+            && leaf.admitted == Some(head.epoch)
+            && head.attempt.group == leaf.group
+            && leaf.group.valid()
+            && leaf.account == *who
+            && cert.address == who.address
+            && self.membership.identity_key == who.identity
+            && cert.device == leaf.device
+            && cert.key == leaf.device_key
+            && self
+                .membership
+                .valid_for(&leaf.group.room, &leaf.membership_key)
+    }
+}
+
+pub(super) async fn confirm_public(
+    conn: &mut SqliteConnection,
+    channel: &Channel,
+    leaf: &Leaf,
+    membership: &Membership,
+    head: Signed<Head>,
+) -> anyhow::Result<()> {
+    let proof = PublicProof {
+        membership: membership.clone(),
+        head,
+    };
+    let who = &leaf.account;
+    anyhow::ensure!(proof.valid(channel, leaf, who), "Unverified admission");
+    sqlx::query("INSERT INTO account_places(channel,address,lifetime,identity,place,evidence,guest_until,revision)
+        SELECT c.id,?,?,?,?,?,NULL,x.revision FROM channels c JOIN authority_heads h ON h.channel=c.id
+        JOIN channel_controls x ON c.id=x.channel
+        WHERE c.name IS NOT NULL AND c.room_id=? AND h.creation=? AND h.host=? AND h.origin=? AND h.status='verified'
+        ON CONFLICT(channel,address) DO NOTHING")
+        .bind(&who.address).bind(who.incarnation.0.as_slice()).bind(who.identity.as_slice())
+        .bind(serde_json::to_vec(leaf)?).bind(serde_json::to_vec(&proof)?)
+        .bind(&leaf.group.room).bind(channel.creation.0.as_slice()).bind(&channel.host).bind(channel.origin_hash.as_slice())
+        .execute(conn).await?;
+    Ok(())
+}
+
 /// Capture the exact existing, non-guest place at final closure. A
 /// suspended successor inherits the channel with the suspension intact.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Proven {
-    admission: Admission,
-    evidence: Evidence,
+    private: bool,
+    admission: Vec<u8>,
+    evidence: Vec<u8>,
 }
 
 impl Proven {
-    pub(super) fn valid(&self, creation: Id, who: &Account) -> bool {
-        self.admission.creation == creation
-            && !self.evidence.accept.is_guest()
-            && self.evidence.valid(&self.admission, who)
+    pub(super) fn valid(
+        &self,
+        channel: &Channel,
+        private: bool,
+        who: &Account,
+    ) -> anyhow::Result<bool> {
+        if self.private != private {
+            return Ok(false);
+        }
+        if private {
+            let admission: Admission = serde_json::from_slice(&self.admission)?;
+            let proof: Evidence = serde_json::from_slice(&self.evidence)?;
+            Ok(admission.creation == channel.creation
+                && !proof.accept.is_guest()
+                && proof.valid(&admission, who))
+        } else {
+            let leaf: Leaf = serde_json::from_slice(&self.admission)?;
+            let proof: PublicProof = serde_json::from_slice(&self.evidence)?;
+            Ok(proof.valid(channel, &leaf, who))
+        }
     }
 }
 
@@ -143,7 +221,7 @@ pub(super) async fn succession(
     who: &Account,
 ) -> anyhow::Result<Proven> {
     let r = sqlx::query(
-        "SELECT p.place,p.evidence FROM account_places p
+        "SELECT p.place,p.evidence,c.name IS NULL AS private FROM account_places p JOIN channels c ON c.id=p.channel
         JOIN account_lifetimes a ON a.incarnation=p.lifetime
         WHERE p.channel=? AND p.lifetime=? AND p.identity=? AND p.address=?
         AND NOT a.fenced AND p.guest_until IS NULL",
@@ -155,8 +233,9 @@ pub(super) async fn succession(
     .fetch_one(conn)
     .await?;
     Ok(Proven {
-        admission: serde_json::from_slice(r.try_get("place")?)?,
-        evidence: serde_json::from_slice(r.try_get("evidence")?)?,
+        private: r.try_get("private")?,
+        admission: r.try_get("place")?,
+        evidence: r.try_get("evidence")?,
     })
 }
 
@@ -177,9 +256,9 @@ pub(super) async fn admitted(
     who: &Account,
     allow_guest: bool,
 ) -> anyhow::Result<bool> {
-    let Some(row)=sqlx::query("SELECT h.creation,p.place,p.evidence,p.guest_until,
+    let Some(row)=sqlx::query("SELECT h.creation,h.host,h.origin,c.name IS NULL AS private,p.place,p.evidence,p.guest_until,
         EXISTS(SELECT 1 FROM channel_owners o WHERE o.channel=h.channel AND o.active AND o.incarnation=a.incarnation AND o.identity=?3) AS owner
-        FROM account_lifetimes a JOIN users u ON u.id=a.account JOIN authority_heads h ON h.channel=?1
+        FROM account_lifetimes a JOIN users u ON u.id=a.account JOIN authority_heads h ON h.channel=?1 JOIN channels c ON c.id=h.channel
         LEFT JOIN account_places p ON p.channel=h.channel AND p.lifetime=a.incarnation AND p.identity=?3
         WHERE a.incarnation=?2 AND NOT a.fenced AND NOT u.disabled AND u.suspended_until<=?4 AND h.status='verified'")
         .bind(channel).bind(who.incarnation.0.as_slice()).bind(who.identity.as_slice()).bind(crate::history::now())
@@ -190,6 +269,17 @@ pub(super) async fn admitted(
     let Some(saved) = row.try_get::<Option<&[u8]>, _>("place")? else {
         return Ok(false);
     };
+    if !row.try_get::<bool, _>("private")? {
+        let channel = Channel {
+            host: row.try_get("host")?,
+            creation: Id(row.try_get::<&[u8], _>("creation")?.try_into()?),
+            origin_hash: row.try_get::<&[u8], _>("origin")?.try_into()?,
+        };
+        let leaf: Leaf = serde_json::from_slice(saved)?;
+        let proof: PublicProof = serde_json::from_slice(row.try_get("evidence")?)?;
+        return Ok(row.try_get::<Option<i64>, _>("guest_until")?.is_none()
+            && proof.valid(&channel, &leaf, who));
+    }
     let admission: Admission = serde_json::from_slice(saved)?;
     let proof: Evidence = serde_json::from_slice(row.try_get("evidence")?)?;
     let guest = match row.try_get::<Option<i64>, _>("guest_until")? {

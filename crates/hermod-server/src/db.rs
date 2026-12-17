@@ -113,12 +113,7 @@ pub const MAX_CHANNELS_PER_ACCOUNT: i64 = 100;
 /// 256 KiB, and a room stays until it is closed.
 pub const MAX_ROOMS_PER_DAY: i64 = 100;
 
-/// Moves to or from a public name one channel may make in
-/// [`NAME_MOVE_DAYS`] days. A move away from a name can keep that name
-/// from being taken for [`hermod_proto::MOVED_ROOM_DAYS`], so without a
-/// limit moves could be used to hold one name after another. Moves from
-/// one invite-only room to another (to shut out someone banned) hold no
-/// name and are not counted.
+/// Public renames and reach changes in one counting period.
 pub const MAX_NAME_MOVES: i64 = 5;
 
 /// The days [`MAX_NAME_MOVES`] is counted over, from a channel's first
@@ -351,12 +346,6 @@ pub struct ChannelMove<'a> {
     /// The rules version and an admin's signature over the move.
     pub version: u64,
     pub signature: &'a [u8],
-    /// Most public channels, and most invite-only ones, that one account
-    /// may have ([`Maker::per_account`], [`Maker::private_per_account`]):
-    /// a channel that changes kind is counted with its maker's channels
-    /// of the new kind, where there must be room for it.
-    pub per_account: u32,
-    pub private_per_account: u32,
     /// The move opens the channel to other servers.
     pub open: bool,
     /// This server's domain: with a name, it says which rooms the name
@@ -449,41 +438,11 @@ async fn forget_room(conn: &mut sqlx::SqliteConnection, room: &str) -> anyhow::R
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Maker {
     pub user_id: i64,
-    /// Most public channels it may have made and still have; 0 for no
-    /// limit. Server staff have none, and are not counted toward
-    /// [`MAX_CHANNELS_PER_ACCOUNT`] either.
-    pub per_account: u32,
     /// Most invite-only channels it may have made and still have, unless
     /// an admin gave the account its own number; 0 for no limit.
     pub private_per_account: u32,
     /// Server staff: no limit on how many channels.
     pub staff: bool,
-}
-
-/// What someone is told who has as many channels of a kind as one
-/// account may have.
-pub fn pool_full(private: bool, has: i64) -> String {
-    let kind = if private { "invite-only" } else { "public" };
-    format!(
-        "You have {has} {kind} channels, the most this server allows one account. Deleting one frees a slot."
-    )
-}
-
-/// The public channels account `user_id` made and still has, or the
-/// invite-only ones: the two are counted apart.
-async fn channels_of(
-    conn: &mut sqlx::SqliteConnection,
-    user_id: i64,
-    private: bool,
-) -> anyhow::Result<i64> {
-    Ok(sqlx::query_scalar(if private {
-        "SELECT COUNT(*) FROM channels WHERE created_by = ? AND name IS NULL"
-    } else {
-        "SELECT COUNT(*) FROM channels WHERE created_by = ? AND name IS NOT NULL"
-    })
-    .bind(user_id)
-    .fetch_one(conn)
-    .await?)
 }
 
 /// The most invite-only channels account `user_id` may have: its own
@@ -504,28 +463,26 @@ async fn private_pool(
     })
 }
 
-/// Counts a channel made by `maker`, within `tx`, and notes it as theirs:
-/// `Err` (with why, for the person) if it has made as many as it may, in
-/// all ([`MAX_CHANNELS_PER_ACCOUNT`]) or of this kind that it still has
-/// ([`Maker::per_account`] for public channels, the account's pool of
-/// invite-only ones for those). Call before the channel is added.
-async fn count_channel(
+/// Count a private creation and enforce the account's current pool.
+async fn count_private(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     maker: Maker,
-    private: bool,
 ) -> anyhow::Result<Result<(), String>> {
     if maker.staff {
         return Ok(Ok(()));
     }
-    let most = if private {
-        private_pool(tx, maker.user_id, maker.private_per_account).await?
-    } else {
-        maker.per_account
-    };
+    let most = private_pool(tx, maker.user_id, maker.private_per_account).await?;
     if most > 0 {
-        let has = channels_of(tx, maker.user_id, private).await?;
+        let has: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM channels WHERE created_by = ? AND name IS NULL",
+        )
+        .bind(maker.user_id)
+        .fetch_one(&mut **tx)
+        .await?;
         if has >= i64::from(most) {
-            return Ok(Err(pool_full(private, has)));
+            return Ok(Err(format!(
+                "You have {has} invite-only channels, the most this server allows one account. Deleting one frees a slot."
+            )));
         }
     }
     let counted = sqlx::query(
@@ -2520,29 +2477,28 @@ impl Db {
         if blocked {
             return Ok(Err(BLOCKED_NAME.into()));
         }
-        let mut took_over = false;
-        // A channel that had the name moved away lately. Made invite-only,
-        // its old room keeps the name, to tell members who were away where
-        // it went. Renamed to another public name, it does not: members
-        // who were away still have the old room, but the name is free, or
-        // renames could hold any number of names (see `move_channel`).
-        let holds: Option<bool> =
-            sqlx::query_scalar("SELECT holds_name FROM moved_rooms WHERE room = ?")
+        // An operator command has no account. For an app request
+        // read the current server role again in the creating write.
+        if let Some(actor) = by
+            && !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner OR admin)
+             AND NOT disabled AND NOT pending AND suspended_until<=unixepoch())",
+            )
+            .bind(actor.user_id)
+            .fetch_one(&mut *tx)
+            .await?
+        {
+            return Ok(Err(
+                "Only server Admins and Owners can create public channels.".into(),
+            ));
+        }
+        let took_over =
+            sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM moved_rooms WHERE room=?)")
                 .bind(&room)
-                .fetch_optional(&mut *tx)
+                .fetch_one(&mut *tx)
                 .await?;
-        match holds {
-            Some(true) => {
-                return Ok(Err(format!(
-                    "A channel with that name was made invite-only recently. The name is free again {} days after that.",
-                    hermod_proto::MOVED_ROOM_DAYS
-                )));
-            }
-            Some(false) => {
-                forget_room(&mut tx, &room).await?;
-                took_over = true;
-            }
-            None => {}
+        if took_over {
+            forget_room(&mut tx, &room).await?;
         }
         // The two reaches and any public listing share one name.
         let taken: bool = sqlx::query_scalar(
@@ -2561,11 +2517,6 @@ impl Db {
         }
         if let Some(other) = looks_like(&mut tx, &name, "").await? {
             return Ok(Err(looks_too_much_like(&other)));
-        }
-        if let Some(maker) = by
-            && let Err(e) = count_channel(&mut tx, maker, false).await?
-        {
-            return Ok(Err(e));
         }
         let done = sqlx::query(
             "INSERT OR IGNORE INTO channels (name, state, room_id, created_by, local, skeleton)
@@ -2610,7 +2561,7 @@ impl Db {
         let room = derived.as_str();
         let state = serde_json::to_string(state)?;
         let mut tx = self.begin_write().await?;
-        if let Err(e) = count_channel(&mut tx, by, true).await? {
+        if let Err(e) = count_private(&mut tx, by).await? {
             return Ok(Err(e));
         }
         // One statement, so a room made meanwhile cannot slip in between
@@ -3036,20 +2987,9 @@ impl Db {
     /// says why not. `Ok(Ok(true))` means a public redirect was released
     /// and whoever has it open must open it again.
     ///
-    /// Whether the old room keeps its name from being taken: only when a
-    /// public channel is made invite-only. Members who were away open the
-    /// name's room, and must find the note there saying where the channel
-    /// went, not a stranger's channel with the name. A rename from one
-    /// public name to another does not hold the old name: anyone may make a
-    /// channel with it, which forgets the note (members still in the old
-    /// room are told it closed). Otherwise one admin could hold a name per
-    /// rename. A move from one invite-only room to another, as when shutting
-    /// out someone banned, has no name to hold.
-    ///
-    /// Moves to or from a public name are counted, at most
-    /// [`MAX_NAME_MOVES`] per channel in [`NAME_MOVE_DAYS`], so names
-    /// cannot be churned through by moving back and forth. Moves between
-    /// invite-only rooms are not, so banning is never held up.
+    /// Public renames free the old name immediately. Only public
+    /// moves count against the rate limit. Private key changes must
+    /// still work when staff exclude a member.
     pub async fn move_channel(&self, m: &ChannelMove<'_>) -> anyhow::Result<Result<bool, String>> {
         let mut tx = self.begin_write().await?;
         let old_name: Option<Option<String>> =
@@ -3060,33 +3000,19 @@ impl Db {
         let Some(old_name) = old_name else {
             return Ok(Err("That is not a channel.".into()));
         };
-        let mut took_over = false;
-        let holds: Option<bool> =
-            sqlx::query_scalar("SELECT holds_name FROM moved_rooms WHERE room = ?")
+        if old_name.is_some() != m.name.is_some() {
+            return Ok(Err("A channel cannot change kind.".into()));
+        }
+        let took_over =
+            sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM moved_rooms WHERE room=?)")
                 .bind(m.new_room)
-                .fetch_optional(&mut *tx)
+                .fetch_one(&mut *tx)
                 .await?;
-        if let Some(holds) = holds {
-            // Only a channel going public may take a room a channel moved
-            // away from: its own, back to its name, or one whose name is
-            // not held. Another channel's held name stays held until it is
-            // forgotten.
-            let own = moved_from(&mut tx, m.room)
-                .await?
-                .iter()
-                .any(|r| r == m.new_room);
-            if m.name.is_none() || (holds && !own) {
-                return Ok(Err(if m.name.is_some() {
-                    format!(
-                        "A channel with that name was made invite-only recently. The name is free again {} days after that.",
-                        hermod_proto::MOVED_ROOM_DAYS
-                    )
-                } else {
-                    "That conversation already exists.".into()
-                }));
+        if took_over {
+            if old_name.is_none() {
+                return Ok(Err("That conversation already exists.".into()));
             }
             forget_room(&mut tx, m.new_room).await?;
-            took_over = true;
         }
         let used: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM rooms WHERE id = ?1)
@@ -3129,34 +3055,7 @@ impl Db {
                 return Ok(Err(looks_too_much_like(&other)));
             }
         }
-        if old_name.is_some() != m.name.is_some() {
-            // Made invite-only or made public, it counts with its maker's
-            // channels of that kind from now on, or making one of the
-            // other kind first would be a way around the limit.
-            let private = m.name.is_none();
-            let maker: Option<(i64, i64)> = sqlx::query_as(
-                "SELECT u.id, (u.admin OR u.owner OR u.moderator) FROM channels c
-                   JOIN users u ON u.id = c.created_by WHERE c.room_id = ?",
-            )
-            .bind(m.room)
-            .fetch_optional(&mut *tx)
-            .await?;
-            if let Some((maker, 0)) = maker {
-                let most = if private {
-                    private_pool(&mut tx, maker, m.private_per_account).await?
-                } else {
-                    m.per_account
-                };
-                let has = channels_of(&mut tx, maker, private).await?;
-                if most > 0 && has >= i64::from(most) {
-                    let kind = if private { "invite-only" } else { "public" };
-                    return Ok(Err(format!(
-                        "The account that made this channel has {has} {kind} channels, the most this server allows one account. Deleting one frees a slot."
-                    )));
-                }
-            }
-        }
-        if old_name.is_some() || m.name.is_some() {
+        if old_name.is_some() {
             // A fixed window from the first counted move: the count starts
             // again once it is over.
             let counted = sqlx::query(
@@ -3172,15 +3071,15 @@ impl Db {
             .await?;
             if counted.rows_affected() == 0 {
                 return Ok(Err(format!(
-                    "This channel has been made public or invite-only, or given a new key while public, {MAX_NAME_MOVES} times in {NAME_MOVE_DAYS} days, the most allowed. Try again later."
+                    "This public channel has already moved {MAX_NAME_MOVES} times in {NAME_MOVE_DAYS} days, the most allowed. Try again later."
                 )));
             }
         }
         // One statement, so a commit cannot slip in between checking the
         // epoch and keeping the note sealed in it.
         let kept = sqlx::query(
-            "INSERT INTO moved_rooms (room, new_room, epoch, data, moved_at, holds_name, version, signature, local)
-             SELECT ?1, ?2, ?3, ?4, unixepoch(), ?5, ?6, ?7,
+            "INSERT INTO moved_rooms (room, new_room, epoch, data, moved_at, version, signature, local)
+             SELECT ?1, ?2, ?3, ?4, unixepoch(), ?5, ?6,
                     (SELECT local FROM channels WHERE room_id = ?1)
               WHERE EXISTS (SELECT 1 FROM rooms WHERE id = ?1 AND epoch = ?3)",
         )
@@ -3188,7 +3087,6 @@ impl Db {
         .bind(m.new_room)
         .bind(m.epoch as i64)
         .bind(m.data)
-        .bind(old_name.is_some() && m.name.is_none())
         .bind(m.version as i64)
         .bind(m.signature)
         .execute(&mut *tx)
@@ -3222,26 +3120,18 @@ impl Db {
             .bind(m.room)
             .execute(&mut *tx)
             .await?;
-        // Its place on the public list and the requests to join it go
-        // along to another invite-only room. Made public, it is on the
-        // list as any public channel is, and nobody asks to join.
-        let listing: [&str; 2] = if m.name.is_some() {
-            [
-                "DELETE FROM channel_listings WHERE room = ?2 AND ?1 = ?1",
-                "DELETE FROM join_requests WHERE room = ?2 AND ?1 = ?1",
-            ]
-        } else {
-            [
+        // Only private rooms have listings and requests to join.
+        if m.name.is_none() {
+            for sql in [
                 "UPDATE channel_listings SET room = ?1 WHERE room = ?2",
                 "UPDATE join_requests SET room = ?1 WHERE room = ?2",
-            ]
-        };
-        for sql in listing {
-            sqlx::query(sql)
-                .bind(m.new_room)
-                .bind(m.room)
-                .execute(&mut *tx)
-                .await?;
+            ] {
+                sqlx::query(sql)
+                    .bind(m.new_room)
+                    .bind(m.room)
+                    .execute(&mut *tx)
+                    .await?;
+            }
         }
         // Its members and the servers its
         // operator takes people from go along.
@@ -3700,6 +3590,7 @@ mod tests {
             (27, "22a39eb4a5b2057b"),
             (28, "1cd43b9315dd1acb"),
             (29, "7b9b51a2fb6b8d3b"),
+            (30, "2f1ffcade222f9ca"),
         ];
         let found = MIGRATOR
             .iter()
@@ -4646,7 +4537,6 @@ mod tests {
     fn maker(user_id: i64) -> Maker {
         Maker {
             user_id,
-            per_account: 0,
             private_per_account: 0,
             staff: false,
         }
@@ -4660,7 +4550,6 @@ mod tests {
         local_owner(&db).await;
         let state = || new_channel_state(1);
         let pool = |user_id| Maker {
-            per_account: 1,
             private_per_account: 2,
             ..maker(user_id)
         };
@@ -4689,6 +4578,7 @@ mod tests {
         // Two, and no third. A public channel is not one of them, and
         // has its own count.
         assert_eq!(make(&rooms[0], pool(kim.id)).await, Ok(true));
+        db.set_role("Kim", Some(ServerRole::Admin)).await.unwrap();
         db.create_channel(
             "A",
             "example.org",
@@ -4700,6 +4590,7 @@ mod tests {
         .unwrap()
         .unwrap()
         .unwrap();
+        db.set_role("Kim", None).await.unwrap();
         assert_eq!(make(&rooms[1], pool(kim.id)).await, Ok(true));
         assert_eq!(
             make(&rooms[2], pool(kim.id)).await.unwrap_err(),
@@ -4716,7 +4607,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap_err(),
-            "You have 1 public channels, the most this server allows one account. Deleting one frees a slot."
+            "Only server Admins and Owners can create public channels."
         );
         assert_eq!(db.channels_made(kim.id).await.unwrap(), (1, 2));
         // Another account has its own pool, and what Kim has made does
@@ -4765,69 +4656,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn per_account_counts_the_channels_an_account_still_has() {
+    async fn public_creation_rechecks_the_current_role_even_with_an_old_staff_session() {
         let db = Db::open_in_memory().await.unwrap();
-        let kim = db.create_user("Kim", "kim password").await.unwrap();
-        let limited = Maker {
-            per_account: 1,
-            ..maker(kim.id)
-        };
-        let room = hermod_proto::channel_room_id("A", "example.org", hermod_proto::Reach::Local);
-        db.create_channel(
-            "A",
-            "example.org",
-            None,
-            Some(limited),
-            hermod_proto::Reach::Local,
-        )
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-        assert!(
-            db.create_channel(
-                "B",
-                "example.org",
-                None,
-                Some(limited),
-                hermod_proto::Reach::Local
-            )
-            .await
-            .unwrap()
-            .is_err()
-        );
-        let staff = Maker {
+        let user = db.create_user("Sam", "sam password").await.unwrap().id;
+        let old = Maker {
             staff: true,
-            ..limited
+            ..maker(user)
         };
-        assert!(
-            db.create_channel(
-                "B",
-                "example.org",
-                None,
-                Some(staff),
-                hermod_proto::Reach::Local
-            )
-            .await
-            .unwrap()
-            .unwrap()
-            .is_some()
-        );
-        // Closed, they no longer count.
-        db.close_channel(&room).await.unwrap().unwrap();
-        let b = hermod_proto::channel_room_id("B", "example.org", hermod_proto::Reach::Local);
-        db.close_channel(&b).await.unwrap().unwrap();
-        db.create_channel(
-            "C",
-            "example.org",
-            None,
-            Some(limited),
-            hermod_proto::Reach::Local,
-        )
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+        for (name, role, allowed) in [
+            ("Den", Some(ServerRole::Admin), true),
+            ("Garden", Some(ServerRole::Moderator), false),
+            ("Hill", None, false),
+        ] {
+            db.set_role("Sam", role).await.unwrap();
+            let result = db
+                .create_channel(name, "example.org", None, Some(old), Reach::Local)
+                .await
+                .unwrap();
+            if allowed {
+                assert!(result.unwrap().is_some())
+            } else {
+                assert_eq!(
+                    result.unwrap_err(),
+                    "Only server Admins and Owners can create public channels."
+                );
+            }
+        }
+        assert_eq!(db.channels_made(user).await.unwrap(), (1, 0));
     }
 
     #[tokio::test]
@@ -4948,48 +4803,67 @@ mod tests {
     async fn accounts_make_only_so_many_channels_and_rooms() {
         let db = Db::open_in_memory().await.unwrap();
         let kim = db.create_user("Kim", "kim password").await.unwrap();
-        for i in 0..MAX_CHANNELS_PER_ACCOUNT {
-            let name = format!("Channel{i}");
-            let made = db.create_channel(
-                &name,
-                "example.org",
-                None,
-                Some(maker(kim.id)),
-                hermod_proto::Reach::Local,
-            );
-            let made = made.await.unwrap().unwrap().unwrap();
-            assert_eq!(made.name, name);
-        }
-        let one_more = db.create_channel(
-            "OneMore",
-            "example.org",
-            None,
-            Some(maker(kim.id)),
-            hermod_proto::Reach::Local,
-        );
-        assert!(one_more.await.unwrap().is_err());
-        assert_eq!(
-            db.find_channel("OneMore", "example.org", None)
+        local_owner(&db).await;
+        let state = new_channel_state(1);
+        let mut rooms = Vec::new();
+        for _ in 0..MAX_CHANNELS_PER_ACCOUNT {
+            let key = hermod_e2ee::RoomKey::random();
+            assert_eq!(
+                db.create_private_channel(
+                    "example.org",
+                    &key.auth_key(),
+                    &state,
+                    maker(kim.id),
+                    Reach::Local
+                )
                 .await
                 .unwrap(),
-            None
-        );
-        // A name already taken costs nothing and says so.
-        let taken = db.create_channel(
-            "Channel0",
-            "example.org",
-            None,
-            Some(maker(kim.id)),
-            hermod_proto::Reach::Local,
-        );
-        assert_eq!(taken.await.unwrap(), Ok(None));
-        let room =
-            hermod_proto::channel_room_id("Channel7", "example.org", hermod_proto::Reach::Local);
+                Ok(true)
+            );
+            rooms.push(key);
+        }
+        let extra = hermod_e2ee::RoomKey::random();
+        let refused = db
+            .create_private_channel(
+                "example.org",
+                &extra.auth_key(),
+                &state,
+                maker(kim.id),
+                Reach::Local,
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(refused.contains("the most one account can"));
+        assert!(db.channel_by_room(&extra.id()).await.unwrap().is_none());
         assert_eq!(
-            db.channel_by_room(&room).await.unwrap().map(|(n, _)| n),
-            Some(Some("Channel7".into()))
+            db.channel_by_room(&rooms[7].id()).await.unwrap(),
+            Some((None, Some(state)))
         );
-
+        // Public creation is a server operation. An occupied name
+        // still returns the existing-name result without a new row.
+        db.set_admin("Kim", true).await.unwrap();
+        for made in [true, false] {
+            assert_eq!(
+                db.create_channel(
+                    "Channel0",
+                    "example.org",
+                    None,
+                    Some(maker(kim.id)),
+                    Reach::Local
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .is_some(),
+                made
+            );
+        }
+        db.set_admin("Kim", false).await.unwrap();
+        assert_eq!(
+            db.channels_made(kim.id).await.unwrap(),
+            (1, MAX_CHANNELS_PER_ACCOUNT as u32)
+        );
         for i in 0..MAX_ROOMS_PER_DAY {
             let id = format!("room{i}");
             let made = db.create_room(&id, b"a", b"g", &[], true, Some(kim.id));
@@ -5058,8 +4932,6 @@ mod tests {
         db.move_channel(&ChannelMove {
             domain: "example.org",
             open: false,
-            per_account: 0,
-            private_per_account: 0,
             room: from,
             new_room: to,
             name,
@@ -5081,22 +4953,18 @@ mod tests {
         let kim = db.create_user("Kim", "kim password").await.unwrap();
         local_owner(&db).await;
         let state = new_channel_state(1);
-        let pool = Maker {
-            private_per_account: 1,
-            ..maker(kim.id)
-        };
-        db.create_channel(
-            "A",
+        let key = hermod_e2ee::RoomKey::random();
+        db.create_private_channel(
             "example.org",
-            Some(&state),
-            Some(pool),
-            hermod_proto::Reach::Local,
+            &key.auth_key(),
+            &state,
+            maker(kim.id),
+            Reach::Local,
         )
         .await
         .unwrap()
-        .unwrap()
         .unwrap();
-        let room = hermod_proto::channel_room_id("A", "example.org", hermod_proto::Reach::Local);
+        let room = key.id();
         assert_eq!(
             db.create_room(&room, &[1], &[1], &[], false, None)
                 .await
@@ -5115,8 +4983,6 @@ mod tests {
             .move_channel(&ChannelMove {
                 domain: "example.org",
                 open: false,
-                per_account: 1,
-                private_per_account: 1,
                 room: &room,
                 new_room: "private-a",
                 name: None,
@@ -5139,137 +5005,6 @@ mod tests {
             db.refreshes_due(after + 100, 100).await.unwrap(),
             ["private-a"]
         );
-    }
-
-    #[tokio::test]
-    async fn a_channel_made_invite_only_joins_its_makers_pool() {
-        let db = Db::open_in_memory().await.unwrap();
-        let kim = db.create_user("Kim", "kim password").await.unwrap();
-        local_owner(&db).await;
-        let state = new_channel_state(1);
-        let pool = Maker {
-            private_per_account: 1,
-            ..maker(kim.id)
-        };
-        for name in ["A", "B"] {
-            db.create_channel(
-                name,
-                "example.org",
-                Some(&state),
-                Some(pool),
-                hermod_proto::Reach::Local,
-            )
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        }
-        let room = |name: &str| {
-            hermod_proto::channel_room_id(name, "example.org", hermod_proto::Reach::Local)
-        };
-        // Each room has its conversation, as a channel in use does.
-        let group = |id: String| {
-            let db = db.clone();
-            async move {
-                assert_eq!(
-                    db.create_room(&id, &[1], &[1], &[], false, None)
-                        .await
-                        .unwrap(),
-                    Ok(true)
-                );
-            }
-        };
-        group(room("A")).await;
-        group(room("B")).await;
-        let made_private = |from: String, to: &'static str, most: u32| {
-            let (db, state) = (db.clone(), state.clone());
-            async move {
-                db.move_channel(&ChannelMove {
-                    domain: "example.org",
-                    open: false,
-                    per_account: 1,
-                    private_per_account: most,
-                    room: &from,
-                    new_room: to,
-                    name: None,
-                    state: &state,
-                    epoch: 0,
-                    data: b"note",
-                    version: 1,
-                    signature: b"signature",
-                })
-                .await
-                .unwrap()
-            }
-        };
-        // The first has room in her pool of one. The second does not.
-        assert_eq!(made_private(room("A"), "private-a", 1).await, Ok(false));
-        assert_eq!(db.channels_made(kim.id).await.unwrap(), (1, 1));
-        assert_eq!(
-            made_private(room("B"), "private-b", 1).await.unwrap_err(),
-            "The account that made this channel has 1 invite-only channels, the most this server allows one account. Deleting one frees a slot."
-        );
-        // One that is invite-only already moves to a new key, as when
-        // someone is banned, whatever the pool holds.
-        group("private-a".into()).await;
-        let again = db
-            .move_channel(&ChannelMove {
-                domain: "example.org",
-                open: false,
-                per_account: 1,
-                private_per_account: 1,
-                room: "private-a",
-                new_room: "private-a2",
-                name: None,
-                state: &state,
-                epoch: 0,
-                data: b"note",
-                version: 1,
-                signature: b"signature",
-            })
-            .await
-            .unwrap();
-        assert_eq!(again, Ok(false));
-        // With her own number from an admin, or as one of the staff,
-        // there is room.
-        db.set_private_channels_most(kim.id, Some(2)).await.unwrap();
-        assert_eq!(made_private(room("B"), "private-b", 1).await, Ok(false));
-        assert_eq!(db.channels_made(kim.id).await.unwrap(), (0, 2));
-        // Made public again, each counts as a public channel of hers:
-        // one fits the limit of 1 and the other does not.
-        group("private-a2".into()).await;
-        group("private-b".into()).await;
-        let made_public = |from: &'static str, name: &'static str| {
-            let (db, state) = (db.clone(), state.clone());
-            async move {
-                db.move_channel(&ChannelMove {
-                    domain: "example.org",
-                    open: false,
-                    per_account: 1,
-                    private_per_account: 1,
-                    room: from,
-                    new_room: &hermod_proto::channel_room_id(
-                        name,
-                        "example.org",
-                        hermod_proto::Reach::Local,
-                    ),
-                    name: Some(name),
-                    state: &state,
-                    epoch: 0,
-                    data: b"note",
-                    version: 1,
-                    signature: b"signature",
-                })
-                .await
-                .unwrap()
-            }
-        };
-        assert_eq!(made_public("private-a2", "C").await, Ok(false));
-        assert_eq!(
-            made_public("private-b", "D").await.unwrap_err(),
-            "The account that made this channel has 1 public channels, the most this server allows one account. Deleting one frees a slot."
-        );
-        assert_eq!(db.channels_made(kim.id).await.unwrap(), (1, 1));
     }
 
     /// A server has one public channel of a name, whatever its reach,
@@ -5362,8 +5097,8 @@ mod tests {
         assert_eq!(list("den", "G\u{430}rden").await, Ok("G\u{430}rden".into()));
         assert_eq!(make("Garden", Local).await, like("G\u{430}rden"));
 
-        // An invite-only channel made public takes no such name either,
-        // nor one that a channel of the other reach has.
+        // A public rename must also respect confusable and taken names.
+        assert_eq!(make("Workshop", Local).await, Ok(true));
         let room = |name: &str, reach| hermod_proto::channel_room_id(name, ORG, reach);
         let go = |from: String, to: String, name: &'static str, open| {
             let (db, state) = (db.clone(), state.clone());
@@ -5371,8 +5106,6 @@ mod tests {
                 db.move_channel(&ChannelMove {
                     domain: ORG,
                     open,
-                    per_account: 0,
-                    private_per_account: 0,
                     room: &from,
                     new_room: &to,
                     name: Some(name),
@@ -5387,18 +5120,30 @@ mod tests {
             }
         };
         assert_eq!(
-            go("cave".into(), room("HeIp", Local), "HeIp", false).await,
+            go(room("Workshop", Local), room("HeIp", Local), "HeIp", false).await,
             like("Help")
         );
         // The room its name gives a channel on this server only is the
         // one Helper is in. The room it gives one that other servers
         // can reach is free, and the name is still taken.
         assert_eq!(
-            go("cave".into(), room("helper", Local), "helper", false).await,
+            go(
+                room("Workshop", Local),
+                room("helper", Local),
+                "helper",
+                false
+            )
+            .await,
             Err("That conversation already exists.".into())
         );
         assert_eq!(
-            go("cave".into(), room("helper", Federated), "helper", true).await,
+            go(
+                room("Workshop", Local),
+                room("helper", Federated),
+                "helper",
+                true
+            )
+            .await,
             Err("A channel with that name already exists.".into())
         );
         // A channel opened to other servers keeps its own name: neither
@@ -5424,7 +5169,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn moves_hold_a_name_only_when_made_invite_only_and_are_counted() {
+    async fn only_public_renames_are_counted_and_neither_kind_can_convert() {
         let db = Db::open_in_memory().await.unwrap();
         local_owner(&db).await;
         let state = new_channel_state(1);
@@ -5474,20 +5219,48 @@ mod tests {
         assert_eq!(db.moved_room(&a).await.unwrap(), None);
         assert_eq!(db.room(&a).await.unwrap(), None, "its group is gone");
 
-        // Made invite-only: the old name is held, for members who were
-        // away to find where it went.
         group(b.clone()).await;
-        assert_eq!(try_move(&db, &b, "p0", None, &state).await, Ok(false));
-        let refused = db
-            .create_channel("B", "example.org", None, None, hermod_proto::Reach::Local)
-            .await;
-        assert!(
-            refused
-                .unwrap()
-                .unwrap_err()
-                .contains("made invite-only recently")
+        let private = hermod_e2ee::RoomKey::random();
+        let kim = db.find_user("Kim").await.unwrap().unwrap();
+        assert_eq!(
+            db.create_private_channel(
+                "example.org",
+                &private.auth_key(),
+                &state,
+                maker(kim.id),
+                Reach::Local
+            )
+            .await
+            .unwrap(),
+            Ok(true)
         );
-
+        group(private.id()).await;
+        for result in [
+            try_move(&db, &b, &hermod_e2ee::RoomKey::random().id(), None, &state).await,
+            try_move(&db, &private.id(), &room("C"), Some("C"), &state).await,
+        ] {
+            assert_eq!(result, Err("A channel cannot change kind.".into()));
+        }
+        assert!(
+            sqlx::query("UPDATE channels SET name='Den' WHERE room_id=?")
+                .bind(private.id())
+                .execute(&db.pool)
+                .await
+                .is_err()
+        );
+        assert!(
+            sqlx::query("UPDATE channels SET name=NULL WHERE room_id=?")
+                .bind(&b)
+                .execute(&db.pool)
+                .await
+                .is_err()
+        );
+        assert!(db.moved_room(&b).await.unwrap().is_none());
+        assert!(db.moved_room(&private.id()).await.unwrap().is_none());
+        assert_eq!(
+            try_move(&db, &private.id(), "p0", None, &state).await,
+            Ok(false)
+        );
         // Moves between invite-only rooms (as when banning) are never
         // counted.
         for i in 0..2 * MAX_NAME_MOVES {
@@ -5496,23 +5269,21 @@ mod tests {
             let moved = try_move(&db, &from, &to, None, &state).await;
             assert_eq!(moved, Ok(false), "move {i}");
         }
-        // Moves to or from a name are: two so far, three more may go.
-        let mut at = format!("p{}", 2 * MAX_NAME_MOVES);
-        for (i, to) in ["C", "q1", "D", "q2"].into_iter().enumerate() {
-            group(at.clone()).await;
-            let (to_room, name) = if to.starts_with('q') {
-                (to.to_string(), None)
-            } else {
-                (room(to), Some(to))
-            };
-            let moved = try_move(&db, &at, &to_room, name, &state).await;
-            if i < 3 {
-                assert_eq!(moved, Ok(false), "move to {to}");
-                at = to_room;
+        // One rename already succeeded. Only the public room is counted.
+        let mut at = b;
+        for i in 1..=MAX_NAME_MOVES {
+            let name = format!("Renamed{i}");
+            let to = room(&name);
+            let moved = try_move(&db, &at, &to, Some(&name), &state).await;
+            if i < MAX_NAME_MOVES {
+                assert_eq!(moved, Ok(false));
+                group(to.clone()).await;
+                at = to;
             } else {
                 assert!(
-                    moved.unwrap_err().contains("made public or invite-only"),
-                    "move to {to}"
+                    moved
+                        .unwrap_err()
+                        .contains("public channel has already moved")
                 );
             }
         }
@@ -5523,7 +5294,7 @@ mod tests {
             .execute(&db.pool)
             .await
             .unwrap();
-        let moved = try_move(&db, &at, "q2", None, &state).await;
+        let moved = try_move(&db, &at, &room("New"), Some("New"), &state).await;
         assert_eq!(moved, Ok(false));
     }
 
@@ -5556,15 +5327,22 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        // Shed is made invite-only: the room it had says where it went.
+        // A local rename keeps both the redirect and destination local.
         assert_eq!(
-            try_move(&db, &room("Shed", Reach::Local), "p0", None, &state).await,
+            try_move(
+                &db,
+                &room("Shed", Reach::Local),
+                &room("Yard", Reach::Local),
+                Some("Yard"),
+                &state
+            )
+            .await,
             Ok(false)
         );
         for (room, hidden) in [
             (room("Den", Reach::Local), true),
             (room("Shed", Reach::Local), true),
-            ("p0".to_string(), true),
+            (room("Yard", Reach::Local), true),
             ("nothing".to_string(), true),
             (room("Den", Reach::Federated), true),
             (room("Hall", Reach::Federated), false),
@@ -5620,19 +5398,12 @@ mod tests {
                         .unwrap();
                     assert!(!made.took_over);
                 } else {
-                    let source = RoomKey::random();
-                    assert_eq!(
-                        db.create_private_channel(
-                            HOST,
-                            &source.auth_key(),
-                            &state,
-                            maker(kim.id),
-                            reach
-                        )
+                    let source = RoomKey::for_channel("Garden", HOST, reach);
+                    db.create_channel("Garden", HOST, Some(&state), None, reach)
                         .await
-                        .unwrap(),
-                        Ok(true)
-                    );
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
                     db.create_room(&source.id(), &[1], &[1], &[], false, None)
                         .await
                         .unwrap()

@@ -524,14 +524,11 @@ impl ReportsSection {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ChannelsSection {
-    /// Who may make public channels: "staff" (to start with),
+    /// Who may list invite-only channels in the directory, initially "staff",
     /// "everyone", "admins" or "nobody".
     pub public: hermod_proto::ChannelMakers,
     /// Who may make invite-only channels: "everyone" to start with.
     pub private: hermod_proto::ChannelMakers,
-    /// Most public channels one account may have made and still have;
-    /// 0 for no limit. Server staff are not limited.
-    pub per_account: u32,
     /// Most invite-only channels one account may have made and still
     /// have: 25 to start with, 0 for no limit. Server staff are not
     /// limited.
@@ -553,7 +550,6 @@ impl Default for ChannelsSection {
         ChannelsSection {
             public: rules.public,
             private: rules.private,
-            per_account: rules.per_account,
             private_per_account: rules.private_per_account,
             private_members: rules.private_members,
             public_members: rules.public_members,
@@ -567,7 +563,6 @@ impl ChannelsSection {
         hermod_proto::ChannelRules {
             public: self.public,
             private: self.private,
-            per_account: self.per_account,
             private_per_account: self.private_per_account,
             private_members: self.private_members,
             public_members: self.public_members,
@@ -1258,17 +1253,14 @@ refresh_hours = 24
 idle_days = 90
 
 [channels]
-# Who may make public channels, and invite-only ones: "everyone", "staff"
-# (the server's Moderators, Admins and Owners), "admins" (its Admins and
-# Owners, not its Moderators) or "nobody". Public channels are the
-# staff's to make unless you open that up.
+# Only server Admins and Owners create public channels.
+# public controls listing private channels. private controls creating them.
+# Choose "everyone", "staff" (including Moderators), "admins" (Admins
+# and Owners) or "nobody".
 public = "staff"
 private = "everyone"
-# Most public channels, and most invite-only channels, that one account
-# may have made and still have; 0 for no limit. The two are counted
-# apart, deleting a channel frees its slot, and the server's staff may
-# have any number.
-per_account = 0
+# Most invite-only channels one account may have made and still have.
+# Deleting one frees a slot. Staff have no limit. Use 0 for no limit.
 private_per_account = 25
 # Most members one invite-only channel may have, and one public channel
 # (accounts that opened it in the last 30 days, of this server or
@@ -1517,16 +1509,11 @@ database_connections = 16
         )
         .unwrap();
         assert_eq!(c.runtime().total_send_budget, 2048 << 20);
-        // Channels: the staff make the public ones and each account has
-        // 25 invite-only ones, unless the file says otherwise. A file
-        // that names `public` keeps what it says.
+        // Listing permission remains independent of public creation.
         use hermod_proto::ChannelMakers;
         assert_eq!(c.channels.public, ChannelMakers::Staff);
         assert_eq!(c.channels.private, ChannelMakers::Everyone);
-        assert_eq!(
-            (c.channels.per_account, c.channels.private_per_account),
-            (0, 25)
-        );
+        assert_eq!(c.channels.private_per_account, 25);
         assert_eq!(c.runtime().channels, hermod_proto::ChannelRules::default());
         let named = FileConfig::parse(
             "[server]

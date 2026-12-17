@@ -251,8 +251,9 @@ own keys; see [channel staff](../protocol/docs/encryption.md#channel-staff).
   change the channel's key at once (**Kick and change key...** in the
   apps), so that keeping that person out does not rest on the server
   that hosts the channel.
-- Its Owners also choose its Admins and Owners, make it invite-only or
-  public, which gives it a new key, and **Delete channel** for everyone.
+- Its Owners choose Admins, change the key and can **Delete channel**
+  for everyone. Only server Admins and Owners create public channels.
+  A private channel has one Owner. Both kinds keep their kind.
 
 Nobody on a channel's staff kicks or bans someone with the same role or
 a higher one, only someone with a lower role or none. An Admin cannot

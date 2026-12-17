@@ -7,6 +7,14 @@ use std::sync::Arc;
 const HOST: &str = "example.org";
 
 mod removal;
+pub(in crate::db) use removal::public_candidate;
+
+pub(in crate::db) async fn public_channel_head(
+    conn: &mut SqliteConnection,
+    room: &str,
+) -> anyhow::Result<Channel> {
+    Ok(live::Live::load(conn, room).await?.unwrap().head.channel)
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn public_start_requires_all_parts_and_rolls_back_with_its_receipt() -> anyhow::Result<()> {

@@ -9,7 +9,7 @@ use hermod_proto::{
     wire::Request,
 };
 
-async fn stored(
+pub(super) async fn stored(
     conn: &mut SqliteConnection,
     place: &Admission,
 ) -> anyhow::Result<Option<AdmissionProof>> {

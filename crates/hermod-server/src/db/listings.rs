@@ -116,19 +116,6 @@ impl Db {
         if let Some(other) = super::looks_like(&mut tx, &name, room).await? {
             return Ok(Err(super::looks_too_much_like(&other)));
         }
-        // A name another channel left lately is held for it. The
-        // channel's own, from when it was public, is its to list.
-        let held: Option<bool> =
-            sqlx::query_scalar("SELECT holds_name FROM moved_rooms WHERE room = ?")
-                .bind(&name_room)
-                .fetch_optional(&mut *tx)
-                .await?;
-        if held == Some(true) && !super::moved_from(&mut tx, room).await?.contains(&name_room) {
-            return Ok(Err(format!(
-                "A channel with that name was made invite-only recently. The name is free again {} days after that.",
-                hermod_proto::MOVED_ROOM_DAYS
-            )));
-        }
         sqlx::query(
             "INSERT INTO channel_listings
                  (room, name, name_room, description, skeleton)

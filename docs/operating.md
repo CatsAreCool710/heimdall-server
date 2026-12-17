@@ -616,11 +616,10 @@ channel can open it to other servers as they create it, and one of the
 channel's Owners can open it later, from an app. Opening a channel moves
 it to a new room and changes its address from `&General` to
 `#General@example.org`. Links to it that were made before stop working.
-Only an account of your server gives a channel that your server hosts a
-public name. An Owner of the channel on another server who tries is
-told "Only an account of example.org can make a channel public there.",
-whatever the name is, so the answer does not say which names your
-channels have.
+Only your server's Admins and Owners create public channels. A local
+channel Owner can rename one. A foreign moderator gets the same
+refusal for every proposed name. Public and private channels always
+keep their kind.
 There is no command for opening a channel on the server, and nothing
 makes an open channel local again.
 
@@ -745,7 +744,7 @@ was answered, and stops showing it. This is how requests are kept:
   list then shows the channel without a way to ask.
 
 A suspended channel is not on the list while it is suspended. A channel
-that is deleted, or that is made public, leaves the list, and the
+that is deleted leaves the list, and the
 requests to join it are deleted. A channel that moves to a new key stays
 on the list with its requests.
 
@@ -1225,8 +1224,7 @@ conversations your server hosts.
   and every member's device check them, so no server can put staff in
   or change the rules. What staff sign for a single request (taking
   over from whoever is talking, a kick, a channel nudge, the welcome
-  message, deleting someone's item, making the channel invite-only or
-  public, deleting it) names the hosting server, the staff member's
+  message, deleting someone's item, changing the key, deleting the channel) names the hosting server, the staff member's
   address and the time. The hosting server takes it only from that
   account, within 2 minutes of its own clock, and once. So your server
   cannot use what one of your people signed for anything else.
@@ -1236,8 +1234,7 @@ conversations your server hosts.
   another server for one of your people whom its signed rules ban, and
   puts them out when new rules ban them. Rules that ban a bare name
   are refused.
-- **A channel that changes its key**, to become invite-only or public
-  or to shut out someone banned, stays on its hosting server. That
+- **A channel that changes its key**, for example after a ban, stays on its hosting server. That
   server deletes what it kept of the old room, and tells every other
   server to delete its copy.
 - **Voice** passes through the hosting server. It gives the floor, so
@@ -1643,8 +1640,7 @@ restarts. The ones that depend on the server's size are in
   16 MiB. Past that, nothing more is stored.
 - **Group changes**: 30 a minute per account; each room keeps its last 64.
 - **Reports**: 10 an hour per account.
-- **Channels**: besides `[channels] per_account` for public channels and
-  `[channels] private_per_account` for invite-only ones, at most 100
+- **Channels**: besides `[channels] private_per_account` for invite-only ones, at most 100
   channels created in all per account, staff aside.
 - **Other servers**, with federation on: 20 signed requests a second from
   one server, after a burst of 200; 600 lookups of accounts and public

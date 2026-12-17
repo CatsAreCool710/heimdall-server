@@ -225,9 +225,8 @@ fn channel_room(name: &str) -> String {
     RoomKey::for_channel(name, "example.org", hermod_proto::Reach::Local).id()
 }
 
-/// A server whose owners opened public channels to everyone, unless
-/// `config` has channel rules of its own: most tests make channels as
-/// ordinary accounts. [`start_as_shipped`] is one as it starts.
+/// A server allowing private directory listings by everyone, unless
+/// `config` has channel rules of its own. [`start_as_shipped`] is one as it starts.
 async fn start_with(mut config: Config) -> Server {
     if config.channels == hermod_proto::ChannelRules::default() {
         config.channels.public = hermod_proto::ChannelMakers::Everyone;
@@ -1576,6 +1575,7 @@ async fn owners_run_the_server_and_choose_its_admins() {
 async fn a_channel_starts_with_first_rules_only_its_admin_signed() {
     use hermod_proto::moderation::Policy;
     let server = start().await;
+    server.db.set_admin("Kim", true).await.unwrap();
     let mut kim = connect(&server.url, "Kim").await;
     let admin = ChannelAdmin::local(&server.db).await;
     let room = channel_room("Hiking");
@@ -2191,6 +2191,7 @@ async fn signed_device_lists_are_kept_as_they_come_and_never_go_back() {
 #[tokio::test]
 async fn names_are_the_same_however_they_are_written() {
     let server = start().await;
+    server.db.set_admin("Kim", true).await.unwrap();
     let mut kim = connect(&server.url, "Kim").await;
     // An account is found whatever the case of its name, letters outside
     // ASCII included, and a name that only looks different is the same.
@@ -4141,6 +4142,8 @@ async fn a_planned_restart_stops_the_server_when_it_comes() {
 #[tokio::test]
 async fn contact_rooms_close_and_channel_rooms_do_not() {
     let server = start().await;
+    server.db.set_admin("Kim", true).await.unwrap();
+    server.db.set_admin("Sam", true).await.unwrap();
     let mut kim = connect(&server.url, "Kim").await;
     let mut sam = connect(&server.url, "Sam").await;
 
@@ -4291,6 +4294,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
 #[tokio::test]
 async fn a_reserved_channel_name_is_refused_with_a_clear_message() {
     let server = start().await;
+    server.db.set_admin("Kim", true).await.unwrap();
     let mut kim = connect(&server.url, "Kim").await;
     let admin = ChannelAdmin::local(&server.db).await;
     for (name, told) in [
@@ -4330,6 +4334,7 @@ async fn a_reserved_channel_name_is_refused_with_a_clear_message() {
 async fn only_the_channel_admins_moderate() {
     use hermod_proto::moderation::Policy;
     let server = start().await;
+    server.db.set_admin("Kim", true).await.unwrap();
     let mut kim = connect(&server.url, "Kim").await;
     let mut sam = connect(&server.url, "Sam").await;
     let admin = ChannelAdmin::local(&server.db).await;
@@ -4461,6 +4466,7 @@ async fn only_the_channel_admins_moderate() {
 async fn channels_keep_banned_accounts_out() {
     use hermod_proto::moderation::Policy;
     let server = start().await;
+    server.db.set_admin("Kim", true).await.unwrap();
     let mut kim = connect(&server.url, "Kim").await;
     let mut ana = connect(&server.url, "Ana").await;
     let admin = ChannelAdmin::local(&server.db).await;
@@ -5159,6 +5165,7 @@ async fn two_in_a_room(server: &Server) -> (Person, Person, RoomKey) {
 #[tokio::test]
 async fn nudges_reach_contacts_and_channels_only_from_admins() {
     let server = start().await;
+    server.db.set_admin("Kim", true).await.unwrap();
     let (mut kim, mut sam, key) = two_in_a_room(&server).await;
     send_room(
         &mut kim.ws,
@@ -5235,6 +5242,7 @@ async fn nudges_reach_contacts_and_channels_only_from_admins() {
 #[tokio::test]
 async fn read_receipts_reach_the_contact_now_or_later_and_never_a_channel() {
     let server = start().await;
+    server.db.set_admin("Kim", true).await.unwrap();
     let (mut kim, mut sam, key) = two_in_a_room(&server).await;
     let room = key.id();
     let seen = |data: &[u8]| RoomRequest::Seen {
@@ -5737,6 +5745,7 @@ async fn refused(ws: &mut Ws, room: &str, request: &str, says: &str) {
 async fn invite_only_channels_are_moderated_but_never_listed() {
     use hermod_proto::moderation::Policy;
     let server = start().await;
+    server.db.set_admin("Kim", true).await.unwrap();
     let (mut kim, mut sam, contact) = two_in_a_room(&server).await;
     let admin = ChannelAdmin::local(&server.db).await;
 
@@ -5959,6 +5968,7 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
 #[tokio::test]
 async fn public_creation_leaves_an_open_private_channel_and_its_history_alone() {
     let server = start().await;
+    server.db.set_admin("Kim", true).await.unwrap();
     let mut kim = connect(&server.url, "Kim").await;
     let mut sam = connect(&server.url, "Sam").await;
     let lobby = RoomKey::for_channel("Lobby", "example.org", hermod_proto::Reach::Local);
@@ -6531,20 +6541,16 @@ async fn channels_move_to_a_new_key() {
 }
 
 #[tokio::test]
-async fn channels_move_between_public_and_invite_only() {
+async fn even_an_owner_cannot_change_channel_kind() {
     let server = start().await;
+    server.db.set_admin("Kim", true).await.unwrap();
     let mut kim = connect(&server.url, "Kim").await;
-    let mut sam = connect(&server.url, "Sam").await;
     let admin = ChannelAdmin::local(&server.db).await;
     let create = |name: &str, admin: &ChannelAdmin| RoomRequest::ChannelCreate {
         federated: false,
         name: name.into(),
         roster: Some(admin.first(&channel_room(name))),
         rules: None,
-    };
-    let find = |name: &str| RoomRequest::ChannelFind {
-        reach: None,
-        name: name.into(),
     };
     send_room(&mut kim.ws, create("Hiking", &admin)).await;
     assert!(matches!(
@@ -6555,200 +6561,72 @@ async fn channels_move_between_public_and_invite_only() {
     kim.open(&hiking).await;
     start_group(&mut kim, &hiking).await;
 
-    // Made invite-only: the name is found no more, and its room says
-    // where the channel went.
     let private = RoomKey::random();
-    let request = move_request(
-        &kim.challenge,
-        &admin,
-        &hiking.id(),
-        &private,
-        None,
-        1,
-        0,
-        b"note",
-    );
-    send_room(&mut kim.ws, request).await;
-    assert!(matches!(
-        recv_room(&mut kim.ws).await,
-        RoomEvent::Moved { new_room, .. } if new_room == private.id()
-    ));
-    send_room(&mut sam.ws, find("Hiking")).await;
-    assert!(matches!(
-        recv_room(&mut sam.ws).await,
-        RoomEvent::Channel { name: None, .. }
-    ));
-    assert_eq!(
-        server.db.moved_room(&hiking.id()).await.unwrap(),
-        Some((
-            private.id(),
-            0,
-            b"note".to_vec(),
+    send_room(
+        &mut kim.ws,
+        move_request(
+            &kim.challenge,
+            &admin,
+            &hiking.id(),
+            &private,
+            None,
             1,
-            admin.sign_move(&hiking.id(), &private.id(), 1)
-        ))
-    );
-    assert!(server.db.list_channels().await.unwrap().is_empty());
-    assert_eq!(server.db.count_private_channels().await.unwrap(), 1);
-    // Nobody can take the name while its old room says where it went.
-    send_room(&mut sam.ws, create("Hiking", &ChannelAdmin::generate())).await;
-    error_saying(&mut sam.ws, "made invite-only recently").await;
-
-    open_channel(&mut kim, &private).await;
+            0,
+            b"note",
+        ),
+    )
+    .await;
+    move_refused(&mut kim.ws, "cannot change kind").await;
+    assert!(server.db.moved_room(&hiking.id()).await.unwrap().is_none());
+    private_channel(&mut kim, &private, &admin).await;
+    kim.open(&private).await;
     start_group(&mut kim, &private).await;
-
-    // Made public, it must go to its name's room, and a free name.
-    let lobby_admin = ChannelAdmin::local(&server.db).await;
-    send_room(&mut sam.ws, create("Lobby", &lobby_admin)).await;
-    recv_room(&mut sam.ws).await;
-    let lobby = RoomKey::for_channel("Lobby", "example.org", hermod_proto::Reach::Local);
-    for (request, says) in [
-        (
-            move_request(
-                &kim.challenge,
-                &admin,
-                &private.id(),
-                &lobby,
-                Some("Lobby"),
-                2,
-                0,
-                b"x",
-            ),
-            "already exists",
+    let other = RoomKey::for_channel("Other", "example.org", hermod_proto::Reach::Local);
+    send_room(
+        &mut kim.ws,
+        move_request(
+            &kim.challenge,
+            &admin,
+            &private.id(),
+            &other,
+            Some("Other"),
+            1,
+            0,
+            b"note",
         ),
-        (
-            move_request(
-                &kim.challenge,
-                &admin,
-                &private.id(),
-                &RoomKey::random(),
-                Some("Lobby"),
-                2,
-                0,
-                b"x",
-            ),
-            "not the new room's",
-        ),
-        (
-            move_request(
-                &kim.challenge,
-                &admin,
-                &private.id(),
-                &lobby,
-                None,
-                2,
-                0,
-                b"x",
-            ),
-            "not the new room's",
-        ),
-        (
-            move_request(
-                &kim.challenge,
-                &admin,
-                &private.id(),
-                &hiking,
-                Some("Lobby"),
-                2,
-                0,
-                b"x",
-            ),
-            "its name gives",
-        ),
-        (
-            move_request(
-                &kim.challenge,
-                &admin,
-                &private.id(),
-                &hiking,
-                Some("Hiking"),
-                1,
-                0,
-                b"x",
-            ),
-            "older",
-        ),
-    ] {
-        send_room(&mut kim.ws, request).await;
-        error_saying(&mut kim.ws, says).await;
-    }
-    // Another channel that gave up a name holds it for a while.
-    let books_admin = ChannelAdmin::local(&server.db).await;
-    send_room(&mut sam.ws, create("Books", &books_admin)).await;
-    recv_room(&mut sam.ws).await;
-    let books = RoomKey::for_channel("Books", "example.org", hermod_proto::Reach::Local);
-    sam.open(&books).await;
-    start_group(&mut sam, &books).await;
-    let request = move_request(
-        &sam.challenge,
-        &books_admin,
-        &books.id(),
-        &RoomKey::random(),
-        None,
-        1,
-        0,
-        b"x",
-    );
-    send_room(&mut sam.ws, request).await;
-    assert!(matches!(
-        recv_room(&mut sam.ws).await,
-        RoomEvent::Moved { .. }
-    ));
-    let request = move_request(
-        &kim.challenge,
-        &admin,
-        &private.id(),
-        &books,
-        Some("Books"),
-        2,
-        0,
-        b"x",
-    );
-    send_room(&mut kim.ws, request).await;
-    error_saying(&mut kim.ws, "made invite-only recently").await;
-
-    // Back to its own name: its old room there is forgotten, and those
-    // still in it open it again as the channel's.
-    let request = move_request(
-        &kim.challenge,
-        &admin,
-        &private.id(),
-        &hiking,
-        Some("Hiking"),
-        2,
-        0,
-        b"back",
-    );
-    send_room(&mut kim.ws, request).await;
-    assert_eq!(
-        wait_room(&mut kim.ws, |e| matches!(e, RoomEvent::Closed { .. })).await,
-        RoomEvent::Closed { room: hiking.id() }
-    );
-    assert!(matches!(
-        wait_room(&mut kim.ws, |e| matches!(e, RoomEvent::Moved { .. })).await,
-        RoomEvent::Moved { room, new_room, .. } if room == private.id() && new_room == hiking.id()
-    ));
-    send_room(&mut sam.ws, find("hiking")).await;
-    assert!(matches!(
-        recv_room(&mut sam.ws).await,
-        RoomEvent::Channel { name: Some(name), .. } if name == "Hiking"
-    ));
-    assert_eq!(server.db.moved_room(&hiking.id()).await.unwrap(), None);
-    assert!(server.db.moved_room(&private.id()).await.unwrap().is_some());
-    assert_eq!(server.db.count_private_channels().await.unwrap(), 1); // Books
-    let state = open_channel(&mut kim, &hiking).await;
-    assert_eq!(state.rules_for(&hiking.id(), None).unwrap().version, 2);
-
-    // Deleting the channel forgets the rooms it moved away from too.
+    )
+    .await;
+    move_refused(&mut kim.ws, "cannot change kind").await;
+    assert!(server.db.moved_room(&private.id()).await.unwrap().is_none());
     assert!(
         server
             .db
-            .delete_channel("Hiking", "example.org")
+            .channel_by_room(&other.id())
             .await
             .unwrap()
+            .is_none()
     );
-    assert_eq!(server.db.moved_room(&private.id()).await.unwrap(), None);
-    assert!(server.db.room(&private.id()).await.unwrap().is_none());
+    assert!(
+        server
+            .db
+            .channel_by_room(&private.id())
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .is_none()
+    );
+    assert_eq!(
+        server
+            .db
+            .channel_by_room(&hiking.id())
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .as_deref(),
+        Some("Hiking")
+    );
 }
 
 // --- accounts from the apps ---------------------------------------------
@@ -7720,6 +7598,7 @@ async fn each_server_role_may_do_what_it_needs_and_no_more() {
 async fn nobody_on_a_channels_staff_acts_on_someone_above_them() {
     use hermod_proto::moderation::Level;
     let server = start().await;
+    server.db.set_admin("Kim", true).await.unwrap();
     server.db.create_user("Bo", PASSWORD).await.unwrap();
     let (kim_key, sam_key, ana_key) = (
         ChannelAdmin::named(&server.db, "Kim").await,
@@ -7857,6 +7736,7 @@ async fn nobody_on_a_channels_staff_acts_on_someone_above_them() {
 #[tokio::test]
 async fn moderators_cannot_act_on_a_private_room_or_a_stale_public_reference() {
     let server = start().await;
+    server.db.set_admin("Kim", true).await.unwrap();
     server.db.set_moderator("Sam", true).await.unwrap();
     let mut sam = login(&server.url, "Sam").await;
     let mut kim = connect(&server.url, "Kim").await;
@@ -7918,6 +7798,7 @@ async fn deletion_receipt(ws: &mut Ws, expected: &str) -> hermod_proto::binding:
 async fn delisting_and_locking_joins_are_independent_and_revision_bound() {
     use hermod_proto::ChannelAction;
     let server = start().await;
+    server.db.set_admin("Sam", true).await.unwrap();
     server.db.set_moderator("Ana", true).await.unwrap();
     let mut ana = login(&server.url, "Ana").await;
     admin_state(&mut ana).await;
@@ -7969,6 +7850,7 @@ async fn delisting_and_locking_joins_are_independent_and_revision_bound() {
 #[tokio::test]
 async fn blocked_names_cannot_be_made_until_unblocked() {
     let server = start().await;
+    server.db.set_admin("Sam", true).await.unwrap();
     server.db.set_admin("Ana", true).await.unwrap();
     let mut ana = login(&server.url, "Ana").await;
     admin_state(&mut ana).await;
@@ -8256,7 +8138,6 @@ async fn owners_say_who_makes_channels_and_how_many() {
     admin_done(
         &mut kim.ws,
         change(SettingsChange {
-            channels_per_account: Some(1),
             private_channels: Some(hermod_proto::ChannelMakers::Staff),
             ..Default::default()
         }),
@@ -8269,11 +8150,10 @@ async fn owners_say_who_makes_channels_and_how_many() {
         rules: None,
     };
     let mut sam = connect(&server.url, "Sam").await;
-    plain_channel(&mut sam, "One").await;
-    send_room(&mut sam.ws, create("Two")).await;
+    send_room(&mut sam.ws, create("One")).await;
     error_saying(
         &mut sam.ws,
-        "You have 1 public channels, the most this server allows one account. Deleting one frees a slot.",
+        "Only server Admins and Owners can create public channels.",
     )
     .await;
     // Staff are not limited.
@@ -8299,7 +8179,7 @@ async fn owners_say_who_makes_channels_and_how_many() {
     )
     .await;
     private_channel(&mut kim, &key, &admin).await;
-    // And public ones for nobody.
+    // Disabling private listings does not disable public creation.
     admin_done(
         &mut kim.ws,
         change(SettingsChange {
@@ -8308,12 +8188,7 @@ async fn owners_say_who_makes_channels_and_how_many() {
         }),
     )
     .await;
-    send_room(&mut kim.ws, create("Five")).await;
-    error_saying(
-        &mut kim.ws,
-        "Nobody can create public channels on this server.",
-    )
-    .await;
+    plain_channel(&mut kim, "Five").await;
 }
 
 /// Log lines written while this test runs, on its thread: the server's
@@ -8487,6 +8362,7 @@ async fn reports_reach_moderators_and_stay_out_of_logs() {
     let logs = LogBuf::default();
     let _logging = logs.capture();
     let server = start().await;
+    server.db.set_admin("Kim", true).await.unwrap();
     server.db.set_moderator("Sam", true).await.unwrap();
     let mut sam = login(&server.url, "Sam").await;
     admin_state(&mut sam).await;
@@ -9027,6 +8903,7 @@ async fn a_suspended_account_cannot_log_in_until_the_time_has_passed() {
 #[tokio::test]
 async fn an_account_kept_out_of_public_channels_opens_and_creates_none() {
     let server = start().await;
+    server.db.set_admin("Ana", true).await.unwrap();
     server.db.set_moderator("Kim", true).await.unwrap();
     let mut kim = login(&server.url, "Kim").await;
     admin_state(&mut kim).await;
@@ -9088,33 +8965,6 @@ async fn an_account_kept_out_of_public_channels_opens_and_creates_none() {
             .await
             .unwrap()
             .is_none()
-    );
-    // Nor does he make the invite-only channel he has a public one.
-    let mine = RoomKey::for_channel("Mine", "example.org", hermod_proto::Reach::Local);
-    let public = move_request(
-        &sam.challenge,
-        &den_owner,
-        &den.id(),
-        &mine,
-        Some("Mine"),
-        1,
-        0,
-        b"sealed note",
-    );
-    send_room(&mut sam.ws, public).await;
-    assert!(matches!(
-        recv_room(&mut sam.ws).await,
-        RoomEvent::Error { message, .. }
-            if message == "An Admin of example.org keeps your account out of public channels."
-    ));
-    assert_eq!(
-        server
-            .db
-            .channel_by_room(&den.id())
-            .await
-            .unwrap()
-            .map(|(name, _)| name),
-        Some(None)
     );
     // Conversations are untouched: the one he has stays open, and
     // another opens.
@@ -9204,6 +9054,7 @@ async fn told_suspended(ws: &mut Ws, room: &str) {
 #[tokio::test]
 async fn a_suspended_channel_opens_for_nobody_until_it_is_lifted() {
     let server = start().await;
+    server.db.set_admin("Ana", true).await.unwrap();
     server.db.set_moderator("Kim", true).await.unwrap();
     let mut kim = connect(&server.url, "Kim").await;
     let mut ana = connect(&server.url, "Ana").await;
@@ -9272,7 +9123,7 @@ async fn a_suspended_channel_opens_for_nobody_until_it_is_lifted() {
     // Its name stays taken, and the conversation between two people is
     // untouched.
     send_room(
-        &mut sam.ws,
+        &mut ana.ws,
         RoomRequest::ChannelCreate {
             federated: false,
             name: "Club".into(),
@@ -9281,7 +9132,7 @@ async fn a_suspended_channel_opens_for_nobody_until_it_is_lifted() {
         },
     )
     .await;
-    wait_room(&mut sam.ws, |e| {
+    wait_room(&mut ana.ws, |e| {
         matches!(e, RoomEvent::Channel { created: false, .. })
     })
     .await;
@@ -9477,6 +9328,7 @@ async fn an_invite_only_channel_requires_a_bound_case_and_never_discloses_its_id
 async fn a_channels_staff_act_only_on_those_below_them() {
     use hermod_proto::moderation::{Level, Policy};
     let server = start().await;
+    server.db.set_admin("Kim", true).await.unwrap();
     for name in ["Bo", "Rae"] {
         server.db.create_user(name, PASSWORD).await.unwrap();
     }
@@ -9671,6 +9523,7 @@ async fn a_channels_staff_act_only_on_those_below_them() {
 #[tokio::test]
 async fn channels_and_people_are_told_apart_by_how_they_are_written() {
     let server = start().await;
+    server.db.set_admin("Kim", true).await.unwrap();
     let (mut kim, _) = login_as(&server.url, "Kim", "kim-device-1").await;
     let _sam = login(&server.url, "Sam").await;
     let create = |name: &str| RoomRequest::ChannelCreate {
@@ -9872,7 +9725,7 @@ async fn channel_limits(ws: &mut Ws) -> (hermod_proto::ChannelPool, hermod_proto
 /// As it starts, a server's public channels are its staff's to make,
 /// and each account has a pool of invite-only channels.
 #[tokio::test]
-async fn a_new_server_keeps_public_channels_for_its_staff() {
+async fn only_admins_and_owners_create_public_channels_even_with_open_listings() {
     use hermod_proto::ChannelPool;
     let server = start_as_shipped(Config {
         domain: "example.org".into(),
@@ -9889,7 +9742,7 @@ async fn a_new_server_keeps_public_channels_for_its_staff() {
     send_room(&mut sam.ws, create("Lobby")).await;
     error_saying(
         &mut sam.ws,
-        "Only server staff can create public channels here.",
+        "Only server Admins and Owners can create public channels.",
     )
     .await;
     assert_eq!(
@@ -9907,35 +9760,18 @@ async fn a_new_server_keeps_public_channels_for_its_staff() {
             }
         )
     );
-    // He makes an invite-only one, and cannot make it public: that
-    // would be a public channel made by someone who may not.
     let admin = ChannelAdmin::local(&server.db).await;
     let key = RoomKey::random();
     private_channel(&mut sam, &key, &admin).await;
-    sam.open(&key).await;
-    let_in(&mut sam, &key).await;
-    let public = RoomKey::for_channel("Lobby", "example.org", hermod_proto::Reach::Local);
-    let made_public = move_request(
-        &sam.challenge,
-        &admin,
-        &key.id(),
-        &public,
-        Some("Lobby"),
-        1,
-        0,
-        b"sealed note",
-    );
-    send_room(&mut sam.ws, made_public).await;
-    error_saying(
-        &mut sam.ws,
-        "Only server staff can create public channels here.",
-    )
-    .await;
-    // A moderator is staff, and makes one.
     server.db.set_moderator("Ana", true).await.unwrap();
     let mut ana = connect(&server.url, "Ana").await;
-    plain_channel(&mut ana, "Lobby").await;
-    // An owner opens public channels to everyone.
+    send_room(&mut ana.ws, create("Lobby")).await;
+    error_saying(
+        &mut ana.ws,
+        "Only server Admins and Owners can create public channels.",
+    )
+    .await;
+    // Allow everyone to list private channels. Creation stays restricted.
     server.db.set_owner("Kim", true).await.unwrap();
     let mut kim = connect(&server.url, "Kim").await;
     admin_state(&mut kim.ws).await;
@@ -9949,9 +9785,14 @@ async fn a_new_server_keeps_public_channels_for_its_staff() {
         },
     )
     .await;
-    plain_channel(&mut sam, "Den").await;
+    send_room(&mut sam.ws, create("Den")).await;
+    error_saying(
+        &mut sam.ws,
+        "Only server Admins and Owners can create public channels.",
+    )
+    .await;
     let (public, private) = channel_limits(&mut sam.ws).await;
-    assert_eq!((public.allowed, public.used), (true, 1));
+    assert_eq!((public.allowed, public.used), (false, 0));
     assert_eq!((private.used, private.most), (1, 25));
 }
 
@@ -9997,7 +9838,7 @@ async fn admins_and_owners_alone_make_channels_where_the_server_says_so() {
     .await;
     error_saying(
         &mut sam.ws,
-        "Only the server's Admins and Owners can create public channels here.",
+        "Only server Admins and Owners can create public channels.",
     )
     .await;
     assert!(!channel_limits(&mut sam.ws).await.0.allowed);
@@ -10157,8 +9998,8 @@ async fn invite_only_channels_come_from_each_accounts_pool() {
     assert_eq!((private.allowed, private.used, private.most), (true, 2, 2));
     // Public channels are counted apart, and have no limit here.
     assert_eq!((public.used, public.most), (0, 0));
-    plain_channel(&mut sam, "Open").await;
-    assert_eq!(channel_limits(&mut sam.ws).await.0.used, 1);
+    plain_channel(&mut kim, "Open").await;
+    assert_eq!(channel_limits(&mut kim.ws).await.0.used, 1);
     assert_eq!(make(&server.db, &mut sam).await.unwrap_err(), full);
     // What others made does not count in his pool, and the staff have
     // no limit.
@@ -11395,6 +11236,7 @@ async fn make_public(person: &mut Person, name: &str) {
 #[tokio::test]
 async fn an_owner_puts_an_invite_only_channel_on_the_public_list_and_takes_it_off() {
     let server = start().await;
+    server.db.set_admin("Ana", true).await.unwrap();
     let mut kim = connect(&server.url, "Kim").await;
     let mut sam = connect(&server.url, "Sam").await;
     let mut ana = connect(&server.url, "Ana").await;
@@ -11644,8 +11486,8 @@ async fn an_owner_puts_an_invite_only_channel_on_the_public_list_and_takes_it_of
 }
 
 #[tokio::test]
-async fn listing_a_channel_follows_who_may_make_public_channels() {
-    // As shipped, only the server's staff make public channels, and only
+async fn listing_a_private_channel_follows_the_directory_rule() {
+    // As shipped, only
     // they put a channel on the public list.
     let server = start_as_shipped(Config {
         domain: "example.org".into(),
@@ -11705,7 +11547,7 @@ async fn listing_a_channel_follows_who_may_make_public_channels() {
     ));
     assert_eq!(public_list(&mut kim).await, [listed("General", None, true)]);
 
-    // Where nobody makes public channels, nobody lists one.
+    // Turning off listings keeps private channels off the directory.
     let server = start_with(Config {
         domain: "example.org".into(),
         channels: hermod_proto::ChannelRules {
@@ -11733,6 +11575,7 @@ async fn people_ask_to_join_a_listed_channel_and_its_admins_answer() {
     use hermod_proto::AskResult;
     use hermod_proto::moderation::Policy;
     let server = start().await;
+    server.db.set_admin("Ana", true).await.unwrap();
     for name in ["Bo", "Eve"] {
         server.db.create_user(name, PASSWORD).await.unwrap();
     }
@@ -12032,7 +11875,7 @@ async fn asking_to_join_is_rate_limited() {
 }
 
 #[tokio::test]
-async fn a_listing_follows_its_channel_to_a_new_key_and_ends_when_it_goes_public() {
+async fn a_listing_and_its_requests_follow_a_private_channel_to_a_new_key() {
     use hermod_proto::AskResult;
     let server = start().await;
     let mut kim = connect(&server.url, "Kim").await;
@@ -12102,35 +11945,6 @@ async fn a_listing_follows_its_channel_to_a_new_key_and_ends_when_it_goes_public
         requests_told(&mut kim, &new.id()).await,
         ["Ana@example.org"]
     );
-    start_group(&mut kim, &new).await;
-
-    // It becomes a public channel, by the name it was listed under: the
-    // listing ends, nobody waits to be let in, and the name is the
-    // public channel's.
-    let public_key = RoomKey::for_channel("General", "example.org", hermod_proto::Reach::Local);
-    let request = move_request(
-        &kim.challenge,
-        &admin,
-        &new.id(),
-        &public_key,
-        Some("General"),
-        2,
-        0,
-        b"note",
-    );
-    send_room(&mut kim.ws, request).await;
-    moved(&mut kim).await;
-    assert_eq!(public_list(&mut sam).await, [public("General")]);
-    assert_eq!(server.db.listing(&new.id()).await.unwrap(), None);
-    assert_eq!(
-        server
-            .db
-            .join_requests(&new.id(), i64::MAX / 2)
-            .await
-            .unwrap(),
-        []
-    );
-    assert_eq!(ask_to_join(&mut ana, "General").await, AskResult::NotListed);
 }
 
 /// A public name, or a name for the public list, that looks like one
@@ -12139,6 +11953,8 @@ async fn a_listing_follows_its_channel_to_a_new_key_and_ends_when_it_goes_public
 #[tokio::test]
 async fn a_name_that_looks_like_a_public_one_is_refused() {
     let server = start().await;
+    server.db.set_admin("Kim", true).await.unwrap();
+    server.db.set_admin("Ana", true).await.unwrap();
     let mut kim = connect(&server.url, "Kim").await;
     let mut ana = connect(&server.url, "Ana").await;
     make_public(&mut ana, "Help").await;
@@ -12532,8 +12348,7 @@ async fn an_admin_moves_a_channel_to_a_new_key() {
     assert!(opened(open_with(&mut ana, &key, None).await));
     assert!(opened(open_with(&mut bo, &key, None).await));
 
-    // A moderator's move is refused, and so is an admin's that would
-    // make the channel public: that is an owner's.
+    // A moderator cannot rotate the private key.
     let new = RoomKey::random();
     send_room(
         &mut bo.ws,
@@ -12541,23 +12356,6 @@ async fn an_admin_moves_a_channel_to_a_new_key() {
     )
     .await;
     move_refused(&mut bo.ws, "not signed by one of").await;
-    let named = RoomKey::for_channel("Den", "example.org", hermod_proto::Reach::Local);
-    send_room(
-        &mut ana.ws,
-        move_request(
-            &ana.challenge,
-            &ana_key,
-            &room,
-            &named,
-            Some("Den"),
-            1,
-            0,
-            b"x",
-        ),
-    )
-    .await;
-    move_refused(&mut ana.ws, "Only a channel Owner can do that.").await;
-
     // Her move to a new key is taken.
     send_room(
         &mut ana.ws,
@@ -12596,6 +12394,7 @@ async fn an_admin_moves_a_channel_to_a_new_key() {
 async fn only_an_owner_gives_a_public_channel_another_name() {
     use hermod_proto::moderation::Level;
     let server = start().await;
+    server.db.set_admin("Kim", true).await.unwrap();
     let mut kim = connect(&server.url, "Kim").await;
     let mut ana = connect(&server.url, "Ana").await;
     let (kim_key, ana_key) = (
@@ -12729,6 +12528,7 @@ async fn the_rules_of_a_move_ban_nobody_of_the_movers_rank() {
 async fn a_device_that_is_turned_away_is_woken_no_more() {
     use hermod_proto::moderation::Level;
     let server = start().await;
+    server.db.set_admin("Kim", true).await.unwrap();
     let mut kim = connect(&server.url, "Kim").await;
     let mut ana = connect(&server.url, "Ana").await;
     let watch_request = |room: &str, watch: &str| {
@@ -13535,6 +13335,7 @@ async fn next_due(ws: &mut Ws) -> RoomEvent {
 #[tokio::test]
 async fn a_late_leave_is_taken_from_an_account_that_left() {
     let server = start().await;
+    server.db.set_admin("Kim", true).await.unwrap();
     let mut kim = connect(&server.url, "Kim").await;
     let club = plain_channel(&mut kim, "Club").await;
     let mut sam = connect(&server.url, "Sam").await;
@@ -13586,6 +13387,7 @@ async fn a_late_leave_is_taken_from_an_account_that_left() {
 async fn a_new_device_list_is_due_in_the_accounts_rooms() {
     use hermod_proto::keys::DeviceEntry;
     let server = start().await;
+    server.db.set_admin("Kim", true).await.unwrap();
     let mut kim = connect(&server.url, "Kim").await;
     let mut sam = connect(&server.url, "Sam").await;
     let admin = ChannelAdmin::local(&server.db).await;
@@ -14007,6 +13809,7 @@ async fn the_key_log_proves_what_the_directory_gives() {
 #[tokio::test]
 async fn only_deletion_frees_an_empty_private_channel() {
     let server = start().await;
+    server.db.set_admin("Kim", true).await.unwrap();
     let mut kim = connect(&server.url, "Kim").await;
     let (admin, den) = (ChannelAdmin::local(&server.db).await, RoomKey::random());
     private_channel(&mut kim, &den, &admin).await;

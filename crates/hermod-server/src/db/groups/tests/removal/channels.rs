@@ -190,6 +190,10 @@ async fn another_phone(db: &Db, kim: &Member, group: &Group) -> anyhow::Result<M
 }
 
 async fn start_public() -> anyhow::Result<Started> {
+    public_room("bo", true).await
+}
+
+async fn public_room(second: &str, rules_at_creation: bool) -> anyhow::Result<Started> {
     let db = Db::open_in_memory().await?;
     let server = AppState::open(
         Arc::new(Config {
@@ -204,7 +208,7 @@ async fn start_public() -> anyhow::Result<Started> {
     let room = RoomKey::for_channel("den", HOST, Reach::Federated);
     let group = Device::open(None).await?.fresh_group(&room, 1)?;
     let mut kim = Member::new(&db, &group, "kim").await?;
-    let bo = Member::new(&db, &group, "bo").await?;
+    let bo = Member::new(&db, &group, second).await?;
     let owner = Admin {
         address: "kim@example.org".into(),
         key: kim.secret.identity_key(),
@@ -219,7 +223,9 @@ async fn start_public() -> anyhow::Result<Started> {
         banned,
         ..Default::default()
     };
-    staff.policy = Some(kim.secret.sign_policy(&rules(1, 1, vec![])));
+    if rules_at_creation {
+        staff.policy = Some(kim.secret.sign_policy(&rules(1, 1, vec![])));
+    }
     assert!(
         db.create_channel("den", HOST, Some(&staff), None, Reach::Federated)
             .await?
@@ -263,6 +269,56 @@ async fn start_public() -> anyhow::Result<Started> {
         at,
         key,
     })
+}
+
+/// A committed self-join, before the new device returns for its state.
+pub(in crate::db) async fn public_candidate()
+-> anyhow::Result<(Db, AccountSecret, AccountSecret, Session)> {
+    let Started {
+        server,
+        room,
+        channel,
+        mut kim,
+        mut bo,
+        start,
+        at,
+        key,
+        ..
+    } = public_room("sam", false).await?;
+    let db = server.db.clone();
+    let before = live::Live::load(&mut *db.pool.acquire().await?, &room.id())
+        .await?
+        .unwrap();
+    let base = Base {
+        at: &at,
+        previous: Some((&before.signed, &before.head)),
+        occupied: &before.places,
+        channel: &channel,
+        installed: Some(&key),
+    };
+    let keys = crate::federation::keys::published(&db, crate::history::now()).await?;
+    let state = bo.state(&server).await?;
+    let join = bo.device.join_group(
+        &room,
+        &base,
+        &bo.slot,
+        Join {
+            snapshot: Snapshot {
+                info: start.object(Object::SealedInfo).unwrap(),
+                tree: &before.observer.tree()?,
+            },
+            note: b"",
+            origin: &keys[0].origin(HOST),
+            state: &state,
+        },
+    )?;
+    bo.commit(&db, &room, &key, &join).await?;
+    assert_eq!(
+        kim.device
+            .receive_change(&room, &base, &delivery(&join, &[]), |_, _| unreachable!())?,
+        Applied::Merged
+    );
+    Ok((db, kim.secret, bo.secret, bo.session))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -312,7 +368,8 @@ async fn a_lifted_ban_cannot_cancel_a_kick_and_replay_keeps_the_original_staff()
                 info: start.object(Object::SealedInfo).unwrap(),
                 tree: &before.observer.tree()?,
             },
-            note: b"admission",
+            // A public self-join never carries a private invitation.
+            note: b"",
             origin: &origin,
             state: &state,
         },

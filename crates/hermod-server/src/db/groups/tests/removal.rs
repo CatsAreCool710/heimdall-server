@@ -1,5 +1,6 @@
 use super::*;
 mod channels;
+pub(in crate::db) use channels::public_candidate;
 mod closure;
 mod inactivity;
 mod nominations;
