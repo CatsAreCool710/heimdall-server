@@ -12,6 +12,8 @@ Start with an empty database and a configuration file that `hermod-server config
 
 ### Accounts and logging in
 
+- Include each signing key's generation and first valid time in discovery, even when federation is off.
+
 - A channel closure survives a restart before the next delivery to a following server. A delayed delivery cannot unsubscribe a new channel at the same address.
 - A restart clears incomplete uploads. Attempt records expire after 30 days.
 

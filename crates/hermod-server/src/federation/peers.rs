@@ -570,6 +570,8 @@ mod tests {
             keys: vec![ServerKey {
                 id: key_id(&[7; 32]),
                 key: vec![7; 32],
+                generation: 1,
+                since: 0,
                 expires: i64::MAX,
             }],
             revoked: Vec::new(),

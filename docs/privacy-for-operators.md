@@ -40,6 +40,10 @@ intends, not as a guarantee.
   snapshot includes a joining key. The group advances before anyone
   joins or speaks. Subsequent joining information stays sealed. Public
   state gives staff no key to text, voice or history.
+- **Signing keys**. Public verification keys, their generations,
+  validity periods and revocations survive deletion of the corresponding
+  signing secrets. Devices check these values independently of the
+  server actions they verify.
 - **Removal work**. The host retains the signed reason for an
   outstanding removal through restarts and refusals. A member device
   makes the change. The server keeps the accepted change and backing

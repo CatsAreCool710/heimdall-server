@@ -96,6 +96,7 @@ fn generate(section: &FederationSection, now: i64) -> anyhow::Result<StoredKey> 
     };
     let public = public.to_vec();
     Ok(StoredKey {
+        generation: 0,
         id: key_id(&public),
         secret: seed.to_vec(),
         public,
@@ -112,8 +113,8 @@ fn generate(section: &FederationSection, now: i64) -> anyhow::Result<StoredKey> 
 pub(crate) async fn load(db: &Db, section: &FederationSection, now: i64) -> anyhow::Result<Keys> {
     let mut stored = db.federation_keys().await?;
     if signing(&stored, now).is_none() {
-        let key = generate(section, now)?;
-        db.add_federation_key(&key).await?;
+        let mut key = generate(section, now)?;
+        db.add_federation_key(&mut key).await?;
         tracing::info!(key = %key.id, "made a new signing key for federation");
         stored.insert(0, key);
     }
@@ -153,6 +154,8 @@ fn published_of(stored: &[StoredKey], now: i64) -> Vec<ServerKey> {
         .map(|k| ServerKey {
             id: k.id.clone(),
             key: k.public.clone(),
+            generation: k.generation,
+            since: k.created_at,
             expires: k.expires_at,
         })
         .collect()
@@ -174,8 +177,8 @@ pub async fn rotate(
     now: i64,
 ) -> anyhow::Result<(StoredKey, Option<String>)> {
     let stored = db.federation_keys().await?;
-    let key = generate(section, now)?;
-    db.add_federation_key(&key).await?;
+    let mut key = generate(section, now)?;
+    db.add_federation_key(&mut key).await?;
     // Every key in use is replaced, not only the one that signs: a key
     // made a moment ago and not yet signing never will.
     for old in stored.iter().filter(|k| in_use(k, now)) {
@@ -244,6 +247,9 @@ mod tests {
         let now = 1_000_000;
         let first = load(&db, &section, now).await.unwrap();
         assert_eq!(first.published.len(), 1);
+        assert_eq!(first.published[0].generation, 1);
+        assert_eq!(first.published[0].since, now);
+        assert!(!first.published[0].valid_at(now - 1));
         assert_eq!(first.published[0].id, first.signer.id);
         assert_eq!(first.published[0].id, key_id(&first.published[0].key));
         assert!(first.revoked.is_empty());
@@ -267,6 +273,9 @@ mod tests {
         let ids: Vec<&str> = keys.published.iter().map(|k| k.id.as_str()).collect();
         assert_eq!(ids, [new.id.as_str(), first.signer.id.as_str()]);
         assert_eq!(keys.published[1].expires, later + 7 * DAY);
+        assert_eq!(keys.published[0].generation, 2);
+        assert_eq!(keys.published[0].since, later);
+        assert_eq!(keys.published[1].generation, 1);
         let keys = load(&db, &section, later + NEW_KEY_WAIT).await.unwrap();
         assert_eq!(keys.signer.id, new.id);
         assert_eq!(keys.published.len(), 2);
@@ -281,6 +290,7 @@ mod tests {
         assert!(!db.revoke_federation_key("nope", later + 11).await.unwrap());
         let keys = load(&db, &section, later + 12).await.unwrap();
         assert_ne!(keys.signer.id, new.id);
+        assert_eq!(keys.published[0].generation, 3);
         assert!(keys.published.iter().all(|k| k.id != new.id));
         assert_eq!(keys.revoked.len(), 1);
         assert_eq!(keys.revoked[0].id, new.id);

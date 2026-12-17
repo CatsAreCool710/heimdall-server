@@ -17,6 +17,7 @@ const ANNOUNCE: &str = "federation_announce";
 /// One of this server's signing keys, as kept.
 #[derive(Clone)]
 pub struct StoredKey {
+    pub generation: u64,
     pub id: String,
     /// The Ed25519 seed.
     pub secret: Vec<u8>,
@@ -85,14 +86,16 @@ impl Db {
     /// second, the one made last.
     pub async fn federation_keys(&self) -> anyhow::Result<Vec<StoredKey>> {
         let rows = sqlx::query(
-            "SELECT id, secret, public, created_at, expires_at, retired_at, revoked_at
-             FROM federation_keys ORDER BY created_at DESC, rowid DESC",
+            "SELECT f.id, f.secret, f.public, f.created_at, f.expires_at, f.retired_at, f.revoked_at, g.generation
+             FROM federation_keys f JOIN signing_generations g ON f.id=g.key_id
+             ORDER BY f.created_at DESC, f.rowid DESC",
         )
         .fetch_all(&self.pool)
         .await?;
         Ok(rows
             .into_iter()
             .map(|r| StoredKey {
+                generation: r.get::<i64, _>("generation") as u64,
                 id: r.get("id"),
                 secret: r.get("secret"),
                 public: r.get("public"),
@@ -105,7 +108,8 @@ impl Db {
     }
 
     /// Keeps a new signing key.
-    pub async fn add_federation_key(&self, key: &StoredKey) -> anyhow::Result<()> {
+    pub async fn add_federation_key(&self, key: &mut StoredKey) -> anyhow::Result<()> {
+        let mut tx = self.begin_write().await?;
         sqlx::query(
             "INSERT INTO federation_keys (id, secret, public, created_at, expires_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -115,8 +119,15 @@ impl Db {
         .bind(&key.public)
         .bind(key.created_at)
         .bind(key.expires_at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        let generation: i64 =
+            sqlx::query_scalar("SELECT generation FROM signing_generations WHERE key_id=?")
+                .bind(&key.id)
+                .fetch_one(&mut *tx)
+                .await?;
+        tx.commit().await?;
+        key.generation = generation.try_into()?;
         self.bump_federation().await
     }
 
