@@ -35,7 +35,8 @@ intends, not as a guarantee.
   and who is in them while connected, but not their names.
 - **Conversation membership and key changes**. The hosting server
   stores the public group tree, the account and device at each place,
-  and approximately when keys change. A server following the room sees
+  and approximately when keys change. Two places can belong to one
+  device in an older group. A server following the room sees
   the public changes it relays. At creation or adoption the first
   snapshot includes a joining key. The group advances before anyone
   joins or speaks. Subsequent joining information stays sealed. Public

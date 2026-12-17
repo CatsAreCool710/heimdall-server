@@ -211,6 +211,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adoption_preserves_each_distinct_leaf_and_closure_releases_them_all()
+    -> anyhow::Result<()> {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        let old = sqlx::migrate::Migrator {
+            migrations: MIGRATOR
+                .iter()
+                .filter(|m| m.version < 16)
+                .cloned()
+                .collect::<Vec<_>>()
+                .into(),
+            ..sqlx::migrate::Migrator::DEFAULT
+        };
+        old.run(&pool).await?;
+        sqlx::query("INSERT INTO room_generations(room,generation,revision,phase,epoch) VALUES('den',1,1,'active',3)")
+            .execute(&pool).await?;
+        sqlx::query("INSERT INTO public_heads(room,generation,mls_group,position,signed_head,proposer,snapshot,sealed_info)
+            VALUES('den',1,X'01',X'02',X'03',X'04',X'05',X'06')").execute(&pool).await?;
+        let insert = |leaf: i64| {
+            sqlx::query("INSERT INTO group_admissions(room,leaf,address,lifetime,device,admission,idle_since)
+            VALUES('den',?,'sam@example.org',X'01','sam-pc-0001',?,10)").bind(leaf).bind(leaf.to_be_bytes().to_vec())
+        };
+        insert(5).execute(&pool).await?;
+        let db = Db { pool };
+        db.migrate().await?;
+        insert(7).execute(&db.pool).await?;
+        assert!(
+            matches!(insert(5).execute(&db.pool).await,Err(sqlx::Error::Database(e)) if e.is_unique_violation())
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT leaf FROM group_admissions ORDER BY leaf")
+                .fetch_all(&db.pool)
+                .await?,
+            [5, 7]
+        );
+        sqlx::query("DELETE FROM public_heads WHERE room='den'")
+            .execute(&db.pool)
+            .await?;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM group_admissions")
+                .fetch_one(&db.pool)
+                .await?,
+            0
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn verified_open_beats_retirement_even_across_restart_and_a_stale_epoch()
     -> anyhow::Result<()> {
         let pool = SqlitePoolOptions::new()
