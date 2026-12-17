@@ -223,6 +223,8 @@ pub(crate) async fn sweeper(state: AppState) {
             if let Err(e) = pick_up(&state).await {
                 tracing::error!("asking for dues raised elsewhere: {e:#}");
             }
+            // The live change owns delivery through its session teardown.
+            let _publishing = state.account_changes.lock().await;
             if let Err(e) = send_closures(&state).await {
                 tracing::error!("telling other servers of closed accounts: {e:#}");
             }

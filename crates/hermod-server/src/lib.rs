@@ -365,6 +365,9 @@ pub struct AppState {
     /// connections ([`actions::tell_local`], and a login's welcome): a
     /// reading taken before a change can then not reach them after it.
     local_telling: Arc<tokio::sync::Mutex<()>>,
+    /// Publish the signed change to followers before a session check
+    /// can observe Disable and disconnect its last open conversation.
+    account_changes: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// The server stopping: nothing new is let in once `stopping` is
@@ -453,6 +456,7 @@ impl AppState {
             restart: Arc::default(),
             restart_now: Arc::default(),
             local_telling: Arc::default(),
+            account_changes: Arc::default(),
             config,
         })
     }
@@ -666,7 +670,10 @@ async fn check_sessions(state: &AppState) -> anyhow::Result<()> {
     ids.sort_unstable();
     ids.dedup();
     let tokens: Vec<i64> = sessions.iter().filter_map(|s| s.device).collect();
-    let accounts = state.db.accounts_by_ids(&ids).await?;
+    let accounts = {
+        let _publishing = state.account_changes.lock().await;
+        state.db.accounts_by_ids(&ids).await?
+    };
     let live = state.db.live_tokens(&tokens).await?;
     let mut new_admins = false;
     {

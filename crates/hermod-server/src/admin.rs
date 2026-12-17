@@ -312,6 +312,7 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
             format!("{name} does not have the bot label.")
         }
         AdminRequest::Disable { name } => {
+            let _publishing = state.account_changes.lock().await;
             let account = db
                 .find_user(&name)
                 .await
@@ -358,6 +359,7 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
             format!("Disabled {}.", account.username)
         }
         AdminRequest::Enable { name } => {
+            let _publishing = state.account_changes.lock().await;
             let account = db
                 .find_user(&name)
                 .await
