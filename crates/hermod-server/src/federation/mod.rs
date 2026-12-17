@@ -28,7 +28,7 @@ mod sign;
 mod tests;
 mod voice;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -456,7 +456,7 @@ pub struct Federation {
     /// How often [`Federation::watch`] looks at the database.
     check_every: Duration,
     /// The rooms this server hosts that another server follows.
-    followed: Arc<RwLock<HashSet<String>>>,
+    followed: Arc<RwLock<HashMap<String, Arc<()>>>>,
     /// Proofs that opened rooms here for accounts on other servers, by
     /// their hash, and when each may be forgotten.
     proofs: Mutex<HashMap<[u8; 32], u64>>,

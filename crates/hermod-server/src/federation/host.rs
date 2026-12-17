@@ -303,7 +303,13 @@ impl Federation {
         let Some(federation) = state.federation.clone() else {
             return Ok(());
         };
-        *federation.followed.write() = state.db.followed_rooms().await?.into_iter().collect();
+        *federation.followed.write() = state
+            .db
+            .followed_rooms()
+            .await?
+            .into_iter()
+            .map(|r| (r, Arc::new(())))
+            .collect();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Kept>();
         state.rooms.lock().set_relay(Relay {
             tx,
@@ -386,7 +392,7 @@ impl Federation {
             return Ok(());
         };
         self.db.follow_room(room, domain, now()).await?;
-        self.followed.write().insert(room.to_string());
+        self.followed.write().entry(room.to_string()).or_default();
         Ok(())
     }
 
@@ -546,7 +552,12 @@ impl Federation {
         };
         match tidied.await {
             // A room followed since the list was read stays in it.
-            Ok(rooms) => self.followed.write().extend(rooms),
+            Ok(rooms) => {
+                let mut followed = self.followed.write();
+                for room in rooms {
+                    followed.entry(room).or_default();
+                }
+            }
             Err(e) => tracing::warn!("tidying the rooms other servers follow: {e:#}"),
         }
     }
@@ -555,6 +566,25 @@ impl Federation {
 /// Puts something a room keeps in the queue of each server that follows
 /// the room, and wakes what sends them.
 async fn queue(state: &AppState, federation: &Arc<Federation>, kept: Kept) -> anyhow::Result<()> {
+    if kept.only.is_none() && matches!(kept.item, DeliveryItem::Closed) {
+        // Already queued by the closing transaction. Never modify the
+        // current subscriptions from a delayed retirement signal.
+        for domain in state.db.closure_destinations(&kept.room).await? {
+            if federation.allows(&domain) {
+                federation.kick(state, &domain, false);
+            }
+        }
+        return Ok(());
+    }
+    let _writing = state.room_locks.lock(&kept.room).await;
+    if !federation
+        .followed
+        .read()
+        .get(&kept.room)
+        .is_some_and(|token| Arc::ptr_eq(token, &kept.lifetime))
+    {
+        return Ok(());
+    }
     if let Some(domain) = &kept.only {
         // That server follows the room no more: what waited for it of
         // the room goes, and it is told to delete what it kept.
@@ -575,7 +605,6 @@ async fn queue(state: &AppState, federation: &Arc<Federation>, kept: Kept) -> an
         .into_iter()
         .filter(|d| federation.allows(d))
         .collect();
-    let closed = matches!(kept.item, DeliveryItem::Closed);
     if !domains.is_empty() {
         let item = serde_json::to_vec(&kept.item)?;
         state
@@ -591,11 +620,6 @@ async fn queue(state: &AppState, federation: &Arc<Federation>, kept: Kept) -> an
         for domain in &domains {
             federation.kick(state, domain, false);
         }
-    }
-    if closed {
-        // Nothing more of it goes anywhere.
-        state.db.unfollow_room(&kept.room).await?;
-        federation.followed.write().remove(&kept.room);
     }
     Ok(())
 }

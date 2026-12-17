@@ -75,6 +75,9 @@ pub enum Sink {
 
 /// Something a room keeps, for the servers that follow the room.
 pub struct Kept {
+    /// In-process identity of this forwarding lifetime. A delayed item
+    /// cannot be attached to a later room with the same name.
+    pub(crate) lifetime: Arc<()>,
     pub room: String,
     /// When, seconds since 1970.
     pub at: i64,
@@ -89,7 +92,7 @@ pub struct Kept {
 pub struct Relay {
     pub tx: tokio::sync::mpsc::UnboundedSender<Kept>,
     /// The rooms with a follower.
-    pub followed: Arc<parking_lot::RwLock<HashSet<String>>>,
+    pub followed: Arc<parking_lot::RwLock<HashMap<String, Arc<()>>>>,
 }
 
 /// What of `event` goes to a room's followers through their delivery
@@ -303,10 +306,15 @@ impl Rooms {
     /// Hands something `room` keeps to its followers' queues, if it has
     /// followers.
     fn relay(&self, room: &str, at: i64, item: DeliveryItem) {
-        if let Some(relay) = &self.relay
-            && relay.followed.read().contains(room)
-        {
+        let Some(relay) = &self.relay else { return };
+        let current = if matches!(&item, DeliveryItem::Closed) {
+            relay.followed.write().remove(room)
+        } else {
+            relay.followed.read().get(room).cloned()
+        };
+        if let Some(lifetime) = current {
             let _ = relay.tx.send(Kept {
+                lifetime,
                 room: room.to_string(),
                 at,
                 item,
@@ -320,9 +328,10 @@ impl Rooms {
     /// of the room, after everything queued for the room before.
     pub fn stop_following(&self, room: &str, domain: &str) {
         if let Some(relay) = &self.relay
-            && relay.followed.read().contains(room)
+            && let Some(lifetime) = relay.followed.read().get(room).cloned()
         {
             let _ = relay.tx.send(Kept {
+                lifetime,
                 room: room.to_string(),
                 at: crate::history::now(),
                 item: DeliveryItem::Closed,
@@ -392,7 +401,7 @@ impl Rooms {
     pub fn followed(&self, room: &str) -> bool {
         self.relay
             .as_ref()
-            .is_some_and(|relay| relay.followed.read().contains(room))
+            .is_some_and(|relay| relay.followed.read().contains_key(room))
     }
 
     /// A stream number no turn here has now: for a turn in a room
@@ -6191,14 +6200,13 @@ fn on_staff(found: &Option<(Option<String>, Option<ChannelState>)>, account: &st
 /// The caller holds the room's lock.
 async fn shut_to_other_servers(state: &AppState, room: &str) -> anyhow::Result<()> {
     let followed = !state.db.room_followers(room).await?.is_empty();
+    state.db.unfollow_room(room).await?;
     {
         let mut rooms = state.rooms.lock();
         if followed || !rooms.remote_accounts_in(room).is_empty() {
             rooms.closed(room);
         }
     }
-    // Whether or not a link was there to tell: nothing more goes out.
-    state.db.unfollow_room(room).await?;
     Ok(())
 }
 

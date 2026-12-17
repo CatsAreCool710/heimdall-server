@@ -8,6 +8,28 @@ use sqlx::Row;
 
 use super::Db;
 
+/// Commit the final delivery before publishing the loss of the room.
+/// This works even when there is no live relay, including at startup.
+pub(super) async fn finish_followers(
+    conn: &mut sqlx::SqliteConnection,
+    room: &str,
+) -> anyhow::Result<()> {
+    let closed = serde_json::to_vec(&hermod_proto::federation::DeliveryItem::Closed)?;
+    sqlx::query(
+        "INSERT INTO federation_outbox(domain,room,at,item)
+        SELECT domain,room,unixepoch(),? FROM room_followers WHERE room=?",
+    )
+    .bind(closed)
+    .bind(room)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("DELETE FROM room_followers WHERE room=?")
+        .bind(room)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// One thing waiting to be sent to another server.
 pub struct Waiting {
     pub id: u64,
@@ -154,13 +176,29 @@ impl Db {
         Ok(())
     }
 
-    /// `room` is gone: nothing more of it goes anywhere.
-    pub async fn unfollow_room(&self, room: &str) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM room_followers WHERE room = ?")
+    /// End forwarding on a change to local access.
+    pub(crate) async fn unfollow_room(&self, room: &str) -> anyhow::Result<()> {
+        let mut tx = self.begin_write().await?;
+        sqlx::query("DELETE FROM federation_outbox WHERE room=? AND gap=0")
             .bind(room)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        finish_followers(&mut tx, room).await?;
+        tx.commit().await?;
         Ok(())
+    }
+
+    /// Wake only the previous followers. A new channel at the same
+    /// address can already have followers of its own.
+    pub(crate) async fn closure_destinations(&self, room: &str) -> anyhow::Result<Vec<String>> {
+        let closed = serde_json::to_vec(&hermod_proto::federation::DeliveryItem::Closed)?;
+        Ok(sqlx::query_scalar(
+            "SELECT DISTINCT domain FROM federation_outbox WHERE room=? AND item=?",
+        )
+        .bind(room)
+        .bind(closed)
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     /// `domain` follows `room` no more: what waited for it of the room

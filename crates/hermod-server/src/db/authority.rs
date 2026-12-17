@@ -197,26 +197,9 @@ async fn check_head(
                 .bind(id)
                 .execute(&mut *conn)
                 .await?;
-            let gone = Db::close_in(conn, room)
+            Db::close_in(conn, room)
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("Channel closure failed."))?;
-            // There is no live relay during startup. Queue the normal
-            // follower closure after forget_room drops old deliveries.
-            let closed = serde_json::to_vec(&hermod_proto::federation::DeliveryItem::Closed)?;
-            for retired in gone {
-                sqlx::query(
-                    "INSERT INTO federation_outbox(domain,room,at,item)
-                    SELECT domain,room,unixepoch(),? FROM room_followers WHERE room=?",
-                )
-                .bind(&closed)
-                .bind(&retired)
-                .execute(&mut *conn)
-                .await?;
-                sqlx::query("DELETE FROM room_followers WHERE room=?")
-                    .bind(&retired)
-                    .execute(&mut *conn)
-                    .await?;
-            }
             return Ok(());
         }
         return unknown(conn, id).await;
@@ -310,6 +293,13 @@ impl Db {
 
     async fn index_stored(&self, domain: &str, startup: bool) -> anyhow::Result<()> {
         let mut tx = self.begin_write().await?;
+        if startup {
+            // The connection that authenticated each partial upload
+            // is gone. Discard the parts, including any clear start.
+            sqlx::query("DELETE FROM group_uploads")
+                .execute(&mut *tx)
+                .await?;
+        }
         let pending: Vec<String> = sqlx::query_scalar(
             "SELECT c.room_id FROM channels c JOIN authority_heads h ON h.channel=c.id
             WHERE h.status IN ('pending','unknown') OR h.host!=? ORDER BY c.id",

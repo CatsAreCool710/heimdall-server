@@ -424,6 +424,7 @@ async fn moved_from(conn: &mut sqlx::SqliteConnection, room: &str) -> anyhow::Re
 /// stored history and settings, welcome message and moved record.
 async fn forget_room(conn: &mut sqlx::SqliteConnection, room: &str) -> anyhow::Result<()> {
     generations::end(conn, room).await?;
+    across::finish_followers(conn, room).await?;
     for sql in [
         "DELETE FROM moved_rooms WHERE room = ?",
         "DELETE FROM channel_members WHERE room = ?",
@@ -2962,6 +2963,9 @@ impl Db {
             .fetch_one(&mut *tx)
             .await?;
         generations::end(&mut tx, id).await?;
+        if existed {
+            across::finish_followers(&mut tx, id).await?;
+        }
         tx.commit().await?;
         Ok(existed)
     }

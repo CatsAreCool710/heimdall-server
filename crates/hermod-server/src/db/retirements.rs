@@ -318,8 +318,23 @@ mod tests {
         tx.commit().await?;
 
         let mut first = CopyState::new(End::observed(original, &at.group));
+        db.follow_room(&id, "hermod.test", now()).await?;
+        db.queue_delivery(&["hermod.test".to_owned()], &id, now(), b"old")
+            .await?;
         assert!(db.close_channel(&id).await?.is_some());
+        assert!(db.room_followers(&id).await?.is_empty());
         assert!(create().await?.unwrap().is_some());
+        db.follow_room(&id, "example.net", now()).await?;
+        assert_eq!(db.closure_destinations(&id).await?, ["hermod.test"]);
+        let queued = db.waiting_deliveries("hermod.test", 10).await?;
+        assert_eq!(queued.len(), 1);
+        assert!(matches!(
+            serde_json::from_slice(&queued[0].item)?,
+            hermod_proto::federation::DeliveryItem::Closed
+        ));
+        db.delivered("hermod.test", queued[0].id).await?;
+        assert!(db.closure_destinations(&id).await?.is_empty());
+        assert_eq!(db.room_followers(&id).await?, ["example.net"]);
         let mut later = CopyState::new(End::observed(channel().await?, &at.group));
         let check = later.check(host, &id);
         assert!(

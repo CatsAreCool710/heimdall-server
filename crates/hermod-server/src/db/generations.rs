@@ -128,8 +128,13 @@ impl Db {
             .bind(now)
             .execute(&mut *tx)
             .await?;
+        let cutoff = now.saturating_sub(i64::try_from(hermod_proto::objects::REPLAY_DAYS)? * 86400);
+        sqlx::query("DELETE FROM group_attempts WHERE at<=?")
+            .bind(cutoff)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM group_replay WHERE accepted<=? OR epoch<=(SELECT epoch-? FROM room_generations g WHERE g.room=group_replay.room)")
-            .bind(now.saturating_sub(i64::try_from(hermod_proto::objects::REPLAY_DAYS)?*86400))
+            .bind(cutoff)
             .bind(i64::try_from(hermod_proto::objects::REPLAY_COMMITS)?).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
@@ -162,6 +167,48 @@ mod tests {
     use super::*;
     use crate::db::MIGRATOR;
     use sqlx::sqlite::SqlitePoolOptions;
+
+    #[tokio::test]
+    async fn restart_discards_staging_and_only_expired_attempts_are_swept() -> anyhow::Result<()> {
+        let db = Db::open_in_memory().await?;
+        sqlx::query(
+            "INSERT INTO room_generations(room,generation,revision,phase,epoch)
+            VALUES('den',1,1,'active',0)",
+        )
+        .execute(&db.pool)
+        .await?;
+        sqlx::query("INSERT INTO group_uploads(room,actor,attempt,scope,expires) VALUES('den',X'01',X'02',X'03',9999999999)")
+            .execute(&db.pool).await?;
+        sqlx::query(
+            "INSERT INTO group_parts(room,actor,object,part,manifest,bytes)
+            VALUES('den',X'01','initial_info',0,X'04',X'05')",
+        )
+        .execute(&db.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO group_attempts(room,generation,attempt,actor,digest,result,at)
+            VALUES('den',1,X'01',X'02',X'03',X'04',100),('den',1,X'02',X'02',X'03',X'04',101)",
+        )
+        .execute(&db.pool)
+        .await?;
+        db.reconcile_authority("example.org").await?;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT (SELECT count(*) FROM group_parts)+(SELECT count(*) FROM group_uploads)"
+            )
+            .fetch_one(&db.pool)
+            .await?,
+            0
+        );
+        db.retire_unopened(100 + 30 * 86400).await?;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT at FROM group_attempts")
+                .fetch_all(&db.pool)
+                .await?,
+            [101]
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn verified_open_beats_retirement_even_across_restart_and_a_stale_epoch()

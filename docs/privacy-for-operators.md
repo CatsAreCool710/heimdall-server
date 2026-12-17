@@ -44,7 +44,8 @@ intends, not as a guarantee.
   outstanding removal through restarts and refusals. A member device
   makes the change. The server keeps the accepted change and backing
   for replay for up to 30 days or 64 changes, whichever comes first.
-  Incomplete uploads expire after ten minutes. A retired group leaves
+  Attempt records expire after 30 days. Incomplete uploads expire
+  after ten minutes or on restart. A retired group leaves
   a generation number to prevent reuse of its messages.
 - **History handed to someone who joins**: when a device joins a
   conversation, it sends a key it made for the purpose, and the server
@@ -149,7 +150,13 @@ intends, not as a guarantee.
   without report details. Only the member's own apps can receive or
   acknowledge them. Delivery survives a disconnect. A final notice
   and earlier undelivered changes expire 30 days after the channel
-  ends. Deleting the account removes its local notice queue.
+  ends. Deleting the account removes its local notice queue. The
+  host queues closures for following servers in the same transaction
+  as deletion. After notice expiry a device can still ask for a
+  signed answer about its own copy. This requires keeping a lookup
+  digest, host, creation, origin, generation, scope and, when known,
+  a digest of the retired group id. These values can link requests
+  over time. They include no names of members or joining keys.
 - **The servers a channel takes people from**: the domains its staff
   list in its signed rules, and the domains you list for it with
   `channel allow-server`. Neither names a person.

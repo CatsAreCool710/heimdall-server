@@ -12,6 +12,9 @@ Start with an empty database and a configuration file that `hermod-server config
 
 ### Accounts and logging in
 
+- A channel closure survives a restart before the next delivery to a following server. A delayed delivery cannot unsubscribe a new channel at the same address.
+- A restart clears incomplete uploads. Attempt records expire after 30 days.
+
 - Suspending or disabling a channel Owner freezes the channel. Each
   Owner's restriction and any staff suspension lift independently.
 
