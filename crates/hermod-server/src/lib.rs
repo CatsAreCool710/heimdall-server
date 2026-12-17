@@ -4,8 +4,10 @@
 //! Each device keeps one logged-in connection: [`hub`] has what belongs to
 //! the account, [`rooms`] the conversations on it. The server knows who is
 //! in which room while connected, but cannot open anything kept in a room,
-//! and stores no contact lists or channel memberships. See
-//! `docs/privacy.md`.
+//! and stores the public group state needed to verify changes.
+//! See the operator privacy inventory for the retained metadata.
+
+#![forbid(clippy::disallowed_methods)]
 
 pub mod accounts;
 pub mod actions;

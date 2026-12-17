@@ -8905,7 +8905,7 @@ async fn key_log_proofs_cross_servers_as_they_came() {
     sam.ask(lookup(None)).await;
     let known = checked(sam.event().await, None).expect("it checks out");
     // The start, Kim's keys and her first list.
-    assert_eq!(known.head.size, 3);
+    assert_eq!(known.head.size, 4);
 
     // Kim's list changes. Sam's server still has the answer with the old
     // head, which does for a device that kept that head...
@@ -8919,11 +8919,11 @@ async fn key_log_proofs_cross_servers_as_they_came() {
     let RoomEvent::DirectoryEntry { log: Some(log), .. } = sam.event().await else {
         panic!()
     };
-    assert_eq!(log.head.size, 4, "Kim's second list is logged");
+    assert_eq!(log.head.size, 5, "Kim's second list is logged");
     assert!(log.start.is_none() && !log.consistency.is_empty());
     sam.ask(lookup(Some(known.head.size))).await;
     let newer = checked(sam.event().await, Some(&known)).expect("the log grew");
-    assert_eq!(newer.head.size, 4);
+    assert_eq!(newer.head.size, 5);
 
     // Two heads of Kim's server's log, asked through Sam's server.
     sam.ask(RoomRequest::LogConsistency {

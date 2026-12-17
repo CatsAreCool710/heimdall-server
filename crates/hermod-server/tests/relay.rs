@@ -13646,8 +13646,38 @@ async fn the_key_log_proves_what_the_directory_gives() {
             None,
         )
         .expect("it checks out");
-    // The start, Kim's keys and Kim's list.
-    assert_eq!(known.head.size, 3);
+    // The start, the hub's proposer, Kim's keys and Kim's list.
+    assert_eq!(known.head.size, 4);
+    let now = || {
+        i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap()
+    };
+    let challenge = keylog::Discovery::begin("example.org", Some(&known), None, now()).unwrap();
+    send_room(
+        &mut sam,
+        RoomRequest::Group {
+            action: Box::new(hermod_proto::wire::Request::Proposer {
+                lookup: challenge.request().clone(),
+            }),
+        },
+    )
+    .await;
+    let RoomEvent::Group { answer } = recv_room(&mut sam).await else {
+        panic!("missing proposer answer")
+    };
+    let hermod_proto::wire::Event::Proposer { proof: reply } = *answer else {
+        panic!("wrong proposer answer")
+    };
+    let proposer = challenge
+        .verify(&reply, &server_keys[0].origin("example.org"), now())
+        .unwrap();
+    assert_eq!(proposer.active().unwrap().generation, 1);
+    assert_eq!(proposer.log().head.root, known.head.root);
     // Not for Sam.
     assert!(
         proof
@@ -13678,7 +13708,7 @@ async fn the_key_log_proves_what_the_directory_gives() {
             Some(&known),
         )
         .expect("the log grew");
-    assert_eq!(kept.head.size, 4);
+    assert_eq!(kept.head.size, 5);
 
     // The entries add up to the head, and three are under Kim's tag.
     send_room(
@@ -13703,6 +13733,9 @@ async fn the_key_log_proves_what_the_directory_gives() {
         .filter(|e| e.tag() == Some(proof.tag.as_slice()))
         .count();
     assert_eq!(kims, 3);
+    assert!(
+        matches!(Entry::from_bytes(&entries[1]),Some(Entry::Proposer{ proposer }) if proposer.domain=="example.org" && proposer.generation==1)
+    );
     // The frontier alone, where a first device starts.
     send_room(
         &mut sam,

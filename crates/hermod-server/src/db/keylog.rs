@@ -6,6 +6,54 @@ use sqlx::Row;
 use super::Db;
 
 impl Db {
+    /// Keep the OpenMLS signing key and its public log entry in the
+    /// same transaction. A missing key must never cause silent rotation.
+    pub(crate) async fn open_proposer(
+        &self,
+        domain: &str,
+        size: u64,
+        current: Option<&hermod_proto::keylog::Proposer>,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        use hermod_mls::storage::Storage;
+        use hermod_proposer::Proposer as Signer;
+        use hermod_proto::keylog::{KeyStatus, Proposer};
+        let mut tx = self.begin_write().await?;
+        let previous = current.map(|k| k.key);
+        // The synchronous OpenMLS adapter waits on SQLx. Run its work
+        // off the async executor even when startup uses a single thread.
+        let (mut tx, key) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let store = Storage::new(&mut tx);
+            let signer = match previous {
+                Some(key) => Signer::load(&store, &key)?,
+                None => Signer::generate(&store)?,
+            };
+            let public: [u8; 32] = signer.public().try_into()?;
+            Ok((tx, public))
+        })
+        .await??;
+        if let Some(known) = current {
+            anyhow::ensure!(
+                known.domain == domain && known.key == key && known.status == KeyStatus::Active,
+                "The active proposer does not match this server's log."
+            );
+            tx.commit().await?;
+            return Ok(None);
+        }
+        let proposer = Proposer {
+            domain: domain.into(),
+            generation: 1,
+            key,
+            status: KeyStatus::Active,
+            at: crate::history::now(),
+        };
+        let entry = proposer
+            .entry()
+            .ok_or_else(|| anyhow::anyhow!("Invalid proposer entry"))?;
+        log(&mut tx, size, std::slice::from_ref(&entry)).await?;
+        tx.commit().await?;
+        Ok(Some(entry))
+    }
+
     /// Every entry of the key log, in order.
     pub async fn key_log_entries(&self) -> anyhow::Result<Vec<Vec<u8>>> {
         let rows = sqlx::query("SELECT seq, entry FROM key_log ORDER BY seq")

@@ -17,6 +17,11 @@ use hermod_proto::keylog::{
     Entry, Frontier, LogProof, MAX_ENTRIES_PAGE, Tagger, TreeHead, device_list_hash, identity_hash,
 };
 use hermod_proto::{DeviceCert, IdentityInfo, SignedDeviceList};
+use hermod_proto::{
+    control::Issuance,
+    keylog::{Latest, Lookup, Proposer, ProposerProof},
+    record::Signed,
+};
 use tokio::sync::Mutex;
 
 use crate::Config;
@@ -41,6 +46,7 @@ struct Inner {
     /// Each tag's newest identity entry and newest device list entry.
     identities: HashMap<Vec<u8>, u64>,
     lists: HashMap<Vec<u8>, u64>,
+    proposer: Option<(u64, Proposer)>,
     /// The newest head signed, for this size.
     head: Option<TreeHead>,
 }
@@ -54,6 +60,7 @@ impl Inner {
             Some(Entry::Devices { tag, .. }) => {
                 self.lists.insert(tag, index);
             }
+            Some(Entry::Proposer { proposer }) => self.proposer = Some((index, proposer)),
             _ => {}
         }
     }
@@ -91,9 +98,20 @@ impl KeyLog {
             tagger,
             identities: HashMap::new(),
             lists: HashMap::new(),
+            proposer: None,
             head: None,
         };
         for entry in db.key_log_entries().await? {
+            inner.push(entry);
+        }
+        if let Some(entry) = db
+            .open_proposer(
+                &config.domain,
+                inner.log.size(),
+                inner.proposer.as_ref().map(|(_, p)| p),
+            )
+            .await?
+        {
             inner.push(entry);
         }
         Ok(KeyLog {
@@ -101,6 +119,60 @@ impl KeyLog {
             config: config.clone(),
             inner: Mutex::new(inner),
         })
+    }
+
+    /// Sign a fresh answer and head with the same current server key.
+    /// Never return just an inclusion proof for an old proposer.
+    pub(crate) async fn proposer(&self, query: Lookup) -> anyhow::Result<Option<ProposerProof>> {
+        if query.domain != self.config.domain {
+            return Ok(None);
+        }
+        let inner = self.inner.lock().await;
+        let Some(consistency) = inner.log.consistency(query.from) else {
+            return Ok(None);
+        };
+        let Some((index, proposer)) = &inner.proposer else {
+            return Ok(None);
+        };
+        let now = history::now();
+        let (id, signer) =
+            federation::keys::signing_key(&self.db, &self.config.federation, now).await?;
+        let Some(verification) = federation::keys::published(&self.db, now)
+            .await?
+            .into_iter()
+            .find(|k| k.id == id && k.valid_at(now))
+        else {
+            return Ok(None);
+        };
+        let head = inner.log.head(&query.domain, now, &id, |m| {
+            signer.sign(m).to_bytes().to_vec()
+        });
+        let issuer = Issuance {
+            domain: query.domain.clone(),
+            generation: verification.generation,
+            key: id,
+            at: now,
+        };
+        let start = if query.from == 0 {
+            inner.log.inclusion(0)
+        } else {
+            None
+        };
+        let Some(inclusion) = inner.log.inclusion(*index) else {
+            return Ok(None);
+        };
+        let latest = Latest {
+            issuer,
+            query,
+            head,
+            proposer: proposer.clone(),
+        };
+        Ok(Signed::sign(&latest, &signer).map(|answer| ProposerProof {
+            answer,
+            inclusion,
+            start,
+            consistency,
+        }))
     }
 
     fn address(&self, name: &str) -> String {
@@ -298,5 +370,50 @@ impl KeyLog {
             .map(|&size| inner.log.consistency(size).unwrap_or_default())
             .collect();
         Ok((head, proofs))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hermod_proto::keylog::Discovery;
+
+    #[tokio::test]
+    async fn proposer_proof_survives_restart_but_never_a_fresh_challenge() -> anyhow::Result<()> {
+        let db = Db::open_in_memory().await?;
+        let host = "example.org";
+        let config = Arc::new(Config {
+            domain: host.into(),
+            ..Default::default()
+        });
+        assert!(!config.federation.enabled);
+        let log = KeyLog::open(&db, &config).await?;
+        let now = history::now();
+        let start = Discovery::begin(host, None, None, now).unwrap();
+        let proof = log.proposer(start.request().clone()).await?.unwrap();
+        let keys = federation::keys::published(&db, history::now()).await?;
+        let origin = keys[0].origin(host);
+        let first = start.verify(&proof, &origin, history::now()).unwrap();
+        assert_eq!(first.log().head.size, 2);
+        let public = first.active().unwrap();
+        assert_eq!(public.generation, 1);
+        assert_ne!(public.key.as_slice(), keys[0].key);
+        drop(log);
+        let log = KeyLog::open(&db, &config).await?;
+        let ask =
+            || Discovery::begin(host, Some(first.log()), Some(public), history::now()).unwrap();
+        assert!(ask().verify(&proof, &origin, history::now()).is_err());
+        let next = ask();
+        let proof = log.proposer(next.request().clone()).await?.unwrap();
+        let fresh = next.verify(&proof, &origin, history::now()).unwrap();
+        assert_eq!(fresh.active(), Some(public));
+        assert_eq!(fresh.log().head.root, first.log().head.root);
+        assert!(proof.start.is_none());
+        let mut invalid = ask().request().clone();
+        invalid.from += 1;
+        assert!(log.proposer(invalid).await?.is_none());
+        let other = Discovery::begin("hermod.test", None, None, now).unwrap();
+        assert!(log.proposer(other.request().clone()).await?.is_none());
+        Ok(())
     }
 }

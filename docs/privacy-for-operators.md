@@ -44,6 +44,11 @@ intends, not as a guarantee.
   validity periods and revocations survive deletion of the corresponding
   signing secrets. Devices check these values independently of the
   server actions they verify.
+- **Remove proposer**. The first server start creates a separate
+  OpenMLS signing key. The public log entry identifies the server,
+  generation, public key, status and publication time. There is no
+  channel or member id in it. A device checks a fresh server signature
+  together with inclusion and consistency proofs.
 - **Removal work**. The host retains the signed reason for an
   outstanding removal through restarts and refusals. A member device
   makes the change. The server keeps the accepted change and backing

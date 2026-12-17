@@ -12,6 +12,8 @@ Start with an empty database and a configuration file that `hermod-server config
 
 ### Accounts and logging in
 
+- Publish a separate Remove proposer key in the server key log and prove it against a device's fresh challenge.
+
 - Include each signing key's generation and first valid time in discovery, even when federation is off.
 
 - A channel closure survives a restart before the next delivery to a following server. A delayed delivery cannot unsubscribe a new channel at the same address.

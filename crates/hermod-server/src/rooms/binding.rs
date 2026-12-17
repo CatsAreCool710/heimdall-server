@@ -25,6 +25,15 @@ pub(super) async fn control(
     }
     let host = &state.config.domain;
     match ask {
+        Request::Proposer { lookup } => {
+            Ok(state
+                .key_log
+                .proposer(lookup)
+                .await?
+                .map(|proof| Event::Proposer {
+                    proof: Box::new(proof),
+                }))
+        }
         Request::Challenge { room } => {
             let address = state.rooms.lock().account(conn);
             let Some(account) = state.db.local_principal(&address, host).await? else {

@@ -2211,6 +2211,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "hermod-proposer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hermod-mls",
+ "openmls",
+ "openmls_basic_credential",
+]
+
+[[package]]
 name = "hermod-proto"
 version = "0.1.0"
 dependencies = [
@@ -2259,6 +2269,7 @@ dependencies = [
  "hermod-e2ee",
  "hermod-mls",
  "hermod-opaque",
+ "hermod-proposer",
  "hermod-proto",
  "hex",
  "http",
