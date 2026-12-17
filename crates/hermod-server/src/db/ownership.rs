@@ -164,7 +164,9 @@ async fn apply(
     let mut changed = false;
     match (&request.change, action) {
         (
-            Change::SuccessorOffer { candidate } | Change::HandoverOffer { candidate, .. },
+            Change::SuccessorOffer { candidate }
+            | Change::HandoverOffer { candidate, .. }
+            | Change::PromoteOwner { candidate, .. },
             wire::Change::Owner { .. },
         ) => {
             if live.suspended || !live.admits(conn, room, candidate).await? {
@@ -199,7 +201,9 @@ async fn apply(
             }
         }
         (
-            Change::SuccessorReply { offer, answer } | Change::HandoverReply { offer, answer, .. },
+            Change::SuccessorReply { offer, answer }
+            | Change::HandoverReply { offer, answer, .. }
+            | Change::AcceptPromotion { offer, answer, .. },
             wire::Change::Owner { .. },
         ) if *answer != Reply::Accept => {
             let Some(row) = sqlx::query(
@@ -223,6 +227,7 @@ async fn apply(
                 (&request.change, grant.change),
                 (Change::SuccessorReply { .. }, Change::SuccessorOffer { .. })
                     | (Change::HandoverReply { .. }, Change::HandoverOffer { .. })
+                    | (Change::AcceptPromotion { .. }, Change::PromoteOwner { .. })
             ) || row.try_get::<bool, _>("accepted")? != (*answer == Reply::Withdraw)
             {
                 return Ok(false);
@@ -281,6 +286,11 @@ async fn apply(
                 offer,
                 answer: Reply::Accept,
                 ..
+            }
+            | Change::AcceptPromotion {
+                offer,
+                answer: Reply::Accept,
+                ..
             },
             wire::Change::TransferComplete { transfer },
         ) => {
@@ -319,6 +329,10 @@ async fn apply(
             ) {
                 return Ok(false);
             }
+            // A promotion retains the outgoing holding, so its pending
+            // offer would otherwise survive the successful operation.
+            sqlx::query("DELETE FROM channel_designations WHERE holding=? AND offer=? AND acceptance IS NULL")
+                .bind(holding.as_slice()).bind(offer.0.as_slice()).execute(&mut *conn).await?;
             let mut state = live.state;
             if !state.extend(transfer.next.roster.clone()) {
                 return Ok(false);
@@ -399,6 +413,7 @@ pub(super) async fn lapse(
                 match grant.open(r.try_get("identity")?).map(|v| v.change) {
                     Some(Change::SuccessorOffer { .. }) => ChannelNotice::SuccessorLapsed { offer },
                     Some(Change::HandoverOffer { .. }) => ChannelNotice::HandoverLapsed { offer },
+                    Some(Change::PromoteOwner { .. }) => ChannelNotice::PromotionLapsed { offer },
                     _ => anyhow::bail!("Invalid local offer"),
                 }
             },
@@ -426,7 +441,9 @@ impl Db {
         for row in rows {
             let change: Signed<OwnerChange> = serde_json::from_slice(row.try_get("grant_record")?)?;
             let Some(
-                Change::SuccessorOffer { candidate } | Change::HandoverOffer { candidate, .. },
+                Change::SuccessorOffer { candidate }
+                | Change::HandoverOffer { candidate, .. }
+                | Change::PromoteOwner { candidate, .. },
             ) = change.open(row.try_get("identity")?).map(|g| g.change)
             else {
                 continue;
@@ -755,6 +772,81 @@ mod tests {
             }
             Ok(accepted)
         }
+    }
+
+    #[tokio::test]
+    async fn a_public_promotion_keeps_the_owner_and_requires_fresh_signed_consent()
+    -> anyhow::Result<()> {
+        let pair = Pair::setup().await?;
+        pair.join().await?;
+        let live = pair.live().await?;
+        let next = live
+            .state
+            .admins(None)
+            .unwrap()
+            .next()
+            .unwrap()
+            .roster(vec![admin(&live.assignment.owner), admin(&pair.candidate)]);
+        let roster = pair.owner.sign_roster(&next);
+        let promote = || Change::PromoteOwner {
+            candidate: pair.candidate.clone(),
+            next_roster: roster.clone(),
+        };
+        let request = pair.sign(promote(), true).await?;
+        assert!(!pair.run(&Action::Owner { request }, true).await?);
+        // Same signed authority after a move to public visibility.
+        sqlx::query("UPDATE channels SET name='Club' WHERE room_id=?")
+            .bind(room())
+            .execute(&pair.db.pool)
+            .await?;
+        let offer = pair.sign(promote(), true).await?;
+        assert!(
+            pair.run(
+                &Action::Owner {
+                    request: offer.clone()
+                },
+                true
+            )
+            .await?
+        );
+        assert_eq!(pair.db.offers(pair.sam).await?.len(), 1);
+        for digest in [Digest([0; 32]), offer.digest()] {
+            let reply = pair
+                .sign(
+                    Change::AcceptPromotion {
+                        offer: digest,
+                        answer: Reply::Accept,
+                        carried_rules: None,
+                    },
+                    false,
+                )
+                .await?;
+            let action = Action::TransferComplete {
+                transfer: Box::new(TransferComplete {
+                    consent: Consent {
+                        offer: offer.clone(),
+                        reply,
+                    },
+                    next: Carried {
+                        roster: roster.clone(),
+                        rules: None,
+                    },
+                }),
+            };
+            assert_eq!(pair.run(&action, false).await?, digest == offer.digest());
+            assert!(!pair.run(&action, false).await?);
+        }
+        assert!(pair.db.offers(pair.sam).await?.is_empty());
+        let grown = pair.live().await?;
+        assert_eq!(grown.assignment, live.assignment);
+        assert_eq!(grown.state.admins(None).unwrap().roster, next);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM channel_owners WHERE active")
+                .fetch_one(&pair.db.pool)
+                .await?,
+            2
+        );
+        Ok(())
     }
 
     #[tokio::test]

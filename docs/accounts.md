@@ -944,3 +944,11 @@ moves. Signatures still refer to the room where the member joined.
 A guest cannot take ownership. A departure or identity change
 revokes the place and cancels nominations. A later open alone cannot
 restore either. The server deletes this evidence with the channel.
+
+## Adding another Owner
+
+A public channel's current Owner offers a local member a place as a
+co-owner. The member checks the proposed roster and accepts the
+specific offer. The server checks both signatures and the current
+authority together. No other roles, bans or rules change. Private
+channels have a single Owner and use a handoff instead.

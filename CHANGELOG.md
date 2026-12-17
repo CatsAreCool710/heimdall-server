@@ -12,6 +12,9 @@ Start with an empty database and a configuration file that `hermod-server config
 
 ### Accounts and logging in
 
+- Public channels can add a local co-owner through a signed offer and
+  acceptance without removing anyone else.
+
 - Keep signed local ticket evidence through a move or an expired
   capacity count. A departure or identity change ends that place.
 
