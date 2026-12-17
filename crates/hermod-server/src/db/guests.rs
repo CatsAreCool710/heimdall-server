@@ -59,13 +59,19 @@ impl Db {
             .await?,
             "A public channel takes no private ticket"
         );
+        let origin = if accept.is_guest() {
+            super::groups::expiry::origin(&mut tx, room, ticket).await?
+        } else {
+            None
+        };
         sqlx::query(
             "INSERT INTO channel_members
-                 (room, user_id, last_open, join_accept, join_ticket, guest_until, listener)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 (room, user_id, last_open, join_accept, join_ticket, guest_until, listener,guest_origin)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7,?8)
              ON CONFLICT (room, user_id) DO UPDATE
                 SET last_open = ?3, join_accept = ?4, join_ticket = ?5,
                     guest_until = COALESCE(?6, guest_until),
+                    guest_origin = ?8, kept_by = NULL,
                     listener = MAX(listener, ?7)",
         )
         .bind(room)
@@ -75,10 +81,18 @@ impl Db {
         .bind(serde_json::to_string(ticket)?)
         .bind(guest_until)
         .bind(listener)
+        .bind(origin)
         .execute(&mut *tx)
         .await?;
         super::places::revoke(&mut tx, user_id, Some(room)).await?;
         super::places::recover(&mut tx, room, Some(user_id)).await?;
+        super::groups::expiry::replaced(
+            &mut tx,
+            room,
+            &hermod_proto::account_key(&accept.address),
+            &self.permits,
+        )
+        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -182,12 +196,16 @@ impl Db {
             .collect())
     }
 
-    /// Ends the membership of guest `user_id` of `room`, if its pass is
-    /// over by `now`, and notes that the channel is due a move to a new
-    /// key: the guest still holds the one it has. False if the account
-    /// is no guest whose pass is over.
-    pub async fn end_guest(&self, room: &str, user_id: i64, now: i64) -> anyhow::Result<bool> {
-        let mut tx = self.pool.begin().await?;
+    /// Settle only the pass seen by the sweep. Save the signed sources
+    /// and invalidate sending before releasing a guest's place.
+    pub(crate) async fn end_guest(&self, guest: &Guest, now: i64) -> anyhow::Result<bool> {
+        let mut tx = self.begin_write().await?;
+        if !super::groups::expiry::end(&mut tx, guest, now, &self.permits).await? {
+            tx.commit().await?;
+            return Ok(false);
+        }
+        let room = &guest.room;
+        let user_id = guest.user_id;
         let ended = sqlx::query(
             "DELETE FROM channel_members
               WHERE room = ? AND user_id = ? AND guest_until IS NOT NULL AND guest_until <= ?",
@@ -206,18 +224,38 @@ impl Db {
         Ok(ended)
     }
 
-    /// Makes guest `user_id` of `room` a member whose time does not
-    /// end. False if the account is no guest of it.
-    pub async fn keep_guest(&self, room: &str, user_id: i64) -> anyhow::Result<bool> {
+    /// Keep the pass observed by the caller, with the signed action
+    /// or the verified promotion to staff that releases it.
+    pub(crate) async fn keep_guest(
+        &self,
+        guest: &Guest,
+        action: Option<&SignedChannelAction>,
+    ) -> anyhow::Result<bool> {
+        let mut tx = self.begin_write().await?;
         let done = sqlx::query(
-            "UPDATE channel_members SET guest_until = NULL
-              WHERE room = ? AND user_id = ? AND guest_until IS NOT NULL",
+            "UPDATE channel_members SET guest_until=NULL,kept_by=?,guest_origin=NULL
+              WHERE room=? AND user_id=? AND guest_until=? AND join_accept IS ?",
         )
-        .bind(room)
-        .bind(user_id)
-        .execute(&self.pool)
+        .bind(action.map(serde_json::to_string).transpose()?)
+        .bind(&guest.room)
+        .bind(guest.user_id)
+        .bind(guest.until)
+        .bind(
+            guest
+                .accept
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?,
+        )
+        .execute(&mut *tx)
         .await?;
-        Ok(done.rows_affected() > 0)
+        if done.rows_affected() == 0
+            || !super::groups::expiry::keep(&mut tx, guest, action, &self.permits).await?
+        {
+            return Ok(false);
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Keeps `action`, what one of the staff signed to make member
@@ -441,8 +479,14 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert!(!db.end_guest("r", sam, 999_999).await.unwrap());
-        assert!(!db.end_guest("r", kim, 5_000_000).await.unwrap());
+        let guest = &guests[0];
+        assert!(!db.end_guest(guest, 999_999).await.unwrap());
+        let other = Guest {
+            user_id: kim,
+            address: "kim@example.org".into(),
+            ..guest.clone()
+        };
+        assert!(!db.end_guest(&other, 5_000_000).await.unwrap());
         assert_eq!(
             db.guests(None, Some(1_000_000), "example.org")
                 .await
@@ -450,10 +494,10 @@ mod tests {
                 .len(),
             1
         );
-        assert!(db.end_guest("r", sam, 1_000_000).await.unwrap());
+        assert!(db.end_guest(guest, 1_000_000).await.unwrap());
         assert!(!db.is_member("r", sam).await.unwrap());
         assert!(db.is_member("r", kim).await.unwrap());
-        assert!(!db.end_guest("r", sam, 1_000_000).await.unwrap());
+        assert!(!db.end_guest(guest, 1_000_000).await.unwrap());
     }
 
     #[tokio::test]
@@ -501,16 +545,29 @@ mod tests {
         let db = db().await;
         let sam = db.create_user("Sam", "sam password").await.unwrap().id;
         db.note_member("r", sam).await.unwrap();
-        assert!(!db.keep_guest("r", sam).await.unwrap());
+        let absent = Guest {
+            room: "r".into(),
+            user_id: sam,
+            address: "sam@example.org".into(),
+            until: 1_000_000,
+            accept: None,
+        };
+        assert!(!db.keep_guest(&absent, None).await.unwrap());
         db.set_guest("r", sam, 1_000_000).await.unwrap();
-        assert!(db.keep_guest("r", sam).await.unwrap());
+        let guest = db
+            .guests(None, None, "example.org")
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(db.keep_guest(&guest, None).await.unwrap());
         assert!(
             db.guests(None, None, "example.org")
                 .await
                 .unwrap()
                 .is_empty()
         );
-        assert!(!db.end_guest("r", sam, 5_000_000).await.unwrap());
+        assert!(!db.end_guest(&guest, 5_000_000).await.unwrap());
         assert!(db.is_member("r", sam).await.unwrap());
         // What the staff signed for it is kept with the membership.
         assert_eq!(db.kept_action("r", sam).await.unwrap(), None);

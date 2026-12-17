@@ -4073,14 +4073,14 @@ async fn handle_inner(
                 .await?
                 .into_iter()
                 .find(|g| hermod_proto::same_address(&g.address, &who));
-            let kept = match guest {
-                Some(guest) if db.keep_guest(&room, guest.user_id).await? => Some(guest.user_id),
-                _ => None,
-            };
-            let Some(kept) = kept else {
+            let Some(guest) = guest else {
                 return Ok(send(err("That account is not a guest of this channel.")));
             };
-            db.keep_action(&room, kept, &action).await?;
+            if !db.keep_guest(&guest, Some(&action)).await? {
+                return Ok(send(err("That guest pass has changed. Check it again.")));
+            }
+            state.rooms.lock().stop_paused();
+            nomination::publish(state, &room, history::now(), false).await?;
             let passes = crate::guests::passes(state, &room).await?;
             state.rooms.lock().broadcast_all(&room, &passes);
         }

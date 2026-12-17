@@ -865,9 +865,15 @@ until when.
 - A guest's app signs for the pass as for any invite link, and the
   signature says how long the pass lasts. Your server keeps what the
   guest signed with the membership, and hands it to the channel's
-  members with the list of guests and again when the pass ends. Their
-  apps take the guest out of the channel's encrypted group only on that
-  signature. Your server's word alone takes nobody out of a group.
+  members with the list of guests. Each device also signs a link
+  between the terms and its exact admission. The original invitation
+  stays sealed in the removal, including any label.
+- The host checks the signed invitation, acceptance and exact device
+  admissions. It pauses sending and saves the evidence in the same
+  transaction that ends membership. This works even if the host and
+  all members were offline for more than a day. An acceptance alone
+  stops counting after one day. If evidence is missing or conflicts
+  with a new pass, the old removal waits through server restarts.
 - Your server looks for passes that are over every 2 seconds. It puts
   the guest's connections out, forgets the membership, and tells the
   channel's members. The account opens the channel again only with a

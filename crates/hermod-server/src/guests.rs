@@ -181,12 +181,17 @@ async fn end_guests_at(
             .and_then(|(_, channel)| channel)
             .and_then(|c| c.admins(None))
             .is_some_and(|a| a.roster.level_of(&guest.address).is_some());
-        if staff {
-            state.db.keep_guest(&guest.room, guest.user_id).await?;
+        if staff && state.db.keep_guest(&guest, None).await? {
             ended.entry(guest.room).or_default();
             continue;
         }
-        if !state.db.end_guest(&guest.room, guest.user_id, now).await? {
+        let expired = state.db.end_guest(&guest, now).await?;
+        let observed = state.db.observes(&guest.room).await?;
+        if observed {
+            state.rooms.lock().stop_paused();
+            crate::rooms::nomination::publish(state, &guest.room, now, false).await?;
+        }
+        if !expired {
             continue;
         }
         let watches = state.rooms.lock().put_out_account(
@@ -198,7 +203,7 @@ async fn end_guests_at(
             },
         );
         unwatch.extend(watches.into_iter().map(|w| (guest.room.clone(), w)));
-        if let Some(accept) = guest.accept {
+        if let Some(accept) = guest.accept.filter(|_| !observed) {
             dues.push((
                 guest.room.clone(),
                 Due::GuestEnded {

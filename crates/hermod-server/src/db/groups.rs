@@ -22,6 +22,7 @@ use sqlx::{Row, SqliteConnection};
 mod admissions;
 mod announcement;
 pub(super) mod channels;
+pub(super) mod expiry;
 mod idle;
 mod lists;
 mod live;
@@ -305,7 +306,12 @@ impl Db {
         if !super::rotation::current(&mut tx, key).await? {
             return Ok(None);
         }
-        let Change::Advance { commit, head } = change else {
+        let Change::Advance {
+            commit,
+            head,
+            guest,
+        } = change
+        else {
             return repair::replace(tx, session, m, change, key, now).await;
         };
         let Some(signed) = head.open(&session.binding().membership.cert.key) else {
@@ -598,6 +604,11 @@ impl Db {
         }
         .persist(&mut tx, now)
         .await?;
+        if matches!(a.operation, Operation::Create | Operation::Join)
+            && !expiry::admit(&mut tx, user, &head, &signed, guest).await?
+        {
+            return Ok(refuse(Reason::MissingProof));
+        }
         if let Some(proof) = proof {
             let done = sqlx::query("UPDATE group_admissions SET history_until=?, join_proof=? WHERE room=? AND leaf=? AND admission=?")
                 .bind(now.saturating_add(i64::try_from(hermod_proto::handoff::HANDOFF_SECONDS)?))

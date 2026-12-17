@@ -327,7 +327,12 @@ impl AppState {
         else {
             return Ok(None);
         };
-        let Some(Change::StartOver { request, head }) = m.verified(session, &list, now()) else {
+        let Some(Change::StartOver {
+            request,
+            head,
+            guest,
+        }) = m.verified(session, &list, now())
+        else {
             return Ok(None);
         };
         let Some(start) = request.open(&starter.key) else {
@@ -578,6 +583,9 @@ impl AppState {
         }
         .persist(&mut tx, time)
         .await?;
+        if !expiry::admit(&mut tx, user, &head, &first, guest).await? {
+            return Ok(refuse(Reason::MissingProof));
+        }
         delivery::install(
             &mut tx,
             room,

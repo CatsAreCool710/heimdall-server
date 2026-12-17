@@ -104,7 +104,7 @@ pub(crate) async fn pending(state: &AppState) {
 }
 
 /// Caller holds the room lock. Publication follows the source transaction.
-pub(super) async fn publish(
+pub(crate) async fn publish(
     state: &AppState,
     room: &str,
     now: i64,

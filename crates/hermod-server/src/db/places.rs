@@ -25,6 +25,71 @@ struct Admission {
 struct Evidence {
     accept: JoinAccept,
     ticket: TicketRecord,
+    kept: Option<Kept>,
+}
+
+/// Saved only after checking the roster against the channel head in
+/// the same write. Keep this independent of a later Listener action.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct Kept {
+    pub room: String,
+    pub state: ChannelState,
+    pub action: Option<hermod_proto::due::SignedChannelAction>,
+}
+
+impl Kept {
+    pub(super) fn valid(&self, accept: &JoinAccept) -> bool {
+        let Some(staff) = self.state.admins(None) else {
+            return false;
+        };
+        let roster = staff.roster;
+        match &self.action {
+            Some(signed) => signed.open(&self.room).is_some_and(|action| {
+                action.kind == hermod_proto::due::ActionKind::KeepGuest
+                    && same_address(&action.account, &accept.address)
+                    && action.at.saturating_add(hermod_proto::GUEST_ACCEPT_SKEW) >= accept.at
+                    && roster.admins.iter().any(|a| {
+                        a.key == signed.by && a.level >= hermod_proto::moderation::Level::Admin
+                    })
+            }),
+            None => roster.level_of(&accept.address).is_some(),
+        }
+    }
+}
+
+pub(super) async fn retain_guest(
+    conn: &mut SqliteConnection,
+    user: i64,
+    accept: &JoinAccept,
+    kept: Kept,
+) -> anyhow::Result<()> {
+    let Some(row) = sqlx::query(
+        "SELECT p.channel,p.evidence,p.lifetime FROM account_places p
+        JOIN account_lifetimes a ON p.lifetime=a.incarnation JOIN channels c ON p.channel=c.id
+        WHERE c.room_id=? AND a.account=? AND p.guest_until IS NOT NULL",
+    )
+    .bind(&kept.room)
+    .bind(user)
+    .fetch_optional(&mut *conn)
+    .await?
+    else {
+        return Ok(());
+    };
+    let mut evidence: Evidence = serde_json::from_slice(row.try_get("evidence")?)?;
+    anyhow::ensure!(
+        evidence.accept == *accept && kept.valid(accept),
+        "Stale guest place"
+    );
+    evidence.kept = Some(kept);
+    sqlx::query(
+        "UPDATE account_places SET guest_until=NULL,evidence=? WHERE channel=? AND lifetime=?",
+    )
+    .bind(serde_json::to_vec(&evidence)?)
+    .bind(row.try_get::<i64, _>("channel")?)
+    .bind(row.try_get::<&[u8], _>("lifetime")?)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 impl Evidence {
@@ -33,8 +98,43 @@ impl Evidence {
             && self.accept.holds(&place.room, &who.identity)
             && self.ticket.taken_with(&place.room, &self.accept)
             && self.ticket.holds(&place.room, &place.issuer)
+            && self.kept.as_ref().is_none_or(|k| k.valid(&self.accept))
             && (!self.accept.listener || place.listener)
     }
+}
+
+/// A kept guest may still have the original invitation in the join
+/// note. It no longer authorizes an expiry. A missing capacity row
+/// cannot silently discard a continuing place's restrictions.
+pub(super) async fn guest_terms(
+    conn: &mut SqliteConnection,
+    place: &Leaf,
+    link: Option<&hermod_proto::guest::Link>,
+) -> anyhow::Result<bool> {
+    let Some(row) = sqlx::query(
+        "SELECT p.guest_until,p.evidence FROM account_places p
+        JOIN channels c ON c.id=p.channel WHERE c.room_id=? AND c.name IS NULL
+        AND p.address=? AND p.lifetime=? AND p.identity=?",
+    )
+    .bind(&place.group.room)
+    .bind(&place.account.address)
+    .bind(place.account.incarnation.0.as_slice())
+    .bind(place.account.identity.as_slice())
+    .fetch_optional(conn)
+    .await?
+    else {
+        return Ok(link.is_none());
+    };
+    if row.try_get::<Option<i64>, _>("guest_until")?.is_some() {
+        return Ok(false);
+    }
+    let Some(link) = link else { return Ok(true) };
+    let proof: Evidence = serde_json::from_slice(row.try_get("evidence")?)?;
+    Ok(proof.kept.is_some_and(|k| k.valid(&proof.accept))
+        && hermod_proto::guest::Link::terms(&hermod_proto::JoinNote {
+            ticket: Some(proof.ticket),
+            accept: Some(proof.accept),
+        }) == Some(link.terms))
 }
 
 /// Capture only an existing admission signed by both sides, against
@@ -64,7 +164,7 @@ pub(super) async fn recover(
         return Ok(());
     };
     let rules = state.rules_for(room, None);
-    let members=sqlx::query("SELECT m.join_accept,m.join_ticket,m.listener,m.guest_until,a.incarnation,u.identity,u.name_key
+    let members=sqlx::query("SELECT m.join_accept,m.join_ticket,m.listener,m.guest_until,m.guest_origin,a.incarnation,u.identity,u.name_key
         FROM channel_members m JOIN users u ON m.user_id=u.id JOIN account_lifetimes a ON a.account=u.id
         WHERE m.room=?1 AND (?2 IS NULL OR m.user_id=?2) AND m.join_accept IS NOT NULL AND m.join_ticket IS NOT NULL
         AND u.identity IS NOT NULL AND NOT u.pending AND NOT a.fenced")
@@ -77,11 +177,16 @@ pub(super) async fn recover(
         ) else {
             continue;
         };
+        let origin = m
+            .try_get::<Option<&[u8]>, _>("guest_origin")?
+            .and_then(|bytes| serde_json::from_slice::<super::groups::expiry::Origin>(bytes).ok());
         let Some(issuer) = admins
             .roster
             .admins
             .iter()
             .find(|a| same_address(&a.address, &ticket.by))
+            .map(|a| a.key.as_slice())
+            .or_else(|| origin.as_ref()?.inviter(room, &ticket))
         else {
             continue;
         };
@@ -96,11 +201,15 @@ pub(super) async fn recover(
         let place = Admission {
             room: room.to_owned(),
             creation: Id(row.try_get::<&[u8], _>("creation")?.try_into()?),
-            issuer: issuer.key.clone(),
+            issuer: issuer.to_vec(),
             roster: row.try_get("roster")?,
             listener: m.try_get("listener")?,
         };
-        let proof = Evidence { accept, ticket };
+        let proof = Evidence {
+            accept,
+            ticket,
+            kept: None,
+        };
         if !proof.valid(&place, &who) || rules.as_ref().is_some_and(|p| !p.allows(&who.address)) {
             continue;
         }
@@ -205,7 +314,7 @@ impl Proven {
             let admission: Admission = serde_json::from_slice(&self.admission)?;
             let proof: Evidence = serde_json::from_slice(&self.evidence)?;
             Ok(admission.creation == channel.creation
-                && !proof.accept.is_guest()
+                && (!proof.accept.is_guest() || proof.kept.is_some())
                 && proof.valid(&admission, who))
         } else {
             let leaf: Leaf = serde_json::from_slice(&self.admission)?;
@@ -283,7 +392,7 @@ pub(super) async fn admitted(
     let admission: Admission = serde_json::from_slice(saved)?;
     let proof: Evidence = serde_json::from_slice(row.try_get("evidence")?)?;
     let guest = match row.try_get::<Option<i64>, _>("guest_until")? {
-        None => !proof.accept.is_guest(),
+        None => !proof.accept.is_guest() || proof.kept.is_some(),
         Some(end) => {
             allow_guest
                 && end > crate::history::now()

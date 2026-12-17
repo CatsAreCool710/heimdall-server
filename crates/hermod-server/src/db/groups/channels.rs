@@ -11,7 +11,7 @@ use hermod_proto::{
 pub(super) struct Rules {
     pub(super) head: Authority,
     pub(super) state: ChannelState,
-    roster: SignedRoster,
+    pub(super) roster: SignedRoster,
 }
 
 impl Rules {
@@ -19,7 +19,14 @@ impl Rules {
         conn: &mut SqliteConnection,
         live: &Live,
     ) -> anyhow::Result<Option<Self>> {
-        let room = &live.at.group.room;
+        Self::read(conn, &live.at.group.room, &live.head.channel).await
+    }
+
+    pub(super) async fn read(
+        conn: &mut SqliteConnection,
+        room: &str,
+        channel: &Channel,
+    ) -> anyhow::Result<Option<Self>> {
         let Some(row) = sqlx::query(
             "SELECT c.state,c.name IS NULL AS private,h.host,h.creation,h.origin,
             h.roster,h.policy,h.transition,x.revision FROM channels c
@@ -32,7 +39,6 @@ impl Rules {
         else {
             return Ok(None);
         };
-        let channel = &live.head.channel;
         ensure!(
             row.try_get::<&str, _>("host")? == channel.host
                 && row.try_get::<&[u8], _>("creation")? == channel.creation.0
@@ -75,7 +81,7 @@ impl Rules {
     }
 }
 
-async fn record(
+pub(super) async fn record(
     conn: &mut SqliteConnection,
     place: &Admission,
     digest: Digest,

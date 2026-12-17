@@ -80,6 +80,16 @@ pub(super) async fn causes(
         let evidence: Evidence = serde_json::from_slice(row.try_get("cause")?)?;
         let target: Admission = serde_json::from_slice(row.try_get("source")?)?;
         let valid = match &evidence.source {
+            Cause::GuestEnded { .. } => {
+                let roster = row
+                    .try_get::<Option<&[u8]>, _>("roster")?
+                    .and_then(|v| serde_json::from_slice(v).ok());
+                let Some(roster) = roster else { continue };
+                if !expiry::verified(conn, live, &target, &evidence.source, &roster).await? {
+                    continue;
+                }
+                true
+            }
             Cause::Idle { .. } => {
                 idle::verified(
                     conn,
@@ -127,7 +137,7 @@ pub(super) async fn causes(
                 )
                 .await?
             }
-            _ => evidence.source.covers_departure(&target),
+            Cause::Left { .. } => evidence.source.covers_departure(&target),
         };
         ensure!(
             live.places.contains(&target) && valid,

@@ -1,5 +1,11 @@
 # Privacy for operators
 
+While a guest pass is in effect the host links its signed terms to
+each admitted device. Working evidence stays with that admission
+through an unresolved expiry. It is released on settlement or
+replacement. The removal carries a room-sealed copy for members to
+check during replay. It reveals no new ticket labels.
+
 Hermod is made so that what a server would be most tempted to look at
 is not there to look at. This page is for the person running the server.
 The full design, and the complete list of what a server sees, is in the

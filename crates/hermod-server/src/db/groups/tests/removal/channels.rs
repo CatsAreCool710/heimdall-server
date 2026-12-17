@@ -1,4 +1,5 @@
 use super::*;
+mod guests;
 mod restart;
 use hermod_proto::{
     Reach,
@@ -203,7 +204,21 @@ async fn channel_room(
     rules_at_creation: bool,
     private: bool,
 ) -> anyhow::Result<Started> {
-    let db = Db::open_in_memory().await?;
+    channel_in(
+        Db::open_in_memory().await?,
+        second,
+        rules_at_creation,
+        private,
+    )
+    .await
+}
+
+async fn channel_in(
+    db: Db,
+    second: &str,
+    rules_at_creation: bool,
+    private: bool,
+) -> anyhow::Result<Started> {
     let server = AppState::open(
         Arc::new(Config {
             domain: HOST.into(),

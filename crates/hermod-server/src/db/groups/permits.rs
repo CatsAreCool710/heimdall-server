@@ -129,6 +129,7 @@ pub(in crate::db) async fn blocked(
 pub(super) async fn pending(conn: &mut SqliteConnection, room: &str) -> anyhow::Result<bool> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM removal_causes WHERE room=?1)
+         OR EXISTS(SELECT 1 FROM group_admissions WHERE room=?1 AND guest_wait)
          OR EXISTS(SELECT 1 FROM room_dues WHERE room=?1
             AND json_type(due,'$.history') IS NULL AND due NOT IN ('\"rules\"','\"refresh\"'))",
     )

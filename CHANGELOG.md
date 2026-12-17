@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Preserve the signed guest admission across an outage and check it again before removal. A new pass or missing proof blocks the old removal. Keep a guest as a member in one write.
+
 - Bind restart recovery to the previous group and current membership. Relay sealed evidence and room access grants only to their intended devices.
 
 - Require the private Owner's signature for a new group when every device is due to leave. Cancel pending starts on succession and save one winning receipt with the new group.
