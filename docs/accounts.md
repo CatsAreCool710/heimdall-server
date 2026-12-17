@@ -179,10 +179,9 @@ Moderators keep order:
   deleted for everyone, and those in it are told. A public channel's name
   can be used again afterward, unless it is blocked.
 
-An invite-only channel is also deleted when its last member leaves, so
-it frees its place in its creator's count: nobody is left to let anyone
-in. A public channel stays when everyone leaves, for others to find,
-until its Owner or a Moderator deletes it.
+Leaving gives up a membership place. Even when the last member leaves,
+the channel stays in its creator's count until it is deleted. A sole
+Owner can arrange an accepted handover or delete the channel.
 
 Server staff cannot select someone for removal from a channel. They
 can warn an account or restrict access to public channels as a whole.

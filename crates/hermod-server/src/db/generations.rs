@@ -20,6 +20,7 @@ async fn awaiting(conn: &mut SqliteConnection, room: &str) -> anyhow::Result<Opt
 
 async fn retire(conn: &mut SqliteConnection, start: &Adoption, now: i64) -> anyhow::Result<()> {
     ensure!(start.retire(now), "Room is still eligible for adoption.");
+    super::retirements::remember(conn, &start.room, false).await?;
     let done=sqlx::query("UPDATE room_generations SET phase='retired',revision=revision+1,cutover=NULL,epoch=0
         WHERE room=? AND generation=? AND phase='awaiting' AND opened IS NULL AND epoch=? AND cutover=?")
         .bind(&start.room).bind(i64::try_from(start.generation)?).bind(i64::try_from(start.epoch)?).bind(start.cutover)

@@ -59,6 +59,7 @@ pub(super) async fn recover(
     let Some(admins) = state.admins(None) else {
         return Ok(());
     };
+    let rules = state.rules_for(room, None);
     let members=sqlx::query("SELECT m.join_accept,m.join_ticket,m.listener,m.guest_until,a.incarnation,u.identity,u.name_key
         FROM channel_members m JOIN users u ON m.user_id=u.id JOIN account_lifetimes a ON a.account=u.id
         WHERE m.room=?1 AND (?2 IS NULL OR m.user_id=?2) AND m.join_accept IS NOT NULL AND m.join_ticket IS NOT NULL
@@ -96,7 +97,7 @@ pub(super) async fn recover(
             listener: m.try_get("listener")?,
         };
         let proof = Evidence { accept, ticket };
-        if !proof.valid(&place, &who) {
+        if !proof.valid(&place, &who) || rules.as_ref().is_some_and(|p| !p.allows(&who.address)) {
             continue;
         }
         let mut until = m.try_get::<Option<i64>, _>("guest_until")?;

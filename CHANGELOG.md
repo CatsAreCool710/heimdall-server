@@ -58,7 +58,7 @@ Start with an empty database and a configuration file that `hermod-server config
 
 ### Channels
 
-- An invite-only channel is deleted when its last member leaves it with `leave_channel`, and its place in its creator's count is freed. A public channel stays.
+- Leaving a channel releases a membership place. Only deletion releases the channel's place in its creator's count.
 - A channel is on its own server only (`&General`) or open to other servers (`#General@example.org`), and a channel starts on its own server only. Other servers are told nothing of a channel on one server only: a lookup, the public list and a request to join answer as for a name that no channel has, and an account of another server cannot open it.
 - An app says which kind it creates and looks for (`federated` in `channel_create` and `private_channel_create`, `reach` in `channel_find`). An Owner opens a channel to other servers with `open` in `move_channel` (Channel settings in the desktop app, `channel open` in the terminal apps), which moves it to a new room at `#Name@example.org`, with your server's domain.
 - A channel's address is written `#Name@domain`, as in `#General@example.org`. `channel list`, `channel list --rooms`, reports and the record of what the staff did show public channels that way, and `&Name` for a channel on this server only. An app that asks for a channel on another server as `General@example.net`, without the `#`, is refused with "A channel's address starts with #. If you mean the channel, type #General@example.net."

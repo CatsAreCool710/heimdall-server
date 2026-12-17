@@ -1365,10 +1365,8 @@ mod tests {
         assert_eq!(left, 0, "the account on another server was kept");
     }
 
-    /// The last member of an invite-only channel to leave it deletes it
-    /// ([`Db::private_channel_empty`]). A member on another server whose
-    /// server has not connected them for 30 days is still a member: the
-    /// last one here leaving does not leave the channel empty.
+    /// An old follower connection can expire without cancelling a
+    /// remote member's place. Leaving gives up a place, never a channel.
     #[tokio::test]
     async fn a_member_on_another_server_counts_when_the_last_one_here_leaves() {
         let db = db().await;
@@ -1386,11 +1384,9 @@ mod tests {
             .await
             .unwrap();
         assert!(db.forget_member("den", 7).await.unwrap());
-        assert!(
-            !db.private_channel_empty("den").await.unwrap(),
-            "Den would be deleted with Ana still in it"
-        );
+        assert_eq!(db.member_status("den", ana).await.unwrap(), (1, true));
         assert!(db.forget_member("den", ana).await.unwrap());
-        assert!(db.private_channel_empty("den").await.unwrap());
+        assert_eq!(db.member_status("den", ana).await.unwrap(), (0, false));
+        assert!(db.channel_by_room("den").await.unwrap().is_some());
     }
 }

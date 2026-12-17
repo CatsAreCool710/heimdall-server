@@ -1112,9 +1112,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn leaving_the_channel_or_server_lapses_an_accepted_successor_and_tells_the_owner()
+    async fn leaving_the_channel_or_server_or_a_ban_lapses_an_accepted_successor_and_tells_the_owner()
     -> anyhow::Result<()> {
-        for close in [false, true] {
+        enum Departure {
+            Leave,
+            Close,
+            Ban,
+        }
+        for departure in [Departure::Leave, Departure::Close, Departure::Ban] {
             let pair = Pair::setup().await?;
             pair.join().await?;
             let grant = pair
@@ -1140,7 +1145,28 @@ mod tests {
             };
             assert!(pair.run(&accept, false).await?);
             assert!(pair.db.next_notice(pair.kim, None).await?.is_none());
-            if close {
+            if matches!(departure, Departure::Ban) {
+                sqlx::query("UPDATE channel_members SET last_open=1")
+                    .execute(&pair.db.pool)
+                    .await?;
+                pair.db.sweep().await?;
+                assert!(pair.db.join_of(room(), pair.sam).await?.is_none());
+                let mut state = pair.live().await?.state;
+                state.policy = Some(pair.owner.sign_policy(&hermod_proto::moderation::Policy {
+                    room: room().into(),
+                    version: 1,
+                    roster: 1,
+                    banned: vec![pair.candidate.address.clone()],
+                    ..Default::default()
+                }));
+                pair.db.set_channel_state(HOST, room(), &state).await?;
+                assert_eq!(
+                    sqlx::query_scalar::<_, i64>("SELECT count(*) FROM account_places")
+                        .fetch_one(&pair.db.pool)
+                        .await?,
+                    0
+                );
+            } else if matches!(departure, Departure::Close) {
                 pair.db.begin_settlement(pair.sam, HOST).await?;
                 pair.db.erase_settled(pair.sam).await?;
             } else {

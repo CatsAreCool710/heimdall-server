@@ -13773,11 +13773,10 @@ async fn the_key_log_proves_what_the_directory_gives() {
     assert_eq!(after.head.root, kept.head.root);
 }
 
-/// An invite-only channel whose last member leaves is deleted: nobody's
-/// device is left to let anyone in. A public channel stays, for anyone
-/// to open by its name.
+/// An empty capacity count cannot authorize deletion, even for a
+/// private channel. The place in the creator's quota lasts until close.
 #[tokio::test]
-async fn an_invite_only_channel_goes_with_its_last_member() {
+async fn only_deletion_frees_an_empty_private_channel() {
     let server = start().await;
     let mut kim = connect(&server.url, "Kim").await;
     let (admin, den) = (ChannelAdmin::local(&server.db).await, RoomKey::random());
@@ -13790,18 +13789,15 @@ async fn an_invite_only_channel_goes_with_its_last_member() {
     };
     send_room(&mut kim.ws, leave(&open)).await;
     send_room(&mut kim.ws, leave(&den)).await;
-    for _ in 0..200 {
-        if server
-            .db
-            .channel_by_room(&den.id())
-            .await
-            .unwrap()
-            .is_none()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    // The reply follows both leave requests on the same socket.
+    let (_, private) = channel_limits(&mut kim.ws).await;
+    assert_eq!(private.used, 1);
+    for room in [den.id(), open.id()] {
+        assert_eq!(server.db.member_status(&room, 0).await.unwrap(), (0, false));
+        assert!(server.db.channel_by_room(&room).await.unwrap().is_some());
     }
+    assert!(server.db.close_channel(&den.id()).await.unwrap().is_some());
+    assert!(server.db.close_channel(&den.id()).await.unwrap().is_none());
     assert!(
         server
             .db
@@ -13810,15 +13806,6 @@ async fn an_invite_only_channel_goes_with_its_last_member() {
             .unwrap()
             .is_none()
     );
-    assert!(
-        server
-            .db
-            .channel_by_room(&open.id())
-            .await
-            .unwrap()
-            .is_some()
-    );
-    // Her slot is free again.
     let (_, private) = channel_limits(&mut kim.ws).await;
     assert_eq!(private.used, 0);
 }

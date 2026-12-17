@@ -277,7 +277,23 @@ async fn check_head(
     }
     sqlx::query("UPDATE authority_heads SET host=?,origin=?,roster=?,policy=?,status='verified' WHERE channel=?")
         .bind(domain).bind(origin_hash.as_slice()).bind(authority.roster.0.as_slice())
-        .bind(authority.policy.map(|d|d.0.to_vec())).bind(id).execute(conn).await?;
+        .bind(authority.policy.map(|d|d.0.to_vec())).bind(id).execute(&mut *conn).await?;
+    // A capacity row can expire long before a signed membership. Cancel
+    // nominations in the same transaction as the ban, even in that case.
+    if let Some(policy) = state.rules_for(room, None) {
+        let places = sqlx::query(
+            "SELECT a.account,p.address FROM account_places p
+            JOIN account_lifetimes a ON a.incarnation=p.lifetime WHERE p.channel=?",
+        )
+        .bind(id)
+        .fetch_all(&mut *conn)
+        .await?;
+        for place in places {
+            if !policy.allows(place.try_get("address")?) {
+                super::ownership::lapse(conn, place.try_get("account")?, Some(room)).await?;
+            }
+        }
+    }
     Ok(())
 }
 
