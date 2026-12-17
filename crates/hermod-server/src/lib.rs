@@ -1350,8 +1350,15 @@ async fn handle_inner(
         )));
     }
     match msg {
+        ClientMessage::AccountControl { action } => match *action {
+            hermod_proto::wire::AccountRequest::Acknowledge { notice, revision } => {
+                if let Some(next) = db.next_notice(user_id, Some((notice, revision))).await? {
+                    state.hub.lock().send_first_party(user_id, &next);
+                }
+            }
+            _ => send(error("Ownership reconciliation is pending.")),
+        },
         // Handled by the connection loop, which keeps the room budget.
-        ClientMessage::AccountControl { .. } => send(error("Ownership reconciliation is pending.")),
         ClientMessage::Room { .. } => {}
         ClientMessage::EchoStart => state.hub.lock().echo_start(conn),
         ClientMessage::SetProfile { data } => {
@@ -2437,6 +2444,9 @@ async fn login(
     } else {
         Vec::new()
     };
+    if first_party && let Ok(Some(notice)) = state.db.next_notice(account.id, None).await {
+        welcome.push(notice);
+    }
     // Warnings from the staff that wait for it, likewise.
     let warned = if first_party {
         let (ids, told) = actions::at_login(state, account.id).await;

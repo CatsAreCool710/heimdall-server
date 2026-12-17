@@ -34,6 +34,7 @@ mod keylog;
 mod listings;
 mod messages;
 mod name_controls;
+mod notices;
 mod reports;
 mod security;
 mod staff;
@@ -3361,6 +3362,14 @@ impl Db {
             .await?;
         if crate::clock::may_delete_by_time() {
             self.retire_unopened(crate::history::now()).await?;
+            sqlx::query("DELETE FROM member_notices WHERE expires<=?")
+                .bind(crate::history::now())
+                .execute(&self.pool)
+                .await?;
+            sqlx::query("DELETE FROM channel_designations WHERE acceptance IS NULL AND expires<=?")
+                .bind(crate::history::now())
+                .execute(&self.pool)
+                .await?;
         }
         self.sweep_tickets().await?;
         self.sweep_join_requests().await?;
@@ -3581,6 +3590,7 @@ mod tests {
             (7, "f4432b213954a596"),
             (8, "9f0c18cc4b408ce8"),
             (9, "e96f3a2f96291aa6"),
+            (10, "0da9afe47be6654d"),
         ];
         let found = MIGRATOR
             .iter()

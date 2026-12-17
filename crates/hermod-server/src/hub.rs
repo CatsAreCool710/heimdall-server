@@ -538,6 +538,15 @@ impl Hub {
         on && !told.is_some_and(|(was, _)| was)
     }
 
+    /// Only the person's own apps receive private account controls.
+    pub(crate) fn send_first_party(&mut self, user_id: i64, msg: &ServerMessage) {
+        for conn in self.conns_of_id(user_id) {
+            if self.users.get(&conn).is_some_and(|u| u.first_party) {
+                self.send(conn, msg);
+            }
+        }
+    }
+
     /// Sends to every connection of an account but `except`.
     pub fn send_account(&mut self, user_id: i64, except: Option<ConnId>, msg: &ServerMessage) {
         for conn in self.conns_of_id(user_id) {
@@ -875,6 +884,52 @@ mod tests {
         drop(b_rx);
         assert_eq!(global.queued(), 0);
         assert!(global.queues.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn account_controls_skip_third_party_and_unrelated_staff_sessions() {
+        let global = SendBudget::new(1 << 20);
+        let mut hub = Hub::default();
+        let mut receivers = Vec::new();
+        for (id, first_party) in [(1, true), (1, false), (2, true)] {
+            let (tx, rx) = out_queue(1 << 20, &global);
+            let conn = hub.login(
+                tx,
+                LoginInfo {
+                    id,
+                    name: if id == 1 { "Kim" } else { "Ana" }.into(),
+                    role: Some(ServerRole::Admin),
+                    may_admin: first_party,
+                    device: None,
+                    auth_generation: 0,
+                    first_party,
+                },
+            );
+            hub.welcome(conn, &[]);
+            receivers.push(rx);
+        }
+        // The second login has already told both of Kim's sessions.
+        let peers = ServerMessage::AccountConnections { others: true };
+        for rx in &mut receivers[..2] {
+            assert!(matches!(rx.recv().await,Some(Outbound::Text(t)) if t==peers.to_json()));
+        }
+        let notice = ServerMessage::AccountControl {
+            answer: Box::new(hermod_proto::wire::AccountResult::DeletionResult {
+                decision: hermod_proto::control::settlement::DeletionResult::Canceled {
+                    plan: hermod_proto::binding::Id::fresh(),
+                },
+            }),
+        };
+        hub.send_first_party(1, &notice);
+        let end = ServerMessage::Notice {
+            message: "end".into(),
+        };
+        hub.send_account(1, None, &end);
+        hub.send_account(2, None, &end);
+        assert!(matches!(receivers[0].recv().await,Some(Outbound::Text(t)) if t==notice.to_json()));
+        for mut rx in receivers {
+            assert!(matches!(rx.recv().await,Some(Outbound::Text(t)) if t==end.to_json()));
+        }
     }
 
     #[tokio::test]

@@ -324,6 +324,21 @@ impl Db {
         {
             return denied();
         }
+        use hermod_proto::control::settlement::MemberReason;
+        let reason = match request {
+            AdminRequest::PublicChannelAction { change, .. }
+            | AdminRequest::ReportChannelAction { change, .. } => match change {
+                ChannelAction::Suspend { .. } => MemberReason::Suspension,
+                ChannelAction::Lift { .. } => MemberReason::Resumed,
+                ChannelAction::LockJoins { .. } => MemberReason::JoinLimit,
+                _ => MemberReason::Rules,
+            },
+            _ => MemberReason::Rules,
+        };
+        let before: i64 =
+            sqlx::query_scalar("SELECT COALESCE(MAX(sequence),0) FROM member_notices")
+                .fetch_one(&mut *tx)
+                .await?;
         let mut deleted = false;
         let mut gone = Vec::new();
         let (action, said) = match request {
@@ -456,6 +471,21 @@ impl Db {
         }
         let action_id=sqlx::query("INSERT INTO admin_actions(at,admin,action,about,report,operation,request_digest) VALUES(?,?,?,?,?,?,?)")
             .bind(now()).bind(&actor).bind(action).bind(t.about).bind(&t.case).bind(op).bind(digest).execute(&mut *tx).await?.last_insert_rowid();
+        let effective = if deleted {
+            i64::try_from(revision)?
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("Control revision exhausted"))?
+        } else {
+            super::notices::record(&mut tx, &t.room, Some(reason)).await?;
+            sqlx::query_scalar::<_, i64>("SELECT revision FROM channel_controls WHERE channel=?")
+                .bind(t.channel)
+                .fetch_one(&mut *tx)
+                .await?
+        };
+        let messages = super::notices::ready(&mut tx, before).await?;
+        sqlx::query("INSERT INTO control_audit(action,basis,reason,revision,result) VALUES(?,?,?,?,'applied')")
+            .bind(action_id).bind(if t.case.is_some(){"case"}else{"public"}).bind(if deleted{"ended".to_owned()}else{serde_json::to_string(&reason)?}).bind(effective)
+            .execute(&mut *tx).await?;
         if deleted && let Some(name) = t.public {
             sqlx::query("INSERT INTO public_deletions(action,name,skeleton) VALUES(?,?,?)")
                 .bind(action_id)
@@ -465,6 +495,7 @@ impl Db {
                 .await?;
         }
         tx.commit().await?;
+        super::notices::deliver(state, messages);
         if action == did::CHANNEL_SUSPENDED {
             state.rooms.lock().suspended(&t.room, domain);
         }

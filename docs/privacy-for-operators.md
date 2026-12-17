@@ -144,6 +144,12 @@ intends, not as a guarantee.
   After deleting a public channel an Admin or server Owner can block
   its former name with the deletion receipt. The receipt expires when
   the audit entry expires or the name is taken again.
+- **Account notices** tell an affected member when channel access
+  changes or a channel ends. They carry the effective restrictions
+  without report details. Only the member's own apps can receive or
+  acknowledge them. Delivery survives a disconnect. A final notice
+  and earlier undelivered changes expire 30 days after the channel
+  ends. Deleting the account removes its local notice queue.
 - **The servers a channel takes people from**: the domains its staff
   list in its signed rules, and the domains you list for it with
   `channel allow-server`. Neither names a person.
