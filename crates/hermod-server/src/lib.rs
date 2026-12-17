@@ -1098,6 +1098,7 @@ pub(crate) async fn run_session(
             rooms::Sink::Device(tx.clone()),
             address_key(&name, &state.config.domain),
             user_id,
+            key_device.clone(),
         );
         rooms.send(
             room_conn,

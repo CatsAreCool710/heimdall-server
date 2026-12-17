@@ -1169,6 +1169,7 @@ async fn serve(
                         },
                         account,
                         user_id,
+                        None,
                     );
                     rooms.set_hidden(room_conn, hidden);
                     room_conn

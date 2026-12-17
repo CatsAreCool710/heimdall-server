@@ -12,6 +12,8 @@ Start with an empty database and a configuration file that `hermod-server config
 
 ### Accounts and logging in
 
+- Bind local room changes to the registered login device and recheck the current account identity before a write.
+
 - Close an old channel at first startup when a pending account deletion cannot be matched to an account lifetime. Notify members and retain the retirement answer for offline copies.
 
 - Keep each occupied leaf of an adopted group, including older leaves with the same certified device and different membership keys.

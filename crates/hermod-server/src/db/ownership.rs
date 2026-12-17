@@ -595,7 +595,13 @@ pub(super) async fn directory(
     session: &Session,
 ) -> anyhow::Result<Option<SignedDeviceList>> {
     let b = session.binding();
-    if b.challenge.expires <= crate::history::now() {
+    let ch = &b.challenge;
+    if ch.expires <= crate::history::now()
+        || principal(conn, &ch.account.address, &ch.home)
+            .await?
+            .as_ref()
+            != Some(&ch.account)
+    {
         return Ok(None);
     }
     let Some(json)=sqlx::query_scalar::<_,String>("SELECT u.device_list FROM users u

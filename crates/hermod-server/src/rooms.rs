@@ -118,6 +118,8 @@ fn kept_item(event: &RoomEvent) -> Option<(i64, DeliveryItem)> {
 mod binding;
 
 struct RoomConn {
+    /// The local login's registered device, never taken from a room request.
+    key_device: Option<String>,
     binding: binding::Binding,
     tx: Sink,
     /// Whose it is: the account's address.
@@ -418,11 +420,18 @@ impl Rooms {
         }
     }
 
-    pub fn connect(&mut self, tx: Sink, account: String, user_id: i64) -> RoomConnId {
+    pub fn connect(
+        &mut self,
+        tx: Sink,
+        account: String,
+        user_id: i64,
+        key_device: Option<String>,
+    ) -> RoomConnId {
         self.next_conn += 1;
         self.conns.insert(
             self.next_conn,
             RoomConn {
+                key_device,
                 binding: binding::Binding::default(),
                 tx,
                 account,
@@ -757,6 +766,7 @@ impl Rooms {
         if let Some(c) = self.conns.get_mut(&conn) {
             c.rooms.remove(room);
             c.keys.remove(room);
+            c.binding.forget(room);
             c.joining.remove(room);
         }
         self.drop_sub(conn, room, hidden);
@@ -783,6 +793,7 @@ impl Rooms {
             if let Some(c) = self.conns.get_mut(&conn) {
                 c.rooms.remove(room);
                 c.keys.remove(room);
+                c.binding.forget(room);
                 if c.talk.as_ref().is_some_and(|(r, _, _)| r == room) {
                     c.talk = None;
                 }
@@ -812,6 +823,7 @@ impl Rooms {
             if let Some(c) = self.conns.get_mut(&conn) {
                 c.rooms.remove(room);
                 c.keys.remove(room);
+                c.binding.forget(room);
                 if c.talk.as_ref().is_some_and(|(r, _, _)| r == room) {
                     c.talk = None;
                 }

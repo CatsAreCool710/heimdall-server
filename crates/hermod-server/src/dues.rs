@@ -407,7 +407,7 @@ mod tests {
     fn connect(state: &AppState, account: &str, room: &str) -> (RoomConnId, OutRx) {
         let (tx, rx) = out_queue(1 << 20, &SendBudget::new(1 << 24));
         let mut rooms = state.rooms.lock();
-        let conn = rooms.connect(Sink::Device(tx), account.into(), 1);
+        let conn = rooms.connect(Sink::Device(tx), account.into(), 1, None);
         rooms.open(conn, room, vec![1], None, 10).unwrap();
         (conn, rx)
     }

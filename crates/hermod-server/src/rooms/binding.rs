@@ -14,6 +14,22 @@ pub(super) struct Binding {
     current: Option<Arc<Session>>,
 }
 
+impl Binding {
+    pub(super) fn forget(&mut self, room: &str) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.challenge().room == room)
+            || self
+                .current
+                .as_ref()
+                .is_some_and(|s| s.binding().challenge.room == room)
+        {
+            *self = Self::default();
+        }
+    }
+}
+
 pub(super) async fn control(
     state: &AppState,
     conn: RoomConnId,
@@ -35,7 +51,17 @@ pub(super) async fn control(
                 }))
         }
         Request::Challenge { room } => {
-            let address = state.rooms.lock().account(conn);
+            let address = {
+                let rooms = state.rooms.lock();
+                let Some(c) = rooms
+                    .conns
+                    .get(&conn)
+                    .filter(|c| c.user_id == user && c.key_device.is_some())
+                else {
+                    return Ok(None);
+                };
+                c.account.clone()
+            };
             let Some(account) = state.db.local_principal(&address, host).await? else {
                 return Ok(None);
             };
@@ -61,13 +87,12 @@ pub(super) async fn control(
             Ok(Some(Event::Challenge { challenge }))
         }
         Request::Bind { proof } => {
-            let Some(pending) = state
-                .rooms
-                .lock()
-                .conns
-                .get_mut(&conn)
-                .and_then(|c| c.binding.pending.take())
-            else {
+            let Some(pending) = state.rooms.lock().conns.get_mut(&conn).and_then(|c| {
+                let pending = c.binding.pending.take()?;
+                (c.user_id == user
+                    && c.key_device.as_ref() == Some(&proof.binding.membership.cert.device))
+                .then_some(pending)
+            }) else {
                 return Ok(None);
             };
             let Some(list) = state.db.device_list(user).await? else {
@@ -142,5 +167,96 @@ pub(super) async fn control(
             state.db.owner_submit(user, &session, &mutation).await
         }
         _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Config,
+        db::Db,
+        hub::{SendBudget, out_queue},
+        rooms::Sink,
+    };
+    use hermod_e2ee::{AccountSecret, Device, RoomKey};
+    use hermod_proto::keys::DeviceEntry;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listed_sibling_cannot_answer_for_the_login_and_leaving_ends_the_binding()
+    -> anyhow::Result<()> {
+        let host = "example.org";
+        let address = "kim@example.org";
+        let state = AppState::open(
+            Arc::new(Config {
+                domain: host.into(),
+                ..Default::default()
+            }),
+            Db::open_in_memory().await?,
+            false,
+        )
+        .await?;
+        let db = &state.db;
+        let user = db.create_user("Kim", "a password").await?.id;
+        let secret = AccountSecret::generate();
+        db.set_identity(user, &secret.identity_info()).await?;
+        let account = db.local_principal(address, host).await?.unwrap();
+        let mut phone = Device::open(None).await?;
+        let mut other = Device::open(None).await?;
+        for d in [&mut phone, &mut other] {
+            d.bind(address).await?;
+            d.set_secret(secret.clone()).await?;
+            assert!(db.register_device(d.id(), user, None, false).await?);
+        }
+        let list = secret.sign_device_list(
+            address,
+            1,
+            [&phone, &other]
+                .into_iter()
+                .map(|d| DeviceEntry {
+                    device: d.id().into(),
+                    key: d.device_key(),
+                })
+                .collect(),
+        );
+        assert!(db.set_device_list(user, 1, &list, 0, &[]).await?);
+        let group = phone.fresh_group(&RoomKey::random(), 1)?;
+        let room = &group.room;
+        let (tx, _rx) = out_queue(1 << 20, &SendBudget::new(1 << 24));
+        let conn = state.rooms.lock().connect(
+            Sink::Device(tx),
+            address.into(),
+            user,
+            Some(phone.id().into()),
+        );
+        state
+            .rooms
+            .lock()
+            .open(conn, room, vec![], None, 10)
+            .unwrap();
+        let ask = |action| control(&state, conn, user, action);
+        for d in [&other, &phone] {
+            let Some(Event::Challenge { challenge }) =
+                ask(Request::Challenge { room: room.clone() }).await?
+            else {
+                panic!("missing challenge")
+            };
+            let proof = d
+                .enroll(&account, &group)?
+                .proof(d, host, &challenge, &list)?;
+            let binding = Request::Bind {
+                proof: Box::new(proof),
+            };
+            assert_eq!(
+                matches!(ask(binding.clone()).await?, Some(Event::Bound { .. })),
+                d.id() == phone.id()
+            );
+            assert!(ask(binding).await?.is_none());
+        }
+        let mut rooms = state.rooms.lock();
+        assert!(rooms.conns[&conn].binding.current.is_some());
+        rooms.leave(conn, room);
+        assert!(rooms.conns[&conn].binding.current.is_none());
+        Ok(())
     }
 }

@@ -966,3 +966,11 @@ including a co-owner's suspension and the channel's own suspension.
 A staff exception for one channel applies only to the selected event.
 A later suspension can freeze that channel again. A timed suspension
 ends automatically when the server checks the deadline.
+
+## Device authorization
+
+For a local group change the device proves possession of both the
+key registered at login and its membership key for that room. Another
+phone on the same account cannot answer in its place. Closing or
+leaving the room discards that authorization. A new device list or
+identity requires a fresh check before another change.
