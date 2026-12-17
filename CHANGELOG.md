@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Require a signed first roster and a current server Admin or Owner to reserve a public channel name. A configuration change cannot move a channel to another domain.
+
 - Exercise signed contact confirmation and actual group changes in relay tests for messages, receipts, history, push and closure.
 
 - Prune old commits and their results as soon as a new change exceeds the replay window. Refuse expired receipts before the next cleanup.

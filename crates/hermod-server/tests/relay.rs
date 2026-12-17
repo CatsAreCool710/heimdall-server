@@ -1593,7 +1593,7 @@ async fn owners_run_the_server_and_choose_its_admins() {
         RoomRequest::ChannelCreate {
             federated: false,
             name: "Hiking".into(),
-            roster: Some(admin.first(&room)),
+            roster: admin.first(&room),
             rules: Some(admin.sign_policy(&Policy {
                 room: room.clone(),
                 version: 1,
@@ -1673,7 +1673,7 @@ async fn a_channel_starts_with_first_rules_only_its_admin_signed() {
             RoomRequest::ChannelCreate {
                 federated: false,
                 name: "Hiking".into(),
-                roster: Some(admin.first(&room)),
+                roster: admin.first(&room),
                 rules: Some(policy),
             },
         )
@@ -1687,7 +1687,7 @@ async fn a_channel_starts_with_first_rules_only_its_admin_signed() {
         RoomRequest::ChannelCreate {
             federated: false,
             name: "Hiking".into(),
-            roster: Some(admin.first(&room)),
+            roster: admin.first(&room),
             rules: Some(admin.sign_policy(&rules(false))),
         },
     )
@@ -2265,7 +2265,9 @@ async fn names_are_the_same_however_they_are_written() {
         RoomRequest::ChannelCreate {
             federated: false,
             name: "Caf\u{e9}  Lounge".into(),
-            roster: None,
+            roster: ChannelAdmin::local(&server.db)
+                .await
+                .first(&channel_room("Caf\u{e9}  Lounge")),
             rules: None,
         },
     )
@@ -2305,7 +2307,9 @@ async fn names_are_the_same_however_they_are_written() {
             RoomRequest::ChannelCreate {
                 federated: false,
                 name: spelling.into(),
-                roster: None,
+                roster: ChannelAdmin::local(&server.db)
+                    .await
+                    .first(&channel_room(&name)),
                 rules: None,
             },
         )
@@ -3549,7 +3553,7 @@ async fn a_quality_cap_refuses_a_higher_quality_at_any_packet_length() {
         RoomRequest::ChannelCreate {
             federated: false,
             name: "Hiking".into(),
-            roster: Some(admin.first(&channel_room("Hiking"))),
+            roster: admin.first(&channel_room("Hiking")),
             rules: None,
         },
     )
@@ -4059,7 +4063,9 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
         RoomRequest::ChannelCreate {
             federated: false,
             name: "Hiking".into(),
-            roster: None,
+            roster: ChannelAdmin::local(&server.db)
+                .await
+                .first(&channel_room("Hiking")),
             rules: None,
         },
     )
@@ -4080,7 +4086,9 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
         RoomRequest::ChannelCreate {
             federated: false,
             name: "hiking".into(),
-            roster: None,
+            roster: ChannelAdmin::local(&server.db)
+                .await
+                .first(&channel_room("hiking")),
             rules: None,
         },
     )
@@ -4194,7 +4202,7 @@ async fn a_reserved_channel_name_is_refused_with_a_clear_message() {
             RoomRequest::ChannelCreate {
                 federated: false,
                 name: name.into(),
-                roster: Some(admin.first(&channel_room(name))),
+                roster: admin.first(&channel_room(name)),
                 rules: None,
             },
         )
@@ -4224,7 +4232,7 @@ async fn only_the_channel_admins_moderate() {
         RoomRequest::ChannelCreate {
             federated: false,
             name: "Hiking".into(),
-            roster: Some(admin.first(&channel_room("Hiking"))),
+            roster: admin.first(&channel_room("Hiking")),
             rules: None,
         },
     )
@@ -4356,7 +4364,7 @@ async fn channels_keep_banned_accounts_out() {
         RoomRequest::ChannelCreate {
             federated: false,
             name: "Hiking".into(),
-            roster: Some(admin.first(&channel_room("Hiking"))),
+            roster: admin.first(&channel_room("Hiking")),
             rules: None,
         },
     )
@@ -5035,7 +5043,7 @@ async fn nudges_reach_contacts_and_channels_only_from_admins() {
         RoomRequest::ChannelCreate {
             federated: false,
             name: "Hiking".into(),
-            roster: Some(admin.first(&channel_room("Hiking"))),
+            roster: admin.first(&channel_room("Hiking")),
             rules: None,
         },
     )
@@ -5120,7 +5128,7 @@ async fn read_receipts_reach_the_contact_now_or_later_and_never_a_channel() {
         RoomRequest::ChannelCreate {
             federated: false,
             name: "Hiking".into(),
-            roster: Some(admin.first(&channel_room("Hiking"))),
+            roster: admin.first(&channel_room("Hiking")),
             rules: None,
         },
     )
@@ -5746,7 +5754,7 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
         RoomRequest::ChannelCreate {
             federated: false,
             name: "Hiking".into(),
-            roster: Some(named.first(&channel_room("Hiking"))),
+            roster: named.first(&channel_room("Hiking")),
             rules: None,
         },
     )
@@ -5824,7 +5832,7 @@ async fn public_creation_leaves_an_open_private_channel_and_its_history_alone() 
         RoomRequest::ChannelCreate {
             federated: false,
             name: "Lobby".into(),
-            roster: Some(admin.first(&channel_room("Lobby"))),
+            roster: admin.first(&channel_room("Lobby")),
             rules: None,
         },
     )
@@ -6378,7 +6386,7 @@ async fn even_an_owner_cannot_change_channel_kind() {
     let create = |name: &str, admin: &ChannelAdmin| RoomRequest::ChannelCreate {
         federated: false,
         name: name.into(),
-        roster: Some(admin.first(&channel_room(name))),
+        roster: admin.first(&channel_room(name)),
         rules: None,
     };
     send_room(&mut kim.ws, create("Hiking", &admin)).await;
@@ -7192,14 +7200,16 @@ fn staff(
     }
 }
 
-/// Makes public channel `name` as `person`, with no staff, and opens it.
-async fn plain_channel(person: &mut Person, name: &str) -> RoomKey {
+/// Makes a public channel for an independent Owner and opens it.
+async fn plain_channel(db: &Db, person: &mut Person, name: &str) -> RoomKey {
     send_room(
         &mut person.ws,
         RoomRequest::ChannelCreate {
             federated: false,
             name: name.into(),
-            roster: None,
+            roster: ChannelAdmin::local(db)
+                .await
+                .first(&channel_room(name.trim().trim_start_matches('&'))),
             rules: None,
         },
     )
@@ -7301,7 +7311,7 @@ async fn each_server_role_may_do_what_it_needs_and_no_more() {
     admin_state(&mut kim.ws).await;
 
     // A moderator lists and closes channels, and deals with reports...
-    let club = plain_channel(&mut kim, "Club").await;
+    let club = plain_channel(&server.db, &mut kim, "Club").await;
     let listed = server_channels(&mut sam).await;
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].name, "Club");
@@ -7445,9 +7455,9 @@ async fn nobody_on_a_channels_staff_acts_on_someone_above_them() {
         RoomRequest::ChannelCreate {
             federated: false,
             name: "Levels".into(),
-            roster: Some(kim_key.0.sign_roster(
+            roster: kim_key.0.sign_roster(
                 &hermod_proto::moderation::NextRoster::first(&room).roster(team.clone()),
-            )),
+            ),
             rules: None,
         },
     )
@@ -7576,7 +7586,7 @@ async fn moderators_cannot_act_on_a_private_room_or_a_stale_public_reference() {
         .await
         .unwrap()
         .unwrap();
-    let club = plain_channel(&mut kim, "Club").await;
+    let club = plain_channel(&server.db, &mut kim, "Club").await;
     let listed = server_channels(&mut sam).await;
     assert_eq!(listed.len(), 1);
     let json = serde_json::to_string(&listed).unwrap();
@@ -7593,7 +7603,7 @@ async fn moderators_cannot_act_on_a_private_room_or_a_stale_public_reference() {
     let once = delete(true);
     admin_done(&mut sam, once.clone()).await;
     wait_room(&mut kim.ws, |e| matches!(e, RoomEvent::Closed { .. })).await;
-    plain_channel(&mut kim, "Club").await;
+    plain_channel(&server.db, &mut kim, "Club").await;
     assert_eq!(
         admin_said(&mut sam, once).await,
         "Channel action already applied."
@@ -7631,7 +7641,7 @@ async fn delisting_and_locking_joins_are_independent_and_revision_bound() {
     let mut ana = login(&server.url, "Ana").await;
     admin_state(&mut ana).await;
     let mut sam = connect(&server.url, "Sam").await;
-    let club = plain_channel(&mut sam, "Club").await;
+    let club = plain_channel(&server.db, &mut sam, "Club").await;
     let mut kim = connect(&server.url, "Kim").await;
     assert_eq!(public_list(&mut kim).await, [public("Club")]);
     let original = server_channels(&mut ana).await.remove(0);
@@ -7693,7 +7703,7 @@ async fn blocked_names_cannot_be_made_until_unblocked() {
         "unavailable",
     )
     .await;
-    let spam = plain_channel(&mut sam, "Spam").await;
+    let spam = plain_channel(&server.db, &mut sam, "Spam").await;
     let channels = server_channels(&mut ana).await;
     let action = public_action(
         &channels[0],
@@ -7735,7 +7745,9 @@ async fn blocked_names_cannot_be_made_until_unblocked() {
         RoomRequest::ChannelCreate {
             federated: false,
             name: "SPAM".into(),
-            roster: None,
+            roster: ChannelAdmin::local(&server.db)
+                .await
+                .first(&channel_room("SPAM")),
             rules: None,
         },
     )
@@ -7749,7 +7761,7 @@ async fn blocked_names_cannot_be_made_until_unblocked() {
         },
     )
     .await;
-    plain_channel(&mut sam, "SPAM").await;
+    plain_channel(&server.db, &mut sam, "SPAM").await;
 }
 
 #[tokio::test]
@@ -7771,7 +7783,7 @@ async fn a_full_channel_takes_no_new_members_not_even_staff() {
     .await;
     // Kim leaves each channel she makes, so that what others do in it
     // is not told her connection. She stays one of its members.
-    let club = plain_channel(&mut kim, "Club").await;
+    let club = plain_channel(&server.db, &mut kim, "Club").await;
     send_room(&mut kim.ws, RoomRequest::Leave { room: club.id() }).await;
     let mut sam = connect(&server.url, "Sam").await;
     sam.open(&club).await;
@@ -7859,7 +7871,7 @@ async fn a_full_channel_takes_no_new_members_not_even_staff() {
             }
         );
     }
-    let lobby = plain_channel(&mut kim, "Lobby").await;
+    let lobby = plain_channel(&server.db, &mut kim, "Lobby").await;
     send_room(&mut kim.ws, RoomRequest::Leave { room: lobby.id() }).await;
     sam.open(&lobby).await;
     full(&mut ana, &lobby, 2).await;
@@ -7957,10 +7969,11 @@ async fn owners_say_who_makes_channels_and_how_many() {
         }),
     )
     .await;
+    let signer = ChannelAdmin::local(&server.db).await;
     let create = |name: &str| RoomRequest::ChannelCreate {
         federated: false,
         name: name.into(),
-        roster: None,
+        roster: signer.first(&channel_room(name.trim().trim_start_matches('&'))),
         rules: None,
     };
     let mut sam = connect(&server.url, "Sam").await;
@@ -7971,8 +7984,8 @@ async fn owners_say_who_makes_channels_and_how_many() {
     )
     .await;
     // Staff are not limited.
-    plain_channel(&mut kim, "Three").await;
-    plain_channel(&mut kim, "Four").await;
+    plain_channel(&server.db, &mut kim, "Three").await;
+    plain_channel(&server.db, &mut kim, "Four").await;
     // Invite-only channels are for staff alone here.
     let admin = ChannelAdmin::local(&server.db).await;
     let key = RoomKey::random();
@@ -8002,7 +8015,7 @@ async fn owners_say_who_makes_channels_and_how_many() {
         }),
     )
     .await;
-    plain_channel(&mut kim, "Five").await;
+    plain_channel(&server.db, &mut kim, "Five").await;
 }
 
 /// Log lines written while this test runs, on its thread: the server's
@@ -8181,7 +8194,7 @@ async fn reports_reach_moderators_and_stay_out_of_logs() {
     let mut sam = login(&server.url, "Sam").await;
     admin_state(&mut sam).await;
     let mut kim = connect(&server.url, "Kim").await;
-    let club = plain_channel(&mut kim, "Club").await;
+    let club = plain_channel(&server.db, &mut kim, "Club").await;
     let words = |text: &str| hermod_proto::ReportedItem {
         seq: None,
         from: "ana@example.org".into(),
@@ -8722,7 +8735,7 @@ async fn an_account_kept_out_of_public_channels_opens_and_creates_none() {
     let mut kim = login(&server.url, "Kim").await;
     admin_state(&mut kim).await;
     let mut ana = connect(&server.url, "Ana").await;
-    let club = plain_channel(&mut ana, "Club").await;
+    let club = plain_channel(&server.db, &mut ana, "Club").await;
     let mut sam = connect(&server.url, "Sam").await;
     sam.open(&club).await;
     // A conversation between two people, which is not a channel.
@@ -8762,7 +8775,9 @@ async fn an_account_kept_out_of_public_channels_opens_and_creates_none() {
         RoomRequest::ChannelCreate {
             federated: false,
             name: "Mine".into(),
-            roster: None,
+            roster: ChannelAdmin::local(&server.db)
+                .await
+                .first(&channel_room("Mine")),
             rules: None,
         },
     )
@@ -8872,7 +8887,7 @@ async fn a_suspended_channel_opens_for_nobody_until_it_is_lifted() {
     server.db.set_moderator("Kim", true).await.unwrap();
     let mut kim = connect(&server.url, "Kim").await;
     let mut ana = connect(&server.url, "Ana").await;
-    let club = plain_channel(&mut ana, "Club").await;
+    let club = plain_channel(&server.db, &mut ana, "Club").await;
     let mut sam = connect(&server.url, "Sam").await;
     sam.open(&club).await;
     // A conversation between two people, which is not a channel.
@@ -8941,7 +8956,9 @@ async fn a_suspended_channel_opens_for_nobody_until_it_is_lifted() {
         RoomRequest::ChannelCreate {
             federated: false,
             name: "Club".into(),
-            roster: None,
+            roster: ChannelAdmin::local(&server.db)
+                .await
+                .first(&channel_room("Club")),
             rules: None,
         },
     )
@@ -9169,9 +9186,9 @@ async fn a_channels_staff_act_only_on_those_below_them() {
         RoomRequest::ChannelCreate {
             federated: false,
             name: "Ranks".into(),
-            roster: Some(kim_key.0.sign_roster(
+            roster: kim_key.0.sign_roster(
                 &hermod_proto::moderation::NextRoster::first(&room).roster(team.clone()),
-            )),
+            ),
             rules: None,
         },
     )
@@ -9340,10 +9357,11 @@ async fn channels_and_people_are_told_apart_by_how_they_are_written() {
     server.db.set_admin("Kim", true).await.unwrap();
     let (mut kim, _) = login_as(&server.url, "Kim", "kim-device-1").await;
     let _sam = login(&server.url, "Sam").await;
+    let signer = ChannelAdmin::local(&server.db).await;
     let create = |name: &str| RoomRequest::ChannelCreate {
         federated: false,
         name: name.into(),
-        roster: None,
+        roster: signer.first(&channel_room(name.trim().trim_start_matches('&'))),
         rules: None,
     };
     // Its name alone, or with & in front for a channel on this server
@@ -9546,10 +9564,11 @@ async fn only_admins_and_owners_create_public_channels_even_with_open_listings()
         ..Config::default()
     })
     .await;
+    let signer = ChannelAdmin::local(&server.db).await;
     let create = |name: &str| RoomRequest::ChannelCreate {
         federated: false,
         name: name.into(),
-        roster: None,
+        roster: signer.first(&channel_room(name.trim().trim_start_matches('&'))),
         rules: None,
     };
     let mut sam = connect(&server.url, "Sam").await;
@@ -9645,7 +9664,9 @@ async fn admins_and_owners_alone_make_channels_where_the_server_says_so() {
         RoomRequest::ChannelCreate {
             federated: false,
             name: "Lobby".into(),
-            roster: None,
+            roster: ChannelAdmin::local(&server.db)
+                .await
+                .first(&channel_room("Lobby")),
             rules: None,
         },
     )
@@ -9702,9 +9723,9 @@ async fn admins_and_owners_alone_make_channels_where_the_server_says_so() {
 
     // An admin and an owner may do both.
     let mut ana = connect(&server.url, "Ana").await;
-    plain_channel(&mut ana, "Lobby").await;
+    plain_channel(&server.db, &mut ana, "Lobby").await;
     assert!(channel_limits(&mut ana.ws).await.0.allowed);
-    plain_channel(&mut kim, "Yard").await;
+    plain_channel(&server.db, &mut kim, "Yard").await;
     let anas = RoomKey::random();
     let (ana_secret, create) = own("ana@example.org", &anas, owner_key(&mut ana).await);
     send_room(&mut ana.ws, create).await;
@@ -9812,7 +9833,7 @@ async fn invite_only_channels_come_from_each_accounts_pool() {
     assert_eq!((private.allowed, private.used, private.most), (true, 2, 2));
     // Public channels are counted apart, and have no limit here.
     assert_eq!((public.used, public.most), (0, 0));
-    plain_channel(&mut kim, "Open").await;
+    plain_channel(&server.db, &mut kim, "Open").await;
     assert_eq!(channel_limits(&mut kim.ws).await.0.used, 1);
     assert_eq!(make(&server.db, &mut sam).await.unwrap_err(), full);
     // What others made does not count in his pool, and the staff have
@@ -11025,13 +11046,15 @@ fn public(name: &str) -> hermod_proto::ListedChannel {
     }
 }
 
-async fn make_public(person: &mut Person, name: &str) {
+async fn make_public(db: &Db, person: &mut Person, name: &str) {
     send_room(
         &mut person.ws,
         RoomRequest::ChannelCreate {
             federated: false,
             name: name.into(),
-            roster: None,
+            roster: ChannelAdmin::local(db)
+                .await
+                .first(&channel_room(name.trim().trim_start_matches('&'))),
             rules: None,
         },
     )
@@ -11054,7 +11077,7 @@ async fn an_owner_puts_an_invite_only_channel_on_the_public_list_and_takes_it_of
     let secret = kims_channel(&mut kim, &key).await;
     let_in_as(&mut kim, &key, &secret).await;
     sam.open(&key).await;
-    make_public(&mut ana, "Lobby").await;
+    make_public(&server.db, &mut ana, "Lobby").await;
 
     // The list has the server's public channels, and nothing of an
     // invite-only channel nobody listed.
@@ -11188,7 +11211,9 @@ async fn an_owner_puts_an_invite_only_channel_on_the_public_list_and_takes_it_of
         RoomRequest::ChannelCreate {
             federated: false,
             name: "general".into(),
-            roster: None,
+            roster: ChannelAdmin::local(&server.db)
+                .await
+                .first(&channel_room("general")),
             rules: None,
         },
     )
@@ -11398,7 +11423,7 @@ async fn people_ask_to_join_a_listed_channel_and_its_admins_answer() {
     let secret = kims_channel(&mut kim, &key).await;
     let_in_as(&mut kim, &key, &secret).await;
     sam.open(&key).await;
-    make_public(&mut ana, "Lobby").await;
+    make_public(&server.db, &mut ana, "Lobby").await;
 
     // Nobody asks to join what is not on the list: an invite-only
     // channel nobody listed has no name to ask by, and a public channel
@@ -11766,7 +11791,7 @@ async fn a_name_that_looks_like_a_public_one_is_refused() {
     server.db.set_admin("Ana", true).await.unwrap();
     let mut kim = connect(&server.url, "Kim").await;
     let mut ana = connect(&server.url, "Ana").await;
-    make_public(&mut ana, "Help").await;
+    make_public(&server.db, &mut ana, "Help").await;
     let says = "That name looks too much like Help, which already exists.";
     // Cyrillic En, Ie and Er; one Cyrillic letter among Latin ones; a
     // capital I; and a digit one, with the sign of a local channel.
@@ -11776,7 +11801,9 @@ async fn a_name_that_looks_like_a_public_one_is_refused() {
             RoomRequest::ChannelCreate {
                 federated: false,
                 name: name.into(),
-                roster: None,
+                roster: ChannelAdmin::local(&server.db)
+                    .await
+                    .first(&channel_room(name.trim().trim_start_matches('&'))),
                 rules: None,
             },
         )
@@ -11800,7 +11827,9 @@ async fn a_name_that_looks_like_a_public_one_is_refused() {
         RoomRequest::ChannelCreate {
             federated: false,
             name: "G\u{430}rden".into(),
-            roster: None,
+            roster: ChannelAdmin::local(&server.db)
+                .await
+                .first(&channel_room("G\u{430}rden")),
             rules: None,
         },
     )
@@ -12263,7 +12292,7 @@ async fn only_an_owner_gives_a_public_channel_another_name() {
         RoomRequest::ChannelCreate {
             federated: false,
             name: "Lobby".into(),
-            roster: Some(kim_key.0.sign_roster(&roster)),
+            roster: kim_key.0.sign_roster(&roster),
             rules: None,
         },
     )
@@ -12410,7 +12439,7 @@ async fn a_device_that_is_turned_away_is_woken_no_more() {
     };
 
     // Server staff restrict Ana from public channels while she is offline.
-    let hiking = plain_channel(&mut kim, "Hiking").await;
+    let hiking = plain_channel(&server.db, &mut kim, "Hiking").await;
     start_group(&mut kim, &hiking).await;
     ana.open(&hiking).await;
     send_room(&mut ana.ws, watch_request(&hiking.id(), "ana-watch")).await;
@@ -13180,7 +13209,7 @@ async fn leaving_a_channel_alone_does_not_request_a_removal() {
     let server = start().await;
     server.db.set_admin("Kim", true).await.unwrap();
     let mut kim = connect(&server.url, "Kim").await;
-    let club = plain_channel(&mut kim, "Club").await;
+    let club = plain_channel(&server.db, &mut kim, "Club").await;
     let mut sam = connect(&server.url, "Sam").await;
     sam.open(&club).await;
     let sam_id = server.db.find_user("Sam").await.unwrap().unwrap().id;
@@ -13212,7 +13241,7 @@ async fn a_new_device_list_is_due_in_the_accounts_rooms() {
         RoomRequest::ChannelCreate {
             federated: false,
             name: "Hiking".into(),
-            roster: Some(admin.first(&channel_room("Hiking"))),
+            roster: admin.first(&channel_room("Hiking")),
             rules: None,
         },
     )
@@ -13502,7 +13531,7 @@ async fn only_deletion_frees_an_empty_private_channel() {
     let (admin, den) = (ChannelAdmin::local(&server.db).await, RoomKey::random());
     private_channel(&mut kim, &den, &admin).await;
     kim.open(&den).await;
-    let open = plain_channel(&mut kim, "Club").await;
+    let open = plain_channel(&server.db, &mut kim, "Club").await;
     let leave = |room: &RoomKey| RoomRequest::LeaveChannel { room: room.id() };
     send_room(&mut kim.ws, leave(&open)).await;
     send_room(&mut kim.ws, leave(&den)).await;

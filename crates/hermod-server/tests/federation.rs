@@ -4,6 +4,8 @@
 
 #[path = "common/owner.rs"]
 mod owner;
+#[path = "common/public.rs"]
+mod public;
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -806,7 +808,13 @@ async fn people_look_each_other_up_across_servers() {
 
     // Public channels are found the same way.
     net.db
-        .create_channel("Book Club", NET, None, None, hermod_proto::Reach::Federated)
+        .create_channel(
+            "Book Club",
+            NET,
+            &public::staff("Book Club", NET, hermod_proto::Reach::Federated),
+            public::operator(&net.db).await,
+            hermod_proto::Reach::Federated,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -3286,7 +3294,7 @@ async fn a_channels_staff_act_from_another_server() {
     kim.ask(RoomRequest::ChannelCreate {
         federated: true,
         name: "Lobby".into(),
-        roster: Some(invalid),
+        roster: invalid,
         rules: None,
     })
     .await;
@@ -3303,7 +3311,7 @@ async fn a_channels_staff_act_from_another_server() {
     kim.ask(RoomRequest::ChannelCreate {
         federated: true,
         name: "Lobby".into(),
-        roster: Some(roster),
+        roster,
         rules: None,
     })
     .await;
@@ -3636,7 +3644,7 @@ async fn a_channels_staff_act_from_another_server() {
     }]));
     kim.ask(RoomRequest::ChannelCreate {
         name: "Crew".into(),
-        roster: Some(staff),
+        roster: staff,
         rules: None,
         federated: false,
     })
@@ -3724,7 +3732,7 @@ async fn staff_on_another_server_do_not_act_on_those_above_them() {
     kim.ask(RoomRequest::ChannelCreate {
         federated: true,
         name: "Lobby".into(),
-        roster: Some(roster),
+        roster,
         rules: None,
     })
     .await;
@@ -4362,7 +4370,13 @@ async fn a_report_passed_on_names_no_local_channel_and_no_local_account() {
     // A channel on example.org only.
     let cellar = RoomKey::for_channel("Cellar", ORG, Reach::Local);
     org.db
-        .create_channel("Cellar", ORG, None, None, Reach::Local)
+        .create_channel(
+            "Cellar",
+            ORG,
+            &public::staff("Cellar", ORG, Reach::Local),
+            public::operator(&org.db).await,
+            Reach::Local,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -5250,7 +5264,7 @@ async fn a_channel_takes_people_only_from_the_servers_on_its_list() {
     kim.ask(RoomRequest::ChannelCreate {
         federated: true,
         name: "Lobby".into(),
-        roster: Some(roster),
+        roster,
         rules: None,
     })
     .await;
@@ -5449,7 +5463,7 @@ async fn an_account_kept_out_of_public_channels_is_kept_out_across_servers() {
     kim.ask(RoomRequest::ChannelCreate {
         federated: true,
         name: "Lobby".into(),
-        roster: Some(roster),
+        roster,
         rules: None,
     })
     .await;
@@ -6128,7 +6142,7 @@ async fn a_server_whose_people_are_kept_out_of_public_channels_follows_none() {
     kim.ask(RoomRequest::ChannelCreate {
         federated: true,
         name: "Lobby".into(),
-        roster: Some(roster),
+        roster,
         rules: None,
     })
     .await;
@@ -6209,7 +6223,7 @@ async fn staff_on_another_server_do_not_act_on_those_of_their_own_rank() {
     kim.ask(RoomRequest::ChannelCreate {
         federated: true,
         name: "Lobby".into(),
-        roster: Some(roster),
+        roster,
         rules: None,
     })
     .await;
@@ -6766,10 +6780,13 @@ async fn one_other_server_holds_half_of_a_channels_places() {
     let mut bo = Person::login(&all[1], "Bo", "bo-device").await;
     let key = RoomKey::for_channel("Lobby", ORG, hermod_proto::Reach::Federated);
     let room = key.id();
+    public::operator(&all[0].db).await;
     kim.ask(RoomRequest::ChannelCreate {
         federated: true,
         name: "Lobby".into(),
-        roster: None,
+        roster: public::staff("Lobby", ORG, hermod_proto::Reach::Federated)
+            .rosters
+            .remove(0),
         rules: None,
     })
     .await;
@@ -6848,10 +6865,13 @@ async fn the_hosting_server_counts_members_of_every_server() {
     let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
     let key = RoomKey::for_channel("Lobby", ORG, hermod_proto::Reach::Federated);
     let room = key.id();
+    public::operator(&all[0].db).await;
     kim.ask(RoomRequest::ChannelCreate {
         federated: true,
         name: "Lobby".into(),
-        roster: None,
+        roster: public::staff("Lobby", ORG, hermod_proto::Reach::Federated)
+            .rosters
+            .remove(0),
         rules: None,
     })
     .await;
@@ -7332,10 +7352,16 @@ async fn the_public_list_and_requests_to_join_cross_servers() {
         .await;
     let db = &all[0].db;
     for name in ["Lobby", "Locals"] {
-        db.create_channel(name, ORG, None, None, hermod_proto::Reach::Federated)
-            .await
-            .unwrap()
-            .unwrap();
+        db.create_channel(
+            name,
+            ORG,
+            &public::staff(name, ORG, hermod_proto::Reach::Federated),
+            public::operator(db).await,
+            hermod_proto::Reach::Federated,
+        )
+        .await
+        .unwrap()
+        .unwrap();
     }
     for closed in [
         members.id(),
@@ -7644,7 +7670,7 @@ async fn a_channel_on_one_server_only_is_not_there_for_another_server() {
     let room = key.id();
     kim.ask(RoomRequest::ChannelCreate {
         name: "Den".into(),
-        roster: Some(staff(&room)),
+        roster: staff(&room),
         rules: None,
         federated: false,
     })
@@ -7667,7 +7693,7 @@ async fn a_channel_on_one_server_only_is_not_there_for_another_server() {
     let cellar = RoomKey::for_channel("Cellar", ORG, Reach::Local);
     kim.ask(RoomRequest::ChannelCreate {
         name: "&Cellar".into(),
-        roster: Some(staff(&cellar.id())),
+        roster: staff(&cellar.id()),
         rules: None,
         federated: true,
     })
@@ -7675,7 +7701,7 @@ async fn a_channel_on_one_server_only_is_not_there_for_another_server() {
     assert_eq!(made(&mut kim).await, (Some("Cellar".into()), true, true));
     kim.ask(RoomRequest::ChannelCreate {
         name: format!("&Attic@{ORG}"),
-        roster: None,
+        roster: staff(&cellar.id()),
         rules: None,
         federated: false,
     })
@@ -7699,7 +7725,7 @@ async fn a_channel_on_one_server_only_is_not_there_for_another_server() {
     let attic = RoomKey::for_channel("Attic", ORG, Reach::Federated);
     kim.ask(RoomRequest::ChannelCreate {
         name: "#Attic".into(),
-        roster: Some(staff(&attic.id())),
+        roster: staff(&attic.id()),
         rules: Some(kim_secret.sign_policy(&rules(&attic.id(), 1, Some(ORG)))),
         federated: false,
     })
@@ -7713,7 +7739,7 @@ async fn a_channel_on_one_server_only_is_not_there_for_another_server() {
     for local_to in [Some(NET), None] {
         kim.ask(RoomRequest::ChannelCreate {
             name: "Shed".into(),
-            roster: Some(staff(&shed.id())),
+            roster: staff(&shed.id()),
             rules: Some(kim_secret.sign_policy(&rules(&shed.id(), 1, local_to))),
             federated: false,
         })
@@ -7736,7 +7762,7 @@ async fn a_channel_on_one_server_only_is_not_there_for_another_server() {
         };
         kim.ask(RoomRequest::ChannelCreate {
             name: name.into(),
-            roster: Some(staff(&RoomKey::for_channel("Den", ORG, reach).id())),
+            roster: staff(&RoomKey::for_channel("Den", ORG, reach).id()),
             rules: None,
             federated: false,
         })
@@ -7806,7 +7832,13 @@ async fn a_channel_on_one_server_only_is_not_there_for_another_server() {
     // And one channel that other servers can reach.
     all[0]
         .db
-        .create_channel("Lobby", ORG, None, None, Reach::Federated)
+        .create_channel(
+            "Lobby",
+            ORG,
+            &public::staff("Lobby", ORG, Reach::Federated),
+            public::operator(&all[0].db).await,
+            Reach::Federated,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -8025,7 +8057,7 @@ async fn a_server_that_does_not_federate_makes_channels_for_itself_only() {
         }]));
         kim.ask(RoomRequest::ChannelCreate {
             name: name.into(),
-            roster: Some(roster),
+            roster,
             rules: None,
             federated,
         })
@@ -8128,7 +8160,7 @@ async fn an_account_local_to_its_server_reaches_no_other_server() {
         kim.ask(RoomRequest::ChannelCreate {
             federated,
             name: name.into(),
-            roster: Some(owner(&key.id())),
+            roster: owner(&key.id()),
             rules: None,
         })
         .await;
@@ -8261,9 +8293,7 @@ async fn an_account_local_to_its_server_reaches_no_other_server() {
     kim.ask(RoomRequest::ChannelCreate {
         federated: true,
         name: "Plaza".into(),
-        roster: Some(owner(
-            &RoomKey::for_channel("Plaza", ORG, Reach::Federated).id(),
-        )),
+        roster: owner(&RoomKey::for_channel("Plaza", ORG, Reach::Federated).id()),
         rules: None,
     })
     .await;
@@ -8286,9 +8316,7 @@ async fn an_account_local_to_its_server_reaches_no_other_server() {
     ana.ask(RoomRequest::ChannelCreate {
         federated: true,
         name: "Plaza".into(),
-        roster: Some(owner(
-            &RoomKey::for_channel("Plaza", ORG, Reach::Federated).id(),
-        )),
+        roster: owner(&RoomKey::for_channel("Plaza", ORG, Reach::Federated).id()),
         rules: None,
     })
     .await;
@@ -8639,7 +8667,7 @@ async fn another_servers_account_cannot_tell_a_local_channel_from_no_channel() {
     }]));
     kim.ask(RoomRequest::ChannelCreate {
         name: "Crew".into(),
-        roster: Some(roster),
+        roster,
         rules: None,
         federated: false,
     })

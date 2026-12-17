@@ -958,8 +958,8 @@ mod tests {
         db.create_channel(
             "news",
             "example.org",
-            None,
-            None,
+            &crate::db::public::staff("news", "example.org", hermod_proto::Reach::Local),
+            crate::db::public::operator(&db).await,
             hermod_proto::Reach::Local,
         )
         .await

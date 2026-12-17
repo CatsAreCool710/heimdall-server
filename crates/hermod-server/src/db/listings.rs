@@ -405,10 +405,16 @@ mod tests {
     #[tokio::test]
     async fn a_listed_name_is_one_name_however_it_is_written() {
         let db = with_private("den").await;
-        db.create_channel("Lobby", ORG, None, None, hermod_proto::Reach::Local)
-            .await
-            .unwrap()
-            .unwrap();
+        db.create_channel(
+            "Lobby",
+            ORG,
+            &crate::db::public::staff("Lobby", ORG, hermod_proto::Reach::Local),
+            crate::db::public::operator(&db).await,
+            hermod_proto::Reach::Local,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         let listed = db
             .list_channel("den", "General", ORG, Some("Plans"))
             .await
@@ -427,9 +433,15 @@ mod tests {
             Err(NAME_LISTED.into())
         );
         assert_eq!(
-            db.create_channel("general", ORG, None, None, hermod_proto::Reach::Local)
-                .await
-                .unwrap(),
+            db.create_channel(
+                "general",
+                ORG,
+                &crate::db::public::staff("general", ORG, hermod_proto::Reach::Local),
+                crate::db::public::operator(&db).await,
+                hermod_proto::Reach::Local
+            )
+            .await
+            .unwrap(),
             Ok(None)
         );
         sqlx::query("INSERT INTO channels (name, room_id) VALUES (NULL, 'cave')")

@@ -1,5 +1,8 @@
 //! Runs the real `hermod-server` binary's admin commands.
 
+#[path = "../../hermod-server/tests/common/public.rs"]
+mod public;
+use hermod_server::db::Db;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -168,8 +171,12 @@ fn admin_commands() {
         db.create_channel(
             "Hiking",
             &file.server.domain,
-            None,
-            None,
+            &public::staff(
+                "Hiking",
+                &file.server.domain,
+                hermod_proto::Reach::Federated,
+            ),
+            public::operator(&db).await,
             hermod_proto::Reach::Federated,
         )
         .await
@@ -785,10 +792,16 @@ fn channels_on_this_server_only_from_the_command_line() {
             ("Camping", hermod_proto::Reach::Local),
             ("Hiking", hermod_proto::Reach::Federated),
         ] {
-            db.create_channel(name, "example.org", None, None, reach)
-                .await
-                .unwrap()
-                .unwrap();
+            db.create_channel(
+                name,
+                "example.org",
+                &public::staff(name, "example.org", reach),
+                public::operator(&db).await,
+                reach,
+            )
+            .await
+            .unwrap()
+            .unwrap();
         }
         // Closed before the command line opens it: the runtime goes
         // with this block, and the connections it leaves open can keep

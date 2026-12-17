@@ -736,16 +736,15 @@ mod tests {
             );
             assert!(db.channel_by_room(&den).await?.is_none());
         }
+        let public_room = hermod_proto::channel_room_id("Club", HOST, Reach::Federated);
+        let public_roster =
+            NextRoster::first(&public_room).roster(vec![k.clone(), foreign.clone()]);
+        let invalid = ChannelState::start(&public_room, key.sign_roster(&public_roster)).unwrap();
+        let operator = crate::db::public::operator(&db).await;
         assert!(
-            db.create_channel(
-                "Club",
-                HOST,
-                Some(&first(vec![k.clone(), foreign.clone()])),
-                Some(maker),
-                Reach::Federated
-            )
-            .await?
-            .is_err()
+            db.create_channel("Club", HOST, &invalid, operator, Reach::Federated)
+                .await?
+                .is_err()
         );
         foreign.level = Level::Moderator;
         let state = first(vec![k, foreign]);
@@ -921,7 +920,6 @@ mod tests {
         let later = former("Club", Reach::Local);
         existing(&db, &later.id(), &roster(&later.id()), kim).await?;
         db.reconcile_authority(HOST).await?;
-        db.rehome_channel_rooms(HOST).await?;
         for old in [&local, &remote, &collision] {
             assert!(db.channel_by_room(&old.id()).await?.is_none());
             assert!(db.room(&old.id()).await?.is_none());
@@ -933,8 +931,8 @@ mod tests {
         db.create_channel(
             "Crew",
             HOST,
-            Some(&roster(&current.id())),
-            None,
+            &roster(&current.id()),
+            crate::db::public::operator(&db).await,
             Reach::Local,
         )
         .await?

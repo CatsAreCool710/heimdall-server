@@ -586,8 +586,8 @@ mod tests {
             db.create_channel(
                 "lobby",
                 "example.org",
-                None,
-                None,
+                &crate::db::public::staff("lobby", "example.org", hermod_proto::Reach::Local),
+                crate::db::public::operator(&db).await,
                 hermod_proto::Reach::Local
             )
             .await
@@ -608,8 +608,8 @@ mod tests {
             db.create_channel(
                 "lobby",
                 "example.org",
-                None,
-                None,
+                &crate::db::public::staff("lobby", "example.org", hermod_proto::Reach::Local),
+                crate::db::public::operator(&db).await,
                 hermod_proto::Reach::Local
             )
             .await

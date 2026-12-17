@@ -662,8 +662,12 @@ channel can open it to other servers as they create it, and one of the
 channel's Owners can open it later, from an app. Opening a channel moves
 it to a new room and changes its address from `&General` to
 `#General@example.org`. Links to it that were made before stop working.
-Only your server's Admins and Owners create public channels. A local
-channel Owner can rename one. A foreign moderator gets the same
+Only your server's Admins and Owners create public channels. The
+server checks the creator's current role and the first signed staff
+list before reserving the name. It must name at least one Owner.
+Every Owner must have an account on this server. Changing the server
+domain in the configuration cannot move a channel.
+A local channel Owner can rename one. A foreign moderator gets the same
 refusal for every proposed name. Public and private channels always
 keep their kind.
 There is no command for opening a channel on the server, and nothing

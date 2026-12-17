@@ -458,10 +458,16 @@ async fn channel_in(
         );
     } else {
         assert!(
-            db.create_channel("den", HOST, Some(&staff), None, Reach::Federated)
-                .await?
-                .unwrap()
-                .is_some()
+            db.create_channel(
+                "den",
+                HOST,
+                &staff,
+                crate::db::public::operator(&db).await,
+                Reach::Federated
+            )
+            .await?
+            .unwrap()
+            .is_some()
         );
     }
     let Some(Event::Preparation {

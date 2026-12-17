@@ -20,7 +20,7 @@ use tokio::net::TcpListener;
 use super::sign::{self, Signing};
 use super::{Federation, OVER_LIMIT, SendError, keys};
 use crate::config::{FederationMode, FederationSection};
-use crate::db::Db;
+use crate::db::{Db, public};
 use crate::{Config, serve_with};
 
 const ORG: &str = "example.org.hermod.test";
@@ -1272,7 +1272,13 @@ async fn lookups_from_another_server_are_bounded() {
 async fn public_channels_are_found_on_another_server() {
     let (org, net) = two(|_, _| {}).await;
     net.db
-        .create_channel("Book Club", NET, None, None, hermod_proto::Reach::Federated)
+        .create_channel(
+            "Book Club",
+            NET,
+            &public::staff("Book Club", NET, hermod_proto::Reach::Federated),
+            public::operator(&net.db).await,
+            hermod_proto::Reach::Federated,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -1284,7 +1290,13 @@ async fn public_channels_are_found_on_another_server() {
     assert_eq!(fed.find_channel("Nothing", NET).await, Ok(None));
     // Used again for a while, like an account.
     net.db
-        .create_channel("Nothing", NET, None, None, hermod_proto::Reach::Federated)
+        .create_channel(
+            "Nothing",
+            NET,
+            &public::staff("Nothing", NET, hermod_proto::Reach::Federated),
+            public::operator(&net.db).await,
+            hermod_proto::Reach::Federated,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -1296,8 +1308,8 @@ async fn public_channels_are_found_on_another_server() {
         .create_channel(
             "Staff Room",
             NET,
-            None,
-            None,
+            &public::staff("Staff Room", NET, hermod_proto::Reach::Federated),
+            public::operator(&net.db).await,
             hermod_proto::Reach::Federated,
         )
         .await
@@ -1318,7 +1330,13 @@ async fn public_channels_are_found_on_another_server() {
     // On the list, it is found. Each name is asked once here, as
     // answers are kept for a while.
     net.db
-        .create_channel("Garden", NET, None, None, hermod_proto::Reach::Federated)
+        .create_channel(
+            "Garden",
+            NET,
+            &public::staff("Garden", NET, hermod_proto::Reach::Federated),
+            public::operator(&net.db).await,
+            hermod_proto::Reach::Federated,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -1706,7 +1724,13 @@ async fn reports_from_another_server_are_checked_before_they_are_kept() {
     // say that the channel exists.
     let cellar = hermod_e2ee::RoomKey::for_channel("Cellar", NET, hermod_proto::Reach::Local);
     net.db
-        .create_channel("Cellar", NET, None, None, hermod_proto::Reach::Local)
+        .create_channel(
+            "Cellar",
+            NET,
+            &public::staff("Cellar", NET, hermod_proto::Reach::Local),
+            public::operator(&net.db).await,
+            hermod_proto::Reach::Local,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -5446,9 +5470,10 @@ async fn retirement_after_a_public_member_aged_out_reaches_only_the_asking_copy(
         key.sign_roster(&NextRoster::first(&id).roster(vec![admin])),
     )
     .unwrap();
+    let operator = public::operator(&host.db).await;
     let make = || {
         host.db
-            .create_channel("Club", ORG, Some(&state), None, Reach::Federated)
+            .create_channel("Club", ORG, &state, operator, Reach::Federated)
     };
     assert!(make().await?.unwrap().is_some());
     // The returning device's home has no current follower row. The

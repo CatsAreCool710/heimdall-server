@@ -2398,41 +2398,12 @@ impl Db {
         .await?)
     }
 
-    /// Recompute unused, unsigned directory entries under `domain`.
-    /// Changing the room of a signed channel needs an authorized move.
-    pub async fn rehome_channel_rooms(&self, domain: &str) -> anyhow::Result<()> {
-        // Invite-only channels have no name: their room is all there is.
-        let rows = sqlx::query(
-            "SELECT id, name, room_id, local FROM channels
-                WHERE name IS NOT NULL AND state IS NULL
-                AND NOT EXISTS (SELECT 1 FROM rooms WHERE id=channels.room_id)
-                AND NOT EXISTS (SELECT 1 FROM pending_room_kinds WHERE room=channels.room_id)",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        for row in rows {
-            let room = hermod_proto::channel_room_id(
-                &row.get::<String, _>("name"),
-                domain,
-                reach_of(row.get::<i64, _>("local") != 0),
-            );
-            if row.get::<String, _>("room_id") != room {
-                sqlx::query("UPDATE channels SET room_id = ? WHERE id = ?")
-                    .bind(room)
-                    .bind(row.get::<i64, _>("id"))
-                    .execute(&self.pool)
-                    .await?;
-            }
-        }
-        Ok(())
-    }
-
     /// Puts a channel in the directory. A name that looks like another
     /// public or listed channel's is refused ([`looks_like`]).
     /// `Ok(Some(..))` if it is new,
     /// `Ok(None)` if the name was taken, `Err` if it is no good, blocked
-    /// ([`Db::block_name`]), or `by` has made as many as it may. `by` is
-    /// None for the server's own commands, which have no limit.
+    /// ([`Db::block_name`]), or the creator or first signed staff list
+    /// fails verification.
     ///
     /// `reach` says whether it lives on this server only. The name is
     /// taken by a public channel of either reach, however it is spelled.
@@ -2440,8 +2411,8 @@ impl Db {
         &self,
         name: &str,
         domain: &str,
-        state: Option<&ChannelState>,
-        by: Option<Maker>,
+        state: &ChannelState,
+        creator: i64,
         reach: Reach,
     ) -> anyhow::Result<Result<Option<NewChannel>, String>> {
         let name = match check_channel_name(name) {
@@ -2455,16 +2426,14 @@ impl Db {
         if blocked {
             return Ok(Err(BLOCKED_NAME.into()));
         }
-        // An operator command has no account. For an app request
-        // read the current server role again in the creating write.
-        if let Some(actor) = by
-            && !sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner OR admin)
+        // Check current authority under the same writer as the insert.
+        if !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner OR admin)
              AND NOT disabled AND NOT pending AND suspended_until<=unixepoch())",
-            )
-            .bind(actor.user_id)
-            .fetch_one(&mut *tx)
-            .await?
+        )
+        .bind(creator)
+        .fetch_one(&mut *tx)
+        .await?
         {
             return Ok(Err(
                 "Only server Admins and Owners can create public channels.".into(),
@@ -2496,14 +2465,22 @@ impl Db {
         if let Some(other) = looks_like(&mut tx, &name, "").await? {
             return Ok(Err(looks_too_much_like(&other)));
         }
+        let [first] = state.rosters.as_slice() else {
+            return Ok(Err(authority::REFUSED.into()));
+        };
+        if state.inheritance.is_some()
+            || ChannelState::start_with(&room, first.clone(), state.policy.clone(), false).is_none()
+        {
+            return Ok(Err(authority::REFUSED.into()));
+        }
         let done = sqlx::query(
             "INSERT OR IGNORE INTO channels (name, state, room_id, created_by, local, skeleton)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )
         .bind(&name)
-        .bind(state.map(|s| serde_json::to_string(&s)).transpose()?)
+        .bind(serde_json::to_string(state)?)
         .bind(&room)
-        .bind(by.map(|m| m.user_id))
+        .bind(creator)
         .bind(reach == Reach::Local)
         .bind(hermod_proto::channel_skeleton(&name))
         .execute(&mut *tx)
@@ -2512,7 +2489,7 @@ impl Db {
             return Ok(Ok(None));
         }
         authority::index(&mut tx, &room, domain).await?;
-        if state.is_some() && !authority::verified(&mut tx, &room).await? {
+        if !authority::verified(&mut tx, &room).await? {
             return Ok(Err(authority::REFUSED.into()));
         }
         tx.commit().await?;
@@ -3400,6 +3377,10 @@ pub fn check_channel_name(raw: &str) -> Result<String, String> {
 pub const DATABASE_CONNECTIONS: u32 = 8;
 
 #[cfg(test)]
+#[path = "../tests/common/public.rs"]
+pub(crate) mod public;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3446,15 +3427,18 @@ mod tests {
     }
 
     fn new_channel_state(tag: u8) -> ChannelState {
+        signed_channel(&format!("source-{tag}"))
+    }
+
+    fn signed_channel(room: &str) -> ChannelState {
         use hermod_proto::moderation::{Admin, Level, NextRoster};
         let secret = hermod_e2ee::AccountSecret::from_bytes([1; 32]);
-        let room = format!("source-{tag}");
-        let roster = NextRoster::first(&room).roster(vec![Admin {
+        let roster = NextRoster::first(room).roster(vec![Admin {
             address: "kim@example.org".into(),
             key: secret.identity_key(),
             level: Level::Owner,
         }]);
-        ChannelState::start(&room, secret.sign_roster(&roster)).unwrap()
+        ChannelState::start(room, secret.sign_roster(&roster)).unwrap()
     }
 
     async fn local_owner(db: &Db) {
@@ -4046,8 +4030,8 @@ mod tests {
         db.create_channel(
             "Hiking",
             "example.org",
-            None,
-            None,
+            &public::staff("Hiking", "example.org", hermod_proto::Reach::Local),
+            public::operator(&db).await,
             hermod_proto::Reach::Local,
         )
         .await
@@ -4091,8 +4075,8 @@ mod tests {
             db.create_channel(
                 " Hiking ",
                 "example.org",
-                None,
-                None,
+                &public::staff(" Hiking ", "example.org", hermod_proto::Reach::Local),
+                public::operator(&db).await,
                 hermod_proto::Reach::Local
             )
             .await
@@ -4106,8 +4090,8 @@ mod tests {
             db.create_channel(
                 "hiking",
                 "example.org",
-                None,
-                None,
+                &public::staff("hiking", "example.org", hermod_proto::Reach::Local),
+                public::operator(&db).await,
                 hermod_proto::Reach::Local
             )
             .await
@@ -4116,10 +4100,16 @@ mod tests {
             "taken"
         );
         assert!(
-            db.create_channel("a@b", "example.org", None, None, hermod_proto::Reach::Local)
-                .await
-                .unwrap()
-                .is_err()
+            db.create_channel(
+                "a@b",
+                "example.org",
+                &public::staff("a@b", "example.org", hermod_proto::Reach::Local),
+                public::operator(&db).await,
+                hermod_proto::Reach::Local
+            )
+            .await
+            .unwrap()
+            .is_err()
         );
         assert_eq!(
             db.find_channel("HIKING", "example.org", None)
@@ -4219,8 +4209,12 @@ mod tests {
         db.create_channel(
             "hiking",
             "example.org",
-            Some(&new_channel_state(1)),
-            None,
+            &signed_channel(&hermod_proto::channel_room_id(
+                "hiking",
+                "example.org",
+                hermod_proto::Reach::Local,
+            )),
+            public::operator(&db).await,
             hermod_proto::Reach::Local,
         )
         .await
@@ -4596,8 +4590,12 @@ mod tests {
         db.create_channel(
             "A",
             "example.org",
-            None,
-            Some(pool(kim.id)),
+            &signed_channel(&hermod_proto::channel_room_id(
+                "A",
+                "example.org",
+                hermod_proto::Reach::Local,
+            )),
+            kim.id,
             hermod_proto::Reach::Local,
         )
         .await
@@ -4614,8 +4612,12 @@ mod tests {
             db.create_channel(
                 "B",
                 "example.org",
-                None,
-                Some(pool(kim.id)),
+                &signed_channel(&hermod_proto::channel_room_id(
+                    "B",
+                    "example.org",
+                    hermod_proto::Reach::Local
+                )),
+                kim.id,
                 hermod_proto::Reach::Local
             )
             .await
@@ -4672,6 +4674,7 @@ mod tests {
     #[tokio::test]
     async fn public_creation_rechecks_the_current_role_even_with_an_old_staff_session() {
         let db = Db::open_in_memory().await.unwrap();
+        local_owner(&db).await;
         let user = db.create_user("Sam", "sam password").await.unwrap().id;
         let old = Maker {
             staff: true,
@@ -4684,7 +4687,17 @@ mod tests {
         ] {
             db.set_role("Sam", role).await.unwrap();
             let result = db
-                .create_channel(name, "example.org", None, Some(old), Reach::Local)
+                .create_channel(
+                    name,
+                    "example.org",
+                    &signed_channel(&hermod_proto::channel_room_id(
+                        name,
+                        "example.org",
+                        Reach::Local,
+                    )),
+                    old.user_id,
+                    Reach::Local,
+                )
                 .await
                 .unwrap();
             if allowed {
@@ -4862,8 +4875,12 @@ mod tests {
                 db.create_channel(
                     "Channel0",
                     "example.org",
-                    None,
-                    Some(maker(kim.id)),
+                    &signed_channel(&hermod_proto::channel_room_id(
+                        "Channel0",
+                        "example.org",
+                        Reach::Local
+                    )),
+                    kim.id,
                     Reach::Local
                 )
                 .await
@@ -4889,23 +4906,61 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn channel_rooms_follow_the_servers_domain() {
+    async fn a_first_roster_cannot_reserve_another_name_reach_or_host() {
         let db = Db::open_in_memory().await.unwrap();
-        db.create_channel(
-            "Hiking",
-            "example.org",
-            None,
-            None,
-            hermod_proto::Reach::Local,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        // The server starts with another domain in its configuration.
-        db.rehome_channel_rooms("example.net").await.unwrap();
-        let room =
-            hermod_proto::channel_room_id("Hiking", "example.net", hermod_proto::Reach::Local);
-        assert!(db.channel_by_room(&room).await.unwrap().is_some());
+        let creator = public::operator(&db).await;
+        let host = "example.org";
+        let staff = public::staff("Hiking", host, Reach::Local);
+        for (name, domain, reach) in [
+            ("Different", host, Reach::Local),
+            ("Hiking", host, Reach::Federated),
+            ("Hiking", "example.net", Reach::Local),
+        ] {
+            assert!(
+                db.create_channel(name, domain, &staff, creator, reach)
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+        }
+        assert!(db.list_channels().await.unwrap().is_empty());
+        let mut damaged = staff.clone();
+        damaged.rosters[0].signature[0] ^= 1;
+        for bad in [damaged, ChannelState::default()] {
+            assert!(
+                db.create_channel("Hiking", host, &bad, creator, Reach::Local)
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+        }
+        assert!(
+            db.create_channel("Hiking", host, &staff, creator, Reach::Local)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_some()
+        );
+        db.reconcile_authority("example.net").await.unwrap();
+        let room = |domain| hermod_proto::channel_room_id("Hiking", domain, Reach::Local);
+        assert!(
+            db.channel_by_room(&room("example.net"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            db.channel_by_room(&room(host))
+                .await
+                .unwrap_err()
+                .to_string(),
+            "Channel authority needs verification."
+        );
+        db.reconcile_authority(host).await.unwrap();
+        assert_eq!(
+            db.channel_by_room(&room(host)).await.unwrap(),
+            Some((Some("Hiking".into()), Some(staff)))
+        );
     }
 
     #[tokio::test]
@@ -5035,9 +5090,9 @@ mod tests {
         let state = new_channel_state(1);
         let make = |name: &'static str, reach| {
             let db = db.clone();
-            let signed = state.clone();
+            let signed = signed_channel(&hermod_proto::channel_room_id(name, ORG, reach));
             async move {
-                db.create_channel(name, ORG, Some(&signed), None, reach)
+                db.create_channel(name, ORG, &signed, public::operator(&db).await, reach)
                     .await
                     .unwrap()
                     .map(|made| made.is_some())
@@ -5117,7 +5172,7 @@ mod tests {
         assert_eq!(make("Workshop", Local).await, Ok(true));
         let room = |name: &str, reach| hermod_proto::channel_room_id(name, ORG, reach);
         let go = |from: String, to: String, name: &'static str, open| {
-            let (db, state) = (db.clone(), state.clone());
+            let (db, state) = (db.clone(), signed_channel(&from));
             async move {
                 db.move_channel(&ChannelMove {
                     actor: None,
@@ -5189,7 +5244,11 @@ mod tests {
     async fn only_public_renames_are_counted_and_neither_kind_can_convert() {
         let db = Db::open_in_memory().await.unwrap();
         local_owner(&db).await;
-        let state = new_channel_state(1);
+        let state = signed_channel(&hermod_proto::channel_room_id(
+            "A",
+            "example.org",
+            Reach::Local,
+        ));
         let room = |name: &str| {
             hermod_proto::channel_room_id(name, "example.org", hermod_proto::Reach::Local)
         };
@@ -5208,8 +5267,8 @@ mod tests {
             .create_channel(
                 "A",
                 "example.org",
-                Some(&new_channel_state(1)),
-                None,
+                &state,
+                public::operator(&db).await,
                 hermod_proto::Reach::Local,
             )
             .await
@@ -5227,7 +5286,13 @@ mod tests {
         assert_eq!(db.store_text(&a, None, 1, 0, b"late").await.unwrap(), None);
         assert!(db.rooms_with_items().await.unwrap().is_empty());
         let made = db
-            .create_channel("a", "example.org", None, None, hermod_proto::Reach::Local)
+            .create_channel(
+                "a",
+                "example.org",
+                &public::staff("a", "example.org", hermod_proto::Reach::Local),
+                public::operator(&db).await,
+                hermod_proto::Reach::Local,
+            )
             .await
             .unwrap()
             .unwrap()
@@ -5323,18 +5388,28 @@ mod tests {
         use hermod_proto::Reach;
         let db = Db::open_in_memory().await.unwrap();
         local_owner(&db).await;
-        let state = new_channel_state(1);
+        let state = signed_channel(&hermod_proto::channel_room_id(
+            "Shed",
+            "example.org",
+            Reach::Local,
+        ));
         let room = |name: &str, reach| hermod_proto::channel_room_id(name, "example.org", reach);
         for (name, reach) in [
             ("Den", Reach::Local),
             ("Shed", Reach::Local),
             ("Hall", Reach::Federated),
         ] {
-            db.create_channel(name, "example.org", Some(&state), None, reach)
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
+            db.create_channel(
+                name,
+                "example.org",
+                &signed_channel(&hermod_proto::channel_room_id(name, "example.org", reach)),
+                public::operator(&db).await,
+                reach,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
             db.create_room(&room(name, reach), &[1], &[1], &[], false, None)
                 .await
                 .unwrap()
@@ -5408,7 +5483,13 @@ mod tests {
                 db.add_welcome(&room, 0, b"theirs", false).await.unwrap();
                 if name == "Crew" {
                     let made = db
-                        .create_channel(name, HOST, None, None, reach)
+                        .create_channel(
+                            name,
+                            HOST,
+                            &public::staff(name, HOST, reach),
+                            public::operator(&db).await,
+                            reach,
+                        )
                         .await
                         .unwrap()
                         .unwrap()
@@ -5416,17 +5497,30 @@ mod tests {
                     assert!(!made.took_over);
                 } else {
                     let source = RoomKey::for_channel("Garden", HOST, reach);
-                    db.create_channel("Garden", HOST, Some(&state), None, reach)
-                        .await
-                        .unwrap()
-                        .unwrap()
-                        .unwrap();
+                    db.create_channel(
+                        "Garden",
+                        HOST,
+                        &signed_channel(&hermod_proto::channel_room_id("Garden", HOST, reach)),
+                        public::operator(&db).await,
+                        reach,
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
                     db.create_room(&source.id(), &[1], &[1], &[], false, None)
                         .await
                         .unwrap()
                         .unwrap();
                     assert_eq!(
-                        try_move(&db, &source.id(), &public.id(), Some(name), &state).await,
+                        try_move(
+                            &db,
+                            &source.id(),
+                            &public.id(),
+                            Some(name),
+                            &signed_channel(&source.id())
+                        )
+                        .await,
                         Ok(false)
                     );
                 }
@@ -5481,14 +5575,15 @@ mod tests {
         let db = Db::open_with_backup(&dir.path().join("hermod.db"), 8, true)
             .await
             .unwrap();
+        let creator = public::operator(&db).await;
         let made = futures_util::future::join_all((0..64).map(|i| {
             let db = db.clone();
             async move {
                 db.create_channel(
                     &format!("C{i}"),
                     "example.org",
-                    None,
-                    None,
+                    &public::staff(&format!("C{i}"), "example.org", hermod_proto::Reach::Local),
+                    creator,
                     hermod_proto::Reach::Local,
                 )
                 .await

@@ -264,14 +264,17 @@ async fn den(server: &Server, owner: &AccountSecret) -> anyhow::Result<RoomKey> 
         level: Level::Owner,
     }]);
     let staff = ChannelState::start(&key.id(), owner.sign_roster(&roster)).unwrap();
+    let kim = server.db.find_user("Kim").await?.unwrap().id;
+    assert!(server.db.set_admin("Kim", true).await?);
     assert!(
         server
             .db
-            .create_channel("den", HOST, Some(&staff), None, Reach::Local)
+            .create_channel("den", HOST, &staff, kim, Reach::Local)
             .await?
             .unwrap()
             .is_some()
     );
+    assert!(server.db.set_admin("Kim", false).await?);
     Ok(key)
 }
 

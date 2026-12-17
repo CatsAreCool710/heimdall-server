@@ -2824,33 +2824,16 @@ async fn handle_inner(
             // The same lock as Open, so nobody opens the room under what
             // was there before while the channel takes it.
             let room = hermod_proto::channel_room_id(&name, &state.config.domain, reach);
-            // Its first roster of admins: for this room, signed by the
-            // creator, who is on it.
-            let first = match roster {
-                None if rules.is_some() => {
-                    return Ok(send(RoomEvent::Error {
-                        room: None,
-                        request: None,
-                        message: "Channel rules must be signed by an Owner or Admin.".into(),
-                    }));
-                }
-                None => None,
-                Some(roster) => {
-                    match first_state(&room, roster, rules, false, &state.config.domain, reach) {
-                        Some(first) => Some(first),
-                        None => {
-                            return Ok(send(RoomEvent::Error {
-                                room: None,
-                                request: None,
-                                message: "Those are not this channel's first staff list or rules."
-                                    .into(),
-                            }));
-                        }
-                    }
-                }
+            let Some(first) = first_state(&room, roster, rules, false, &state.config.domain, reach)
+            else {
+                return Ok(send(RoomEvent::Error {
+                    room: None,
+                    request: None,
+                    message: "Those are not this channel's first staff list or rules.".into(),
+                }));
             };
             if reach == Reach::Federated
-                && let Some(admins) = first.as_ref().and_then(|f| f.admins(None))
+                && let Some(admins) = first.admins(None)
                 && let Some(message) = local_on_staff(state, &admins.roster.admins).await?
             {
                 return Ok(send(RoomEvent::Error {
@@ -2869,13 +2852,7 @@ async fn handle_inner(
             }
             let _writing = state.room_locks.lock(&room).await;
             match db
-                .create_channel(
-                    &name,
-                    &state.config.domain,
-                    first.as_ref(),
-                    Some(who.maker(state, role)),
-                    reach,
-                )
+                .create_channel(&name, &state.config.domain, &first, user_id, reach)
                 .await?
             {
                 Ok(Some(made)) => {

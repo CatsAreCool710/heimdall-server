@@ -247,7 +247,8 @@ mod tests {
             identity.sign_roster(&NextRoster::first(&id).roster(vec![member])),
         )
         .unwrap();
-        let create = || db.create_channel("Club", host, Some(&state), None, Reach::Federated);
+        let operator = crate::db::public::operator(&db).await;
+        let create = || db.create_channel("Club", host, &state, operator, Reach::Federated);
         assert!(create().await?.unwrap().is_some());
         let channel = || async {
             let creation: Vec<u8> = sqlx::query_scalar("SELECT creation FROM authority_heads")
