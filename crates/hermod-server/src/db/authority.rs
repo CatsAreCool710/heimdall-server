@@ -119,7 +119,7 @@ async fn check_head(
     conn: &mut SqliteConnection,
     room: &str,
     domain: &str,
-    reconcile: bool,
+    startup: bool,
 ) -> anyhow::Result<()> {
     let Some(row)=sqlx::query("SELECT c.id,c.state,c.name IS NULL AS private,h.creation,h.origin,h.host,h.roster,h.transition,x.revision
         FROM channels c JOIN authority_heads h ON h.channel=c.id JOIN channel_controls x ON x.channel=c.id
@@ -145,7 +145,7 @@ async fn check_head(
     };
     let admins = state.admins(None);
     let head = admins.as_ref().map(|a| &a.roster);
-    let ownerless = if head.is_none() && reconcile {
+    let ownerless = if head.is_none() && startup {
         state.ownerless_end()
     } else {
         None
@@ -187,7 +187,7 @@ async fn check_head(
     if !valid_owners(&roster.admins, domain, private)
         || (prev.is_none() && principals.iter().all(Option::is_none))
     {
-        if reconcile {
+        if startup {
             // Bind the terminal notice without granting these roles even
             // temporarily. The normal close captures recipients, retires
             // generations and deletes the channel in this same write.
@@ -285,6 +285,14 @@ impl Db {
     /// Run inside startup, before serving any account requests. The same
     /// write lock serializes reconciliation with creation and settlement.
     pub(crate) async fn reconcile_authority(&self, domain: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            hermod_proto::validate_domain(domain).is_ok_and(|name| name == domain),
+            "A canonical server domain is required before checking ownership."
+        );
+        self.index_stored(domain, true).await
+    }
+
+    async fn index_stored(&self, domain: &str, startup: bool) -> anyhow::Result<()> {
         let mut tx = self.begin_write().await?;
         let pending: Vec<String> = sqlx::query_scalar(
             "SELECT c.room_id FROM channels c JOIN authority_heads h ON h.channel=c.id
@@ -294,7 +302,7 @@ impl Db {
         .fetch_all(&mut *tx)
         .await?;
         for room in pending {
-            check_head(&mut tx, &room, domain, true).await?;
+            check_head(&mut tx, &room, domain, startup).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -303,7 +311,9 @@ impl Db {
     /// Serialize a terminal account operation against new local
     /// grants, including when invoked by an offline command.
     pub async fn begin_settlement(&self, id: i64, domain: &str) -> anyhow::Result<()> {
-        self.reconcile_authority(domain).await?;
+        // An offline command may need the index before the first
+        // startup. It must never close other accounts' channels.
+        self.index_stored(domain, false).await?;
         let mut tx = self.begin_write().await?;
         Self::check_settled(&mut tx, id).await?;
         let done = sqlx::query("UPDATE account_lifetimes SET fenced=1 WHERE account=?")
@@ -663,6 +673,20 @@ mod tests {
         db.note_member("den", kim).await?;
         db.close().await;
         let db = Db::open(&path).await?;
+        db.begin_settlement(visitor, HOST).await?;
+        assert!(db.reconcile_authority("").await.is_err());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM channels")
+                .fetch_one(&db.pool)
+                .await?,
+            5
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM member_notices")
+                .fetch_one(&db.pool)
+                .await?,
+            0
+        );
         db.reconcile_authority(HOST).await?;
         for room in ["den", "foreign", "mixed", "empty"] {
             assert!(db.channel_by_room(room).await?.is_none());

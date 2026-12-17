@@ -849,7 +849,8 @@ Every `hermod-server user` command:
   On first startup the server deletes a channel if the signed roster
   has several private Owners, a foreign Owner or no local Owner. It
   closes the current and earlier rooms and queues final notices in
-  one write. Restarting does not repeat the deletion. Unreadable data
+  one write. Restarting does not repeat the deletion. The offline
+  account command never performs startup deletion. Unreadable data
   alone cannot authorize deletion. Staff cannot choose a replacement
   or list private channels.
   Handing over a private channel requires a signed acceptance from a
