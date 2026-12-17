@@ -1072,6 +1072,20 @@ checks the requester's device and continuing place on each page.
 The view contains only the sealed copy of the current joining key.
 Any change of snapshot invalidates the preparation.
 
+For a private channel, the Owner signs the unchanged rules for the
+exact new room and generation. While the Owner is offline the channel
+waits. The server keeps the signed request and proposed head. It
+discards the starting export. On approval the starter submits the
+same draft again. A public channel keeps its room id and skips this
+signature. Only one attempt can win. A competing device with a
+continuing place can retrieve the signed result.
+
+Closing the Owner's account cancels every pending start. An accepted
+successor who still qualifies can continue the roster and approve a
+fresh start. An active account suspension at closure ends the private
+channel even with an accepted successor. Lifting the suspension before
+closure restores the usual succession rules.
+
 Locking joins stops new accounts, including attempts to join directly
 with an encrypted group change. An existing member can keep using the
 room. To join from another phone, the account must prove a current

@@ -1,6 +1,7 @@
 //! Rebuild complete restart coverage from live authority, including the
 //! Removes deferred to later batches. No amount of waiting is evidence.
 use super::{channels::Rules, live::Live, *};
+mod activate;
 use crate::{AppState, federation::keys, history::now};
 use ed25519_dalek::SigningKey;
 use hermod_mls::coverage::{Frozen, Review, Verified};
@@ -213,6 +214,7 @@ impl View {
     }
 }
 struct Checked {
+    rules: Rules,
     view: View,
     verified: Verified,
     place: Signed<Place>,
@@ -264,6 +266,7 @@ impl Checked {
         }
         let place = Signed::sign(&place, signer).context("Invalid continuing place")?;
         Ok(Some(Self {
+            rules,
             view,
             verified,
             place,
@@ -286,6 +289,9 @@ impl AppState {
         };
         if directory(&mut tx, user, session).await?.is_none() {
             return Ok(None);
+        }
+        if let Request::RestartResult { attempt } = ask {
+            return activate::result(&mut tx, session, attempt).await;
         }
         let Some(live) = Live::load(&mut tx, room).await? else {
             return Ok(None);
@@ -323,6 +329,14 @@ impl AppState {
                 })
             }
             Request::Fetch { manifest, index } => checked.view.part(state, manifest, *index),
+            Request::RestartReview { position }
+                if position == &live.at && state.authority.private =>
+            {
+                activate::review(&mut tx, &checked, session, None).await?
+            }
+            Request::ApproveRestart { approval } if state.authority.private => {
+                activate::review(&mut tx, &checked, session, Some(approval)).await?
+            }
             _ => None,
         };
         tx.commit().await?;

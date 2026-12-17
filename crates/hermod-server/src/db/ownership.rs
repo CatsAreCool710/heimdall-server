@@ -840,7 +840,7 @@ impl Db {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use hermod_e2ee::AccountSecret;
     use hermod_proto::{
@@ -883,6 +883,69 @@ mod tests {
         incoming: AccountSecret,
         candidate: Account,
         holding: Id,
+    }
+    pub(in crate::db) async fn restart_member(
+        db: Db,
+        id: String,
+        owner: (i64, AccountSecret),
+        member: (i64, AccountSecret, Account),
+        designate: bool,
+    ) -> anyhow::Result<()> {
+        let pair = Pair::pair(db, id, owner, member).await?;
+        if designate {
+            pair.designate().await?;
+        } else {
+            pair.join().await?;
+        }
+        let mut tx = pair.db.begin_write().await?;
+        crate::db::groups::channels::access_changed(&mut tx, &pair.room, &pair.db.permits).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    pub(in crate::db) async fn continue_after_closure(
+        db: &Db,
+        room: &str,
+        candidate: &Account,
+        incoming: &AccountSecret,
+    ) -> anyhow::Result<ChannelState> {
+        use hermod_proto::control::{rules_hash, transfer::ContinueRoster};
+        let state = db.channel_by_room(room).await?.unwrap().1.unwrap();
+        assert!(state.inheritance.is_some());
+        let admins = state.admins(None).unwrap();
+        let next = admins.next().unwrap().roster(admins.roster.admins);
+        let roster = incoming.sign_roster(&next);
+        let mut rules = state.rules_for(room, None).unwrap();
+        rules.roster = next.index;
+        let policy = incoming.sign_policy(&rules);
+        let mut tx = db.begin_write().await?;
+        let view = view(&mut tx, room, HOST, candidate, None, None)
+            .await?
+            .unwrap();
+        let authority = incoming
+            .sign_owner_change(&OwnerChange {
+                authority: view.head.clone(),
+                actor: candidate.clone(),
+                assignment: view.assignment,
+                operation: Id::fresh(),
+                change: Change::ContinueRoster {
+                    next_roster: Digest(roster.hash()),
+                    carried_rules: Some(rules_hash(&policy)),
+                },
+            })
+            .unwrap();
+        let link = Action::ContinueRoster {
+            link: Box::new(ContinueRoster {
+                authority,
+                next: Carried {
+                    roster,
+                    rules: Some(policy),
+                },
+            }),
+        };
+        assert!(apply(&mut tx, room, HOST, candidate, &link, view.head.revision).await?);
+        crate::db::groups::channels::access_changed(&mut tx, room, &db.permits).await?;
+        tx.commit().await?;
+        Ok(db.channel_by_room(room).await?.unwrap().1.unwrap())
     }
     impl Pair {
         async fn setup() -> anyhow::Result<Self> {

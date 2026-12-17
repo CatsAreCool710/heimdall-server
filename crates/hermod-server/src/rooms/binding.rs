@@ -189,6 +189,9 @@ pub(crate) async fn control(
                 .await
         }
         Request::RestartState { .. }
+        | Request::RestartReview { .. }
+        | Request::RestartResult { .. }
+        | Request::ApproveRestart { .. }
         | Request::Replay { .. }
         | Request::Snapshot { .. }
         | Request::Admissions { .. }
@@ -208,8 +211,13 @@ pub(crate) async fn control(
             if !state.rooms.lock().is_open(conn, room) {
                 return Ok(None);
             }
-            if matches!(&ask, Request::RestartState { .. })
-                || matches!(&ask, Request::Fetch{manifest,..} if manifest.scope.operation==hermod_proto::binding::Operation::StartOver)
+            if matches!(
+                &ask,
+                Request::RestartState { .. }
+                    | Request::RestartReview { .. }
+                    | Request::ApproveRestart { .. }
+                    | Request::RestartResult { .. }
+            ) || matches!(&ask, Request::Fetch{manifest,..} if manifest.scope.operation==hermod_proto::binding::Operation::StartOver && manifest.scope.base>0)
             {
                 return state.restart_state(user, &session, &ask).await;
             }
@@ -353,6 +361,13 @@ pub(crate) async fn control(
             let Some(session) = session else {
                 return Ok(None);
             };
+            if mutation.attempt.operation == hermod_proto::binding::Operation::StartOver {
+                let room = &session.binding().challenge.room;
+                let Some(auth) = state.rooms.lock().pending_key(conn, room) else {
+                    return Ok(None);
+                };
+                return state.restart_submit(user, &session, &mutation, &auth).await;
+            }
             let _writing = state
                 .room_locks
                 .lock(&session.binding().challenge.room)

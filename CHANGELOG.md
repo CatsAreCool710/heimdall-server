@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Require the private Owner's signature for a new group when every device is due to leave. Cancel pending starts on succession and save one winning receipt with the new group.
+
 - Verify every occupied place and removal before serving a frozen view to an eligible restart device.
 
 - End a suspended Owner's private channels at account closure, even with a successor. Check the signed suspension again at closure.

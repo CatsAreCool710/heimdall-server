@@ -153,6 +153,22 @@ impl<'a> Scope<'a> {
         Ok(Ok(()))
     }
 }
+/// A late reply must never discard a newer upload for the same device.
+pub(super) async fn discard_attempt(
+    conn: &mut SqliteConnection,
+    session: &Session,
+    a: &Attempt,
+) -> anyhow::Result<()> {
+    let scope = Scope::new(session, a)?;
+    sqlx::query("DELETE FROM group_uploads WHERE room=? AND actor=? AND scope=?")
+        .bind(scope.room)
+        .bind(scope.actor.0.as_slice())
+        .bind(scope.bound)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// Reassemble against the device's signed manifest inside the accepting
 /// transaction. Deleting the upload rolls back with a failed MLS write.
 pub(super) async fn consume(
@@ -161,6 +177,23 @@ pub(super) async fn consume(
     commit: &Commit,
     now: i64,
 ) -> anyhow::Result<Option<std::collections::HashMap<Object, Vec<u8>>>> {
+    Ok(assemble(conn, session, commit, now)
+        .await?
+        .and_then(|(objects, pages)| pages.is_empty().then_some(objects)))
+}
+
+pub(super) async fn assemble(
+    conn: &mut SqliteConnection,
+    session: &Session,
+    commit: &Commit,
+    now: i64,
+) -> anyhow::Result<
+    Option<(
+        std::collections::HashMap<Object, Vec<u8>>,
+        Vec<(Digest, Vec<u8>)>,
+    )>,
+> {
+    let mut pages = Vec::new();
     let scope = Scope::new(session, &commit.attempt)?;
     let Some(expires) = sqlx::query_scalar::<_, i64>(
         "SELECT expires FROM group_uploads WHERE room=? AND actor=? AND scope=? AND expires>?",
@@ -192,12 +225,14 @@ pub(super) async fn consume(
         let Ok(bytes) = a.finish(now) else {
             return Ok(None);
         };
-        if objects.insert(m.object, bytes).is_some() {
+        if m.object == Object::RestartEvidence {
+            pages.push((m.digest, bytes));
+        } else if objects.insert(m.object, bytes).is_some() {
             return Ok(None);
         }
     }
     scope.discard(conn).await?;
-    Ok(Some(objects))
+    Ok(Some((objects, pages)))
 }
 
 impl Db {
