@@ -1,0 +1,291 @@
+//! The server alone selects and signs a Remove. A departing device
+//! supplies a source fact. It cannot choose a committer or another leaf.
+use super::{live::Live, *};
+use hermod_proposer::Proposer as Signer;
+use hermod_proto::control::Issuance;
+use hermod_proto::proposed::{
+    Authenticated, Cause, Content, Departure, Evidence, Proposed, State, Target,
+};
+
+impl Db {
+    pub(crate) async fn departure(
+        &self,
+        place: &Admission,
+        signed: Signed<Departure>,
+        user: i64,
+        domain: &str,
+    ) -> anyhow::Result<Option<Event>> {
+        let request = signed.digest();
+        let cause = Cause::Left { departure: signed };
+        if !place.group.valid() || !cause.covers_departure(place) {
+            return Ok(None);
+        }
+        let room = &place.group.room;
+        let mut tx = self.begin_write().await?;
+        let local = authority::principal(&mut tx, &place.account.address, domain).await?;
+        if local.as_ref() != Some(&place.account)
+            || !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM account_lifetimes WHERE account=? AND incarnation=?)",
+            )
+            .bind(user)
+            .bind(place.account.incarnation.0.as_slice())
+            .fetch_one(&mut *tx)
+            .await?
+        {
+            return Ok(None);
+        }
+        let Some(mut live) = Live::load(&mut tx, room).await? else {
+            return Ok(None);
+        };
+        if !live.places.contains(place) {
+            return Ok(None);
+        }
+        let source = serde_json::to_vec(place)?;
+        let digest = Digest::of("leave occupied admission", &[&source]);
+        let evidence = Evidence {
+            id: Id::fresh(),
+            source: cause,
+        };
+        let wrote = sqlx::query(
+            "INSERT INTO removal_causes(room,digest,cause,source)
+            VALUES(?,?,?,?) ON CONFLICT(room,digest) DO NOTHING",
+        )
+        .bind(room)
+        .bind(digest.0.as_slice())
+        .bind(serde_json::to_vec(&evidence)?)
+        .bind(source)
+        .execute(&mut *tx)
+        .await?;
+        if wrote.rows_affected() == 1 {
+            live.bump(&mut tx).await?;
+        }
+        tx.commit().await?;
+        Ok(Some(Event::Received { request }))
+    }
+}
+
+pub(super) async fn causes(
+    conn: &mut SqliteConnection,
+    live: &Live,
+) -> anyhow::Result<Vec<(Admission, Evidence)>> {
+    let rows = sqlx::query("SELECT cause,source FROM removal_causes WHERE room=?")
+        .bind(&live.at.group.room)
+        .fetch_all(conn)
+        .await?;
+    let mut all = Vec::new();
+    for row in rows {
+        let evidence: Evidence = serde_json::from_slice(row.try_get("cause")?)?;
+        let target: Admission = serde_json::from_slice(row.try_get("source")?)?;
+        ensure!(
+            live.places.contains(&target) && evidence.source.covers_departure(&target),
+            "Unverified departure"
+        );
+        all.push((target, evidence));
+    }
+    all.sort_by_key(|(a, e)| (a.leaf, e.id.0));
+    Ok(all)
+}
+
+// Evaluate the actual encoding at the maximum attempt id width. An
+// oversized prefix stays held and deferred, never partially authorized.
+fn fits(state: &State) -> bool {
+    let Some(backing) = state.ready_batch() else {
+        return false;
+    };
+    let at = &state.position;
+    let attempt = Attempt {
+        group: at.group.clone(),
+        base: at.epoch,
+        revision: at.revision,
+        control_revision: at.control_revision,
+        operation: Operation::Remove,
+        attempt: Id::fresh(),
+    };
+    Authenticated {
+        attempt,
+        content: Content::Remove { backing },
+    }
+    .encode(at)
+    .is_some()
+}
+
+pub(super) async fn batch(
+    conn: &mut SqliteConnection,
+    live: &mut Live,
+    issuer: Issuance,
+    held: bool,
+    active: &Proposer,
+    prior: Vec<Proposed>,
+) -> anyhow::Result<(State, Vec<Proposed>)> {
+    let mut state = State {
+        issuer,
+        position: live.at.clone(),
+        generation: live.key.generation,
+        batch: Id::fresh(),
+        held,
+        remaining: 0,
+        deferred: vec![],
+        proposals: vec![],
+        available: vec![],
+        missing: vec![],
+        canceled: vec![],
+    };
+    let all = causes(conn, live).await?;
+    let mut saved = Vec::new();
+    let storage = Storage::new(conn);
+    for old in &prior {
+        live.observer.cancel(&storage, old.target.reference)?;
+    }
+    if all.is_empty() || &live.key != active {
+        return Ok((state, saved));
+    }
+    let current = Current {
+        at: &live.at,
+        occupied: &live.places,
+        installed: Some(&live.key),
+    };
+    let signer = Signer::load(&Storage::new(conn), &live.key.key)?;
+    let crypto = Default::default();
+    let mut full = false;
+    for chunk in all.chunk_by(|a, b| a.0.leaf == b.0.leaf) {
+        let (place, e) = &chunk[0];
+        let proposal = match prior.iter().find(|item| item.target.place == *place) {
+            Some(item) => item.proposal.clone(),
+            None => signer.remove(live.observer.target(&current, place)?)?,
+        };
+        let result =
+            live.observer
+                .queue(&Provider::new(conn, &crypto), &proposal, place, &current)?;
+        let target = Target {
+            place: place.clone(),
+            cause: e.id,
+            reference: result.reference,
+            overlaps: chunk[1..].iter().map(|(_, e)| e.id).collect(),
+        };
+        saved.push(Proposed {
+            proposal: proposal.clone(),
+            target: target.clone(),
+        });
+        if !full {
+            state.proposals.push(Proposed {
+                proposal,
+                target: target.clone(),
+            });
+            state.available.push(e.clone());
+            state.available.sort_by_key(|e| e.id.0);
+            if fits(&state) {
+                continue;
+            }
+            state.proposals.pop();
+            state.available.retain(|v| v.id != e.id);
+            full = true;
+        }
+        live.observer
+            .cancel(&Storage::new(conn), result.reference)?;
+        state.deferred.push(target);
+    }
+    state.remaining = state.deferred.len().try_into()?;
+    ensure!(
+        state.matches_roster(&live.places),
+        "Inconsistent proposed removals"
+    );
+    Ok((state, saved))
+}
+// Verify both the signed selection and its live sources in the same
+// transaction as the merge. Deferred members cannot volunteer either.
+pub(super) async fn authorized(
+    conn: &mut SqliteConnection,
+    live: &Live,
+    actor: &Admission,
+) -> anyhow::Result<Option<State>> {
+    let room = &live.at.group.room;
+    if !live.places.contains(actor) {
+        return Ok(None);
+    }
+    let Some(row) =
+        sqlx::query("SELECT state,batch FROM group_batches WHERE room=? AND revision=?")
+            .bind(room)
+            .bind(i64::try_from(live.at.revision)?)
+            .fetch_optional(&mut *conn)
+            .await?
+    else {
+        return Ok(None);
+    };
+    let signed: Signed<State> = serde_json::from_slice(row.try_get("state")?)?;
+    let now = crate::history::now();
+    let keys = sqlx::query(
+        "SELECT generation,key_id,public_key,valid_from,valid_to FROM signing_generations
+        WHERE revoked_at IS NULL AND valid_from<=? AND valid_to>?",
+    )
+    .bind(now)
+    .bind(now)
+    .fetch_all(&mut *conn)
+    .await?;
+    for k in keys {
+        let key = hermod_proto::federation::ServerKey {
+            id: k.try_get("key_id")?,
+            key: k.try_get("public_key")?,
+            generation: u64::try_from(k.try_get::<i64, _>("generation")?)?,
+            since: k.try_get("valid_from")?,
+            expires: k.try_get("valid_to")?,
+        };
+        let Some(state) = signed.open(&key.key) else {
+            continue;
+        };
+        if !key.origin(&live.key.domain).issued(&state.issuer, now)
+            || state.batch.0 != row.try_get::<&[u8], _>("batch")?
+            || state.position != live.at
+            || state.generation != live.key.generation
+            || !state.matches_roster(&live.places)
+            || state.excluded().any(|t| t.place == *actor)
+            || state.ready_batch().is_none()
+        {
+            return Ok(None);
+        }
+        let all = causes(conn, live).await?;
+        if !all.iter().all(|(a, e)| {
+            state
+                .excluded()
+                .any(|t| t.place == *a && (t.cause == e.id || t.overlaps.contains(&e.id)))
+        }) || !state.proposals.iter().all(|p| {
+            all.iter().any(|(a, e)| {
+                p.target.place == *a && p.target.cause == e.id && state.available.contains(e)
+            })
+        }) {
+            return Ok(None);
+        }
+        return Ok(Some(state));
+    }
+    Ok(None)
+}
+
+pub(super) async fn settle(
+    conn: &mut SqliteConnection,
+    places: &mut Vec<Admission>,
+    proposals: &[Proposed],
+) -> anyhow::Result<()> {
+    for p in proposals {
+        let place = &p.target.place;
+        let room = &place.group.room;
+        let source = serde_json::to_vec(place)?;
+        let removed =
+            sqlx::query("DELETE FROM group_admissions WHERE room=? AND leaf=? AND admission=?")
+                .bind(room)
+                .bind(place.leaf)
+                .bind(&source)
+                .execute(&mut *conn)
+                .await?;
+        ensure!(
+            removed.rows_affected() == 1,
+            "Admission changed during removal"
+        );
+        let cleared = sqlx::query("DELETE FROM removal_causes WHERE room=? AND source=?")
+            .bind(room)
+            .bind(source)
+            .execute(&mut *conn)
+            .await?;
+        ensure!(cleared.rows_affected() > 0, "Cause changed during removal");
+        places.retain(|a| a != place);
+    }
+    Ok(())
+}

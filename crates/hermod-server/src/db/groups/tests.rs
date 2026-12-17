@@ -6,6 +6,8 @@ use std::sync::Arc;
 
 const HOST: &str = "example.org";
 
+mod removal;
+
 #[tokio::test(flavor = "multi_thread")]
 async fn public_start_requires_all_parts_and_rolls_back_with_its_receipt() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;

@@ -996,3 +996,10 @@ belongs to one snapshot. If the revision changes during the read,
 start again. Returning members can fetch missed commits and their
 evidence from the same snapshot. A gap in that record requires a
 fresh check of the group. The server never returns a former joining key.
+
+The device that leaves signs its exact place in the group. It can
+deliver that request again after a disconnect. The host records the
+reason before acknowledging it. The remaining devices can verify the
+host's proposed removal against that signed request. Only a member
+outside the target set can commit. The host saves the original
+proposal with the commit for returning devices.

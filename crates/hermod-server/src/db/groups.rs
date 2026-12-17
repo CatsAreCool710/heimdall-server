@@ -19,6 +19,7 @@ use hermod_proto::{
 };
 use sqlx::{Row, SqliteConnection};
 mod live;
+mod removals;
 mod replay;
 mod snapshot;
 
@@ -289,7 +290,10 @@ impl Db {
                     && r.try_get::<i64, _>("epoch")? == base
                     && r.try_get::<Option<&[u8]>, _>("auth_key")? == Some(auth)
             }
-            (Operation::Join | Operation::Rotate | Operation::Renew, Some(r)) => {
+            (
+                Operation::Join | Operation::Rotate | Operation::Renew | Operation::Remove,
+                Some(r),
+            ) => {
                 r.try_get::<&str, _>("phase")? == "active"
                     && r.try_get::<Option<&[u8]>, _>("auth_key")? == Some(auth)
             }
@@ -317,6 +321,7 @@ impl Db {
         let adopting = a.operation == Operation::Adopt;
         let starting = adopting || a.operation == Operation::Create;
         let mut installed = (!adopting).then(|| key.clone());
+        let mut proposals = Vec::new();
         let occupied = if !starting {
             let Some(previous) = live::Live::load(&mut tx, room).await? else {
                 return Ok(refuse(Reason::Stale));
@@ -326,7 +331,7 @@ impl Db {
             if previous.at != at
                 || previous.head.channel != signed.channel
                 || (previous.key != *key) != rotating
-                || previous.held(&mut tx).await?
+                || (a.operation != Operation::Remove && previous.held(&mut tx).await?)
             {
                 let prior = &previous.head.attempt;
                 let winner =
@@ -343,6 +348,17 @@ impl Db {
                 )
                 .await;
             }
+            let backing = if a.operation == Operation::Remove {
+                let Some(state) = removals::authorized(&mut tx, &previous, &signed.actor).await?
+                else {
+                    return Ok(refuse(Reason::MissingProof));
+                };
+                let backing = state.ready_batch().context("Incomplete removal batch")?;
+                proposals = state.proposals;
+                Some(backing)
+            } else {
+                None
+            };
             let change = Submission {
                 channel: &signed.channel,
                 attempt: a,
@@ -350,7 +366,7 @@ impl Db {
                 head: &head,
                 prior: Some((&previous.signed, &previous.head)),
                 next_key: rotating.then_some(key),
-                batch: None,
+                batch: backing.as_ref(),
                 wire,
             };
             let current = Current {
@@ -367,6 +383,7 @@ impl Db {
                 return Ok(refuse(Reason::Invalid));
             }
             let mut places = previous.places;
+            removals::settle(&mut tx, &mut places, &proposals).await?;
             if a.operation == Operation::Join {
                 if let Some(index) = places
                     .iter()
@@ -482,7 +499,7 @@ impl Db {
                 installed,
                 successor: matches!(a.operation, Operation::Adopt | Operation::Rotate)
                     .then(|| key.clone()),
-                proposals: vec![],
+                proposals,
             },
             starting,
         }

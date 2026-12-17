@@ -1,0 +1,273 @@
+use super::*;
+use crate::AppState;
+use hermod_e2ee::{
+    Applied,
+    membership::Enrollment,
+    replay::{Delivery, Judgment},
+    round::{Draft, Join, Snapshot},
+};
+use hermod_proto::{
+    binding::{Group, Proof},
+    proposed::{Proposed, State},
+};
+
+struct Member {
+    user: i64,
+    slot: Enrollment,
+    device: Device,
+    proof: Proof,
+    session: Session,
+}
+
+impl Member {
+    async fn new(db: &Db, group: &Group, name: &str) -> anyhow::Result<Self> {
+        let address = format!("{name}@{HOST}");
+        let secret = AccountSecret::generate();
+        let user = db.create_user(name, "a password").await?.id;
+        db.set_identity(user, &secret.identity_info()).await?;
+        let who = db.local_principal(&address, HOST).await?.unwrap();
+        let mut device = Device::open(None).await?;
+        device.bind(&address).await?;
+        device.set_secret(secret.clone()).await?;
+        let list = secret.sign_device_list(
+            &address,
+            1,
+            vec![DeviceEntry {
+                device: device.id().into(),
+                key: device.device_key(),
+            }],
+        );
+        assert!(db.set_device_list(user, 1, &list, 0, &[]).await?);
+        let slot = device.enroll(&who, group)?;
+        let now = crate::history::now();
+        let pending = Pending::issue(
+            HOST.into(),
+            HOST.into(),
+            who,
+            group.room.clone(),
+            Id::fresh(),
+            now,
+        )
+        .unwrap();
+        let proof = slot.proof(&device, HOST, pending.challenge(), &list)?;
+        let session = pending.accept(proof.clone(), &list, now).unwrap();
+        Ok(Self {
+            user,
+            slot,
+            device,
+            proof,
+            session,
+        })
+    }
+
+    async fn commit(
+        &mut self,
+        db: &Db,
+        room: &RoomKey,
+        key: &Proposer,
+        draft: &Draft,
+    ) -> anyhow::Result<Position> {
+        for part in draft.parts() {
+            assert!(matches!(
+                db.stage_part(self.user, &self.session, part).await?,
+                Some(Event::Received { .. })
+            ));
+        }
+        let m = draft.authorize(&self.device, &self.proof).unwrap();
+        let result = db
+            .group_submit(self.user, &self.session, &m, &room.auth_key(), key)
+            .await?;
+        let Some(Event::Status { status }) = result else {
+            panic!("missing status for {:?}", m.attempt.operation)
+        };
+        assert_eq!(status.outcome, Outcome::Accepted);
+        assert!(self.device.settle(&status)?);
+        Ok(status.current)
+    }
+
+    async fn state(&self, server: &AppState) -> anyhow::Result<Signed<State>> {
+        let Some(Event::State { state }) = server.group_state(self.user, &self.session).await?
+        else {
+            panic!("no signed state")
+        };
+        Ok(state)
+    }
+}
+
+fn delivery<'a>(draft: &'a Draft, proposals: &'a [Proposed]) -> Delivery<'a> {
+    Delivery {
+        attempt: draft.attempt(),
+        actor: draft.actor(),
+        head: draft.head(),
+        wire: draft.object(Object::Commit).unwrap(),
+        sealed_join: draft.object(Object::SealedJoin),
+        proposals,
+        replacement: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signed_departure_is_durable_exact_and_carried_by_another_member() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("depart.db");
+    let config = Arc::new(Config {
+        domain: HOST.into(),
+        ..Default::default()
+    });
+    let db = Db::open(&path).await?;
+    let server = AppState::open(config.clone(), db.clone(), false).await?;
+    let key = server.key_log.current_proposer().await?;
+    let room = RoomKey::random();
+    let group = Device::open(None).await?.fresh_group(&room, 1)?;
+    let mut kim = Member::new(&db, &group, "kim").await?;
+    let mut bo = Member::new(&db, &group, "bo").await?;
+    let channel = Channel {
+        host: HOST.into(),
+        creation: Id::fresh(),
+        origin_hash: first_link(&group.room),
+    };
+    let at = Position {
+        group,
+        epoch: 0,
+        revision: 1,
+        control_revision: 0,
+    };
+    let first = [kim.slot.admission(0, Some(0))?];
+    let base = Base {
+        channel: &channel,
+        at: &at,
+        occupied: &first,
+        installed: Some(&key),
+        previous: None,
+    };
+    let start = kim.device.start_group(&room, &base, &kim.slot)?;
+    let at = kim.commit(&db, &room, &key, &start).await?;
+    let before = live::Live::load(&mut *db.pool.acquire().await?, &room.id())
+        .await?
+        .unwrap();
+    let base = Base {
+        at: &at,
+        previous: Some((&before.signed, &before.head)),
+        ..base
+    };
+    let state = bo.state(&server).await?;
+    let keys = crate::federation::keys::published(&db, crate::history::now()).await?;
+    let origin = keys[0].origin(HOST);
+    let join = bo.device.join_group(
+        &room,
+        &base,
+        &bo.slot,
+        Join {
+            snapshot: Snapshot {
+                info: start.object(Object::SealedInfo).unwrap(),
+                tree: &before.observer.tree()?,
+            },
+            note: b"admission",
+            origin: &origin,
+            state: &state,
+        },
+    )?;
+    let at = bo.commit(&db, &room, &key, &join).await?;
+    assert_eq!(
+        kim.device
+            .receive_change(&room, &base, &delivery(&join, &[]), |_, _| unreachable!())?,
+        Applied::Merged
+    );
+    let place = join.actor();
+    let signed = bo.device.depart(place).unwrap();
+    // Login, device signature and the full occupied place must all agree.
+    assert!(
+        db.departure(place, signed.clone(), kim.user, HOST)
+            .await?
+            .is_none()
+    );
+    assert!(
+        db.departure(&first[0], signed.clone(), bo.user, HOST)
+            .await?
+            .is_none()
+    );
+    let mut other = place.clone();
+    other.admitted = Some(0);
+    assert!(
+        db.departure(&other, signed.clone(), bo.user, HOST)
+            .await?
+            .is_none()
+    );
+    let before = kim.state(&server).await?.open(&origin.key.key).unwrap();
+    assert_eq!(before.position, at);
+    assert!(!before.held);
+    let receipt = db.departure(place, signed.clone(), bo.user, HOST).await?;
+    assert!(matches!(&receipt,Some(Event::Received{request}) if *request==signed.digest()));
+    let pending = kim.state(&server).await?;
+    let batch = pending.open(&origin.key.key).unwrap();
+    assert_eq!(batch.position.epoch, at.epoch);
+    assert_eq!(batch.position.revision, at.revision + 1);
+    assert!(batch.held);
+    assert_eq!(batch.proposals.len(), 1);
+    assert_eq!(batch.proposals[0].target.place, *place);
+    assert!(batch.available[0].source.covers_departure(place));
+    drop(server);
+    db.close().await;
+    let db = Db::open(&path).await?;
+    let server = AppState::open(config, db.clone(), false).await?;
+    assert!(db.departure(place, signed.clone(), bo.user, HOST).await? == receipt);
+    assert_eq!(kim.state(&server).await?, pending);
+    let live = live::Live::load(&mut *db.pool.acquire().await?, &room.id())
+        .await?
+        .unwrap();
+    assert_eq!(live.places.len(), 2);
+    assert!(
+        removals::authorized(&mut *db.pool.acquire().await?, &live, place)
+            .await?
+            .is_none()
+    );
+    let base = Base {
+        at: &live.at,
+        occupied: &live.places,
+        previous: Some((&live.signed, &live.head)),
+        ..base
+    };
+    kim.device
+        .synchronize(&base, &origin, &pending, |_, _| false)?;
+    bo.device
+        .synchronize(&base, &origin, &pending, |_, _| false)?;
+    assert!(
+        bo.device
+            .carry_batch(&room, &base, place, true, |_, _| true)
+            .is_err()
+    );
+    let removal = kim
+        .device
+        .carry_batch(&room, &base, &first[0], true, |a, e| {
+            e.source.covers_departure(a)
+        })?;
+    let at = kim.commit(&db, &room, &key, &removal).await?;
+    assert_eq!(at.epoch, 3);
+    let after = live::Live::load(&mut *db.pool.acquire().await?, &room.id())
+        .await?
+        .unwrap();
+    assert_eq!(after.places, first);
+    assert!(
+        !kim.state(&server)
+            .await?
+            .open(&origin.key.key)
+            .unwrap()
+            .held
+    );
+    assert!(db.departure(place, signed, bo.user, HOST).await?.is_none());
+    let data = sqlx::query_scalar::<_, Vec<u8>>("SELECT evidence FROM group_replay WHERE epoch=3")
+        .fetch_one(&db.pool)
+        .await?;
+    let saved: replay::Saved = serde_json::from_slice(&data)?;
+    assert_eq!(saved.evidence.proposals, batch.proposals);
+    let replay = delivery(&removal, &saved.evidence.proposals);
+    assert_eq!(
+        bo.device.receive_change(&room, &base, &replay, |a, e| {
+            assert_eq!(a, place);
+            assert!(e.source.covers_departure(a));
+            Judgment::Supported
+        })?,
+        Applied::Removed
+    );
+    Ok(())
+}

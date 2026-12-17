@@ -75,12 +75,30 @@ impl Live {
     pub async fn held(&self, conn: &mut SqliteConnection) -> anyhow::Result<bool> {
         Ok(sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM removal_causes WHERE room=?1)
-            OR EXISTS(SELECT 1 FROM room_dues WHERE room=?1)
-            OR EXISTS(SELECT 1 FROM group_batches WHERE room=?1 AND length(backing)>0)",
+            OR EXISTS(SELECT 1 FROM room_dues WHERE room=?1)",
         )
         .bind(&self.at.group.room)
         .fetch_one(conn)
         .await?)
+    }
+    pub async fn bump(&mut self, conn: &mut SqliteConnection) -> anyhow::Result<()> {
+        self.at.revision = self
+            .at
+            .revision
+            .checked_add(1)
+            .context("Revision exhausted")?;
+        sqlx::query("UPDATE room_generations SET revision=? WHERE room=?")
+            .bind(i64::try_from(self.at.revision)?)
+            .bind(&self.at.group.room)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("UPDATE public_heads SET position=?,snapshot=? WHERE room=?")
+            .bind(serde_json::to_vec(&self.at)?)
+            .bind(Id::fresh().0.as_slice())
+            .bind(&self.at.group.room)
+            .execute(conn)
+            .await?;
+        Ok(())
     }
 }
 
@@ -164,10 +182,12 @@ impl AppState {
             return Ok(None);
         }
         let held = live.held(&mut tx).await? || active != live.key;
-        if let Some(row) = sqlx::query("SELECT state,backing FROM group_batches WHERE room=?")
-            .bind(room)
-            .fetch_optional(&mut *tx)
-            .await?
+        let mut prior = Vec::new();
+        if let Some(row) =
+            sqlx::query("SELECT revision,state,backing FROM group_batches WHERE room=?")
+                .bind(room)
+                .fetch_optional(&mut *tx)
+                .await?
         {
             let state: Signed<State> = serde_json::from_slice(row.try_get("state")?)?;
             if state.open(&key.key).is_some_and(|s| {
@@ -179,27 +199,12 @@ impl AppState {
             }) {
                 return Ok(Some(Event::State { state }));
             }
-            // A change of issuer or hold must not contradict an already
-            // observed revision. Never overwrite a pending decision.
-            if !row.try_get::<&[u8], _>("backing")?.is_empty() {
-                return Ok(None);
+            prior = serde_json::from_slice(row.try_get("backing")?)?;
+            // Reuse same-epoch references. Source changes already
+            // advanced the revision, an issuer change alone must too.
+            if row.try_get::<i64, _>("revision")? == i64::try_from(live.at.revision)? {
+                live.bump(&mut tx).await?;
             }
-            live.at.revision = live
-                .at
-                .revision
-                .checked_add(1)
-                .context("Revision exhausted")?;
-            sqlx::query("UPDATE room_generations SET revision=? WHERE room=?")
-                .bind(i64::try_from(live.at.revision)?)
-                .bind(room)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("UPDATE public_heads SET position=?,snapshot=? WHERE room=?")
-                .bind(serde_json::to_vec(&live.at)?)
-                .bind(Id::fresh().0.as_slice())
-                .bind(room)
-                .execute(&mut *tx)
-                .await?;
         }
         let issuer = Issuance {
             domain: ch.hub.clone(),
@@ -207,28 +212,15 @@ impl AppState {
             key: id,
             at: time,
         };
-        let batch = Id::fresh();
-        let state = Signed::sign(
-            &State {
-                issuer,
-                position: live.at.clone(),
-                generation: live.key.generation,
-                batch,
-                held,
-                remaining: 0,
-                deferred: vec![],
-                proposals: vec![],
-                available: vec![],
-                missing: vec![],
-                canceled: vec![],
-            },
-            &signer,
-        )
-        .context("Cannot sign removal state")?;
-        sqlx::query("INSERT INTO group_batches(room,batch,revision,state,backing) VALUES(?,?,?,?,X'')
-            ON CONFLICT(room) DO UPDATE SET batch=excluded.batch,revision=excluded.revision,state=excluded.state")
+        let (selection, saved) =
+            removals::batch(&mut tx, &mut live, issuer, held, &active, prior).await?;
+        let batch = selection.batch;
+        let state = Signed::sign(&selection, &signer).context("Cannot sign removal state")?;
+        sqlx::query("INSERT INTO group_batches(room,batch,revision,state,backing) VALUES(?,?,?,?,?)
+            ON CONFLICT(room) DO UPDATE SET batch=excluded.batch,revision=excluded.revision,state=excluded.state,
+            backing=excluded.backing,nominee=NULL,deadline=NULL")
             .bind(room).bind(batch.0.as_slice()).bind(i64::try_from(live.at.revision)?)
-            .bind(serde_json::to_vec(&state)?).execute(&mut *tx).await?;
+            .bind(serde_json::to_vec(&state)?).bind(serde_json::to_vec(&saved)?).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(Some(Event::State { state }))
     }

@@ -12,6 +12,8 @@ Start with an empty database and a configuration file that `hermod-server config
 
 ### Accounts and logging in
 
+- A signed departure affects just the named admission. Hold the group until a remaining device commits the host's verified Remove.
+
 - Bind tree, sealed joining key and admission pages to a single group revision. Return the original change and its backing for offline replay.
 
 - Verify member renewals, proposer settings and self-joins against the stored public group. Keep the sealed self-join copy for replay.

@@ -41,6 +41,10 @@ pub(super) async fn control(
     }
     let host = &state.config.domain;
     match ask {
+        Request::Leave { place, departure } => {
+            let _writing = state.room_locks.lock(&place.group.room).await;
+            state.db.departure(&place, departure, user, host).await
+        }
         Request::Proposer { lookup } => {
             Ok(state
                 .key_log
