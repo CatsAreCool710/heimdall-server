@@ -297,7 +297,7 @@ async fn check_head(
     Ok(())
 }
 
-/// A pre-upgrade deletion did not name an account lifetime. Only the
+/// A pre-upgrade deletion or departure lacks the exact identity. Only the
 /// migration can schedule this closure. Recheck both identities, even
 /// when an offline command already verified this channel's ownership.
 async fn close_old_deletions(conn: &mut SqliteConnection, domain: &str) -> anyhow::Result<()> {
@@ -1074,8 +1074,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unbound_old_guest_passes_and_pending_expiry_close_once() -> anyhow::Result<()> {
-        use hermod_proto::{JoinTicket, due::Due};
+    async fn unbound_old_guest_passes_and_departures_close_once() -> anyhow::Result<()> {
+        use hermod_proto::JoinTicket;
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("guests.db");
         let db = before_upgrade(&path).await?;
@@ -1098,11 +1098,17 @@ mod tests {
                 1000,
             )
         };
-        let due = |room| Due::GuestEnded {
-            account: "bo@example.org".into(),
-            accept: Box::new(pass(room)),
-        };
-        for room in ["over", "still", "done", "kept", "clear"] {
+        let due = |room| serde_json::json!({"guest_ended":{"account":"bo@example.org","accept":pass(room)}});
+        async fn seed(db: &Db, room: &str, id: i64, due: serde_json::Value) -> anyhow::Result<()> {
+            sqlx::query("INSERT INTO room_dues(room,id,due,made_at) VALUES(?,?,?,5000)")
+                .bind(room)
+                .bind(id)
+                .bind(due.to_string())
+                .execute(&db.pool)
+                .await?;
+            Ok(())
+        }
+        for room in ["over", "still", "done", "kept", "clear", "left", "idle"] {
             existing(&db, room, &roster(room), kim).await?;
             db.create_room(room, b"auth", b"sealed", b"tree", false, None)
                 .await?
@@ -1121,17 +1127,37 @@ mod tests {
             .execute(&db.pool)
             .await?;
         }
-        db.add_due("over", &due("over"), 5000).await?;
-        let id = db.add_due("done", &due("done"), 5000).await?;
-        db.dues_done("done", &[id]).await?;
+        for room in ["over", "done"] {
+            seed(&db, room, 1, due(room)).await?;
+        }
+        let leave = |room: &str| {
+            serde_json::json!({"left":{"leave":{
+                "room":room,"group":"YWJj","leaf":1,"at":1000,"signature":"YWJj"
+            }}})
+        };
+        seed(&db, "left", 1, leave("left")).await?;
+        seed(&db, "done", 2, leave("done")).await?;
+        db.dues_done("done", &[1, 2]).await?;
+        seed(&db, "idle", 1, serde_json::json!({"idle":{"days":30}})).await?;
         db.follow_room("over", "hermod.test", 100).await?;
         db.close().await;
         let db = Db::open(&path).await?;
         db.index_stored(HOST, false).await?;
         assert!(db.channel_by_room("over").await?.is_some());
         db.reconcile_authority(HOST).await?;
-        for room in ["over", "still"] {
+        for room in ["over", "still", "left"] {
             assert!(db.channel_by_room(room).await?.is_none());
+        }
+        for sql in [
+            "SELECT count(*) FROM room_dues WHERE room='idle'",
+            "SELECT count(*) FROM sqlite_master WHERE name='channel_leavers'",
+        ] {
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>(sql)
+                    .fetch_one(&db.pool)
+                    .await?,
+                0
+            );
         }
         assert!(db.next_notice(kim, None).await?.is_some());
         let queued = db.waiting_deliveries("hermod.test", 10).await?;
@@ -1142,15 +1168,18 @@ mod tests {
                 "SELECT count(*) FROM channel_retirements WHERE ended AND generation=1",
             )
         };
-        assert_eq!(count().fetch_one(&db.pool).await?, 2);
+        assert_eq!(count().fetch_one(&db.pool).await?, 3);
         existing(&db, "over", &roster("over"), kim).await?;
-        db.add_due("over", &due("over"), 5100).await?;
-        db.add_due("clear", &due("clear"), 5100).await?;
+        existing(&db, "left", &roster("left"), kim).await?;
+        seed(&db, "left", 2, leave("left")).await?;
+        for room in ["over", "clear"] {
+            seed(&db, room, 2, due(room)).await?;
+        }
         db.close().await;
         let db = Db::open(&path).await?;
         db.reconcile_authority(HOST).await?;
-        assert_eq!(count().fetch_one(&db.pool).await?, 2);
-        for room in ["over", "done", "clear", "kept"] {
+        assert_eq!(count().fetch_one(&db.pool).await?, 3);
+        for room in ["over", "done", "clear", "kept", "left", "idle"] {
             assert!(db.channel_by_room(room).await?.is_some());
         }
         assert_eq!(

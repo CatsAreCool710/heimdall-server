@@ -125,6 +125,48 @@ async fn visit(started: &mut Started) -> anyhow::Result<(Guest, Draft)> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_late_departure_needs_the_exact_admission_after_the_account_leaves() -> anyhow::Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("leave.db");
+    let mut group = channel_in(Db::open(&path).await?, "bo", true, true).await?;
+    let (guest, join) = visit(&mut group).await?;
+    let Started {
+        server, kim, bo, ..
+    } = group;
+    let place = join.actor();
+    let departure = bo.device.depart(place).unwrap();
+    assert!(server.db.forget_member(&guest.room, bo.user).await?);
+    assert!(!server.db.is_member(&guest.room, bo.user).await?);
+    server.db.close().await;
+    drop(server);
+    let db = Db::open(&path).await?;
+    let count = || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM removal_causes");
+    assert!(
+        db.departure(place, departure.clone(), kim.user, HOST)
+            .await?
+            .is_none()
+    );
+    let mut reused = place.clone();
+    reused.admitted = Some(place.admitted.unwrap() + 1);
+    assert!(
+        db.departure(&reused, departure.clone(), bo.user, HOST)
+            .await?
+            .is_none()
+    );
+    assert_eq!(count().fetch_one(&db.pool).await?, 0);
+    for _ in 0..2 {
+        assert!(matches!(
+            db.departure(place, departure.clone(), bo.user, HOST).await?,
+            Some(Event::Received { request }) if request == departure.digest()
+        ));
+        assert_eq!(count().fetch_one(&db.pool).await?, 1);
+    }
+    assert!(!db.is_member(&guest.room, bo.user).await?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn guest_expiry_after_an_outage_is_atomic_and_replayable() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("guest.db");

@@ -594,6 +594,13 @@ same notice and retirement path. A completed expiry or a guest
 already kept as a member does not trigger closure. This check
 excludes replacement channels and groups created after the upgrade.
 
+Migration 0035 applies the same rule to pending departures that
+identify only a leaf. It discards old requests to scan for idle
+devices. The server starts measuring inactivity at adoption. It
+no longer stores a list of former members to authorize departures.
+An offline device can deliver its signed departure after reconnecting
+if the same account and device still occupy that exact admission.
+
 A channel is on this server only, or open to other servers.
 
 - A channel on this server only is written with `&` in front and no

@@ -225,11 +225,8 @@ pub(crate) async fn sweeper(state: AppState) {
     }
 }
 
-/// Asks the members of each room where something was said since its
-/// keys were last refreshed, long enough ago, for fresh keys, and to take
-/// out the devices that stayed away longer than the server allows. A
-/// room nobody has open waits for someone to open it, and a room that
-/// has a refresh waiting gets no other.
+/// Ask for fresh keys in active rooms. Only the host observing an
+/// adopted group can identify idle devices and propose their removal.
 pub(crate) async fn ask_refreshes(state: &AppState, now: i64) -> anyhow::Result<()> {
     let settings = state.settings();
     let every = i64::from(settings.refresh_hours) * 3600;
@@ -247,18 +244,7 @@ pub(crate) async fn ask_refreshes(state: &AppState, now: i64) -> anyhow::Result<
                 .observe_idle(&room, now, crate::clock::may_delete_by_time())
                 .await?;
             state.rooms.lock().stop_paused();
-        } else if !waiting
-            .iter()
-            .any(|(_, due)| matches!(due, Due::Idle { .. }))
-        {
-            raise(
-                state,
-                &room,
-                Due::Idle {
-                    days: settings.idle_days,
-                },
-            )
-            .await?;
+            crate::rooms::nomination::publish(state, &room, now, false).await?;
         }
         state.db.refreshed(&room, now).await?;
     }
@@ -324,10 +310,8 @@ mod tests {
         out
     }
 
-    /// A room where something was said is asked for fresh keys once the
-    /// time comes, with how long devices may stay away; one nobody has
-    /// open waits until someone does; neither is asked again before
-    /// something is said again, and never twice while one waits.
+    /// Refresh a used room once. Without an observed group the host
+    /// cannot nominate anyone to remove an idle device.
     #[tokio::test]
     async fn rooms_where_something_was_said_are_asked_for_fresh_keys() {
         let keys = crate::config::KeysSection {
@@ -344,7 +328,7 @@ mod tests {
         ask_refreshes(&state, now + every - 1).await.unwrap();
         assert!(asked(&mut kim_rx).is_empty());
         ask_refreshes(&state, now + every).await.unwrap();
-        assert_eq!(asked(&mut kim_rx), [Due::Refresh, Due::Idle { days: 45 }]);
+        assert_eq!(asked(&mut kim_rx), [Due::Refresh]);
         assert_eq!(
             state.db.refreshes_due(now + every, every).await.unwrap(),
             ["empty"]
@@ -356,7 +340,7 @@ mod tests {
         state.db.note_said("used", now + 3 * every).await.unwrap();
         ask_refreshes(&state, now + 3 * every).await.unwrap();
         assert!(asked(&mut kim_rx).is_empty());
-        assert_eq!(state.db.dues("used").await.unwrap().len(), 2);
+        assert_eq!(state.db.dues("used").await.unwrap(), [(1, Due::Refresh)]);
     }
 
     /// What a server's owners set from the apps counts over the config
@@ -390,7 +374,7 @@ mod tests {
         ask_refreshes(&state, now + 4 * 3600).await.unwrap();
         assert!(asked(&mut kim_rx).is_empty());
         ask_refreshes(&state, now + 6 * 3600).await.unwrap();
-        assert_eq!(asked(&mut kim_rx), [Due::Refresh, Due::Idle { days: 60 }]);
+        assert_eq!(asked(&mut kim_rx), [Due::Refresh]);
     }
 
     /// A connection of `account` with `room` open, and what it is sent.
@@ -463,7 +447,7 @@ mod tests {
         let (kim, mut kim_rx) = connect(&state, "kim@example.org", "r");
         let (bo, mut bo_rx) = connect(&state, "bo@example.org", "r");
         let first = raise(&state, "r", Due::Refresh).await.unwrap();
-        let second = raise(&state, "r", Due::Idle { days: 90 }).await.unwrap();
+        let second = raise(&state, "r", Due::Refresh).await.unwrap();
         // Kim's device, longest in the room, is asked to carry both;
         // nobody else hears of them.
         assert_eq!(dues(&mut kim_rx), [(first, true), (second, true)]);
@@ -491,7 +475,7 @@ mod tests {
         assert_eq!(dues(&mut bo_rx), [(second, true)]);
 
         // A commit that carries the other out makes it done; nobody is
-        // told of a refresh or an idle device's going.
+        // told of a refresh.
         carried(&state, bo, "r", &[second]).await.unwrap();
         assert!(state.db.dues("r").await.unwrap().is_empty());
         assert!(

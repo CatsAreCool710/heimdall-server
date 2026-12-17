@@ -6827,11 +6827,8 @@ async fn one_other_server_holds_half_of_a_channels_places() {
     here.open(&key, None).await;
     // Sam leaves the channel for good. His place is free on
     // example.org, and Bo takes it.
-    sam.ask(RoomRequest::LeaveChannel {
-        room: room.clone(),
-        leave: None,
-    })
-    .await;
+    sam.ask(RoomRequest::LeaveChannel { room: room.clone() })
+        .await;
     settles("example.org forgot that Sam was a member", || async {
         all[0].db.members_of_server(&room, NET).await.unwrap() == 1
     })
@@ -7154,23 +7151,12 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
         person
             .find(|e| match e {
                 RoomEvent::Passes { guests, .. } if guests.is_empty() => Some(()),
-                RoomEvent::Due {
-                    due: Due::GuestEnded { .. },
-                    ..
-                } => panic!("unexpected guest carrier"),
+                RoomEvent::Due { carry: true, .. } => panic!("unexpected guest carrier"),
                 _ => None,
             })
             .await;
     }
-    assert!(
-        all[0]
-            .db
-            .dues(&room)
-            .await
-            .unwrap()
-            .iter()
-            .all(|(_, d)| !matches!(d, Due::GuestEnded { .. }))
-    );
+    assert!(all[0].db.dues(&room).await.unwrap().is_empty());
     assert!(signed.holds(&room, &bo_secret.identity_key()));
     assert!(clock() <= before + 6, "the pass ended late");
     // Bo is no member any more, and the pass is used up.

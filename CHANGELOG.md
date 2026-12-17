@@ -4,6 +4,10 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Accept departures only for signed, occupied admissions, even after the account leaves. Retire former-member tracking and bare guest and idle requests.
+
+- Close an old, unadopted channel once if a pending departure names only a leaf. Discard old idle scans and start observation at adoption.
+
 - End guest passes without asking a carrier to remove anyone on a bare acceptance. Only an occupied admission can receive a Remove.
 
 - Close a frozen pre-upgrade private group once if an outstanding guest restriction or pending expiry has no verifiable device admission. Keep completed removals and ordinary memberships.

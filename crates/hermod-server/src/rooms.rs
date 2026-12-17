@@ -4111,22 +4111,9 @@ async fn handle_inner(
             state.rooms.lock().broadcast_all(&room, &passes);
         }
         RoomRequest::Leave { room } => state.rooms.lock().leave(conn, &room),
-        RoomRequest::LeaveChannel { room, leave } => {
+        RoomRequest::LeaveChannel { room } => {
             if !valid_room(&room) {
                 return Ok(());
-            }
-            // What the device signed to leave the group goes to those
-            // still in it, whose devices take its place out.
-            // A device that was not connected when its account left sends
-            // its own leave later, without the room open: taken from an
-            // account that left lately.
-            if let Some(leave) = leave.filter(|l| l.room == room)
-                && (open(&room)
-                    || db
-                        .may_leave(&room, user_id, history::now() - crate::dues::KEEP_SECONDS)
-                        .await?)
-            {
-                crate::dues::raise(state, &room, Due::Left { leave }).await?;
             }
             // Held as an open of the room holds it: the place is given
             // up before anyone else is counted for it.

@@ -7980,28 +7980,14 @@ async fn a_full_channel_takes_no_new_members_not_even_staff() {
         }
         panic!("the channel never had {most} members");
     }
-    send_room(
-        &mut sam.ws,
-        RoomRequest::LeaveChannel {
-            room: club.id(),
-            leave: None,
-        },
-    )
-    .await;
+    send_room(&mut sam.ws, RoomRequest::LeaveChannel { room: club.id() }).await;
     members(&server, &club, 1).await;
     ana.open(&club).await;
     send_room(&mut ana.ws, RoomRequest::Leave { room: club.id() }).await;
     full(&mut sam, &club, 2).await;
     // Nobody on the server staff can clear a particular place.
     // Ana leaves for good, freeing a place for Sam.
-    send_room(
-        &mut ana.ws,
-        RoomRequest::LeaveChannel {
-            room: club.id(),
-            leave: None,
-        },
-    )
-    .await;
+    send_room(&mut ana.ws, RoomRequest::LeaveChannel { room: club.id() }).await;
     members(&server, &club, 1).await;
     sam.open(&club).await;
     members(&server, &club, 2).await;
@@ -10861,10 +10847,7 @@ async fn a_join_with_a_ticket_carries_what_the_members_devices_check() {
     created(answer(&mut sam).await);
     send_room(
         &mut sam.ws,
-        RoomRequest::LeaveChannel {
-            room: room.clone(),
-            leave: None,
-        },
+        RoomRequest::LeaveChannel { room: room.clone() },
     )
     .await;
     let refused_as = |why| RoomEvent::TicketRefused {
@@ -12910,24 +12893,10 @@ async fn a_guest_is_put_out_when_the_pass_ends() {
         (before + 4..=before + 9).contains(&after),
         "{before} {after}"
     );
-    assert!(
-        server
-            .db
-            .dues(&room)
-            .await
-            .unwrap()
-            .iter()
-            .all(|(_, d)| !matches!(d, Due::GuestEnded { .. }))
-    );
+    assert!(server.db.dues(&room).await.unwrap().is_empty());
     for person in [&mut kim, &mut ana] {
         let passes = wait_room(&mut person.ws, |e| {
-            assert!(!matches!(
-                e,
-                RoomEvent::Due {
-                    due: Due::GuestEnded { .. },
-                    ..
-                }
-            ));
+            assert!(!matches!(e, RoomEvent::Due { carry: true, .. }));
             matches!(e, RoomEvent::Passes { .. })
         })
         .await;
@@ -13336,12 +13305,10 @@ async fn next_due(ws: &mut Ws) -> RoomEvent {
     }
 }
 
-/// A device that was not connected when its account left a channel
-/// sends its signed leave later, without the room open: it is due to
-/// those still there. A leave from an account that was never a member
-/// is not.
+/// Leaving a channel frees the account's place. There is no removal
+/// request until a signed departure for an occupied leaf arrives.
 #[tokio::test]
-async fn a_late_leave_is_taken_from_an_account_that_left() {
+async fn leaving_a_channel_alone_does_not_request_a_removal() {
     let server = start().await;
     server.db.set_admin("Kim", true).await.unwrap();
     let mut kim = connect(&server.url, "Kim").await;
@@ -13349,43 +13316,16 @@ async fn a_late_leave_is_taken_from_an_account_that_left() {
     let mut sam = connect(&server.url, "Sam").await;
     sam.open(&club).await;
     let sam_id = server.db.find_user("Sam").await.unwrap().unwrap().id;
-    let mut ana = connect(&server.url, "Ana").await;
-    let leave = |leaf| RoomRequest::LeaveChannel {
-        room: club.id(),
-        leave: Some(hermod_proto::due::SignedLeave {
-            room: club.id(),
-            group: b"group".to_vec(),
-            leaf,
-            at: 1,
-            signature: vec![1; 64],
-        }),
-    };
-    send_room(
-        &mut sam.ws,
-        RoomRequest::LeaveChannel {
-            room: club.id(),
-            leave: None,
-        },
-    )
-    .await;
+    assert!(server.db.is_member(&club.id(), sam_id).await.unwrap());
+    send_room(&mut sam.ws, RoomRequest::LeaveChannel { room: club.id() }).await;
     for _ in 0..200 {
         if !server.db.is_member(&club.id(), sam_id).await.unwrap() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    send_room(&mut ana.ws, leave(9)).await;
-    send_room(&mut sam.ws, leave(3)).await;
-    let due = next_due(&mut kim.ws).await;
-    let RoomEvent::Due {
-        carry: true,
-        due: Due::Left { leave },
-        ..
-    } = due
-    else {
-        panic!("{due:?}");
-    };
-    assert_eq!(leave.leaf, 3);
+    assert!(!server.db.is_member(&club.id(), sam_id).await.unwrap());
+    assert!(server.db.dues(&club.id()).await.unwrap().is_empty());
 }
 
 /// An account signs a new list of its devices: the device longest in
@@ -13823,10 +13763,7 @@ async fn only_deletion_frees_an_empty_private_channel() {
     private_channel(&mut kim, &den, &admin).await;
     kim.open(&den).await;
     let open = plain_channel(&mut kim, "Club").await;
-    let leave = |room: &RoomKey| RoomRequest::LeaveChannel {
-        room: room.id(),
-        leave: None,
-    };
+    let leave = |room: &RoomKey| RoomRequest::LeaveChannel { room: room.id() };
     send_room(&mut kim.ws, leave(&open)).await;
     send_room(&mut kim.ws, leave(&den)).await;
     // The reply follows both leave requests on the same socket.

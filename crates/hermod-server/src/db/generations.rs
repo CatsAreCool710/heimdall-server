@@ -59,7 +59,6 @@ pub(super) async fn end(conn: &mut SqliteConnection, room: &str) -> anyhow::Resu
         "DELETE FROM removal_causes WHERE room=?",
         "DELETE FROM room_dues WHERE room=?",
         "DELETE FROM room_retention WHERE room=?",
-        "DELETE FROM channel_leavers WHERE room=?",
         "UPDATE room_generations SET phase='ended',epoch=0,revision=revision+1,opened=NULL,cutover=NULL WHERE room=? AND phase!='ended'",
     ] {
         sqlx::query(sql).bind(room).execute(&mut *conn).await?;

@@ -938,11 +938,8 @@ async fn for_hub(
         }
         // The account leaves the channel for good: its server there
         // forgets the membership. Here the room closes as for `leave`.
-        RoomRequest::LeaveChannel { room, leave } => {
-            pass(RoomRequest::LeaveChannel {
-                room: room.clone(),
-                leave,
-            });
+        RoomRequest::LeaveChannel { room } => {
+            pass(RoomRequest::LeaveChannel { room: room.clone() });
             federation.follow.state.lock().drop_open(conn, &room, hub);
         }
         RoomRequest::TalkStart {
