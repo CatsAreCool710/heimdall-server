@@ -14,6 +14,16 @@ pub(super) struct Live {
 }
 
 impl Live {
+    pub fn member(&self, session: &Session) -> Option<&Admission> {
+        let b = session.binding();
+        self.places.iter().find(|p| {
+            p.account == b.challenge.account
+                && p.device == b.membership.cert.device
+                && p.device_key.as_slice() == b.membership.cert.key
+                && p.membership_key == b.membership_key
+        })
+    }
+
     pub async fn load(conn: &mut SqliteConnection, room: &str) -> anyhow::Result<Option<Self>> {
         let Some(row) = sqlx::query(
             "SELECT p.position,p.proposer,p.signed_head,p.mls_group,g.generation,g.revision,g.epoch

@@ -320,6 +320,82 @@ async fn public_start_requires_all_parts_and_rolls_back_with_its_receipt() -> an
         previous: Some((draft.head(), &first)),
     };
     device.synchronize(&base, &origin, &state, |_, _| false)?;
+    use hermod_e2ee::admission::{Gate, Review};
+    assert_eq!(
+        device.review(&base, true, |_| Review::Authorized(&list))?,
+        Gate::Released
+    );
+    let request = db
+        .report_snapshot(user, &session, &position, snapshot)
+        .await?;
+    assert!(
+        matches!(request,Some(Event::RefreshInfo{snapshot:s,context,tree,..}) if s==snapshot&&context==first.context&&tree==first.tree)
+    );
+    assert!(
+        db.report_snapshot(user, &session, &position, snapshot)
+            .await?
+            .is_none()
+    );
+    assert!(db.can_refresh(user, &session, &position).await?);
+    let repair = device.repair_info(&room, &base, &occupied[0], snapshot)?;
+    let fix = repair.authorize(&device, &proof).unwrap();
+    for part in repair.parts() {
+        assert_eq!(part.manifest.object, Object::SealedInfo);
+        assert!(matches!(
+            db.stage_part(user, &session, part).await?,
+            Some(Event::Received { .. })
+        ));
+    }
+    let result = db.group_submit(user, &session, &fix, &auth, &key).await?;
+    assert!(db.group_submit(user, &session, &fix, &auth, &key).await? == result);
+    let Some(Event::Status { status: fixed }) = result else {
+        panic!("repair lost")
+    };
+    assert_eq!(fixed.current, position);
+    assert_eq!(fixed.outcome, Outcome::Accepted);
+    assert!(device.settle(&fixed)?);
+    let Some(Event::Snapshot {
+        snapshot: new_id,
+        head: new_head,
+        tree: new_tree,
+        sealed_info: new_info,
+        ..
+    }) = db
+        .group_snapshot(
+            user,
+            &session,
+            &Request::Snapshot {
+                position: position.clone(),
+            },
+        )
+        .await?
+    else {
+        panic!("no repaired head")
+    };
+    assert_ne!(snapshot, new_id);
+    assert_eq!(new_head, head);
+    assert_eq!(new_tree.digest, tree.digest);
+    assert!(new_info.matches(repair.object(Object::SealedInfo).unwrap()));
+    assert!(
+        db.report_snapshot(user, &session, &position, snapshot)
+            .await?
+            .is_none()
+    );
+    assert!(
+        db.group_snapshot(
+            user,
+            &session,
+            &Request::Fetch {
+                manifest: tree.as_ref().clone(),
+                index: 0
+            }
+        )
+        .await?
+        .is_none()
+    );
+    let snapshot = new_id;
+    let tree = new_tree;
+    device.synchronize(&base, &origin, &state, |_, _| false)?;
     let renewal = device.renew_group(&room, &base, &occupied[0])?;
     for part in renewal.parts() {
         assert!(matches!(

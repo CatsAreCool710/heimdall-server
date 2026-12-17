@@ -977,6 +977,12 @@ identity requires a fresh check before another change.
 
 ## Starting an encrypted group
 
+If the joining key cannot be opened, report that snapshot. The host
+asks current members to seal the joining key again. It accepts one
+answer for the unchanged group and retires all pages of the old
+snapshot. A repair never discloses a new joining key to the host.
+If no device can verify the accepted group, sending stays paused.
+
 On creation and adoption the host verifies the initial public tree
 with OpenMLS. The initial joining key is visible to the host during
 this operation. There is no conversation in that starting epoch.

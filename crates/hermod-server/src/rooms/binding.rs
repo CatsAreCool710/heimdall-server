@@ -163,6 +163,67 @@ pub(super) async fn control(
             }
             state.db.group_snapshot(user, &session, &ask).await
         }
+        Request::SnapshotFailed {
+            ref position,
+            snapshot,
+            ..
+        } => {
+            let room = &position.group.room;
+            let _writing = state.room_locks.lock(room).await;
+            let Some(session) = state
+                .rooms
+                .lock()
+                .conns
+                .get(&conn)
+                .and_then(|c| c.binding.current.clone())
+            else {
+                return Ok(None);
+            };
+            let Some(event) = state
+                .db
+                .report_snapshot(user, &session, position, snapshot)
+                .await?
+            else {
+                return Ok(None);
+            };
+            let candidates = {
+                let rooms = state.rooms.lock();
+                rooms
+                    .conns
+                    .iter()
+                    .filter_map(|(&id, c)| {
+                        let peer = c.binding.current.as_ref()?;
+                        (id != conn
+                            && rooms.is_open(id, room)
+                            && peer.binding().challenge.room == *room)
+                            .then(|| (id, c.user_id, peer.clone()))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            for (id, account, peer) in candidates {
+                if state.db.can_refresh(account, &peer, position).await? {
+                    let rooms = state.rooms.lock();
+                    if rooms
+                        .conns
+                        .get(&id)
+                        .and_then(|c| c.binding.current.as_ref())
+                        .is_some_and(|s| Arc::ptr_eq(s, &peer))
+                    {
+                        rooms.send(
+                            id,
+                            &hermod_proto::RoomEvent::Group {
+                                answer: Box::new(event.clone()),
+                            },
+                        );
+                    }
+                }
+            }
+            let request = hermod_proto::record::Digest::of(
+                "failed group snapshot",
+                &[&serde_json::to_vec(&ask)?],
+            );
+            Ok(Some(Event::Received { request }))
+        }
         Request::State { room } => {
             let _writing = state.room_locks.lock(&room).await;
             let session = {

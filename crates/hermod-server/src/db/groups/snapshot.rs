@@ -118,13 +118,7 @@ impl Db {
         };
         let mut scope = live.head.attempt.clone();
         scope.control_revision = live.at.control_revision;
-        let b = session.binding();
-        let existing = live.places.iter().any(|p| {
-            p.account == b.challenge.account
-                && p.device == b.membership.cert.device
-                && p.device_key.as_slice() == b.membership.cert.key
-                && p.membership_key == b.membership_key
-        });
+        let existing = live.member(session).is_some();
         scope.operation = if existing {
             Operation::Renew
         } else {

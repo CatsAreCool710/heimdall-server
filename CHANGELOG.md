@@ -12,6 +12,8 @@ Start with an empty database and a configuration file that `hermod-server config
 
 ### Accounts and logging in
 
+- An authorized member can replace a damaged sealed joining key for the same head. A repair never replaces the tree or advances the epoch.
+
 - Check every local group admission when a signed device list changes. Keep proof when a later list restores the device.
 
 - A signed departure affects just the named admission. Hold the group until a remaining device commits the host's verified Remove.

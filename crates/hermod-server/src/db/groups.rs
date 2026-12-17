@@ -22,6 +22,7 @@ mod lists;
 mod live;
 pub(super) use lists::changed as directory_changed;
 mod removals;
+mod repair;
 mod replay;
 mod snapshot;
 
@@ -253,13 +254,16 @@ impl Db {
         let Some(list) = directory(&mut tx, user, session).await? else {
             return Ok(None);
         };
-        let Some(Change::Advance { commit, head }) = m.verified(session, &list, now) else {
+        let Some(change) = m.verified(session, &list, now) else {
             return Ok(None);
         };
         let digest = m.digest();
         if let Some(answer) = outcome(&mut tx, session, a, digest).await? {
             return Ok(Some(answer));
         }
+        let Change::Advance { commit, head } = change else {
+            return repair::replace(tx, session, m, change, key, now).await;
+        };
         let Some(signed) = head.open(&session.binding().membership.cert.key) else {
             return Ok(None);
         };
