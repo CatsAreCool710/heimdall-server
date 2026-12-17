@@ -606,6 +606,15 @@ impl Db {
         }
         .persist(&mut tx, now)
         .await?;
+        if a.operation == Operation::Renew {
+            // Only a newly accepted, verified path update fulfills a
+            // refresh. A replay answered above cannot clear later work.
+            sqlx::query("DELETE FROM room_dues WHERE room=? AND due=?")
+                .bind(room)
+                .bind(serde_json::to_string(&hermod_proto::due::Due::Refresh)?)
+                .execute(&mut *tx)
+                .await?;
+        }
         if starting && !contacts::start(&mut tx, &signed, &occupied).await? {
             return Ok(refuse(Reason::Unavailable));
         }

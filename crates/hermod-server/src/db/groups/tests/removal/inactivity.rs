@@ -42,7 +42,22 @@ pub(super) async fn exercise(
     bo.device
         .synchronize(&base, &origin, &original, |_, _| false)?;
     let renew = bo.device.renew_group(room, &base, place)?;
+    let refresh = hermod_proto::due::Due::Refresh;
+    let rules = hermod_proto::due::Due::Rules;
+    let control = db.add_due(&name, &rules, now).await?;
+    db.add_due(&name, &refresh, now).await?;
+    db.add_due(&name, &refresh, now).await?;
+    db.add_due("other", &refresh, now).await?;
     let at = bo.commit(db, room, &prior.key, &renew).await?;
+    assert_eq!(db.dues(&name).await?, [(control, rules)]);
+    assert_eq!(db.dues("other").await?.len(), 1);
+    let later = db.add_due(&name, &refresh, now).await?;
+    let m = renew.authorize(&bo.device, &bo.proof).unwrap();
+    let answer = db
+        .group_submit(bo.user, &bo.session, &m, &room.auth_key(), &prior.key)
+        .await?;
+    assert!(matches!(answer,Some(Event::Status{status}) if status.outcome==Outcome::Accepted));
+    assert_eq!(db.dues(&name).await?.last(), Some(&(later, refresh)));
     kim.device
         .receive_change(room, &base, &delivery(&renew, &[]), |_, _| unreachable!())?;
     // The renewal won the race before a sweep for the original interval.

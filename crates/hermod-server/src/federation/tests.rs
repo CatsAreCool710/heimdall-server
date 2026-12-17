@@ -2372,7 +2372,6 @@ async fn a_change_to_a_group_turned_away_on_the_link_is_answered_for_its_room() 
             epoch: 3,
             commit: vec![1],
             group_info: vec![2],
-            dues: Vec::new(),
         },
     };
     let rejected = |event: RoomEvent| match event {

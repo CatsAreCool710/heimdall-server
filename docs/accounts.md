@@ -6,6 +6,13 @@ or anyone else, see someone's contacts or channels, join their
 conversations or listen in: the server does not have that to show. See
 [Privacy for operators](privacy-for-operators.md).
 
+## Room key renewal
+
+Routine room renewals use a separate request. A verified renewal
+completes outstanding refresh work for that room. A history request
+finishes when the server stores the complete sealed bundle. Neither
+can release a pending removal.
+
 ## Changing account keys
 
 Try linking or recovery first. A linked change requires both signatures

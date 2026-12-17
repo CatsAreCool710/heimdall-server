@@ -168,8 +168,8 @@ impl Db {
     /// Keeps a part of the bundle `sender` sealed for due `due` of
     /// `room`, for the account at `address`. Says whether the sender's
     /// set is complete with it: then it is the one kept, and the due's
-    /// other sets are dropped, its hand-off counted and the due made
-    /// done by the caller. A set after the first complete one is not
+    /// other sets are dropped, its hand-off counted and the request
+    /// cleared in this same write. A set after the first complete one is not
     /// kept.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn add_bundle_part(
@@ -274,6 +274,11 @@ impl Db {
             .bind(due)
             .execute(&mut *tx)
             .await?;
+            sqlx::query("DELETE FROM room_dues WHERE room=? AND id=?")
+                .bind(room)
+                .bind(due)
+                .execute(&mut *tx)
+                .await?;
         }
         tx.commit().await?;
         Ok(complete)

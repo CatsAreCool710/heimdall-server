@@ -4301,7 +4301,6 @@ async fn handle_inner(
             epoch,
             commit,
             group_info,
-            dues,
         } => {
             if !open(&room) {
                 reject(state, conn, room, "Open the conversation first.");
@@ -4356,13 +4355,6 @@ async fn handle_inner(
                             },
                         );
                         rooms.committed(conn, &room, epoch, commit, accept);
-                    }
-                    // The commit is taken and its sender told so: a
-                    // failure here must not reach it as a refusal.
-                    if !dues.is_empty()
-                        && let Err(e) = crate::dues::carried(state, conn, &room, &dues).await
-                    {
-                        tracing::error!("counting dues carried out: {e:#}");
                     }
                 }
                 None => reject(

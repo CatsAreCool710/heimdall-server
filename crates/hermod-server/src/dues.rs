@@ -121,18 +121,6 @@ pub(crate) async fn opened(state: &AppState, room: &str) -> anyhow::Result<()> {
     assign(state, room, Instant::now()).await
 }
 
-/// Acknowledge the completed requests, then assign any remaining work.
-pub(crate) async fn carried(
-    state: &AppState,
-    conn: RoomConnId,
-    room: &str,
-    ids: &[u64],
-) -> anyhow::Result<()> {
-    state.db.dues_done(room, ids).await?;
-    state.rooms.lock().carried(room, conn);
-    assign(state, room, Instant::now()).await
-}
-
 /// `conn` will not carry the due `id` of `room`: another connection is
 /// asked. One that every connection in the room refused is given up.
 pub(crate) async fn refused(
@@ -398,8 +386,8 @@ mod tests {
     }
 
     /// One connection at a time carries a room's dues; another is asked
-    /// when it takes too long or refuses; a commit that names them makes
-    /// them done.
+    /// when it takes too long or refuses. A completed request retires
+    /// the assignment on the next read of the queue.
     #[tokio::test]
     async fn one_carrier_at_a_time() {
         let state = state(Db::open_in_memory().await.unwrap()).await;
@@ -433,9 +421,13 @@ mod tests {
         // Bo's is asked for the other.
         assert_eq!(dues(&mut bo_rx), [(second, true)]);
 
-        // A commit that carries the other out makes it done; nobody is
-        // told of a refresh.
-        carried(&state, bo, "r", &[second]).await.unwrap();
+        // Model a successful database write here. The MLS renewal
+        // test covers completion and replay of the real transaction.
+        assert_eq!(
+            state.db.dues_done("r", &[second]).await.unwrap(),
+            [(second, Due::Refresh)]
+        );
+        assign(&state, "r", Instant::now()).await.unwrap();
         assert!(state.db.dues("r").await.unwrap().is_empty());
         assert!(
             state

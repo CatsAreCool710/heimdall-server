@@ -1200,7 +1200,6 @@ async fn a_message_sealed_in_an_epoch_the_group_left_is_turned_away() {
         epoch: 0,
         commit: b"commit 1".to_vec(),
         group_info: b"info 1".to_vec(),
-        dues: Vec::new(),
     })
     .await;
     kim.find(|e| matches!(e, RoomEvent::Accepted { epoch: 1, .. }).then_some(()))
@@ -1292,7 +1291,6 @@ async fn two_people_on_two_servers_share_a_room() {
         epoch: 0,
         commit: b"commit 1".to_vec(),
         group_info: b"info 1".to_vec(),
-        dues: Vec::new(),
     })
     .await;
     assert_eq!(

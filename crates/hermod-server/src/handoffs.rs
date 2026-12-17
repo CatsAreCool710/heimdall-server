@@ -133,7 +133,8 @@ pub(crate) async fn bundle(
         .add_bundle_part(room, due, &address, conn, part, parts, data, history::now())
         .await?;
     if complete {
-        crate::dues::carried(state, conn, room, &[due]).await?;
+        state.rooms.lock().carried(room, conn);
+        crate::dues::assign(state, room, Instant::now()).await?;
         deliver(state, room).await?;
     }
     Ok(Ok(()))
@@ -456,6 +457,7 @@ mod tests {
                     .await?
             );
         }
+        assert!(db.dues("r").await?.is_empty());
         assert_eq!(db.waiting_bundles("r").await?.len(), 2);
         db.bundles_handed("r", ids[0]).await?;
         let other = db.waiting_bundles("r").await?;

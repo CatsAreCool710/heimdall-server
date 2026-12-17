@@ -1,5 +1,5 @@
-//! Changes to rooms' encrypted groups that are due ([`hermod_proto::due`]),
-//! kept until a commit that carries them out is taken, across restarts.
+//! Nonterminal room maintenance. Renewal and history completion run
+//! inside the write that accepts the corresponding operation.
 
 use hermod_proto::due::Due;
 

@@ -2848,7 +2848,6 @@ async fn room_groups_are_kept_in_order() {
         epoch,
         commit: data.to_vec(),
         group_info: [b"info after ".as_slice(), data].concat(),
-        dues: Vec::new(),
     };
     send_room(&mut sam.ws, commit(0, b"sam joins")).await;
     assert_eq!(
@@ -2941,7 +2940,6 @@ async fn a_groups_tree_comes_in_parts_around_its_change() {
         epoch,
         commit: b"c".to_vec(),
         group_info: format!("info {}", epoch + 1).into_bytes(),
-        dues: Vec::new(),
     };
     let rejected = |event: RoomEvent| match event {
         RoomEvent::Rejected { reason, .. } => reason,
@@ -3062,7 +3060,6 @@ async fn commits_are_rate_limited_per_account() {
                 epoch,
                 commit: b"c".to_vec(),
                 group_info: b"info".to_vec(),
-                dues: Vec::new(),
             },
         )
         .await;
@@ -6132,7 +6129,6 @@ async fn channel_welcome_messages_are_kept_sealed() {
             epoch: 0,
             commit: vec![1],
             group_info: vec![2],
-            dues: Vec::new(),
         },
     )
     .await;
@@ -6285,7 +6281,6 @@ async fn channels_move_to_a_new_key() {
             epoch: 0,
             commit: vec![1],
             group_info: vec![2],
-            dues: Vec::new(),
         },
     )
     .await;
@@ -6489,7 +6484,6 @@ async fn channels_move_to_a_new_key() {
             epoch: 1,
             commit: vec![1],
             group_info: vec![2],
-            dues: Vec::new(),
         },
     )
     .await;
@@ -10794,7 +10788,6 @@ async fn a_join_with_a_ticket_carries_what_the_members_devices_check() {
         epoch,
         commit: data.to_vec(),
         group_info: b"group info".to_vec(),
-        dues: Vec::new(),
     };
     let committed = |e: &RoomEvent| matches!(e, RoomEvent::Committed { .. });
     send_room(&mut sam.ws, commit(0, b"sam joins")).await;
@@ -13490,7 +13483,6 @@ async fn join_while_kim_talks(kim: &mut Person, sam: &mut Person, key: &RoomKey)
             epoch: 0,
             commit: b"sam joins".to_vec(),
             group_info: b"info 1".to_vec(),
-            dues: Vec::new(),
         },
     )
     .await;

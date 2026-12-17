@@ -422,6 +422,9 @@ pub(crate) async fn control(
             state.rooms.lock().stop_paused();
             if matches!(&event,Some(Event::Status{status}) if status.outcome==hermod_proto::proposed::Outcome::Accepted)
             {
+                if mutation.attempt.operation == hermod_proto::binding::Operation::Renew {
+                    crate::dues::assign(state, room, std::time::Instant::now()).await?;
+                }
                 super::nomination::publish(state, room, history::now(), false).await?;
             }
             Ok(event)
