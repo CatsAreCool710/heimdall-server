@@ -290,10 +290,23 @@ fn admin_commands() {
             private_per_account: 0,
             staff: false,
         };
-        let state = hermod_proto::moderation::ChannelState::default();
+        use hermod_proto::moderation::{Admin, ChannelState, Level, NextRoster};
+        let by = format!("kim@{}", file.server.domain);
+        let key = hermod_e2ee::AccountSecret::generate();
+        assert!(
+            db.replace_identity(kim.id, None, &key.identity_info(), None, None, 0, &[])
+                .await
+                .unwrap()
+        );
+        let first = NextRoster::first(&den).roster(vec![Admin {
+            address: by.clone(),
+            level: Level::Owner,
+            key: key.identity_key(),
+        }]);
+        let state = ChannelState::start(&den, key.sign_roster(&first)).unwrap();
         assert_eq!(
             db.create_private_channel(
-                "example.org",
+                &file.server.domain,
                 &den,
                 &state,
                 maker,
@@ -303,7 +316,6 @@ fn admin_commands() {
             .unwrap(),
             Ok(true)
         );
-        let by = format!("kim@{}", file.server.domain);
         let mut ids = Vec::new();
         for (ticket, label, uses) in [
             (ticket.clone(), Some("Choir"), Some(5)),

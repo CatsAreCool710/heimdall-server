@@ -97,6 +97,34 @@ impl ChannelAdmin {
         ChannelAdmin(AccountSecret::generate())
     }
 
+    async fn publish(&self, db: &Db, id: i64) {
+        assert!(
+            db.replace_identity(id, None, &self.0.identity_info(), None, None, 0, &[])
+                .await
+                .unwrap()
+        );
+    }
+
+    async fn named(db: &Db, name: &str) -> Self {
+        let key = Self::generate();
+        key.publish(db, db.find_user(name).await.unwrap().unwrap().id)
+            .await;
+        key
+    }
+
+    // Keep the signing Owner independent of the account exercising a
+    // member path, for example creating an unsigned member ticket.
+    async fn local(db: &Db) -> Self {
+        let key = Self::generate();
+        let id = db
+            .create_user(key.admin().address.split('@').next().unwrap(), PASSWORD)
+            .await
+            .unwrap()
+            .id;
+        key.publish(db, id).await;
+        key
+    }
+
     /// The identity key the admin signs with.
     fn public(&self) -> Vec<u8> {
         self.0.identity_key()
@@ -105,8 +133,8 @@ impl ChannelAdmin {
     fn admin(&self) -> hermod_proto::moderation::Admin {
         hermod_proto::moderation::Admin {
             address: format!(
-                "admin{}@example.org",
-                hermod_proto::to_b64(&self.public()[..6])
+                "casey{:x}@example.org",
+                u32::from_be_bytes(self.public()[..4].try_into().unwrap())
             ),
             key: self.public(),
             level: hermod_proto::moderation::Level::Owner,
@@ -1370,7 +1398,7 @@ async fn owners_run_the_server_and_choose_its_admins() {
         server.db.setting("talk_seconds").await.unwrap().as_deref(),
         Some("20")
     );
-    let admin = ChannelAdmin::generate();
+    let admin = ChannelAdmin::local(&server.db).await;
     let room = channel_room("Hiking");
     send_room(
         &mut kim.ws,
@@ -1437,7 +1465,7 @@ async fn a_channel_starts_with_first_rules_only_its_admin_signed() {
     use hermod_proto::moderation::Policy;
     let server = start().await;
     let mut kim = connect(&server.url, "Kim").await;
-    let admin = ChannelAdmin::generate();
+    let admin = ChannelAdmin::local(&server.db).await;
     let room = channel_room("Hiking");
     let rules = |private| Policy {
         room: room.clone(),
@@ -3481,7 +3509,7 @@ async fn a_quality_cap_refuses_a_higher_quality_at_any_packet_length() {
     send_room(&mut kim.ws, RoomRequest::TalkEnd).await;
 
     // A channel whose rules allow Low at most.
-    let admin = ChannelAdmin::generate();
+    let admin = ChannelAdmin::local(&server.db).await;
     send_room(
         &mut kim.ws,
         RoomRequest::ChannelCreate {
@@ -4128,7 +4156,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
 async fn a_reserved_channel_name_is_refused_with_a_clear_message() {
     let server = start().await;
     let mut kim = connect(&server.url, "Kim").await;
-    let admin = ChannelAdmin::generate();
+    let admin = ChannelAdmin::local(&server.db).await;
     for (name, told) in [
         ("Admin", "The name Admin is reserved. Choose another name."),
         (
@@ -4168,7 +4196,7 @@ async fn only_the_channel_admins_moderate() {
     let server = start().await;
     let mut kim = connect(&server.url, "Kim").await;
     let mut sam = connect(&server.url, "Sam").await;
-    let admin = ChannelAdmin::generate();
+    let admin = ChannelAdmin::local(&server.db).await;
     send_room(
         &mut kim.ws,
         RoomRequest::ChannelCreate {
@@ -4299,7 +4327,7 @@ async fn channels_keep_banned_accounts_out() {
     let server = start().await;
     let mut kim = connect(&server.url, "Kim").await;
     let mut ana = connect(&server.url, "Ana").await;
-    let admin = ChannelAdmin::generate();
+    let admin = ChannelAdmin::local(&server.db).await;
     send_room(
         &mut kim.ws,
         RoomRequest::ChannelCreate {
@@ -4415,9 +4443,13 @@ async fn channels_keep_banned_accounts_out() {
     let next = ChannelAdmin::generate();
     let (_, stored) = server.db.channel_by_room(&room).await.unwrap().unwrap();
     let at = stored.unwrap().admins(None).unwrap().next().unwrap();
-    let both = admin
-        .0
-        .sign_roster(&at.roster(vec![admin.admin(), next.admin()]));
+    let both = admin.0.sign_roster(&at.roster(vec![
+        admin.admin(),
+        hermod_proto::moderation::Admin {
+            level: hermod_proto::moderation::Level::Admin,
+            ..next.admin()
+        },
+    ]));
     let banned = rules(2, &["ANA@example.org"]);
     // Someone who is no admin cannot change the roster, nor can the rules
     // that come with it be signed by anyone but an admin of the new one.
@@ -4484,8 +4516,8 @@ async fn channels_keep_banned_accounts_out() {
         &mut kim.ws,
         RoomRequest::SetAdmins {
             room: room.clone(),
-            roster: next.0.sign_roster(&at.roster(vec![next.admin()])),
-            policy: next.sign_policy_under(&rules(3, &["ANA@example.org"]), 3),
+            roster: admin.0.sign_roster(&at.roster(vec![admin.admin()])),
+            policy: admin.sign_policy_under(&rules(3, &["ANA@example.org"]), 3),
         },
     )
     .await;
@@ -4494,13 +4526,13 @@ async fn channels_keep_banned_accounts_out() {
         RoomEvent::ChannelChanged { .. }
     ));
     let (_, stored) = server.db.channel_by_room(&room).await.unwrap().unwrap();
-    assert_eq!(admins_of(&stored.unwrap()), [next.public()]);
+    assert_eq!(admins_of(&stored.unwrap()), [admin.public()]);
     // The admin taken off can do nothing more: not kick, not set rules.
     send_room(
         &mut kim.ws,
         RoomRequest::SetPolicy {
             room: room.clone(),
-            policy: admin.sign_policy_under(&rules(4, &[]), 3),
+            policy: next.sign_policy_under(&rules(4, &[]), 3),
         },
     )
     .await;
@@ -4520,7 +4552,7 @@ async fn channels_keep_banned_accounts_out() {
         &mut kim.ws,
         RoomRequest::SetPolicy {
             room: room.clone(),
-            policy: next.sign_policy_under(&rules(4, &[]), 3),
+            policy: admin.sign_policy_under(&rules(4, &[]), 3),
         },
     )
     .await;
@@ -5022,7 +5054,7 @@ async fn nudges_reach_contacts_and_channels_only_from_admins() {
     quiet(&mut sam.ws).await;
 
     // A channel: only its admins.
-    let admin = ChannelAdmin::generate();
+    let admin = ChannelAdmin::local(&server.db).await;
     send_room(
         &mut kim.ws,
         RoomRequest::ChannelCreate {
@@ -5106,7 +5138,7 @@ async fn read_receipts_reach_the_contact_now_or_later_and_never_a_channel() {
     quiet(&mut kim.ws).await;
 
     // None in a channel.
-    let admin = ChannelAdmin::generate();
+    let admin = ChannelAdmin::local(&server.db).await;
     send_room(
         &mut kim.ws,
         RoomRequest::ChannelCreate {
@@ -5569,7 +5601,7 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
     use hermod_proto::moderation::Policy;
     let server = start().await;
     let (mut kim, mut sam, contact) = two_in_a_room(&server).await;
-    let admin = ChannelAdmin::generate();
+    let admin = ChannelAdmin::local(&server.db).await;
 
     // A room already in use, by a conversation or a channel, cannot be
     // made one; nor can a room id that is not one, or with a first roster
@@ -5714,7 +5746,7 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
     error_saying(&mut sam.ws, "Admins").await;
 
     // A channel in the directory cannot say it is invite-only.
-    let named = ChannelAdmin::generate();
+    let named = ChannelAdmin::local(&server.db).await;
     send_room(
         &mut kim.ws,
         RoomRequest::ChannelCreate {
@@ -5746,7 +5778,7 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
     // Anyone can work out a named channel's room, and make it an
     // invite-only one first: the named channel takes it back.
     let lobby = RoomKey::for_channel("Lobby", "example.org", hermod_proto::Reach::Local);
-    private_channel(&mut sam, &lobby, &ChannelAdmin::generate()).await;
+    private_channel(&mut sam, &lobby, &ChannelAdmin::local(&server.db).await).await;
     send_room(
         &mut kim.ws,
         RoomRequest::ChannelCreate {
@@ -5783,7 +5815,7 @@ async fn a_name_taken_back_starts_its_room_over() {
     let mut sam = connect(&server.url, "Sam").await;
     // Sam makes the name's room an invite-only channel first, and uses it.
     let lobby = RoomKey::for_channel("Lobby", "example.org", hermod_proto::Reach::Local);
-    let squatter = ChannelAdmin::generate();
+    let squatter = ChannelAdmin::local(&server.db).await;
     private_channel(&mut sam, &lobby, &squatter).await;
     sam.open(&lobby).await;
     let_in(&mut sam, &lobby).await;
@@ -5796,7 +5828,7 @@ async fn a_name_taken_back_starts_its_room_over() {
 
     // The named channel takes it back: Sam is put out of the room, whose
     // group and history are gone, and opens it again under its rules.
-    let admin = ChannelAdmin::generate();
+    let admin = ChannelAdmin::local(&server.db).await;
     send_room(
         &mut kim.ws,
         RoomRequest::ChannelCreate {
@@ -5837,7 +5869,7 @@ async fn channel_welcome_messages_are_kept_sealed() {
     use hermod_proto::moderation::Policy;
     let server = start().await;
     let (mut kim, mut sam, contact) = two_in_a_room(&server).await;
-    let admin = ChannelAdmin::generate();
+    let admin = ChannelAdmin::local(&server.db).await;
     let channel = RoomKey::random();
     let room = channel.id();
     let welcome = |epoch, data: &[u8], admin: Option<Vec<u8>>| RoomRequest::SetWelcome {
@@ -6079,7 +6111,7 @@ async fn channels_move_to_a_new_key() {
     use hermod_proto::moderation::Policy;
     let server = start().await;
     let (mut kim, mut sam, contact) = two_in_a_room(&server).await;
-    let admin = ChannelAdmin::generate();
+    let admin = ChannelAdmin::local(&server.db).await;
     let channel = RoomKey::random();
     let room = channel.id();
     private_channel(&mut kim, &channel, &admin).await;
@@ -6363,7 +6395,7 @@ async fn channels_move_between_public_and_invite_only() {
     let server = start().await;
     let mut kim = connect(&server.url, "Kim").await;
     let mut sam = connect(&server.url, "Sam").await;
-    let admin = ChannelAdmin::generate();
+    let admin = ChannelAdmin::local(&server.db).await;
     let create = |name: &str, admin: &ChannelAdmin| RoomRequest::ChannelCreate {
         federated: false,
         name: name.into(),
@@ -6426,7 +6458,7 @@ async fn channels_move_between_public_and_invite_only() {
     start_group(&mut kim, &private).await;
 
     // Made public, it must go to its name's room, and a free name.
-    let lobby_admin = ChannelAdmin::generate();
+    let lobby_admin = ChannelAdmin::local(&server.db).await;
     send_room(&mut sam.ws, create("Lobby", &lobby_admin)).await;
     recv_room(&mut sam.ws).await;
     let lobby = RoomKey::for_channel("Lobby", "example.org", hermod_proto::Reach::Local);
@@ -6475,7 +6507,7 @@ async fn channels_move_between_public_and_invite_only() {
         error_saying(&mut kim.ws, says).await;
     }
     // Another channel that gave up a name holds it for a while.
-    let books_admin = ChannelAdmin::generate();
+    let books_admin = ChannelAdmin::local(&server.db).await;
     send_room(&mut sam.ws, create("Books", &books_admin)).await;
     recv_room(&mut sam.ws).await;
     let books = RoomKey::for_channel("Books", "example.org", hermod_proto::Reach::Local);
@@ -7524,7 +7556,7 @@ async fn nobody_on_a_channels_staff_acts_on_someone_above_them() {
     let server = start().await;
     server.db.create_user("Bo", PASSWORD).await.unwrap();
     let (kim_key, sam_key, ana_key) = (
-        ChannelAdmin::generate(),
+        ChannelAdmin::named(&server.db, "Kim").await,
         ChannelAdmin::generate(),
         ChannelAdmin::generate(),
     );
@@ -7649,7 +7681,7 @@ async fn moderators_cannot_act_on_a_private_room_or_a_stale_public_reference() {
     let mut sam = login(&server.url, "Sam").await;
     let mut kim = connect(&server.url, "Kim").await;
     let key = RoomKey::random();
-    private_channel(&mut kim, &key, &ChannelAdmin::generate()).await;
+    private_channel(&mut kim, &key, &ChannelAdmin::local(&server.db).await).await;
     server
         .db
         .list_channel(&key.id(), "Garden", "example.org", None)
@@ -7926,7 +7958,7 @@ async fn a_full_channel_takes_no_new_members_not_even_staff() {
         },
     )
     .await;
-    let admin = ChannelAdmin::generate();
+    let admin = ChannelAdmin::local(&server.db).await;
     let den = RoomKey::random();
     private_channel(&mut kim, &den, &admin).await;
     kim.open(&den).await;
@@ -8068,7 +8100,7 @@ async fn owners_say_who_makes_channels_and_how_many() {
     plain_channel(&mut kim, "Three").await;
     plain_channel(&mut kim, "Four").await;
     // Invite-only channels are for staff alone here.
-    let admin = ChannelAdmin::generate();
+    let admin = ChannelAdmin::local(&server.db).await;
     let key = RoomKey::random();
     send_room(
         &mut sam.ws,
@@ -8820,7 +8852,7 @@ async fn an_account_kept_out_of_public_channels_opens_and_creates_none() {
     sam.open(&talk).await;
     // And an invite-only channel of his own.
     let den = RoomKey::random();
-    let den_owner = ChannelAdmin::generate();
+    let den_owner = ChannelAdmin::local(&server.db).await;
     private_channel(&mut sam, &den, &den_owner).await;
     sam.open(&den).await;
 
@@ -9133,7 +9165,7 @@ async fn an_invite_only_channel_requires_a_bound_case_and_never_discloses_its_id
     server.db.set_moderator("Kim", true).await.unwrap();
     let mut kim = connect(&server.url, "Kim").await;
     let mut ana = connect(&server.url, "Ana").await;
-    let admin = ChannelAdmin::generate();
+    let admin = ChannelAdmin::local(&server.db).await;
     let key = RoomKey::random();
     private_channel(&mut ana, &key, &admin).await;
     ana.open(&key).await;
@@ -9261,7 +9293,13 @@ async fn a_channels_staff_act_only_on_those_below_them() {
     for name in ["Bo", "Rae"] {
         server.db.create_user(name, PASSWORD).await.unwrap();
     }
-    let keys: Vec<ChannelAdmin> = (0..5).map(|_| ChannelAdmin::generate()).collect();
+    let keys = [
+        ChannelAdmin::named(&server.db, "Kim").await,
+        ChannelAdmin::named(&server.db, "Rae").await,
+        ChannelAdmin::generate(),
+        ChannelAdmin::generate(),
+        ChannelAdmin::generate(),
+    ];
     let (kim_key, root_key, sam_key, ana_key, bo_key) =
         (&keys[0], &keys[1], &keys[2], &keys[3], &keys[4]);
     let room = channel_room("Ranks");
@@ -9684,7 +9722,7 @@ async fn a_new_server_keeps_public_channels_for_its_staff() {
     );
     // He makes an invite-only one, and cannot make it public: that
     // would be a public channel made by someone who may not.
-    let admin = ChannelAdmin::generate();
+    let admin = ChannelAdmin::local(&server.db).await;
     let key = RoomKey::random();
     private_channel(&mut sam, &key, &admin).await;
     sam.open(&key).await;
@@ -9777,8 +9815,13 @@ async fn admins_and_owners_alone_make_channels_where_the_server_says_so() {
     .await;
     assert!(!channel_limits(&mut sam.ws).await.0.allowed);
     // Nor put a channel of Sam's on the public list.
-    let own = |address: &str, key: &RoomKey| {
-        let secret = AccountSecret::generate();
+    async fn owner_key(person: &mut Person) -> AccountSecret {
+        match &person.secret {
+            Some(key) => key.clone(),
+            None => with_identity(person).await,
+        }
+    }
+    let own = |address: &str, key: &RoomKey, secret: AccountSecret| {
         let roster = secret.sign_roster(&NextRoster::first(&key.id()).roster(vec![Admin {
             address: address.into(),
             key: secret.identity_key(),
@@ -9795,7 +9838,7 @@ async fn admins_and_owners_alone_make_channels_where_the_server_says_so() {
         )
     };
     let sams = RoomKey::random();
-    let (sam_secret, create) = own("sam@example.org", &sams);
+    let (sam_secret, create) = own("sam@example.org", &sams, owner_key(&mut sam).await);
     send_room(&mut sam.ws, create).await;
     assert_eq!(
         recv_room(&mut sam.ws).await,
@@ -9820,7 +9863,7 @@ async fn admins_and_owners_alone_make_channels_where_the_server_says_so() {
     assert!(channel_limits(&mut ana.ws).await.0.allowed);
     plain_channel(&mut kim, "Yard").await;
     let anas = RoomKey::random();
-    let (ana_secret, create) = own("ana@example.org", &anas);
+    let (ana_secret, create) = own("ana@example.org", &anas, owner_key(&mut ana).await);
     send_room(&mut ana.ws, create).await;
     assert_eq!(
         recv_room(&mut ana.ws).await,
@@ -9848,7 +9891,11 @@ async fn admins_and_owners_alone_make_channels_where_the_server_says_so() {
         }),
     )
     .await;
-    let (_, create) = own("sam@example.org", &RoomKey::random());
+    let (_, create) = own(
+        "sam@example.org",
+        &RoomKey::random(),
+        owner_key(&mut sam).await,
+    );
     send_room(&mut sam.ws, create).await;
     error_saying(
         &mut sam.ws,
@@ -9857,14 +9904,14 @@ async fn admins_and_owners_alone_make_channels_where_the_server_says_so() {
     .await;
     assert!(!channel_limits(&mut sam.ws).await.1.allowed);
     let more = RoomKey::random();
-    let (_, create) = own("ana@example.org", &more);
+    let (_, create) = own("ana@example.org", &more, owner_key(&mut ana).await);
     send_room(&mut ana.ws, create).await;
     assert_eq!(
         recv_room(&mut ana.ws).await,
         RoomEvent::PrivateChannel { room: more.id() }
     );
     let kims = RoomKey::random();
-    let (_, create) = own("kim@example.org", &kims);
+    let (_, create) = own("kim@example.org", &kims, owner_key(&mut kim).await);
     send_room(&mut kim.ws, create).await;
     assert_eq!(
         recv_room(&mut kim.ws).await,
@@ -9895,8 +9942,8 @@ async fn invite_only_channels_come_from_each_accounts_pool() {
     let full = "You have 2 invite-only channels, the most this server allows one account. Deleting one frees a slot.";
     // What Sam makes, by the room ids.
     let mut made = Vec::new();
-    async fn make(person: &mut Person) -> Result<String, String> {
-        let (admin, key) = (ChannelAdmin::generate(), RoomKey::random());
+    async fn make(db: &Db, person: &mut Person) -> Result<String, String> {
+        let (admin, key) = (ChannelAdmin::local(db).await, RoomKey::random());
         send_room(
             &mut person.ws,
             RoomRequest::PrivateChannelCreate {
@@ -9914,20 +9961,20 @@ async fn invite_only_channels_come_from_each_accounts_pool() {
         }
     }
     for _ in 0..2 {
-        made.push(make(&mut sam).await.unwrap());
+        made.push(make(&server.db, &mut sam).await.unwrap());
     }
-    assert_eq!(make(&mut sam).await.unwrap_err(), full);
+    assert_eq!(make(&server.db, &mut sam).await.unwrap_err(), full);
     let (public, private) = channel_limits(&mut sam.ws).await;
     assert_eq!((private.allowed, private.used, private.most), (true, 2, 2));
     // Public channels are counted apart, and have no limit here.
     assert_eq!((public.used, public.most), (0, 0));
     plain_channel(&mut sam, "Open").await;
     assert_eq!(channel_limits(&mut sam.ws).await.0.used, 1);
-    assert_eq!(make(&mut sam).await.unwrap_err(), full);
+    assert_eq!(make(&server.db, &mut sam).await.unwrap_err(), full);
     // What others made does not count in his pool, and the staff have
     // no limit.
     for _ in 0..3 {
-        make(&mut kim).await.unwrap();
+        make(&server.db, &mut kim).await.unwrap();
     }
     let (_, staff) = channel_limits(&mut kim.ws).await;
     assert_eq!((staff.used, staff.most), (3, 0));
@@ -9942,9 +9989,9 @@ async fn invite_only_channels_come_from_each_accounts_pool() {
     )
     .await;
     let _ = said;
-    made.push(make(&mut sam).await.unwrap());
+    made.push(make(&server.db, &mut sam).await.unwrap());
     assert_eq!(
-        make(&mut sam).await.unwrap_err(),
+        make(&server.db, &mut sam).await.unwrap_err(),
         "You have 3 invite-only channels, the most this server allows one account. Deleting one frees a slot."
     );
     assert_eq!(channel_limits(&mut sam.ws).await.1.most, 3);
@@ -9958,12 +10005,12 @@ async fn invite_only_channels_come_from_each_accounts_pool() {
     )
     .await;
     assert_eq!(channel_limits(&mut sam.ws).await.1.most, 2);
-    assert!(make(&mut sam).await.is_err());
+    assert!(make(&server.db, &mut sam).await.is_err());
     server.db.close_channel(&made[0]).await.unwrap().unwrap();
-    assert!(make(&mut sam).await.is_err());
+    assert!(make(&server.db, &mut sam).await.is_err());
     server.db.close_channel(&made[1]).await.unwrap().unwrap();
     assert_eq!(channel_limits(&mut sam.ws).await.1.used, 1);
-    make(&mut sam).await.unwrap();
+    make(&server.db, &mut sam).await.unwrap();
     // Only admins and owners set it, for accounts of this server, and
     // it is on the record.
     server.db.set_moderator("Ana", true).await.unwrap();
@@ -10211,7 +10258,7 @@ async fn an_invite_only_channel_takes_new_members_only_with_a_ticket() {
     let mut sam = connect(&server.url, "Sam").await;
     let mut ana = connect(&server.url, "Ana").await;
     let mut bo = connect(&server.url, "Bo").await;
-    let admin = ChannelAdmin::generate();
+    let admin = ChannelAdmin::local(&server.db).await;
     let key = RoomKey::random();
     let room = key.id();
     private_channel(&mut kim, &key, &admin).await;
@@ -10671,7 +10718,7 @@ async fn a_join_with_a_ticket_carries_what_the_members_devices_check() {
     let mut sam = connect(&server.url, "Sam").await;
     let mut ana = connect(&server.url, "Ana").await;
     let mut bo = connect(&server.url, "Bo").await;
-    let admin = ChannelAdmin::generate();
+    let admin = ChannelAdmin::local(&server.db).await;
     let key = RoomKey::random();
     let room = key.id();
     private_channel(&mut kim, &key, &admin).await;
@@ -10836,7 +10883,7 @@ async fn the_last_use_of_a_ticket_lets_one_account_in() {
     let server = start().await;
     let mut kim = connect(&server.url, "Kim").await;
     let key = RoomKey::random();
-    private_channel(&mut kim, &key, &ChannelAdmin::generate()).await;
+    private_channel(&mut kim, &key, &ChannelAdmin::local(&server.db).await).await;
     kim.open(&key).await;
     for round in 0..2 {
         // Two who are not members yet, each round.
@@ -10878,7 +10925,7 @@ async fn a_kick_from_an_invite_only_channel_ends_the_membership() {
     let mut sam = connect(&server.url, "Sam").await;
     let mut ana = connect(&server.url, "Ana").await;
     let mut bo = connect(&server.url, "Bo").await;
-    let admin = ChannelAdmin::generate();
+    let admin = ChannelAdmin::local(&server.db).await;
     let key = RoomKey::random();
     let room = key.id();
     private_channel(&mut kim, &key, &admin).await;
@@ -11005,7 +11052,10 @@ async fn moved(person: &mut Person) {
 /// account, with an identity key made here, and opens it as Kim.
 async fn kims_channel(kim: &mut Person, key: &RoomKey) -> AccountSecret {
     use hermod_proto::moderation::{Admin, Level, NextRoster};
-    let secret = AccountSecret::generate();
+    let secret = match &kim.secret {
+        Some(key) => key.clone(),
+        None => with_identity(kim).await,
+    };
     let roster = secret.sign_roster(&NextRoster::first(&key.id()).roster(vec![Admin {
         address: "kim@example.org".into(),
         key: secret.identity_key(),
@@ -11430,7 +11480,7 @@ async fn listing_a_channel_follows_who_may_make_public_channels() {
     use hermod_proto::moderation::{Admin, Level, NextRoster};
     let mut sam = connect(&server.url, "Sam").await;
     let sams = RoomKey::random();
-    let sam_secret = AccountSecret::generate();
+    let sam_secret = with_identity(&mut sam).await;
     let roster = sam_secret.sign_roster(&NextRoster::first(&sams.id()).roster(vec![Admin {
         address: "sam@example.org".into(),
         key: sam_secret.identity_key(),
@@ -12257,7 +12307,7 @@ async fn an_admin_moves_a_channel_to_a_new_key() {
     server.db.create_user("Bo", PASSWORD).await.unwrap();
     let mut bo = connect(&server.url, "Bo").await;
     let (kim_key, ana_key, bo_key) = (
-        ChannelAdmin::generate(),
+        ChannelAdmin::named(&server.db, "Kim").await,
         ChannelAdmin::generate(),
         ChannelAdmin::generate(),
     );
@@ -12356,7 +12406,10 @@ async fn only_an_owner_gives_a_public_channel_another_name() {
     let server = start().await;
     let mut kim = connect(&server.url, "Kim").await;
     let mut ana = connect(&server.url, "Ana").await;
-    let (kim_key, ana_key) = (ChannelAdmin::generate(), ChannelAdmin::generate());
+    let (kim_key, ana_key) = (
+        ChannelAdmin::named(&server.db, "Kim").await,
+        ChannelAdmin::generate(),
+    );
     let lobby = RoomKey::for_channel("Lobby", "example.org", hermod_proto::Reach::Local);
     let room = lobby.id();
     let roster = hermod_proto::moderation::NextRoster::first(&room).roster(vec![
@@ -12407,7 +12460,7 @@ async fn the_rules_of_a_move_ban_nobody_of_the_movers_rank() {
     let mut sam = connect(&server.url, "Sam").await;
     server.db.create_user("Bo", PASSWORD).await.unwrap();
     let (kim_key, ana_key, bo_key) = (
-        ChannelAdmin::generate(),
+        ChannelAdmin::named(&server.db, "Kim").await,
         ChannelAdmin::generate(),
         ChannelAdmin::generate(),
     );
@@ -12535,7 +12588,7 @@ async fn a_device_that_is_turned_away_is_woken_no_more() {
     // Ana is put out of an invite-only channel: without a ticket she
     // is not let in again.
     let mut sam = connect(&server.url, "Sam").await;
-    let owner = ChannelAdmin::generate();
+    let owner = ChannelAdmin::named(&server.db, "Kim").await;
     let key = RoomKey::random();
     let room = key.id();
     let roster = hermod_proto::moderation::NextRoster::first(&room).roster(vec![staff(
@@ -12614,7 +12667,7 @@ async fn a_guest_is_put_out_when_the_pass_ends() {
     let mut ana = connect(&server.url, "Ana").await;
     let sam_keys = with_identity(&mut sam).await;
     let ana_keys = with_identity(&mut ana).await;
-    let admin = ChannelAdmin::generate();
+    let admin = ChannelAdmin::named(&server.db, "Kim").await;
     let key = RoomKey::random();
     let room = key.id();
     // Kim is the channel's owner, under her own address.
@@ -12937,7 +12990,7 @@ async fn a_listener_is_refused_the_floor_and_messages() {
     let mut sam = connect(&server.url, "Sam").await;
     let mut ana = connect(&server.url, "Ana").await;
     let mut bo = connect(&server.url, "Bo").await;
-    let admin = ChannelAdmin::generate();
+    let admin = ChannelAdmin::named(&server.db, "Kim").await;
     let key = RoomKey::random();
     let room = key.id();
     // Kim is the channel's owner, under her own address.
@@ -13339,7 +13392,7 @@ async fn a_new_device_list_is_due_in_the_accounts_rooms() {
     let server = start().await;
     let mut kim = connect(&server.url, "Kim").await;
     let mut sam = connect(&server.url, "Sam").await;
-    let admin = ChannelAdmin::generate();
+    let admin = ChannelAdmin::local(&server.db).await;
     send_room(
         &mut kim.ws,
         RoomRequest::ChannelCreate {
@@ -13727,7 +13780,7 @@ async fn the_key_log_proves_what_the_directory_gives() {
 async fn an_invite_only_channel_goes_with_its_last_member() {
     let server = start().await;
     let mut kim = connect(&server.url, "Kim").await;
-    let (admin, den) = (ChannelAdmin::generate(), RoomKey::random());
+    let (admin, den) = (ChannelAdmin::local(&server.db).await, RoomKey::random());
     private_channel(&mut kim, &den, &admin).await;
     kim.open(&den).await;
     let open = plain_channel(&mut kim, "Club").await;

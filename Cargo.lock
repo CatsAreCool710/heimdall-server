@@ -2302,6 +2302,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "hermod-e2ee",
  "hermod-proto",
  "hermod-server",
  "hermod-web",

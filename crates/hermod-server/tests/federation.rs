@@ -3253,10 +3253,23 @@ async fn a_channels_staff_act_from_another_server() {
         key: secret.identity_key(),
         level: Level::Owner,
     };
-    // Kim makes the channel on her server. Sam, on another, owns it too.
-    let roster = kim_secret.sign_roster(
-        &NextRoster::first(&room).roster(vec![staff(&kim, &kim_secret), staff(&sam, &sam_secret)]),
-    );
+    // Even a real, signed local roster cannot appoint a remote Owner.
+    let mut remote = staff(&sam, &sam_secret);
+    let roster_for = |remote| {
+        kim_secret
+            .sign_roster(&NextRoster::first(&room).roster(vec![staff(&kim, &kim_secret), remote]))
+    };
+    let invalid = roster_for(remote.clone());
+    remote.level = Level::Admin;
+    let roster = roster_for(remote);
+    kim.ask(RoomRequest::ChannelCreate {
+        federated: true,
+        name: "Lobby".into(),
+        roster: Some(invalid),
+        rules: None,
+    })
+    .await;
+    assert!(refused(&mut kim).await.contains("staff"));
     let rules = |room: &str, version: u64, banned: &[&str]| Policy {
         room: room.into(),
         version,
@@ -3525,12 +3538,12 @@ async fn a_channels_staff_act_from_another_server() {
             .await;
     }
 
-    // An owner on another server moves the channel to a new key. What
+    // Only the local Owner moves the channel to a new key. What
     // each server kept of the old room goes.
     assert_eq!(all[1].db.hub_items(&room, ORG).await.unwrap(), 2);
     let new_key = RoomKey::random();
     let new_room = new_key.id();
-    let moving = |signature: Vec<u8>| {
+    let moving = |signer: &AccountSecret, signature: Vec<u8>| {
         let mut policy = rules(&new_room, 4, &[&format!("@{EDU}")]);
         policy.private = true;
         RoomRequest::MoveChannel {
@@ -3539,29 +3552,37 @@ async fn a_channels_staff_act_from_another_server() {
             new_room: new_room.clone(),
             auth_key: new_key.auth_key(),
             name: None,
-            policy: sam_secret.sign_policy(&policy),
+            policy: signer.sign_policy(&policy),
             version: 4,
-            move_signature: sam_secret.sign_move(&room, &new_room, 4),
+            move_signature: signer.sign_move(&room, &new_room, 4),
             epoch: 0,
             data: b"sealed move note".to_vec(),
             signature,
         }
     };
-    sam.ask(moving(sam_secret.sign_admin_action(
-        &sam.challenge,
-        &room,
-        &format!("move {new_room}"),
-    )))
+    sam.ask(moving(
+        &sam_secret,
+        sam_secret.sign_admin_action(&sam.challenge, &room, &format!("move {new_room}")),
+    ))
     .await;
     assert!(refused(&mut sam).await.contains("Owner"));
-    sam.ask(moving(staff_signs(
-        &sam,
+    sam.ask(moving(
         &sam_secret,
-        &room,
-        ORG,
-        unix_now(),
-        &format!("move {new_room}"),
-    )))
+        staff_signs(
+            &sam,
+            &sam_secret,
+            &room,
+            ORG,
+            unix_now(),
+            &format!("move {new_room}"),
+        ),
+    ))
+    .await;
+    assert!(refused(&mut sam).await.contains("Owner"));
+    kim.ask(moving(
+        &kim_secret,
+        kim_secret.sign_admin_action(&kim.challenge, &room, &format!("move {new_room}")),
+    ))
     .await;
     for person in [&mut kim, &mut sam] {
         let went = person
@@ -3583,7 +3604,7 @@ async fn a_channels_staff_act_from_another_server() {
     kim.open(&new_key, None).await;
     sam.open(&new_key, Some(ORG)).await;
 
-    // An owner on another server gives the channel no public name:
+    // An Admin on another server gives the channel no public name:
     // names are example.org's, and its own accounts give them out. The
     // answer is the same for a name a channel on that server only has
     // and for a name nothing has.
@@ -3636,7 +3657,7 @@ async fn a_channels_staff_act_from_another_server() {
     );
     assert!(answers.iter().all(|a| *a == answers[0]), "{answers:?}");
 
-    // And deletes it for everyone.
+    // A foreign Admin cannot delete it, even with a valid signature.
     sam.ask(RoomRequest::CloseChannel {
         room: new_room.clone(),
         signature: sam_secret.sign_admin_action(&sam.challenge, &new_room, "close"),
@@ -3646,6 +3667,12 @@ async fn a_channels_staff_act_from_another_server() {
     sam.ask(RoomRequest::CloseChannel {
         room: new_room.clone(),
         signature: staff_signs(&sam, &sam_secret, &new_room, ORG, unix_now(), "close"),
+    })
+    .await;
+    assert!(refused(&mut sam).await.contains("Owner"));
+    kim.ask(RoomRequest::CloseChannel {
+        room: new_room.clone(),
+        signature: kim_secret.sign_admin_action(&kim.challenge, &new_room, "close"),
     })
     .await;
     for person in [&mut kim, &mut sam] {

@@ -6,14 +6,14 @@ use super::Db;
 use hermod_proto::{
     IdentityInfo, account_key, account_of_server,
     binding::{Account, Channel, Id},
-    control::{Authority, rules_hash},
+    control::{Authority, rules_hash, valid_owners},
     moderation::{Admin, ChannelState, Level, first_link},
     record::Digest,
     split_address, user_key,
 };
 use sqlx::{Row, SqliteConnection};
 
-async fn principal(
+pub(super) async fn principal(
     conn: &mut SqliteConnection,
     address: &str,
     domain: &str,
@@ -44,53 +44,39 @@ async fn principal(
     }))
 }
 
-async fn register_local(
+pub(crate) const REFUSED: &str =
+    "Use a local Owner account and an accepted handoff. A private channel needs exactly one Owner.";
+
+/// The caller must roll back a new write if its head or a principal
+/// could not be verified. Startup reconciliation can retain uncertainty.
+pub(super) async fn verified(conn: &mut SqliteConnection, room: &str) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM channels c JOIN authority_heads h ON c.id=h.channel
+        WHERE c.room_id=? AND h.status='verified' AND NOT EXISTS(SELECT 1 FROM channel_owners o WHERE o.channel=c.id AND NOT o.active))")
+        .bind(room).fetch_one(conn).await?)
+}
+
+pub(crate) fn no_new_owners(before: &[Admin], after: &[Admin]) -> bool {
+    let owner = |a: &&Admin| a.level == Level::Owner;
+    after.iter().filter(owner).all(|a| before.contains(a))
+}
+
+/// Check ordinary staff edits and moves under the same lock as the
+/// update. A handoff requires its separate two-signature transaction.
+pub(super) async fn preserves(
     conn: &mut SqliteConnection,
-    owner: &Admin,
-    channel: i64,
-    authority: &Authority,
-) -> anyhow::Result<()> {
-    let address = account_key(&owner.address);
-    let Some(token) = sqlx::query_scalar::<_, Vec<u8>>(
-        "INSERT INTO channel_owners(channel,address,identity)
-        VALUES(?,?,?) ON CONFLICT(channel,address) DO NOTHING RETURNING registration",
-    )
-    .bind(channel)
-    .bind(&address)
-    .bind(&owner.key)
-    .fetch_optional(&mut *conn)
-    .await?
-    else {
-        // A different key invalidates the previous holding. A disputed
-        // assignment cannot silently rebind after directory changes.
-        return Ok(());
-    };
-    let host = &authority.channel.host;
-    let Some(a) = principal(conn, &address, host)
-        .await?
-        .filter(|a| a.identity.as_slice() == owner.key)
-    else {
-        // A remote home must provide its own registration. A failed
-        // local match remains unknown even if a name is later reused.
-        return Ok(());
-    };
-    sqlx::query(
-        "INSERT INTO home_assignments(registration,incarnation,identity,host,revision,phase)
-        VALUES(?,?,?,?,?,'active')",
-    )
-    .bind(&token)
-    .bind(a.incarnation.0.as_slice())
-    .bind(&owner.key)
-    .bind(host)
-    .bind(i64::try_from(authority.revision)?)
-    .execute(&mut *conn)
-    .await?;
-    sqlx::query("UPDATE channel_owners SET incarnation=?,active=1 WHERE registration=?")
-        .bind(a.incarnation.0.as_slice())
-        .bind(token)
-        .execute(conn)
+    room: &str,
+    state: &ChannelState,
+) -> anyhow::Result<bool> {
+    let old: Option<String> = sqlx::query_scalar("SELECT state FROM channels WHERE room_id=?")
+        .bind(room)
+        .fetch_one(conn)
         .await?;
-    Ok(())
+    let Some(old) = old else { return Ok(false) };
+    let current: ChannelState = serde_json::from_str(&old)?;
+    let (Some(before), Some(after)) = (current.admins(None), state.admins(None)) else {
+        return Ok(false);
+    };
+    Ok(no_new_owners(&before.roster.admins, &after.roster.admins))
 }
 
 async fn unknown(conn: &mut SqliteConnection, id: i64) -> anyhow::Result<()> {
@@ -102,16 +88,17 @@ async fn unknown(conn: &mut SqliteConnection, id: i64) -> anyhow::Result<()> {
 }
 
 /// A verified move changes the current room without changing the signed
-/// origin. Missing or damaged data cannot release a registration.
+/// origin. Missing or damaged data cannot release a holding.
 pub(super) async fn index(
     conn: &mut SqliteConnection,
     room: &str,
     domain: &str,
 ) -> anyhow::Result<()> {
-    let Some(row)=sqlx::query("SELECT c.id,c.state,h.creation,h.origin,h.host,h.roster,h.transition,x.revision
+    let Some(row)=sqlx::query("SELECT c.id,c.state,c.name IS NULL AS private,h.creation,h.origin,h.host,h.roster,h.transition,x.revision
         FROM channels c JOIN authority_heads h ON h.channel=c.id JOIN channel_controls x ON x.channel=c.id
         WHERE c.room_id=?").bind(room).fetch_optional(&mut *conn).await? else {return Ok(())};
     let id = row.try_get::<i64, _>("id")?;
+    let private: bool = row.try_get("private")?;
     if row
         .try_get::<Option<&str>, _>("host")?
         .is_some_and(|h| h != domain)
@@ -119,6 +106,9 @@ pub(super) async fn index(
         return unknown(conn, id).await;
     }
     let Some(json) = row.try_get::<Option<&str>, _>("state")? else {
+        if private {
+            return unknown(conn, id).await;
+        }
         sqlx::query("UPDATE authority_heads SET status=CASE WHEN origin IS NULL THEN 'unsigned' ELSE 'unknown' END WHERE channel=?")
             .bind(id).execute(conn).await?;
         return Ok(());
@@ -127,6 +117,22 @@ pub(super) async fn index(
         return unknown(conn, id).await;
     };
     let Some(admins) = state.admins(None) else {
+        // No authority is conferred by damaged historical data. Keep
+        // only a dispute for an identifiable matching local principal.
+        if let Some(last) = state.rosters.last()
+            && let Ok(raw) =
+                serde_json::from_slice::<hermod_proto::moderation::Roster>(&last.roster)
+        {
+            for a in raw.admins.iter().filter(|a| a.level == Level::Owner) {
+                if let Some(local) = principal(conn, &a.address, domain)
+                    .await?
+                    .filter(|v| v.identity.as_slice() == a.key)
+                {
+                    sqlx::query("INSERT OR IGNORE INTO channel_owners(channel,address,identity,incarnation,active) VALUES(?,?,?,?,0)")
+                        .bind(id).bind(local.address).bind(a.key.as_slice()).bind(local.incarnation.0.as_slice()).execute(&mut *conn).await?;
+                }
+            }
+        }
         return unknown(conn, id).await;
     };
     let origin_hash = first_link(&admins.roster.origin);
@@ -146,14 +152,11 @@ pub(super) async fn index(
         .iter()
         .filter(|a| a.level == Level::Owner)
         .collect::<Vec<_>>();
-    if owners.is_empty()
-        || owners
-            .iter()
-            .any(|o| o.key.len() != 32 || split_address(&o.address).1.is_none())
-    {
+    if !valid_owners(&admins.roster.admins, domain, private) {
         return unknown(conn, id).await;
     }
     let authority = Authority {
+        private,
         channel: Channel {
             host: domain.into(),
             creation: Id(row.try_get::<&[u8], _>("creation")?.try_into()?),
@@ -164,28 +167,41 @@ pub(super) async fn index(
         policy: state.policy.as_ref().map(rules_hash),
         transition: None,
     };
-    let old =
-        sqlx::query("SELECT registration,address,identity FROM channel_owners WHERE channel=?")
-            .bind(id)
-            .fetch_all(&mut *conn)
-            .await?;
-    // Obtain incoming registrations before releasing any outgoing ones.
+    let old = sqlx::query(
+        "SELECT holding,address,identity,active,incarnation FROM channel_owners WHERE channel=?",
+    )
+    .bind(id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut unresolved = false;
     for owner in &owners {
-        if old.iter().any(|r| {
-            r.get::<&str, _>("address") == account_key(&owner.address)
-                && r.get::<&[u8], _>("identity") != owner.key
-        }) {
-            return unknown(conn, id).await;
+        let address = account_key(&owner.address);
+        let local = principal(conn, &address, domain)
+            .await?
+            .filter(|a| a.identity.as_slice() == owner.key);
+        if let Some(existing) = old.iter().find(|r| r.get::<&str, _>("address") == address) {
+            if !existing.try_get::<bool, _>("active")?
+                || existing.try_get::<&[u8], _>("identity")? != owner.key
+                || existing.try_get::<Option<&[u8]>, _>("incarnation")?
+                    != local.as_ref().map(|a| a.incarnation.0.as_slice())
+            {
+                unresolved = true;
+            }
+            continue;
         }
+        sqlx::query("INSERT INTO channel_owners(channel,address,identity,incarnation,active) VALUES(?,?,?,?,?)")
+            .bind(id).bind(address).bind(&owner.key)
+            .bind(local.as_ref().map(|a|a.incarnation.0.as_slice())).bind(local.is_some()).execute(&mut *conn).await?;
+        unresolved |= local.is_none();
     }
-    for owner in &owners {
-        register_local(conn, owner, id, &authority).await?;
+    if unresolved {
+        return unknown(conn, id).await;
     }
     for current in old {
         let address = current.try_get::<&str, _>("address")?;
         if !owners.iter().any(|o| account_key(&o.address) == address) {
-            sqlx::query("DELETE FROM channel_owners WHERE registration=?")
-                .bind(current.try_get::<&[u8], _>("registration")?)
+            sqlx::query("DELETE FROM channel_owners WHERE holding=?")
+                .bind(current.try_get::<&[u8], _>("holding")?)
                 .execute(&mut *conn)
                 .await?;
         }
@@ -215,8 +231,8 @@ impl Db {
         Ok(())
     }
 
-    /// Serialize a terminal account operation against new local and
-    /// federated grants, including when invoked by an offline command.
+    /// Serialize a terminal account operation against new local
+    /// grants, including when invoked by an offline command.
     pub async fn begin_settlement(&self, id: i64, domain: &str) -> anyhow::Result<()> {
         self.reconcile_authority(domain).await?;
         let mut tx = self.begin_write().await?;
@@ -233,14 +249,14 @@ impl Db {
     /// An incomplete home index blocks account erasure. Return no facts
     /// about any affected channel to the operator.
     pub(super) async fn check_settled(conn: &mut SqliteConnection, id: i64) -> anyhow::Result<()> {
-        let blocked:bool=sqlx::query_scalar("SELECT EXISTS(
-            SELECT 1 FROM account_lifetimes a JOIN users u ON a.account=u.id WHERE a.account=? AND (
-                EXISTS(SELECT 1 FROM home_assignments g WHERE g.incarnation=a.incarnation)
-                OR (a.historical AND EXISTS(SELECT 1 FROM unreconciled_hosts))
-                OR EXISTS(SELECT 1 FROM authority_heads WHERE status IN ('pending','unknown'))
-                OR EXISTS(SELECT 1 FROM channel_owners o JOIN authority_heads h ON h.channel=o.channel
-                    WHERE o.active=0 AND o.address=u.name_key || '@' || h.host)))")
-            .bind(id).fetch_one(conn).await?;
+        let blocked: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+            SELECT 1 FROM account_lifetimes a JOIN channel_owners o ON o.incarnation=a.incarnation
+            WHERE a.account=?)",
+        )
+        .bind(id)
+        .fetch_one(conn)
+        .await?;
         anyhow::ensure!(!blocked, "Account settlement is incomplete.");
         Ok(())
     }
@@ -266,7 +282,7 @@ mod tests {
     }
 
     async fn assignments(db: &Db) -> anyhow::Result<Vec<(String, Vec<u8>, String)>> {
-        Ok(sqlx::query_as("SELECT address,registration,phase FROM channel_owners JOIN home_assignments USING(registration) ORDER BY address").fetch_all(&db.pool).await?)
+        Ok(sqlx::query_as("SELECT address,holding,CASE WHEN active THEN 'active' ELSE 'disputed' END FROM channel_owners ORDER BY address").fetch_all(&db.pool).await?)
     }
 
     async fn existing(db: &Db, room: &str, state: &ChannelState, maker: i64) -> anyhow::Result<()> {
@@ -299,6 +315,9 @@ mod tests {
             .roster(vec![s.clone(), a.clone()]);
         assert!(state.extend(key.sign_roster(&next)));
         existing(&db, "den", &state, kim).await?;
+        sqlx::query("UPDATE channels SET name='Public' WHERE room_id='den'")
+            .execute(&db.pool)
+            .await?;
         db.note_member("den", kim).await?;
         db.reconcile_authority(HOST).await?;
         let before = assignments(&db).await?;
@@ -365,7 +384,12 @@ mod tests {
         db.set_identity(kim, &key.identity_info()).await?;
         assert_eq!(assignments(&db).await?[0].2, "disputed");
         state.rosters[0].signature[0] ^= 1;
-        db.set_channel_state(HOST, "second", &state).await?;
+        assert!(db.set_channel_state(HOST, "second", &state).await.is_err());
+        sqlx::query("UPDATE channels SET state=? WHERE room_id='second'")
+            .bind(serde_json::to_string(&state)?)
+            .execute(&db.pool)
+            .await?;
+        db.reconcile_authority(HOST).await?;
         assert_eq!(assignments(&db).await?.len(), 1);
         assert!(db.begin_settlement(kim, HOST).await.is_err());
         sqlx::query("DELETE FROM channels")
@@ -387,8 +411,97 @@ mod tests {
         existing(&db, "den", &state, new).await?;
         db.reconcile_authority(HOST).await?;
         assert_ne!(token("den").await?, original);
-        assert!(assignments(&db).await?.is_empty());
+        assert_eq!(assignments(&db).await?[0].2, "disputed");
         assert!(db.begin_settlement(new, HOST).await.is_err());
+        let (other, _, _) = owner(&db, "Sam").await?;
+        db.begin_settlement(other, HOST).await?;
+        db.erase_settled(other).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn private_creation_and_edits_cannot_change_owner_without_a_handoff() -> anyhow::Result<()>
+    {
+        use super::super::Maker;
+        use hermod_proto::Reach;
+        let db = Db::open_in_memory().await?;
+        let (kim, key, k) = owner(&db, "Kim").await?;
+        let (_, _, sam) = owner(&db, "Sam").await?;
+        let maker = Maker {
+            user_id: kim,
+            per_account: 0,
+            private_per_account: 0,
+            staff: false,
+        };
+        let first = |admins| {
+            ChannelState::start(
+                "den",
+                key.sign_roster(&NextRoster::first("den").roster(admins)),
+            )
+            .unwrap()
+        };
+        let mut foreign = sam.clone();
+        foreign.address = "sam@hermod.test".into();
+        for state in [
+            ChannelState::default(),
+            first(vec![k.clone(), sam.clone()]),
+            first(vec![k.clone(), foreign.clone()]),
+        ] {
+            assert!(
+                db.create_private_channel(HOST, "den", &state, maker, Reach::Federated)
+                    .await?
+                    .is_err()
+            );
+            assert!(db.channel_by_room("den").await?.is_none());
+        }
+        assert!(
+            db.create_channel(
+                "Club",
+                HOST,
+                Some(&first(vec![k.clone(), foreign.clone()])),
+                Some(maker),
+                Reach::Federated
+            )
+            .await?
+            .is_err()
+        );
+        foreign.level = Level::Moderator;
+        let state = first(vec![k, foreign]);
+        assert_eq!(
+            db.create_private_channel(HOST, "den", &state, maker, Reach::Federated)
+                .await?,
+            Ok(true)
+        );
+        let mut attack = state.clone();
+        let next = attack
+            .admins(None)
+            .unwrap()
+            .next()
+            .unwrap()
+            .roster(vec![sam]);
+        assert!(attack.extend(key.sign_roster(&next)));
+        assert!(db.set_channel_state(HOST, "den", &attack).await.is_err());
+        assert_eq!(db.channel_by_room("den").await?.unwrap().1, Some(state));
+        assert_eq!(assignments(&db).await?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_broken_empty_roster_is_neither_authority_nor_a_global_deletion_hold()
+    -> anyhow::Result<()> {
+        let db = Db::open_in_memory().await?;
+        let (kim, _, _) = owner(&db, "Kim").await?;
+        let (sam, _, _) = owner(&db, "Sam").await?;
+        existing(&db, "den", &ChannelState::default(), kim).await?;
+        db.begin_settlement(sam, HOST).await?;
+        db.erase_settled(sam).await?;
+        assert!(assignments(&db).await?.is_empty());
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT status FROM authority_heads")
+                .fetch_one(&db.pool)
+                .await?,
+            "unknown"
+        );
         Ok(())
     }
 }

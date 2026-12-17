@@ -16,6 +16,7 @@ Start with an empty database and a configuration file that `hermod-server config
 
 - The server records a fixed 30-day adoption deadline for existing groups. A verified member open protects the room from timed retirement. Channel deletion retires the group in the same transaction.
 
+- Require local channel Owners and a single private Owner. A disputed holding blocks only the affected account. Remote moderators keep their role.
 - Ownership follows signed rosters. The server tracks each account and channel separately through name reuse and checks settlement before the operator can delete an account.
 
 - Old staff exclusions now hold new admissions for channel review. The server discards the individual records without issuing a ban or removing a device.

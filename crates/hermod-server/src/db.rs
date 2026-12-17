@@ -23,7 +23,7 @@ pub use hermod_opaque::{MAX_PASSWORD_CHARS, MIN_PASSWORD_CHARS};
 mod accounts;
 mod across;
 mod actions;
-mod authority;
+pub(crate) mod authority;
 mod channel_control;
 mod dues;
 mod federation;
@@ -2565,6 +2565,9 @@ impl Db {
             .execute(&mut *tx)
             .await?;
         authority::index(&mut tx, &room, domain).await?;
+        if state.is_some() && !authority::verified(&mut tx, &room).await? {
+            return Ok(Err(authority::REFUSED.into()));
+        }
         tx.commit().await?;
         Ok(Ok(Some(NewChannel { name, took_over })))
     }
@@ -2606,6 +2609,9 @@ impl Db {
             return Ok(Ok(false));
         }
         authority::index(&mut tx, room, domain).await?;
+        if !authority::verified(&mut tx, room).await? {
+            return Ok(Err(authority::REFUSED.into()));
+        }
         tx.commit().await?;
         Ok(Ok(true))
     }
@@ -2663,12 +2669,20 @@ impl Db {
         state: &ChannelState,
     ) -> anyhow::Result<()> {
         let mut tx = self.begin_write().await?;
+        anyhow::ensure!(
+            authority::preserves(&mut tx, room, state).await?,
+            authority::REFUSED
+        );
         sqlx::query("UPDATE channels SET state = ? WHERE room_id = ?")
             .bind(serde_json::to_string(state)?)
             .bind(room)
             .execute(&mut *tx)
             .await?;
         authority::index(&mut tx, room, domain).await?;
+        anyhow::ensure!(
+            authority::verified(&mut tx, room).await?,
+            authority::REFUSED
+        );
         tx.commit().await?;
         Ok(())
     }
@@ -3147,6 +3161,9 @@ impl Db {
                 "This conversation changed while you were sending. Try again.".into(),
             ));
         }
+        if !authority::preserves(&mut tx, m.room, m.state).await? {
+            return Ok(Err(authority::REFUSED.into()));
+        }
         // Opened to other servers, it stays open.
         sqlx::query(
             "UPDATE channels SET room_id = ?, name = ?, skeleton = ?, state = ?,
@@ -3231,6 +3248,9 @@ impl Db {
             .execute(&mut *tx)
             .await?;
         authority::index(&mut tx, m.new_room, m.domain).await?;
+        if !authority::verified(&mut tx, m.new_room).await? {
+            return Ok(Err(authority::REFUSED.into()));
+        }
         tx.commit().await?;
         Ok(Ok(took_over))
     }
@@ -3480,16 +3500,29 @@ mod tests {
         }
     }
 
-    /// A channel's state as the database keeps it: it never reads it.
     fn new_channel_state(tag: u8) -> ChannelState {
-        ChannelState {
-            rosters: vec![hermod_proto::moderation::SignedRoster {
-                roster: vec![tag],
-                by: vec![tag; 32],
-                signature: vec![tag; 64],
-            }],
-            policy: None,
-        }
+        use hermod_proto::moderation::{Admin, Level, NextRoster};
+        let secret = hermod_e2ee::AccountSecret::from_bytes([1; 32]);
+        let room = format!("source-{tag}");
+        let roster = NextRoster::first(&room).roster(vec![Admin {
+            address: "kim@example.org".into(),
+            key: secret.identity_key(),
+            level: Level::Owner,
+        }]);
+        ChannelState::start(&room, secret.sign_roster(&roster)).unwrap()
+    }
+
+    async fn local_owner(db: &Db) {
+        let kim = match db.find_user("Kim").await.unwrap() {
+            Some(kim) => kim,
+            None => db.create_user("Kim", "kim password").await.unwrap(),
+        };
+        db.set_identity(
+            kim.id,
+            &hermod_e2ee::AccountSecret::from_bytes([1; 32]).identity_info(),
+        )
+        .await
+        .unwrap();
     }
 
     /// The server's migrations and one more, numbered `next`, as a
@@ -3591,6 +3624,7 @@ mod tests {
             (8, "9f0c18cc4b408ce8"),
             (9, "e96f3a2f96291aa6"),
             (10, "0da9afe47be6654d"),
+            (11, "3e18b481fd77bb50"),
         ];
         let found = MIGRATOR
             .iter()
@@ -4173,6 +4207,7 @@ mod tests {
     #[tokio::test]
     async fn an_unreadable_channel_state_counts_as_none() {
         let db = Db::open_in_memory().await.unwrap();
+        local_owner(&db).await;
         db.create_channel(
             "hiking",
             "example.org",
@@ -4507,7 +4542,8 @@ mod tests {
         let db = Db::open_in_memory().await.unwrap();
         let kim = db.create_user("Kim", "kim password").await.unwrap();
         let sam = db.create_user("Sam", "sam password").await.unwrap();
-        let state = || ChannelState::default();
+        local_owner(&db).await;
+        let state = || new_channel_state(1);
         let pool = |user_id| Maker {
             per_account: 1,
             private_per_account: 2,
@@ -4912,6 +4948,7 @@ mod tests {
     async fn a_move_counts_as_fresh_keys() {
         let db = Db::open_in_memory().await.unwrap();
         let kim = db.create_user("Kim", "kim password").await.unwrap();
+        local_owner(&db).await;
         let state = new_channel_state(1);
         let pool = Maker {
             private_per_account: 1,
@@ -4977,6 +5014,7 @@ mod tests {
     async fn a_channel_made_invite_only_joins_its_makers_pool() {
         let db = Db::open_in_memory().await.unwrap();
         let kim = db.create_user("Kim", "kim password").await.unwrap();
+        local_owner(&db).await;
         let state = new_channel_state(1);
         let pool = Maker {
             private_per_account: 1,
@@ -5111,11 +5149,13 @@ mod tests {
         use hermod_proto::Reach::{Federated, Local};
         const ORG: &str = "example.org";
         let db = Db::open_in_memory().await.unwrap();
+        local_owner(&db).await;
         let state = new_channel_state(1);
         let make = |name: &'static str, reach| {
             let db = db.clone();
+            let signed = state.clone();
             async move {
-                db.create_channel(name, ORG, None, None, reach)
+                db.create_channel(name, ORG, Some(&signed), None, reach)
                     .await
                     .unwrap()
                     .map(|made| made.is_some())
@@ -5162,8 +5202,9 @@ mod tests {
 
         // A name on the public list counts, and is held to the same.
         for room in ["den", "cave"] {
-            sqlx::query("INSERT INTO channels (name, room_id) VALUES (NULL, ?)")
+            sqlx::query("INSERT INTO channels (name, room_id,state) VALUES (NULL, ?,?)")
                 .bind(room)
+                .bind(serde_json::to_string(&state).unwrap())
                 .execute(&db.pool)
                 .await
                 .unwrap();
@@ -5254,6 +5295,7 @@ mod tests {
     #[tokio::test]
     async fn moves_hold_a_name_only_when_made_invite_only_and_are_counted() {
         let db = Db::open_in_memory().await.unwrap();
+        local_owner(&db).await;
         let state = new_channel_state(1);
         let room = |name: &str| {
             hermod_proto::channel_room_id(name, "example.org", hermod_proto::Reach::Local)
@@ -5361,6 +5403,7 @@ mod tests {
     async fn rooms_hidden_from_other_servers() {
         use hermod_proto::Reach;
         let db = Db::open_in_memory().await.unwrap();
+        local_owner(&db).await;
         let state = new_channel_state(1);
         let room = |name: &str, reach| hermod_proto::channel_room_id(name, "example.org", reach);
         for (name, reach) in [
@@ -5413,6 +5456,7 @@ mod tests {
         use hermod_proto::Reach;
         let db = Db::open_in_memory().await.unwrap();
         let kim = db.create_user("Kim", "kim password").await.unwrap();
+        local_owner(&db).await;
         let state = new_channel_state(1);
         let [local, open] = name_rooms("Crew", "example.org");
         for room in [&local, &open, &"p0".to_string(), &"p1".to_string()] {
@@ -5466,6 +5510,7 @@ mod tests {
     async fn going_public_takes_the_names_room_back() {
         let db = Db::open_in_memory().await.unwrap();
         let kim = db.create_user("Kim", "kim password").await.unwrap();
+        local_owner(&db).await;
         let state = new_channel_state(1);
         let room = |name: &str| {
             hermod_proto::channel_room_id(name, "example.org", hermod_proto::Reach::Local)

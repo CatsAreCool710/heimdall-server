@@ -841,7 +841,11 @@ Every `hermod-server user` command:
   finish first. A current assignment, a disputed key or an incomplete
   review can block deletion. The command reports the delay without
   listing any channels. The server checks signed ownership separately
-  from the limit on how many channels an account can create.
+  from the limit on how many channels an account can create. An
+  unrelated disputed channel or a moderation role cannot block deletion.
+  Owners have accounts here. A private channel has one Owner. A public
+  channel can have several. Changing the room key never changes owners.
+  Members of other servers can moderate federated channels.
 - `user second-factor-off NAME`: turns off the account's authenticator
   app, passkeys and backup codes; see
   [two-step verification](#two-step-verification).
