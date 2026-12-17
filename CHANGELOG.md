@@ -4,6 +4,9 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- End a suspended Owner's private channels at account closure, even with a successor. Check the signed suspension again at closure.
+- Reject signed channel rules for the wrong kind before they can affect an accepted succession.
+
 This is the first release of the Hermod server.
 
 Data from development builds is not supported.

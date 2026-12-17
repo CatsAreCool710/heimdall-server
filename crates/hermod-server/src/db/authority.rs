@@ -213,7 +213,11 @@ async fn check_head(
     let Some(admins) = admins.as_ref() else {
         return unknown(conn, id).await;
     };
-    if state.policy.is_some() && state.rules_for(room, None).is_none() {
+    if state.policy.is_some()
+        && state
+            .rules_for(room, None)
+            .is_none_or(|p| p.private != private)
+    {
         return unknown(conn, id).await;
     }
     let authority = Authority {

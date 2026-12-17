@@ -1209,7 +1209,7 @@ async fn closure_page(state: &AppState, s: &TokenUse, form: AdminForm) -> Respon
         Ok(Closure::Review{name,operation,subject})=>page("Close account",Some(s),html!{
             section class="card" {
                 h2 { "Permanently close " (name) "?" }
-                p { "This signs them out and deletes their account. Channels without another Owner or an accepted successor end for everyone. This cannot be undone." }
+                p { "This signs them out and deletes their account. Channels without another Owner or an accepted successor end for everyone. A suspended account loses every private channel it owns, even with a successor. This cannot be undone." }
                 p { "To stop access temporarily, disable the account instead." }
                 a href="/admin" { "Cancel" }
                 form method="post" action="/admin" {

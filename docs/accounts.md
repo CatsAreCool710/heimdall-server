@@ -662,6 +662,13 @@ channel with the suspension in force. Without a successor the channel
 ends for everyone. Missing evidence blocks closure. A new Owner signs
 the next staff list and the unchanged rules before making edits.
 
+Closing an account during its suspension deletes all the private
+channels it owns, even with an accepted successor. The successor's
+own account and channels stay intact. A disable or a channel hold
+alone does not have this effect. After expiry or early release the
+usual succession rules apply. The server checks the signed hold
+when it closes the account.
+
 For an account with an identity, its home server signs the final
 status with its federation key, identifying the account lifetime,
 identity key, event, time and signing key generation. Registering the

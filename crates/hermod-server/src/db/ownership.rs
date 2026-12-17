@@ -1991,6 +1991,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_an_active_suspension_of_the_closing_private_owner_overrides_a_grant()
+    -> anyhow::Result<()> {
+        use crate::db::{Maker, RestrictionBy};
+        for resume in [false, true] {
+            let pair = Pair::setup().await?;
+            pair.designate().await?;
+            let db = &pair.db;
+            let separate = hermod_e2ee::RoomKey::random();
+            let roster = NextRoster::first(&separate.id()).roster(vec![admin(&pair.candidate)]);
+            let state =
+                ChannelState::start(&separate.id(), pair.incoming.sign_roster(&roster)).unwrap();
+            assert_eq!(
+                db.create_private_channel(
+                    HOST,
+                    &separate.auth_key(),
+                    &state,
+                    Maker {
+                        user_id: pair.sam,
+                        private_per_account: 0,
+                        staff: false
+                    },
+                    Reach::Federated
+                )
+                .await?,
+                Ok(true)
+            );
+            let now = crate::history::now();
+            assert!(
+                db.suspend(RestrictionBy::fixture(), "Kim", now + 3600, "review")
+                    .await?
+            );
+            // A later independent disable cannot hide the active suspension.
+            assert!(
+                db.set_disabled(RestrictionBy::fixture(), "Kim", true)
+                    .await?
+            );
+            if resume {
+                assert!(db.unsuspend(RestrictionBy::fixture(), "Kim", now).await?);
+                assert!(
+                    db.set_disabled(RestrictionBy::fixture(), "Kim", false)
+                        .await?
+                );
+            }
+            db.operator_closure(pair.kim, &config()).await?;
+            db.reconcile_authority(HOST).await?;
+            assert!(db.find_user("Kim").await?.is_none());
+            assert!(db.find_user("Sam").await?.is_some());
+            assert_eq!(
+                db.channel_by_room(&separate.id()).await?.unwrap().1,
+                Some(state)
+            );
+            let channel = db.channel_by_room(room()).await?;
+            if resume {
+                let inherited = channel.unwrap().1.unwrap();
+                assert_eq!(
+                    inherited.admins(None).unwrap().roster.admins,
+                    [admin(&pair.candidate)]
+                );
+            } else {
+                assert!(channel.is_none());
+                assert_eq!(
+                    sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM conditional_roles")
+                        .fetch_one(&db.pool)
+                        .await?,
+                    0
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn closing_the_successor_without_another_grant_ends_the_channel_once()
     -> anyhow::Result<()> {
         let pair = Pair::setup().await?;
@@ -2029,13 +2101,30 @@ mod tests {
                 pair.db.sweep().await?;
                 assert!(pair.db.join_of(room(), pair.sam).await?.is_none());
                 let mut state = pair.live().await?.state;
-                state.policy = Some(pair.owner.sign_policy(&hermod_proto::moderation::Policy {
+                let mut rules = hermod_proto::moderation::Policy {
                     room: room().into(),
                     version: 1,
                     roster: 1,
                     banned: vec![pair.candidate.address.clone()],
                     ..Default::default()
-                }));
+                };
+                // A valid signature for the wrong kind must neither
+                // cancel the grant nor obstruct later account closure.
+                state.policy = Some(pair.owner.sign_policy(&rules));
+                assert!(
+                    pair.db
+                        .set_channel_state(HOST, room(), &state)
+                        .await
+                        .is_err()
+                );
+                assert_eq!(
+                    sqlx::query_scalar::<_, i64>("SELECT count(*) FROM channel_designations")
+                        .fetch_one(&pair.db.pool)
+                        .await?,
+                    1
+                );
+                rules.private = true;
+                state.policy = Some(pair.owner.sign_policy(&rules));
                 pair.db.set_channel_state(HOST, room(), &state).await?;
                 assert_eq!(
                     sqlx::query_scalar::<_, i64>("SELECT count(*) FROM account_places")
@@ -2074,6 +2163,8 @@ mod tests {
                 matches!(*answer,wire::AccountResult::Change{notice:MemberNotice{change:ChannelNotice::SuccessorLapsed{offer:which},..}} if which==offer)
             );
             assert!(pair.db.next_notice(pair.sam, None).await?.is_none());
+            pair.db.operator_closure(pair.kim, &config()).await?;
+            assert!(pair.db.channel_by_room(room()).await?.is_none());
         }
         Ok(())
     }

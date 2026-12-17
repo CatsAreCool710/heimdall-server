@@ -263,7 +263,8 @@ enum UserCommand {
     Enable { name: String },
     /// Permanently delete the account, its keys, logins and queued
     /// messages. Channels without a remaining Owner or accepted
-    /// successor are deleted for everyone. This cannot be undone.
+    /// successor are deleted for everyone. A suspended account loses
+    /// every private channel it owns. This cannot be undone.
     Delete {
         name: String,
         /// Confirm final account closure and its channel consequences.
@@ -1245,7 +1246,7 @@ async fn user_command(
                 .with_context(|| format!("No account named {name}."))?;
             if !confirm {
                 bail!(
-                    "This permanently deletes the account. Channels without a remaining Owner or accepted successor are deleted for everyone. Use --confirm to proceed."
+                    "This permanently deletes the account. Channels without a remaining Owner or accepted successor are deleted for everyone. A suspended account loses every private channel it owns, even with a successor. Use --confirm to proceed."
                 );
             }
             let runtime = FileConfig::load(config)?.runtime();

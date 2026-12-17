@@ -51,6 +51,48 @@ async fn read(
     Ok(Some(body))
 }
 
+/// Resolve the closing account's timed suspension inside the same write.
+/// A channel exception and a separate disable are independent. Only a
+/// matching signed hold may suppress succession.
+pub(super) async fn suspension_at_closure(
+    conn: &mut SqliteConnection,
+    closed: &AccountStanding,
+) -> anyhow::Result<Option<AccountStanding>> {
+    let at = closed.issuer.at;
+    let row = sqlx::query(
+        "SELECT u.suspended_until,f.event,f.until_at FROM users u
+        JOIN account_lifetimes l ON l.account=u.id
+        LEFT JOIN account_freezes f ON f.lifetime=l.incarnation AND f.kind='suspended'
+        WHERE l.incarnation=? AND l.fenced",
+    )
+    .bind(closed.account.incarnation.0.as_slice())
+    .fetch_one(&mut *conn)
+    .await?;
+    let end: i64 = row.try_get("suspended_until")?;
+    let hold: Option<i64> = row.try_get("until_at")?;
+    if end <= at && hold.is_none_or(|until| until <= at) {
+        return Ok(None);
+    }
+    ensure!(hold == Some(end), "Inconsistent account suspension");
+    let event = Id(row.try_get::<&[u8], _>("event")?.try_into()?);
+    let active = read(
+        conn,
+        &closed.account,
+        &closed.issuer.domain,
+        Some(event),
+        at,
+    )
+    .await?
+    .context("Missing signed suspension")?;
+    ensure!(
+        active.suspends_at(at)
+            && active.sequence < closed.sequence
+            && active.standing == (Standing::Suspended { until: Some(end) }),
+        "Invalid closing suspension"
+    );
+    Ok(Some(active))
+}
+
 impl Issuer<'_> {
     pub(super) async fn sign(
         &self,

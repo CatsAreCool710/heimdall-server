@@ -20,6 +20,10 @@ const UNVERIFIED: &str = "Account settlement is incomplete.";
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Step {
+    // Only the live closure can end a channel. The database replays
+    // inherited roles only, for which this is always absent.
+    #[serde(skip)]
+    suspension: Option<AccountStanding>,
     proof: ClosureProof,
     previous: Option<(String, Signed<AccountStanding>)>,
     place: Option<places::Proven>,
@@ -98,6 +102,7 @@ impl Step {
             .context(UNVERIFIED)?;
         let before = Before {
             holding: Holding {
+                suspension: self.suspension.as_ref(),
                 assignment: &assignment,
                 head: expected,
                 grant: self.proof.consent.as_ref().map(Consent::digest),
@@ -526,12 +531,18 @@ impl Db {
             );
             owners += 1;
         }
-        let (consent, place) = if owners == 1 {
+        let suspension = if head.private {
+            super::standing::suspension_at_closure(conn, status).await?
+        } else {
+            None
+        };
+        let (consent, place) = if owners == 1 && suspension.is_none() {
             designation(conn, &head, id, holding, &status.account).await?
         } else {
             (None, None)
         };
         let order = OwnershipDecision {
+            suspension: suspension.as_ref().map(|s| s.event),
             authority: head.clone(),
             holding,
             issuer: status.issuer.clone(),
@@ -545,6 +556,7 @@ impl Db {
             consent,
         };
         let step = Step {
+            suspension,
             proof,
             previous: closing.previous,
             place,
