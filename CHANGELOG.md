@@ -4,6 +4,10 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- End guest passes without asking a carrier to remove anyone on a bare acceptance. Only an occupied admission can receive a Remove.
+
+- Close a frozen pre-upgrade private group once if an outstanding guest restriction or pending expiry has no verifiable device admission. Keep completed removals and ordinary memberships.
+
 - Preserve the signed guest admission across an outage and check it again before removal. A new pass or missing proof blocks the old removal. Keep a guest as a member in one write.
 
 - Bind restart recovery to the previous group and current membership. Relay sealed evidence and room access grants only to their intended devices.

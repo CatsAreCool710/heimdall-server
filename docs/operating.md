@@ -587,6 +587,13 @@ offline devices. An opaque private id alone cannot reveal a name.
 Later names never trigger this check. Other invite-only channels
 keep their rooms, keys and any directory listings.
 
+A frozen pre-upgrade group cannot supply signed admission links
+for a pending guest removal or an outstanding guest restriction.
+At first startup the host closes those old channels through the
+same notice and retirement path. A completed expiry or a guest
+already kept as a member does not trigger closure. This check
+excludes replacement channels and groups created after the upgrade.
+
 A channel is on this server only, or open to other servers.
 
 - A channel on this server only is written with `&` in front and no
@@ -876,7 +883,8 @@ until when.
   with a new pass, the old removal waits through server restarts.
 - Your server looks for passes that are over every 2 seconds. It puts
   the guest's connections out, forgets the membership, and tells the
-  channel's members. The account opens the channel again only with a
+  channel's members. If no device of that guest joined the encrypted
+  group, expiry requires no group change. The account opens the channel again only with a
   new ticket. A guest pass lets each account in once: the same pass
   does not let a guest whose time ended in again, even with uses left.
   For that, your server keeps the address of each account that joined

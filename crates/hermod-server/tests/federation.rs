@@ -7148,21 +7148,29 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
     }
     bo.find(|e| matches!(e, RoomEvent::GuestEnded { .. }).then_some(()))
         .await;
-    // Kim's device, longest in the room, is asked to take Bo's devices
-    // out of the group, with what Bo signed, which every member's
-    // device checks.
-    let (account, accept) = kim
-        .find(|e| match e {
-            RoomEvent::Due {
-                carry: true,
-                due: Due::GuestEnded { account, accept },
-                ..
-            } => Some((account, accept)),
-            _ => None,
-        })
-        .await;
-    assert_eq!(account, bo_address);
-    assert_eq!(*accept, signed);
+    // The host and follower both see the pass disappear. No member
+    // is told to remove a device on the bare acceptance.
+    for person in [&mut kim, &mut sam] {
+        person
+            .find(|e| match e {
+                RoomEvent::Passes { guests, .. } if guests.is_empty() => Some(()),
+                RoomEvent::Due {
+                    due: Due::GuestEnded { .. },
+                    ..
+                } => panic!("unexpected guest carrier"),
+                _ => None,
+            })
+            .await;
+    }
+    assert!(
+        all[0]
+            .db
+            .dues(&room)
+            .await
+            .unwrap()
+            .iter()
+            .all(|(_, d)| !matches!(d, Due::GuestEnded { .. }))
+    );
     assert!(signed.holds(&room, &bo_secret.identity_key()));
     assert!(clock() <= before + 6, "the pass ended late");
     // Bo is no member any more, and the pass is used up.

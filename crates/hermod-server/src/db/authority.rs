@@ -344,6 +344,59 @@ async fn close_old_room(
     Ok(())
 }
 
+/// A frozen pre-v4 group has no device signatures binding its guest
+/// passes to individual admissions. Restrict this decision to the
+/// original startup snapshot and the still-unadopted first generation.
+async fn close_old_guests(conn: &mut SqliteConnection, domain: &str) -> anyhow::Result<()> {
+    let rows=sqlx::query("SELECT c.room_id,c.state,
+        EXISTS(SELECT 1 FROM room_dues d WHERE d.room=c.room_id
+        AND CASE WHEN json_valid(d.due) THEN json_type(d.due,'$.guest_ended')='object' END) AS pending
+        FROM pending_room_kinds k JOIN authority_heads h ON h.creation=k.creation
+        JOIN channels c ON c.id=h.channel AND c.room_id=k.room
+        JOIN room_generations g ON g.room=k.room AND g.generation=1 AND g.phase='awaiting'
+        WHERE k.name IS NULL AND c.name IS NULL AND h.host=? AND k.local=c.local
+        AND NOT EXISTS(SELECT 1 FROM public_heads WHERE room=k.room)
+        ORDER BY c.id").bind(domain).fetch_all(&mut *conn).await?;
+    for row in rows {
+        let room: &str = row.try_get("room_id")?;
+        if row.try_get::<bool, _>("pending")? {
+            close_old_room(conn, domain, room).await?;
+            continue;
+        }
+        let passes: Vec<Option<String>> = sqlx::query_scalar(
+            "SELECT join_accept FROM channel_members
+            WHERE room=? AND guest_until IS NOT NULL AND guest_origin IS NULL",
+        )
+        .bind(room)
+        .fetch_all(&mut *conn)
+        .await?;
+        if passes.is_empty() {
+            continue;
+        }
+        let state: ChannelState = serde_json::from_str(row.try_get("state")?)?;
+        let staff = state.admins_at(None, domain, true);
+        let policy = state.rules_for(room, None);
+        let restricted = passes.iter().any(|raw| {
+            let Some(accept) = raw
+                .as_ref()
+                .and_then(|s| serde_json::from_str::<hermod_proto::JoinAccept>(s).ok())
+            else {
+                return true;
+            };
+            !staff
+                .as_ref()
+                .is_some_and(|a| a.roster.level_of(&accept.address).is_some())
+                && !policy
+                    .as_ref()
+                    .is_some_and(|p| p.keeps(&accept.address, accept.at))
+        });
+        if restricted {
+            close_old_room(conn, domain, room).await?;
+        }
+    }
+    Ok(())
+}
+
 // Old signed rooms cannot be renamed without their owner's signatures
 // on both the move and the destination rules. A private id on its own
 // reveals no public name. Use only names frozen before startup.
@@ -434,6 +487,7 @@ impl Db {
         }
         if startup {
             close_old_deletions(&mut tx, domain).await?;
+            close_old_guests(&mut tx, domain).await?;
             close_old_names(&mut tx, domain).await?;
         }
         tx.commit().await?;
@@ -1015,6 +1069,93 @@ mod tests {
                 .fetch_one(&db.pool)
                 .await?,
             1
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unbound_old_guest_passes_and_pending_expiry_close_once() -> anyhow::Result<()> {
+        use hermod_proto::{JoinTicket, due::Due};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("guests.db");
+        let db = before_upgrade(&path).await?;
+        let (kim, key, admin) = owner(&db, "Kim").await?;
+        let (bo, secret, _) = owner(&db, "Bo").await?;
+        let roster = |room| {
+            ChannelState::start(
+                room,
+                key.sign_roster(&NextRoster::first(room).roster(vec![admin.clone()])),
+            )
+            .unwrap()
+        };
+        let pass = |room| {
+            secret.sign_join_accept(
+                room,
+                "bo@example.org",
+                &JoinTicket::random(),
+                3600,
+                false,
+                1000,
+            )
+        };
+        let due = |room| Due::GuestEnded {
+            account: "bo@example.org".into(),
+            accept: Box::new(pass(room)),
+        };
+        for room in ["over", "still", "done", "kept", "clear"] {
+            existing(&db, room, &roster(room), kim).await?;
+            db.create_room(room, b"auth", b"sealed", b"tree", false, None)
+                .await?
+                .unwrap();
+            db.note_member(room, kim).await?;
+        }
+        for room in ["still", "kept"] {
+            db.note_member(room, bo).await?;
+            sqlx::query(
+                "UPDATE channel_members SET join_accept=?,guest_until=? WHERE user_id=? AND room=?",
+            )
+            .bind(serde_json::to_string(&pass(room))?)
+            .bind((room == "still").then_some(4600i64))
+            .bind(bo)
+            .bind(room)
+            .execute(&db.pool)
+            .await?;
+        }
+        db.add_due("over", &due("over"), 5000).await?;
+        let id = db.add_due("done", &due("done"), 5000).await?;
+        db.dues_done("done", &[id]).await?;
+        db.follow_room("over", "hermod.test", 100).await?;
+        db.close().await;
+        let db = Db::open(&path).await?;
+        db.index_stored(HOST, false).await?;
+        assert!(db.channel_by_room("over").await?.is_some());
+        db.reconcile_authority(HOST).await?;
+        for room in ["over", "still"] {
+            assert!(db.channel_by_room(room).await?.is_none());
+        }
+        assert!(db.next_notice(kim, None).await?.is_some());
+        let queued = db.waiting_deliveries("hermod.test", 10).await?;
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].room, "over");
+        let count = || {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM channel_retirements WHERE ended AND generation=1",
+            )
+        };
+        assert_eq!(count().fetch_one(&db.pool).await?, 2);
+        existing(&db, "over", &roster("over"), kim).await?;
+        db.add_due("over", &due("over"), 5100).await?;
+        db.add_due("clear", &due("clear"), 5100).await?;
+        db.close().await;
+        let db = Db::open(&path).await?;
+        db.reconcile_authority(HOST).await?;
+        assert_eq!(count().fetch_one(&db.pool).await?, 2);
+        for room in ["over", "done", "clear", "kept"] {
+            assert!(db.channel_by_room(room).await?.is_some());
+        }
+        assert_eq!(
+            db.waiting_deliveries("hermod.test", 10).await?[0].id,
+            queued[0].id
         );
         Ok(())
     }

@@ -33,7 +33,6 @@ pub(crate) const KEEP_SECONDS: i64 = 7 * 86_400;
 /// its devices are not asked to carry it.
 pub(crate) fn subject(due: &Due) -> Option<String> {
     match due {
-        Due::GuestEnded { account, .. } => Some(hermod_proto::account_key(account)),
         Due::Kicked { action } => Some(hermod_proto::account_key(&action.action.account)),
         Due::Closed { closure } => Some(hermod_proto::account_key(&closure.account)),
         _ => None,
@@ -45,7 +44,7 @@ pub(crate) fn subject(due: &Due) -> Option<String> {
 fn told(due: &Due) -> bool {
     matches!(
         due,
-        Due::Kicked { .. } | Due::Banned { .. } | Due::GuestEnded { .. } | Due::Closed { .. }
+        Due::Kicked { .. } | Due::Banned { .. } | Due::Closed { .. }
     )
 }
 

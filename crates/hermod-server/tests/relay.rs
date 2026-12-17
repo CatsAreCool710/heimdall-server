@@ -12834,6 +12834,7 @@ async fn a_guest_is_put_out_when_the_pass_ends() {
             // Each member is handed what the guest signed, and checks
             // it against the guest's own key.
             let keys = if address.starts_with("sam") {
+                assert_eq!(accept, &sam_signed);
                 &sam_keys
             } else {
                 &ana_keys
@@ -12900,9 +12901,8 @@ async fn a_guest_is_put_out_when_the_pass_ends() {
         assert_eq!(guests[0].address, "sam@example.org");
     }
 
-    // Sam's pass ends: Sam is told and put out. Kim's device, longest
-    // in the room, is asked to take Sam's devices out of the group, on
-    // what Sam signed. Kim, an owner, is told the key is due a move.
+    // This ticket test has no occupied MLS admission. Expiry must
+    // notify the guest without inventing a removal for the Owner.
     let ended = wait_room_long(&mut sam.ws, |e| matches!(e, RoomEvent::GuestEnded { .. })).await;
     assert_eq!(ended, RoomEvent::GuestEnded { room: room.clone() });
     let after = hermod_server::history::now();
@@ -12910,19 +12910,27 @@ async fn a_guest_is_put_out_when_the_pass_ends() {
         (before + 4..=before + 9).contains(&after),
         "{before} {after}"
     );
-    let due = next_due(&mut kim.ws).await;
-    let RoomEvent::Due {
-        carry: true,
-        due: Due::GuestEnded { account, accept },
-        ..
-    } = due
-    else {
-        panic!("{due:?}");
-    };
-    assert_eq!(account, "sam@example.org");
-    assert_eq!(*accept, sam_signed);
+    assert!(
+        server
+            .db
+            .dues(&room)
+            .await
+            .unwrap()
+            .iter()
+            .all(|(_, d)| !matches!(d, Due::GuestEnded { .. }))
+    );
     for person in [&mut kim, &mut ana] {
-        let passes = wait_room(&mut person.ws, |e| matches!(e, RoomEvent::Passes { .. })).await;
+        let passes = wait_room(&mut person.ws, |e| {
+            assert!(!matches!(
+                e,
+                RoomEvent::Due {
+                    due: Due::GuestEnded { .. },
+                    ..
+                }
+            ));
+            matches!(e, RoomEvent::Passes { .. })
+        })
+        .await;
         assert!(guests_of(passes).is_empty());
     }
 
