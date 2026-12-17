@@ -1099,8 +1099,10 @@ impl Db {
         Self::check_settled(conn, id).await?;
         let occupied: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM account_lifetimes a
-            JOIN group_admissions g ON g.lifetime=a.incarnation WHERE a.account=?
-            AND NOT EXISTS(SELECT 1 FROM closed_lifetimes l WHERE l.lifetime=a.incarnation))",
+            WHERE a.account=? AND (
+              EXISTS(SELECT 1 FROM contact_rooms c WHERE c.inviter=a.incarnation OR c.recipient=a.incarnation)
+              OR (EXISTS(SELECT 1 FROM group_admissions g WHERE g.lifetime=a.incarnation)
+                AND NOT EXISTS(SELECT 1 FROM closed_lifetimes l WHERE l.lifetime=a.incarnation))))",
         )
         .bind(id)
         .fetch_one(&mut **conn)
@@ -2933,8 +2935,16 @@ impl Db {
     /// and stored history. A room with history but no group (or one
     /// already gone) is closed all the same. False, with nothing deleted,
     /// if the room may not be closed or a channel moved away from it.
-    pub async fn delete_room(&self, id: &str) -> anyhow::Result<bool> {
+    pub(crate) async fn close_conversation(
+        &self,
+        id: &str,
+        user: i64,
+        session: Option<&hermod_proto::binding::Session>,
+    ) -> anyhow::Result<bool> {
         let mut tx = self.begin_write().await?;
+        if !groups::contacts::authorized(&mut tx, id, user, session).await? {
+            return Ok(false);
+        }
         let kept: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM rooms WHERE id=?1 AND closable=0)
             OR EXISTS (SELECT 1 FROM channels WHERE room_id=?1)
@@ -2950,6 +2960,7 @@ impl Db {
             .bind(id)
             .fetch_one(&mut *tx)
             .await?;
+        self.permits.pause(id);
         generations::end(&mut tx, id).await?;
         if existed {
             across::finish_followers(&mut tx, id).await?;
@@ -3598,6 +3609,7 @@ mod tests {
             (35, "14894e0430df1b4f"),
             (36, "2dc2250bec565167"),
             (37, "a3aef1699aa65bf3"),
+            (38, "d138130ec14e40d1"),
         ];
         let found = MIGRATOR
             .iter()
@@ -4062,7 +4074,7 @@ mod tests {
                 .unwrap(),
             Ok(true)
         );
-        assert!(!db.delete_room(&room).await.unwrap());
+        assert!(!db.close_conversation(&room, 0, None).await.unwrap());
     }
 
     #[tokio::test]
@@ -4071,7 +4083,7 @@ mod tests {
         let made = db.create_room("kept", b"auth", b"info", &[], false, None);
         assert_eq!(made.await.unwrap(), Ok(true));
         db.store_text("kept", None, 1, 0, b"sealed").await.unwrap();
-        assert!(!db.delete_room("kept").await.unwrap());
+        assert!(!db.close_conversation("kept", 0, None).await.unwrap());
         let all = Window {
             since: 0,
             count: 100,
@@ -4154,7 +4166,10 @@ mod tests {
         assert_eq!(again.await.unwrap(), Ok(false), "made once");
         let channel = db.create_room("channel", b"auth", b"info0", &[], false, None);
         assert_eq!(channel.await.unwrap(), Ok(true));
-        assert!(!db.delete_room("channel").await.unwrap(), "channels stay");
+        assert!(
+            !db.close_conversation("channel", 0, None).await.unwrap(),
+            "channels stay"
+        );
         assert_eq!(
             db.commit_room("r", 0, b"c0", b"info1", &[], None)
                 .await
@@ -4179,7 +4194,7 @@ mod tests {
                 accept: None,
             }]
         );
-        assert!(db.delete_room("r").await.unwrap());
+        assert!(db.close_conversation("r", 0, None).await.unwrap());
         assert_eq!(db.room("r").await.unwrap(), None);
         assert!(db.room_commits("r", 0).await.unwrap().is_empty());
     }

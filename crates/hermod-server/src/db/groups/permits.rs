@@ -82,6 +82,7 @@ impl Db {
                 return Ok(None);
             };
             if epoch.is_some_and(|e| e != live.at.epoch)
+                || contacts::pending(&mut tx, room).await?
                 || live.held(&mut tx).await?
                 || !super::super::rotation::current(&mut tx, &live.key).await?
                 || !access(&mut tx, s, &live.head.channel, &check).await?
@@ -120,6 +121,7 @@ pub(in crate::db) async fn blocked(
         return Ok(true);
     };
     Ok(row.try_get::<bool, _>("held")?
+        || contacts::pending(conn, room).await?
         || pending(conn, room).await?
         || !super::super::rotation::current(conn, &serde_json::from_slice(proposer)?).await?)
 }

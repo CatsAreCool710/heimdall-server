@@ -786,12 +786,11 @@ impl Rooms {
 
     /// The room is gone: everyone in it is told, and it is closed for them.
     pub fn closed(&mut self, room: &str) {
-        let Some(live) = self.rooms.get(room) else {
+        if !self.rooms.contains_key(room) {
             // Its followers hear of it though nobody has it open.
             self.relay(room, history::now(), DeliveryItem::Closed);
             return;
-        };
-        let conns: Vec<RoomConnId> = live.subs.values().copied().collect();
+        }
         self.broadcast(
             room,
             None,
@@ -799,12 +798,24 @@ impl Rooms {
                 room: room.to_string(),
             },
         );
-        // Everyone goes at once; nobody needs to hear who left.
-        self.rooms.remove(room);
-        for conn in conns {
-            if let Some(c) = self.conns.get_mut(&conn) {
+        self.detach(room);
+    }
+
+    /// Stop routing without an erasure instruction. Account closure
+    /// delivers its signed contact ending separately to the surviving peer.
+    pub(crate) fn detach(&mut self, room: &str) {
+        let Some(live) = self.rooms.remove(room) else {
+            return;
+        };
+        for conn in live.subs.values() {
+            if let Some(c) = self.conns.get_mut(conn) {
                 c.rooms.remove(room);
                 c.keys.remove(room);
+                c.keeps.remove(room);
+                c.joining.remove(room);
+                if c.tree.as_ref().is_some_and(|t| t.room == room) {
+                    c.tree = None;
+                }
                 c.binding.forget(room);
                 if c.talk.as_ref().is_some_and(|(r, _, _)| r == room) {
                     c.talk = None;
@@ -817,10 +828,9 @@ impl Rooms {
     /// everyone who has it open is told, and it is closed for them. What
     /// the room keeps stays, for when the suspension is lifted.
     pub fn suspended(&mut self, room: &str, server: &str) {
-        let Some(live) = self.rooms.get(room) else {
+        if !self.rooms.contains_key(room) {
             return;
-        };
-        let conns: Vec<RoomConnId> = live.subs.values().copied().collect();
+        }
         self.broadcast(
             room,
             None,
@@ -829,18 +839,7 @@ impl Rooms {
                 server: server.to_string(),
             },
         );
-        // Everyone goes at once; nobody needs to hear who left.
-        self.rooms.remove(room);
-        for conn in conns {
-            if let Some(c) = self.conns.get_mut(&conn) {
-                c.rooms.remove(room);
-                c.keys.remove(room);
-                c.binding.forget(room);
-                if c.talk.as_ref().is_some_and(|(r, _, _)| r == room) {
-                    c.talk = None;
-                }
-            }
-        }
+        self.detach(room);
     }
 
     /// The auth key `conn` opened the room with.
@@ -3408,7 +3407,12 @@ async fn handle_inner(
                         || db.moved_room(&room).await?.is_some()
                 }
             };
-            if !fits {
+            if !fits
+                || (found.is_none()
+                    && !db
+                        .can_open_contact(&room, user_id, session().as_deref())
+                        .await?)
+            {
                 return Ok(send(RoomEvent::Error {
                     room: None,
                     request: None,
@@ -4109,7 +4113,11 @@ async fn handle_inner(
                 return Ok(());
             }
             // Channels' rooms are made so nobody can close them.
-            if is_channel_room(db, &room).await? || !db.delete_room(&room).await? {
+            if is_channel_room(db, &room).await?
+                || !db
+                    .close_conversation(&room, user_id, session().as_deref())
+                    .await?
+            {
                 send(RoomEvent::Error {
                     room: None,
                     request: None,

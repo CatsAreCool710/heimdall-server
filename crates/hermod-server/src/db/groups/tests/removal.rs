@@ -2,6 +2,7 @@ use super::*;
 mod channels;
 pub(in crate::db) use channels::public_candidate;
 mod closure;
+mod contacts;
 mod inactivity;
 mod nominations;
 mod refusals;
@@ -115,42 +116,67 @@ fn delivery<'a>(draft: &'a Draft, proposals: &'a [Proposed]) -> Delivery<'a> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn final_closure_targets_the_occupied_lifetime_and_rolls_back_with_erasure()
--> anyhow::Result<()> {
-    exercise(Scenario::Closure).await
-}
-#[tokio::test(flavor = "multi_thread")]
 async fn signed_departure_is_durable_exact_and_carried_by_another_member() -> anyhow::Result<()> {
-    exercise(Scenario::Departure).await
+    // Drop the MLS and replay futures before starting a second
+    // account transaction on the same file.
+    let left = Box::pin(exercise(Scenario::Departure)).await?.unwrap();
+    let db = &left.server.db;
+    sqlx::query("DELETE FROM group_replay WHERE room=?")
+        .bind(&left.room)
+        .execute(&db.pool)
+        .await?;
+    db.begin_settlement(left.bo, HOST).await?;
+    db.erase_settled(left.bo, &left.server.config).await?;
+    assert!(db.room(&left.room).await?.is_none());
+    assert!(db.next_notice(left.kim, None).await?.is_some());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM room_items WHERE room=?")
+            .bind(&left.room)
+            .fetch_one(&db.pool)
+            .await?,
+        0
+    );
+    db.close().await;
+    Ok(())
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn ordinary_rotation_drains_only_previously_signed_removes() -> anyhow::Result<()> {
-    exercise(Scenario::Rotate).await
+    assert!(exercise(Scenario::Rotate).await?.is_none());
+    Ok(())
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn revocation_invalidates_pending_references_and_reissues_the_same_cause()
 -> anyhow::Result<()> {
-    exercise(Scenario::Revoke).await
+    assert!(exercise(Scenario::Revoke).await?.is_none());
+    Ok(())
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn refused_admission_survives_a_replay_gap_and_needs_an_independent_check()
 -> anyhow::Result<()> {
-    exercise(Scenario::Refusal).await
+    assert!(exercise(Scenario::Refusal).await?.is_none());
+    Ok(())
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn renewal_invalidates_an_idle_scan_and_a_signed_interval_needs_corroboration()
 -> anyhow::Result<()> {
-    exercise(Scenario::Idle).await
+    assert!(exercise(Scenario::Idle).await?.is_none());
+    Ok(())
 }
 enum Scenario {
-    Closure,
     Idle,
     Departure,
     Rotate,
     Revoke,
     Refusal,
 }
-async fn exercise(scenario: Scenario) -> anyhow::Result<()> {
+struct Departed {
+    server: AppState,
+    room: String,
+    kim: i64,
+    bo: i64,
+    _dir: tempfile::TempDir,
+}
+async fn exercise(scenario: Scenario) -> anyhow::Result<Option<Departed>> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("depart.db");
     let config = Arc::new(Config {
@@ -185,6 +211,7 @@ async fn exercise(scenario: Scenario) -> anyhow::Result<()> {
     };
     let start = kim.device.start_group(&room, &base, &kim.slot)?;
     let at = kim.commit(&db, &room, &key, &start).await?;
+    contacts::confirm(&server, &kim, &bo, &channel, &at).await?;
     let before = live::Live::load(&mut *db.pool.acquire().await?, &room.id())
         .await?
         .unwrap();
@@ -218,13 +245,18 @@ async fn exercise(scenario: Scenario) -> anyhow::Result<()> {
     );
     let place = join.actor();
     let rotation = match scenario {
-        Scenario::Closure => return closure::exercise(&server, &room, &mut kim, &bo, place).await,
         Scenario::Departure => None,
         Scenario::Rotate => Some(false),
         Scenario::Revoke => Some(true),
-        Scenario::Refusal => return refusals::exercise(&server, &room, &mut kim, &bo, place).await,
+        Scenario::Refusal => {
+            return refusals::exercise(&server, &room, &mut kim, &bo, place)
+                .await
+                .map(|_| None);
+        }
         Scenario::Idle => {
-            return inactivity::exercise(&server, &room, &mut kim, &mut bo, place).await;
+            return inactivity::exercise(&server, &room, &mut kim, &mut bo, place)
+                .await
+                .map(|_| None);
         }
     };
     let signed = bo.device.depart(place).unwrap();
@@ -565,7 +597,7 @@ async fn exercise(scenario: Scenario) -> anyhow::Result<()> {
                 .unwrap()
                 .held
         );
-        return Ok(());
+        return Ok(None);
     }
     assert!(
         bo.device
@@ -635,7 +667,13 @@ async fn exercise(scenario: Scenario) -> anyhow::Result<()> {
         })?,
         Applied::Removed
     );
-    Ok(())
+    Ok(rotation.is_none().then(|| Departed {
+        server,
+        room: room.id(),
+        kim: kim.user,
+        bo: bo.user,
+        _dir: dir,
+    }))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -679,6 +717,7 @@ async fn a_directory_change_covers_offline_places_and_withdraws_only_its_own_cau
     };
     let start = kim.device.start_group(&room, &base, &kim.slot)?;
     let at = kim.commit(&db, &room, &key, &start).await?;
+    contacts::confirm(&server, &kim, &observer, &channel, &at).await?;
     let state = kim.state(&server).await?;
     let keys = crate::federation::keys::published(&db, crate::history::now()).await?;
     let origin = keys[0].origin(HOST);

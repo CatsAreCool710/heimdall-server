@@ -16,7 +16,8 @@ pub(super) async fn exercise(
     let origin = keys[0].origin(HOST);
     let before = kim.state(server).await?.open(&origin.key.key).unwrap();
     assert!(!before.held);
-    // This is a contact group with no channel membership rows.
+    // A continuing public channel. The MLS admission alone must
+    // suffice even with no channel membership rows.
     assert!(db.member_rooms(bo.user).await?.is_empty());
     assert!(
         db.set_disabled(crate::db::RestrictionBy::operator(config), "bo", true)

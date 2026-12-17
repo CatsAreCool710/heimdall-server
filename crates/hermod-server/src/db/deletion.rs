@@ -322,7 +322,9 @@ impl Db {
                 .fetch_one(&mut *tx)
                 .await?;
                 let (key, signer) = signing.context(CHANGED)?;
-                groups::terminal::close(&mut tx, user, host, &key, &signer, &self.permits).await?;
+                let contacts =
+                    groups::terminal::close(&mut tx, user, host, &key, &signer, &self.permits)
+                        .await?;
                 self.erase(&mut tx, user).await?;
                 let receipt = Id::fresh();
                 sqlx::query(
@@ -336,6 +338,9 @@ impl Db {
                 .await?;
                 let messages = notices::ready(&mut tx, before).await?;
                 tx.commit().await?;
+                for room in contacts {
+                    state.rooms.lock().detach(&room);
+                }
                 state.rooms.lock().stop_paused();
                 notices::deliver(state, messages);
                 return Ok(Some(result(DeletionResult::Deleted { request, receipt })));

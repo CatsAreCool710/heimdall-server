@@ -982,7 +982,10 @@ mod tests {
     async fn closing_a_room_without_a_group_still_deletes_its_history() {
         let db = Db::open_in_memory().await.unwrap();
         db.store_text("r", None, 1, 0, b"sealed").await.unwrap();
-        assert!(!db.delete_room("r").await.unwrap(), "there was no room");
+        assert!(
+            !db.close_conversation("r", 0, None).await.unwrap(),
+            "there was no room"
+        );
         assert!(db.rooms_with_items().await.unwrap().is_empty());
     }
 }

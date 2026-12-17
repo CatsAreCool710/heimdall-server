@@ -152,7 +152,7 @@ async fn a_join_lock_changes_the_position_without_evicting_an_existing_account()
     Ok(())
 }
 
-async fn another_phone(db: &Db, kim: &Member, group: &Group) -> anyhow::Result<Member> {
+pub(super) async fn another_phone(db: &Db, kim: &Member, group: &Group) -> anyhow::Result<Member> {
     let actor = kim.session.binding().challenge.account.clone();
     let mut device = Device::open(None).await?;
     device.bind(&actor.address).await?;
@@ -321,6 +321,20 @@ async fn channel_in(
 /// A committed self-join, before the new device returns for its state.
 pub(in crate::db) async fn public_candidate()
 -> anyhow::Result<(Db, AccountSecret, AccountSecret, Session)> {
+    let (server, _, kim, bo, _) = joined_public("sam").await?;
+    Ok((server.db.clone(), kim.secret, bo.secret, bo.session))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn final_closure_targets_the_occupied_lifetime_and_rolls_back_with_erasure()
+-> anyhow::Result<()> {
+    let (server, room, mut kim, bo, place) = joined_public("bo").await?;
+    super::closure::exercise(&server, &room, &mut kim, &bo, &place).await
+}
+
+async fn joined_public(
+    name: &str,
+) -> anyhow::Result<(AppState, RoomKey, Member, Member, Admission)> {
     let Started {
         server,
         room,
@@ -331,7 +345,7 @@ pub(in crate::db) async fn public_candidate()
         at,
         key,
         ..
-    } = public_room("sam", false).await?;
+    } = public_room(name, false).await?;
     let db = server.db.clone();
     let before = live::Live::load(&mut *db.pool.acquire().await?, &room.id())
         .await?
@@ -365,7 +379,7 @@ pub(in crate::db) async fn public_candidate()
             .receive_change(&room, &base, &delivery(&join, &[]), |_, _| unreachable!())?,
         Applied::Merged
     );
-    Ok((db, kim.secret, bo.secret, bo.session))
+    Ok((server, room, kim, bo, join.actor().clone()))
 }
 
 #[tokio::test(flavor = "multi_thread")]

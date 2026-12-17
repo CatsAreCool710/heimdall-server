@@ -45,6 +45,24 @@ pub(crate) async fn control(
     }
     let host = &state.config.domain;
     match ask {
+        Request::ContactIdentity { address } => state.db.contact_identity(&address, host).await,
+        Request::ConfirmContact { .. } | Request::ContactStatus { .. } => {
+            let Some(session) = state
+                .rooms
+                .lock()
+                .conns
+                .get(&conn)
+                .filter(|c| c.user_id == user)
+                .and_then(|c| c.binding.session())
+            else {
+                return Ok(None);
+            };
+            let _writing = state
+                .room_locks
+                .lock(&session.binding().challenge.room)
+                .await;
+            state.contact(user, &session, &ask).await
+        }
         Request::Volunteer { position, batch } => {
             super::nomination::volunteer(state, conn, user, &position, batch).await
         }

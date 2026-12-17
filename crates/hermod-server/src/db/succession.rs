@@ -370,7 +370,7 @@ impl Db {
             admin: &by,
             operation: Some((&operation, digest)),
         };
-        let ended = self.close_account_in(&mut tx, ending).await?;
+        let (ended, contacts) = self.close_account_in(&mut tx, ending).await?;
         let messages = notices::ready(&mut tx, before).await?;
         tx.commit().await?;
         {
@@ -382,6 +382,9 @@ impl Db {
         for room in ended {
             state.rooms.lock().closed(&room)
         }
+        for room in contacts {
+            state.rooms.lock().detach(&room);
+        }
         state.rooms.lock().stop_paused();
         notices::deliver(state, messages);
         Ok(Some(Answer::Done(format!("Closed the account {name}."))))
@@ -391,7 +394,7 @@ impl Db {
         &self,
         tx: &mut sqlx::Transaction<'static, sqlx::Sqlite>,
         ending: EndAccount<'_>,
-    ) -> anyhow::Result<Vec<String>> {
+    ) -> anyhow::Result<(Vec<String>, Vec<String>)> {
         let EndAccount {
             id,
             host,
@@ -415,7 +418,7 @@ impl Db {
             .bind(id)
             .fetch_one(&mut **tx)
             .await?;
-        groups::terminal::close(tx, id, host, key, signer, &self.permits).await?;
+        let contacts = groups::terminal::close(tx, id, host, key, signer, &self.permits).await?;
         let held = sqlx::query(
             "SELECT o.holding,o.active,o.address,o.identity,c.room_id FROM channel_owners o
             JOIN channels c ON c.id=o.channel WHERE o.incarnation=? ORDER BY o.channel",
@@ -482,7 +485,7 @@ impl Db {
             .bind(operation.map(|(_,d)|d.0.to_vec()))
             .execute(&mut **tx)
             .await?;
-        Ok(ended)
+        Ok((ended, contacts))
     }
     async fn dispose(
         &self,

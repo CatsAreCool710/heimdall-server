@@ -4,6 +4,23 @@ The day-to-day running of a Hermod server: its commands, logs,
 crashes, stopping and restarting, backups, upgrades, stored history,
 announcements, channels, federation, limits and what a server needs.
 
+### Contact confirmation
+
+The host keeps the starting account with its pending room. The
+invitation stays sealed. On local confirmation the host verifies
+both account signatures, lifetimes, current standing and the exact
+room generation. The signed result survives a lost reply. An
+unconfirmed contact cannot send. A copied invitation grants no
+other account access to the pair.
+
+The host keeps a confirmed pair through device absence. Staff see
+no list. When either account closes, the same transaction ends
+the room, clears hosted history and queued handoffs and queues a
+signed notice to the other account. The peer keeps local history.
+The pair disappears with the public head. The remaining notice
+is for delivery to that peer until acknowledged. A recipient who
+never confirmed cannot cause deletion of an unidentified room.
+
 ## Every command
 
 `hermod-server` with no command, or `hermod-server serve`, starts the

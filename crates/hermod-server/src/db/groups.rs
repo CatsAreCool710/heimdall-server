@@ -22,6 +22,7 @@ use sqlx::{Row, SqliteConnection};
 mod admissions;
 mod announcement;
 pub(super) mod channels;
+pub(super) mod contacts;
 pub(super) mod expiry;
 mod idle;
 mod lists;
@@ -149,7 +150,8 @@ async fn access(
         WHERE c.room_id=?").bind(room).fetch_optional(&mut *conn).await?
     else {
         // A contact conversation never receives channel powers.
-        return Ok(channel.origin_hash==first_link(room) && a.control_revision==0);
+        return Ok(channel.origin_hash==first_link(room) && a.control_revision==0
+            && contacts::access(conn,&ch.account,channel,a).await?);
     };
     if !authority::verified(conn, room).await?
         || row.try_get::<Option<&str>, _>("host")? != Some(&ch.hub)
@@ -604,6 +606,9 @@ impl Db {
         }
         .persist(&mut tx, now)
         .await?;
+        if starting && !contacts::start(&mut tx, &signed, &occupied).await? {
+            return Ok(refuse(Reason::Unavailable));
+        }
         if matches!(a.operation, Operation::Create | Operation::Join)
             && !expiry::admit(&mut tx, user, &head, &signed, guest).await?
         {
