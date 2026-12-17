@@ -31,6 +31,7 @@ mod handoffs;
 mod keylog;
 mod listings;
 mod messages;
+mod name_controls;
 mod reports;
 mod security;
 mod staff;
@@ -840,7 +841,7 @@ impl Db {
             .run(&self.pool)
             .await
             .context("updating the database schema (is the server older than the database?)")?;
-        Ok(())
+        self.index_blocked_names().await
     }
 
     /// Begins a transaction that reads before it writes. IMMEDIATE takes
@@ -2339,7 +2340,7 @@ impl Db {
                 continue;
             }
             let found: Option<String> = sqlx::query_scalar(
-                "SELECT name FROM channels WHERE name IS NOT NULL AND room_id = ?",
+                "SELECT name FROM channels WHERE name IS NOT NULL AND room_id = ? AND id NOT IN (SELECT channel FROM channel_controls WHERE delisted)",
             )
             .bind(hermod_proto::channel_room_id(name, domain, kind))
             .fetch_optional(&self.pool)
@@ -2465,11 +2466,7 @@ impl Db {
         let room = hermod_proto::channel_room_id(&name, domain, reach);
         let [local_room, open_room] = name_rooms(&name, domain);
         let mut tx = self.begin_write().await?;
-        let blocked: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM blocked_names WHERE name_key = ?)")
-                .bind(hermod_proto::channel_key(&name))
-                .fetch_one(&mut *tx)
-                .await?;
+        let blocked = Self::name_blocked(&mut tx, &name).await?;
         if blocked {
             return Ok(Err(BLOCKED_NAME.into()));
         }
@@ -3075,6 +3072,9 @@ impl Db {
             return Ok(Err("That conversation already exists.".into()));
         }
         if let Some(name) = m.name {
+            if Self::name_blocked(&mut tx, name).await? {
+                return Ok(Err(BLOCKED_NAME.into()));
+            }
             // A public channel of the name, or another channel that is
             // on the public list by it.
             // The name is taken whatever the reach of the channel that
@@ -3534,6 +3534,7 @@ mod tests {
             (3, "4b3bc446dc538776"),
             (4, "334dfb8b5ea1c379"),
             (5, "4183b5f3282ac150"),
+            (6, "673f456d1c506afc"),
         ];
         let found = MIGRATOR
             .iter()

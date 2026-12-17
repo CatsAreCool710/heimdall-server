@@ -24,6 +24,7 @@ pub(crate) enum Answer {
     State,
     /// Done: a line for the one who asked.
     Done(String),
+    Deleted(String, Box<ServerMessage>),
     Detail(Box<hermod_proto::CaseDetail>),
     /// Hosted public channels.
     Channels(Vec<ServerChannel>),
@@ -108,6 +109,9 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
         domain: &state.config.domain,
     };
     Ok(Answer::Done(match request {
+        AdminRequest::FinalClosure { .. } => {
+            return Err("Ownership reconciliation is pending.".into());
+        }
         AdminRequest::State => return Ok(Answer::State),
         AdminRequest::PublicChannels => {
             let channels = db
@@ -125,7 +129,11 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
                 .await
                 .map_err(internal)??;
             let who = format!("{}@{}", actor.username, domain);
-            let revision = db.case_revision(&id, &who).await.map_err(internal)?;
+            let controls = db.case_controls(&id, &who).await.map_err(internal)?;
+            let mut detail = kept.report.detail(domain, controls.as_ref().map(|v| v.0));
+            if let Some((_, holds)) = controls {
+                detail.suspensions = holds;
+            }
             db.audit(
                 &who,
                 crate::reports::did::READ,
@@ -135,27 +143,36 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
             )
             .await
             .map_err(internal)?;
-            return Ok(Answer::Detail(Box::new(
-                kept.report.detail(domain, revision),
-            )));
+            return Ok(Answer::Detail(Box::new(detail)));
         }
         AdminRequest::PublicChannelAction { .. }
         | AdminRequest::ReportChannelAction { .. }
-        | AdminRequest::SetChannelMembers { .. } => db
-            .control_channel(state, actor, &request)
+        | AdminRequest::SetChannelMembers { .. } => {
+            let message = db
+                .control_channel(state, actor, &request)
+                .await
+                .map_err(internal)??;
+            if let AdminRequest::PublicChannelAction {
+                operation,
+                change: hermod_proto::ChannelAction::Delete { .. },
+                ..
+            } = &request
+                && let Some(receipt) = db
+                    .deletion_receipt(
+                        operation,
+                        &format!("{}@{}", actor.username, state.config.domain),
+                    )
+                    .await
+                    .map_err(internal)?
+            {
+                return Ok(Answer::Deleted(message, Box::new(receipt)));
+            }
+            message
+        }
+        AdminRequest::BlockName { .. } | AdminRequest::UnblockName { .. } => db
+            .name_control(actor, &state.config.domain, &request)
             .await
             .map_err(internal)??,
-        AdminRequest::BlockName { name } => match db.block_name(&name).await.map_err(internal)? {
-            Ok(true) => format!("Nobody can create a channel named {} now.", name.trim()),
-            Ok(false) => return Err(format!("{} is already blocked.", name.trim())),
-            Err(problem) => return Err(problem),
-        },
-        AdminRequest::UnblockName { name } => {
-            if !db.unblock_name(&name).await.map_err(internal)? {
-                return Err(format!("{} is not blocked.", name.trim()));
-            }
-            format!("A channel named {} can be created again.", name.trim())
-        }
         AdminRequest::ResolveReport { id, outcome } => {
             may_handle(state, actor, &id).await?;
             let by = format!("{}@{}", actor.username, state.config.domain);

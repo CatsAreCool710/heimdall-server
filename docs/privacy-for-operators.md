@@ -133,8 +133,14 @@ intends, not as a guarantee.
   before the change to staff access. The server still enforces those
   exclusions. Staff cannot see or edit individual exclusions.
 - **Channel actions** use public references or a verified report.
-  A suspension keeps the reference needed to lift that hold. Neither
-  the staff list nor the audit view shows private channel ids.
+  Staff still see a public channel that has been removed from the
+  directory. Locking joins cancels outstanding tickets and requests.
+  Unlocking does not bring them back. Each suspension has its own
+  reference. A private report shows only the holds it can address.
+  Private channel ids stay out of the staff list and audit view.
+  After deleting a public channel an Admin or server Owner can block
+  its former name with the deletion receipt. The receipt expires when
+  the audit entry expires or the name is taken again.
 - **The servers a channel takes people from**: the domains its staff
   list in its signed rules, and the domains you list for it with
   `channel allow-server`. Neither names a person.

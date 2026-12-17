@@ -1376,8 +1376,17 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
                         Some(0) => "unlimited".into(),
                         Some(n) => n.to_string(),
                     };
-                    let status = if c.suspended { "suspended" } else { "active" };
-                    say!("{name}, {status}, {} members, limit {limit}.", c.members);
+                    let status = if !c.suspensions.is_empty() {
+                        "suspended"
+                    } else {
+                        "active"
+                    };
+                    let listing = if c.delisted { ", delisted" } else { "" };
+                    let joins = if c.joins_locked { ", joins locked" } else { "" };
+                    say!(
+                        "{name}, {status}{listing}{joins}, {} members, limit {limit}.",
+                        c.members
+                    );
                 } else {
                     say!("{name}");
                 }

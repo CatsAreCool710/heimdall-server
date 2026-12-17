@@ -71,7 +71,7 @@ struct Target {
     channel: i64,
     about: String,
     case: Option<String>,
-    held: bool,
+    public: Option<String>,
 }
 
 async fn private_target(
@@ -105,7 +105,7 @@ async fn private_target(
         channel: row.get("id"),
         about: "Invite-only channel".into(),
         case: Some(id.into()),
-        held: row.get::<i64, _>("suspended_at") != 0,
+        public: None,
     }))
 }
 
@@ -119,7 +119,13 @@ async fn target(
         AdminRequest::PublicChannelAction { reference, .. }
         | AdminRequest::SetChannelMembers { reference, .. } => reference,
         AdminRequest::ReportChannelAction { id, change, .. } => {
-            return private_target(conn, id, actor, matches!(change, ChannelAction::Lift)).await;
+            return private_target(
+                conn,
+                id,
+                actor,
+                matches!(change, ChannelAction::Lift { .. }),
+            )
+            .await;
         }
         _ => return Ok(None),
     };
@@ -144,17 +150,72 @@ async fn target(
             channel: row.get("id"),
             about,
             case: None,
-            held: row.get::<i64, _>("suspended_at") != 0,
+            public: Some(name.to_owned()),
         }
     }))
 }
 
+pub(super) async fn holds(
+    conn: &mut SqliteConnection,
+    channel: i64,
+    case: Option<&str>,
+) -> anyhow::Result<Vec<hermod_proto::Suspension>> {
+    use hermod_proto::{Suspension, binding::Id, record::Digest};
+    let rows = sqlx::query(
+        "SELECT h.token,h.source IS NOT NULL AS inherited,h.until_at,x.reference
+        FROM channel_holds h JOIN channel_controls x ON h.channel=x.channel
+        WHERE h.channel=?1 AND (h.source IS NOT NULL OR h.report IS ?2) ORDER BY h.started,h.token",
+    )
+    .bind(channel)
+    .bind(case)
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|r| {
+            let digest = Digest::of(
+                "channel suspension view",
+                &[
+                    r.try_get("token")?,
+                    r.try_get("reference")?,
+                    case.unwrap_or("").as_bytes(),
+                ],
+            );
+            Ok(Suspension {
+                hold: Id(digest.0[..16].try_into()?),
+                inherited: r.try_get("inherited")?,
+                until: r.try_get("until_at")?,
+            })
+        })
+        .collect()
+}
+
 impl Db {
-    pub async fn case_revision(&self, id: &str, actor: &str) -> anyhow::Result<Option<u64>> {
-        let mut conn = self.pool.acquire().await?;
+    pub(super) async fn locked(conn: &mut SqliteConnection, room: &str) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM channels c JOIN channel_controls x
+          ON c.id=x.channel WHERE c.room_id=? AND x.locked)",
+        )
+        .bind(room)
+        .fetch_one(conn)
+        .await?)
+    }
+
+    pub async fn joins_locked(&self, room: &str) -> anyhow::Result<bool> {
+        Self::locked(&mut *self.pool.acquire().await?, room).await
+    }
+
+    pub async fn case_controls(
+        &self,
+        id: &str,
+        actor: &str,
+    ) -> anyhow::Result<Option<(u64, Vec<hermod_proto::Suspension>)>> {
+        let mut conn = self.pool.begin().await?;
         for lift in [false, true] {
             if let Some(found) = private_target(&mut conn, id, actor, lift).await? {
-                return Ok(Some(found.revision));
+                return Ok(Some((
+                    found.revision,
+                    holds(&mut conn, found.channel, Some(id)).await?,
+                )));
             }
         }
         Ok(None)
@@ -238,6 +299,19 @@ impl Db {
         {
             return denied();
         }
+        let visible = holds(&mut tx, t.channel, t.case.as_deref()).await?;
+        let view = if t.case.is_some() {
+            hermod_proto::StaffView::PrivateCase(&visible)
+        } else {
+            hermod_proto::StaffView::Public(&visible)
+        };
+        if let AdminRequest::PublicChannelAction { change, .. }
+        | AdminRequest::ReportChannelAction { change, .. } = request
+            && !change.permitted_in(view)
+        {
+            return denied();
+        }
+        let mut deleted = false;
         let mut gone = Vec::new();
         let (action, said) = match request {
             AdminRequest::SetChannelMembers { most, .. } => {
@@ -252,58 +326,131 @@ impl Db {
                 (did::CHANNEL_MEMBERS, "Channel member limit updated.")
             }
             AdminRequest::PublicChannelAction { change, .. }
-            | AdminRequest::ReportChannelAction { change, .. } => match change {
-                ChannelAction::Suspend { reason }
-                    if !t.held
-                        && reason.chars().count() <= hermod_proto::MAX_REASON_CHARS
-                        && !reason.chars().any(char::is_control) =>
-                {
-                    sqlx::query("UPDATE channels SET suspended_at=? WHERE id=?")
-                        .bind(now())
+            | AdminRequest::ReportChannelAction { change, .. } => {
+                match change {
+                    ChannelAction::Delist { suppressed } => {
+                        let changed=sqlx::query("UPDATE channel_controls SET delisted=?1 WHERE channel=?2 AND delisted!=?1")
+                        .bind(suppressed).bind(t.channel).execute(&mut *tx).await?;
+                        if changed.rows_affected() != 1 {
+                            return denied();
+                        }
+                        if *suppressed {
+                            (
+                                "delisted the channel",
+                                "The channel is hidden from discovery.",
+                            )
+                        } else {
+                            (
+                                "restored discovery for the channel",
+                                "The channel can be listed again.",
+                            )
+                        }
+                    }
+                    ChannelAction::LockJoins { locked } => {
+                        let changed = sqlx::query(
+                            "UPDATE channel_controls SET locked=?1 WHERE channel=?2 AND locked!=?1",
+                        )
+                        .bind(locked)
                         .bind(t.channel)
                         .execute(&mut *tx)
                         .await?;
-                    sqlx::query("UPDATE channel_controls SET suspension_case=? WHERE channel=?")
+                        if changed.rows_affected() != 1 {
+                            return denied();
+                        }
+                        if *locked {
+                            (
+                                "locked joins to the channel",
+                                "New joins are locked. Existing links no longer work.",
+                            )
+                        } else {
+                            (
+                                "unlocked joins to the channel",
+                                "New joins are allowed. Old links stay revoked.",
+                            )
+                        }
+                    }
+                    ChannelAction::Suspend { .. } => {
+                        let changed=sqlx::query("INSERT OR IGNORE INTO channel_holds(channel,report,started) VALUES(?,?,?)")
+                        .bind(t.channel).bind(&t.case).bind(now()).execute(&mut *tx).await?;
+                        if changed.rows_affected() != 1 {
+                            return denied();
+                        }
+                        sqlx::query(
+                            "UPDATE channel_controls SET suspension_case=? WHERE channel=?",
+                        )
                         .bind(&t.case)
                         .bind(t.channel)
                         .execute(&mut *tx)
                         .await?;
-                    (
-                        did::CHANNEL_SUSPENDED,
-                        "Channel suspended. Nobody can open it until the suspension is lifted.",
-                    )
-                }
-                ChannelAction::Lift if t.held => {
-                    sqlx::query("UPDATE channels SET suspended_at=0 WHERE id=?")
+                        (
+                            did::CHANNEL_SUSPENDED,
+                            "Channel suspended. Nobody can open it until the suspension is lifted.",
+                        )
+                    }
+                    ChannelAction::Lift { hold } => {
+                        let Some(index) = visible.iter().position(|h| h.hold == *hold) else {
+                            return denied();
+                        };
+                        let deleted=sqlx::query("DELETE FROM channel_holds WHERE token=(
+                        SELECT token FROM channel_holds WHERE channel=?1 AND (source IS NOT NULL OR report IS ?2)
+                        ORDER BY started,token LIMIT 1 OFFSET ?3)")
+                        .bind(t.channel).bind(&t.case).bind(i64::try_from(index)?).execute(&mut *tx).await?;
+                        if deleted.rows_affected() != 1 {
+                            return denied();
+                        }
+                        if !visible[index].inherited {
+                            sqlx::query(
+                                "UPDATE channel_controls SET suspension_case=NULL WHERE channel=?",
+                            )
+                            .bind(t.channel)
+                            .execute(&mut *tx)
+                            .await?;
+                        }
+                        let others: bool = sqlx::query_scalar(
+                            "SELECT EXISTS(SELECT 1 FROM channel_holds WHERE channel=?)",
+                        )
                         .bind(t.channel)
-                        .execute(&mut *tx)
+                        .fetch_one(&mut *tx)
                         .await?;
-                    sqlx::query("UPDATE channel_controls SET suspension_case=NULL WHERE channel=?")
-                        .bind(t.channel)
-                        .execute(&mut *tx)
-                        .await?;
-                    (did::CHANNEL_UNSUSPENDED, "The channel can be opened again.")
+                        (
+                            did::CHANNEL_UNSUSPENDED,
+                            if others {
+                                "That suspension was lifted. Another suspension remains."
+                            } else {
+                                "The channel can be opened again."
+                            },
+                        )
+                    }
+                    ChannelAction::Delete { confirmed: true } => {
+                        let Some(closed) = Self::close_in(&mut tx, &t.room).await? else {
+                            return denied();
+                        };
+                        gone = closed;
+                        deleted = true;
+                        (
+                            "deleted the channel",
+                            "Channel deleted, with its history and rules.",
+                        )
+                    }
+                    _ => return denied(),
                 }
-                ChannelAction::Delete { confirmed: true } => {
-                    let Some(closed) = Self::close_in(&mut tx, &t.room).await? else {
-                        return denied();
-                    };
-                    gone = closed;
-                    (
-                        "deleted the channel",
-                        "Channel deleted, with its history and rules.",
-                    )
-                }
-                _ => return denied(),
-            },
+            }
             _ => return denied(),
         };
         if let Some(case) = &t.case {
             sqlx::query("UPDATE reports SET state='resolved',outcome='acted',resolved_at=?,resolved_by=? WHERE id=? AND state='open'")
                 .bind(now()).bind(&actor).bind(case).execute(&mut *tx).await?;
         }
-        sqlx::query("INSERT INTO admin_actions(at,admin,action,about,report,operation,request_digest) VALUES(?,?,?,?,?,?,?)")
-            .bind(now()).bind(&actor).bind(action).bind(t.about).bind(&t.case).bind(op).bind(digest).execute(&mut *tx).await?;
+        let action_id=sqlx::query("INSERT INTO admin_actions(at,admin,action,about,report,operation,request_digest) VALUES(?,?,?,?,?,?,?)")
+            .bind(now()).bind(&actor).bind(action).bind(t.about).bind(&t.case).bind(op).bind(digest).execute(&mut *tx).await?.last_insert_rowid();
+        if deleted && let Some(name) = t.public {
+            sqlx::query("INSERT INTO public_deletions(action,name,skeleton) VALUES(?,?,?)")
+                .bind(action_id)
+                .bind(&name)
+                .bind(hermod_proto::channel_skeleton(&name))
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         if action == did::CHANNEL_SUSPENDED {
             state.rooms.lock().suspended(&t.room, domain);

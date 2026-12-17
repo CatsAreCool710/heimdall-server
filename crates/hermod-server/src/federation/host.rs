@@ -1272,6 +1272,9 @@ async fn serve(
                     }
                 }
             }
+            LinkFrame::ControlPart { .. } | LinkFrame::ControlReceipt { .. } => {
+                break "unbound control delivery";
+            }
             LinkFrame::Events { .. } | LinkFrame::Deliver { .. } | LinkFrame::Wake { .. } => {
                 break "it sent what only a room's own server sends";
             }

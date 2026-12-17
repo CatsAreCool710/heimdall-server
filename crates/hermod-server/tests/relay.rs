@@ -7409,7 +7409,8 @@ async fn each_server_role_may_do_what_it_needs_and_no_more() {
     for request in [
         AdminRequest::Disable { name: "Ana".into() },
         AdminRequest::BlockName {
-            name: "Spam".into(),
+            deletion: hermod_proto::binding::Id::fresh(),
+            operation: hermod_proto::binding::Id::fresh(),
         },
         AdminRequest::Announce { text: "hi".into() },
     ] {
@@ -7419,7 +7420,9 @@ async fn each_server_role_may_do_what_it_needs_and_no_more() {
         &listed[0],
         hermod_proto::ChannelAction::Delete { confirmed: true },
     );
-    admin_done(&mut sam, request).await;
+    send(&mut sam, ClientMessage::Admin(request)).await;
+    let deletion = deletion_receipt(&mut sam, "Club").await;
+    admin_state(&mut sam).await;
     assert_eq!(
         next_room_news(&mut kim.ws).await,
         RoomEvent::Closed { room: club.id() }
@@ -7430,12 +7433,13 @@ async fn each_server_role_may_do_what_it_needs_and_no_more() {
     send(
         &mut ana,
         ClientMessage::Admin(AdminRequest::BlockName {
-            name: "Spam".into(),
+            deletion,
+            operation: hermod_proto::binding::Id::fresh(),
         }),
     )
     .await;
     wait_for(&mut ana, |m| {
-        matches!(m, ServerMessage::AdminState { blocked_names, .. } if blocked_names == ["Spam"])
+        matches!(m, ServerMessage::AdminState { blocked_names, .. } if blocked_names.len()==1 && blocked_names[0].name=="Club")
             .then_some(())
     })
     .await;
@@ -7683,6 +7687,67 @@ async fn moderators_cannot_act_on_a_private_room_or_a_stale_public_reference() {
     );
 }
 
+async fn deletion_receipt(ws: &mut Ws, expected: &str) -> hermod_proto::binding::Id {
+    wait_for(ws, |m| match m {
+        ServerMessage::PublicDeletion { name, deletion, .. } if name == expected => Some(deletion),
+        ServerMessage::Error { message } => panic!("deletion failed {message}"),
+        _ => None,
+    })
+    .await
+}
+
+#[tokio::test]
+async fn delisting_and_locking_joins_are_independent_and_revision_bound() {
+    use hermod_proto::ChannelAction;
+    let server = start().await;
+    server.db.set_moderator("Ana", true).await.unwrap();
+    let mut ana = login(&server.url, "Ana").await;
+    admin_state(&mut ana).await;
+    let mut sam = connect(&server.url, "Sam").await;
+    let club = plain_channel(&mut sam, "Club").await;
+    let mut kim = connect(&server.url, "Kim").await;
+    assert_eq!(public_list(&mut kim).await, [public("Club")]);
+    let original = server_channels(&mut ana).await.remove(0);
+    admin_done(
+        &mut ana,
+        public_action(&original, ChannelAction::Delist { suppressed: true }),
+    )
+    .await;
+    assert!(public_list(&mut kim).await.is_empty());
+    let hidden = server_channels(&mut ana).await.remove(0);
+    assert!(hidden.delisted && !hidden.joins_locked && hidden.revision > original.revision);
+    admin_says_no(
+        &mut ana,
+        public_action(&original, ChannelAction::LockJoins { locked: true }),
+        "unavailable",
+    )
+    .await;
+    admin_done(
+        &mut ana,
+        public_action(&hidden, ChannelAction::LockJoins { locked: true }),
+    )
+    .await;
+    let locked = server_channels(&mut ana).await.remove(0);
+    assert!(locked.delisted && locked.joins_locked && locked.revision > hidden.revision);
+    admin_done(
+        &mut ana,
+        public_action(&locked, ChannelAction::Delist { suppressed: false }),
+    )
+    .await;
+    assert_eq!(public_list(&mut kim).await, [public("Club")]);
+    let open = kim.open_request(&club, None);
+    send_room(&mut kim.ws, open).await;
+    error_saying(&mut kim.ws, "New joins are locked for this channel.").await;
+    let listed = server_channels(&mut ana).await.remove(0);
+    assert!(!listed.delisted && listed.joins_locked);
+    admin_done(
+        &mut ana,
+        public_action(&listed, ChannelAction::LockJoins { locked: false }),
+    )
+    .await;
+    kim.open(&club).await;
+}
+
 #[tokio::test]
 async fn blocked_names_cannot_be_made_until_unblocked() {
     let server = start().await;
@@ -7690,11 +7755,51 @@ async fn blocked_names_cannot_be_made_until_unblocked() {
     let mut ana = login(&server.url, "Ana").await;
     admin_state(&mut ana).await;
     let mut sam = connect(&server.url, "Sam").await;
-    admin_done(
+    use hermod_proto::binding::Id;
+    admin_says_no(
         &mut ana,
         AdminRequest::BlockName {
-            name: "Spam".into(),
+            deletion: Id::fresh(),
+            operation: Id::fresh(),
         },
+        "unavailable",
+    )
+    .await;
+    let spam = plain_channel(&mut sam, "Spam").await;
+    let channels = server_channels(&mut ana).await;
+    let action = public_action(
+        &channels[0],
+        hermod_proto::ChannelAction::Delete { confirmed: true },
+    );
+    send(&mut ana, ClientMessage::Admin(action)).await;
+    let deletion = deletion_receipt(&mut ana, "Spam").await;
+    assert_eq!(
+        recv_room(&mut sam.ws).await,
+        RoomEvent::Closed { room: spam.id() }
+    );
+    admin_state(&mut ana).await;
+    let request = AdminRequest::BlockName {
+        deletion,
+        operation: Id::fresh(),
+    };
+    let ServerMessage::AdminState { blocked_names, .. } =
+        admin_done(&mut ana, request.clone()).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(blocked_names.len(), 1);
+    let block = blocked_names[0].block;
+    assert_eq!(
+        admin_said(&mut ana, request).await,
+        "Name action already applied."
+    );
+    admin_says_no(
+        &mut ana,
+        AdminRequest::UnblockName {
+            block: deletion,
+            operation: Id::fresh(),
+        },
+        "unavailable",
     )
     .await;
     send_room(
@@ -7711,7 +7816,8 @@ async fn blocked_names_cannot_be_made_until_unblocked() {
     admin_done(
         &mut ana,
         AdminRequest::UnblockName {
-            name: "spam".into(),
+            block,
+            operation: Id::fresh(),
         },
     )
     .await;
@@ -8960,12 +9066,19 @@ async fn a_suspended_channel_opens_for_nobody_until_it_is_lifted() {
     // The staff's list says so, and doing it twice does nothing.
     let listed = server_channels(&mut kim.ws).await;
     let club_listed = listed.iter().find(|c| c.name == "Club").unwrap();
-    assert!(club_listed.suspended);
+    assert_eq!(club_listed.suspensions.len(), 1);
     assert_eq!(club_listed.online, 0);
     admin_says_no(&mut kim.ws, suspend(), "unavailable").await;
 
     // Lifted: it opens again, for everyone.
-    let lift = || public_action(club_listed, hermod_proto::ChannelAction::Lift);
+    let lift = || {
+        public_action(
+            club_listed,
+            hermod_proto::ChannelAction::Lift {
+                hold: club_listed.suspensions[0].hold,
+            },
+        )
+    };
     assert_eq!(
         admin_said(&mut kim.ws, lift()).await,
         "The channel can be opened again."
@@ -8976,7 +9089,7 @@ async fn a_suspended_channel_opens_for_nobody_until_it_is_lifted() {
         !server_channels(&mut kim.ws)
             .await
             .iter()
-            .any(|c| c.suspended)
+            .any(|c| !c.suspensions.is_empty())
     );
     admin_says_no(&mut kim.ws, lift(), "unavailable").await;
     // Free text is never an audit field.
@@ -9092,7 +9205,22 @@ async fn an_invite_only_channel_requires_a_bound_case_and_never_discloses_its_id
             .iter()
             .any(|a| a.action == "suspended the channel" && a.report.as_ref() == Some(&case))
     );
-    let receipt = read_case(&mut kim.ws, &case).await.revision.unwrap();
+    let detail = read_case(&mut kim.ws, &case).await;
+    let receipt = detail.revision.unwrap();
+    assert_eq!(detail.suspensions.len(), 1);
+    let hold = detail.suspensions[0].hold;
+    admin_says_no(
+        &mut kim.ws,
+        action(
+            &case,
+            receipt,
+            hermod_proto::ChannelAction::Lift {
+                hold: hermod_proto::binding::Id::fresh(),
+            },
+        ),
+        "unavailable",
+    )
+    .await;
     admin_says_no(
         &mut kim.ws,
         action(
@@ -9106,7 +9234,7 @@ async fn an_invite_only_channel_requires_a_bound_case_and_never_discloses_its_id
     assert_eq!(
         admin_said(
             &mut kim.ws,
-            action(&case, receipt, hermod_proto::ChannelAction::Lift)
+            action(&case, receipt, hermod_proto::ChannelAction::Lift { hold })
         )
         .await,
         "The channel can be opened again."

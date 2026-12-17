@@ -1164,7 +1164,17 @@ fn channel_line(c: &hermod_proto::ServerChannel, domain: &str, server: u32) -> S
         (None, 0) => "no limit".to_string(),
         (None, server) => format!("at most {server}"),
     };
-    format!("{what}: {members}, {most}")
+    let mut line = format!("{what}: {members}, {most}");
+    if c.delisted {
+        line.push_str(", delisted");
+    }
+    if c.joins_locked {
+        line.push_str(", joins locked");
+    }
+    if !c.suspensions.is_empty() {
+        line.push_str(", suspended");
+    }
+    line
 }
 
 async fn admin_action(
@@ -1471,7 +1481,9 @@ mod tests {
             members: 12,
             members_most: None,
             online: 0,
-            suspended: false,
+            suspensions: vec![],
+            joins_locked: false,
+            delisted: false,
         };
         assert_eq!(
             channel_line(&channel, "example.org", 1000),

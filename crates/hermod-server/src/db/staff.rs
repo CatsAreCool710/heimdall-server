@@ -438,53 +438,57 @@ impl Db {
         &self,
         online: impl Fn(&str) -> u32,
     ) -> anyhow::Result<Vec<(ServerChannel, bool)>> {
+        let mut tx = self.pool.begin().await?;
         let rows = sqlx::query(
-            "SELECT c.room_id, c.name,c.local, c.created_at, c.state, c.suspended_at, c.members_most, x.reference, x.revision,
+            "SELECT c.id,c.room_id, c.name,c.local, c.created_at, c.state,c.members_most, x.reference, x.revision,x.locked,x.delisted,
                     (SELECT COUNT(*) FROM channel_members m
                       WHERE m.room = c.room_id AND m.last_open >= ?) AS members
                FROM channels c JOIN channel_controls x ON x.channel = c.id
               WHERE c.name IS NOT NULL ORDER BY c.name, c.created_at",
         )
         .bind(members_since())
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
-        rows.into_iter()
-            .map(|r| {
-                let room: String = r.get("room_id");
-                let state = r
-                    .get::<Option<String>, _>("state")
-                    .and_then(|s| serde_json::from_str::<ChannelState>(&s).ok());
-                let owners = state
-                    .and_then(|s| s.admins(None))
-                    .map(|a| {
-                        a.roster
-                            .admins
-                            .into_iter()
-                            .filter(|a| a.level == Level::Owner)
-                            .map(|a| a.address)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                Ok((
-                    ServerChannel {
-                        reference: hermod_proto::PublicChannelRef(
-                            r.try_get::<&[u8], _>("reference")?.try_into()?,
-                        ),
-                        revision: r.get::<i64, _>("revision") as u64,
-                        online: online(&room),
-                        name: r.get("name"),
-                        created_at: r.get("created_at"),
-                        owners,
-                        members: u32::try_from(r.get::<i64, _>("members")).unwrap_or(u32::MAX),
-                        members_most: r
-                            .get::<Option<i64>, _>("members_most")
-                            .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
-                        suspended: r.get::<i64, _>("suspended_at") != 0,
-                    },
-                    r.get("local"),
-                ))
-            })
-            .collect()
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let room: String = r.get("room_id");
+            let state = r
+                .get::<Option<String>, _>("state")
+                .and_then(|s| serde_json::from_str::<ChannelState>(&s).ok());
+            let owners = state
+                .and_then(|s| s.admins(None))
+                .map(|a| {
+                    a.roster
+                        .admins
+                        .into_iter()
+                        .filter(|a| a.level == Level::Owner)
+                        .map(|a| a.address)
+                        .collect()
+                })
+                .unwrap_or_default();
+            out.push((
+                ServerChannel {
+                    reference: hermod_proto::PublicChannelRef(
+                        r.try_get::<&[u8], _>("reference")?.try_into()?,
+                    ),
+                    revision: r.get::<i64, _>("revision") as u64,
+                    online: online(&room),
+                    name: r.get("name"),
+                    created_at: r.get("created_at"),
+                    owners,
+                    members: u32::try_from(r.get::<i64, _>("members")).unwrap_or(u32::MAX),
+                    members_most: r
+                        .get::<Option<i64>, _>("members_most")
+                        .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
+                    suspensions: super::channel_control::holds(&mut tx, r.try_get("id")?, None)
+                        .await?,
+                    joins_locked: r.try_get("locked")?,
+                    delisted: r.try_get("delisted")?,
+                },
+                r.get("local"),
+            ));
+        }
+        Ok(out)
     }
 
     /// Closes the channel in `room`: it leaves the directory, and its room,
@@ -523,7 +527,8 @@ impl Db {
     /// Stops anyone making a public channel called `name`, however it is
     /// written. `Ok(false)` if it was blocked already, `Err` if it is no
     /// channel name.
-    pub async fn block_name(&self, name: &str) -> anyhow::Result<Result<bool, String>> {
+    #[cfg(test)]
+    pub(super) async fn block_name(&self, name: &str) -> anyhow::Result<Result<bool, String>> {
         let name = match hermod_proto::validate_channel_name(name) {
             Ok(name) => name,
             Err(e) => return Ok(Err(format!("Invalid channel name: {e}."))),
@@ -538,7 +543,8 @@ impl Db {
     }
 
     /// Lets a blocked name be used again. False if it was not blocked.
-    pub async fn unblock_name(&self, name: &str) -> anyhow::Result<bool> {
+    #[cfg(test)]
+    async fn unblock_name(&self, name: &str) -> anyhow::Result<bool> {
         let done = sqlx::query("DELETE FROM blocked_names WHERE name_key = ?")
             .bind(hermod_proto::channel_key(name))
             .execute(&self.pool)
@@ -546,13 +552,11 @@ impl Db {
         Ok(done.rows_affected() > 0)
     }
 
-    /// The blocked names, as they were typed.
-    pub async fn blocked_names(&self) -> anyhow::Result<Vec<String>> {
-        Ok(
-            sqlx::query_scalar("SELECT name FROM blocked_names ORDER BY name_key")
-                .fetch_all(&self.pool)
-                .await?,
-        )
+    pub async fn blocked_names(&self) -> anyhow::Result<Vec<hermod_proto::NameBlock>> {
+        sqlx::query("SELECT b.name,n.token FROM blocked_names b JOIN name_blocks n USING(name_key) ORDER BY b.name_key")
+            .fetch_all(&self.pool).await?.into_iter().map(|r|Ok(hermod_proto::NameBlock{
+                block:hermod_proto::binding::Id(r.try_get::<&[u8],_>("token")?.try_into()?),name:r.try_get("name")?
+            })).collect()
     }
 }
 
@@ -674,7 +678,15 @@ mod tests {
             .unwrap(),
             Err(super::super::BLOCKED_NAME.to_string())
         );
-        assert_eq!(db.blocked_names().await.unwrap(), ["Lobby"]);
+        assert_eq!(
+            db.blocked_names()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|n| n.name)
+                .collect::<Vec<_>>(),
+            ["Lobby"]
+        );
         assert!(db.unblock_name("lObBy").await.unwrap());
         assert!(
             db.create_channel(

@@ -2178,6 +2178,7 @@ pub(crate) fn checked_watch(
 fn not_for_remote(request: &RoomRequest) -> Option<&'static str> {
     use RoomRequest as R;
     match request {
+        R::Group { .. } => Some("A bound room session is required."),
         R::Open { .. }
         | R::Leave { .. }
         | R::LeaveChannel { .. }
@@ -2334,6 +2335,11 @@ async fn handle_inner(
         }));
     }
     match request {
+        RoomRequest::Group { .. } => send(RoomEvent::Error {
+            room: None,
+            request: None,
+            message: "A bound room session is required.".into(),
+        }),
         RoomRequest::Directory {
             name,
             fresh,
@@ -3428,6 +3434,9 @@ async fn handle_inner(
                     request: Some("open".into()),
                     message: message.into(),
                 };
+                if db.joins_locked(&room).await? && !db.is_member(&room, user_id).await? {
+                    return Ok(send(refuse("New joins are locked for this channel.")));
+                }
                 // Someone the staff keep out of this channel: one of
                 // this server's accounts, or one of another server's.
                 let kept_out = if user_id > 0 {

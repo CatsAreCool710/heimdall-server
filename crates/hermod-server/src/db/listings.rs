@@ -94,11 +94,7 @@ impl Db {
         if !invite_only {
             return Ok(Err("That is not an invite-only channel.".into()));
         }
-        let blocked: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM blocked_names WHERE name_key = ?)")
-                .bind(hermod_proto::channel_key(&name))
-                .fetch_one(&mut *tx)
-                .await?;
+        let blocked = Self::name_blocked(&mut tx, &name).await?;
         if blocked {
             return Ok(Err(super::BLOCKED_NAME.into()));
         }
@@ -179,7 +175,7 @@ impl Db {
     pub async fn public_list(&self, after: u32, most: u32) -> anyhow::Result<Vec<Listed>> {
         let rows = sqlx::query(
             "SELECT room_id AS room, name, NULL AS description, 0 AS invite_only, state, local
-               FROM channels WHERE name IS NOT NULL AND suspended_at = 0
+               FROM channels WHERE name IS NOT NULL AND suspended_at = 0 AND id NOT IN (SELECT channel FROM channel_controls WHERE delisted)
              UNION ALL
              SELECT l.room, l.name, l.description, 1, c.state, c.local
                FROM channel_listings l JOIN channels c ON c.room_id = l.room
@@ -254,6 +250,9 @@ impl Db {
         let asker = asker_key(address);
         let token = token.to_text();
         let mut tx = self.begin_write().await?;
+        if Self::locked(&mut tx, room).await? {
+            return Ok(AskResult::Closed);
+        }
         let before: Option<(i64, Option<i64>)> =
             sqlx::query_as("SELECT at, handled_at FROM join_requests WHERE room = ? AND asker = ?")
                 .bind(room)

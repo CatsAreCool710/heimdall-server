@@ -382,6 +382,7 @@ impl Uplink {
 fn room_of(request: &RoomRequest) -> Option<&str> {
     use RoomRequest as R;
     Some(match request {
+        R::Group { .. } => return None,
         R::Open { room, .. }
         | R::Leave { room }
         | R::LeaveChannel { room, .. }
@@ -442,6 +443,7 @@ fn room_of(request: &RoomRequest) -> Option<&str> {
 fn event_room(event: &RoomEvent) -> Result<Option<&str>, ()> {
     use RoomEvent as E;
     Ok(Some(match event {
+        E::Group { .. } => return Err(()),
         E::Opened { room, .. }
         | E::Limits { room, .. }
         | E::ChannelChanged { room, .. }

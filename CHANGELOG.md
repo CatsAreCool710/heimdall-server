@@ -12,6 +12,8 @@ Start with an empty database and a configuration file that `hermod-server config
 
 ### Accounts and logging in
 
+- Moderators can hide public channels from discovery and lock new joins separately. A suspension can be lifted only by its own reference, and a name block requires a receipt for deleting a public channel.
+
 - The list of an account's devices says each login's encryption device (`key_device`), so the apps can name a device that is new on the account's signed device list.
 - Accounts with closed, by-approval or open sign-ups, server invites, OPAQUE password logins with optional two-step verification, login links, device codes, and a login link for another device asked for from an app.
 - One logged-in connection per device for the account and its conversations, end-to-end encrypted: the server knows who is in which channel, so bans hold, but never what is said.

@@ -132,6 +132,9 @@ impl Db {
         let record = record.map(serde_json::to_string).transpose()?;
         let now = crate::history::now();
         let mut tx = self.begin_write().await?;
+        if Self::locked(&mut tx, room).await? {
+            return Ok(None);
+        }
         let (open, same): (i64, i64) = sqlx::query_as(&open_at(
             "SELECT COALESCE(SUM({open}), 0), COALESCE(SUM(hash = ?3), 0)
                FROM join_tickets WHERE room = ?1",

@@ -1304,6 +1304,7 @@ fn app_may(msg: &ClientMessage) -> bool {
         | ClientMessage::ReportWithdraw { .. }
         | ClientMessage::SentReports
         | ClientMessage::ChannelLimits
+        | ClientMessage::AccountControl { .. }
         | ClientMessage::Invite { .. } => false,
     }
 }
@@ -1349,6 +1350,7 @@ async fn handle_inner(
     }
     match msg {
         // Handled by the connection loop, which keeps the room budget.
+        ClientMessage::AccountControl { .. } => send(error("Ownership reconciliation is pending.")),
         ClientMessage::Room { .. } => {}
         ClientMessage::EchoStart => state.hub.lock().echo_start(conn),
         ClientMessage::SetProfile { data } => {
@@ -1781,6 +1783,11 @@ async fn handle_inner(
             "This app is not allowed to do admin tasks. Approve it again and allow admin access.",
         )),
         ClientMessage::Admin(request) => match admin::apply(state, user_id, request).await {
+            Ok(admin::Answer::Deleted(message, receipt)) => {
+                send(*receipt);
+                send(ServerMessage::Notice { message });
+                admin::broadcast_state(state).await;
+            }
             Ok(admin::Answer::Done(message)) => {
                 send(ServerMessage::Notice { message });
                 // All staff online, this one included, get the new state.

@@ -5755,7 +5755,6 @@ async fn a_suspended_channel_opens_for_nobody_on_any_server() {
         .await;
     assert!(!serde_json::to_string(&detail).unwrap().contains(&room));
     let revision = detail.revision.unwrap();
-    let lift = || change(revision + 1, hermod_proto::ChannelAction::Lift);
     let suspend = change(
         revision,
         hermod_proto::ChannelAction::Suspend {
@@ -5766,6 +5765,27 @@ async fn a_suspended_channel_opens_for_nobody_on_any_server() {
         staff_asks(&mut staff, suspend).await,
         "Channel suspended. Nobody can open it until the suspension is lifted."
     );
+    staff
+        .send(ClientMessage::Admin(AdminRequest::CaseDetail {
+            id: case.clone(),
+        }))
+        .await;
+    let detail = staff
+        .wait(|m| match m {
+            ServerMessage::CaseDetail { detail } => Some(detail),
+            _ => None,
+        })
+        .await;
+    assert_eq!(detail.revision, Some(revision + 1));
+    assert_eq!(detail.suspensions.len(), 1);
+    let lift = || {
+        change(
+            revision + 1,
+            hermod_proto::ChannelAction::Lift {
+                hold: detail.suspensions[0].hold,
+            },
+        )
+    };
     told_suspended(&mut kim, &room, ORG).await;
     told_suspended(&mut sam, &room, ORG).await;
     // It opens for nobody, from its own server or over a link.

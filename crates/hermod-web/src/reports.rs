@@ -195,7 +195,7 @@ async fn show_view(state: &AppState, s: &TokenUse, id: &str, f: Flash, opened: b
         return internal(e);
     }
     let r = &kept.report;
-    let revision = match db.case_revision(id, &by(state, s)).await {
+    let controls = match db.case_controls(id, &by(state, s)).await {
         Ok(value) => value,
         Err(e) => return internal(e),
     };
@@ -242,7 +242,7 @@ async fn show_view(state: &AppState, s: &TokenUse, id: &str, f: Flash, opened: b
                     }
                 }
             }
-            @if let Some(revision)=revision {
+            @if let Some((revision,holds))=controls {
                 section class="card" {
                     h2 { "Reported channel" }
                     form method="post" action=(action) {
@@ -254,7 +254,17 @@ async fn show_view(state: &AppState, s: &TokenUse, id: &str, f: Flash, opened: b
                             label { input type="checkbox" name="sure" value="yes"; " Permanently delete the channel and its stored history for everyone" }
                             button type="submit" class="danger" name="action" value="channel-delete" { "Delete the reported channel" }
                         }
-                        button type="submit" name="action" value="channel-lift" { "Lift this suspension" }
+                    }
+                    @for (i,hold) in holds.iter().enumerate() {
+                        form method="post" action=(action) {
+                            (csrf_field(s))
+                            input type="hidden" name="revision" value=(revision);
+                            input type="hidden" name="operation" value=(hermod_server::web_api::staff_operation());
+                            input type="hidden" name="hold" value=(hermod_proto::to_b64(&hold.hold.0));
+                            button type="submit" name="action" value="channel-lift" {
+                                "Lift " @if hold.inherited { "inherited " } "suspension " (i+1)
+                            }
+                        }
                     }
                 }
             }
@@ -430,6 +440,8 @@ pub(crate) struct ActForm {
     revision: u64,
     #[serde(default)]
     operation: String,
+    #[serde(default)]
+    hold: String,
 }
 
 /// The request a form about account `name` asks for, or what is wrong
@@ -546,7 +558,23 @@ pub(crate) async fn act(
                 "channel-suspend" => ChannelAction::Suspend {
                     reason: String::new(),
                 },
-                "channel-lift" => ChannelAction::Lift,
+                "channel-lift" => {
+                    let Some(hold) =
+                        hermod_proto::from_b64(&form.hold).and_then(|b| b.try_into().ok())
+                    else {
+                        return show_view(
+                            &state,
+                            &s,
+                            &id,
+                            problem("That channel action is unavailable."),
+                            false,
+                        )
+                        .await;
+                    };
+                    ChannelAction::Lift {
+                        hold: hermod_proto::binding::Id(hold),
+                    }
+                }
                 _ if form.sure == "yes" => ChannelAction::Delete { confirmed: true },
                 _ => {
                     return show_view(
@@ -858,6 +886,7 @@ mod tests {
             sure: String::new(),
             revision: 0,
             operation: String::new(),
+            hold: String::new(),
         }
     }
 
