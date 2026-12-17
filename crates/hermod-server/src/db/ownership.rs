@@ -325,7 +325,7 @@ async fn apply(
             let Some(offered) = transfer.consent.offer.open(&live.assignment.owner.identity) else {
                 return Ok(false);
             };
-            let Some(admins) = live.state.admins(None) else {
+            let Some(admins) = live.state.admins_at(None, host, live.head.private) else {
                 return Ok(false);
             };
             let Some(roster) = live.state.rosters.last() else {
@@ -805,7 +805,7 @@ mod tests {
         };
         let handoff = |candidate: Account| Change::HandoverOffer {
             candidate,
-            next_roster: Digest(next.roster.hash()),
+            next_roster: next.roster.clone(),
         };
         let offer = pair.sign(handoff(pair.candidate.clone()), true).await?;
         let ask = Action::Owner {

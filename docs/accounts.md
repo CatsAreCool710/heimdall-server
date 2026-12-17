@@ -846,9 +846,12 @@ Every `hermod-server user` command:
   Owners have accounts here. A private channel has one Owner. A public
   channel can have several. Changing the room key never changes owners.
   Members of other servers can moderate federated channels.
-  An older private roster with several Owners or a roster with a
-  foreign Owner cannot establish current authority. Keep its signed
-  evidence. Staff cannot select a replacement or list private channels.
+  On first startup the server deletes a channel if the signed roster
+  has several private Owners, a foreign Owner or no local Owner. It
+  closes the current and earlier rooms and queues final notices in
+  one write. Restarting does not repeat the deletion. Unreadable data
+  alone cannot authorize deletion. Staff cannot choose a replacement
+  or list private channels.
   Handing over a private channel requires a signed acceptance from a
   current local member. Naming a successor offers no early privileges.
   Leaving the channel or server cancels the nomination. The Owner gets

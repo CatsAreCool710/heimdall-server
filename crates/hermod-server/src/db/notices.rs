@@ -5,13 +5,74 @@
 use super::Db;
 use crate::{AppState, history::now};
 use hermod_proto::{
-    IdentityInfo, ServerMessage,
+    IdentityInfo, JoinAccept, ServerMessage, TicketRecord,
+    binding::Account,
     binding::{Channel, Id},
     control::settlement::{ChannelNotice, MemberNotice, MemberReason},
-    split_address,
+    moderation::{ChannelState, Level},
+    same_address, split_address,
     wire::AccountResult,
 };
 use sqlx::{Row, SqliteConnection};
+
+// An old signed head can end before there are any public leaves or
+// materialized places. Recover recipients from the signed assignments
+// and ticket evidence without granting a place or consulting last_open.
+async fn terminal_audience(
+    conn: &mut SqliteConnection,
+    room: &str,
+    host: &str,
+    state: &ChannelState,
+    users: &mut Vec<Account>,
+) -> anyhow::Result<()> {
+    let Some(roster) = state
+        .admins(None)
+        .map(|a| a.roster)
+        .or_else(|| state.ownerless_end())
+    else {
+        return Ok(());
+    };
+    for a in &roster.admins {
+        if a.level == Level::Owner
+            && let Some(owner) = super::authority::principal(conn, &a.address, host).await?
+            && owner.identity.as_slice() == a.key
+        {
+            users.push(owner);
+        }
+    }
+    let members = sqlx::query("SELECT m.join_accept,m.join_ticket,a.incarnation,u.identity,u.name_key
+        FROM channel_members m JOIN users u ON u.id=m.user_id
+        JOIN account_lifetimes a ON a.account=u.id
+        WHERE m.room=? AND (m.guest_until IS NULL OR m.guest_until>?)
+        AND m.join_accept IS NOT NULL AND m.join_ticket IS NOT NULL AND u.identity IS NOT NULL AND NOT u.pending")
+        .bind(room).bind(now()).fetch_all(&mut *conn).await?;
+    for row in members {
+        let (Ok(accept), Ok(ticket), Ok(identity)) = (
+            serde_json::from_str::<JoinAccept>(row.try_get("join_accept")?),
+            serde_json::from_str::<TicketRecord>(row.try_get("join_ticket")?),
+            serde_json::from_str::<IdentityInfo>(row.try_get("identity")?),
+        ) else {
+            continue;
+        };
+        let address = format!("{}@{host}", row.try_get::<&str, _>("name_key")?);
+        if same_address(&address, &accept.address)
+            && accept.holds(room, &identity.identity_key)
+            && (!accept.is_guest() || accept.until() > now() as u64)
+            && ticket.taken_with(room, &accept)
+            && roster
+                .admins
+                .iter()
+                .any(|a| same_address(&ticket.by, &a.address) && ticket.holds(room, &a.key))
+        {
+            users.push(Account {
+                address,
+                identity: identity.identity_key.as_slice().try_into()?,
+                incarnation: Id(row.try_get::<&[u8], _>("incarnation")?.try_into()?),
+            });
+        }
+    }
+    Ok(())
+}
 
 /// None denotes terminal disposal. Capture the audience before cascading
 /// the channel's authority and places. Multiple devices mean one account
@@ -21,7 +82,7 @@ pub(super) async fn record(
     room: &str,
     change: Option<MemberReason>,
 ) -> anyhow::Result<()> {
-    let Some(head)=sqlx::query("SELECT c.id,c.local,h.creation,h.origin,h.host,x.revision,
+    let Some(head)=sqlx::query("SELECT c.id,c.local,c.state,h.creation,h.origin,h.host,x.revision,
         (x.locked OR EXISTS(SELECT 1 FROM admission_reviews v WHERE v.channel=c.id)) AS locked,
         (NOT x.delisted AND (c.name IS NOT NULL OR EXISTS(SELECT 1 FROM channel_listings l WHERE l.room=c.room_id))) AS listed,
         c.suspended_at!=0 AS suspended,
@@ -29,7 +90,8 @@ pub(super) async fn record(
         COALESCE(g.generation,0) AS generation
         FROM channels c JOIN authority_heads h ON h.channel=c.id JOIN channel_controls x ON x.channel=c.id
         LEFT JOIN room_generations g ON g.room=c.room_id
-        WHERE c.room_id=? AND h.status='verified'").bind(room).fetch_optional(&mut *conn).await? else {return Ok(())};
+        WHERE c.room_id=? AND (h.status='verified' OR (? AND h.host IS NOT NULL AND h.origin IS NOT NULL))")
+        .bind(room).bind(change.is_none()).fetch_optional(&mut *conn).await? else {return Ok(())};
     let channel = Channel {
         host: head.try_get("host")?,
         creation: Id(head.try_get::<&[u8], _>("creation")?.try_into()?),
@@ -60,11 +122,25 @@ pub(super) async fn record(
             generation: head.try_get::<i64, _>("generation")?.try_into()?,
         }
     };
-    let users=sqlx::query("SELECT address,incarnation AS lifetime,identity FROM channel_owners WHERE channel=?1 AND active
+    let rows=sqlx::query("SELECT address,incarnation AS lifetime,identity FROM channel_owners WHERE channel=?1 AND active
         UNION SELECT address,lifetime,identity FROM account_places WHERE channel=?1 AND (guest_until IS NULL OR guest_until>?2)")
         .bind(head.try_get::<i64,_>("id")?).bind(now()).fetch_all(&mut *conn).await?;
-    for row in users {
-        let address = row.try_get::<&str, _>("address")?;
+    let mut users = Vec::with_capacity(rows.len());
+    for row in rows {
+        users.push(Account {
+            address: row.try_get("address")?,
+            incarnation: Id(row.try_get::<&[u8], _>("lifetime")?.try_into()?),
+            identity: row.try_get::<&[u8], _>("identity")?.try_into()?,
+        });
+    }
+    if expiry.is_some()
+        && let Some(json) = head.try_get::<Option<&str>, _>("state")?
+        && let Ok(state) = serde_json::from_str::<ChannelState>(json)
+    {
+        terminal_audience(conn, room, &channel.host, &state, &mut users).await?;
+    }
+    for user in users {
+        let address = user.address.as_str();
         let Some(home) = split_address(address).1 else {
             continue;
         };
@@ -81,7 +157,7 @@ pub(super) async fn record(
         sqlx::query("INSERT INTO member_notices(notice,creation,revision,lifetime,identity,address,home,local,body,expires)
             VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(creation,revision,lifetime,home) DO NOTHING")
             .bind(notice.id.0.as_slice()).bind(channel.creation.0.as_slice()).bind(revision)
-            .bind(row.try_get::<&[u8],_>("lifetime")?).bind(row.try_get::<&[u8],_>("identity")?)
+            .bind(user.incarnation.0.as_slice()).bind(user.identity.as_slice())
             .bind(address).bind(home).bind(local).bind(serde_json::to_vec(&notice)?).bind(expiry)
             .execute(&mut *conn).await?;
     }

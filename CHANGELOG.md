@@ -17,8 +17,8 @@ Start with an empty database and a configuration file that `hermod-server config
 - The server records a fixed 30-day adoption deadline for existing groups. A verified member open protects the room from timed retirement. Channel deletion retires the group in the same transaction.
 
 - Send a signed account change to the hosting server before automatic logout can disconnect the last device in a federated conversation.
-- Keep incompatible older rosters unresolved. Preserve affected local account disputes without choosing a new Owner.
-- Verify signed handoffs and succession against local membership. Notify the Owner when a successor leaves the channel or server.
+- On first startup, delete channels whose signed rosters have multiple private Owners, a foreign Owner or no local Owner. Queue closing notices and retire the rooms in the same transaction.
+- Deliver the signed replacement roster with each handoff offer. Verify signed handoffs and succession against local membership. Notify the Owner when a successor leaves the channel or server.
 - Require local channel Owners and a single private Owner. A disputed holding blocks only the affected account. Remote moderators keep their role.
 - Ownership follows signed rosters. The server tracks each account and channel separately through name reuse and checks settlement before the operator can delete an account.
 

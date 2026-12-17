@@ -55,11 +55,6 @@ pub(super) async fn verified(conn: &mut SqliteConnection, room: &str) -> anyhow:
         .bind(room).fetch_one(conn).await?)
 }
 
-pub(crate) fn no_new_owners(before: &[Admin], after: &[Admin]) -> bool {
-    let owner = |a: &&Admin| a.level == Level::Owner;
-    after.iter().filter(owner).all(|a| before.contains(a))
-}
-
 /// Check ordinary staff edits and moves under the same lock as the
 /// update. A handoff requires its separate two-signature transaction.
 pub(super) async fn preserves(
@@ -76,12 +71,12 @@ pub(super) async fn preserves(
     let (Some(before), Some(after)) = (current.admins(None), state.admins(None)) else {
         return Ok(false);
     };
-    Ok(no_new_owners(&before.roster.admins, &after.roster.admins))
+    Ok(after.roster.keeps_owners_from(&before.roster))
 }
 
-// Preserve a local settlement dispute without activating any role.
-// Never infer the chosen Owner from the creator, order or last signer.
-async fn dispute(
+// Damaged bytes alone never authorize deletion. Protect the matching
+// account from erasure while its key is disputed.
+async fn damaged(
     conn: &mut SqliteConnection,
     id: i64,
     domain: &str,
@@ -115,6 +110,17 @@ pub(super) async fn index(
     room: &str,
     domain: &str,
 ) -> anyhow::Result<()> {
+    check_head(conn, room, domain, false).await
+}
+
+// Only reconciliation of a stored signed head can close a channel here.
+// A failed edit always rolls back, even if it supplies a valid signature.
+async fn check_head(
+    conn: &mut SqliteConnection,
+    room: &str,
+    domain: &str,
+    reconcile: bool,
+) -> anyhow::Result<()> {
     let Some(row)=sqlx::query("SELECT c.id,c.state,c.name IS NULL AS private,h.creation,h.origin,h.host,h.roster,h.transition,x.revision
         FROM channels c JOIN authority_heads h ON h.channel=c.id JOIN channel_controls x ON x.channel=c.id
         WHERE c.room_id=?").bind(room).fetch_optional(&mut *conn).await? else {return Ok(())};
@@ -137,36 +143,88 @@ pub(super) async fn index(
     let Ok(state) = serde_json::from_str::<ChannelState>(json) else {
         return unknown(conn, id).await;
     };
-    let Some(admins) = state.admins(None) else {
+    let admins = state.admins(None);
+    let head = admins.as_ref().map(|a| &a.roster);
+    let ownerless = if head.is_none() && reconcile {
+        state.ownerless_end()
+    } else {
+        None
+    };
+    let Some(roster) = head.or(ownerless.as_ref()) else {
         // No authority is conferred by damaged historical data. Keep
         // only a dispute for an identifiable matching local principal.
         if let Some(last) = state.rosters.last()
             && let Ok(raw) =
                 serde_json::from_slice::<hermod_proto::moderation::Roster>(&last.roster)
         {
-            dispute(conn, id, domain, &raw.admins).await?;
+            damaged(conn, id, domain, &raw.admins).await?;
         }
         return unknown(conn, id).await;
     };
-    let origin_hash = first_link(&admins.roster.origin);
+    let origin_hash = first_link(&roster.origin);
     let prev = row.try_get::<Option<&[u8]>, _>("roster")?;
     if row
         .try_get::<Option<&[u8]>, _>("origin")?
         .is_some_and(|h| h != origin_hash)
         || prev.is_some_and(|h| !state.rosters.iter().any(|r| r.hash() == h))
-        || (state.policy.is_some() && state.rules_for(room, None).is_none())
         || row.try_get::<Option<&[u8]>, _>("transition")?.is_some()
     {
         return unknown(conn, id).await;
     }
-    let owners = admins
-        .roster
+    let owners = roster
         .admins
         .iter()
         .filter(|a| a.level == Level::Owner)
         .collect::<Vec<_>>();
-    if !valid_owners(&admins.roster.admins, domain, private) {
-        dispute(conn, id, domain, &admins.roster.admins).await?;
+    let mut principals = Vec::with_capacity(owners.len());
+    for owner in &owners {
+        principals.push(
+            principal(conn, &owner.address, domain)
+                .await?
+                .filter(|a| a.identity.as_slice() == owner.key),
+        );
+    }
+    if !valid_owners(&roster.admins, domain, private)
+        || (prev.is_none() && principals.iter().all(Option::is_none))
+    {
+        if reconcile {
+            // Bind the terminal notice without granting these roles even
+            // temporarily. The normal close captures recipients, retires
+            // generations and deletes the channel in this same write.
+            sqlx::query("UPDATE authority_heads SET host=?,origin=? WHERE channel=?")
+                .bind(domain)
+                .bind(origin_hash.as_slice())
+                .bind(id)
+                .execute(&mut *conn)
+                .await?;
+            let gone = Db::close_in(conn, room)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("Channel closure failed."))?;
+            // There is no live relay during startup. Queue the normal
+            // follower closure after forget_room drops old deliveries.
+            let closed = serde_json::to_vec(&hermod_proto::federation::DeliveryItem::Closed)?;
+            for retired in gone {
+                sqlx::query(
+                    "INSERT INTO federation_outbox(domain,room,at,item)
+                    SELECT domain,room,unixepoch(),? FROM room_followers WHERE room=?",
+                )
+                .bind(&closed)
+                .bind(&retired)
+                .execute(&mut *conn)
+                .await?;
+                sqlx::query("DELETE FROM room_followers WHERE room=?")
+                    .bind(&retired)
+                    .execute(&mut *conn)
+                    .await?;
+            }
+            return Ok(());
+        }
+        return unknown(conn, id).await;
+    }
+    let Some(admins) = admins.as_ref() else {
+        return unknown(conn, id).await;
+    };
+    if state.policy.is_some() && state.rules_for(room, None).is_none() {
         return unknown(conn, id).await;
     }
     let authority = Authority {
@@ -188,11 +246,8 @@ pub(super) async fn index(
     .fetch_all(&mut *conn)
     .await?;
     let mut unresolved = false;
-    for owner in &owners {
+    for (owner, local) in owners.iter().zip(principals) {
         let address = account_key(&owner.address);
-        let local = principal(conn, &address, domain)
-            .await?
-            .filter(|a| a.identity.as_slice() == owner.key);
         if let Some(existing) = old.iter().find(|r| r.get::<&str, _>("address") == address) {
             if !existing.try_get::<bool, _>("active")?
                 || existing.try_get::<&[u8], _>("identity")? != owner.key
@@ -233,13 +288,13 @@ impl Db {
         let mut tx = self.begin_write().await?;
         let pending: Vec<String> = sqlx::query_scalar(
             "SELECT c.room_id FROM channels c JOIN authority_heads h ON h.channel=c.id
-            WHERE h.status='pending' OR h.host!=?",
+            WHERE h.status IN ('pending','unknown') OR h.host!=? ORDER BY c.id",
         )
         .bind(domain)
         .fetch_all(&mut *tx)
         .await?;
         for room in pending {
-            index(&mut tx, &room, domain).await?;
+            check_head(&mut tx, &room, domain, true).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -518,71 +573,183 @@ mod tests {
         );
         Ok(())
     }
+
     #[tokio::test]
-    async fn a_signed_old_handoff_is_not_a_choice_of_private_owner() -> anyhow::Result<()> {
-        let db = Db::open_in_memory().await?;
+    async fn startup_closes_incompatible_signed_channels_once_and_notifies_members()
+    -> anyhow::Result<()> {
+        use hermod_proto::{
+            JoinTicket, ServerMessage, TicketTerms, control::settlement::ChannelNotice,
+            wire::AccountResult,
+        };
+        use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("hermod.db");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&path)
+                    .create_if_missing(true)
+                    .foreign_keys(true),
+            )
+            .await?;
+        sqlx::migrate::Migrator {
+            migrations: super::super::MIGRATOR
+                .iter()
+                .filter(|m| m.version <= 4)
+                .cloned()
+                .collect::<Vec<_>>()
+                .into(),
+            ..sqlx::migrate::Migrator::DEFAULT
+        }
+        .run(&pool)
+        .await?;
+        let db = Db { pool };
         let (kim, key, k) = owner(&db, "Kim").await?;
         let (sam, _, s) = owner(&db, "Sam").await?;
-        let (ana, _, _) = owner(&db, "Ana").await?;
-        // The former handoff added the recipient while retaining the
-        // departing Owner. The old chain and its signatures are valid.
-        let mut state = ChannelState::start(
-            "den",
-            key.sign_roster(&NextRoster::first("den").roster(vec![k.clone()])),
-        )
-        .unwrap();
-        let next = state
-            .admins(None)
-            .unwrap()
-            .next()
-            .unwrap()
-            .roster(vec![k.clone(), s.clone()]);
-        assert!(state.extend(key.sign_roster(&next)));
-        assert_eq!(state.admins(None).unwrap().roster.admins.len(), 2);
-        existing(&db, "den", &state, kim).await?;
-        // The old rules also let an Owner select a sole foreign Owner.
-        let mut state = ChannelState::start(
-            "other",
-            key.sign_roster(&NextRoster::first("other").roster(vec![k])),
-        )
-        .unwrap();
-        let mut foreign = s;
-        foreign.address = "sam@hermod.test".into();
-        let next = state
-            .admins(None)
-            .unwrap()
-            .next()
-            .unwrap()
-            .roster(vec![foreign]);
-        assert!(state.extend(key.sign_roster(&next)));
-        assert!(state.admins(None).is_some());
-        existing(&db, "other", &state, kim).await?;
-        db.reconcile_authority(HOST).await?;
-        assert_eq!(
-            sqlx::query_scalar::<_, i64>(
-                "SELECT count(*) FROM authority_heads WHERE status='unknown'"
+        let (ana, member, _) = owner(&db, "Ana").await?;
+        let (visitor, _, _) = owner(&db, "Lee").await?;
+        let foreign = Admin {
+            address: "sam@hermod.test".into(),
+            ..s.clone()
+        };
+        let moderator = Admin {
+            level: Level::Moderator,
+            ..foreign.clone()
+        };
+        for (room, admins) in [
+            ("den", vec![k.clone(), s]),
+            ("foreign", vec![foreign.clone()]),
+            ("mixed", vec![k.clone(), foreign]),
+            ("empty", vec![]),
+            ("kept", vec![k.clone(), moderator]),
+        ] {
+            let mut state = ChannelState::start(
+                room,
+                key.sign_roster(&NextRoster::first(room).roster(vec![k.clone()])),
             )
-            .fetch_one(&db.pool)
-            .await?,
-            2
+            .unwrap();
+            let next = state.admins(None).unwrap().next().unwrap().roster(admins);
+            if room == "empty" {
+                state.rosters.push(key.sign_roster(&next));
+                assert!(state.ownerless_end().is_some());
+            } else {
+                assert!(state.extend(key.sign_roster(&next)));
+                assert!(state.admins(None).is_some());
+            }
+            existing(&db, room, &state, kim).await?;
+            sqlx::query("UPDATE channels SET local=0, name=CASE WHEN room_id='mixed' THEN 'Club' END WHERE room_id=?")
+                .bind(room).execute(&db.pool).await?;
+            db.create_room(room, b"auth", b"sealed", b"tree", false, None)
+                .await?
+                .unwrap();
+        }
+        // An actual member with a signed ticket gets the notice, even
+        // without a public tree. A count or creator row proves no right.
+        let ticket = JoinTicket::random();
+        let accept = member.sign_join_accept("den", "ana@example.org", &ticket, 0, false, 100);
+        let grant = key.sign_ticket(
+            "den",
+            "kim@example.org",
+            (&ticket.hash(), &ticket.key()),
+            &TicketTerms::default(),
+            90,
         );
-        assert!(db.channel_by_room("den").await.is_err());
-        assert!(db.channel_by_room("other").await.is_err());
-        let disputed = assignments(&db).await?;
+        db.join_with_ticket("den", ana, &accept, &grant, None, false)
+            .await?;
+        db.follow_room("foreign", "hermod.test", 100).await?;
+        db.follow_room("kept", "hermod.test", 100).await?;
+        db.note_member("den", visitor).await?;
+        db.note_member("den", kim).await?;
+        db.close().await;
+        let db = Db::open(&path).await?;
+        db.reconcile_authority(HOST).await?;
+        for room in ["den", "foreign", "mixed", "empty"] {
+            assert!(db.channel_by_room(room).await?.is_none());
+            assert!(db.close_channel(room).await?.is_none());
+        }
+        let queued = db.waiting_deliveries("hermod.test", 10).await?;
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].room, "foreign");
+        assert!(matches!(
+            serde_json::from_slice::<hermod_proto::federation::DeliveryItem>(&queued[0].item)?,
+            hermod_proto::federation::DeliveryItem::Closed
+        ));
+        assert!(db.room_followers("foreign").await?.is_empty());
+        assert_eq!(db.room_followers("kept").await?, ["hermod.test"]);
+        let kept = db.channel_by_room("kept").await?.unwrap().1.unwrap();
+        let staff = kept.admins_at(None, HOST, true).unwrap();
         assert_eq!(
-            disputed
-                .iter()
-                .map(|(address, _, state)| (address.as_str(), state.as_str()))
-                .collect::<Vec<_>>(),
-            [
-                ("kim@example.org", "disputed"),
-                ("sam@example.org", "disputed")
-            ]
+            staff.roster.level_of("sam@hermod.test"),
+            Some(Level::Moderator)
         );
-        assert!(db.begin_settlement(kim, HOST).await.is_err());
-        assert!(db.begin_settlement(sam, HOST).await.is_err());
-        db.begin_settlement(ana, HOST).await?;
-        db.erase_settled(ana).await?;
+        assert_eq!(assignments(&db).await?.len(), 1);
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT id FROM rooms")
+                .fetch_all(&db.pool)
+                .await?,
+            ["kept"]
+        );
+        let first = sqlx::query_as::<_, (String, String, i64)>(
+            "SELECT room,phase,revision FROM room_generations ORDER BY room",
+        )
+        .fetch_all(&db.pool)
+        .await?;
+        assert_eq!(first.len(), 5);
+        for (room, phase, _) in &first {
+            assert_eq!(phase, if room == "kept" { "awaiting" } else { "ended" });
+        }
+        // Kim in den and mixed, Sam and Ana in den.
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM member_notices")
+                .fetch_one(&db.pool)
+                .await?,
+            4
+        );
+        assert!(db.next_notice(visitor, None).await?.is_none());
+        let mut ids = Vec::new();
+        for user in [kim, sam, ana] {
+            let Some(ServerMessage::AccountControl { answer }) = db.next_notice(user, None).await?
+            else {
+                panic!("missing notice")
+            };
+            let AccountResult::Change { notice } = *answer else {
+                panic!("expected a terminal event")
+            };
+            assert!(matches!(
+                notice.change,
+                ChannelNotice::ChannelEnded { generation: 1 }
+            ));
+            assert_eq!(notice.channel.origin_hash, first_link("den"));
+            assert_eq!(notice.channel.host, HOST);
+            ids.push((notice.id, notice.revision));
+        }
+        assert!(db.next_notice(sam, Some(ids[1])).await?.is_none());
+        db.begin_settlement(sam, HOST).await?;
+        db.erase_settled(sam).await?;
+        db.close().await;
+        let reopened = Db::open(&path).await?;
+        reopened.reconcile_authority(HOST).await?;
+        let pending = reopened.waiting_deliveries("hermod.test", 10).await?;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, queued[0].id);
+        assert_eq!(
+            sqlx::query_as::<_, (String, String, i64)>(
+                "SELECT room,phase,revision FROM room_generations ORDER BY room"
+            )
+            .fetch_all(&reopened.pool)
+            .await?,
+            first
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM member_notices")
+                .fetch_one(&reopened.pool)
+                .await?,
+            3
+        );
+        assert!(reopened.next_notice(ana, Some(ids[2])).await?.is_none());
+        assert!(reopened.channel_by_room("kept").await?.is_some());
+        assert_eq!(assignments(&reopened).await?.len(), 1);
         Ok(())
     }
 }

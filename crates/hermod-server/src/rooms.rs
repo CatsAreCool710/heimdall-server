@@ -5733,8 +5733,8 @@ fn first_state(
         return None;
     }
     let state = ChannelState::start_with(room, roster, rules, private)?;
-    let admins = state.admins(None)?;
-    hermod_proto::control::valid_owners(&admins.roster.admins, domain, private).then_some(state)
+    state.admins_at(None, domain, private)?;
+    Some(state)
 }
 
 /// The staff and the staff's longest turn in a channel's state.
@@ -6296,9 +6296,7 @@ fn roster_refused(
         _ if !roster.admins.iter().any(|a| a.level == Level::Owner) => {
             Some("A channel must keep at least one Owner.")
         }
-        _ if !crate::db::authority::no_new_owners(&now.admins, &roster.admins) => {
-            Some(crate::db::authority::REFUSED)
-        }
+        _ if !roster.keeps_owners_from(&now) => Some(crate::db::authority::REFUSED),
         _ => None,
     }
 }
