@@ -2,11 +2,7 @@
 //! changes still available to it. Never reopen the observer for a reader.
 use super::*;
 use crate::db::{ChannelMove, generations};
-use hermod_proto::{
-    binding::Account,
-    objects::{REPLAY_COMMITS, REPLAY_DAYS},
-    wire::MoveReplay,
-};
+use hermod_proto::{binding::Account, objects::REPLAY_COMMITS, wire::MoveReplay};
 
 fn reader(room: &str, account: &Account, device: &str, key: &[u8], member: &[u8; 32]) -> Digest {
     Digest::of(
@@ -24,7 +20,7 @@ fn reader(room: &str, account: &Account, device: &str, key: &[u8], member: &[u8;
 }
 
 fn cutoff() -> i64 {
-    crate::history::now().saturating_sub((REPLAY_DAYS * 86400) as i64)
+    replay::cutoff(crate::history::now())
 }
 
 /// Under the move writer, before changing the channel's address.

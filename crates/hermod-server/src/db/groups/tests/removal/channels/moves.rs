@@ -175,6 +175,10 @@ async fn a_move_retires_the_tree_but_a_final_member_can_replay_to_the_note() -> 
     );
     assert!(permit.send(|| ()).is_some());
     assert_eq!(db.move_channel(&request).await?, Ok(false));
+    assert!(
+        matches!(db.group_status(kim.user,&kim.session,renew.attempt(),renew.submission()).await?,
+        Some(Event::Status{status}) if status.outcome==Outcome::Accepted)
+    );
     assert!(permit.send(|| ()).is_none());
     assert!(
         db.send_permit(&old, kim.user, Some(&kim.session), None)
@@ -296,7 +300,12 @@ async fn a_move_retires_the_tree_but_a_final_member_can_replay_to_the_note() -> 
     );
     db.retire_unopened(now() + i64::try_from(REPLAY_DAYS)? * 86400)
         .await?;
-    for table in ["move_readers", "move_changes", "move_windows"] {
+    for table in [
+        "move_readers",
+        "move_changes",
+        "move_windows",
+        "group_attempts",
+    ] {
         let query = format!("SELECT COUNT(*) FROM {table} WHERE room=?");
         assert_eq!(
             sqlx::query_scalar::<_, i64>(&query)

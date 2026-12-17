@@ -259,6 +259,64 @@ async fn the_first_change_after_confirmation_arrives_before_the_first_sweep() ->
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_commit_limit_prunes_the_proof_and_receipt_in_the_accepting_write() -> anyhow::Result<()>
+{
+    use hermod_proto::objects::{REPLAY_COMMITS, REPLAY_DAYS};
+    let Started {
+        server,
+        kim,
+        room,
+        start,
+        ..
+    } = start_public().await?;
+    let db = &server.db;
+    let room = room.id();
+    let at: i64 = sqlx::query_scalar("SELECT accepted FROM group_replay WHERE room=?")
+        .bind(&room)
+        .fetch_one(&db.pool)
+        .await?;
+    let limit = i64::try_from(REPLAY_COMMITS)?;
+    let day = i64::try_from(REPLAY_DAYS)? * 86400;
+    for (head, time, kept) in [
+        (limit, at + day - 1, 1_i64),
+        (limit + 1, at, 0),
+        (1, at + day, 0),
+    ] {
+        // Exercise the SQLite boundary directly, without moving the
+        // clock or manufacturing a sequence of invalid MLS changes.
+        let mut tx = db.begin_write().await?;
+        replay::prune(&mut tx, &room, head, time).await?;
+        for table in ["group_replay", "group_attempts"] {
+            let query = format!("SELECT count(*) FROM {table} WHERE room=?");
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>(&query)
+                    .bind(&room)
+                    .fetch_one(&mut *tx)
+                    .await?,
+                kept
+            );
+        }
+        tx.rollback().await?;
+        assert!(
+            matches!(db.group_status(kim.user,&kim.session,start.attempt(),start.submission()).await?,
+            Some(Event::Status{status}) if status.outcome==Outcome::Accepted)
+        );
+    }
+    // Before scheduled cleanup a stale result cannot be served either.
+    sqlx::query("UPDATE group_attempts SET at=? WHERE room=?")
+        .bind(crate::history::now() - day)
+        .bind(&room)
+        .execute(&db.pool)
+        .await?;
+    assert!(
+        db.group_status(kim.user, &kim.session, start.attempt(), start.submission())
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_full_commit_budget_still_returns_the_saved_result() -> anyhow::Result<()> {
     use crate::throttle::COMMITS_PER_MINUTE;
     use hermod_proto::proposed::Reason;

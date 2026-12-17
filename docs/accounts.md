@@ -55,6 +55,10 @@ a digest for each eligible reader until the last change expires.
 The sealed move note can stay for 90 days. A device too far behind
 needs a new invitation or a public join. The old room cannot send.
 
+The server prunes the replay window each time it accepts a change
+and during scheduled cleanup. The receipt for a committed change
+expires with its replay record. A move never restarts either clock.
+
 ## Leaving a channel
 
 Only an Owner's current group device can see eligible handover

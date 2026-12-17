@@ -723,9 +723,10 @@ impl Db {
         }
         let identity = serde_json::to_vec(actor)?;
         let digest = mutation.digest();
-        if let Some(existing)=sqlx::query("SELECT actor,digest,result FROM group_attempts WHERE room=? AND generation=? AND attempt=?")
+        if let Some(existing)=sqlx::query("SELECT actor,digest,result,at FROM group_attempts WHERE room=? AND generation=? AND attempt=?")
             .bind(room).bind(i64::try_from(a.group.generation)?).bind(a.attempt.0.as_slice()).fetch_optional(&mut *tx).await?{
-            if existing.try_get::<&[u8],_>("actor")?!=identity || existing.try_get::<&[u8],_>("digest")?!=digest.0{return Ok(None)}
+            if existing.try_get::<i64,_>("at")? <= super::groups::replay::cutoff(crate::history::now())
+                || existing.try_get::<&[u8],_>("actor")?!=identity || existing.try_get::<&[u8],_>("digest")?!=digest.0{return Ok(None)}
             return Ok(Some(serde_json::from_slice(existing.try_get("result")?)?))
         }
         if u64::try_from(at.try_get::<i64, _>("epoch")?)? != a.base

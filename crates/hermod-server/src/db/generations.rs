@@ -164,7 +164,7 @@ impl Db {
             .bind(now)
             .execute(&mut *tx)
             .await?;
-        let cutoff = now.saturating_sub(i64::try_from(hermod_proto::objects::REPLAY_DAYS)? * 86400);
+        let cutoff = super::groups::replay::cutoff(now);
         sqlx::query("DELETE FROM move_changes WHERE accepted<=?")
             .bind(cutoff)
             .execute(&mut *tx)

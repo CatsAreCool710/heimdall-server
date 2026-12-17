@@ -9,6 +9,27 @@ use hermod_proto::{
 };
 use serde::{Deserialize, Serialize};
 
+pub(in crate::db) fn cutoff(now: i64) -> i64 {
+    now.saturating_sub((REPLAY_DAYS * 86400) as i64)
+}
+
+/// Apply both limits while publishing, even if the next scheduled
+/// sweep is far away. Dependent proof pages and receipts go with the row.
+pub(super) async fn prune(
+    conn: &mut SqliteConnection,
+    room: &str,
+    epoch: i64,
+    now: i64,
+) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM group_replay WHERE room=? AND (epoch<=? OR accepted<=?)")
+        .bind(room)
+        .bind(epoch - i64::try_from(REPLAY_COMMITS)?)
+        .bind(cutoff(now))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct Saved {
     pub commit: Commit,
@@ -88,7 +109,7 @@ async fn changes(
         return Ok(done(true));
     }
     let next = after + 1;
-    let cutoff = crate::history::now().saturating_sub(i64::try_from(REPLAY_DAYS)? * 86400);
+    let cutoff = cutoff(crate::history::now());
     let Some(row) = sqlx::query(if moved {
         "SELECT change,evidence FROM move_changes WHERE room=? AND epoch=? AND accepted>?"
     } else {

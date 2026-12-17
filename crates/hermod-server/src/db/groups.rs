@@ -34,7 +34,7 @@ pub(super) mod permits;
 pub(super) use lists::changed as directory_changed;
 mod removals;
 mod repair;
-mod replay;
+pub(super) mod replay;
 mod restart;
 pub(super) use restart::grant;
 mod snapshot;
@@ -79,8 +79,9 @@ async fn outcome(
     a: &Attempt,
     digest: Digest,
 ) -> anyhow::Result<Option<Event>> {
-    let Some(row)=sqlx::query("SELECT actor,digest,result FROM group_attempts WHERE room=? AND generation=? AND attempt=?")
+    let Some(row)=sqlx::query("SELECT actor,digest,result FROM group_attempts WHERE room=? AND generation=? AND attempt=? AND at>?")
         .bind(&a.group.room).bind(i64::try_from(a.group.generation)?).bind(a.attempt.0.as_slice())
+        .bind(replay::cutoff(crate::history::now()))
         .fetch_optional(conn).await? else{return Ok(None)};
     ensure!(
         row.try_get::<&[u8], _>("actor")? == actor(session)?
@@ -113,12 +114,23 @@ async fn finish(
         winner,
     };
     ensure!(status.answers(a, digest), "Mismatched change result");
+    let committed = (status.outcome == Outcome::Accepted)
+        .then(|| i64::try_from(status.current.epoch))
+        .transpose()?;
     let result = Event::Status {
         status: Box::new(status),
     };
-    sqlx::query("INSERT INTO group_attempts(room,generation,attempt,actor,digest,result,at) VALUES(?,?,?,?,?,?,?)")
+    let now = crate::history::now();
+    sqlx::query("DELETE FROM group_attempts WHERE room=? AND generation=? AND attempt=? AND at<=?")
+        .bind(&a.group.room)
+        .bind(i64::try_from(a.group.generation)?)
+        .bind(a.attempt.0.as_slice())
+        .bind(replay::cutoff(now))
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO group_attempts(room,generation,attempt,actor,digest,result,at,committed_epoch) VALUES(?,?,?,?,?,?,?,?)")
         .bind(&a.group.room).bind(i64::try_from(a.group.generation)?).bind(a.attempt.0.as_slice()).bind(actor(session)?)
-        .bind(digest.0.as_slice()).bind(serde_json::to_vec(&result)?).bind(crate::history::now()).execute(&mut *tx).await?;
+        .bind(digest.0.as_slice()).bind(serde_json::to_vec(&result)?).bind(now).bind(committed).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(Some(result))
 }
@@ -309,6 +321,7 @@ impl Accepted<'_> {
         )
         .execute(&mut *conn)
         .await?;
+        replay::prune(conn, room, epoch, now).await?;
         sqlx::query("DELETE FROM group_batches WHERE room=?")
             .bind(room)
             .execute(conn)
