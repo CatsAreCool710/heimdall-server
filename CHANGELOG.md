@@ -12,6 +12,8 @@ Start with an empty database and a configuration file that `hermod-server config
 
 ### Accounts and logging in
 
+- Stage bounded group uploads for an authenticated device. Reject mixed attempts and discard conflicts without publishing partial data.
+
 - Publish a separate Remove proposer key in the server key log and prove it against a device's fresh challenge.
 
 - Include each signing key's generation and first valid time in discovery, even when federation is off.

@@ -43,6 +43,7 @@ mod retirements;
 mod security;
 mod staff;
 mod tickets;
+mod uploads;
 pub use accounts::NewInvite;
 pub use across::{Waiting, hub_key};
 pub use actions::WaitingWarning;

@@ -1692,3 +1692,11 @@ log says a limit was reached, raise that one in
   together, and accounts and groups. Put the database on an SSD. It writes
   on logins, contact and channel changes, group changes and stored
   history, never for live audio.
+
+## Group upload limits
+
+Each signed-in device can stage one change at a time in an open
+conversation. A change has ten minutes from the first accepted part.
+The server limits unfinished uploads to 1,024 attempts and 128 MiB of
+parts and manifests in total. Exhaustion delays the change. It never
+releases a pending removal or authorizes a new epoch.

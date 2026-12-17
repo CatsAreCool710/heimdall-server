@@ -589,7 +589,7 @@ async fn view(
     }))
 }
 
-async fn directory(
+pub(super) async fn directory(
     conn: &mut SqliteConnection,
     user: i64,
     session: &Session,
@@ -1232,6 +1232,36 @@ mod tests {
         .unwrap();
         let proof = slot.proof(&device, HOST, pending.challenge(), &list)?;
         let session = pending.accept(proof.clone(), &list, now).unwrap();
+        let attempted = Attempt {
+            group: group.clone(),
+            base: 0,
+            revision: 1,
+            control_revision: live.head.revision,
+            operation: Operation::Create,
+            attempt: Id::fresh(),
+        };
+        use hermod_proto::objects::{Manifest, Object, Part, Transfer};
+        let part = Part {
+            manifest: Manifest::describe(
+                attempted,
+                Transfer::Submit,
+                Object::SealedInfo,
+                b"sealed",
+            )
+            .unwrap(),
+            index: 0,
+            bytes: b"sealed".to_vec(),
+        };
+        assert!(
+            pair.db
+                .stage_part(pair.sam, &session, part.clone())
+                .await?
+                .is_none()
+        );
+        assert!(matches!(
+            pair.db.stage_part(pair.kim, &session, part.clone()).await?,
+            Some(wire::Event::Received { .. })
+        ));
         let who = Some(pair.candidate.address.as_str());
         assert!(
             pair.db
@@ -1304,6 +1334,12 @@ mod tests {
         assert!(
             pair.db
                 .owner_submit(pair.kim, &session, &request)
+                .await?
+                .is_none()
+        );
+        assert!(
+            pair.db
+                .stage_part(pair.kim, &session, part)
                 .await?
                 .is_none()
         );

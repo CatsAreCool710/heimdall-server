@@ -107,6 +107,24 @@ pub(super) async fn control(
                 .owner_view(user, &session, candidate.as_deref(), offer)
                 .await
         }
+        Request::Upload { part } => {
+            let room = &part.manifest.scope.group.room;
+            let _writing = state.room_locks.lock(room).await;
+            let session = {
+                let rooms = state.rooms.lock();
+                if !rooms.is_open(conn, room) {
+                    return Ok(None);
+                }
+                rooms
+                    .conns
+                    .get(&conn)
+                    .and_then(|c| c.binding.current.clone())
+            };
+            let Some(session) = session else {
+                return Ok(None);
+            };
+            state.db.stage_part(user, &session, part).await
+        }
         Request::Submit { mutation } => {
             let session = state
                 .rooms
