@@ -173,7 +173,10 @@ impl Db {
             epoch,
             millis,
         } = item;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
+        if super::groups::permits::blocked(&mut tx, room, epoch).await? {
+            return Ok(None);
+        }
         let seq: Option<i64> = sqlx::query_scalar(
             "INSERT INTO room_seq (room, next) SELECT ?1, 1
               WHERE NOT EXISTS (SELECT 1 FROM moved_rooms WHERE room = ?1)

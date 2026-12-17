@@ -25,6 +25,16 @@ impl Db {
             .bind(now)
             .execute(&mut *tx)
             .await?;
+        if !matches!(due, Due::History { .. } | Due::Refresh | Due::Rules)
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM room_generations WHERE room=?)",
+            )
+            .bind(room)
+            .fetch_one(&mut *tx)
+            .await?
+        {
+            self.permits.pause(room);
+        }
         tx.commit().await?;
         Ok(u64::try_from(id)?)
     }

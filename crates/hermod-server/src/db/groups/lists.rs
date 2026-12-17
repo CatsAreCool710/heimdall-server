@@ -26,6 +26,7 @@ pub(in crate::db) async fn changed(
     user: i64,
     version: i64,
     list: &SignedDeviceList,
+    permits: &permits::Permits,
 ) -> anyhow::Result<()> {
     let rows = sqlx::query(
         "SELECT g.room,g.admission FROM group_admissions g JOIN account_lifetimes a
@@ -52,6 +53,7 @@ pub(in crate::db) async fn changed(
         }
     }
     for room in changed {
+        permits.pause(&room);
         let mut live = Live::load(conn, &room)
             .await?
             .context("Unverified room membership")?;

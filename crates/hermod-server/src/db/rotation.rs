@@ -144,6 +144,7 @@ impl Db {
         .execute(&mut *tx)
         .await?;
         register(&mut tx, &next).await?;
+        self.permits.pause_all();
         tx.commit().await?;
         Ok(entries)
     }

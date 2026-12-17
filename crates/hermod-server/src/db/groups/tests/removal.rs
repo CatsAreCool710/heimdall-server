@@ -210,7 +210,107 @@ async fn departure(rotation: Option<bool>) -> anyhow::Result<()> {
     let before = kim.state(&server).await?.open(&origin.key.key).unwrap();
     assert_eq!(before.position, at);
     assert!(!before.held);
+    let send = db
+        .send_permit(&room.id(), kim.user, Some(&kim.session), Some(at.epoch))
+        .await?
+        .unwrap();
+    assert_eq!(send.send(|| 1), Some(1));
+    assert!(
+        db.send_permit(&room.id(), kim.user, None, Some(at.epoch))
+            .await?
+            .is_none()
+    );
+    assert!(
+        db.send_permit(&room.id(), kim.user, Some(&kim.session), Some(at.epoch + 1))
+            .await?
+            .is_none()
+    );
+    assert!(
+        db.store_text(&room.id(), None, 100, at.epoch, b"first")
+            .await?
+            .is_some()
+    );
+    use crate::hub::{Outbound, SendBudget, out_queue};
+    use hermod_proto::{
+        RoomEvent, ServerMessage,
+        moderation::{PacketLength, VoiceQuality},
+    };
+    let (tx, mut rx) = out_queue(1 << 20, &SendBudget::new(1 << 24));
+    {
+        let mut rooms = server.rooms.lock();
+        let conn = rooms.connect(
+            crate::rooms::Sink::Device(tx),
+            first[0].account.address.clone(),
+            kim.user,
+            Some(first[0].device.clone()),
+        );
+        rooms.open(conn, &room.id(), vec![], None, 10).unwrap();
+        assert!(
+            rooms
+                .talk_start(
+                    conn,
+                    &room.id(),
+                    &send,
+                    vec![],
+                    None,
+                    Some(at.epoch),
+                    None,
+                    VoiceQuality::Standard,
+                    (VoiceQuality::High, PacketLength::default())
+                )
+                .is_some()
+        );
+    }
     let receipt = db.departure(place, signed.clone(), bo.user, HOST).await?;
+    server
+        .rooms
+        .lock()
+        .expire_talks(std::time::Duration::from_secs(3600));
+    let mut stopped = 0;
+    while let Some(Outbound::Text(text)) = rx.try_next() {
+        if let Ok(ServerMessage::Room {
+            event:
+                RoomEvent::TalkEnded {
+                    reason: Some(reason),
+                    ..
+                },
+        }) = ServerMessage::from_json(&text)
+        {
+            assert!(reason.contains("paused"));
+            stopped += 1;
+        }
+    }
+    assert_eq!(stopped, 1);
+    assert!(send.send(|| 1).is_none());
+    let frames = vec![b"late".to_vec()];
+    assert!(
+        db.store_turn(crate::db::NewTurn {
+            room: &room.id(),
+            owner: None,
+            at: 101,
+            note: b"held",
+            frames: &frames,
+            epoch: at.epoch,
+            millis: 10
+        })
+        .await?
+        .is_none()
+    );
+    assert!(
+        db.send_permit(&room.id(), kim.user, Some(&kim.session), Some(at.epoch))
+            .await?
+            .is_none()
+    );
+    assert!(!db.add_welcome(&room.id(), at.epoch, b"hold", true).await?);
+    assert!(
+        !db.put_seen(&room.id(), kim.user, 101, at.epoch, b"receipt")
+            .await?
+    );
+    assert!(
+        db.store_text(&room.id(), None, 101, at.epoch, b"blocked")
+            .await?
+            .is_none()
+    );
     assert!(matches!(&receipt,Some(Event::Received{request}) if *request==signed.digest()));
     let pending = kim.state(&server).await?;
     let batch = pending.open(&origin.key.key).unwrap();
@@ -358,6 +458,22 @@ async fn departure(rotation: Option<bool>) -> anyhow::Result<()> {
         .await?
         .unwrap();
     assert_eq!(after.places, first);
+    assert!(
+        db.send_permit(&room.id(), kim.user, Some(&kim.session), Some(at.epoch))
+            .await?
+            .is_some()
+    );
+    assert!(send.send(|| 1).is_none());
+    assert!(
+        db.store_text(&room.id(), None, 102, at.epoch - 1, b"late")
+            .await?
+            .is_none()
+    );
+    assert!(
+        db.store_text(&room.id(), None, 103, at.epoch, b"next")
+            .await?
+            .is_some()
+    );
     assert!(
         !kim.state(&server)
             .await?

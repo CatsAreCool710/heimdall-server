@@ -440,9 +440,16 @@ mod tests {
         let (kim, mut kim_rx) = connect(&state, "kim@example.org", "r");
         let (_bo, mut bo_rx) = connect(&state, "bo@example.org", "r");
         let limits = (VoiceQuality::High, PacketLength::default());
+        let permit = state
+            .db
+            .send_permit("r", 1, None, None)
+            .await
+            .unwrap()
+            .unwrap();
         let talking = state.rooms.lock().talk_start(
             kim,
             "r",
+            &permit,
             Vec::new(),
             None,
             None,

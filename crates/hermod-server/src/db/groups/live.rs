@@ -89,13 +89,7 @@ impl Live {
         if self.status.status != KeyStatus::Active {
             return Ok(true);
         }
-        Ok(sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM removal_causes WHERE room=?1)
-            OR EXISTS(SELECT 1 FROM room_dues WHERE room=?1)",
-        )
-        .bind(&self.at.group.room)
-        .fetch_one(conn)
-        .await?)
+        permits::pending(conn, &self.at.group.room).await
     }
     pub async fn bump(&mut self, conn: &mut SqliteConnection) -> anyhow::Result<()> {
         self.at.revision = self

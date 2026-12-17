@@ -30,6 +30,7 @@ mod federation;
 mod freezes;
 mod generations;
 mod groups;
+pub(crate) use groups::permits::Permit;
 mod guests;
 mod handoffs;
 mod keylog;
@@ -632,6 +633,15 @@ pub enum AuthError {
 #[derive(Clone)]
 pub struct Db {
     pool: SqlitePool,
+    permits: groups::permits::Permits,
+}
+impl Db {
+    fn from_pool(pool: SqlitePool) -> Self {
+        Self {
+            pool,
+            permits: Default::default(),
+        }
+    }
 }
 
 /// How many copies made before migrations are kept beside the database.
@@ -707,7 +717,7 @@ impl Db {
             .connect_with(options)
             .await
             .with_context(|| format!("opening database {}", path.display()))?;
-        let db = Db { pool };
+        let db = Db::from_pool(pool);
         if backup {
             db.backup_before_migrating(path).await?;
         }
@@ -816,7 +826,7 @@ impl Db {
             .connect_with(options)
             .await
             .with_context(|| format!("opening database {}", path.display()))?;
-        Ok(Db { pool })
+        Ok(Db::from_pool(pool))
     }
 
     /// Closes the database: waits for what is being written, then lets go
@@ -833,7 +843,7 @@ impl Db {
             .max_connections(1)
             .connect_with(options)
             .await?;
-        let db = Db { pool };
+        let db = Db::from_pool(pool);
         db.migrate().await?;
         Ok(db)
     }
@@ -2065,7 +2075,7 @@ impl Db {
         if done.rows_affected() != 1 {
             return Ok(false);
         }
-        groups::directory_changed(&mut tx, user_id, version, list).await?;
+        groups::directory_changed(&mut tx, user_id, version, list, &self.permits).await?;
         keylog::log(&mut tx, log_size, logged).await?;
         tx.commit().await?;
         Ok(true)
@@ -2227,8 +2237,12 @@ impl Db {
         at: i64,
         epoch: u64,
         data: &[u8],
-    ) -> anyhow::Result<()> {
-        sqlx::query(
+    ) -> anyhow::Result<bool> {
+        let mut tx = self.begin_write().await?;
+        if groups::permits::blocked(&mut tx, room, epoch).await? {
+            return Ok(false);
+        }
+        let result = sqlx::query(
             "INSERT INTO read_receipts (room_id, user_id, epoch, data, at)
              SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM rooms WHERE id = ?)
              ON CONFLICT (room_id, user_id)
@@ -2240,9 +2254,10 @@ impl Db {
         .bind(data)
         .bind(at)
         .bind(room)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        Ok(())
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
     }
 
     /// The read receipts kept in `room` but `user_id`'s: when each came,
@@ -2922,6 +2937,9 @@ impl Db {
         admin: bool,
     ) -> anyhow::Result<bool> {
         let mut tx = self.begin_write().await?;
+        if groups::permits::blocked(&mut tx, room, epoch).await? {
+            return Ok(false);
+        }
         sqlx::query("DELETE FROM room_welcome WHERE room = ? AND (epoch < ? OR ?)")
             .bind(room)
             .bind(epoch as i64)
@@ -3605,7 +3623,7 @@ mod tests {
             ..sqlx::migrate::Migrator::DEFAULT
         };
         old.run(&pool).await?;
-        let db = Db { pool };
+        let db = Db::from_pool(pool);
         let kim = db.create_user("Kim", "a password").await?.id;
         sqlx::query("INSERT INTO channels(room_id) VALUES('club'),('den'),('elsewhere')")
             .execute(&db.pool)

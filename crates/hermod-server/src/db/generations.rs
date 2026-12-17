@@ -246,7 +246,7 @@ mod tests {
             VALUES('den',?,'sam@example.org',X'01','sam-pc-0001',?,10)").bind(leaf).bind(leaf.to_be_bytes().to_vec())
         };
         insert(5).execute(&pool).await?;
-        let db = Db { pool };
+        let db = Db::from_pool(pool);
         db.migrate().await?;
         insert(7).execute(&db.pool).await?;
         assert!(
@@ -287,7 +287,7 @@ mod tests {
             ..sqlx::migrate::Migrator::DEFAULT
         };
         old.run(&pool).await?;
-        let db = Db { pool };
+        let db = Db::from_pool(pool);
         for room in ["opened", "late", "unused"] {
             db.create_room(room, b"auth", b"sealed", b"tree", false, None)
                 .await?

@@ -15,6 +15,9 @@ pub(super) struct Binding {
 }
 
 impl Binding {
+    pub(super) fn session(&self) -> Option<Arc<Session>> {
+        self.current.clone()
+    }
     pub(super) fn forget(&mut self, room: &str) {
         if self
             .pending
@@ -43,7 +46,9 @@ pub(super) async fn control(
     match ask {
         Request::Leave { place, departure } => {
             let _writing = state.room_locks.lock(&place.group.room).await;
-            state.db.departure(&place, departure, user, host).await
+            let event = state.db.departure(&place, departure, user, host).await?;
+            state.rooms.lock().stop_paused();
+            Ok(event)
         }
         Request::Proposer { lookup } => {
             Ok(state
@@ -299,10 +304,12 @@ pub(super) async fn control(
                 return Ok(None);
             };
             let proposer = state.key_log.current_proposer().await?;
-            state
+            let event = state
                 .db
                 .group_submit(user, &session, &mutation, &auth, &proposer)
-                .await
+                .await?;
+            state.rooms.lock().stop_paused();
+            Ok(event)
         }
         _ => Ok(None),
     }

@@ -57,6 +57,7 @@ impl Db {
         .execute(&mut *tx)
         .await?;
         if wrote.rows_affected() == 1 {
+            self.permits.pause(room);
             live.bump(&mut tx).await?;
         }
         tx.commit().await?;

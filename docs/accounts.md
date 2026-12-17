@@ -1014,6 +1014,11 @@ second copy sealed with the room key for members to check. A device
 returning to an occupied place must retain the same membership signer.
 Waiting removals hold new joins and renewals.
 
+When a device leaves or is taken off the account list, the host
+stops forwarding voice in progress. It checks the current epoch
+again before storing a recording or message. A device must check
+the room's keys again before sending.
+
 Each page of a tree, sealed joining key or list of occupied places
 belongs to one snapshot. If the revision changes during the read,
 start again. Returning members can fetch missed commits and their

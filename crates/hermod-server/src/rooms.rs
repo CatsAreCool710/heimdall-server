@@ -195,6 +195,8 @@ fn restricted(conn: &RoomConn, local: &[i64], remote: &[String]) -> bool {
 
 #[derive(Default)]
 struct LiveRoom {
+    /// Held only while the current talk turn may still be relayed.
+    permit: Option<crate::db::Permit>,
     next_sub: u32,
     /// Connection number in the room to connection.
     subs: BTreeMap<u32, RoomConnId>,
@@ -1509,10 +1511,11 @@ impl Rooms {
     /// refused, and the talk's sound is held to what its own quality
     /// sends.
     #[allow(clippy::too_many_arguments)]
-    pub fn talk_start(
+    pub(crate) fn talk_start(
         &mut self,
         conn: RoomConnId,
         room: &str,
+        permit: &crate::db::Permit,
         note: Vec<u8>,
         takeover: Option<Level>,
         epoch: Option<u64>,
@@ -1618,6 +1621,7 @@ impl Rooms {
         self.next_stream = self.next_stream.wrapping_add(1) & !ECHO_STREAM;
         let stream = self.next_stream;
         live.talker = Some((conn, stream, note.clone()));
+        live.permit = Some(permit.clone());
         live.recording = match epoch {
             Some(epoch) if live.retention.keeps_voice() => {
                 Some(Recording::new(room, user_id, owner, note.clone(), epoch))
@@ -1664,6 +1668,7 @@ impl Rooms {
             && live.talker.as_ref().is_some_and(|(c, _, _)| *c == conn)
         {
             live.talker = None;
+            live.permit = None;
             // Kept unless it was a stray key press; how long it lasted
             // is measured now.
             if let Some(recording) = live.recording.take().filter(Recording::worth_keeping)
@@ -1686,6 +1691,29 @@ impl Rooms {
     /// A packet of a talk's sound, read off its connection at `read`:
     /// handed on to everyone else in the room.
     pub fn audio(&mut self, conn: RoomConnId, bytes: &[u8], read: Instant) {
+        let Some(permit) = self
+            .conns
+            .get(&conn)
+            .and_then(|c| c.talk.as_ref())
+            .and_then(|(room, _, _)| self.rooms.get(room))
+            .and_then(|live| live.permit.clone())
+        else {
+            return;
+        };
+        if permit
+            .send(|| self.relay_audio(conn, bytes, read))
+            .is_none()
+        {
+            if let Some((room, _, _)) = self.conns.get(&conn).and_then(|c| c.talk.as_ref())
+                && let Some(live) = self.rooms.get_mut(room)
+            {
+                live.recording = None
+            }
+            self.talk_end(conn, Some(PAUSED));
+        }
+    }
+
+    fn relay_audio(&mut self, conn: RoomConnId, bytes: &[u8], read: Instant) {
         let Ok(up) = AudioUp::decode(bytes) else {
             return;
         };
@@ -1827,6 +1855,7 @@ impl Rooms {
     }
 
     pub fn expire_talks(&mut self, max_talk: Duration) {
+        self.stop_paused();
         let rooms = &self.rooms;
         let expired: Vec<RoomConnId> = self
             .conns
@@ -1847,6 +1876,24 @@ impl Rooms {
             if let Some(c) = self.conns.get_mut(&conn) {
                 c.cut_at = Some(Instant::now());
             }
+        }
+    }
+
+    fn stop_paused(&mut self) {
+        let stopped: Vec<_> = self
+            .rooms
+            .values_mut()
+            .filter_map(|live| {
+                let conn = live.talker.as_ref()?.0;
+                if live.permit.as_ref()?.send(|| ()).is_some() {
+                    return None;
+                }
+                live.recording = None;
+                Some(conn)
+            })
+            .collect();
+        for conn in stopped {
+            self.talk_end(conn, Some(PAUSED));
         }
     }
 }
@@ -2255,6 +2302,8 @@ impl Who {
     }
 }
 
+const PAUSED: &str = "Sending is paused until the room's devices finish updating its keys.";
+
 // `return Ok(send(..))` reads best here: reply, then stop.
 #[allow(clippy::unit_arg)]
 async fn handle_inner(
@@ -2273,6 +2322,21 @@ async fn handle_inner(
     let db = &state.db;
     let send = |event: RoomEvent| state.rooms.lock().send(conn, &event);
     let open = |room: &str| state.rooms.lock().is_open(conn, room);
+    let session = || {
+        state
+            .rooms
+            .lock()
+            .conns
+            .get(&conn)
+            .and_then(|c| c.binding.session())
+    };
+    let paused = |room: &str, request: &str| {
+        send(RoomEvent::Error {
+            room: Some(room.into()),
+            request: Some(request.into()),
+            message: PAUSED.into(),
+        })
+    };
     // A room a channel moved away from only says where it went, to
     // those who have it open: anyone else gets what a request for a
     // room that is not open gets, and does not learn from it that the
@@ -3119,6 +3183,12 @@ async fn handle_inner(
                 // This account sent one for this epoch already.
                 return Ok(());
             }
+            let Some(permit) = db
+                .send_permit(&room, user_id, session().as_deref(), Some(epoch))
+                .await?
+            else {
+                return Ok(paused(&room, "set_welcome"));
+            };
             if !db.add_welcome(&room, epoch, &data, by_admin).await? {
                 // As many as are kept, or the same again: usual, and
                 // nothing to say.
@@ -3127,14 +3197,17 @@ async fn handle_inner(
             if !by_admin {
                 state.rooms.lock().added_welcome(&room, epoch, user_id);
             }
-            state.rooms.lock().broadcast_all(
-                &room,
-                &RoomEvent::Welcome {
-                    room: room.clone(),
-                    epoch,
-                    data,
-                },
-            );
+            let rooms = state.rooms.lock();
+            let _ = permit.send(|| {
+                rooms.broadcast_all(
+                    &room,
+                    &RoomEvent::Welcome {
+                        room: room.clone(),
+                        epoch,
+                        data,
+                    },
+                )
+            });
         }
         RoomRequest::Deliver { to, data } => {
             // Every inbox note is padded to one size, so that its size
@@ -4285,7 +4358,17 @@ async fn handle_inner(
                 });
                 return Ok(());
             }
-            state.rooms.lock().post(conn, &room, to, data);
+            let Some(permit) = db
+                .send_permit(&room, user_id, session().as_deref(), None)
+                .await?
+            else {
+                return Ok(paused(&room, "post"));
+            };
+            let rooms = state.rooms.lock();
+            if permit.send(|| rooms.post(conn, &room, to, data)).is_none() {
+                drop(rooms);
+                paused(&room, "post");
+            }
         }
         RoomRequest::TalkStart {
             room,
@@ -4323,10 +4406,25 @@ async fn handle_inner(
                 let settings = state.settings.read();
                 (settings.voice_quality, settings.voice_packet_ms)
             };
-            let listening = state
-                .rooms
-                .lock()
-                .talk_start(conn, &room, note, takeover, epoch, owner, quality, limits);
+            let Some(permit) = db
+                .send_permit(&room, user_id, session().as_deref(), epoch)
+                .await?
+            else {
+                return Ok(paused(&room, "talk_start"));
+            };
+            let listening = {
+                let mut rooms = state.rooms.lock();
+                rooms.stop_paused();
+                let Some(accepted) = permit.send(|| {
+                    rooms.talk_start(
+                        conn, &room, &permit, note, takeover, epoch, owner, quality, limits,
+                    )
+                }) else {
+                    drop(rooms);
+                    return Ok(paused(&room, "talk_start"));
+                };
+                accepted
+            };
             if let Some(listening) = listening {
                 db.note_said(&room, history::now()).await?;
                 // The servers that follow the room wake their own
@@ -4759,17 +4857,30 @@ async fn handle_inner(
                 return Ok(());
             }
             let at = history::now();
-            db.put_seen(&room, user_id, at, item.epoch, &item.data)
-                .await?;
-            state.rooms.lock().broadcast_except(
-                &room,
-                conn,
-                &RoomEvent::Seen {
-                    room: room.clone(),
-                    at,
-                    item,
-                },
-            );
+            let Some(permit) = db
+                .send_permit(&room, user_id, session().as_deref(), Some(item.epoch))
+                .await?
+            else {
+                return Ok(paused(&room, "seen"));
+            };
+            if !db
+                .put_seen(&room, user_id, at, item.epoch, &item.data)
+                .await?
+            {
+                return Ok(paused(&room, "seen"));
+            }
+            let rooms = state.rooms.lock();
+            let _ = permit.send(|| {
+                rooms.broadcast_except(
+                    &room,
+                    conn,
+                    &RoomEvent::Seen {
+                        room: room.clone(),
+                        at,
+                        item,
+                    },
+                )
+            });
         }
         RoomRequest::SeenGet { room } => {
             if !open(&room) || !state.throttle.history(user_id) {
@@ -4826,22 +4937,36 @@ async fn handle_inner(
                     message: "You just sent a nudge. Wait a few seconds.".into(),
                 }));
             }
+            let Some(permit) = db
+                .send_permit(&room, user_id, session().as_deref(), None)
+                .await?
+            else {
+                return Ok(paused(&room, "nudge"));
+            };
             let rooms = state.rooms.lock();
             let Some(from) = rooms.sub(conn, &room) else {
                 return Ok(());
             };
-            rooms.broadcast_except(
-                &room,
-                conn,
-                &RoomEvent::Nudged {
-                    room: room.clone(),
-                    from,
-                    data,
-                },
-            );
+            let _ = permit.send(|| {
+                rooms.broadcast_except(
+                    &room,
+                    conn,
+                    &RoomEvent::Nudged {
+                        room: room.clone(),
+                        from,
+                        data,
+                    },
+                )
+            });
         }
         // The hand-off of history to a joiner comes with its due.
         RoomRequest::HistoryKey { room, key } => {
+            let Some(_permit) = db
+                .send_permit(&room, user_id, session().as_deref(), None)
+                .await?
+            else {
+                return Ok(paused(&room, "history_key"));
+            };
             let answer = crate::handoffs::key_came(state, conn, who.user_id, &room, key).await?;
             if let Err(message) = answer {
                 send(RoomEvent::Error {
@@ -4859,6 +4984,12 @@ async fn handle_inner(
             parts,
             data,
         } => {
+            let Some(_permit) = db
+                .send_permit(&room, user_id, session().as_deref(), None)
+                .await?
+            else {
+                return Ok(paused(&room, "history_bundle"));
+            };
             let answer =
                 crate::handoffs::bundle(state, conn, &room, due, part, parts, &data).await?;
             if let Err(message) = answer {
@@ -4917,6 +5048,12 @@ async fn handle_inner(
             if epoch.is_some_and(|epoch| item.epoch < epoch) {
                 return Ok(refuse(room, hermod_proto::MESSAGE_EPOCH_LEFT));
             }
+            let Some(permit) = db
+                .send_permit(&room, user_id, session().as_deref(), Some(item.epoch))
+                .await?
+            else {
+                return Ok(refuse(room, PAUSED));
+            };
             let at = history::now();
             let retention = state
                 .rooms
@@ -4946,28 +5083,36 @@ async fn handle_inner(
             db.note_said(&room, at).await?;
             let kept = (seq != 0).then(|| hermod_proto::keys::item_hash(&item.data));
             let rooms = state.rooms.lock();
-            // A follower keeps the history item, and passes the message
-            // on to its devices.
-            rooms.keep_for_followers(
-                &room,
-                at,
-                DeliveryItem::Message {
-                    seq,
-                    data: data.clone(),
-                    item,
-                },
-            );
-            // The sender too: it learns the number its message got.
-            rooms.broadcast_all(
-                &room,
-                &RoomEvent::Message {
-                    room: room.clone(),
-                    seq,
-                    at,
-                    data,
-                    kept,
-                },
-            );
+            if permit
+                .send(|| {
+                    // A follower keeps the history item, and passes the message
+                    // on to its devices.
+                    rooms.keep_for_followers(
+                        &room,
+                        at,
+                        DeliveryItem::Message {
+                            seq,
+                            data: data.clone(),
+                            item,
+                        },
+                    );
+                    // The sender too: it learns the number its message got.
+                    rooms.broadcast_all(
+                        &room,
+                        &RoomEvent::Message {
+                            room: room.clone(),
+                            seq,
+                            at,
+                            data,
+                            kept,
+                        },
+                    );
+                })
+                .is_none()
+            {
+                drop(rooms);
+                refuse(room, PAUSED);
+            }
         }
         RoomRequest::History { room, after, limit } => {
             let Some(window) = person_window(state, conn, user_id, &room, false).await? else {

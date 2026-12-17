@@ -20,6 +20,7 @@ use hermod_proto::{
 use sqlx::{Row, SqliteConnection};
 mod lists;
 mod live;
+pub(super) mod permits;
 pub(super) use lists::changed as directory_changed;
 mod removals;
 mod repair;
@@ -539,6 +540,7 @@ impl Db {
                 }
             }
         }
+        self.permits.pause(room);
         finish(tx, session, m, next, Outcome::Accepted, Some(a.attempt)).await
     }
 }

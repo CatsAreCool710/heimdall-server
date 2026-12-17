@@ -659,7 +659,7 @@ mod tests {
         }
         .run(&pool)
         .await?;
-        Ok(Db { pool })
+        Ok(Db::from_pool(pool))
     }
 
     #[tokio::test]
