@@ -188,7 +188,8 @@ pub(crate) async fn control(
                 .owner_view(user, &session, candidate.as_deref(), offer)
                 .await
         }
-        Request::Replay { .. }
+        Request::RestartState { .. }
+        | Request::Replay { .. }
         | Request::Snapshot { .. }
         | Request::Admissions { .. }
         | Request::AdmissionProof { .. }
@@ -206,6 +207,11 @@ pub(crate) async fn control(
             let _writing = state.room_locks.lock(room).await;
             if !state.rooms.lock().is_open(conn, room) {
                 return Ok(None);
+            }
+            if matches!(&ask, Request::RestartState { .. })
+                || matches!(&ask, Request::Fetch{manifest,..} if manifest.scope.operation==hermod_proto::binding::Operation::StartOver)
+            {
+                return state.restart_state(user, &session, &ask).await;
             }
             state.db.group_snapshot(user, &session, &ask).await
         }

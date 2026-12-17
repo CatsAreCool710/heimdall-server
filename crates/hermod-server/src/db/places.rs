@@ -295,6 +295,111 @@ pub(super) async fn admitted(
         && proof.valid(&admission, who))
 }
 
+/// Reconstruct the continuing place independently of any current tree.
+/// A capacity row cannot prove that a private invitation was accepted.
+pub(super) async fn continuing(
+    conn: &mut SqliteConnection,
+    room: &str,
+    head: &hermod_proto::control::Authority,
+    who: &Account,
+) -> anyhow::Result<Option<hermod_proto::restart::Place>> {
+    use hermod_proto::{
+        control::Assignment,
+        restart::{Basis, Place},
+    };
+    let Some(id) = sqlx::query_scalar::<_, i64>(
+        "SELECT c.id FROM channels c JOIN authority_heads h ON h.channel=c.id
+         WHERE c.room_id=? AND h.creation=? AND h.status='verified' AND c.suspended_at=0
+         AND NOT EXISTS(SELECT 1 FROM channel_holds x WHERE x.channel=c.id)",
+    )
+    .bind(room)
+    .bind(head.channel.creation.0.as_slice())
+    .fetch_optional(&mut *conn)
+    .await?
+    else {
+        return Ok(None);
+    };
+    if !admitted(conn, id, who, true).await? {
+        return Ok(None);
+    }
+    let place = |basis, listener, guest_until| {
+        Some(Place {
+            account: who.clone(),
+            authority: head.clone(),
+            basis,
+            listener,
+            guest_until,
+        })
+    };
+    if let Some(row) = sqlx::query(
+        "SELECT holding FROM channel_owners WHERE channel=? AND active
+        AND address=? AND incarnation=? AND identity=?",
+    )
+    .bind(id)
+    .bind(&who.address)
+    .bind(who.incarnation.0.as_slice())
+    .bind(who.identity.as_slice())
+    .fetch_optional(&mut *conn)
+    .await?
+    {
+        let assignment = Assignment {
+            owner: who.clone(),
+            holding: Id(row.try_get::<&[u8], _>("holding")?.try_into()?),
+        };
+        return Ok(place(
+            Basis::Owner {
+                assignment,
+                acceptance: head.transition.unwrap_or(head.roster),
+            },
+            false,
+            None,
+        ));
+    }
+    let Some(row) = sqlx::query(
+        "SELECT place,evidence,guest_until FROM account_places
+        WHERE channel=? AND lifetime=? AND identity=? AND address=?",
+    )
+    .bind(id)
+    .bind(who.incarnation.0.as_slice())
+    .bind(who.identity.as_slice())
+    .bind(&who.address)
+    .fetch_optional(&mut *conn)
+    .await?
+    else {
+        return Ok(None);
+    };
+    if head.private {
+        let prior: Admission = serde_json::from_slice(row.try_get("place")?)?;
+        let proof: Evidence = serde_json::from_slice(row.try_get("evidence")?)?;
+        let Some(basis) = Basis::invitation(
+            &prior.room,
+            who,
+            &prior.issuer,
+            &proof.ticket,
+            &proof.accept,
+        ) else {
+            return Ok(None);
+        };
+        Ok(place(basis, prior.listener, row.try_get("guest_until")?))
+    } else {
+        let leaf: Leaf = serde_json::from_slice(row.try_get("place")?)?;
+        let proof: PublicProof = serde_json::from_slice(row.try_get("evidence")?)?;
+        let acceptance = hermod_proto::record::Digest::of(
+            "certified public place",
+            &[&serde_json::to_vec(&proof.membership)?],
+        );
+        Ok(place(
+            Basis::Admission {
+                place: leaf,
+                head: proof.head.digest(),
+                acceptance,
+            },
+            false,
+            None,
+        ))
+    }
+}
+
 pub(super) async fn revoke(
     conn: &mut SqliteConnection,
     user: i64,

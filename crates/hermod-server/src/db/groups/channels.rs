@@ -8,14 +8,17 @@ use hermod_proto::{
     proposed::{Cause, Evidence, Superseding, matches_authorities},
 };
 
-struct Rules {
-    head: Authority,
-    state: ChannelState,
+pub(super) struct Rules {
+    pub(super) head: Authority,
+    pub(super) state: ChannelState,
     roster: SignedRoster,
 }
 
 impl Rules {
-    async fn load(conn: &mut SqliteConnection, live: &Live) -> anyhow::Result<Option<Self>> {
+    pub(super) async fn load(
+        conn: &mut SqliteConnection,
+        live: &Live,
+    ) -> anyhow::Result<Option<Self>> {
         let room = &live.at.group.room;
         let Some(row) = sqlx::query(
             "SELECT c.state,c.name IS NULL AS private,h.host,h.creation,h.origin,

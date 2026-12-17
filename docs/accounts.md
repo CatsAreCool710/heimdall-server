@@ -1065,6 +1065,13 @@ second copy sealed with the room key for members to check. A device
 returning to an occupied place must retain the same membership signer.
 Waiting removals hold new joins and renewals.
 
+When every occupied device is due for removal, an eligible replacement
+can request a frozen view. The server verifies every signed Remove and
+its backing against the stored tree, including deferred batches. It
+checks the requester's device and continuing place on each page.
+The view contains only the sealed copy of the current joining key.
+Any change of snapshot invalidates the preparation.
+
 Locking joins stops new accounts, including attempts to join directly
 with an encrypted group change. An existing member can keep using the
 room. To join from another phone, the account must prove a current

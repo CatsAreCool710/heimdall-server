@@ -31,6 +31,7 @@ pub(super) use lists::changed as directory_changed;
 mod removals;
 mod repair;
 mod replay;
+mod restart;
 mod snapshot;
 pub(super) mod terminal;
 

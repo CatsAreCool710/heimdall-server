@@ -1,4 +1,5 @@
 use super::*;
+mod restart;
 use hermod_proto::{
     Reach,
     due::ActionKind,
@@ -194,6 +195,14 @@ async fn start_public() -> anyhow::Result<Started> {
 }
 
 async fn public_room(second: &str, rules_at_creation: bool) -> anyhow::Result<Started> {
+    channel_room(second, rules_at_creation, false).await
+}
+
+async fn channel_room(
+    second: &str,
+    rules_at_creation: bool,
+    private: bool,
+) -> anyhow::Result<Started> {
     let db = Db::open_in_memory().await?;
     let server = AppState::open(
         Arc::new(Config {
@@ -205,7 +214,11 @@ async fn public_room(second: &str, rules_at_creation: bool) -> anyhow::Result<St
     )
     .await?;
     let key = server.key_log.current_proposer().await?;
-    let room = RoomKey::for_channel("den", HOST, Reach::Federated);
+    let room = if private {
+        RoomKey::random()
+    } else {
+        RoomKey::for_channel("den", HOST, Reach::Federated)
+    };
     let group = Device::open(None).await?.fresh_group(&room, 1)?;
     let mut kim = Member::new(&db, &group, "kim").await?;
     let bo = Member::new(&db, &group, second).await?;
@@ -217,6 +230,7 @@ async fn public_room(second: &str, rules_at_creation: bool) -> anyhow::Result<St
     let roster = NextRoster::first(&room.id()).roster(vec![owner.clone()]);
     let mut staff = ChannelState::start(&room.id(), kim.secret.sign_roster(&roster)).unwrap();
     let rules = |version, roster, banned| Policy {
+        private,
         room: room.id(),
         roster,
         version,
@@ -224,14 +238,32 @@ async fn public_room(second: &str, rules_at_creation: bool) -> anyhow::Result<St
         ..Default::default()
     };
     if rules_at_creation {
-        staff.policy = Some(kim.secret.sign_policy(&rules(1, 1, vec![])));
+        let bans = if private {
+            vec!["sam@example.net".into()]
+        } else {
+            vec![]
+        };
+        staff.policy = Some(kim.secret.sign_policy(&rules(1, 1, bans)));
     }
-    assert!(
-        db.create_channel("den", HOST, Some(&staff), None, Reach::Federated)
-            .await?
-            .unwrap()
-            .is_some()
-    );
+    if private {
+        let maker = crate::db::Maker {
+            user_id: kim.user,
+            private_per_account: 0,
+            staff: false,
+        };
+        assert_eq!(
+            db.create_private_channel(HOST, &room.auth_key(), &staff, maker, Reach::Federated)
+                .await?,
+            Ok(true)
+        );
+    } else {
+        assert!(
+            db.create_channel("den", HOST, Some(&staff), None, Reach::Federated)
+                .await?
+                .unwrap()
+                .is_some()
+        );
+    }
     let Some(Event::Preparation {
         channel: Some(channel),
         control_revision,
