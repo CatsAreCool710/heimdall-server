@@ -15,6 +15,7 @@ struct Watch {
     hub: String,
     home: String,
     account: hermod_proto::binding::Account,
+    epoch: u64,
     announced: Option<Id>,
 }
 
@@ -111,10 +112,10 @@ impl Binding {
     pub(super) fn confirmed(&self, room: &str) -> bool {
         self.0.get(room).is_some_and(|s| s.watch.is_some())
     }
-    pub(super) fn announced(&mut self, room: &str, snapshot: Id) {
-        if let Some(watch) = self.0.get_mut(room).and_then(|s| s.watch.as_mut()) {
-            watch.announced = Some(snapshot);
-        }
+    pub(super) fn announced(&mut self, room: &str, snapshot: Id, epoch: u64) -> Option<u64> {
+        let watch = self.0.get_mut(room)?.watch.as_mut()?;
+        watch.announced = Some(snapshot);
+        Some(std::mem::replace(&mut watch.epoch, epoch))
     }
     pub(super) fn wake(&mut self, room: &str, snapshot: Id, now: i64) -> Option<Event> {
         let slot = self.0.get_mut(room)?;
@@ -460,7 +461,7 @@ pub(crate) async fn control(
             };
             let answer = state.group_state(user, &session).await?;
             if matches!(answer, Some(Event::State { .. } | Event::Evidence { .. }))
-                && state.db.acknowledge_place(user, &session).await?
+                && let Some(epoch) = state.db.acknowledge_place(user, &session).await?
             {
                 let mut rooms = state.rooms.lock();
                 if let Some(s) = rooms
@@ -475,6 +476,7 @@ pub(crate) async fn control(
                         hub: ch.hub.clone(),
                         home: ch.home.clone(),
                         account: ch.account.clone(),
+                        epoch,
                         announced: None,
                     });
                 }

@@ -1,6 +1,8 @@
 //! Starts a real server on a free port, with an in-memory database, and
 //! drives it with WebSocket clients, logged in as the apps are.
 
+#[path = "relay/group.rs"]
+mod group;
 #[path = "common/owner.rs"]
 mod owner;
 
@@ -11,8 +13,8 @@ use futures_util::{SinkExt, StreamExt};
 use hermod_e2ee::{AccountSecret, Link, RoomKey};
 use hermod_proto::due::{ActionKind, Due, SignedChannelAction};
 use hermod_proto::{
-    AdminRequest, AudioDown, AudioUp, ClientMessage, PROTOCOL_VERSION, PushEvent, RoomCommit,
-    RoomEvent, RoomRequest, ServerMessage, ServerRole, SettingsChange, SignupMode,
+    AdminRequest, AudioDown, AudioUp, ClientMessage, PROTOCOL_VERSION, PushEvent, RoomEvent,
+    RoomRequest, ServerMessage, ServerRole, SettingsChange, SignupMode,
 };
 use hermod_server::db::{Db, NewAccount, TokenKind};
 use hermod_server::{Config, serve_with};
@@ -2799,123 +2801,6 @@ async fn rooms_open_only_with_their_key() {
         RoomEvent::Left {
             room: key.id(),
             sub: sam_sub
-        }
-    );
-}
-
-#[tokio::test]
-async fn room_groups_are_kept_in_order() {
-    let server = start().await;
-    let mut kim = connect(&server.url, "Kim").await;
-    let mut sam = connect(&server.url, "Sam").await;
-    let key = RoomKey::random();
-    kim.open(&key).await;
-    sam.open(&key).await;
-    recv_room(&mut kim.ws).await; // Sam joined
-
-    send_room(
-        &mut kim.ws,
-        RoomRequest::Fetch {
-            room: key.id(),
-            from_epoch: None,
-        },
-    )
-    .await;
-    assert_eq!(
-        recv_room(&mut kim.ws).await,
-        RoomEvent::State {
-            room: key.id(),
-            epoch: None,
-            commits: vec![],
-            group_info: None
-        }
-    );
-    let create = |info: &[u8]| RoomRequest::Create {
-        room: key.id(),
-        group_info: info.to_vec(),
-        closable: true,
-    };
-    send_room(&mut kim.ws, create(b"info 0")).await;
-    assert_eq!(
-        recv_room(&mut kim.ws).await,
-        RoomEvent::Accepted {
-            room: key.id(),
-            epoch: 0
-        }
-    );
-    send_room(&mut sam.ws, create(b"mine")).await;
-    assert!(
-        matches!(recv_room(&mut sam.ws).await, RoomEvent::Rejected { .. }),
-        "started once"
-    );
-
-    // The first commit for an epoch wins; the other side hears it.
-    let commit = |epoch: u64, data: &[u8]| RoomRequest::Commit {
-        room: key.id(),
-        epoch,
-        commit: data.to_vec(),
-        group_info: [b"info after ".as_slice(), data].concat(),
-    };
-    send_room(&mut sam.ws, commit(0, b"sam joins")).await;
-    assert_eq!(
-        recv_room(&mut sam.ws).await,
-        RoomEvent::Accepted {
-            room: key.id(),
-            epoch: 1
-        }
-    );
-    assert_eq!(
-        recv_room(&mut kim.ws).await,
-        RoomEvent::Committed {
-            room: key.id(),
-            epoch: 0,
-            commit: b"sam joins".to_vec(),
-            accept: None,
-        }
-    );
-    send_room(&mut kim.ws, commit(0, b"late")).await;
-    assert!(matches!(
-        recv_room(&mut kim.ws).await,
-        RoomEvent::Rejected { .. }
-    ));
-
-    // A device that was away catches up from its epoch, or joins afresh.
-    send_room(
-        &mut kim.ws,
-        RoomRequest::Fetch {
-            room: key.id(),
-            from_epoch: Some(0),
-        },
-    )
-    .await;
-    assert_eq!(
-        recv_room(&mut kim.ws).await,
-        RoomEvent::State {
-            room: key.id(),
-            epoch: Some(1),
-            commits: vec![RoomCommit {
-                epoch: 0,
-                commit: b"sam joins".to_vec(),
-                accept: None,
-            }],
-            group_info: None
-        }
-    );
-    send_room(
-        &mut kim.ws,
-        RoomRequest::Fetch {
-            room: key.id(),
-            from_epoch: None,
-        },
-    )
-    .await;
-    assert_eq!(
-        recv_room(&mut kim.ws).await,
-        RoomEvent::State {
-            room: key.id(),
-            epoch: Some(1),
-            commits: vec![],
-            group_info: Some(b"info after sam joins".to_vec())
         }
     );
 }

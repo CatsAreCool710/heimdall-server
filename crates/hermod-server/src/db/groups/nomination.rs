@@ -21,23 +21,27 @@ impl Db {
 
     /// Confirm that a bound device returned for state in its accepted
     /// place. A tentative join never has a matching occupied leaf.
-    pub(crate) async fn acknowledge_place(&self, user: i64, s: &Session) -> anyhow::Result<bool> {
+    pub(crate) async fn acknowledge_place(
+        &self,
+        user: i64,
+        s: &Session,
+    ) -> anyhow::Result<Option<u64>> {
         let room = &s.binding().challenge.room;
         let mut tx = self.begin_write().await?;
         if directory(&mut tx, user, s).await?.is_none() {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(group) = live::Live::load(&mut tx, room).await? else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(member) = group.member(s) else {
-            return Ok(false);
+            return Ok(None);
         };
         let mut scope = group.head.attempt.clone();
         scope.control_revision = group.at.control_revision;
         scope.operation = Operation::Renew;
         if !access(&mut tx, s, &group.head.channel, &scope).await? {
-            return Ok(false);
+            return Ok(None);
         }
         let confirmed = sqlx::query(
             "UPDATE group_admissions SET confirmed=1 WHERE room=? AND leaf=? AND confirmed=0",
@@ -64,7 +68,7 @@ impl Db {
             .await?;
         }
         tx.commit().await?;
-        Ok(true)
+        Ok(Some(group.at.epoch))
     }
 
     /// Read the last accepted commit and the matching announcement for

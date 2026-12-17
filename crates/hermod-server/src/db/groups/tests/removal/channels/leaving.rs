@@ -28,7 +28,10 @@ async fn last_member_confirmation_expires_on_a_membership_change_even_when_count
             .await?
             .is_none()
     );
-    assert!(db.acknowledge_place(kim.user, &kim.session).await?);
+    assert_eq!(
+        db.acknowledge_place(kim.user, &kim.session).await?,
+        Some(at.epoch)
+    );
     let first = info(db, &kim, &at).await?.observed;
     assert_eq!(first.agreement, Agreement::Current);
     assert_eq!((first.accounts, first.leaves), (1, 1));
@@ -102,11 +105,17 @@ async fn a_pending_join_prevents_a_last_member_decision_and_only_an_owner_gets_n
         .await?
         .unwrap();
     let at = &current.at;
-    assert!(db.acknowledge_place(kim.user, &kim.session).await?);
+    assert_eq!(
+        db.acknowledge_place(kim.user, &kim.session).await?,
+        Some(at.epoch)
+    );
     let pending = info(db, &kim, at).await?;
     assert_eq!(pending.observed.agreement, Agreement::Pending);
     assert!(pending.candidates.is_empty());
-    assert!(db.acknowledge_place(bo.user, &bo.session).await?);
+    assert_eq!(
+        db.acknowledge_place(bo.user, &bo.session).await?,
+        Some(at.epoch)
+    );
     let ready = info(db, &kim, at).await?;
     assert_eq!(ready.observed.agreement, Agreement::Current);
     assert_eq!((ready.observed.accounts, ready.observed.leaves), (2, 2));

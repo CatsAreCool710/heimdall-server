@@ -9,7 +9,7 @@ use hermod_proto::{
     wire::Request,
 };
 
-async fn connect(
+pub(super) async fn connect(
     server: &AppState,
     member: &Member,
     room: &RoomKey,
@@ -59,7 +59,7 @@ fn nominations(rx: &mut OutRx) -> Vec<Nominated> {
     out
 }
 
-fn events(rx: &mut OutRx) -> Vec<RoomEvent> {
+pub(super) fn events(rx: &mut OutRx) -> Vec<RoomEvent> {
     let mut out = Vec::new();
     while let Some(Outbound::Text(json)) = rx.try_next() {
         if let Ok(ServerMessage::Room { event }) = ServerMessage::from_json(&json) {

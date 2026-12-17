@@ -217,6 +217,47 @@ async fn renewal(server: &AppState, kim: &mut Member, room: &RoomKey) -> anyhow:
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_first_change_after_confirmation_arrives_before_the_first_sweep() -> anyhow::Result<()>
+{
+    use crate::rooms::{binding::control, nomination::publish};
+    use hermod_proto::RoomEvent;
+    let Started {
+        server,
+        room,
+        mut kim,
+        key,
+        ..
+    } = start_public().await?;
+    let (conn, proof, mut inbox) = super::nominations::connect(&server, &kim, &room).await?;
+    let session = proof.binding.challenge.session;
+    assert!(matches!(
+        control(
+            &server,
+            conn,
+            kim.user,
+            Some(session),
+            Request::State { room: room.id() }
+        )
+        .await?,
+        Some(Event::State { .. })
+    ));
+    let draft = renewal(&server, &mut kim, &room).await?;
+    let at = kim.commit(&server.db, &room, &key, &draft).await?;
+    let _guard = server.room_locks.lock(&room.id()).await;
+    for _ in 0..2 {
+        publish(&server, &room.id(), crate::history::now(), false).await?;
+    }
+    let received = super::nominations::events(&mut inbox);
+    let changes = received.iter().filter(|e| matches!(e, RoomEvent::Group{answer}
+        if matches!(answer.as_ref(), Event::Commit{record,head} if record.sequence == at.epoch && head == draft.head()))).count();
+    assert_eq!(
+        changes, 1,
+        "expected the accepted commit exactly once, received {received:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_full_commit_budget_still_returns_the_saved_result() -> anyhow::Result<()> {
     use crate::throttle::COMMITS_PER_MINUTE;
     use hermod_proto::proposed::Reason;

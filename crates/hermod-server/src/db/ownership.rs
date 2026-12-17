@@ -1133,7 +1133,7 @@ pub(super) mod tests {
             .await?;
         let mut later = who.clone();
         later.incarnation = Id::fresh();
-        assert!(db.acknowledge_place(sam, &session).await?);
+        assert!(db.acknowledge_place(sam, &session).await?.is_some());
         let mut conn = db.pool.acquire().await?;
         assert!(places::eligible(&mut conn, id, who).await?);
         assert!(!places::eligible(&mut conn, id, &later).await?);
@@ -1146,7 +1146,7 @@ pub(super) mod tests {
         assert!(!proof.valid(&channel, false, who)?);
         assert!(places::revoke(&mut conn, sam, Some(room)).await?);
         drop(conn);
-        assert!(db.acknowledge_place(sam, &session).await?);
+        assert!(db.acknowledge_place(sam, &session).await?.is_some());
         assert!(!places::eligible(&mut *db.pool.acquire().await?, id, who).await?);
         Ok(())
     }
@@ -1175,7 +1175,12 @@ pub(super) mod tests {
         // Neither a capacity row nor an unconfirmed leaf confers a place.
         let early = pair.sign(promote(), true).await?;
         assert!(!pair.run(&Action::Owner { request: early }, true).await?);
-        assert!(pair.db.acknowledge_place(pair.sam, &session).await?);
+        assert!(
+            pair.db
+                .acknowledge_place(pair.sam, &session)
+                .await?
+                .is_some()
+        );
         assert!(pair.db.join_of(&pair.room, pair.sam).await?.is_none());
         let offer = pair.sign(promote(), true).await?;
         assert!(

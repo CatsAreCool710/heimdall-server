@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Deliver the first commit after device confirmation even when it arrives before the next background check.
+
 - Count signed group changes against the account's existing limit. A saved result remains available after a lost reply.
 
 - Ask idle devices to prove their place again on room changes. Stop relaying an unrenewed voice turn when its device proof expires.

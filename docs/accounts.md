@@ -6,7 +6,7 @@ or anyone else, see someone's contacts or channels, join their
 conversations or listen in: the server does not have that to show. See
 [Privacy for operators](privacy-for-operators.md).
 
-## Leaving a channel
+## Staying connected
 
 Each open channel has its own device proof. Leaving it clears that
 proof without disturbing the device's other channels. On disconnect
@@ -18,11 +18,16 @@ the room changes. Only devices that already confirmed their
 place get this prompt. A new proof and state check are needed
 before a nomination. The configured open-room limit also bounds
 the number of separate challenges and proofs on a connection.
+The first state check records the device's epoch for live delivery.
+If another member changes the group immediately, the device can
+receive that commit and check the same signed record on replay.
 
 During a long turn the device renews its proof before the old
 one expires. The server rechecks its place and permission to
 speak. A missed deadline cuts off audio and discards the unfinished
 recording. The device needs a fresh press to speak again.
+
+## Leaving a channel
 
 Only an Owner's current group device can see eligible handover
 names. If the app asks to delete because this is the last account,

@@ -16,7 +16,7 @@ use std::{
 #[derive(Default)]
 pub(super) struct Delivery {
     snapshot: Option<Id>,
-    sent: HashMap<Id, (Id, u64)>,
+    sent: HashMap<Id, Id>,
     offered: Option<Nominated>,
     tried: HashMap<Id, Reason>,
 }
@@ -183,21 +183,24 @@ pub(crate) async fn publish(
             delivery.offered = None;
             delivery.tried.clear();
         }
-        let old = delivery.sent.insert(session, (p.snapshot, p.at.epoch));
+        let old = delivery.sent.insert(session, p.snapshot);
         let ask = p
             .nomination
             .filter(|_| delivery.offered.is_none() && !delivery.tried.contains_key(&session));
         if let Some(lease) = &ask {
             delivery.offered = Some(lease.clone());
         }
-        if old.is_some_and(|(_, at)| at < p.at.epoch)
-            && let Some(commit) = p.commit
-        {
-            event(&rooms, id, commit);
-        }
-        if old.is_none_or(|(stamp, _)| stamp != p.snapshot) {
-            if let Some(c) = rooms.conns.get_mut(&id) {
-                c.binding.announced(room, p.snapshot);
+        if old != Some(p.snapshot) {
+            // Confirmation may precede this connection's first sweep.
+            // Measure from the state it received, even on the first push.
+            let prior = rooms
+                .conns
+                .get_mut(&id)
+                .and_then(|c| c.binding.announced(room, p.snapshot, p.at.epoch));
+            if prior.is_some_and(|at| at < p.at.epoch)
+                && let Some(commit) = p.commit
+            {
+                event(&rooms, id, commit);
             }
             event(&rooms, id, p.announcement);
         }
@@ -302,7 +305,7 @@ mod tests {
         };
         let mut d = Delivery {
             snapshot: Some(snapshot),
-            sent: HashMap::from([(one, (snapshot, 3)), (two, (snapshot, 3))]),
+            sent: HashMap::from([(one, snapshot), (two, snapshot)]),
             offered: Some(lease(one)),
             ..Delivery::default()
         };
