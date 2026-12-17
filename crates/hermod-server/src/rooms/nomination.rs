@@ -54,6 +54,21 @@ impl Delivery {
 }
 
 impl Rooms {
+    fn wake_idle(&mut self, room: &str, snapshot: Id, now: i64) {
+        let Some(live) = self.rooms.get(room) else {
+            return;
+        };
+        for &id in live.subs.values() {
+            if let Some(ask) = self
+                .conns
+                .get_mut(&id)
+                .and_then(|c| c.binding.wake(room, snapshot, now))
+            {
+                event(self, id, ask);
+            }
+        }
+    }
+
     fn bound(&self, room: &str, now: i64) -> Vec<(RoomConnId, i64, Arc<Session>)> {
         let Some(live) = self.rooms.get(room) else {
             return vec![];
@@ -86,21 +101,28 @@ impl Rooms {
 }
 
 /// The durable snapshot id changes with a source decision or commit.
-/// Poll only rooms with bound connections. A silent room needs no work.
+/// A confirmed subscription can outlive a proof. Poll the public
+/// snapshot id for open subscriptions even when every proof expired.
 pub(crate) async fn pending(state: &AppState) {
-    let now = history::now();
     let names = {
         let rooms = state.rooms.lock();
         rooms
             .rooms
-            .keys()
-            .filter(|r| !rooms.bound(r, now).is_empty())
-            .cloned()
+            .iter()
+            .filter(|(room, live)| {
+                live.subs.values().any(|id| {
+                    rooms
+                        .conns
+                        .get(id)
+                        .is_some_and(|c| c.binding.confirmed(room))
+                })
+            })
+            .map(|(room, _)| room.clone())
             .collect::<Vec<_>>()
     };
     for room in names {
         let _guard = state.room_locks.lock(&room).await;
-        if publish(state, &room, now, false).await.is_err() {
+        if publish(state, &room, history::now(), false).await.is_err() {
             tracing::warn!("Could not deliver a group change.");
         }
     }
@@ -119,6 +141,7 @@ pub(crate) async fn publish(
     let peers = {
         let mut rooms = state.rooms.lock();
         rooms.stop_paused();
+        rooms.wake_idle(room, snapshot, now);
         let peers = rooms.bound(room, now);
         let active = peers
             .iter()
@@ -173,6 +196,9 @@ pub(crate) async fn publish(
             event(&rooms, id, commit);
         }
         if old.is_none_or(|(stamp, _)| stamp != p.snapshot) {
+            if let Some(c) = rooms.conns.get_mut(&id) {
+                c.binding.announced(room, p.snapshot);
+            }
             event(&rooms, id, p.announcement);
         }
         if let Some(nomination) = ask {

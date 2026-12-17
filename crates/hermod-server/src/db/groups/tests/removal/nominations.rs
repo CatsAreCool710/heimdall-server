@@ -59,6 +59,161 @@ fn nominations(rx: &mut OutRx) -> Vec<Nominated> {
     out
 }
 
+fn events(rx: &mut OutRx) -> Vec<RoomEvent> {
+    let mut out = Vec::new();
+    while let Some(Outbound::Text(json)) = rx.try_next() {
+        if let Ok(ServerMessage::Room { event }) = ServerMessage::from_json(&json) {
+            out.push(event);
+        }
+    }
+    out
+}
+
+pub(super) async fn renewal(server: &AppState, room: &RoomKey, kim: &Member) -> anyhow::Result<()> {
+    use crate::rooms::nomination::publish;
+    use hermod_proto::{
+        AdminRequest, ChannelAction, ServerRole,
+        moderation::{PacketLength, VoiceQuality},
+    };
+    let (conn, first, mut inbox) = connect(server, kim, room).await?;
+    let name = room.id();
+    let ask = |session, action| control(server, conn, kim.user, session, action);
+    let state = || Request::State { room: name.clone() };
+    let old = first.binding.challenge.session;
+    assert!(matches!(
+        ask(Some(old), state()).await?,
+        Some(Event::State { .. })
+    ));
+    pending(server).await;
+    events(&mut inbox);
+    let at = first.binding.challenge.expires;
+    publish(server, &name, at, false).await?;
+    assert!(events(&mut inbox).is_empty());
+    assert!(ask(Some(old), state()).await?.is_none());
+
+    let db = &server.db;
+    db.create_user("Pat", "a password").await?;
+    assert!(db.set_role("Pat", Some(ServerRole::Admin)).await?);
+    let pat = db.find_user("Pat").await?.unwrap();
+    let channel = db.server_channels(|_| 0).await?.pop().unwrap();
+    let lock = AdminRequest::PublicChannelAction {
+        reference: channel.reference,
+        revision: channel.revision,
+        operation: uuid::Uuid::now_v7().to_string(),
+        change: ChannelAction::LockJoins { locked: true },
+    };
+    assert!(db.control_channel(server, &pat, &lock).await?.is_ok());
+    for _ in 0..2 {
+        publish(server, &name, at, false).await?;
+    }
+    let wake = events(&mut inbox);
+    let [RoomEvent::Group { answer }] = wake.as_slice() else {
+        panic!("expected one private challenge")
+    };
+    let Event::Challenge { challenge } = answer.as_ref() else {
+        panic!("sent state before reauthentication")
+    };
+    assert_ne!(old, challenge.session);
+    let list = db.device_list(kim.user).await?.unwrap();
+    let bind = |ch| -> anyhow::Result<Request> {
+        Ok(Request::Bind {
+            proof: Box::new(kim.slot.proof(&kim.device, HOST, ch, &list)?),
+        })
+    };
+    let Some(Event::Bound { session, expires }) = ask(None, bind(challenge)?).await? else {
+        panic!()
+    };
+    assert!(ask(Some(old), state()).await?.is_none());
+    assert!(matches!(
+        ask(Some(session), state()).await?,
+        Some(Event::State { .. })
+    ));
+    let current = server
+        .rooms
+        .lock()
+        .bound_user(conn, &name)
+        .unwrap()
+        .1
+        .unwrap();
+    let permit = db
+        .send_permit(&name, kim.user, Some(&current), None)
+        .await?
+        .unwrap();
+    assert_eq!(permit.send_at(expires - 1, || 1), Some(1));
+    assert_eq!(permit.send_at(expires, || 1), None);
+    assert!(
+        server
+            .rooms
+            .lock()
+            .talk_start(
+                conn,
+                &name,
+                &permit,
+                vec![],
+                None,
+                None,
+                None,
+                VoiceQuality::Standard,
+                (VoiceQuality::High, PacketLength::default())
+            )
+            .is_some()
+    );
+    let initial = events(&mut inbox);
+    assert!(
+        initial
+            .iter()
+            .any(|e| matches!(e, RoomEvent::TalkGranted { .. }))
+    );
+
+    // A timely renewal preserves the original stream without a new grant.
+    let request = || Request::Challenge { room: name.clone() };
+    let Some(Event::Challenge { challenge }) = ask(None, request()).await? else {
+        panic!()
+    };
+    assert!(
+        server
+            .rooms
+            .lock()
+            .bound_user(conn, &name)
+            .unwrap()
+            .1
+            .is_some()
+    );
+    let Some(Event::Bound {
+        session: next,
+        expires,
+    }) = ask(None, bind(&challenge)?).await?
+    else {
+        panic!()
+    };
+    assert_ne!(next, session);
+    assert!(ask(Some(session), state()).await?.is_none());
+    assert!(matches!(
+        ask(Some(next), state()).await?,
+        Some(Event::State { .. })
+    ));
+    server.rooms.lock().stop_paused_at(expires - 1);
+    assert!(events(&mut inbox).is_empty());
+    let Some(Event::Challenge { challenge }) = ask(None, request()).await? else {
+        panic!()
+    };
+    server.rooms.lock().stop_paused_at(expires);
+    assert!(matches!(
+        events(&mut inbox).as_slice(),
+        [RoomEvent::TalkEnded {
+            reason: Some(_),
+            ..
+        }]
+    ));
+    assert!(matches!(
+        ask(None, bind(&challenge)?).await?,
+        Some(Event::Bound { .. })
+    ));
+    server.rooms.lock().stop_paused_at(expires + 1);
+    assert!(events(&mut inbox).is_empty());
+    Ok(())
+}
+
 pub(super) async fn exercise(
     server: &AppState,
     room: &RoomKey,

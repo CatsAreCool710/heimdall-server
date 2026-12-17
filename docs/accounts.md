@@ -12,6 +12,18 @@ Each open channel has its own device proof. Leaving it clears that
 proof without disturbing the device's other channels. On disconnect
 the device must authenticate again for every room.
 
+The one-minute room proof expires even while a device stays
+connected. The host asks an idle device for proof again when
+the room changes. Only devices that already confirmed their
+place get this prompt. A new proof and state check are needed
+before a nomination. The configured open-room limit also bounds
+the number of separate challenges and proofs on a connection.
+
+During a long turn the device renews its proof before the old
+one expires. The server rechecks its place and permission to
+speak. A missed deadline cuts off audio and discards the unfinished
+recording. The device needs a fresh press to speak again.
+
 Only an Owner's current group device can see eligible handover
 names. If the app asks to delete because this is the last account,
 the server checks the tree and membership records again before

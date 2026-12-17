@@ -1697,10 +1697,10 @@ impl Rooms {
             && live.talker.as_ref().is_some_and(|(c, _, _)| *c == conn)
         {
             live.talker = None;
-            live.permit = None;
-            // Kept unless it was a stray key press; how long it lasted
-            // is measured now.
+            // A release may arrive between expiry and the next timer tick.
+            let permit = live.permit.take();
             if let Some(recording) = live.recording.take().filter(Recording::worth_keeping)
+                && permit.is_some_and(|p| !p.expired(history::now()))
                 && let Some(recorder) = &self.recorder
             {
                 crate::history::queue_recording(recorder, recording);
@@ -1909,12 +1909,16 @@ impl Rooms {
     }
 
     pub(crate) fn stop_paused(&mut self) {
+        self.stop_paused_at(history::now());
+    }
+
+    pub(crate) fn stop_paused_at(&mut self, now: i64) {
         let stopped: Vec<_> = self
             .rooms
             .values_mut()
             .filter_map(|live| {
                 let conn = live.talker.as_ref()?.0;
-                if live.permit.as_ref()?.send(|| ()).is_some() {
+                if live.permit.as_ref()?.send_at(now, || ()).is_some() {
                     return None;
                 }
                 live.recording = None;

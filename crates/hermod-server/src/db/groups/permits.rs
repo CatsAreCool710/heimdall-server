@@ -13,30 +13,55 @@ type ActiveRooms = HashMap<String, Weak<RwLock<bool>>>;
 pub(crate) struct Permits(Arc<Mutex<ActiveRooms>>);
 
 #[derive(Clone)]
-pub(crate) struct Permit(Arc<RwLock<bool>>, Option<Arc<Admission>>);
+pub(crate) struct Permit {
+    live: Arc<RwLock<bool>>,
+    member: Option<Arc<Admission>>,
+    expires: Option<i64>,
+}
 
 impl Permit {
     pub(crate) fn admission(&self) -> Option<&Admission> {
-        self.1.as_deref()
+        self.member.as_deref()
+    }
+    pub(crate) fn continues(&self, old: &Self) -> bool {
+        Arc::ptr_eq(&self.live, &old.live)
+            && self.member.is_some()
+            && self.member == old.member
+            && old.send(|| ()).is_some()
+            && self.send(|| ()).is_some()
     }
     pub(crate) fn send<R>(&self, send: impl FnOnce() -> R) -> Option<R> {
-        let allowed = self.0.read();
-        if !*allowed {
+        self.send_at(crate::history::now(), send)
+    }
+    pub(crate) fn expired(&self, now: i64) -> bool {
+        self.expires.is_some_and(|deadline| now >= deadline)
+    }
+    pub(crate) fn send_at<R>(&self, now: i64, send: impl FnOnce() -> R) -> Option<R> {
+        let allowed = self.live.read();
+        if !*allowed || self.expired(now) {
             return None;
         }
         Some(send())
     }
 }
 impl Permits {
-    fn issue(&self, room: &str, member: Option<Arc<Admission>>) -> Permit {
+    fn issue(&self, room: &str, member: Option<Arc<Admission>>, expires: Option<i64>) -> Permit {
         let mut rooms = self.0.lock();
         if let Some(active) = rooms.get(room).and_then(Weak::upgrade) {
-            return Permit(active, member);
+            return Permit {
+                live: active,
+                member,
+                expires,
+            };
         }
         rooms.retain(|_, v| v.strong_count() != 0);
         let active = Arc::new(RwLock::new(true));
         rooms.insert(room.into(), Arc::downgrade(&active));
-        Permit(active, member)
+        Permit {
+            live: active,
+            member,
+            expires,
+        }
     }
     pub(in crate::db) fn pause(&self, room: &str) {
         if let Some(live) = self.0.lock().remove(room).and_then(|w| w.upgrade()) {
@@ -91,7 +116,9 @@ impl Db {
             }
             member = Some(Arc::new(place.clone()));
         }
-        let permit = self.permits.issue(room, member);
+        let permit =
+            self.permits
+                .issue(room, member, session.map(|s| s.binding().challenge.expires));
         tx.commit().await?;
         Ok(Some(permit))
     }

@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Ask idle devices to prove their place again on room changes. Stop relaying an unrenewed voice turn when its device proof expires.
+
 - Keep independent room sessions for each connection. Opening a second room no longer drops the first room's eligibility for nominations and history.
 
 - Recheck the exact member view before last-member deletion. Keep ordinary leave and unconditional Owner deletion separate.

@@ -197,6 +197,15 @@ async fn start_public() -> anyhow::Result<Started> {
     public_room("bo", true).await
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_proofs_wake_only_on_change_and_late_answers_never_restart_a_turn()
+-> anyhow::Result<()> {
+    let Started {
+        server, room, kim, ..
+    } = start_public().await?;
+    super::nominations::renewal(&server, &room, &kim).await
+}
+
 async fn public_room(second: &str, rules_at_creation: bool) -> anyhow::Result<Started> {
     channel_room(second, rules_at_creation, false).await
 }

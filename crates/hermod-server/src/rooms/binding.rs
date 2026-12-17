@@ -6,52 +6,141 @@ use hermod_proto::{
     binding::{Id, Pending, Session},
     wire::{Event, Request},
 };
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
-use std::collections::HashMap;
-
-struct Bound {
-    current: Arc<Session>,
-    confirmed: bool,
+/// A subscription survives the proof, but supplies no authorization.
+/// Keep only enough public identity to challenge the same open login
+/// when its last announced snapshot changes.
+struct Watch {
+    hub: String,
+    home: String,
+    account: hermod_proto::binding::Account,
+    announced: Option<Id>,
 }
 
 #[derive(Default)]
-pub(super) struct Binding {
-    pending: HashMap<String, Pending>,
-    active: HashMap<String, Bound>,
+struct Slot {
+    pending: Option<Pending>,
+    checking: Option<(Id, i64)>,
+    current: Option<Arc<Session>>,
+    watch: Option<Watch>,
 }
 
-impl Binding {
-    fn begin(&mut self, pending: Pending) -> bool {
-        let at = history::now();
-        self.active
-            .retain(|_, s| s.current.binding().challenge.expires > at);
-        self.pending.retain(|_, p| p.challenge().expires > at);
-        let room = pending.challenge().room.clone();
-        self.forget(&room);
-        if self.active.len() + self.pending.len() >= super::MAX_OPEN_ROOMS {
-            return false;
+impl Slot {
+    fn expire(&mut self, now: i64) {
+        self.pending = self.pending.take().filter(|p| p.challenge().expires > now);
+        self.checking = self.checking.filter(|(_, until)| *until > now);
+        self.current = self
+            .current
+            .take()
+            .filter(|s| s.binding().challenge.expires > now);
+    }
+
+    fn begin(&mut self, next: Pending) {
+        self.checking = None;
+        self.pending = Some(next);
+    }
+
+    fn take(&mut self, id: Id) -> Option<Pending> {
+        let ch = self.pending.as_ref()?.challenge();
+        if ch.session != id {
+            return None;
         }
-        self.pending.insert(room, pending);
+        self.checking = Some((id, ch.expires));
+        self.pending.take()
+    }
+
+    fn install(&mut self, session: Session, now: i64) -> Option<bool> {
+        self.expire(now);
+        let b = session.binding();
+        let ch = &b.challenge;
+        if self.checking != Some((ch.session, ch.expires)) {
+            return None;
+        }
+        self.checking = None;
+        let same = self.current.as_ref().is_some_and(|s| {
+            let old = s.binding();
+            old.challenge.account == ch.account
+                && old.challenge.hub == ch.hub
+                && old.challenge.home == ch.home
+                && old.membership == b.membership
+                && old.membership_key == b.membership_key
+                && old.list_hash == b.list_hash
+                && old.list_version == b.list_version
+        });
+        self.current = Some(Arc::new(session));
+        self.watch = None;
+        Some(same)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Binding(HashMap<String, Slot>);
+
+impl Binding {
+    fn begin(&mut self, pending: Pending, most: usize) -> bool {
+        let room = pending.challenge().room.clone();
+        if self.0.len() >= most && !self.0.contains_key(&room) {
+            let now = history::now();
+            self.0.retain(|_, s| {
+                s.expire(now);
+                s.watch.is_some()
+                    || s.pending.is_some()
+                    || s.current.is_some()
+                    || s.checking.is_some()
+            });
+            if self.0.len() >= most {
+                return false;
+            }
+        }
+        self.0.entry(room).or_default().begin(pending);
         true
     }
     pub(super) fn session(&self, room: &str) -> Option<Arc<Session>> {
-        let s = &self.active.get(room)?.current;
+        let s = self.0.get(room)?.current.as_ref()?;
         (s.binding().challenge.expires > history::now()).then(|| s.clone())
     }
     fn select(&self, id: Id) -> Option<Arc<Session>> {
         let at = history::now();
-        self.active.values().find_map(|s| {
-            let ch = &s.current.binding().challenge;
-            (ch.session == id && ch.expires > at).then(|| s.current.clone())
+        self.0.values().find_map(|s| {
+            let current = s.current.as_ref()?;
+            let ch = &current.binding().challenge;
+            (ch.session == id && ch.expires > at).then(|| current.clone())
         })
     }
     pub(super) fn confirmed(&self, room: &str) -> bool {
-        self.active.get(room).is_some_and(|s| s.confirmed)
+        self.0.get(room).is_some_and(|s| s.watch.is_some())
+    }
+    pub(super) fn announced(&mut self, room: &str, snapshot: Id) {
+        if let Some(watch) = self.0.get_mut(room).and_then(|s| s.watch.as_mut()) {
+            watch.announced = Some(snapshot);
+        }
+    }
+    pub(super) fn wake(&mut self, room: &str, snapshot: Id, now: i64) -> Option<Event> {
+        let slot = self.0.get_mut(room)?;
+        slot.expire(now);
+        let w = slot.watch.as_ref()?;
+        if w.announced == Some(snapshot)
+            || slot.current.is_some()
+            || slot.pending.is_some()
+            || slot.checking.is_some()
+        {
+            return None;
+        }
+        let next = Pending::issue(
+            w.hub.clone(),
+            w.home.clone(),
+            w.account.clone(),
+            room.into(),
+            Id::fresh(),
+            now,
+        )?;
+        let challenge = next.challenge().clone();
+        slot.begin(next);
+        Some(Event::Challenge { challenge })
     }
     pub(super) fn forget(&mut self, room: &str) {
-        self.pending.remove(room);
-        self.active.remove(room);
+        self.0.remove(room);
     }
 }
 
@@ -171,14 +260,18 @@ pub(crate) async fn control(
             let Some(c) = rooms.conns.get_mut(&conn).filter(|c| c.user_id == user) else {
                 return Ok(None);
             };
-            if !c.binding.begin(next) {
+            if !c
+                .binding
+                .begin(next, state.config.limits.rooms_per_connection)
+            {
                 return Ok(None);
             }
             Ok(Some(Event::Challenge { challenge }))
         }
         Request::Bind { proof } => {
             let Some(pending) = state.rooms.lock().conns.get_mut(&conn).and_then(|c| {
-                let pending = c.binding.pending.remove(&proof.binding.challenge.room)?;
+                let ch = &proof.binding.challenge;
+                let pending = c.binding.0.get_mut(&ch.room)?.take(ch.session)?;
                 (c.user_id == user
                     && c.key_device.as_ref() == Some(&proof.binding.membership.cert.device))
                 .then_some(pending)
@@ -196,30 +289,56 @@ pub(crate) async fn control(
                 session: ch.session,
                 expires: ch.expires,
             };
-            if state.rooms.lock().is_open(conn, &ch.room) {
-                let _writing = state.room_locks.lock(&ch.room).await;
-                state
-                    .db
-                    .record_member_open(user, &session, history::now())
-                    .await?;
-            }
             let room = ch.room.clone();
             {
+                let _writing = state.room_locks.lock(&room).await;
+                if state.rooms.lock().is_open(conn, &room) {
+                    state
+                        .db
+                        .record_member_open(user, &session, history::now())
+                        .await?;
+                }
+                let talking = state
+                    .rooms
+                    .lock()
+                    .conns
+                    .get(&conn)
+                    .and_then(|c| c.talk.as_ref())
+                    .is_some_and(|(name, _, _)| name == &room);
+                let renewal = if talking {
+                    state
+                        .db
+                        .send_permit(&room, user, Some(&session), None)
+                        .await?
+                } else {
+                    None
+                };
                 let mut rooms = state.rooms.lock();
-                let Some(c) = rooms
+                let Some(slot) = rooms
                     .conns
                     .get_mut(&conn)
                     .filter(|c| c.user_id == user && c.account == ch.account.address)
+                    .and_then(|c| c.binding.0.get_mut(&room))
                 else {
                     return Ok(None);
                 };
-                c.binding.active.insert(
-                    room.clone(),
-                    Bound {
-                        confirmed: false,
-                        current: Arc::new(session),
-                    },
-                );
+                let Some(same) = slot.install(session, history::now()) else {
+                    return Ok(None);
+                };
+                // Never revive an ended stream or carry it across a change
+                // of admission, list, membership key or authorization.
+                if let Some(live) = rooms.rooms.get_mut(&room)
+                    && live.talker.as_ref().is_some_and(|(id, _, _)| *id == conn)
+                {
+                    if let Some(next) = renewal.filter(|new| {
+                        same && live.permit.as_ref().is_some_and(|old| new.continues(old))
+                    }) {
+                        live.permit = Some(next);
+                    } else {
+                        live.recording = None;
+                        rooms.talk_end(conn, Some(super::PAUSED));
+                    }
+                }
             }
             crate::handoffs::deliver(state, &room).await?;
             Ok(Some(answer))
@@ -347,10 +466,17 @@ pub(crate) async fn control(
                 if let Some(s) = rooms
                     .conns
                     .get_mut(&conn)
-                    .and_then(|c| c.binding.active.get_mut(&room))
-                    && Arc::ptr_eq(&s.current, &session)
+                    .and_then(|c| c.binding.0.get_mut(&room))
+                    && s.current.as_ref().is_some_and(|p| Arc::ptr_eq(p, &session))
+                    && s.watch.is_none()
                 {
-                    s.confirmed = true;
+                    let ch = &session.binding().challenge;
+                    s.watch = Some(Watch {
+                        hub: ch.hub.clone(),
+                        home: ch.home.clone(),
+                        account: ch.account.clone(),
+                        announced: None,
+                    });
                 }
             }
             Ok(answer)
@@ -447,6 +573,10 @@ mod tests {
         let state = AppState::open(
             Arc::new(Config {
                 domain: host.into(),
+                limits: crate::config::LimitsSection {
+                    rooms_per_connection: 2,
+                    ..Default::default()
+                },
                 ..Default::default()
             }),
             Db::open_in_memory().await?,
@@ -542,6 +672,19 @@ mod tests {
             panic!()
         };
         assert_ne!(first, second);
+        assert!(
+            ask(Request::Challenge {
+                room: RoomKey::random().id()
+            })
+            .await?
+            .is_none()
+        );
+        {
+            let rooms = state.rooms.lock();
+            let proofs = &rooms.conns[&conn].binding;
+            assert!(proofs.select(first).is_some());
+            assert!(proofs.select(second).is_some());
+        }
         let state_request = || Request::State { room: room.clone() };
         assert!(ask(state_request()).await?.is_none());
         assert!(
