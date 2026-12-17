@@ -5458,7 +5458,9 @@ async fn refused(ws: &mut Ws, room: &str, request: &str, says: &str) {
             request: Some(q),
             message,
         } if r == room && q == request && message.contains(says) => {}
-        other => panic!("expected {request} in {room} refused with {says:?}, got {other:?}"),
+        other => {
+            panic!("expected {request} refused in the requested room with {says:?}, got {other:?}")
+        }
     }
 }
 
@@ -5980,45 +5982,19 @@ async fn open_channel(
 async fn channels_move_to_a_new_key() {
     use hermod_proto::moderation::Policy;
     let server = start().await;
-    let (mut kim, mut sam, contact) = two_in_a_room(&server).await;
-    let admin = ChannelAdmin::local(&server.db).await;
+    let pair = group::signed_contact(&server).await.unwrap();
+    let contact = pair.key.clone();
     let channel = RoomKey::random();
     let room = channel.id();
-    private_channel(&mut kim, &channel, &admin).await;
-    kim.open(&channel).await;
-    let_in(&mut kim, &channel).await;
-    start_group(&mut kim, &channel).await;
-    sam.open(&channel).await;
-    recv_room(&mut kim.ws).await; // Sam joined
-    send_room(
-        &mut kim.ws,
-        RoomRequest::Commit {
-            room: room.clone(),
-            epoch: 0,
-            commit: vec![1],
-            group_info: vec![2],
-        },
-    )
-    .await;
-    assert!(matches!(
-        recv_room(&mut kim.ws).await,
-        RoomEvent::Accepted { epoch: 1, .. }
-    ));
-    recv_room(&mut sam.ws).await; // the commit
-
+    let mut pair = group::private_pair(&server, pair, channel.clone())
+        .await
+        .unwrap();
     let new = RoomKey::random();
-    let good = || {
-        move_request(
-            &kim.challenge,
-            &admin,
-            &room,
-            &new,
-            None,
-            1,
-            1,
-            b"sealed note",
-        )
-    };
+    let (note, late) = pair.before_move(&new).await.unwrap();
+    let kim = &mut pair.kim.person;
+    let sam = &mut pair.sam.person;
+    let admin = ChannelAdmin(kim.secret.clone().unwrap());
+    let good = || move_request(&kim.challenge, &admin, &room, &new, None, 1, 2, &note);
     let tweak = |f: &dyn Fn(&mut RoomRequest)| {
         let mut request = good();
         f(&mut request);
@@ -6027,7 +6003,7 @@ async fn channels_move_to_a_new_key() {
     let other = ChannelAdmin::generate();
     let refusals = [
         (
-            move_request(&kim.challenge, &other, &room, &new, None, 1, 1, b"x"),
+            move_request(&kim.challenge, &other, &room, &new, None, 1, 2, b"x"),
             "not signed by one of the channel's Admins or Owners",
         ),
         (
@@ -6093,7 +6069,7 @@ async fn channels_move_to_a_new_key() {
             "not signed",
         ),
         (
-            move_request(&kim.challenge, &admin, &room, &new, None, 0, 1, b"x"),
+            move_request(&kim.challenge, &admin, &room, &new, None, 0, 2, b"x"),
             "older",
         ),
         (
@@ -6110,7 +6086,7 @@ async fn channels_move_to_a_new_key() {
             "invite-only",
         ),
         (
-            move_request(&kim.challenge, &admin, &room, &contact, None, 1, 1, b"x"),
+            move_request(&kim.challenge, &admin, &room, &contact, None, 1, 2, b"x"),
             "already exists",
         ),
         (
@@ -6121,14 +6097,14 @@ async fn channels_move_to_a_new_key() {
                 &new,
                 None,
                 1,
-                1,
+                2,
                 &vec![0; hermod_proto::MAX_MOVE_NOTE + 1],
             ),
             "too large",
         ),
     ];
     // Not to the room it is in, whose key Kim has.
-    let same = move_request(&kim.challenge, &admin, &room, &channel, None, 1, 1, b"x");
+    let same = move_request(&kim.challenge, &admin, &room, &channel, None, 1, 2, b"x");
     for (request, says) in refusals.into_iter().chain([(same, "already exists")]) {
         send_room(&mut kim.ws, request).await;
         refused(&mut kim.ws, &room, "move_channel", says).await;
@@ -6146,8 +6122,8 @@ async fn channels_move_to_a_new_key() {
         new_room: new.id(),
         version: 1,
         signature: admin.sign_move(&room, &new.id(), 1),
-        epoch: 1,
-        data: b"sealed note".to_vec(),
+        epoch: 2,
+        data: note,
     };
     assert!(matches!(
         recv_room(&mut sam.ws).await,
@@ -6166,55 +6142,29 @@ async fn channels_move_to_a_new_key() {
     // The channel answers in the new room, with the new rules and the
     // chain of rosters it had: its admins are who they were.
     assert!(server.db.channel_by_room(&room).await.unwrap().is_none());
-    let state = open_channel(&mut kim, &new).await;
+    let state = open_channel(kim, &new).await;
     assert_eq!(admins_of(&state), [admin.public()]);
     assert_eq!(state.rosters.len(), 1);
     assert_eq!(state.rules_for(&new.id(), None).unwrap().version, 1);
     assert_eq!(server.db.count_private_channels().await.unwrap(), 1);
 
-    // The old room still opens, says where the channel went, and keeps its
-    // commits for those who were away.
+    // The redirect is sealed. Possession of the old room key does
+    // not grant a stranger the old group's replay.
     let mut ana = connect(&server.url, "Ana").await;
     ana.open(&channel).await;
     assert_eq!(recv_room(&mut ana.ws).await, moved);
-    send_room(
+    send_room_as_is(
         &mut ana.ws,
-        RoomRequest::Fetch {
-            room: room.clone(),
-            from_epoch: Some(0),
+        RoomRequest::Group {
+            session: None,
+            action: Box::new(hermod_proto::wire::Request::State { room: room.clone() }),
         },
     )
     .await;
-    assert!(matches!(
-        recv_room(&mut ana.ws).await,
-        RoomEvent::State { epoch: Some(1), commits, .. } if commits.len() == 1
-    ));
+    error_saying(&mut ana.ws, "current device").await;
     recv_room(&mut sam.ws).await; // Ana joined
     recv_room(&mut kim.ws).await;
 
-    // But nothing more happens in it.
-    send_room(
-        &mut kim.ws,
-        RoomRequest::Commit {
-            room: room.clone(),
-            epoch: 1,
-            commit: vec![1],
-            group_info: vec![2],
-        },
-    )
-    .await;
-    assert!(matches!(
-        recv_room(&mut kim.ws).await,
-        RoomEvent::Rejected { reason, .. } if reason.contains("moved")
-    ));
-    assert_eq!(
-        server
-            .db
-            .commit_room(&room, 1, &[1], &[2], &[], None)
-            .await
-            .unwrap(),
-        None
-    );
     for request in [
         RoomRequest::TalkStart {
             room: room.clone(),
@@ -6249,13 +6199,16 @@ async fn channels_move_to_a_new_key() {
     }
     quiet(&mut kim.ws).await;
 
+    let replay = pair.moved(late).await.unwrap();
+
     // Kept for a while, then forgotten.
     let now = hermod_server::history::now();
     assert_eq!(server.db.sweep_moved_rooms(now - 86400).await.unwrap(), 0);
     assert_eq!(server.db.sweep_moved_rooms(now + 1).await.unwrap(), 1);
     assert!(server.db.moved_room(&room).await.unwrap().is_none());
     assert!(server.db.room(&room).await.unwrap().is_none());
-    assert!(server.db.room_commits(&room, 0).await.unwrap().is_empty());
+    send_room_as_is(&mut pair.kim.person.ws, replay).await;
+    error_saying(&mut pair.kim.person.ws, "current device").await;
 }
 
 #[tokio::test]
@@ -10711,7 +10664,9 @@ async fn turned_down(person: &mut Person, room: &str, request: &str, says: &str)
             request: Some(q),
             message,
         } if r == room && q == request && message.contains(says) => {}
-        other => panic!("expected {request} in {room} refused with {says:?}, got {other:?}"),
+        other => {
+            panic!("expected {request} refused in the requested room with {says:?}, got {other:?}")
+        }
     }
 }
 

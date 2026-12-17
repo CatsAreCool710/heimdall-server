@@ -80,6 +80,7 @@ impl Peer {
         key: &RoomKey,
         remember: Option<&str>,
     ) -> anyhow::Result<Self> {
+        assert_eq!(key.id(), scope.room);
         let mut device = Device::open(None).await?;
         let address = format!("{}@{HOST}", name.to_lowercase());
         device.bind(&address).await?;
@@ -109,16 +110,7 @@ impl Peer {
         let origin = server_keys.into_iter().find(|k| k.valid_at(now())).unwrap();
         assert!(server.db.set_device_list(user, 1, &list, 0, &[]).await?);
         let login = challenge(&mut ws).await;
-        let Event::Challenge { challenge: ch } =
-            exchange(&mut ws, None, Request::Challenge { room: key.id() }).await
-        else {
-            panic!("no room challenge")
-        };
-        let slot = device.enroll(&ch.account, scope)?;
-        let proof = slot.proof(&device, HOST, &ch, &list)?;
-        assert!(
-            matches!(exchange(&mut ws,None,Request::Bind{proof:Box::new(proof.clone())}).await,Event::Bound{session, expires} if session==ch.session && expires==ch.expires)
-        );
+        let (slot, proof) = bind_slot(&mut ws, &mut device, scope, &list).await?;
         let person = Person {
             ws,
             name: name.to_string(),
@@ -245,6 +237,31 @@ impl Peer {
     }
 }
 
+async fn bind_slot(
+    ws: &mut Ws,
+    device: &mut Device,
+    scope: &Group,
+    list: &hermod_proto::SignedDeviceList,
+) -> anyhow::Result<(Enrollment, Proof)> {
+    let Event::Challenge { challenge: ch } = exchange(
+        ws,
+        None,
+        Request::Challenge {
+            room: scope.room.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("no room challenge")
+    };
+    let slot = device.enroll(&ch.account, scope)?;
+    let proof = slot.proof(device, HOST, &ch, list)?;
+    assert!(
+        matches!(exchange(ws,None,Request::Bind{proof:Box::new(proof.clone())}).await,Event::Bound{session, expires} if session==ch.session && expires==ch.expires)
+    );
+    Ok((slot, proof))
+}
+
 async fn identity(server: &Server, name: &str) -> anyhow::Result<AccountSecret> {
     let secret = AccountSecret::generate();
     let user = server.db.find_user(name).await?.unwrap();
@@ -291,7 +308,7 @@ pub(super) struct JoinedPair {
 }
 
 impl JoinedPair {
-    pub(super) async fn renew(&mut self) -> anyhow::Result<u64> {
+    async fn renewal(&mut self) -> anyhow::Result<Draft> {
         let room = self.key.id();
         let Event::State { state } = self.kim.ask(Request::State { room }).await else {
             panic!("no current state")
@@ -311,14 +328,76 @@ impl JoinedPair {
         self.kim
             .device
             .synchronize(&base, &self.kim.origin.origin(HOST), &state, |_, _| false)?;
-        let change = self
-            .kim
+        self.kim
             .device
-            .renew_group(&self.key, &base, &self.places[0])?;
+            .renew_group(&self.key, &base, &self.places[0])
+    }
+
+    pub(super) async fn renew(&mut self) -> anyhow::Result<u64> {
+        let change = self.renewal().await?;
         let status = self.kim.commit(&change).await?;
         self.position = status.current;
         self.last = change;
         Ok(self.position.epoch)
+    }
+
+    pub(super) async fn before_move(
+        &mut self,
+        new: &RoomKey,
+    ) -> anyhow::Result<(Vec<u8>, Mutation)> {
+        let plain = serde_json::to_vec(&hermod_proto::MoveNote {
+            key: new.to_bytes().to_vec(),
+            pass: None,
+        })?;
+        let (epoch, note) = self.kim.device.seal_move(&self.key.id(), &plain)?;
+        assert_eq!(epoch, self.position.epoch);
+        assert!(self.sam.device.open_move(&self.key.id(), epoch, &note) == Some(plain));
+        let change = self.renewal().await?;
+        Ok((note, self.kim.upload(&change).await))
+    }
+
+    pub(super) async fn moved(&mut self, late: Mutation) -> anyhow::Result<RoomRequest> {
+        let room = self.key.id();
+        let Event::MoveReplay { window } = self.kim.ask(Request::State { room }).await else {
+            panic!("missing replay window")
+        };
+        assert_eq!(window.position, self.position);
+        let last = self.last.attempt();
+        let previous = Position {
+            group: last.group.clone(),
+            epoch: last.base,
+            revision: last.revision,
+            control_revision: last.control_revision,
+        };
+        let request = window
+            .next(&self.channel, &previous, self.position.epoch)
+            .unwrap();
+        let Event::Commit { record, head } = self.kim.ask(request.clone()).await else {
+            panic!("missing last change")
+        };
+        assert_eq!(head, *self.last.head());
+        let manifest = record.fetch(Object::Commit).unwrap();
+        let wire = self.kim.fetch(window.snapshot, &manifest).await?;
+        assert_eq!(wire, self.last.object(Object::Commit).unwrap());
+        // Even an authorized change uploaded before the move cannot
+        // advance the old room once the redirect has committed.
+        let session = Some(self.kim.proof.binding.challenge.session);
+        send_room_as_is(
+            &mut self.kim.person.ws,
+            RoomRequest::Group {
+                session,
+                action: Box::new(Request::Submit { mutation: late }),
+            },
+        )
+        .await;
+        error_saying(&mut self.kim.person.ws, "current device").await;
+        assert!(
+            matches!(self.kim.ask(Request::State {room:self.key.id()}).await,Event::MoveReplay{window:again} if again==window)
+        );
+        Ok(RoomRequest::Group {
+            session,
+            action: Box::new(request),
+        })
     }
 
     // A later connection must prove the same authenticated account and
@@ -880,18 +959,30 @@ async fn check_join(prepared: Prepared) -> anyhow::Result<JoinedPair> {
     })
 }
 
-/// A joining device includes the ticket it accepted. The
-/// observer sees a sealed note, and a member checks both signatures
-/// after retrieving the same commit by replay.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_join_with_a_ticket_carries_what_the_members_devices_check() -> anyhow::Result<()> {
+/// Bind the same two devices in a second group and check the signed
+/// invitation on the device that receives the sealed join note.
+pub(super) async fn private_pair(
+    server: &Server,
+    previous: JoinedPair,
+    key: RoomKey,
+) -> anyhow::Result<JoinedPair> {
     use hermod_proto::{JoinNote, JoinTicket};
-    let server = start().await;
-    let key = RoomKey::random();
+    let JoinedPair {
+        mut kim,
+        mut sam,
+        key: contact,
+        ..
+    } = previous;
     let room = key.id();
-    let owner = identity(&server, "Kim").await?;
-    let scope = Device::open(None).await?.fresh_group(&key, 1)?;
-    let mut kim = Peer::bound(&server, "Kim", owner.clone(), &scope, &key, None).await?;
+    let owner = kim.person.secret.clone().unwrap();
+    let peer = sam.person.secret.clone().unwrap();
+    let scope = kim.device.fresh_group(&key, 1)?;
+    for member in [&mut kim, &mut sam] {
+        let user = server.db.find_user(&member.person.name).await?.unwrap();
+        let list = server.db.device_list(user.id).await?.unwrap();
+        (member.slot, member.proof) =
+            bind_slot(&mut member.person.ws, &mut member.device, &scope, &list).await?;
+    }
     let roster = NextRoster::first(&room).roster(vec![Admin {
         address: kim.person.address(),
         key: owner.identity_key(),
@@ -938,8 +1029,6 @@ async fn a_join_with_a_ticket_carries_what_the_members_devices_check() -> anyhow
         answer(&mut kim.person).await,
         RoomEvent::TicketCreated { .. }
     ));
-    let peer = identity(&server, "Sam").await?;
-    let mut sam = Peer::bound(&server, "Sam", peer.clone(), &at.group, &key, None).await?;
     let accept = sam.person.accept(&key, &ticket, 0, false).unwrap();
     let RoomEvent::Opened {
         ticket: Some(record),
@@ -983,16 +1072,69 @@ async fn a_join_with_a_ticket_carries_what_the_members_devices_check() -> anyhow
     })
     .await?;
     let joined = pair.kim.device.take_joins();
+    assert!(joined.iter().any(|j| j.room == contact.id()
+        && j.member.address == pair.sam.person.address()
+        && j.note.is_empty()));
     let observed = joined
         .iter()
-        .find(|j| j.member.address == pair.sam.person.address())
+        .find(|j| j.room == room && j.member.address == pair.sam.person.address())
         .unwrap();
     let opened = JoinNote::from_bytes(&observed.note);
-    assert_eq!(opened, note);
+    assert!(opened == note, "the private invitation must survive replay");
     let accepted = opened.accept.unwrap();
     assert!(accepted.holds(&room, &peer.identity_key()));
     assert_eq!(accepted.address, pair.sam.person.address());
     assert!(opened.ticket.unwrap().fits(&accepted));
+    use hermod_e2ee::admission::{Gate, Review};
+    let list = async |name: &str| {
+        let id = server.db.find_user(name).await?.unwrap().id;
+        anyhow::Ok(server.db.device_list(id).await?.unwrap())
+    };
+    let kim_list = list("Kim").await?;
+    let sam_list = list("Sam").await?;
+    let previous = pair
+        .last
+        .head()
+        .open(&pair.last.actor().device_key)
+        .unwrap();
+    let base = Base {
+        channel: &pair.channel,
+        at: &pair.position,
+        installed: pair.installed.active(),
+        occupied: &pair.places,
+        previous: Some((pair.last.head(), &previous)),
+    };
+    let Event::State { state } = pair.kim.ask(Request::State { room: room.clone() }).await else {
+        panic!("missing joined state")
+    };
+    pair.kim
+        .device
+        .synchronize(&base, &pair.kim.origin.origin(HOST), &state, |_, _| false)?;
+    assert_eq!(
+        pair.kim.device.review(&base, true, |p| {
+            if p.account == pair.kim.proof.binding.challenge.account
+                && owner.identity_key() == p.account.identity
+            {
+                Review::Authorized(&kim_list)
+            } else if p.account == pair.sam.proof.binding.challenge.account
+                && peer.identity_key() == p.account.identity
+                && p.account.address == accepted.address
+            {
+                Review::Authorized(&sam_list)
+            } else {
+                Review::Refused
+            }
+        })?,
+        Gate::Released
+    );
+    Ok(pair)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_join_with_a_ticket_carries_what_the_members_devices_check() -> anyhow::Result<()> {
+    let server = start().await;
+    let contact = signed_contact(&server).await?;
+    let mut pair = private_pair(&server, contact, RoomKey::random()).await?;
     // A renewal must never carry forward a prior admission.
     assert_eq!(pair.renew().await?, 3);
     assert!(pair.last.object(Object::SealedJoin).is_none());

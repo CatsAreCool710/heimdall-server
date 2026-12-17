@@ -436,8 +436,7 @@ async fn forget_room(conn: &mut sqlx::SqliteConnection, room: &str) -> anyhow::R
     Ok(())
 }
 
-/// Who makes a channel, for [`Db::create_channel`] and
-/// [`Db::create_private_channel`].
+/// The creator and account limit for [`Db::create_private_channel`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Maker {
     pub user_id: i64,
@@ -3041,6 +3040,17 @@ impl Db {
         }
         if !authority::preserves(&mut tx, m.room, m.state).await? {
             return Ok(Err(authority::REFUSED.into()));
+        }
+        // The observer also checks the epoch. Report a stale note
+        // before treating a failed freeze as a device or key problem.
+        let current: Option<i64> = sqlx::query_scalar("SELECT epoch FROM rooms WHERE id=?")
+            .bind(m.room)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if current.and_then(|epoch| u64::try_from(epoch).ok()) != Some(m.epoch) {
+            return Ok(Err(
+                "This conversation changed while you were sending. Try again.".into(),
+            ));
         }
         // Record the original group before disposing of its observer.
         retirements::remember(&mut tx, m.room, false).await?;

@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Tell the sender when the group advanced before its move arrived. Verify sealed redirects, late signed changes and replay expiry on the same connection.
+
 - Test a labeled private invitation through a signed self-join and replay. The joining note stays sealed and the next renewal carries no invitation.
 
 - Exercise signed group creation over the socket with a missing tree, corrupt parts, conflicting attempts and a verified snapshot.
