@@ -1149,6 +1149,16 @@ pub(crate) async fn run_session(
         }
         match msg {
             Inbound::Text(text) => match ClientMessage::from_json(&text) {
+                Ok(ClientMessage::Room {
+                    request: hermod_proto::RoomRequest::Group { .. },
+                }) if !first_party => {
+                    state.hub.lock().send(
+                        conn,
+                        &ServerMessage::Error {
+                            message: "Use a linked device for channel changes.".into(),
+                        },
+                    );
+                }
                 Ok(ClientMessage::Room { request }) => {
                     // A room another server hosts is that server's.
                     let request =
@@ -2453,6 +2463,9 @@ async fn login(
     };
     if first_party && let Ok(Some(notice)) = state.db.next_notice(account.id, None).await {
         welcome.push(notice);
+    }
+    if first_party && let Ok(offers) = state.db.offers(account.id).await {
+        welcome.extend(offers);
     }
     // Warnings from the staff that wait for it, likewise.
     let warned = if first_party {

@@ -127,12 +127,14 @@ impl Db {
     /// Forgets that account `user_id` is a member of channel `room`:
     /// it left, and its place is free. True if it was one.
     pub async fn forget_member(&self, room: &str, user_id: i64) -> anyhow::Result<bool> {
+        let mut tx = self.begin_write().await?;
+        let lapsed = super::ownership::lapse(&mut tx, user_id, Some(room)).await?;
         let done = sqlx::query("DELETE FROM channel_members WHERE room = ? AND user_id = ?")
             .bind(room)
             .bind(user_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
-        if done.rows_affected() == 0 {
+        if !lapsed && done.rows_affected() == 0 {
             return Ok(false);
         }
         sqlx::query(
@@ -142,8 +144,9 @@ impl Db {
         .bind(room)
         .bind(user_id)
         .bind(crate::history::now())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(true)
     }
 

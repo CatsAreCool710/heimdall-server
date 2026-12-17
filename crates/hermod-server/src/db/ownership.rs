@@ -1,0 +1,1078 @@
+//! Signed local handoffs and succession. Read every input from the
+//! transaction which installs the decision. A member count, contact
+//! entry or client-supplied account is never an admission proof.
+
+use super::{
+    Db,
+    authority::{index, principal, verified},
+    notices,
+};
+use hermod_proto::{
+    JoinAccept, TicketRecord,
+    binding::{Account, Channel, Id, Session},
+    control::{
+        Accepted, Assignment, Authority, Change, Consent, CurrentMember, OwnerChange, Reply,
+        settlement::{ChannelNotice, MemberNotice, MemberReason},
+        transfer::Current,
+    },
+    keys::SignedDeviceList,
+    moderation::ChannelState,
+    record::{Digest, Signed},
+    same_address,
+    wire::{self, Mutation},
+};
+use sqlx::{Row, SqliteConnection};
+
+struct Live {
+    id: i64,
+    head: Authority,
+    state: ChannelState,
+    assignment: Assignment,
+    suspended: bool,
+}
+
+impl Live {
+    async fn load(
+        conn: &mut SqliteConnection,
+        room: &str,
+        host: &str,
+        holding: Id,
+    ) -> anyhow::Result<Option<Self>> {
+        let Some(row) = sqlx::query(
+            "SELECT c.id,c.name IS NULL AS private,c.state,c.suspended_at!=0 AS suspended,
+            h.creation,h.origin,h.roster,h.policy,x.revision,o.address,o.identity,o.incarnation
+            FROM channels c JOIN authority_heads h ON h.channel=c.id
+            JOIN channel_controls x ON x.channel=c.id JOIN channel_owners o ON o.channel=c.id
+            WHERE c.room_id=? AND h.host=? AND h.status='verified' AND h.transition IS NULL
+            AND o.active AND o.holding=?",
+        )
+        .bind(room)
+        .bind(host)
+        .bind(holding.0.as_slice())
+        .fetch_optional(&mut *conn)
+        .await?
+        else {
+            return Ok(None);
+        };
+        let head = Authority {
+            channel: Channel {
+                host: host.into(),
+                creation: Id(row.try_get::<&[u8], _>("creation")?.try_into()?),
+                origin_hash: row.try_get::<&[u8], _>("origin")?.try_into()?,
+            },
+            private: row.try_get("private")?,
+            revision: row.try_get::<i64, _>("revision")?.try_into()?,
+            roster: Digest(row.try_get::<&[u8], _>("roster")?.try_into()?),
+            policy: row
+                .try_get::<Option<&[u8]>, _>("policy")?
+                .map(|bytes| bytes.try_into().map(Digest))
+                .transpose()?,
+            transition: None,
+        };
+        let state: ChannelState = serde_json::from_str(row.try_get("state")?)?;
+        let Some(owner) = principal(conn, row.try_get("address")?, host).await? else {
+            return Ok(None);
+        };
+        if owner.identity != row.try_get::<&[u8], _>("identity")?
+            || owner.incarnation.0 != row.try_get::<&[u8], _>("incarnation")?
+            || !state
+                .rosters
+                .last()
+                .is_some_and(|r| head.binds(r, state.policy.as_ref()))
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            id: row.try_get("id")?,
+            head,
+            state,
+            assignment: Assignment { owner, holding },
+            suspended: row.try_get("suspended")?,
+        }))
+    }
+
+    async fn admits(
+        &self,
+        conn: &mut SqliteConnection,
+        room: &str,
+        who: &Account,
+    ) -> anyhow::Result<bool> {
+        if !who.at_home(&self.head.channel.host)
+            || principal(conn, &who.address, &self.head.channel.host)
+                .await?
+                .as_ref()
+                != Some(who)
+            || self.state.policy.is_some()
+                && !self
+                    .state
+                    .rules_for(room, None)
+                    .is_some_and(|p| p.allows(&who.address))
+        {
+            return Ok(false);
+        }
+        let Some(row) = sqlx::query(
+            "SELECT m.join_accept,m.join_ticket
+            FROM account_lifetimes a JOIN users u ON a.account=u.id
+            JOIN channel_members m ON m.user_id=a.account
+            WHERE a.incarnation=? AND NOT a.fenced AND NOT u.disabled AND m.room=?
+            AND m.guest_until IS NULL AND m.join_accept IS NOT NULL AND m.join_ticket IS NOT NULL",
+        )
+        .bind(who.incarnation.0.as_slice())
+        .bind(room)
+        .fetch_optional(conn)
+        .await?
+        else {
+            return Ok(false);
+        };
+        let Ok(accept) = serde_json::from_str::<JoinAccept>(row.try_get("join_accept")?) else {
+            return Ok(false);
+        };
+        let Ok(ticket) = serde_json::from_str::<TicketRecord>(row.try_get("join_ticket")?) else {
+            return Ok(false);
+        };
+        Ok(!accept.is_guest()
+            && same_address(&accept.address, &who.address)
+            && accept.holds(room, &who.identity)
+            && ticket.taken_with(room, &accept)
+            && self.state.admins(None).is_some_and(|a| {
+                a.roster
+                    .admins
+                    .iter()
+                    .any(|s| same_address(&s.address, &ticket.by) && ticket.holds(room, &s.key))
+            }))
+    }
+
+    async fn pending(
+        &self,
+        conn: &mut SqliteConnection,
+        offer: Digest,
+        candidate: &Account,
+    ) -> anyhow::Result<Option<Signed<OwnerChange>>> {
+        let value: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT grant_record FROM channel_designations
+            WHERE channel=? AND holding=? AND offer=? AND candidate=? AND acceptance IS NULL",
+        )
+        .bind(self.id)
+        .bind(self.assignment.holding.0.as_slice())
+        .bind(offer.0.as_slice())
+        .bind(candidate.incarnation.0.as_slice())
+        .fetch_optional(conn)
+        .await?;
+        Ok(value.as_deref().map(serde_json::from_slice).transpose()?)
+    }
+}
+
+/// All failures return without committing. Newly staged offers do not
+/// displace an accepted successor until a verified acceptance arrives.
+async fn apply(
+    conn: &mut SqliteConnection,
+    room: &str,
+    host: &str,
+    actor: &Account,
+    action: &wire::Change,
+    revision: u64,
+) -> anyhow::Result<bool> {
+    let signed = match action {
+        wire::Change::Owner { request } => request,
+        wire::Change::TransferComplete { transfer } => &transfer.consent.reply,
+        _ => return Ok(false),
+    };
+    let Some(raw) = signed.open(&actor.identity) else {
+        return Ok(false);
+    };
+    let Some(live) = Live::load(conn, room, host, raw.assignment.holding).await? else {
+        return Ok(false);
+    };
+    let Some(request) = signed.decision(actor, &live.head, &live.assignment) else {
+        return Ok(false);
+    };
+    if revision != live.head.revision
+        || principal(conn, &actor.address, host).await?.as_ref() != Some(actor)
+    {
+        return Ok(false);
+    }
+    let holding = live.assignment.holding.0;
+    let mut changed = false;
+    match (&request.change, action) {
+        (
+            Change::SuccessorOffer { candidate } | Change::HandoverOffer { candidate, .. },
+            wire::Change::Owner { .. },
+        ) => {
+            if live.suspended || !live.admits(conn, room, candidate).await? {
+                return Ok(false);
+            }
+            sqlx::query("DELETE FROM channel_designations WHERE holding=? AND acceptance IS NULL")
+                .bind(holding.as_slice())
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query(
+                "INSERT INTO channel_designations(channel,holding,offer,candidate,grant_record)
+                VALUES(?,?,?,?,?)",
+            )
+            .bind(live.id)
+            .bind(holding.as_slice())
+            .bind(signed.digest().0.as_slice())
+            .bind(candidate.incarnation.0.as_slice())
+            .bind(serde_json::to_vec(signed)?)
+            .execute(&mut *conn)
+            .await?;
+        }
+        (Change::SuccessorClear { offer }, wire::Change::Owner { .. }) => {
+            if sqlx::query("DELETE FROM channel_designations WHERE holding=? AND offer=?")
+                .bind(holding.as_slice())
+                .bind(offer.0.as_slice())
+                .execute(&mut *conn)
+                .await?
+                .rows_affected()
+                != 1
+            {
+                return Ok(false);
+            }
+        }
+        (
+            Change::SuccessorReply { offer, answer } | Change::HandoverReply { offer, answer, .. },
+            wire::Change::Owner { .. },
+        ) if *answer != Reply::Accept => {
+            let Some(row) = sqlx::query(
+                "SELECT grant_record,acceptance IS NOT NULL AS accepted FROM channel_designations
+                WHERE holding=? AND offer=? AND candidate=?",
+            )
+            .bind(holding.as_slice())
+            .bind(offer.0.as_slice())
+            .bind(actor.incarnation.0.as_slice())
+            .fetch_optional(&mut *conn)
+            .await?
+            else {
+                return Ok(false);
+            };
+            let original: Signed<OwnerChange> =
+                serde_json::from_slice(row.try_get("grant_record")?)?;
+            let Some(grant) = original.open(&live.assignment.owner.identity) else {
+                return Ok(false);
+            };
+            if !matches!(
+                (&request.change, grant.change),
+                (Change::SuccessorReply { .. }, Change::SuccessorOffer { .. })
+                    | (Change::HandoverReply { .. }, Change::HandoverOffer { .. })
+            ) || row.try_get::<bool, _>("accepted")? != (*answer == Reply::Withdraw)
+            {
+                return Ok(false);
+            }
+            sqlx::query("DELETE FROM channel_designations WHERE offer=?")
+                .bind(offer.0.as_slice())
+                .execute(&mut *conn)
+                .await?;
+        }
+        (
+            Change::SuccessorReply {
+                offer,
+                answer: Reply::Accept,
+            },
+            wire::Change::Owner { .. },
+        ) => {
+            let Some(grant) = live.pending(conn, *offer, actor).await? else {
+                return Ok(false);
+            };
+            let Some(offered) = grant.open(&live.assignment.owner.identity) else {
+                return Ok(false);
+            };
+            let consent = Consent {
+                offer: grant,
+                reply: signed.clone(),
+            };
+            if live.suspended
+                || !live.admits(conn, room, actor).await?
+                || consent.check(
+                    &live.assignment,
+                    actor,
+                    &offered.authority,
+                    &live.head,
+                    Some(CurrentMember {
+                        channel: &live.head.channel,
+                        account: actor,
+                    }),
+                ) != Some(Accepted::Successor)
+            {
+                return Ok(false);
+            }
+            sqlx::query(
+                "DELETE FROM channel_designations WHERE holding=? AND acceptance IS NOT NULL",
+            )
+            .bind(holding.as_slice())
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query("UPDATE channel_designations SET acceptance=? WHERE offer=?")
+                .bind(serde_json::to_vec(signed)?)
+                .bind(offer.0.as_slice())
+                .execute(&mut *conn)
+                .await?;
+        }
+        (
+            Change::HandoverReply {
+                offer,
+                answer: Reply::Accept,
+                ..
+            },
+            wire::Change::TransferComplete { transfer },
+        ) => {
+            if live.suspended
+                || !live.admits(conn, room, actor).await?
+                || live.pending(conn, *offer, actor).await?.as_ref()
+                    != Some(&transfer.consent.offer)
+            {
+                return Ok(false);
+            }
+            let Some(offered) = transfer.consent.offer.open(&live.assignment.owner.identity) else {
+                return Ok(false);
+            };
+            let Some(admins) = live.state.admins(None) else {
+                return Ok(false);
+            };
+            let Some(roster) = live.state.rosters.last() else {
+                return Ok(false);
+            };
+            let current = Current {
+                authority: &live.head,
+                room,
+                roster,
+                policy: live.state.policy.as_ref(),
+                effective: &admins.roster.admins,
+                assignment: &live.assignment,
+            };
+            if !transfer.valid(
+                &current,
+                &offered.authority,
+                actor,
+                Some(CurrentMember {
+                    channel: &live.head.channel,
+                    account: actor,
+                }),
+            ) {
+                return Ok(false);
+            }
+            let mut state = live.state;
+            if !state.extend(transfer.next.roster.clone()) {
+                return Ok(false);
+            }
+            state.policy = transfer.next.rules.clone();
+            sqlx::query("UPDATE channels SET state=? WHERE id=?")
+                .bind(serde_json::to_string(&state)?)
+                .bind(live.id)
+                .execute(&mut *conn)
+                .await?;
+            index(conn, room, host).await?;
+            if !verified(conn, room).await? {
+                return Ok(false);
+            }
+            sqlx::query("INSERT INTO ownership_changes(channel,revision,proof) VALUES(?,?,?)")
+                .bind(live.id)
+                .bind(i64::try_from(revision)?)
+                .bind(serde_json::to_vec(transfer)?)
+                .execute(&mut *conn)
+                .await?;
+            changed = true;
+        }
+        _ => return Ok(false),
+    }
+    if changed {
+        notices::record(conn, room, Some(MemberReason::Ownership)).await?;
+    } else {
+        sqlx::query("UPDATE channel_controls SET revision=revision+1 WHERE channel=?")
+            .bind(live.id)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(true)
+}
+
+/// A departure retires offers and accepted grants in the same write.
+/// A later return under the same key must start from a new offer.
+pub(super) async fn lapse(
+    conn: &mut SqliteConnection,
+    user: i64,
+    room: Option<&str>,
+) -> anyhow::Result<bool> {
+    let grants = sqlx::query(
+        "SELECT d.offer,d.grant_record,d.channel,o.identity,o.incarnation,o.address,h.creation,h.host,h.origin
+        FROM channel_designations d JOIN account_lifetimes a ON a.incarnation=d.candidate
+        JOIN channel_owners o ON o.holding=d.holding JOIN authority_heads h ON h.channel=d.channel
+        JOIN channels c ON c.id=d.channel WHERE a.account=?1 AND (?2 IS NULL OR c.room_id=?2)",
+    )
+    .bind(user)
+    .bind(room)
+    .fetch_all(&mut *conn)
+    .await?;
+    for r in &grants {
+        let offer = Digest(r.try_get::<&[u8], _>("offer")?.try_into()?);
+        sqlx::query("DELETE FROM channel_designations WHERE offer=?")
+            .bind(offer.0.as_slice())
+            .execute(&mut *conn)
+            .await?;
+        let revision: i64 = sqlx::query_scalar(
+            "UPDATE channel_controls SET revision=revision+1 WHERE channel=? RETURNING revision",
+        )
+        .bind(r.try_get::<i64, _>("channel")?)
+        .fetch_one(&mut *conn)
+        .await?;
+        let channel = Channel {
+            host: r.try_get("host")?,
+            creation: Id(r.try_get::<&[u8], _>("creation")?.try_into()?),
+            origin_hash: r.try_get::<&[u8], _>("origin")?.try_into()?,
+        };
+        let notice = MemberNotice {
+            id: Id::fresh(),
+            channel,
+            revision: revision.try_into()?,
+            change: {
+                let grant: Signed<OwnerChange> =
+                    serde_json::from_slice(r.try_get("grant_record")?)?;
+                match grant.open(r.try_get("identity")?).map(|v| v.change) {
+                    Some(Change::SuccessorOffer { .. }) => ChannelNotice::SuccessorLapsed { offer },
+                    Some(Change::HandoverOffer { .. }) => ChannelNotice::HandoverLapsed { offer },
+                    _ => anyhow::bail!("Invalid local offer"),
+                }
+            },
+        };
+        sqlx::query("INSERT INTO member_notices(notice,creation,revision,lifetime,identity,address,home,local,body)
+            VALUES(?,?,?,?,?,?,?,1,?)").bind(notice.id.0.as_slice()).bind(notice.channel.creation.0.as_slice()).bind(revision)
+            .bind(r.try_get::<&[u8],_>("incarnation")?).bind(r.try_get::<&[u8],_>("identity")?)
+            .bind(r.try_get::<&str,_>("address")?).bind(&notice.channel.host).bind(serde_json::to_vec(&notice)?)
+            .execute(&mut *conn).await?;
+    }
+    Ok(!grants.is_empty())
+}
+
+impl Db {
+    pub(crate) async fn offers(
+        &self,
+        user: i64,
+    ) -> anyhow::Result<Vec<hermod_proto::ServerMessage>> {
+        let rows=sqlx::query("SELECT d.grant_record,o.identity,u.identity AS recipient,a.incarnation
+            FROM channel_designations d JOIN channel_owners o ON d.holding=o.holding
+            JOIN account_lifetimes a ON a.incarnation=d.candidate JOIN users u ON u.id=a.account
+            WHERE a.account=? AND d.acceptance IS NULL AND o.active AND NOT u.disabled AND u.identity IS NOT NULL
+            ORDER BY d.rowid LIMIT 32").bind(user).fetch_all(&self.pool).await?;
+        let mut out = Vec::new();
+        for row in rows {
+            let change: Signed<OwnerChange> = serde_json::from_slice(row.try_get("grant_record")?)?;
+            let Some(
+                Change::SuccessorOffer { candidate } | Change::HandoverOffer { candidate, .. },
+            ) = change.open(row.try_get("identity")?).map(|g| g.change)
+            else {
+                continue;
+            };
+            let recipient: hermod_proto::IdentityInfo =
+                serde_json::from_str(row.try_get("recipient")?)?;
+            if recipient.identity_key == candidate.identity
+                && candidate.incarnation.0 == row.try_get::<&[u8], _>("incarnation")?
+            {
+                out.push(hermod_proto::ServerMessage::AccountControl {
+                    answer: Box::new(wire::AccountResult::Offer { change }),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) async fn local_principal(
+        &self,
+        address: &str,
+        host: &str,
+    ) -> anyhow::Result<Option<Account>> {
+        principal(&mut *self.pool.acquire().await?, address, host).await
+    }
+
+    pub(crate) async fn owner_submit(
+        &self,
+        user: i64,
+        session: &Session,
+        mutation: &Mutation,
+    ) -> anyhow::Result<Option<wire::Event>> {
+        let mut tx = self.begin_write().await?;
+        let b = session.binding();
+        let actor = &b.challenge.account;
+        let a = &mutation.attempt;
+        let room = &a.group.room;
+        let Some(list) = directory(&mut tx, user, session).await? else {
+            return Ok(None);
+        };
+        let Some(action) = mutation.verified(session, &list, crate::history::now()) else {
+            return Ok(None);
+        };
+        let Some(at)=sqlx::query("SELECT g.epoch,g.revision,h.mls_group FROM room_generations g JOIN public_heads h
+            ON g.room=h.room AND g.generation=h.generation WHERE g.room=? AND g.generation=? AND g.phase='active'")
+            .bind(room).bind(i64::try_from(a.group.generation)?).fetch_optional(&mut *tx).await? else{return Ok(None)};
+        if at.try_get::<&[u8], _>("mls_group")? != a.group.group {
+            return Ok(None);
+        }
+        let identity = serde_json::to_vec(actor)?;
+        let digest = mutation.digest();
+        if let Some(existing)=sqlx::query("SELECT actor,digest,result FROM group_attempts WHERE room=? AND generation=? AND attempt=?")
+            .bind(room).bind(i64::try_from(a.group.generation)?).bind(a.attempt.0.as_slice()).fetch_optional(&mut *tx).await?{
+            if existing.try_get::<&[u8],_>("actor")?!=identity || existing.try_get::<&[u8],_>("digest")?!=digest.0{return Ok(None)}
+            return Ok(Some(serde_json::from_slice(existing.try_get("result")?)?))
+        }
+        if u64::try_from(at.try_get::<i64, _>("epoch")?)? != a.base
+            || u64::try_from(at.try_get::<i64, _>("revision")?)? != a.revision
+            || !apply(
+                &mut tx,
+                room,
+                &b.challenge.hub,
+                actor,
+                &action,
+                a.control_revision,
+            )
+            .await?
+        {
+            return Ok(None);
+        }
+        let result = wire::Event::Received { request: digest };
+        sqlx::query("INSERT INTO group_attempts(room,generation,attempt,actor,digest,result,at) VALUES(?,?,?,?,?,?,?)")
+            .bind(room).bind(i64::try_from(a.group.generation)?).bind(a.attempt.0.as_slice())
+            .bind(identity).bind(digest.0.as_slice()).bind(serde_json::to_vec(&result)?).bind(crate::history::now()).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(Some(result))
+    }
+}
+
+/// The caller has rechecked the device list inside this transaction.
+/// Candidates can see only their own exact offer, including after a
+/// revision change. They cannot enumerate the Owner's other choices.
+async fn view(
+    conn: &mut SqliteConnection,
+    room: &str,
+    host: &str,
+    actor: &Account,
+    candidate: Option<&str>,
+    offer: Option<Digest>,
+) -> anyhow::Result<Option<wire::OwnershipView>> {
+    if !actor.at_home(host)
+        || (candidate.is_some() && offer.is_some())
+        || principal(conn, &actor.address, host).await?.as_ref() != Some(actor)
+    {
+        return Ok(None);
+    }
+    let Some(holding) = sqlx::query_scalar::<_, Vec<u8>>(
+        "SELECT o.holding FROM channel_owners o
+        JOIN channels c ON o.channel=c.id WHERE c.room_id=?1 AND o.active AND
+        ((?2 IS NULL AND o.incarnation=?3) OR EXISTS (SELECT 1 FROM channel_designations d
+          WHERE d.holding=o.holding AND d.offer=?2 AND d.candidate=?3))",
+    )
+    .bind(room)
+    .bind(offer.map(|d| d.0.to_vec()))
+    .bind(actor.incarnation.0.as_slice())
+    .fetch_optional(&mut *conn)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let Some(live) = Live::load(conn, room, host, Id(holding.as_slice().try_into()?)).await? else {
+        return Ok(None);
+    };
+    if offer.is_none() && live.assignment.owner != *actor {
+        return Ok(None);
+    }
+    let candidate = match candidate {
+        Some(addr) => {
+            let Some(account) = principal(conn, addr, host).await? else {
+                return Ok(None);
+            };
+            if !live.admits(conn, room, &account).await? {
+                return Ok(None);
+            }
+            Some(account)
+        }
+        None => None,
+    };
+    let mut pending = None;
+    let mut successor = None;
+    for r in sqlx::query("SELECT grant_record,acceptance FROM channel_designations WHERE holding=? AND (?2 IS NULL OR offer=?2)")
+        .bind(holding).bind(offer.map(|d|d.0.to_vec())).fetch_all(conn).await? {
+        let grant:Signed<OwnerChange>=serde_json::from_slice(r.try_get("grant_record")?)?;
+        if let Some(reply)=r.try_get::<Option<&[u8]>,_>("acceptance")? {
+            successor=Some(Consent{offer:grant,reply:serde_json::from_slice(reply)?});
+        }else{pending=Some(grant)}
+    }
+    Ok(Some(wire::OwnershipView {
+        head: live.head,
+        assignment: live.assignment,
+        candidate,
+        pending,
+        successor,
+    }))
+}
+
+async fn directory(
+    conn: &mut SqliteConnection,
+    user: i64,
+    session: &Session,
+) -> anyhow::Result<Option<SignedDeviceList>> {
+    let b = session.binding();
+    if b.challenge.expires <= crate::history::now() {
+        return Ok(None);
+    }
+    let Some(json)=sqlx::query_scalar::<_,String>("SELECT u.device_list FROM users u
+        JOIN account_lifetimes a ON a.account=u.id WHERE u.id=? AND a.incarnation=? AND NOT u.disabled
+        AND u.device_list IS NOT NULL AND NOT a.fenced").bind(user).bind(b.challenge.account.incarnation.0.as_slice())
+        .fetch_optional(conn).await? else{return Ok(None)};
+    let list: SignedDeviceList = serde_json::from_str(&json)?;
+    Ok(b.current(&list).then_some(list))
+}
+
+impl Db {
+    pub(crate) async fn owner_view(
+        &self,
+        user: i64,
+        session: &Session,
+        candidate: Option<&str>,
+        offer: Option<Digest>,
+    ) -> anyhow::Result<Option<wire::Event>> {
+        let mut tx = self.pool.begin().await?;
+        if directory(&mut tx, user, session).await?.is_none() {
+            return Ok(None);
+        }
+        let ch = &session.binding().challenge;
+        Ok(
+            view(&mut tx, &ch.room, &ch.hub, &ch.account, candidate, offer)
+                .await?
+                .map(|v| wire::Event::Ownership { view: Box::new(v) }),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hermod_e2ee::AccountSecret;
+    use hermod_proto::{
+        JoinTicket, Reach, TicketTerms,
+        control::transfer::{Carried, TransferComplete},
+        moderation::{Admin, Level, NextRoster},
+        wire::Change as Action,
+    };
+
+    const HOST: &str = "example.org";
+    fn room() -> &'static str {
+        static ID: std::sync::LazyLock<String> =
+            std::sync::LazyLock::new(|| hermod_e2ee::RoomKey::from_bytes([11; 32]).id());
+        &ID
+    }
+
+    async fn local(db: &Db, name: &str) -> anyhow::Result<(i64, AccountSecret, Account)> {
+        let user = db.create_user(name, "a password").await?.id;
+        let key = AccountSecret::generate();
+        db.set_identity(user, &key.identity_info()).await?;
+        let person = db
+            .local_principal(&format!("{name}@{HOST}"), HOST)
+            .await?
+            .unwrap();
+        Ok((user, key, person))
+    }
+    fn admin(a: &Account) -> Admin {
+        Admin {
+            address: a.address.clone(),
+            level: Level::Owner,
+            key: a.identity.to_vec(),
+        }
+    }
+    struct Pair {
+        db: Db,
+        kim: i64,
+        sam: i64,
+        owner: AccountSecret,
+        incoming: AccountSecret,
+        candidate: Account,
+        holding: Id,
+    }
+    impl Pair {
+        async fn setup() -> anyhow::Result<Self> {
+            let db = Db::open_in_memory().await?;
+            let (kim, owner, account) = local(&db, "Kim").await?;
+            let (sam, incoming, candidate) = local(&db, "Sam").await?;
+            let roster = NextRoster::first(room()).roster(vec![admin(&account)]);
+            let state = ChannelState::start(room(), owner.sign_roster(&roster)).unwrap();
+            let maker = super::super::Maker {
+                user_id: kim,
+                per_account: 0,
+                private_per_account: 0,
+                staff: false,
+            };
+            assert_eq!(
+                db.create_private_channel(HOST, room(), &state, maker, Reach::Federated)
+                    .await?,
+                Ok(true)
+            );
+            let holding = Id(sqlx::query_scalar::<_, Vec<u8>>(
+                "SELECT holding FROM channel_owners",
+            )
+            .fetch_one(&db.pool)
+            .await?
+            .as_slice()
+            .try_into()?);
+            Ok(Self {
+                db,
+                kim,
+                sam,
+                owner,
+                incoming,
+                candidate,
+                holding,
+            })
+        }
+        async fn live(&self) -> anyhow::Result<Live> {
+            Ok(Live::load(
+                &mut *self.db.pool.acquire().await?,
+                room(),
+                HOST,
+                self.holding,
+            )
+            .await?
+            .unwrap())
+        }
+        async fn join(&self) -> anyhow::Result<()> {
+            let ticket = JoinTicket::random();
+            let accepted = self.incoming.sign_join_accept(
+                room(),
+                &self.candidate.address,
+                &ticket,
+                0,
+                false,
+                100,
+            );
+            let grant = self.owner.sign_ticket(
+                room(),
+                "kim@example.org",
+                (&ticket.hash(), &ticket.key()),
+                &TicketTerms::default(),
+                90,
+            );
+            self.db
+                .join_with_ticket(room(), self.sam, &accepted, &grant, None, false)
+                .await
+        }
+        async fn sign(
+            &self,
+            change: Change,
+            by_owner: bool,
+        ) -> anyhow::Result<Signed<OwnerChange>> {
+            let live = self.live().await?;
+            let (signer, actor) = if by_owner {
+                (&self.owner, live.assignment.owner.clone())
+            } else {
+                (&self.incoming, self.candidate.clone())
+            };
+            Ok(signer
+                .sign_owner_change(&OwnerChange {
+                    actor,
+                    operation: Id::fresh(),
+                    authority: live.head,
+                    assignment: live.assignment,
+                    change,
+                })
+                .unwrap())
+        }
+        async fn run(&self, action: &Action, by_owner: bool) -> anyhow::Result<bool> {
+            let live = self.live().await?;
+            let actor = if by_owner {
+                &live.assignment.owner
+            } else {
+                &self.candidate
+            };
+            let mut tx = self.db.begin_write().await?;
+            let accepted = apply(&mut tx, room(), HOST, actor, action, live.head.revision).await?;
+            if accepted {
+                tx.commit().await?
+            }
+            Ok(accepted)
+        }
+    }
+
+    #[tokio::test]
+    async fn private_transfer_requires_membership_locality_and_explicit_consent()
+    -> anyhow::Result<()> {
+        let pair = Pair::setup().await?;
+        let live = pair.live().await?;
+        let next = live
+            .state
+            .admins(None)
+            .unwrap()
+            .next()
+            .unwrap()
+            .roster(vec![admin(&pair.candidate)]);
+        let next = Carried {
+            roster: pair.owner.sign_roster(&next),
+            rules: None,
+        };
+        let handoff = |candidate: Account| Change::HandoverOffer {
+            candidate,
+            next_roster: Digest(next.roster.hash()),
+        };
+        let offer = pair.sign(handoff(pair.candidate.clone()), true).await?;
+        let ask = Action::Owner {
+            request: offer.clone(),
+        };
+        assert!(!pair.run(&ask, true).await?);
+        pair.db.note_member(room(), pair.sam).await?;
+        assert!(!pair.run(&ask, true).await?);
+        pair.join().await?;
+        let foreign = Account {
+            address: "sam@hermod.test".into(),
+            ..pair.candidate.clone()
+        };
+        let invalid = Action::Owner {
+            request: pair.sign(handoff(foreign), true).await?,
+        };
+        assert!(!pair.run(&invalid, true).await?);
+        assert!(pair.run(&ask, true).await?);
+        assert!(!pair.run(&ask, true).await?);
+        assert_eq!(pair.db.offers(pair.sam).await?.len(), 1);
+        assert!(pair.db.offers(pair.kim).await?.is_empty());
+        {
+            let mut conn = pair.db.pool.acquire().await?;
+            assert!(
+                view(&mut conn, room(), HOST, &pair.candidate, None, None)
+                    .await?
+                    .is_none()
+            );
+            assert!(
+                view(
+                    &mut conn,
+                    room(),
+                    HOST,
+                    &pair.candidate,
+                    Some("kim@example.org"),
+                    Some(offer.digest())
+                )
+                .await?
+                .is_none()
+            );
+            let private = view(
+                &mut conn,
+                room(),
+                HOST,
+                &pair.candidate,
+                None,
+                Some(offer.digest()),
+            )
+            .await?
+            .unwrap();
+            assert_eq!(private.pending, Some(offer.clone()));
+            assert!(private.successor.is_none());
+            let owner = view(
+                &mut conn,
+                room(),
+                HOST,
+                &live.assignment.owner,
+                Some("sam@example.org"),
+                None,
+            )
+            .await?
+            .unwrap();
+            assert_eq!(owner.candidate, Some(pair.candidate.clone()));
+        }
+        assert!(pair.db.begin_settlement(pair.kim, HOST).await.is_err());
+        for answer in [Reply::Decline, Reply::Accept] {
+            let reply = pair
+                .sign(
+                    Change::HandoverReply {
+                        offer: offer.digest(),
+                        answer,
+                        carried_rules: None,
+                    },
+                    false,
+                )
+                .await?;
+            let action = Action::TransferComplete {
+                transfer: Box::new(TransferComplete {
+                    consent: Consent {
+                        offer: offer.clone(),
+                        reply,
+                    },
+                    next: next.clone(),
+                }),
+            };
+            assert_eq!(pair.run(&action, false).await?, answer == Reply::Accept);
+        }
+        assert!(pair.db.begin_settlement(pair.sam, HOST).await.is_err());
+        pair.db.begin_settlement(pair.kim, HOST).await?;
+        let state = pair.db.channel_by_room(room()).await?.unwrap().1.unwrap();
+        assert_eq!(
+            state.admins(None).unwrap().roster.admins,
+            [admin(&pair.candidate)]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn leaving_the_channel_or_server_lapses_an_accepted_successor_and_tells_the_owner()
+    -> anyhow::Result<()> {
+        for close in [false, true] {
+            let pair = Pair::setup().await?;
+            pair.join().await?;
+            let grant = pair
+                .sign(
+                    Change::SuccessorOffer {
+                        candidate: pair.candidate.clone(),
+                    },
+                    true,
+                )
+                .await?;
+            let offer = grant.digest();
+            assert!(pair.run(&Action::Owner { request: grant }, true).await?);
+            let accept = Action::Owner {
+                request: pair
+                    .sign(
+                        Change::SuccessorReply {
+                            offer,
+                            answer: Reply::Accept,
+                        },
+                        false,
+                    )
+                    .await?,
+            };
+            assert!(pair.run(&accept, false).await?);
+            assert!(pair.db.next_notice(pair.kim, None).await?.is_none());
+            if close {
+                pair.db.begin_settlement(pair.sam, HOST).await?;
+                pair.db.erase_settled(pair.sam).await?;
+            } else {
+                assert!(pair.db.forget_member(room(), pair.sam).await?);
+                pair.join().await?;
+                assert!(!pair.run(&accept, false).await?);
+            }
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM channel_designations")
+                    .fetch_one(&pair.db.pool)
+                    .await?,
+                0
+            );
+            let Some(hermod_proto::ServerMessage::AccountControl { answer }) =
+                pair.db.next_notice(pair.kim, None).await?
+            else {
+                panic!("missing notice")
+            };
+            assert!(
+                matches!(*answer,wire::AccountResult::Change{notice:MemberNotice{change:ChannelNotice::SuccessorLapsed{offer:which},..}} if which==offer)
+            );
+            assert!(pair.db.next_notice(pair.sam, None).await?.is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bound_device_must_still_be_current_and_the_offer_cannot_be_replayed_as_a_different_attempt()
+    -> anyhow::Result<()> {
+        use hermod_e2ee::{Device, RoomKey};
+        use hermod_proto::{
+            binding::{Attempt, Operation, Pending},
+            keys::DeviceEntry,
+        };
+        let pair = Pair::setup().await?;
+        pair.join().await?;
+        let live = pair.live().await?;
+        let actor = live.assignment.owner;
+        let mut device = Device::open(None).await?;
+        device.bind(&actor.address).await?;
+        device.set_secret(pair.owner.clone()).await?;
+        let list = pair.owner.sign_device_list(
+            &actor.address,
+            1,
+            vec![DeviceEntry {
+                device: device.id().into(),
+                key: device.device_key(),
+            }],
+        );
+        assert!(pair.db.set_device_list(pair.kim, 1, &list, 0, &[]).await?);
+        let key = RoomKey::from_bytes([11; 32]);
+        let group = device.fresh_group(&key, 1)?;
+        let slot = device.enroll(&actor, &group)?;
+        let now = crate::history::now();
+        let pending = Pending::issue(
+            HOST.into(),
+            HOST.into(),
+            actor,
+            group.room.clone(),
+            Id::fresh(),
+            now,
+        )
+        .unwrap();
+        let proof = slot.proof(&device, HOST, pending.challenge(), &list)?;
+        let session = pending.accept(proof.clone(), &list, now).unwrap();
+        let who = Some(pair.candidate.address.as_str());
+        assert!(
+            pair.db
+                .owner_view(pair.sam, &session, who, None)
+                .await?
+                .is_none()
+        );
+        assert!(
+            pair.db
+                .owner_view(pair.kim, &session, who, None)
+                .await?
+                .is_some()
+        );
+        // These control writes use only the public group's identity and position.
+        sqlx::query("INSERT INTO room_generations(room,generation,revision,phase,epoch) VALUES(?,1,2,'active',3)")
+            .bind(&group.room).execute(&pair.db.pool).await?;
+        sqlx::query("INSERT INTO public_heads(room,generation,mls_group,position,signed_head,proposer,snapshot,sealed_info)
+            VALUES(?,1,?,x'',x'',x'',x'',x'')").bind(&group.room).bind(&group.group).execute(&pair.db.pool).await?;
+        let grant = pair
+            .sign(
+                Change::SuccessorOffer {
+                    candidate: pair.candidate.clone(),
+                },
+                true,
+            )
+            .await?;
+        let body = serde_json::to_vec(&Action::Owner { request: grant })?;
+        let mut a = Attempt {
+            group,
+            revision: 2,
+            control_revision: live.head.revision,
+            base: 3,
+            attempt: Id::fresh(),
+            operation: Operation::Control,
+        };
+        let request = device
+            .authorize_change(&proof, a.clone(), body.clone())
+            .unwrap();
+        assert!(
+            pair.db
+                .owner_submit(pair.sam, &session, &request)
+                .await?
+                .is_none()
+        );
+        for _ in 0..2 {
+            assert!(
+                matches!(pair.db.owner_submit(pair.kim,&session,&request).await?,Some(wire::Event::Received{request:d}) if d==request.digest())
+            );
+        }
+        a.attempt = Id::fresh();
+        let stale = device.authorize_change(&proof, a, body).unwrap();
+        assert!(
+            pair.db
+                .owner_submit(pair.kim, &session, &stale)
+                .await?
+                .is_none()
+        );
+        let revoked = pair.owner.sign_device_list(device.address(), 2, vec![]);
+        assert!(
+            pair.db
+                .set_device_list(pair.kim, 2, &revoked, 0, &[])
+                .await?
+        );
+        assert!(
+            pair.db
+                .owner_view(pair.kim, &session, who, None)
+                .await?
+                .is_none()
+        );
+        assert!(
+            pair.db
+                .owner_submit(pair.kim, &session, &request)
+                .await?
+                .is_none()
+        );
+        Ok(())
+    }
+}

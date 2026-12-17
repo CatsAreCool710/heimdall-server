@@ -846,6 +846,10 @@ Every `hermod-server user` command:
   Owners have accounts here. A private channel has one Owner. A public
   channel can have several. Changing the room key never changes owners.
   Members of other servers can moderate federated channels.
+  Handing over a private channel requires a signed acceptance from a
+  current local member. Naming a successor offers no early privileges.
+  Leaving the channel or server cancels the nomination. The Owner gets
+  a private notice, including after being offline.
 - `user second-factor-off NAME`: turns off the account's authenticator
   app, passkeys and backup codes; see
   [two-step verification](#two-step-verification).

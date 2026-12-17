@@ -112,7 +112,10 @@ fn kept_item(event: &RoomEvent) -> Option<(i64, DeliveryItem)> {
     })
 }
 
+mod binding;
+
 struct RoomConn {
+    binding: binding::Binding,
     tx: Sink,
     /// Whose it is: the account's address.
     account: String,
@@ -411,6 +414,7 @@ impl Rooms {
         self.conns.insert(
             self.next_conn,
             RoomConn {
+                binding: binding::Binding::default(),
                 tx,
                 account,
                 user_id,
@@ -2278,11 +2282,18 @@ async fn handle_inner(
         }));
     }
     match request {
-        RoomRequest::Group { .. } => send(RoomEvent::Error {
-            room: None,
-            request: None,
-            message: "A bound room session is required.".into(),
-        }),
+        RoomRequest::Group { action } => {
+            match binding::control(state, conn, user_id, *action).await? {
+                Some(answer) => send(RoomEvent::Group {
+                    answer: Box::new(answer),
+                }),
+                None => send(RoomEvent::Error {
+                    room: None,
+                    request: None,
+                    message: "That request needs a current device, channel and account.".into(),
+                }),
+            }
+        }
         RoomRequest::Directory {
             name,
             fresh,

@@ -35,6 +35,7 @@ mod listings;
 mod messages;
 mod name_controls;
 mod notices;
+mod ownership;
 mod reports;
 mod security;
 mod staff;
@@ -1133,6 +1134,7 @@ impl Db {
         id: i64,
     ) -> anyhow::Result<()> {
         Self::check_settled(conn, id).await?;
+        ownership::lapse(conn, id, None).await?;
         Self::forget_reporter(conn, id).await?;
         sqlx::query("DELETE FROM users WHERE id = ?")
             .bind(id)
@@ -1928,6 +1930,13 @@ impl Db {
             .bind(user_id)
             .execute(&mut *tx)
             .await?;
+        if expected.is_some_and(|old| {
+            serde_json::from_str::<IdentityInfo>(old)
+                .ok()
+                .is_none_or(|i| i.identity_key != identity.identity_key)
+        }) {
+            ownership::lapse(&mut tx, user_id, None).await?;
+        }
         if let Some(cert) = cert {
             sqlx::query("UPDATE devices SET cert = ? WHERE id = ? AND user_id = ?")
                 .bind(serde_json::to_string(cert)?)
@@ -3625,6 +3634,7 @@ mod tests {
             (9, "e96f3a2f96291aa6"),
             (10, "0da9afe47be6654d"),
             (11, "3e18b481fd77bb50"),
+            (12, "8c5339b17e15d685"),
         ];
         let found = MIGRATOR
             .iter()
