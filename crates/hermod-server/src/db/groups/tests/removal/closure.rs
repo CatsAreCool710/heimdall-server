@@ -18,9 +18,15 @@ pub(super) async fn exercise(
     assert!(!before.held);
     // This is a contact group with no channel membership rows.
     assert!(db.member_rooms(bo.user).await?.is_empty());
-    assert!(db.set_disabled("bo", true).await?);
+    assert!(
+        db.set_disabled(crate::db::RestrictionBy::operator(config), "bo", true)
+            .await?
+    );
     assert!(!kim.state(server).await?.open(&origin.key.key).unwrap().held);
-    assert!(db.set_disabled("bo", false).await?);
+    assert!(
+        db.set_disabled(crate::db::RestrictionBy::operator(config), "bo", false)
+            .await?
+    );
     let permit = db
         .send_permit(
             &name,

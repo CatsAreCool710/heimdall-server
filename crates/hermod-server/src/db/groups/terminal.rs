@@ -3,7 +3,7 @@
 use super::{live::Live, *};
 use hermod_proto::{
     binding::Account,
-    control::{AccountStanding, Issuance, Standing},
+    control::{AccountStanding, Standing},
     proposed::{Cause, Evidence},
 };
 
@@ -122,7 +122,7 @@ pub(in crate::db) async fn close(
     signer: &ed25519_dalek::SigningKey,
     permits: &permits::Permits,
 ) -> anyhow::Result<()> {
-    let row=sqlx::query("SELECT u.name_key,u.identity,u.local_only AS local,u.device_list,a.incarnation,a.standing_sequence,
+    let row=sqlx::query("SELECT u.name_key,u.identity,u.local_only AS local,u.device_list,a.incarnation,
         EXISTS(SELECT 1 FROM adoption_lifetimes d WHERE d.lifetime=a.incarnation) AS historical
         FROM users u JOIN account_lifetimes a ON a.account=u.id WHERE u.id=? AND a.fenced AND NOT u.pending")
         .bind(id).fetch_one(&mut *conn).await?;
@@ -144,36 +144,17 @@ pub(in crate::db) async fn close(
     let who = authority::principal(conn, &address, domain)
         .await?
         .context("Missing closing identity")?;
-    let key = super::signing_key(conn, key_id)
-        .await?
-        .context("Missing closing key")?;
+    ensure!(who.incarnation.0 == lifetime, "Closing authority changed");
     let now = crate::history::now();
-    ensure!(
-        who.incarnation.0 == lifetime
-            && key.valid_at(now)
-            && key.key.as_slice() == signer.verifying_key().as_bytes(),
-        "Closing authority changed"
-    );
-    let next = row
-        .try_get::<i64, _>("standing_sequence")?
-        .checked_add(1)
-        .context("Standing sequence exhausted")?;
-    let event = Signed::sign(
-        &AccountStanding {
-            issuer: Issuance {
-                domain: domain.into(),
-                generation: key.generation,
-                key: key_id.into(),
-                at: now,
-            },
-            account: who.clone(),
-            sequence: u64::try_from(next)?,
-            event: Id::fresh(),
-            standing: Standing::Closed,
-        },
+    let issuer = super::super::standing::Issuer {
+        domain,
+        id: key_id,
         signer,
-    )
-    .context("Unable to sign closure")?;
+        now,
+    };
+    let event = issuer
+        .sign(conn, &who, Id::fresh(), Standing::Closed)
+        .await?;
     let final_list = row
         .try_get::<Option<&str>, _>("device_list")?
         .map(serde_json::from_str::<hermod_proto::keys::SignedDeviceList>)

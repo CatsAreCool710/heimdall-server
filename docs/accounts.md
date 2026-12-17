@@ -797,13 +797,12 @@ Every `hermod-server user` command:
 - `user make-moderator NAME`: makes the account a Moderator.
 - `user remove-moderator NAME`: takes away the Moderator role. An Admin or
   Owner stays one.
-- `user disable NAME`: stops the account logging in, without deleting it,
-  and logs out its devices. This works on Owners too. The server signs
-  that it banned the account, with its server key, and the members of
-  the account's conversations take its devices out of their encryption;
-  see [closed accounts](#closed-accounts).
-- `user enable NAME`: lets a disabled account log in again. Its devices
-  join their conversations again when they are used.
+- `user disable NAME` prevents login and logs out the account's devices.
+  The account keeps its memberships. Its channels pause while it is
+  disabled, including channels with another Owner.
+- `user enable NAME` lifts that disable. A separate timed suspension
+  or another Owner's restriction remains in force. Each signed release
+  identifies the exact restriction it ends.
 - `user warn NAME TEXT`: sends the account a warning from
   the server's Admins; see [warnings](#warnings).
 - `user suspend NAME --for TIME [--reason TEXT]`: keeps

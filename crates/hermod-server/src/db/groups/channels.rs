@@ -163,6 +163,25 @@ pub(in crate::db) async fn changed(
     live.bump(conn).await
 }
 
+/// A pure access change invalidates every outstanding attempt. It does
+/// not change who was banned, or the signed evidence for that ban.
+pub(in crate::db) async fn access_changed(
+    conn: &mut SqliteConnection,
+    room: &str,
+    permits: &permits::Permits,
+) -> anyhow::Result<()> {
+    permits.pause(room);
+    if let Some(mut live) = Live::load(conn, room).await? {
+        let next = revision(conn, room).await?;
+        ensure!(next >= live.at.control_revision, "Stale control revision");
+        if next != live.at.control_revision {
+            live.at.control_revision = next;
+            live.bump(conn).await?;
+        }
+    }
+    Ok(())
+}
+
 async fn revision(conn: &mut SqliteConnection, room: &str) -> anyhow::Result<u64> {
     Ok(u64::try_from(sqlx::query_scalar::<_,i64>("SELECT x.revision FROM channels c JOIN channel_controls x ON x.channel=c.id WHERE c.room_id=?")
         .bind(room).fetch_one(conn).await?)?)

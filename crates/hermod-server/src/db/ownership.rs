@@ -853,11 +853,29 @@ mod tests {
         assert_eq!(grown.assignment, live.assignment);
         assert_eq!(grown.state.admins(None).unwrap().roster, next);
         let now = crate::history::now();
-        pair.db.suspend("Kim", now + 3600, "review").await?;
-        pair.db.suspend("Sam", now + 3600, "review").await?;
-        pair.db.unsuspend("Sam", now).await?;
+        pair.db
+            .suspend(
+                crate::db::RestrictionBy::fixture(),
+                "Kim",
+                now + 3600,
+                "review",
+            )
+            .await?;
+        pair.db
+            .suspend(
+                crate::db::RestrictionBy::fixture(),
+                "Sam",
+                now + 3600,
+                "review",
+            )
+            .await?;
+        pair.db
+            .unsuspend(crate::db::RestrictionBy::fixture(), "Sam", now)
+            .await?;
         assert!(pair.db.channel_suspended(room()).await?);
-        pair.db.unsuspend("Kim", now).await?;
+        pair.db
+            .unsuspend(crate::db::RestrictionBy::fixture(), "Kim", now)
+            .await?;
         assert!(!pair.db.channel_suspended(room()).await?);
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM channel_owners WHERE active")
@@ -878,7 +896,10 @@ mod tests {
         let count = || {
             sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM channel_holds").fetch_one(&db.pool)
         };
-        assert!(db.suspend("Kim", until, "review").await?);
+        assert!(
+            db.suspend(crate::db::RestrictionBy::fixture(), "Kim", until, "review")
+                .await?
+        );
         assert!(db.channel_suspended(room()).await?);
         assert_eq!(count().await?, 1);
         let first: Vec<u8> = sqlx::query_scalar("SELECT source FROM channel_holds")
@@ -898,12 +919,23 @@ mod tests {
                 .suspension(now)
                 .is_some()
         );
-        assert!(db.suspend("Kim", until + 60, "review").await?);
+        assert!(
+            db.suspend(
+                crate::db::RestrictionBy::fixture(),
+                "Kim",
+                until + 60,
+                "review"
+            )
+            .await?
+        );
         let second: Vec<u8> = sqlx::query_scalar("SELECT source FROM channel_holds")
             .fetch_one(&db.pool)
             .await?;
         assert_ne!(first, second);
-        assert!(db.set_disabled("Kim", true).await?);
+        assert!(
+            db.set_disabled(crate::db::RestrictionBy::fixture(), "Kim", true)
+                .await?
+        );
         assert_eq!(count().await?, 2);
         sqlx::query(
             "INSERT INTO channel_holds(channel,started) SELECT id,unixepoch() FROM channels",
@@ -916,7 +948,10 @@ mod tests {
         db.expire_freezes(until + 60).await?;
         assert_eq!(count().await?, 2);
         assert!(db.channel_suspended(room()).await?);
-        assert!(db.set_disabled("Kim", false).await?);
+        assert!(
+            db.set_disabled(crate::db::RestrictionBy::fixture(), "Kim", false)
+                .await?
+        );
         assert_eq!(count().await?, 1);
         assert!(db.channel_suspended(room()).await?);
         sqlx::query("DELETE FROM channel_holds WHERE source IS NULL")
@@ -1112,10 +1147,21 @@ mod tests {
         };
         assert!(eligible().await?);
         pair.db
-            .suspend("Sam", crate::history::now() + 3600, "review")
+            .suspend(
+                crate::db::RestrictionBy::fixture(),
+                "Sam",
+                crate::history::now() + 3600,
+                "review",
+            )
             .await?;
         assert!(!eligible().await?);
-        pair.db.unsuspend("Sam", crate::history::now()).await?;
+        pair.db
+            .unsuspend(
+                crate::db::RestrictionBy::fixture(),
+                "Sam",
+                crate::history::now(),
+            )
+            .await?;
         assert!(eligible().await?);
         assert!(pair.db.forget_member(room(), pair.sam).await?);
         pair.db.note_member(room(), pair.sam).await?;

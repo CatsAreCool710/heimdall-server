@@ -125,19 +125,6 @@ impl Db {
         Ok(closure.and_then(|c| serde_json::from_str(&c).ok()))
     }
 
-    /// The closures not yet sent to other servers, and marks them sent.
-    pub async fn take_unsent_closures(&self) -> anyhow::Result<Vec<ServerAccountClosure>> {
-        let closures: Vec<String> = sqlx::query_scalar(
-            "UPDATE account_closures SET sent = 1 WHERE sent = 0 AND local = 0 RETURNING closure",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(closures
-            .iter()
-            .filter_map(|c| serde_json::from_str(c).ok())
-            .collect())
-    }
-
     /// The closure of the account at `address`, if its server closed it.
     pub async fn closure(&self, address: &str) -> anyhow::Result<Option<ServerAccountClosure>> {
         let closure: Option<String> =

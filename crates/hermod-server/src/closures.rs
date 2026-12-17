@@ -106,9 +106,14 @@ mod tests {
         let sam = db.create_user("Sam", "sam password").await.unwrap();
         db.note_member("den", sam.id).await.unwrap();
         assert!(
-            db.suspend("Sam", history::now() + 3600, "a while")
-                .await
-                .unwrap()
+            db.suspend(
+                crate::db::RestrictionBy::fixture(),
+                "Sam",
+                history::now() + 3600,
+                "a while"
+            )
+            .await
+            .unwrap()
         );
         assert!(db.dues("den").await.unwrap().is_empty());
         assert_eq!(db.closure("sam@example.org").await.unwrap(), None);

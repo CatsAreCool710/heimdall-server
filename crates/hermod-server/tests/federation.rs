@@ -1734,10 +1734,8 @@ async fn a_server_holds_its_own_people_to_what_a_rooms_server_allows() {
     assert!(heard <= 40, "{heard}");
 }
 
-/// What only an account's own server can say of it reaches the rooms
-/// it is in on another server: its new device list, and its closure
-/// when that server's staff disable it. Someone else there carries it
-/// out.
+/// A home sends a new signed list. A reversible disable never supplies
+/// a closure, even on a fresh remote directory lookup.
 #[tokio::test]
 async fn an_accounts_server_tells_the_rooms_it_is_in_elsewhere() {
     let both = servers(&[ORG, NET], |_, _| {}).await;
@@ -1782,13 +1780,47 @@ async fn an_accounts_server_tells_the_rooms_it_is_in_elsewhere() {
         name: "Sam".into(),
     }))
     .await;
-    let (carry, closed) = kim.find(due).await;
-    let Due::Closed { closure } = closed else {
-        panic!("not a closure: {closed:?}");
-    };
-    assert!(carry);
-    assert_eq!(closure.account, sam.address);
-    assert_eq!(closure.kind, hermod_proto::due::ClosureKind::Banned);
+    ana.wait(|m| match m {
+        ServerMessage::AdminState { accounts, .. }
+            if accounts.iter().any(|a| a.name == "Sam" && a.disabled) =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    assert!(net.db.closure(&sam.address).await.unwrap().is_none());
+    kim.ask(RoomRequest::Directory {
+        name: sam.address.clone(),
+        fresh: true,
+        log_size: None,
+    })
+    .await;
+    kim.find(|e| match e {
+        RoomEvent::DirectoryEntry {
+            identity,
+            closed,
+            problem,
+            ..
+        } => {
+            assert!(identity.is_none() && closed.is_none() && problem.is_none());
+            Some(())
+        }
+        RoomEvent::Due {
+            due: Due::Closed { .. },
+            ..
+        } => panic!("a reversible disable was sent as final"),
+        _ => None,
+    })
+    .await;
+    assert!(
+        org.db
+            .dues(&key.id())
+            .await
+            .unwrap()
+            .iter()
+            .all(|(_, d)| !matches!(d, Due::Closed { .. }))
+    );
 }
 
 /// An account signs a new device list while its server has no link up

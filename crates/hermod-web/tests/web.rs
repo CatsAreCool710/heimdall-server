@@ -906,7 +906,20 @@ async fn a_suspended_staff_member_has_no_web_session() {
     assert_eq!(status, StatusCode::OK);
 
     let until = hermod_server::history::now() + 3600;
-    assert!(site.db.suspend("Ada", until, "Cool off.").await.unwrap());
+    assert!(
+        site.db
+            .suspend(
+                hermod_server::db::RestrictionBy::operator(&Config {
+                    domain: "example.org".into(),
+                    ..Default::default()
+                }),
+                "Ada",
+                until,
+                "Cool off."
+            )
+            .await
+            .unwrap()
+    );
     let suspended = || async {
         site.db
             .find_user("Ada")

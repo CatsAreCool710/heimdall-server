@@ -224,16 +224,25 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
             reason,
             report,
         } => {
-            let done =
-                crate::actions::suspend(db, by(), &name, seconds, &reason, report.as_deref())
-                    .await
-                    .map_err(internal)??;
+            let done = crate::actions::suspend(
+                db,
+                &state.config,
+                by(),
+                &name,
+                seconds,
+                &reason,
+                report.as_deref(),
+            )
+            .await
+            .map_err(internal)??;
             crate::actions::enforce(state).await.map_err(internal)?;
             done
         }
-        AdminRequest::Unsuspend { name } => crate::actions::unsuspend(db, by(), &name)
-            .await
-            .map_err(internal)??,
+        AdminRequest::Unsuspend { name } => {
+            crate::actions::unsuspend(db, &state.config, by(), &name)
+                .await
+                .map_err(internal)??
+        }
         AdminRequest::Restrict {
             name,
             reason,
@@ -327,34 +336,22 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
                 ));
             }
             crate::actions::below(actor, &account)?;
-            db.set_disabled(&account.username, true)
-                .await
-                .map_err(internal)?;
+            let admin = format!("{}@{}", actor.username, state.config.domain);
+            db.set_disabled(
+                crate::db::RestrictionBy {
+                    config: &state.config,
+                    actor: &admin,
+                    report: None,
+                },
+                &account.username,
+                true,
+            )
+            .await
+            .map_err(internal)?;
             crate::actions::empty_suspended(state)
                 .await
                 .map_err(internal)?;
             db.revoke_all_tokens(account.id).await.map_err(internal)?;
-            let rooms = crate::closures::close(
-                db,
-                &state.config,
-                &account,
-                hermod_proto::due::ClosureKind::Banned,
-            )
-            .await
-            .map_err(internal)?;
-            for room in rooms {
-                crate::dues::assign(state, &room, std::time::Instant::now())
-                    .await
-                    .map_err(internal)?;
-            }
-            crate::dues::send_closures(state).await.map_err(internal)?;
-            let by = format!("{}@{}", actor.username, state.config.domain);
-            let about = format!("{}@{}", account.username, state.config.domain);
-            db.audit(&by, crate::actions::did::DISABLED, &about, None, "")
-                .await
-                .map_err(internal)?;
-            // Its devices are logged out, and vanish from the directory,
-            // so the others in its conversations take them out.
             state
                 .hub
                 .lock()
@@ -377,17 +374,18 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
                 ));
             }
             crate::actions::below(actor, &account)?;
-            db.set_disabled(&account.username, false)
-                .await
-                .map_err(internal)?;
-            crate::closures::reopen(db, &state.config, &account.username)
-                .await
-                .map_err(internal)?;
-            let by = format!("{}@{}", actor.username, state.config.domain);
-            let about = format!("{}@{}", account.username, state.config.domain);
-            db.audit(&by, crate::actions::did::ENABLED, &about, None, "")
-                .await
-                .map_err(internal)?;
+            let admin = format!("{}@{}", actor.username, state.config.domain);
+            db.set_disabled(
+                crate::db::RestrictionBy {
+                    config: &state.config,
+                    actor: &admin,
+                    report: None,
+                },
+                &account.username,
+                false,
+            )
+            .await
+            .map_err(internal)?;
             format!("Enabled {}.", account.username)
         }
         AdminRequest::Announce { text } => {

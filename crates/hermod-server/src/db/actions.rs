@@ -18,8 +18,15 @@ pub struct WaitingWarning {
 impl Db {
     /// Suspends an account until `until` (Unix time), with what the
     /// staff said. False if there is no such account.
-    pub async fn suspend(&self, username: &str, until: i64, reason: &str) -> anyhow::Result<bool> {
+    pub async fn suspend(
+        &self,
+        by: super::RestrictionBy<'_>,
+        username: &str,
+        until: i64,
+        reason: &str,
+    ) -> anyhow::Result<bool> {
         self.change_freeze(
+            by,
             username,
             super::freezes::Change::Suspend { until, reason },
             crate::history::now(),
@@ -29,8 +36,13 @@ impl Db {
 
     /// Ends an account's suspension. False if it was not suspended at
     /// `now`, or there is no such account.
-    pub async fn unsuspend(&self, username: &str, now: i64) -> anyhow::Result<bool> {
-        self.change_freeze(username, super::freezes::Change::Resume, now)
+    pub async fn unsuspend(
+        &self,
+        by: super::RestrictionBy<'_>,
+        username: &str,
+        now: i64,
+    ) -> anyhow::Result<bool> {
+        self.change_freeze(by, username, super::freezes::Change::Resume, now)
             .await
     }
 

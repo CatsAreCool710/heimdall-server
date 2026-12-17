@@ -14,7 +14,8 @@ pub mod actions;
 mod admin;
 mod auth;
 pub mod clock;
-pub mod closures;
+#[cfg(test)]
+mod closures;
 pub mod config;
 pub mod crash;
 pub mod db;

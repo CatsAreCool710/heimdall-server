@@ -1092,26 +1092,14 @@ async fn user_command(
                 .find_user(&name)
                 .await?
                 .with_context(|| format!("No account named {name}."))?;
-            db.set_disabled(&name, true).await?;
-            db.revoke_all_tokens(account.id).await?;
-            // Signed for the members of its conversations, who take its
-            // devices out of their encryption.
             let runtime = FileConfig::load(config)?.runtime();
-            hermod_server::closures::close(
-                db,
-                &runtime,
-                &account,
-                hermod_proto::due::ClosureKind::Banned,
+            db.set_disabled(
+                hermod_server::db::RestrictionBy::operator(&runtime),
+                &account.username,
+                true,
             )
             .await?;
-            db.audit(
-                hermod_server::reports::OPERATOR,
-                hermod_server::actions::did::DISABLED,
-                &format!("{}@{domain}", account.username),
-                None,
-                "",
-            )
-            .await?;
+            db.revoke_all_tokens(account.id).await?;
             say!(
                 "Disabled {name} and logged out their devices. If the server is running, connections already open end within 30 seconds."
             );
@@ -1121,15 +1109,11 @@ async fn user_command(
                 .find_user(&name)
                 .await?
                 .with_context(|| format!("No account named {name}."))?;
-            db.set_disabled(&name, false).await?;
             let runtime = FileConfig::load(config)?.runtime();
-            hermod_server::closures::reopen(db, &runtime, &account.username).await?;
-            db.audit(
-                hermod_server::reports::OPERATOR,
-                hermod_server::actions::did::ENABLED,
-                &format!("{}@{domain}", account.username),
-                None,
-                "",
+            db.set_disabled(
+                hermod_server::db::RestrictionBy::operator(&runtime),
+                &account.username,
+                false,
             )
             .await?;
             say!("Enabled {name}.");
@@ -1145,6 +1129,7 @@ async fn user_command(
             let by = hermod_server::actions::By::operator(domain);
             let done = hermod_server::actions::suspend(
                 db,
+                &FileConfig::load(config)?.runtime(),
                 by,
                 &name,
                 suspend_seconds(&time)?,
@@ -1159,9 +1144,14 @@ async fn user_command(
         }
         UserCommand::Unsuspend { name } => {
             let by = hermod_server::actions::By::operator(domain);
-            let done = hermod_server::actions::unsuspend(db, by, &name)
-                .await?
-                .map_err(anyhow::Error::msg)?;
+            let done = hermod_server::actions::unsuspend(
+                db,
+                &FileConfig::load(config)?.runtime(),
+                by,
+                &name,
+            )
+            .await?
+            .map_err(anyhow::Error::msg)?;
             say!("{done}");
         }
         UserCommand::Restrict { name, reason } => {

@@ -219,6 +219,7 @@ pub async fn warn(
 /// Suspends an account for `seconds` from now.
 pub async fn suspend(
     db: &Db,
+    config: &crate::Config,
     by: By<'_>,
     name: &str,
     seconds: u64,
@@ -254,20 +255,13 @@ pub async fn suspend(
         Err(problem) => return Ok(Err(problem)),
     };
     let until = now().saturating_add(i64::try_from(seconds).unwrap_or(i64::MAX));
-    db.suspend(&account.username, until, &reason).await?;
-    let about = format!("{}@{}", account.username, by.domain);
-    let detail = match reason.as_str() {
-        "" => format!("until {}", crate::clock::utc_words(until)),
-        reason => format!("until {}: {reason}", crate::clock::utc_words(until)),
+    let actor = by.name();
+    let staff = crate::db::RestrictionBy {
+        config,
+        actor: &actor,
+        report: report.as_deref(),
     };
-    db.audit(
-        &by.name(),
-        did::SUSPENDED,
-        &about,
-        report.as_deref(),
-        &detail,
-    )
-    .await?;
+    db.suspend(staff, &account.username, until, &reason).await?;
     Ok(Ok(format!(
         "Suspended {} until {}. The suspension ends by itself.",
         account.username,
@@ -276,7 +270,12 @@ pub async fn suspend(
 }
 
 /// Ends an account's suspension early.
-pub async fn unsuspend(db: &Db, by: By<'_>, name: &str) -> anyhow::Result<Result<String, String>> {
+pub async fn unsuspend(
+    db: &Db,
+    config: &crate::Config,
+    by: By<'_>,
+    name: &str,
+) -> anyhow::Result<Result<String, String>> {
     let account = match local(db, by, name).await? {
         Ok(account) => account,
         Err(problem) => return Ok(Err(problem)),
@@ -287,12 +286,15 @@ pub async fn unsuspend(db: &Db, by: By<'_>, name: &str) -> anyhow::Result<Result
     if let Err(problem) = by.may(&account, "lift the suspension of") {
         return Ok(Err(problem));
     }
-    if !db.unsuspend(&account.username, now()).await? {
+    let actor = by.name();
+    let staff = crate::db::RestrictionBy {
+        config,
+        actor: &actor,
+        report: None,
+    };
+    if !db.unsuspend(staff, &account.username, now()).await? {
         return Ok(Err(format!("{} is not suspended.", account.username)));
     }
-    let about = format!("{}@{}", account.username, by.domain);
-    db.audit(&by.name(), did::UNSUSPENDED, &about, None, "")
-        .await?;
     Ok(Ok(format!("{} can log in again.", account.username)))
 }
 

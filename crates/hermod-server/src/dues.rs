@@ -139,21 +139,6 @@ pub(crate) async fn in_rooms_of(
     Ok(())
 }
 
-/// Sends the closures this server made since it last looked to the
-/// hubs it has live links to. A hub with no link learns of one from the
-/// account's directory entry.
-pub(crate) async fn send_closures(state: &AppState) -> anyhow::Result<()> {
-    let Some(federation) = &state.federation else {
-        return Ok(());
-    };
-    for closure in state.db.take_unsent_closures().await? {
-        federation
-            .tell_hubs(&state.db, &Due::Closed { closure })
-            .await?;
-    }
-    Ok(())
-}
-
 /// A connection opened `room`: if dues wait there and nobody carries
 /// them, someone is asked, after a restart too.
 pub(crate) async fn opened(state: &AppState, room: &str) -> anyhow::Result<()> {
@@ -227,11 +212,6 @@ pub(crate) async fn sweeper(state: AppState) {
             }
             if let Err(e) = pick_up(&state).await {
                 tracing::error!("asking for dues raised elsewhere: {e:#}");
-            }
-            // The live change owns delivery through its session teardown.
-            let _publishing = state.account_changes.lock().await;
-            if let Err(e) = send_closures(&state).await {
-                tracing::error!("telling other servers of closed accounts: {e:#}");
             }
         }
         if swept.elapsed() >= Duration::from_secs(3600) {

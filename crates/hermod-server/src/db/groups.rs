@@ -34,7 +34,10 @@ mod replay;
 mod snapshot;
 pub(super) mod terminal;
 
-async fn signing_key(conn: &mut SqliteConnection, id: &str) -> anyhow::Result<Option<ServerKey>> {
+pub(super) async fn signing_key(
+    conn: &mut SqliteConnection,
+    id: &str,
+) -> anyhow::Result<Option<ServerKey>> {
     let Some(r) = sqlx::query(
         "SELECT generation,public_key,valid_from,valid_to FROM signing_generations
         WHERE key_id=? AND revoked_at IS NULL",

@@ -45,6 +45,8 @@ mod retirements;
 mod rotation;
 mod security;
 mod staff;
+mod standing;
+pub use freezes::RestrictionBy;
 mod tickets;
 mod uploads;
 pub use accounts::NewInvite;
@@ -1079,8 +1081,14 @@ impl Db {
 
     /// Disables or enables an account. Disabling moves its auth generation
     /// on, which ends its open connections.
-    pub async fn set_disabled(&self, username: &str, disabled: bool) -> anyhow::Result<bool> {
+    pub async fn set_disabled(
+        &self,
+        by: RestrictionBy<'_>,
+        username: &str,
+        disabled: bool,
+    ) -> anyhow::Result<bool> {
         self.change_freeze(
+            by,
             username,
             freezes::Change::Disable(disabled),
             crate::history::now(),
@@ -3410,6 +3418,10 @@ impl Db {
             .await?;
         if crate::clock::may_delete_by_time() {
             self.retire_unopened(crate::history::now()).await?;
+            sqlx::query("DELETE FROM signed_standing WHERE issued<? AND
+                NOT EXISTS(SELECT 1 FROM account_freezes f WHERE f.event=signed_standing.event)
+                AND NOT EXISTS(SELECT 1 FROM account_lifetimes a WHERE a.incarnation=signed_standing.lifetime AND a.standing_sequence=signed_standing.sequence)")
+                .bind(crate::history::now()-30*86400).execute(&self.pool).await?;
             sqlx::query("DELETE FROM adoption_lifetimes WHERE NOT EXISTS(SELECT 1 FROM room_generations WHERE phase='awaiting')")
                 .execute(&self.pool).await?;
             // A verified open can hold an old group beyond the ordinary
@@ -3679,6 +3691,7 @@ mod tests {
             (23, "39541563cfcf7964"),
             (24, "6defd68ff8885cc1"),
             (25, "ae23ef4f49f01235"),
+            (26, "a31e1bb1bd00a3b9"),
         ];
         let found = MIGRATOR
             .iter()
@@ -3978,9 +3991,13 @@ mod tests {
         );
         db.revoke_all_tokens(kim.id).await.unwrap();
         assert_eq!(generation(&db).await, 2);
-        db.set_disabled("Kim", true).await.unwrap();
+        db.set_disabled(crate::db::RestrictionBy::fixture(), "Kim", true)
+            .await
+            .unwrap();
         assert_eq!(generation(&db).await, 3);
-        db.set_disabled("Kim", false).await.unwrap();
+        db.set_disabled(crate::db::RestrictionBy::fixture(), "Kim", false)
+            .await
+            .unwrap();
         assert_eq!(generation(&db).await, 3, "enabling ends nothing");
         db.set_admin("Kim", true).await.unwrap();
         assert_eq!(generation(&db).await, 3);
@@ -4032,12 +4049,18 @@ mod tests {
         assert!(db.verify("Kim", "first password").await.is_err());
         db.verify("Kim", "second password").await.unwrap();
 
-        assert!(db.set_disabled("Kim", true).await.unwrap());
+        assert!(
+            db.set_disabled(crate::db::RestrictionBy::fixture(), "Kim", true)
+                .await
+                .unwrap()
+        );
         assert!(matches!(
             db.verify("Kim", "second password").await,
             Err(AuthError::Disabled)
         ));
-        db.set_disabled("Kim", false).await.unwrap();
+        db.set_disabled(crate::db::RestrictionBy::fixture(), "Kim", false)
+            .await
+            .unwrap();
 
         db.create_user("Sam", "sam password").await.unwrap();
         let names: Vec<_> = db
@@ -4467,7 +4490,9 @@ mod tests {
         db.ack_inbox(kim.id, item.id).await.unwrap();
         assert!(db.inbox(kim.id).await.unwrap().is_empty());
         assert_eq!(db.inbox_owner("nobody").await.unwrap(), None);
-        db.set_disabled("Kim", true).await.unwrap();
+        db.set_disabled(crate::db::RestrictionBy::fixture(), "Kim", true)
+            .await
+            .unwrap();
         assert_eq!(db.inbox_owner("kim").await.unwrap(), None);
         assert_eq!(db.directory("kim").await.unwrap(), None);
     }
@@ -4850,14 +4875,18 @@ mod tests {
         );
 
         // Disabled accounts' tokens stop working.
-        db.set_disabled("Kim", true).await.unwrap();
+        db.set_disabled(crate::db::RestrictionBy::fixture(), "Kim", true)
+            .await
+            .unwrap();
         assert!(
             db.use_token(&device, TokenKind::Device)
                 .await
                 .unwrap()
                 .is_none()
         );
-        db.set_disabled("Kim", false).await.unwrap();
+        db.set_disabled(crate::db::RestrictionBy::fixture(), "Kim", false)
+            .await
+            .unwrap();
 
         // Someone else cannot revoke Kim's device; Kim can.
         let sam = db.create_user("Sam", "sam password").await.unwrap();

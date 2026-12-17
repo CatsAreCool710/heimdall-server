@@ -86,6 +86,14 @@ struct Server {
     db: Db,
 }
 
+fn operator() -> hermod_server::db::RestrictionBy<'static> {
+    static CONFIG: std::sync::LazyLock<Config> = std::sync::LazyLock::new(|| Config {
+        domain: "example.org".into(),
+        ..Default::default()
+    });
+    hermod_server::db::RestrictionBy::operator(&CONFIG)
+}
+
 /// Starts a server for `example.org` with accounts Kim, Sam and Ana.
 /// A channel admin in these tests: an account's identity key, the one
 /// admin on the channel's first roster.
@@ -915,7 +923,11 @@ async fn changes_made_outside_the_server_end_open_connections() {
         .await
         .unwrap();
     assert!(ended(&mut laptop).await.contains("password"));
-    server.db.set_disabled("Sam", true).await.unwrap();
+    server
+        .db
+        .set_disabled(operator(), "Sam", true)
+        .await
+        .unwrap();
     assert!(ended(&mut sam).await.contains("disabled"));
     server.db.delete_user("Ana").await.unwrap();
     assert!(ended(&mut ana).await.contains("deleted"));
@@ -993,7 +1005,11 @@ async fn login_rules() {
     login(&server.url, "kim@EXAMPLE.org").await;
     login(&server.url, "sAM").await;
 
-    server.db.set_disabled("Ana", true).await.unwrap();
+    server
+        .db
+        .set_disabled(operator(), "Ana", true)
+        .await
+        .unwrap();
     assert!(is_error(
         attempt("Ana", PASSWORD, PROTOCOL_VERSION).await,
         "disabled"
@@ -1633,9 +1649,8 @@ async fn admins_approve_sign_ups_and_disable_accounts() {
     assert!(
         matches!(recv_event(&mut sam.ws).await, ServerMessage::Error { message } if message.contains("disabled"))
     );
-    // Gone from the directory, with the server's signed word that it
-    // banned him, so the others in his conversations take his devices
-    // out on it.
+    // Loss of login and visibility is reversible. No removal proof
+    // goes to someone looking up a disabled account.
     send_room(
         &mut kim,
         RoomRequest::Directory {
@@ -1645,23 +1660,48 @@ async fn admins_approve_sign_ups_and_disable_accounts() {
         },
     )
     .await;
-    let RoomEvent::DirectoryEntry {
-        identity: None,
-        closed: Some(closure),
-        ..
-    } = recv_room(&mut kim).await
-    else {
-        panic!("no closure in Sam's entry");
+    assert!(matches!(
+        recv_room(&mut kim).await,
+        RoomEvent::DirectoryEntry {
+            identity: None,
+            closed: None,
+            ..
+        }
+    ));
+    assert!(
+        server
+            .db
+            .closure("sam@example.org")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    send(
+        &mut kim,
+        ClientMessage::Admin(AdminRequest::Enable { name: "Sam".into() }),
+    )
+    .await;
+    let ServerMessage::AdminState { accounts, .. } = admin_state(&mut kim).await else {
+        unreachable!()
     };
-    assert_eq!(closure.account, "sam@example.org");
-    assert_eq!(closure.kind, hermod_proto::due::ClosureKind::Banned);
-    let ServerMessage::Welcome { server_keys, .. } =
-        login_as(&server.url, "Kim", "kim-other").await.1
-    else {
-        panic!("no welcome");
-    };
-    assert!(closure.holds("example.org", &server_keys));
-
+    assert!(accounts.iter().any(|a| a.name == "Sam" && !a.disabled));
+    send_room(
+        &mut kim,
+        RoomRequest::Directory {
+            name: "Sam".into(),
+            fresh: true,
+            log_size: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_room(&mut kim).await,
+        RoomEvent::DirectoryEntry {
+            identity: Some(_),
+            closed: None,
+            ..
+        }
+    ));
     // Admins cannot lock themselves out.
     send(
         &mut kim,
@@ -8507,7 +8547,7 @@ async fn staff_lift_nothing_of_their_own_or_of_those_at_their_level() {
     // next looks, Sam's app is still connected: it lifts nothing, and
     // does nothing else as one of the staff either.
     assert!(
-        db.suspend("Sam", later, "From the command line.")
+        db.suspend(operator(), "Sam", later, "From the command line.")
             .await
             .unwrap()
     );
@@ -8543,7 +8583,7 @@ async fn staff_lift_nothing_of_their_own_or_of_those_at_their_level() {
     let done = admin_said(&mut kim, AdminRequest::Unsuspend { name: named("Ana") }).await;
     assert_eq!(done, "Ana can log in again.");
     assert!(
-        db.unsuspend("Sam", hermod_server::history::now())
+        db.unsuspend(operator(), "Sam", hermod_server::history::now())
             .await
             .unwrap()
     );
@@ -8580,7 +8620,7 @@ async fn staff_lift_nothing_of_their_own_or_of_those_at_their_level() {
         "at your level or above",
     )
     .await;
-    assert!(db.set_disabled("Sam", true).await.unwrap());
+    assert!(db.set_disabled(operator(), "Sam", true).await.unwrap());
     admin_says_no(
         &mut kim,
         AdminRequest::Enable { name: named("Sam") },
@@ -8829,7 +8869,13 @@ async fn a_suspended_account_cannot_log_in_until_the_time_has_passed() {
     // command line does it, straight to the database; the running
     // server ends the connection.
     let soon = hermod_server::history::now() + 2;
-    assert!(server.db.suspend("Sam", soon, "").await.unwrap());
+    assert!(
+        server
+            .db
+            .suspend(operator(), "Sam", soon, "")
+            .await
+            .unwrap()
+    );
     let (told, reason) = ended_suspended(&mut sam).await;
     assert_eq!((told, reason.as_str()), (soon, ""));
     tokio::time::sleep(Duration::from_millis(2300)).await;
