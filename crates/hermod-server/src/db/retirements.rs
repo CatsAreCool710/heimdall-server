@@ -161,7 +161,7 @@ mod tests {
             staff: false,
         };
         assert!(
-            db.create_private_channel(host, &room, &state, maker, Reach::Local)
+            db.create_private_channel(host, &key.auth_key(), &state, maker, Reach::Local)
                 .await?
                 .unwrap()
         );

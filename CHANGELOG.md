@@ -12,6 +12,9 @@ Start with an empty database and a configuration file that `hermod-server config
 
 ### Accounts and logging in
 
+- Derive public channel rooms separately from private rooms. Check the authentication key on private creation. Names can no longer displace a private channel.
+- At first startup close old public rooms and proven private occupations of former public rooms. Preserve ordinary private rooms and their listings.
+
 - Sign an idle observation for each unrenewed admission. Check the last renewal again before accepting a removal.
 
 - Retain a sealed proof for each self-join while its place is occupied. Check signed reports of a failed admission against that proof.

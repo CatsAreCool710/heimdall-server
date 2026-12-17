@@ -27,7 +27,7 @@ use hermod_proto::federation::{
 use hermod_proto::moderation::{PacketLength, VoiceQuality};
 use hermod_proto::{
     AudioDown, AudioUp, LookupProblem, MAX_FRAME, MAX_HISTORY_BATCH, MAX_HISTORY_ITEM, MAX_MESSAGE,
-    MAX_NOTE, MAX_STORED_TURN, REMOTE_PROOF_SECONDS, RoomEvent, RoomRequest, room_id, valid_room,
+    MAX_NOTE, MAX_STORED_TURN, REMOTE_PROOF_SECONDS, RoomEvent, RoomRequest, valid_room,
     verify_remote_room_proof,
 };
 use parking_lot::Mutex;
@@ -689,13 +689,10 @@ fn open(
         (rooms.account(conn), rooms.hidden(conn))
     };
     let at_now = u64::try_from(now()).unwrap_or(0);
-    let proved = room_id(&auth_key) == room
-        && at.is_some_and(|at| {
-            at.abs_diff(at_now) <= REMOTE_PROOF_SECONDS
-                && verify_remote_room_proof(
-                    &auth_key, challenge, &room, &named, &account, at, &proof,
-                )
-        });
+    let proved = at.is_some_and(|at| {
+        at.abs_diff(at_now) <= REMOTE_PROOF_SECONDS
+            && verify_remote_room_proof(&auth_key, challenge, &room, &named, &account, at, &proof)
+    });
     if !proved {
         return refuse("You do not have access to that conversation.");
     }

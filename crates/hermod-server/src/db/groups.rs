@@ -276,10 +276,25 @@ impl Db {
         let Some(signed) = head.open(&session.binding().membership.cert.key) else {
             return Ok(None);
         };
+        let public =
+            sqlx::query("SELECT name,local FROM channels WHERE room_id=? AND name IS NOT NULL")
+                .bind(room)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let bound = match public {
+            Some(row) => {
+                hermod_proto::RoomKind::Public.matches(auth, room)
+                    && hermod_proto::channel_room_id(
+                        row.try_get("name")?,
+                        &key.domain,
+                        super::reach_of(row.try_get("local")?),
+                    ) == *room
+            }
+            None => hermod_proto::RoomKind::Private.matches(auth, room),
+        };
         if key.status != KeyStatus::Active
             || key.domain != session.binding().challenge.hub
-            || auth.len() != 32
-            || hermod_proto::room_id(auth) != *room
+            || !bound
             || !access(&mut tx, session, &signed.channel, a).await?
         {
             return Ok(None);

@@ -325,10 +325,8 @@ fn role_from(r: &sqlx::sqlite::SqliteRow) -> Option<ServerRole> {
 pub struct NewChannel {
     /// Its name as stored.
     pub name: String,
-    /// Its room was in use, by an invite-only channel made there first or
-    /// as a room a channel was renamed away from, and was taken back: its
-    /// group and everything stored for it are gone, so whoever has it open
-    /// must open it again.
+    /// The public name replaced an expired redirect after a rename.
+    /// Anyone following the old room must open it again.
     pub took_over: bool,
 }
 
@@ -440,29 +438,6 @@ async fn forget_room(conn: &mut sqlx::SqliteConnection, room: &str) -> anyhow::R
         sqlx::query(sql).bind(room).execute(&mut *conn).await?;
     }
     Ok(())
-}
-
-/// Takes the room a public channel's name gives back from an invite-only
-/// channel made there first, within `tx`. Anyone can work out the room
-/// from the name, so someone may have made it an invite-only channel of
-/// their own to hold its rules. That channel goes, and so does everything
-/// kept for the room under it: its group (made under the other channel's
-/// rules), history and history setting, welcome message and push watches.
-/// True if there was one.
-async fn take_back_name_room(
-    conn: &mut sqlx::SqliteConnection,
-    room: &str,
-) -> anyhow::Result<bool> {
-    let squatted: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM channels WHERE room_id = ? AND name IS NULL)",
-    )
-    .bind(room)
-    .fetch_one(&mut *conn)
-    .await?;
-    if squatted {
-        Db::close_in(conn, room).await?;
-    }
-    Ok(squatted)
 }
 
 /// Who makes a channel, for [`Db::create_channel`] and
@@ -2463,18 +2438,18 @@ impl Db {
         .await?)
     }
 
-    /// Moves each public channel to the room its name has under
-    /// `domain`, where it is in another: a public channel's room comes
-    /// from its name and the server's domain, so after the domain in
-    /// the configuration changed, the apps look for it there. The
-    /// database does not know the domain, so the server calls this as
-    /// it starts.
+    /// Recompute unused, unsigned directory entries under `domain`.
+    /// Changing the room of a signed channel needs an authorized move.
     pub async fn rehome_channel_rooms(&self, domain: &str) -> anyhow::Result<()> {
         // Invite-only channels have no name: their room is all there is.
-        let rows =
-            sqlx::query("SELECT id, name, room_id, local FROM channels WHERE name IS NOT NULL")
-                .fetch_all(&self.pool)
-                .await?;
+        let rows = sqlx::query(
+            "SELECT id, name, room_id, local FROM channels
+                WHERE name IS NOT NULL AND state IS NULL
+                AND NOT EXISTS (SELECT 1 FROM rooms WHERE id=channels.room_id)
+                AND NOT EXISTS (SELECT 1 FROM pending_room_kinds WHERE room=channels.room_id)",
+        )
+        .fetch_all(&self.pool)
+        .await?;
         for row in rows {
             let room = hermod_proto::channel_room_id(
                 &row.get::<String, _>("name"),
@@ -2544,22 +2519,16 @@ impl Db {
             }
             None => {}
         }
-        // The named channel takes its room back from an invite-only one
-        // made there first.
-        took_over |= take_back_name_room(&mut tx, &room).await?;
-        // Another spelling of a name that is taken gives the same room.
-        // So does the name of an invite-only channel on the public list.
-        // And a channel of the name with the other reach: a server has
-        // one public channel of a name. An invite-only channel that
-        // someone made in the name's other room is none, and does not
-        // keep the name.
+        // The two reaches and any public listing share one name.
         let taken: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM channels
-                             WHERE room_id IN (?1, ?2) AND name IS NOT NULL)
+                             WHERE room_id IN (?1, ?2))
+                 OR EXISTS (SELECT 1 FROM rooms WHERE id = ?3)
                  OR EXISTS (SELECT 1 FROM channel_listings WHERE name_room = ?1)",
         )
         .bind(&local_room)
         .bind(&open_room)
+        .bind(&room)
         .fetch_one(&mut *tx)
         .await?;
         if taken {
@@ -2588,12 +2557,6 @@ impl Db {
         if done.rows_affected() == 0 {
             return Ok(Ok(None));
         }
-        // Anyone can work out a channel's room before the channel exists;
-        // one made closable then must not stay deletable by its maker.
-        sqlx::query("UPDATE rooms SET closable = 0 WHERE id = ?")
-            .bind(&room)
-            .execute(&mut *tx)
-            .await?;
         authority::index(&mut tx, &room, domain).await?;
         if state.is_some() && !authority::verified(&mut tx, &room).await? {
             return Ok(Err(authority::REFUSED.into()));
@@ -2602,7 +2565,7 @@ impl Db {
         Ok(Ok(Some(NewChannel { name, took_over })))
     }
 
-    /// Makes `room` an invite-only channel with first state `state`: a channel with
+    /// Derives the private room from its authentication key and makes a channel with
     /// no name, never listed. `Ok(true)` if it is made, `Ok(false)` if the
     /// room is already in use (a conversation or a channel: nobody may
     /// take over a room others are in), `Err` if `by` has made as many
@@ -2610,11 +2573,16 @@ impl Db {
     pub async fn create_private_channel(
         &self,
         domain: &str,
-        room: &str,
+        auth_key: &[u8],
         state: &ChannelState,
         by: Maker,
         reach: Reach,
     ) -> anyhow::Result<Result<bool, String>> {
+        if auth_key.len() != 32 {
+            return Ok(Err("Invalid conversation key.".into()));
+        }
+        let derived = hermod_proto::RoomKind::Private.id(auth_key);
+        let room = derived.as_str();
         let state = serde_json::to_string(state)?;
         let mut tx = self.begin_write().await?;
         if let Err(e) = count_channel(&mut tx, by, true).await? {
@@ -2822,7 +2790,20 @@ impl Db {
         closable: bool,
         by: Option<i64>,
     ) -> anyhow::Result<Result<bool, String>> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
+        // The name may have changed since Open. Recheck it under the
+        // writer before publishing anything at a public address.
+        if hermod_proto::RoomKind::Public.matches(auth_key, id)
+            && (closable
+                || !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM channels WHERE room_id=? AND name IS NOT NULL)",
+                )
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?)
+        {
+            return Ok(Err("Open the public channel first.".into()));
+        }
         let done = sqlx::query("INSERT OR IGNORE INTO rooms (id, auth_key, epoch, group_info, tree, closable) VALUES (?, ?, 0, ?, ?, ?)")
             .bind(id)
             .bind(auth_key)
@@ -3026,10 +3007,8 @@ impl Db {
     /// the channel takes the new room, name (none for invite-only) and
     /// state, and the old room is kept only to say where it went, with its
     /// stored history, welcome message and push watches gone. `Ok(Err)`
-    /// says why not. `Ok(Ok(true))` if the new room was in use and was
-    /// taken over (a room this channel or another moved away from, or one
-    /// a public name gives that others used first), so whoever has it
-    /// open must open it again.
+    /// says why not. `Ok(Ok(true))` means a public redirect was released
+    /// and whoever has it open must open it again.
     ///
     /// Whether the old room keeps its name from being taken: only when a
     /// public channel is made invite-only. Members who were away open the
@@ -3082,26 +3061,6 @@ impl Db {
             }
             forget_room(&mut tx, m.new_room).await?;
             took_over = true;
-        }
-        if m.name.is_some() {
-            // As for a channel made with the name: an invite-only channel
-            // made in its room first gives it back.
-            took_over |= take_back_name_room(&mut tx, m.new_room).await?;
-            // So does a group started there that no channel owns: anyone
-            // who knows the name can start one. The channel's members start
-            // the room's group afresh as they follow the move, so whoever
-            // started it is not left a member of it.
-            let unowned: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM rooms WHERE id = ?1)
-                    AND NOT EXISTS (SELECT 1 FROM channels WHERE room_id = ?1)",
-            )
-            .bind(m.new_room)
-            .fetch_one(&mut *tx)
-            .await?;
-            if unowned {
-                forget_room(&mut tx, m.new_room).await?;
-                took_over = true;
-            }
         }
         let used: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM rooms WHERE id = ?1)
@@ -3696,6 +3655,7 @@ mod tests {
             (21, "8a7a3e6dfae86bf9"),
             (22, "57fb5220399a8315"),
             (23, "39541563cfcf7964"),
+            (24, "6defd68ff8885cc1"),
         ];
         let found = MIGRATOR
             .iter()
@@ -4112,16 +4072,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_channel_room_made_early_cannot_be_closed() {
+    async fn public_rooms_cannot_start_early_or_be_made_closable() {
         let db = Db::open_in_memory().await.unwrap();
-        let room =
-            hermod_proto::channel_room_id("Hiking", "example.org", hermod_proto::Reach::Local);
-        assert_eq!(
-            db.create_room(&room, &[1; 32], &[1], &[], true, None)
-                .await
-                .unwrap(),
-            Ok(true)
-        );
+        let key =
+            hermod_e2ee::RoomKey::for_channel("Hiking", "example.org", hermod_proto::Reach::Local);
+        let room = key.id();
+        let auth = key.auth_key();
+        for closable in [true, false] {
+            assert!(
+                db.create_room(&room, &auth, &[1], &[], closable, None)
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+            assert!(db.room(&room).await.unwrap().is_none());
+        }
         db.create_channel(
             "Hiking",
             "example.org",
@@ -4131,7 +4096,20 @@ mod tests {
         )
         .await
         .unwrap()
+        .unwrap()
         .unwrap();
+        assert!(
+            db.create_room(&room, &auth, &[1], &[], true, None)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(
+            db.create_room(&room, &auth, &[1], &[], false, None)
+                .await
+                .unwrap(),
+            Ok(true)
+        );
         assert!(!db.delete_room(&room).await.unwrap());
     }
 
@@ -4621,12 +4599,18 @@ mod tests {
             ..maker(user_id)
         };
         let rooms: Vec<String> = (0..5).map(|n| format!("room-{n}")).collect();
+        let auth = |label: &str| {
+            hermod_proto::keys::room_auth_key(&hermod_proto::keys::hashed(
+                "test room",
+                &[label.as_bytes()],
+            ))
+        };
         let make = |room: &str, by: Maker| {
             let (db, room) = (db.clone(), room.to_string());
             async move {
                 db.create_private_channel(
                     "example.org",
-                    &room,
+                    &auth(&room),
                     &state(),
                     by,
                     hermod_proto::Reach::Local,
@@ -4686,9 +4670,15 @@ mod tests {
         assert!(make("room-5", pool(kim.id)).await.is_err());
         // A deleted channel frees its slot.
         for room in &rooms[..2] {
-            db.close_channel(room).await.unwrap().unwrap();
+            db.close_channel(&hermod_proto::room_id(&auth(room)))
+                .await
+                .unwrap()
+                .unwrap();
         }
-        db.close_channel(&rooms[3]).await.unwrap().unwrap();
+        db.close_channel(&hermod_proto::room_id(&auth(&rooms[3])))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(db.channels_made(kim.id).await.unwrap(), (1, 1));
         assert_eq!(make("room-5", pool(kim.id)).await, Ok(true));
         assert!(make("room-6", pool(kim.id)).await.is_err());
@@ -5518,149 +5508,113 @@ mod tests {
         }
     }
 
-    /// A name gives two rooms, one for each reach, and anyone can work
-    /// both out. Invite-only channels made in them do not keep the
-    /// name from a public channel: the one in the room the channel
-    /// takes gives it back, and the one in the other does not count.
     #[tokio::test]
-    async fn invite_only_channels_in_a_names_rooms_do_not_hold_the_name() {
+    async fn public_creation_and_moves_preserve_private_rooms_even_with_the_same_key() {
+        use hermod_e2ee::RoomKey;
         use hermod_proto::Reach;
-        let db = Db::open_in_memory().await.unwrap();
-        let kim = db.create_user("Kim", "kim password").await.unwrap();
-        local_owner(&db).await;
-        let state = new_channel_state(1);
-        let [local, open] = name_rooms("Crew", "example.org");
-        for room in [&local, &open, &"p0".to_string(), &"p1".to_string()] {
-            assert_eq!(
-                db.create_private_channel("example.org", room, &state, maker(kim.id), Reach::Local)
+        const HOST: &str = "example.org";
+        for reach in [Reach::Local, Reach::Federated] {
+            let db = Db::open_in_memory().await.unwrap();
+            let kim = db.create_user("Kim", "kim password").await.unwrap();
+            local_owner(&db).await;
+            let state = new_channel_state(1);
+            for name in ["Crew", "Club"] {
+                let public = RoomKey::for_channel(name, HOST, reach);
+                let private = RoomKey::from_bytes(public.to_bytes());
+                let room = private.id();
+                assert_ne!(room, public.id());
+                assert_eq!(
+                    db.create_private_channel(
+                        HOST,
+                        &private.auth_key(),
+                        &state,
+                        maker(kim.id),
+                        reach
+                    )
                     .await
                     .unwrap(),
-                Ok(true)
+                    Ok(true)
+                );
+                db.create_room(&room, &[1], &[1], &[], false, None)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                db.store_text(&room, None, 1, 0, b"theirs").await.unwrap();
+                db.add_welcome(&room, 0, b"theirs", false).await.unwrap();
+                if name == "Crew" {
+                    let made = db
+                        .create_channel(name, HOST, None, None, reach)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                    assert!(!made.took_over);
+                } else {
+                    let source = RoomKey::random();
+                    assert_eq!(
+                        db.create_private_channel(
+                            HOST,
+                            &source.auth_key(),
+                            &state,
+                            maker(kim.id),
+                            reach
+                        )
+                        .await
+                        .unwrap(),
+                        Ok(true)
+                    );
+                    db.create_room(&source.id(), &[1], &[1], &[], false, None)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(
+                        try_move(&db, &source.id(), &public.id(), Some(name), &state).await,
+                        Ok(false)
+                    );
+                }
+                assert_eq!(
+                    db.channel_by_room(&public.id())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .0
+                        .as_deref(),
+                    Some(name)
+                );
+                assert_eq!(
+                    db.channel_by_room(&room).await.unwrap(),
+                    Some((None, Some(state.clone())))
+                );
+                assert!(db.room(&room).await.unwrap().is_some());
+                assert_eq!(db.welcomes(&room).await.unwrap().len(), 1);
+            }
+            assert_eq!(db.rooms_with_items().await.unwrap().len(), 2);
+            assert_eq!(db.count_private_channels().await.unwrap(), 2);
+            let club = RoomKey::for_channel("Club", HOST, reach);
+            let occupied = RoomKey::for_channel("Other", HOST, reach);
+            db.create_room(&occupied.id(), &[1], &[1], &[], true, None)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                try_move(&db, &club.id(), &occupied.id(), Some("Other"), &state)
+                    .await
+                    .is_err()
             );
-            db.create_room(room, &[1], &[1], &[], false, None)
+            assert!(db.room(&occupied.id()).await.unwrap().is_some());
+            assert!(
+                try_move(
+                    &db,
+                    &club.id(),
+                    &RoomKey::for_channel("Crew", HOST, reach).id(),
+                    Some("Crew"),
+                    &state
+                )
                 .await
-                .unwrap()
-                .unwrap();
+                .is_err()
+            );
         }
-        // Another invite-only channel is listed by the name.
-        assert!(
-            db.list_channel("p0", "Crew", "example.org", None)
-                .await
-                .unwrap()
-                .is_ok()
-        );
-        db.unlist_channel("p0").await.unwrap();
-        // And one is made public under it, in either of its rooms.
-        assert_eq!(
-            try_move(&db, "p1", &open, Some("Crew"), &state).await,
-            Ok(true)
-        );
-        assert!(db.delete_channel("Crew", "example.org").await.unwrap());
-        // The one in the room for a channel on this server only is
-        // still there, and gives the room back to a channel made with
-        // the name.
-        assert!(db.channel_by_room(&local).await.unwrap().is_some());
-        let made = db
-            .create_channel("Crew", "example.org", None, None, Reach::Federated)
-            .await
-            .unwrap()
-            .unwrap()
-            .expect("the name is free");
-        assert!(!made.took_over);
-        assert!(db.delete_channel("Crew", "example.org").await.unwrap());
-        let made = db
-            .create_channel("Crew", "example.org", None, None, Reach::Local)
-            .await
-            .unwrap()
-            .unwrap()
-            .expect("the name is free");
-        assert!(made.took_over);
     }
-
-    #[tokio::test]
-    async fn going_public_takes_the_names_room_back() {
-        let db = Db::open_in_memory().await.unwrap();
-        let kim = db.create_user("Kim", "kim password").await.unwrap();
-        local_owner(&db).await;
-        let state = new_channel_state(1);
-        let room = |name: &str| {
-            hermod_proto::channel_room_id(name, "example.org", hermod_proto::Reach::Local)
-        };
-        for private in ["p0", "p1"] {
-            db.create_private_channel(
-                "example.org",
-                private,
-                &new_channel_state(1),
-                maker(kim.id),
-                hermod_proto::Reach::Local,
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            db.create_room(private, &[1], &[1], &[], false, None)
-                .await
-                .unwrap()
-                .unwrap();
-        }
-        // Someone made the name's room an invite-only channel first, with a
-        // group, history and a welcome message.
-        let e = room("E");
-        assert_eq!(
-            db.create_private_channel(
-                "example.org",
-                &e,
-                &new_channel_state(2),
-                maker(kim.id),
-                hermod_proto::Reach::Local
-            )
-            .await
-            .unwrap(),
-            Ok(true)
-        );
-        db.create_room(&e, &[1], &[1], &[], false, None)
-            .await
-            .unwrap()
-            .unwrap();
-        db.store_text(&e, None, 1, 0, b"theirs").await.unwrap();
-        db.add_welcome(&e, 0, b"theirs", false).await.unwrap();
-        let moved = try_move(&db, "p0", &e, Some("E"), &state).await;
-        assert_eq!(moved, Ok(true), "taken over");
-        let (name, now) = db.channel_by_room(&e).await.unwrap().unwrap();
-        assert_eq!(name.as_deref(), Some("E"));
-        assert_eq!(now.unwrap(), new_channel_state(1));
-        assert_eq!(db.room(&e).await.unwrap(), None);
-        assert!(db.rooms_with_items().await.unwrap().is_empty());
-        assert!(db.welcomes(&e).await.unwrap().is_empty());
-        assert_eq!(db.count_private_channels().await.unwrap(), 1);
-
-        // Or started a group there, with no channel: it is started over.
-        let f = room("F");
-        db.create_room(&f, &[1], &[1], &[], true, None)
-            .await
-            .unwrap()
-            .unwrap();
-        let moved = try_move(&db, "p1", &f, Some("F"), &state).await;
-        assert_eq!(moved, Ok(true));
-        assert_eq!(db.room(&f).await.unwrap(), None);
-        // A group in a room another channel has is not taken over.
-        db.create_room(&f, &[1], &[1], &[], false, None)
-            .await
-            .unwrap()
-            .unwrap();
-        db.create_channel("G", "example.org", None, None, hermod_proto::Reach::Local)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        db.create_room(&room("G"), &[1], &[1], &[], false, None)
-            .await
-            .unwrap()
-            .unwrap();
-        let moved = try_move(&db, &f, &room("G"), Some("G"), &state).await;
-        assert!(moved.is_err());
-        assert!(db.room(&room("G")).await.unwrap().is_some());
-    }
-
     #[tokio::test]
     async fn transactions_that_read_first_do_not_fail_when_busy() {
         // Many connections making channels at once: each reads before it

@@ -5728,6 +5728,7 @@ async fn a_suspended_channel_opens_for_nobody_on_any_server() {
         level: Level::Owner,
     }]));
     kim.ask(RoomRequest::PrivateChannelCreate {
+        auth_key: key.auth_key(),
         federated: true,
         room: room.clone(),
         roster,
@@ -5898,6 +5899,7 @@ async fn a_server_with_nobody_left_in_a_channel_follows_it_no_more() {
         level: Level::Owner,
     }]));
     kim.ask(RoomRequest::PrivateChannelCreate {
+        auth_key: key.auth_key(),
         federated: true,
         room: room.clone(),
         roster,
@@ -6631,6 +6633,7 @@ async fn an_account_of_another_server_uses_none_of_this_servers_channels() {
         let room = key.id();
         person
             .ask(RoomRequest::PrivateChannelCreate {
+                auth_key: key.auth_key(),
                 federated: true,
                 room: room.clone(),
                 roster,
@@ -6675,6 +6678,7 @@ async fn an_account_of_another_server_uses_none_of_this_servers_channels() {
     let second = RoomKey::random();
     let roster = first(&kim_secret, &kim.address, &second.id());
     kim.ask(RoomRequest::PrivateChannelCreate {
+        auth_key: second.auth_key(),
         federated: true,
         room: second.id(),
         roster,
@@ -6702,6 +6706,7 @@ async fn an_account_of_another_server_uses_none_of_this_servers_channels() {
     let third = RoomKey::random();
     let roster = first(&sam_secret, &sam.address, &third.id());
     sam.ask(RoomRequest::PrivateChannelCreate {
+        auth_key: third.auth_key(),
         federated: true,
         room: third.id(),
         roster,
@@ -6926,6 +6931,7 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
         level: Level::Owner,
     }]));
     kim.ask(RoomRequest::PrivateChannelCreate {
+        auth_key: key.auth_key(),
         federated: true,
         room: room.clone(),
         roster,
@@ -7264,6 +7270,7 @@ async fn the_public_list_and_requests_to_join_cross_servers() {
         },
     ]));
     kim.ask(RoomRequest::PrivateChannelCreate {
+        auth_key: key.auth_key(),
         federated: true,
         room: room.clone(),
         roster,
@@ -7298,6 +7305,7 @@ async fn the_public_list_and_requests_to_join_cross_servers() {
         level: Level::Owner,
     }]));
     kim.ask(RoomRequest::PrivateChannelCreate {
+        auth_key: members.auth_key(),
         federated: true,
         room: members.id(),
         roster,
@@ -7760,6 +7768,7 @@ async fn a_channel_on_one_server_only_is_not_there_for_another_server() {
         level: Level::Owner,
     }]));
     kim.ask(RoomRequest::PrivateChannelCreate {
+        auth_key: cabin.auth_key(),
         room: cabin.id(),
         roster,
         rules: None,
@@ -8022,6 +8031,7 @@ async fn a_server_that_does_not_federate_makes_channels_for_itself_only() {
         level: Level::Owner,
     }]));
     kim.ask(RoomRequest::PrivateChannelCreate {
+        auth_key: key.auth_key(),
         room: key.id(),
         roster,
         rules: None,
@@ -8246,6 +8256,7 @@ async fn an_account_local_to_its_server_reaches_no_other_server() {
     assert_eq!(refused(&mut kim).await, no_reach);
     let private = RoomKey::random();
     kim.ask(RoomRequest::PrivateChannelCreate {
+        auth_key: private.auth_key(),
         federated: true,
         room: private.id(),
         roster: owner(&private.id()),
@@ -8269,6 +8280,7 @@ async fn an_account_local_to_its_server_reaches_no_other_server() {
     .await;
     assert_eq!(refused(&mut ana).await, not_on_staff);
     ana.ask(RoomRequest::PrivateChannelCreate {
+        auth_key: private.auth_key(),
         federated: true,
         room: private.id(),
         roster: owner(&private.id()),
@@ -8278,6 +8290,7 @@ async fn an_account_local_to_its_server_reaches_no_other_server() {
     assert_eq!(refused(&mut ana).await, not_on_staff);
     // An invite-only channel for this server's people is hers to make.
     kim.ask(RoomRequest::PrivateChannelCreate {
+        auth_key: private.auth_key(),
         federated: false,
         room: private.id(),
         roster: owner(&private.id()),
@@ -8653,6 +8666,7 @@ async fn a_guests_server_follows_the_channel_no_more_when_the_pass_ends() {
         level: Level::Owner,
     }]));
     kim.ask(RoomRequest::PrivateChannelCreate {
+        auth_key: key.auth_key(),
         federated: true,
         room: room.clone(),
         roster,

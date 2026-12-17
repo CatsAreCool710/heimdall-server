@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 use hermod_proto::{
     AudioDown, AudioUp, ECHO_STREAM, LookupProblem, MAX_GROUP_MESSAGE, MAX_HISTORY_BATCH,
     MAX_HISTORY_ITEM, MAX_MESSAGE, MAX_MOVE_NOTE, MAX_NOTE, MAX_SEALED_WELCOME, MAX_SEEN_ITEM,
-    MAX_TREE, REMOTE_PROOF_SECONDS, Reach, Retention, RoomEvent, RoomRequest, SEEN_CONTACTS_ONLY,
-    ServerMessage, ServerRole, TREE_PART, room_id, valid_room, verify_remote_room_proof,
+    MAX_TREE, REMOTE_PROOF_SECONDS, Reach, Retention, RoomEvent, RoomKind, RoomRequest,
+    SEEN_CONTACTS_ONLY, ServerMessage, ServerRole, TREE_PART, valid_room, verify_remote_room_proof,
     verify_room_proof,
 };
 
@@ -2994,11 +2994,8 @@ async fn handle_inner(
                 .await?
             {
                 Ok(Some(made)) => {
-                    // The room was someone else's (an invite-only channel
-                    // made there first, or one renamed away from it): its
-                    // group is gone, and whoever has it open still holds
-                    // that channel's admins and history setting. They
-                    // open it again, under this channel's rules.
+                    // Retire the former name after an ordinary public
+                    // rename. It can never refer to an invite-only room.
                     if made.took_over {
                         state.rooms.lock().closed(&room);
                     }
@@ -3037,6 +3034,7 @@ async fn handle_inner(
         }
         RoomRequest::PrivateChannelCreate {
             room,
+            auth_key,
             roster,
             rules,
             federated,
@@ -3074,7 +3072,7 @@ async fn handle_inner(
                     message,
                 }));
             }
-            if !valid_room(&room) {
+            if !RoomKind::Private.matches(&auth_key, &room) {
                 return Ok(send(RoomEvent::Error {
                     room: None,
                     request: None,
@@ -3095,7 +3093,7 @@ async fn handle_inner(
             match db
                 .create_private_channel(
                     &state.config.domain,
-                    &room,
+                    &auth_key,
                     &first,
                     who.maker(state, role),
                     reach,
@@ -3362,7 +3360,8 @@ async fn handle_inner(
             // and the room of such a channel follows from its name.
             // The same is looked up again once the room is held.
             if who.remote
-                && (room_id(&auth_key) != room || db.hidden_from_other_servers(&room).await?)
+                && (RoomKind::identify(&auth_key, &room).is_none()
+                    || db.hidden_from_other_servers(&room).await?)
             {
                 send(RoomEvent::Error {
                     room: None,
@@ -3390,7 +3389,7 @@ async fn handle_inner(
                 // ([`crate::federation::follow`]).
                 hub.is_none() && verify_room_proof(&auth_key, challenge, &room, &proof)
             };
-            if room_id(&auth_key) != room || !proved {
+            if !proved {
                 send(RoomEvent::Error {
                     room: None,
                     request: None,
@@ -3422,6 +3421,31 @@ async fn handle_inner(
             // between checking them and opening.
             let _writing = state.room_locks.lock(&room).await;
             let found = db.channel_by_room(&room).await?;
+            // A moved room may still answer with the signed redirect.
+            // No new group may start in a public namespace without a
+            // matching named channel.
+            let fits = match &found {
+                Some((Some(name), _)) => {
+                    RoomKind::Public.matches(&auth_key, &room)
+                        && hermod_proto::channel_room_id(
+                            name,
+                            &state.config.domain,
+                            crate::db::reach_of(db.channel_is_local(&room).await?),
+                        ) == room
+                }
+                Some((None, _)) => RoomKind::Private.matches(&auth_key, &room),
+                None => {
+                    RoomKind::Private.matches(&auth_key, &room)
+                        || db.moved_room(&room).await?.is_some()
+                }
+            };
+            if !fits {
+                return Ok(send(RoomEvent::Error {
+                    room: None,
+                    request: None,
+                    message: NO_ACCESS.into(),
+                }));
+            }
             // This account joins now with a guest pass.
             let mut new_pass = false;
             // A guest whose pass was over was put out as the room opened.
@@ -5262,7 +5286,12 @@ async fn handle_inner(
                 return Ok(send(err("Those channel settings are too long.".into())));
             }
             // The new room's id is a hash of its auth key, as for Open.
-            if auth_key.len() != 32 || room_id(&auth_key) != new_room {
+            let kind = if name.is_some() {
+                RoomKind::Public
+            } else {
+                RoomKind::Private
+            };
+            if !kind.matches(&auth_key, &new_room) {
                 return Ok(send(err(
                     "Something went wrong (that key is not the new room's). Try again.".into(),
                 )));

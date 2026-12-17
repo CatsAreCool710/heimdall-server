@@ -573,6 +573,20 @@ The server knows public channels by name. An invite-only channel has no
 name on the server, only a room id, unless its Owner puts it on
 [the public list](#the-public-list).
 
+Public names use a separate room id calculation. Creating a public
+channel or moving one to a name cannot take an invite-only channel's
+room, even if both use the same key. The server derives a private id
+from the public authentication key sent with creation.
+
+At first startup after this change, old public channels close. A
+signed move would need the owner's signatures for both rooms and the
+new rules. The server also closes an old private channel if its id
+matches a former public room derived from a name already recorded
+here. It sends the usual notices and keeps the retirement record for
+offline devices. An opaque private id alone cannot reveal a name.
+Later names never trigger this check. Other invite-only channels
+keep their rooms, keys and any directory listings.
+
 A channel is on this server only, or open to other servers.
 
 - A channel on this server only is written with `&` in front and no

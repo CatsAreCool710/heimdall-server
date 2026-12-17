@@ -295,24 +295,85 @@ async fn close_old_deletions(conn: &mut SqliteConnection, domain: &str) -> anyho
     .fetch_all(&mut *conn)
     .await?;
     for room in rooms {
-        // Keep a verified origin across moves. A room without a signed
-        // roster has only its initial link and no observed MLS group.
-        // That retirement can ask about an old copy, never erase it.
-        sqlx::query(
-            "UPDATE authority_heads SET host=?,origin=COALESCE(origin,?)
-            WHERE channel=(SELECT id FROM channels WHERE room_id=?)",
-        )
-        .bind(domain)
-        .bind(first_link(&room).as_slice())
-        .bind(&room)
-        .execute(&mut *conn)
-        .await?;
-        Db::close_in(conn, &room)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("Channel closure failed."))?;
+        close_old_room(conn, domain, &room).await?;
     }
     // A moved or replaced room must never inherit a skipped decision.
     sqlx::query("DELETE FROM pending_old_deletions")
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+async fn close_old_room(
+    conn: &mut SqliteConnection,
+    domain: &str,
+    room: &str,
+) -> anyhow::Result<()> {
+    // Keep a verified origin across moves. A room without a signed
+    // roster has only its initial link and no observed MLS group.
+    // That retirement can ask about an old copy, never erase it.
+    sqlx::query(
+        "UPDATE authority_heads SET host=?,origin=COALESCE(origin,?)
+            WHERE channel=(SELECT id FROM channels WHERE room_id=?)",
+    )
+    .bind(domain)
+    .bind(first_link(room).as_slice())
+    .bind(room)
+    .execute(&mut *conn)
+    .await?;
+    Db::close_in(conn, room)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Channel closure failed."))?;
+    Ok(())
+}
+
+// Old signed rooms cannot be renamed without their owner's signatures
+// on both the move and the destination rules. A private id on its own
+// reveals no public name. Use only names frozen before startup.
+async fn close_old_names(conn: &mut SqliteConnection, domain: &str) -> anyhow::Result<()> {
+    use hermod_proto::{Reach, channel_room_id, channel_room_key, keys::room_auth_key, room_id};
+    let names: Vec<String> = sqlx::query_scalar("SELECT name FROM old_public_names")
+        .fetch_all(&mut *conn)
+        .await?;
+    let mut former = std::collections::HashSet::new();
+    for name in names {
+        for reach in [Reach::Local, Reach::Federated] {
+            let old = room_id(&room_auth_key(&channel_room_key(&name, domain, reach)));
+            if reach == Reach::Local {
+                // A directory alias is a name index. Its underlying
+                // private channel, membership and room do not move.
+                sqlx::query("UPDATE channel_listings SET name_room=? WHERE name_room=? AND name=?")
+                    .bind(channel_room_id(&name, domain, reach))
+                    .bind(&old)
+                    .bind(&name)
+                    .execute(&mut *conn)
+                    .await?;
+            }
+            former.insert(old);
+        }
+    }
+    let rows=sqlx::query("SELECT c.room_id,c.name,c.local FROM pending_room_kinds d
+        JOIN authority_heads h ON h.creation=d.creation
+        JOIN channels c ON c.id=h.channel AND c.room_id=d.room AND c.name IS d.name AND c.local=d.local
+        LEFT JOIN room_generations g ON g.room=c.room_id
+        WHERE (g.phase IS NULL OR g.phase='awaiting') AND (h.host IS NULL OR h.host=?) ORDER BY c.id")
+        .bind(domain).fetch_all(&mut *conn).await?;
+    for row in rows {
+        let room: &str = row.try_get("room_id")?;
+        let close = match row.try_get::<Option<&str>, _>("name")? {
+            Some(name) => {
+                channel_room_id(name, domain, super::reach_of(row.try_get("local")?)) != room
+            }
+            None => former.contains(room),
+        };
+        if close {
+            close_old_room(conn, domain, room).await?;
+        }
+    }
+    sqlx::query("DELETE FROM pending_room_kinds")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("DELETE FROM old_public_names")
         .execute(conn)
         .await?;
     Ok(())
@@ -356,6 +417,7 @@ impl Db {
         }
         if startup {
             close_old_deletions(&mut tx, domain).await?;
+            close_old_names(&mut tx, domain).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -565,10 +627,12 @@ mod tests {
             private_per_account: 0,
             staff: false,
         };
+        let private = hermod_e2ee::RoomKey::random();
+        let den = private.id();
         let first = |admins| {
             ChannelState::start(
-                "den",
-                key.sign_roster(&NextRoster::first("den").roster(admins)),
+                &den,
+                key.sign_roster(&NextRoster::first(&den).roster(admins)),
             )
             .unwrap()
         };
@@ -580,11 +644,17 @@ mod tests {
             first(vec![k.clone(), foreign.clone()]),
         ] {
             assert!(
-                db.create_private_channel(HOST, "den", &state, maker, Reach::Federated)
-                    .await?
-                    .is_err()
+                db.create_private_channel(
+                    HOST,
+                    &private.auth_key(),
+                    &state,
+                    maker,
+                    Reach::Federated
+                )
+                .await?
+                .is_err()
             );
-            assert!(db.channel_by_room("den").await?.is_none());
+            assert!(db.channel_by_room(&den).await?.is_none());
         }
         assert!(
             db.create_channel(
@@ -600,7 +670,7 @@ mod tests {
         foreign.level = Level::Moderator;
         let state = first(vec![k, foreign]);
         assert_eq!(
-            db.create_private_channel(HOST, "den", &state, maker, Reach::Federated)
+            db.create_private_channel(HOST, &private.auth_key(), &state, maker, Reach::Federated)
                 .await?,
             Ok(true)
         );
@@ -612,8 +682,8 @@ mod tests {
             .unwrap()
             .roster(vec![sam]);
         assert!(attack.extend(key.sign_roster(&next)));
-        assert!(db.set_channel_state(HOST, "den", &attack).await.is_err());
-        assert_eq!(db.channel_by_room("den").await?.unwrap().1, Some(state));
+        assert!(db.set_channel_state(HOST, &den, &attack).await.is_err());
+        assert_eq!(db.channel_by_room(&den).await?.unwrap().1, Some(state));
         assert_eq!(assignments(&db).await?.len(), 1);
         Ok(())
     }
@@ -660,6 +730,117 @@ mod tests {
         .run(&pool)
         .await?;
         Ok(Db::from_pool(pool))
+    }
+
+    #[tokio::test]
+    async fn separate_room_ids_close_only_old_public_and_proven_collisions_once()
+    -> anyhow::Result<()> {
+        use hermod_e2ee::RoomKey;
+        use hermod_proto::Reach;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("hermod.db");
+        let db = before_upgrade(&path).await?;
+        let (kim, key, k) = owner(&db, "Kim").await?;
+        let roster = |room: &str| {
+            ChannelState::start(
+                room,
+                key.sign_roster(&NextRoster::first(room).roster(vec![k.clone()])),
+            )
+            .unwrap()
+        };
+        let former = |name: &str, reach| {
+            RoomKey::from_bytes(RoomKey::for_channel(name, HOST, reach).to_bytes())
+        };
+        let local = former("Crew", Reach::Local);
+        let remote = former("Club", Reach::Federated);
+        let collision = former("Crew", Reach::Federated);
+        let private = RoomKey::random();
+        for (room, name, here) in [
+            (&local, Some("Crew"), true),
+            (&remote, Some("Club"), false),
+            (&collision, None, false),
+            (&private, None, true),
+        ] {
+            existing(&db, &room.id(), &roster(&room.id()), kim).await?;
+            sqlx::query("UPDATE channels SET name=?,local=? WHERE room_id=?")
+                .bind(name)
+                .bind(here)
+                .bind(room.id())
+                .execute(&db.pool)
+                .await?;
+            db.create_room(
+                &room.id(),
+                &room.auth_key(),
+                b"sealed",
+                b"tree",
+                false,
+                None,
+            )
+            .await?
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO channel_listings(room,name,name_room,skeleton) VALUES(?,'Den',?,?)",
+        )
+        .bind(private.id())
+        .bind(former("Den", Reach::Local).id())
+        .bind(hermod_proto::channel_skeleton("Den"))
+        .execute(&db.pool)
+        .await?;
+        db.follow_room(&remote.id(), "hermod.test", 100).await?;
+        db.close().await;
+
+        let db = Db::open(&path).await?;
+        db.index_stored(HOST, false).await?;
+        assert_eq!(assignments(&db).await?.len(), 4);
+        // An offline operation after migration cannot add a target.
+        let later = former("Club", Reach::Local);
+        existing(&db, &later.id(), &roster(&later.id()), kim).await?;
+        db.reconcile_authority(HOST).await?;
+        db.rehome_channel_rooms(HOST).await?;
+        for old in [&local, &remote, &collision] {
+            assert!(db.channel_by_room(&old.id()).await?.is_none());
+            assert!(db.room(&old.id()).await?.is_none());
+        }
+        let queued = db.waiting_deliveries("hermod.test", 10).await?;
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].room, remote.id());
+        let current = RoomKey::for_channel("Crew", HOST, Reach::Local);
+        db.create_channel(
+            "Crew",
+            HOST,
+            Some(&roster(&current.id())),
+            None,
+            Reach::Local,
+        )
+        .await?
+        .unwrap()
+        .unwrap();
+        db.close().await;
+
+        let db = Db::open(&path).await?;
+        db.reconcile_authority(HOST).await?;
+        for kept in [&current, &private, &later] {
+            assert!(db.channel_by_room(&kept.id()).await?.is_some());
+        }
+        assert!(db.room(&private.id()).await?.is_some());
+        assert_eq!(db.listed_room("Den", HOST).await?.unwrap().0, private.id());
+        assert_eq!(
+            db.waiting_deliveries("hermod.test", 10).await?[0].id,
+            queued[0].id
+        );
+        for query in [
+            "SELECT COUNT(*) FROM channel_retirements WHERE ended",
+            "SELECT COUNT(*) FROM member_notices",
+        ] {
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>(query)
+                    .fetch_one(&db.pool)
+                    .await?,
+                3
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]

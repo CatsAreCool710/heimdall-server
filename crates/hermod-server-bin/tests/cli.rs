@@ -273,7 +273,8 @@ fn admin_commands() {
 
     // Invite-only channels and their tickets stay outside staff tools.
     assert!(fails(&config, &["channel", "suspend", "Hiking"]).contains("unrecognized"));
-    let den = hermod_proto::keys::room_id(b"an invite-only channel");
+    let private = hermod_e2ee::RoomKey::random();
+    let den = private.id();
     let ticket = hermod_proto::JoinTicket::random();
     let ids = tokio::runtime::Runtime::new().unwrap().block_on(async {
         let db = hermod_server::db::Db::open_with_backup(
@@ -307,7 +308,7 @@ fn admin_commands() {
         assert_eq!(
             db.create_private_channel(
                 &file.server.domain,
-                &den,
+                &private.auth_key(),
                 &state,
                 maker,
                 hermod_proto::Reach::Federated

@@ -5545,6 +5545,7 @@ async fn private_channel(kim: &mut Person, key: &RoomKey, admin: &ChannelAdmin) 
     send_room(
         &mut kim.ws,
         RoomRequest::PrivateChannelCreate {
+            auth_key: key.auth_key(),
             federated: false,
             room: key.id(),
             roster: admin.first(&key.id()),
@@ -5606,22 +5607,37 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
     // A room already in use, by a conversation or a channel, cannot be
     // made one; nor can a room id that is not one, or with a first roster
     // made for another room.
-    for (room, roster, says) in [
-        (contact.id(), admin.first(&contact.id()), "already exists"),
+    let other = RoomKey::random();
+    for (room, auth_key, roster, says) in [
+        (
+            contact.id(),
+            contact.auth_key(),
+            admin.first(&contact.id()),
+            "already exists",
+        ),
         (
             "not a room".to_string(),
+            other.auth_key(),
             admin.first("not a room"),
             "Invalid conversation ID",
         ),
         (
-            RoomKey::random().id(),
+            other.id(),
+            other.auth_key(),
             admin.first(&contact.id()),
             "first staff list or rules",
+        ),
+        (
+            other.id(),
+            contact.auth_key(),
+            admin.first(&other.id()),
+            "Invalid conversation ID",
         ),
     ] {
         send_room(
             &mut kim.ws,
             RoomRequest::PrivateChannelCreate {
+                auth_key,
                 federated: false,
                 room,
                 roster,
@@ -5637,6 +5653,7 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
     send_room(
         &mut sam.ws,
         RoomRequest::PrivateChannelCreate {
+            auth_key: channel.auth_key(),
             federated: false,
             roster: ChannelAdmin::generate().first(&room),
             rules: None,
@@ -5775,59 +5792,54 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
     .await;
     error_saying(&mut kim.ws, "not invite-only").await;
 
-    // Anyone can work out a named channel's room, and make it an
-    // invite-only one first: the named channel takes it back.
-    let lobby = RoomKey::for_channel("Lobby", "example.org", hermod_proto::Reach::Local);
-    private_channel(&mut sam, &lobby, &ChannelAdmin::local(&server.db).await).await;
-    send_room(
-        &mut kim.ws,
-        RoomRequest::ChannelCreate {
-            federated: false,
-            name: "Lobby".into(),
-            roster: Some(named.first(&channel_room("Lobby"))),
-            rules: None,
-        },
-    )
-    .await;
-    assert!(matches!(
-        wait_room(&mut kim.ws, |e| matches!(e, RoomEvent::Channel { .. })).await,
-        RoomEvent::Channel { created: true, .. }
-    ));
-    let (name, state) = server
-        .db
-        .channel_by_room(&lobby.id())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(name.as_deref(), Some("Lobby"));
-    assert_eq!(admins_of(&state.unwrap()), [named.public()]);
-    assert_eq!(
-        server.db.list_channels().await.unwrap(),
-        ["Hiking", "Lobby"]
-    );
+    for reach in [hermod_proto::Reach::Local, hermod_proto::Reach::Federated] {
+        let lobby = RoomKey::for_channel("Lobby", "example.org", reach);
+        for auth_key in [lobby.auth_key(), channel.auth_key(), Vec::new()] {
+            send_room(
+                &mut kim.ws,
+                RoomRequest::PrivateChannelCreate {
+                    room: lobby.id(),
+                    auth_key,
+                    roster: named.first(&lobby.id()),
+                    rules: None,
+                    federated: false,
+                },
+            )
+            .await;
+            error_saying(&mut kim.ws, "Invalid conversation ID").await;
+            assert!(
+                server
+                    .db
+                    .channel_by_room(&lobby.id())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
     assert_eq!(server.db.count_private_channels().await.unwrap(), 1);
 }
 
 #[tokio::test]
-async fn a_name_taken_back_starts_its_room_over() {
+async fn public_creation_leaves_an_open_private_channel_and_its_history_alone() {
     let server = start().await;
     let mut kim = connect(&server.url, "Kim").await;
     let mut sam = connect(&server.url, "Sam").await;
-    // Sam makes the name's room an invite-only channel first, and uses it.
     let lobby = RoomKey::for_channel("Lobby", "example.org", hermod_proto::Reach::Local);
-    let squatter = ChannelAdmin::local(&server.db).await;
-    private_channel(&mut sam, &lobby, &squatter).await;
-    sam.open(&lobby).await;
-    let_in(&mut sam, &lobby).await;
-    start_group(&mut sam, &lobby).await;
+    let private = RoomKey::from_bytes(lobby.to_bytes());
+    let early = sam.open_request(&lobby, None);
+    send_room(&mut sam.ws, early).await;
+    error_saying(&mut sam.ws, "do not have access").await;
+    let owner = ChannelAdmin::local(&server.db).await;
+    private_channel(&mut sam, &private, &owner).await;
+    sam.open(&private).await;
+    let_in(&mut sam, &private).await;
+    start_group(&mut sam, &private).await;
     server
         .db
-        .store_text(&lobby.id(), None, 1, 0, b"sealed")
+        .store_text(&private.id(), None, 1, 0, b"sealed")
         .await
         .unwrap();
-
-    // The named channel takes it back: Sam is put out of the room, whose
-    // group and history are gone, and opens it again under its rules.
     let admin = ChannelAdmin::local(&server.db).await;
     send_room(
         &mut kim.ws,
@@ -5843,27 +5855,19 @@ async fn a_name_taken_back_starts_its_room_over() {
         recv_room(&mut kim.ws).await,
         RoomEvent::Channel { created: true, .. }
     ));
-    assert_eq!(
-        recv_room(&mut sam.ws).await,
-        RoomEvent::Closed { room: lobby.id() }
-    );
-    assert_eq!(server.db.room(&lobby.id()).await.unwrap(), None);
-    assert!(server.db.rooms_with_items().await.unwrap().is_empty());
+    assert!(server.db.room(&private.id()).await.unwrap().is_some());
+    assert_eq!(server.db.rooms_with_items().await.unwrap().len(), 1);
+    let (name, state) = server
+        .db
+        .channel_by_room(&private.id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(name, None);
+    assert_eq!(admins_of(&state.unwrap()), [owner.public()]);
     let state = open_channel(&mut sam, &lobby).await;
     assert_eq!(admins_of(&state), [admin.public()]);
-    // The admin of what was there before is no admin of it now.
-    send_room(
-        &mut sam.ws,
-        RoomRequest::Nudge {
-            room: lobby.id(),
-            data: vec![1],
-            admin: Some(squatter.sign_action(&sam.challenge, &lobby.id(), "nudge")),
-        },
-    )
-    .await;
-    error_saying(&mut sam.ws, "Admin").await;
 }
-
 #[tokio::test]
 async fn channel_welcome_messages_are_kept_sealed() {
     use hermod_proto::moderation::Policy;
@@ -6482,6 +6486,32 @@ async fn channels_move_between_public_and_invite_only() {
                 &admin,
                 &private.id(),
                 &RoomKey::random(),
+                Some("Lobby"),
+                2,
+                0,
+                b"x",
+            ),
+            "not the new room's",
+        ),
+        (
+            move_request(
+                &kim.challenge,
+                &admin,
+                &private.id(),
+                &lobby,
+                None,
+                2,
+                0,
+                b"x",
+            ),
+            "not the new room's",
+        ),
+        (
+            move_request(
+                &kim.challenge,
+                &admin,
+                &private.id(),
+                &hiking,
                 Some("Lobby"),
                 2,
                 0,
@@ -8105,6 +8135,7 @@ async fn owners_say_who_makes_channels_and_how_many() {
     send_room(
         &mut sam.ws,
         RoomRequest::PrivateChannelCreate {
+            auth_key: key.auth_key(),
             federated: false,
             room: key.id(),
             roster: admin.first(&key.id()),
@@ -9830,6 +9861,7 @@ async fn admins_and_owners_alone_make_channels_where_the_server_says_so() {
         (
             secret,
             RoomRequest::PrivateChannelCreate {
+                auth_key: key.auth_key(),
                 federated: false,
                 room: key.id(),
                 roster,
@@ -9947,6 +9979,7 @@ async fn invite_only_channels_come_from_each_accounts_pool() {
         send_room(
             &mut person.ws,
             RoomRequest::PrivateChannelCreate {
+                auth_key: key.auth_key(),
                 federated: false,
                 room: key.id(),
                 roster: admin.first(&key.id()),
@@ -11064,6 +11097,7 @@ async fn kims_channel(kim: &mut Person, key: &RoomKey) -> AccountSecret {
     send_room(
         &mut kim.ws,
         RoomRequest::PrivateChannelCreate {
+            auth_key: key.auth_key(),
             federated: false,
             room: key.id(),
             roster,
@@ -11489,6 +11523,7 @@ async fn listing_a_channel_follows_who_may_make_public_channels() {
     send_room(
         &mut sam.ws,
         RoomRequest::PrivateChannelCreate {
+            auth_key: sams.auth_key(),
             federated: false,
             room: sams.id(),
             roster,
@@ -12321,6 +12356,7 @@ async fn an_admin_moves_a_channel_to_a_new_key() {
     send_room(
         &mut kim.ws,
         RoomRequest::PrivateChannelCreate {
+            auth_key: key.auth_key(),
             federated: false,
             room: room.clone(),
             roster: kim_key.0.sign_roster(&roster),
@@ -12474,6 +12510,7 @@ async fn the_rules_of_a_move_ban_nobody_of_the_movers_rank() {
     send_room(
         &mut kim.ws,
         RoomRequest::PrivateChannelCreate {
+            auth_key: key.auth_key(),
             federated: false,
             room: room.clone(),
             roster: kim_key.0.sign_roster(&roster),
@@ -12599,6 +12636,7 @@ async fn a_device_that_is_turned_away_is_woken_no_more() {
     send_room(
         &mut sam.ws,
         RoomRequest::PrivateChannelCreate {
+            auth_key: key.auth_key(),
             federated: false,
             room: room.clone(),
             roster: owner.0.sign_roster(&roster),
@@ -12680,6 +12718,7 @@ async fn a_guest_is_put_out_when_the_pass_ends() {
     send_room(
         &mut kim.ws,
         RoomRequest::PrivateChannelCreate {
+            auth_key: key.auth_key(),
             federated: false,
             room: room.clone(),
             roster: admin.0.sign_roster(&roster),
@@ -13003,6 +13042,7 @@ async fn a_listener_is_refused_the_floor_and_messages() {
     send_room(
         &mut kim.ws,
         RoomRequest::PrivateChannelCreate {
+            auth_key: key.auth_key(),
             federated: false,
             room: room.clone(),
             roster: admin.0.sign_roster(&roster),

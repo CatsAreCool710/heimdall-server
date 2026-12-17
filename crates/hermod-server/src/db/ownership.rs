@@ -691,8 +691,14 @@ mod tests {
                 staff: false,
             };
             assert_eq!(
-                db.create_private_channel(HOST, room(), &state, maker, Reach::Federated)
-                    .await?,
+                db.create_private_channel(
+                    HOST,
+                    &hermod_e2ee::RoomKey::from_bytes([11; 32]).auth_key(),
+                    &state,
+                    maker,
+                    Reach::Federated
+                )
+                .await?,
                 Ok(true)
             );
             let holding = Id(sqlx::query_scalar::<_, Vec<u8>>(
