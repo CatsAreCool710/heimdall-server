@@ -209,6 +209,30 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn an_announcement_waits_for_the_revocation_to_be_published() -> anyhow::Result<()> {
+        let db = Db::open_in_memory().await?;
+        let section = FederationSection::default();
+        let now = 1_000_000;
+        let old = load(&db, &section, now).await?;
+        let published = db.federation_generation().await?;
+        // The CLI finishes between the watcher's load and its claim.
+        assert!(db.revoke_federation_key(&old.signer.id, now).await?);
+        db.ask_federation_announce().await?;
+        assert!(
+            !db.take_federation_announce(published).await?,
+            "stale discovery document claimed a revocation"
+        );
+        let next = load(&db, &section, now).await?;
+        assert!(next.revoked.iter().any(|k| k.id == old.signer.id));
+        assert!(next.published.iter().all(|k| k.id != old.signer.id));
+        let current = db.federation_generation().await?;
+        assert_ne!(published, current);
+        assert!(db.take_federation_announce(current).await?);
+        assert!(!db.take_federation_announce(current).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_revoked_key_is_replaced_at_once_whatever_else_is_published() {
         let db = Db::open_in_memory().await.unwrap();
         let section = FederationSection::default();

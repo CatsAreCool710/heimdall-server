@@ -200,13 +200,23 @@ impl Db {
         self.bump_federation().await
     }
 
-    /// Whether that was asked; it is no longer.
-    pub async fn take_federation_announce(&self) -> anyhow::Result<bool> {
-        let asked = self.setting(ANNOUNCE).await?.is_some();
-        if asked {
-            self.delete_setting(ANNOUNCE).await?;
+    /// Consume a request only if its revocation was visible at the
+    /// start of the successful discovery reload. A newer one waits.
+    pub(crate) async fn take_federation_announce(&self, published: u64) -> anyhow::Result<bool> {
+        if self.setting(ANNOUNCE).await?.is_none() {
+            return Ok(false);
         }
-        Ok(asked)
+        Ok(sqlx::query(
+            "DELETE FROM settings WHERE key = ?1 AND
+             (SELECT value FROM settings WHERE key = ?2) = ?3",
+        )
+        .bind(ANNOUNCE)
+        .bind(GENERATION)
+        .bind(published.to_string())
+        .execute(&self.pool)
+        .await?
+        .rows_affected()
+            == 1)
     }
 
     /// Goes up with every change to federation's keys and lists, so a

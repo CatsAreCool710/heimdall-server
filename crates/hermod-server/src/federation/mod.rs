@@ -438,6 +438,8 @@ pub struct Federation {
     /// endpoint's and its domain.
     names: Vec<String>,
     keys: RwLock<keys::Keys>,
+    // A pairing reload must never publish an older read over a revocation.
+    key_reload: tokio::sync::Mutex<()>,
     policy: RwLock<policy::Policy>,
     peers: peers::Peers,
     /// Nonces seen, by domain, and when each may be forgotten.
@@ -562,6 +564,7 @@ impl Federation {
             report_worker: std::sync::atomic::AtomicBool::new(false),
             domain: config.domain.clone(),
             keys: RwLock::new(keys::load(db, &section, now()).await?),
+            key_reload: tokio::sync::Mutex::new(()),
             policy: RwLock::new(policy::load(db, &section).await?),
             peers: peers::Peers::new(&config.domain, db.clone(), section.test_peers.clone())?,
             nonces: Mutex::default(),
@@ -1209,11 +1212,17 @@ impl Federation {
 
     // --- keeping up -----------------------------------------------------------
 
+    async fn reload_keys(&self) -> anyhow::Result<()> {
+        let _writing = self.key_reload.lock().await;
+        let keys = keys::load(&self.db, &self.section, now()).await?;
+        *self.keys.write() = keys;
+        Ok(())
+    }
+
     /// Reads the keys and lists again.
     pub async fn reload(&self) -> anyhow::Result<()> {
-        let keys = keys::load(&self.db, &self.section, now()).await?;
+        self.reload_keys().await?;
         let policy = policy::load(&self.db, &self.section).await?;
-        *self.keys.write() = keys;
         *self.policy.write() = policy;
         self.lists_read.fetch_add(1, Ordering::SeqCst);
         // `federation forget` took a server's cached document away.
@@ -1298,8 +1307,10 @@ impl Federation {
                 self.tidy_following().await;
             }
             self.tidy_hosting(false).await;
+            let mut published = true;
             if changed {
                 if let Err(e) = self.reload().await {
+                    published = false;
                     tracing::error!("reading federation's keys and lists again: {e:#}");
                 }
                 // A server blocked since has its links closed.
@@ -1308,23 +1319,23 @@ impl Federation {
                 if let Err(e) = self.drop_unlisted(&state).await {
                     tracing::error!("holding channels to their lists of servers: {e:#}");
                 }
-            } else {
+            } else if let Err(e) = self.reload_keys().await {
                 // A key that replaced another starts to sign some time
                 // after it was made.
-                match keys::load(&self.db, &self.section, now()).await {
-                    Ok(keys) => *self.keys.write() = keys,
-                    Err(e) => tracing::error!("reading federation's keys again: {e:#}"),
-                }
+                published = false;
+                tracing::error!("reading federation's keys again: {e:#}");
             }
             // A key was revoked: the discovery document says so now, and
             // the servers that may hold the old one are told to look.
-            match self.db.take_federation_announce().await {
-                Ok(true) => {
-                    let federation = self.clone();
-                    tokio::spawn(async move { federation.announce_keys_logged().await });
+            if published {
+                match self.db.take_federation_announce(generation).await {
+                    Ok(true) => {
+                        let federation = self.clone();
+                        tokio::spawn(async move { federation.announce_keys_logged().await });
+                    }
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!("reading federation's settings: {e:#}"),
                 }
-                Ok(false) => {}
-                Err(e) => tracing::warn!("reading federation's settings: {e:#}"),
             }
             let at = now();
             self.nonces.lock().forget(at);

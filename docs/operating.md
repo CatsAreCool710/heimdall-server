@@ -1398,7 +1398,9 @@ hermod-server federation revoke-key ID
 
 It says "Revoked key ID. This server signs with key NEW." The revoked key
 is listed as revoked in the discovery document for 30 days. If it was the
-key in use, a new key signs at once. The server then tells every server
+key in use, a new key signs at once. If revocation races a reload,
+the notice waits until the updated document is published. The server
+then tells every server
 it talked to in the last 30 days to fetch the discovery document again:
 within seconds if it is running, when it starts if it is not. A server
 fetches another's document for such a notice one fetch at a time. A
