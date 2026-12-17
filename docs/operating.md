@@ -601,6 +601,15 @@ no longer stores a list of former members to authorize departures.
 An offline device can deliver its signed departure after reconnecting
 if the same account and device still occupy that exact admission.
 
+Migration 0036 also marks frozen channels with outstanding old
+kicks for ordinary retirement. The old request lacks the signed
+staff list at the action and proof of which admissions it covered.
+An old ban counter has no such effect. At adoption the host checks
+the current signed rules against the entire verified tree before it
+allows sending. It records the first observed epoch of each adopted
+device separately from its unknown arrival date. A kick needs evidence
+that the same device already occupied that place at the action.
+
 A channel is on this server only, or open to other servers.
 
 - A channel on this server only is written with `&` in front and no

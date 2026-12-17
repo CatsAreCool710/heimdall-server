@@ -618,6 +618,7 @@ impl Db {
             ensure!(done.rows_affected() == 1, "Missing joining admission");
         }
         if adopting {
+            channels::adopted(&mut tx, room, &signed.channel, &occupied, base).await?;
             for place in &occupied {
                 if place.account.at_home(&key.domain) {
                     if terminal::apply(&mut tx, place, &key.domain).await? {

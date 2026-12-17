@@ -1074,7 +1074,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unbound_old_guest_passes_and_departures_close_once() -> anyhow::Result<()> {
+    async fn unbound_old_passes_departures_and_kicks_close_once() -> anyhow::Result<()> {
         use hermod_proto::JoinTicket;
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("guests.db");
@@ -1108,7 +1108,9 @@ mod tests {
                 .await?;
             Ok(())
         }
-        for room in ["over", "still", "done", "kept", "clear", "left", "idle"] {
+        for room in [
+            "over", "still", "done", "kept", "clear", "left", "idle", "kick", "ban",
+        ] {
             existing(&db, room, &roster(room), kim).await?;
             db.create_room(room, b"auth", b"sealed", b"tree", false, None)
                 .await?
@@ -1137,7 +1139,20 @@ mod tests {
         };
         seed(&db, "left", 1, leave("left")).await?;
         seed(&db, "done", 2, leave("done")).await?;
-        db.dues_done("done", &[1, 2]).await?;
+        let kicked = |room: &str| {
+            let action = key.sign_channel_action(
+                room,
+                (b"group", 1),
+                "bo@example.org",
+                hermod_proto::due::ActionKind::Kick,
+                1000,
+            );
+            serde_json::json!({"kicked":{"action":action}})
+        };
+        seed(&db, "kick", 1, kicked("kick")).await?;
+        seed(&db, "done", 3, kicked("done")).await?;
+        db.dues_done("done", &[1, 2, 3]).await?;
+        seed(&db, "ban", 1, serde_json::json!({"banned":{"version":5}})).await?;
         seed(&db, "idle", 1, serde_json::json!({"idle":{"days":30}})).await?;
         db.follow_room("over", "hermod.test", 100).await?;
         db.close().await;
@@ -1145,11 +1160,11 @@ mod tests {
         db.index_stored(HOST, false).await?;
         assert!(db.channel_by_room("over").await?.is_some());
         db.reconcile_authority(HOST).await?;
-        for room in ["over", "still", "left"] {
+        for room in ["over", "still", "left", "kick"] {
             assert!(db.channel_by_room(room).await?.is_none());
         }
         for sql in [
-            "SELECT count(*) FROM room_dues WHERE room='idle'",
+            "SELECT count(*) FROM room_dues WHERE room IN ('idle','ban')",
             "SELECT count(*) FROM sqlite_master WHERE name='channel_leavers'",
         ] {
             assert_eq!(
@@ -1168,7 +1183,9 @@ mod tests {
                 "SELECT count(*) FROM channel_retirements WHERE ended AND generation=1",
             )
         };
-        assert_eq!(count().fetch_one(&db.pool).await?, 3);
+        assert_eq!(count().fetch_one(&db.pool).await?, 4);
+        existing(&db, "kick", &roster("kick"), kim).await?;
+        seed(&db, "kick", 2, kicked("kick")).await?;
         existing(&db, "over", &roster("over"), kim).await?;
         existing(&db, "left", &roster("left"), kim).await?;
         seed(&db, "left", 2, leave("left")).await?;
@@ -1178,8 +1195,10 @@ mod tests {
         db.close().await;
         let db = Db::open(&path).await?;
         db.reconcile_authority(HOST).await?;
-        assert_eq!(count().fetch_one(&db.pool).await?, 3);
-        for room in ["over", "done", "clear", "kept", "left", "idle"] {
+        assert_eq!(count().fetch_one(&db.pool).await?, 4);
+        for room in [
+            "over", "done", "clear", "kept", "left", "idle", "ban", "kick",
+        ] {
             assert!(db.channel_by_room(room).await?.is_some());
         }
         assert_eq!(

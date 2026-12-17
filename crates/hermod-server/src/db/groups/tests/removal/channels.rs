@@ -369,6 +369,85 @@ pub(in crate::db) async fn public_candidate()
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn adoption_checks_effective_bans_and_dates_the_first_verified_tree() -> anyhow::Result<()> {
+    use crate::db::groups::channels;
+    let (db, kim, _, sam) = public_candidate().await?;
+    let name = sam.binding().challenge.room.clone();
+    let room = &name;
+    let mut staff = db.channel_by_room(room).await?.unwrap().1.unwrap();
+    staff.policy = Some(kim.sign_policy(&Policy {
+        room: room.clone(),
+        version: 1,
+        roster: 1,
+        banned: vec![sam.binding().challenge.account.address.clone()],
+        ..Policy::default()
+    }));
+    db.set_channel_state(HOST, room, &staff).await?;
+    let mut tx = db.begin_write().await?;
+    let live = live::Live::load(&mut tx, room).await?.unwrap();
+    let mut places = live.places.clone();
+    let sam = places
+        .iter_mut()
+        .find(|a| a.account == sam.binding().challenge.account)
+        .unwrap();
+    // Model the output of Predecessor::admissions. At cutover no
+    // policy edits or historical arrival epochs have been observed.
+    sam.admitted = None;
+    let sam = sam.clone();
+    sqlx::query("UPDATE group_admissions SET admission=? WHERE room=? AND leaf=?")
+        .bind(serde_json::to_vec(&sam)?)
+        .bind(room)
+        .bind(sam.leaf)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM removal_causes WHERE room=?")
+        .bind(room)
+        .execute(&mut *tx)
+        .await?;
+    let pin = channels::Rules::load(&mut tx, &live).await?.unwrap();
+    let first = live.at.epoch;
+    let kick = |epoch| Cause::Kick {
+        action: kim.sign_channel_action(
+            room,
+            (&live.at.group.group, epoch),
+            &sam.account.address,
+            ActionKind::Kick,
+            crate::history::now() as u64,
+        ),
+        authority: pin.head.clone(),
+    };
+    assert!(!channels::verified(&mut tx, &live, &sam, &kick(first), &pin.roster).await?);
+    channels::adopted(
+        &mut tx,
+        room,
+        &live.head.channel,
+        &places,
+        i64::try_from(first)?,
+    )
+    .await?;
+    assert!(channels::verified(&mut tx, &live, &sam, &kick(first), &pin.roster).await?);
+    assert!(!channels::verified(&mut tx, &live, &sam, &kick(first - 1), &pin.roster).await?);
+    let mut reused = sam.clone();
+    reused.membership_key[0] ^= 1;
+    assert!(!channels::verified(&mut tx, &live, &reused, &kick(first), &pin.roster).await?);
+    let rows = sqlx::query("SELECT source, cause FROM removal_causes WHERE room=?")
+        .bind(room)
+        .fetch_all(&mut *tx)
+        .await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        serde_json::from_slice::<Admission>(rows[0].try_get("source")?)?,
+        sam
+    );
+    let evidence: hermod_proto::proposed::Evidence =
+        serde_json::from_slice(rows[0].try_get("cause")?)?;
+    assert!(matches!(evidence.source, Cause::Ban { .. }));
+    assert!(channels::verified(&mut tx, &live, &sam, &evidence.source, &pin.roster).await?);
+    tx.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_lifted_ban_cannot_cancel_a_kick_and_replay_keeps_the_original_staff()
 -> anyhow::Result<()> {
     let Started {
@@ -528,7 +607,7 @@ async fn a_lifted_ban_cannot_cancel_a_kick_and_replay_keeps_the_original_staff()
     let removal = kim
         .device
         .carry_batch(&room, &base, &first[0], true, |a, e| {
-            e.source.covers_kick(a, &current.at)
+            e.source.covers_kick(a, &current.at, None)
                 && e.source.authorized_action(
                     e.source.authority().unwrap(),
                     &first_roster,

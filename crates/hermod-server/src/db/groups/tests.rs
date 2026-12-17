@@ -470,13 +470,18 @@ async fn public_start_requires_all_parts_and_rolls_back_with_its_receipt() -> an
         ));
     }
     let pending = late.authorize(&device, &proof).unwrap();
-    db.add_due(&name, &hermod_proto::due::Due::Banned { version: 1 }, now)
-        .await?;
+    let leave = device.depart(&occupied[0]).unwrap();
+    assert!(matches!(
+        db.departure(&occupied[0], leave, user, HOST).await?,
+        Some(Event::Received { .. })
+    ));
     let Some(Event::State { state: held }) = server.group_state(user, &session).await? else {
         panic!("missing hold")
     };
     let held = held.open(&origin.key.key).unwrap();
     assert!(held.held);
+    assert_eq!(held.proposals.len(), 1);
+    assert_eq!(held.proposals[0].target.place, occupied[0]);
     assert_eq!(held.position.epoch, second.current.epoch);
     assert_eq!(held.position.revision, second.current.revision + 1);
     let Some(Event::Status { status: rejected }) = db

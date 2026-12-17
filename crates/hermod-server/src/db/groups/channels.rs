@@ -122,6 +122,47 @@ pub(in crate::db) async fn changed(
         rules.head.revision > live.at.control_revision,
         "Stale channel authority"
     );
+    apply_policy(conn, room, &rules, &live.places).await?;
+    if let Some(policy) = rules.state.rules_for(room, None) {
+        Db::forget_members_in(conn, room, &rules.head.channel.host, &|a| policy.allows(a)).await?;
+    }
+    permits.pause(room);
+    live.at.control_revision = revision(conn, room).await?;
+    live.bump(conn).await
+}
+
+/// The adoption transaction has just verified the pre-change tree.
+/// The current staff rules apply even without a change of revision.
+pub(super) async fn adopted(
+    conn: &mut SqliteConnection,
+    room: &str,
+    channel: &Channel,
+    occupied: &[Admission],
+    base: i64,
+) -> anyhow::Result<()> {
+    let recorded = sqlx::query(
+        "UPDATE group_admissions SET observed_epoch=? WHERE room=? AND observed_epoch IS NULL",
+    )
+    .bind(base)
+    .bind(room)
+    .execute(&mut *conn)
+    .await?;
+    ensure!(
+        usize::try_from(recorded.rows_affected())? == occupied.len(),
+        "Incomplete adoption observations"
+    );
+    if let Some(rules) = Rules::read(conn, room, channel).await? {
+        apply_policy(conn, room, &rules, occupied).await?;
+    }
+    Ok(())
+}
+
+async fn apply_policy(
+    conn: &mut SqliteConnection,
+    room: &str,
+    rules: &Rules,
+    occupied: &[Admission],
+) -> anyhow::Result<()> {
     if let Some(signed) = &rules.state.policy {
         let policy = rules
             .state
@@ -132,7 +173,7 @@ pub(in crate::db) async fn changed(
             authority: rules.head.clone(),
         };
         let mut shared = None;
-        for place in &live.places {
+        for place in occupied {
             let source = serde_json::to_vec(place)?;
             let digest = Digest::of("ban occupied admission", &[&source]);
             let old = sqlx::query_scalar::<_, Vec<u8>>(
@@ -170,11 +211,8 @@ pub(in crate::db) async fn changed(
                 .await?;
             }
         }
-        Db::forget_members_in(conn, room, &rules.head.channel.host, &|a| policy.allows(a)).await?;
     }
-    permits.pause(room);
-    live.at.control_revision = revision(conn, room).await?;
-    live.bump(conn).await
+    Ok(())
 }
 
 /// A pure access change invalidates every outstanding attempt. It does
@@ -201,8 +239,33 @@ async fn revision(conn: &mut SqliteConnection, room: &str) -> anyhow::Result<u64
         .bind(room).fetch_one(conn).await?)?)
 }
 
+async fn covered(
+    conn: &mut SqliteConnection,
+    place: &Admission,
+    live: &Live,
+    cause: &Cause,
+) -> anyhow::Result<bool> {
+    let observed = if place.admitted.is_none() {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT observed_epoch FROM group_admissions
+            WHERE room=? AND leaf=? AND admission=? AND observed_epoch IS NOT NULL",
+        )
+        .bind(&place.group.room)
+        .bind(place.leaf)
+        .bind(serde_json::to_vec(place)?)
+        .fetch_optional(conn)
+        .await?
+        .map(|at| u64::try_from(at).map(|epoch| (place, epoch)))
+        .transpose()?
+    } else {
+        None
+    };
+    Ok(cause.covers_kick(place, &live.at, observed))
+}
+
 impl Db {
-    /// Return None if no public group has been installed yet.
+    /// Return None for a channel without an encrypted group. A frozen
+    /// group must be adopted before a kick can be checked.
     pub(crate) async fn signed_kick(
         &self,
         room: &str,
@@ -211,6 +274,12 @@ impl Db {
     ) -> anyhow::Result<Option<bool>> {
         let mut tx = self.begin_write().await?;
         let Some(mut live) = Live::load(&mut tx, room).await? else {
+            if super::super::generations::awaiting(&mut tx, room)
+                .await?
+                .is_some()
+            {
+                return Ok(Some(false));
+            }
             return Ok(None);
         };
         let Some(rules) = Rules::load(&mut tx, &live).await? else {
@@ -247,7 +316,7 @@ impl Db {
             .iter()
             .filter(|a| hermod_proto::same_address(&a.account.address, addressed))
         {
-            if !cause.covers_kick(place, &live.at) {
+            if !covered(&mut tx, place, &live, &cause).await? {
                 return Ok(Some(false));
             }
             let digest = Digest::of("kick occupied admission", &[&serde_json::to_vec(place)?]);
@@ -296,7 +365,7 @@ pub(super) async fn verified(
         return Ok(false);
     }
     Ok(match cause {
-        Cause::Kick { .. } => cause.covers_kick(place, &live.at),
+        Cause::Kick { .. } => covered(conn, place, live, cause).await?,
         Cause::Ban { rules, .. } => Rules::load(conn, live).await?.is_some_and(|r| {
             r.head.roster == pinned.roster
                 && r.head.channel == pinned.channel

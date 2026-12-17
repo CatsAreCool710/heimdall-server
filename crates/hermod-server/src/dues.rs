@@ -33,7 +33,6 @@ pub(crate) const KEEP_SECONDS: i64 = 7 * 86_400;
 /// its devices are not asked to carry it.
 pub(crate) fn subject(due: &Due) -> Option<String> {
     match due {
-        Due::Kicked { action } => Some(hermod_proto::account_key(&action.action.account)),
         Due::Closed { closure } => Some(hermod_proto::account_key(&closure.account)),
         _ => None,
     }
@@ -42,10 +41,7 @@ pub(crate) fn subject(due: &Due) -> Option<String> {
 /// Whether the room's apps say something of a due once it is carried
 /// out: who was put out, and why.
 fn told(due: &Due) -> bool {
-    matches!(
-        due,
-        Due::Kicked { .. } | Due::Banned { .. } | Due::Closed { .. }
-    )
+    matches!(due, Due::Closed { .. })
 }
 
 /// Keeps `due` for `room` and asks someone to carry it out, unless

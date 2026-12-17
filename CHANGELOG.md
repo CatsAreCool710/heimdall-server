@@ -4,6 +4,10 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Apply signed bans to the verified tree at adoption. For an adopted device with no known entry date, require a verified observation at or before a kick.
+
+- Remove the old ban and kick requests to carriers. At first startup close an old channel with a pending kick that lacks its staff and admission history.
+
 - Accept departures only for signed, occupied admissions, even after the account leaves. Retire former-member tracking and bare guest and idle requests.
 
 - Close an old, unadopted channel once if a pending departure names only a leaf. Discard old idle scans and start observation at adoption.
