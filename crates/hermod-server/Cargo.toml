@@ -11,6 +11,7 @@ description = "The Hermod push-to-talk relay: everything but the web pages and t
 hermod-build = { path = "../../protocol/crates/hermod-build" }
 
 [dependencies]
+hermod-mls = { path = "../../protocol/crates/hermod-mls" }
 hermod-proto = { path = "../../protocol/crates/hermod-proto" }
 # Signs this server's closures of its own accounts with its server key.
 ed25519-dalek = "2.2.0"

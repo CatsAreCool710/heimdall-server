@@ -2257,6 +2257,7 @@ dependencies = [
  "headers",
  "hermod-build",
  "hermod-e2ee",
+ "hermod-mls",
  "hermod-opaque",
  "hermod-proto",
  "hex",

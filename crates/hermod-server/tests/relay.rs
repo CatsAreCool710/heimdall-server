@@ -4099,8 +4099,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
     );
     assert!(server.db.room(&channel.id()).await.unwrap().is_some());
 
-    // An admin starts it over: the next member makes a new group.
-    assert!(server.db.reset_room(&channel.id()).await.unwrap());
+    // The refused close has not authorized any reset.
     send_room(
         &mut kim.ws,
         RoomRequest::Fetch {
@@ -4111,8 +4110,16 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
     .await;
     assert!(matches!(
         recv_room(&mut kim.ws).await,
-        RoomEvent::State { epoch: None, .. }
+        RoomEvent::State { epoch: Some(0), .. }
     ));
+    assert!(
+        server
+            .db
+            .delete_channel("Hiking", "example.org")
+            .await
+            .unwrap()
+    );
+    assert!(server.db.room(&channel.id()).await.unwrap().is_none());
 }
 
 /// Nobody makes a channel with a reserved name, or one that starts
@@ -6002,8 +6009,7 @@ async fn channel_welcome_messages_are_kept_sealed() {
     .await;
     send_room(&mut sam.ws, welcome(1, b"again", None)).await;
     error_saying(&mut sam.ws, "no welcome message").await;
-    // Starting the conversation over forgets it too: it was sealed with
-    // the old group's keys.
+    // Channel deletion retires every copy sealed under the old keys.
     assert!(
         server
             .db
@@ -6011,7 +6017,7 @@ async fn channel_welcome_messages_are_kept_sealed() {
             .await
             .unwrap()
     );
-    assert!(server.db.reset_room(&room).await.unwrap());
+    assert!(server.db.close_channel(&room).await.unwrap().is_some());
     assert!(server.db.welcomes(&room).await.unwrap().is_empty());
 }
 

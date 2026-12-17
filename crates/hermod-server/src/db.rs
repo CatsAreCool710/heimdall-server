@@ -27,6 +27,7 @@ mod authority;
 mod channel_control;
 mod dues;
 mod federation;
+mod generations;
 mod guests;
 mod handoffs;
 mod keylog;
@@ -417,14 +418,9 @@ async fn moved_from(conn: &mut sqlx::SqliteConnection, room: &str) -> anyhow::Re
 /// Deletes everything kept for a room: its group, commits, push watches,
 /// stored history and settings, welcome message and moved record.
 async fn forget_room(conn: &mut sqlx::SqliteConnection, room: &str) -> anyhow::Result<()> {
+    generations::end(conn, room).await?;
     for sql in [
         "DELETE FROM moved_rooms WHERE room = ?",
-        "DELETE FROM rooms WHERE id = ?",
-        "DELETE FROM room_commits WHERE room_id = ?",
-        "DELETE FROM room_watches WHERE room_id = ?",
-        "DELETE FROM room_items WHERE room = ?",
-        "DELETE FROM room_retention WHERE room = ?",
-        "DELETE FROM room_welcome WHERE room = ?",
         "DELETE FROM channel_members WHERE room = ?",
         "DELETE FROM join_tickets WHERE room = ?",
         "DELETE FROM channel_listings WHERE room = ?",
@@ -840,7 +836,8 @@ impl Db {
             .run(&self.pool)
             .await
             .context("updating the database schema (is the server older than the database?)")?;
-        self.index_blocked_names().await
+        self.index_blocked_names().await?;
+        self.prepare_observer_storage().await
     }
 
     /// Begins a transaction that reads before it writes. IMMEDIATE takes
@@ -2681,37 +2678,14 @@ impl Db {
     /// channel by the rooms its name has.
     pub async fn delete_channel(&self, name: &str, domain: &str) -> anyhow::Result<bool> {
         let [local_room, open_room] = name_rooms(name, domain);
-        let deleted: Option<String> =
-            sqlx::query_scalar("DELETE FROM channels WHERE name IS NOT NULL AND (name = ? OR room_id IN (?, ?)) RETURNING room_id")
-                .bind(name.trim())
-                .bind(&local_room)
-                .bind(&open_room)
-                .fetch_optional(&self.pool)
-                .await?;
-        let Some(room) = deleted else {
-            return Ok(false);
-        };
-        // The rooms it moved away from go too: they only said where it went.
-        let mut conn = self.pool.acquire().await?;
-        for old in moved_from(&mut conn, &room).await? {
-            forget_room(&mut conn, &old).await?;
-        }
-        for sql in [
-            "DELETE FROM channel_members WHERE room = ?",
-            "DELETE FROM join_tickets WHERE room = ?",
-            "DELETE FROM channel_listings WHERE room = ?",
-            "DELETE FROM join_requests WHERE room = ?",
-            "DELETE FROM channel_servers WHERE room = ?",
-        ] {
-            sqlx::query(sql).bind(&room).execute(&mut *conn).await?;
-        }
-        drop(conn);
-        self.purge_room(&room).await?;
-        // Its conversation ends too: a channel made later with the name
-        // starts a new one, and those still in it are not left in a room
-        // with no rules.
-        self.reset_room(&room).await?;
-        Ok(true)
+        let mut tx = self.begin_write().await?;
+        let found: Option<String> =
+            sqlx::query_scalar("SELECT room_id FROM channels WHERE name IS NOT NULL AND (name = ? OR room_id IN (?, ?))")
+                .bind(name.trim()).bind(&local_room).bind(&open_room).fetch_optional(&mut *tx).await?;
+        let Some(room) = found else { return Ok(false) };
+        let closed = Self::close_in(&mut tx, &room).await?.is_some();
+        tx.commit().await?;
+        Ok(closed)
     }
 
     // --- rooms ----------------------------------------------------------
@@ -2936,57 +2910,25 @@ impl Db {
     /// already gone) is closed all the same. False, with nothing deleted,
     /// if the room may not be closed or a channel moved away from it.
     pub async fn delete_room(&self, id: &str) -> anyhow::Result<bool> {
+        let mut tx = self.begin_write().await?;
         let kept: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM rooms WHERE id = ?1 AND closable = 0)
-                 OR EXISTS (SELECT 1 FROM moved_rooms WHERE room = ?1)",
+            "SELECT EXISTS (SELECT 1 FROM rooms WHERE id=?1 AND closable=0)
+            OR EXISTS (SELECT 1 FROM channels WHERE room_id=?1)
+            OR EXISTS (SELECT 1 FROM moved_rooms WHERE room=?1)",
         )
         .bind(id)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
         if kept {
             return Ok(false);
         }
-        let done = sqlx::query("DELETE FROM rooms WHERE id = ? AND closable = 1")
+        let existed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM rooms WHERE id=?)")
             .bind(id)
-            .execute(&self.pool)
+            .fetch_one(&mut *tx)
             .await?;
-        self.purge_room(id).await?;
-        if done.rows_affected() == 0 {
-            return Ok(false);
-        }
-        sqlx::query("DELETE FROM room_watches WHERE room_id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(true)
-    }
-
-    /// Starts a room over: its group, commits and watches go, and the
-    /// next member to come makes a new group. For a channel whose group
-    /// was broken or taken over.
-    pub async fn reset_room(&self, id: &str) -> anyhow::Result<bool> {
-        let mut tx = self.pool.begin().await?;
-        let done = sqlx::query("DELETE FROM rooms WHERE id = ?")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM room_commits WHERE room_id = ?")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM room_watches WHERE room_id = ?")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        // Sealed with the old group's keys, which nobody in the new one has.
-        for sql in [
-            "DELETE FROM room_welcome WHERE room = ?",
-            "DELETE FROM moved_rooms WHERE room = ?",
-        ] {
-            sqlx::query(sql).bind(id).execute(&mut *tx).await?;
-        }
+        generations::end(&mut tx, id).await?;
         tx.commit().await?;
-        Ok(done.rows_affected() > 0)
+        Ok(existed)
     }
 
     // --- moved channels -------------------------------------------------
@@ -3279,6 +3221,14 @@ impl Db {
         ] {
             sqlx::query(sql).bind(m.room).execute(&mut *tx).await?;
         }
+        sqlx::query("UPDATE room_generations SET phase='moved',revision=revision+1 WHERE room=?")
+            .bind(m.room)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM group_uploads WHERE room=?")
+            .bind(m.room)
+            .execute(&mut *tx)
+            .await?;
         authority::index(&mut tx, m.new_room, m.domain).await?;
         tx.commit().await?;
         Ok(Ok(took_over))
@@ -3409,6 +3359,9 @@ impl Db {
         let days = hermod_proto::MOVED_ROOM_DAYS as i64;
         self.sweep_moved_rooms(crate::history::now() - days * 86400)
             .await?;
+        if crate::clock::may_delete_by_time() {
+            self.retire_unopened(crate::history::now()).await?;
+        }
         self.sweep_tickets().await?;
         self.sweep_join_requests().await?;
         Ok(())
@@ -3627,6 +3580,7 @@ mod tests {
             (6, "673f456d1c506afc"),
             (7, "f4432b213954a596"),
             (8, "9f0c18cc4b408ce8"),
+            (9, "e96f3a2f96291aa6"),
         ];
         let found = MIGRATOR
             .iter()

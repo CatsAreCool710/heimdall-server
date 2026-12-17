@@ -421,30 +421,25 @@ impl Db {
     /// settings, its welcome message and, for a room a channel moved away
     /// from, its note of where. Returns how many history items.
     pub async fn purge_room(&self, room: &str) -> anyhow::Result<u64> {
-        let done = sqlx::query("DELETE FROM room_items WHERE room = ?")
+        let mut tx = self.begin_write().await?;
+        let done = sqlx::query("DELETE FROM room_items WHERE room=?")
             .bind(room)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
-        self.delete_welcome(room).await?;
-        sqlx::query("DELETE FROM room_retention WHERE room = ?")
+        for sql in [
+            "DELETE FROM room_welcome WHERE room=?",
+            "DELETE FROM room_retention WHERE room=?",
+        ] {
+            sqlx::query(sql).bind(room).execute(&mut *tx).await?;
+        }
+        let moved = sqlx::query("DELETE FROM moved_rooms WHERE room=?")
             .bind(room)
-            .execute(&self.pool)
-            .await?;
-        // A room a channel moved away from is kept only to say where it
-        // went: purged, it goes altogether.
-        let moved = sqlx::query("DELETE FROM moved_rooms WHERE room = ?")
-            .bind(room)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
         if moved.rows_affected() > 0 {
-            for sql in [
-                "DELETE FROM rooms WHERE id = ?",
-                "DELETE FROM room_commits WHERE room_id = ?",
-                "DELETE FROM room_watches WHERE room_id = ?",
-            ] {
-                sqlx::query(sql).bind(room).execute(&self.pool).await?;
-            }
+            super::generations::end(&mut tx, room).await?;
         }
+        tx.commit().await?;
         Ok(done.rows_affected())
     }
 

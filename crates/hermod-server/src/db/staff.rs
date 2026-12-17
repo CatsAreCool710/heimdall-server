@@ -414,8 +414,8 @@ impl Db {
     }
 
     /// Closes the channel in `room`: it leaves the directory, and its room,
-    /// group, history, welcome message, push watches, members and those
-    /// kept out of it are deleted, with the rooms it moved away from.
+    /// group, history, welcome message, push watches and memberships
+    /// are deleted, with the rooms it moved away from.
     /// Returns the rooms that went (`room` first), or None if `room` is
     /// not a channel's.
     pub async fn close_channel(&self, room: &str) -> anyhow::Result<Option<Vec<String>>> {

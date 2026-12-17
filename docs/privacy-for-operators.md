@@ -33,18 +33,19 @@ intends, not as a guarantee.
   server does not learn whether a channel of that name exists.
 - **Invite-only channels**: that they exist, their staff, rules and bans,
   and who is in them while connected, but not their names.
-- **Changes due to a conversation's encrypted group**: when someone is
-  to be taken out of a conversation's encryption (a kick, a guest whose
-  pass ended, a device that left) or its keys are due to be renewed, the
-  server keeps what is due, with what backs it, such as the kick its
-  staff signed or what the guest signed to join, and when. It asks one
-  connected device in the conversation to make the change, and forgets
-  the due once that device's change comes, or after a week. Which device
-  it asked it keeps in memory only. It never holds the conversation's
-  keys and cannot make the change itself. It also keeps which
-  conversations something was said in since their keys were last
-  renewed, and when they were, so that it asks for fresh keys only where
-  they are needed.
+- **Conversation membership and key changes**. The hosting server
+  stores the public group tree, the account and device at each place,
+  and approximately when keys change. A server following the room sees
+  the public changes it relays. At creation or adoption the first
+  snapshot includes a joining key. The group advances before anyone
+  joins or speaks. Subsequent joining information stays sealed. Public
+  state gives staff no key to text, voice or history.
+- **Removal work**. The host retains the signed reason for an
+  outstanding removal through restarts and refusals. A member device
+  makes the change. The server keeps the accepted change and backing
+  for replay for up to 30 days or 64 changes, whichever comes first.
+  Incomplete uploads expire after ten minutes. A retired group leaves
+  a generation number to prevent reuse of its messages.
 - **History handed to someone who joins**: when a device joins a
   conversation, it sends a key it made for the purpose, and the server
   asks one member's device to hand it the keys of the history the
