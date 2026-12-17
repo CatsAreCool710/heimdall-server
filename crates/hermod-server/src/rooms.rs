@@ -3762,6 +3762,23 @@ async fn handle_inner(
                 }
                 return Ok(send(event));
             }
+            // A device may prove its membership before or after Open.
+            // Check only after the final access decision and before
+            // answering. Never count a new ticket or an ordinary bind.
+            let exists = if let Some(s) = session(&room) {
+                match db.record_member_open(user_id, &s).await {
+                    Ok(exists) => exists,
+                    Err(error) => {
+                        state.rooms.lock().leave(conn, &room);
+                        if let Some(watch) = &watched {
+                            db.unwatch(&room, watch).await?;
+                        }
+                        return Err(error);
+                    }
+                }
+            } else {
+                stored.is_some()
+            };
             if is_channel {
                 db.note_member(&room, user_id).await?;
             }
@@ -3785,7 +3802,7 @@ async fn handle_inner(
             send(RoomEvent::Opened {
                 room: room.clone(),
                 sub,
-                exists: stored.is_some(),
+                exists,
                 others,
                 talk_limit,
                 quality: state.settings.read().voice_quality,

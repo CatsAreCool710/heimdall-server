@@ -6,6 +6,9 @@ use hermod_mls::storage::Storage;
 use hermod_proto::{binding::Session, wire::Adoption};
 use sqlx::{Row, SqliteConnection};
 
+#[cfg(test)]
+mod opening;
+
 pub(super) async fn awaiting(
     conn: &mut SqliteConnection,
     room: &str,
@@ -101,14 +104,13 @@ impl Db {
     /// Called only for an authenticated member after room access, the
     /// signed list and the membership signer have been checked. An open
     /// from a known but stale epoch still qualifies. A poll never does.
+    /// Return whether the room still exists after applying its deadline.
     pub(crate) async fn record_member_open(
         &self,
         user: i64,
         session: &Session,
-        now: i64,
-    ) -> anyhow::Result<Option<Adoption>> {
+    ) -> anyhow::Result<bool> {
         let auth = session.binding();
-        ensure!(auth.challenge.expires > now, "Room session expired.");
         let mut tx = self.begin_write().await?;
         ensure!(
             super::ownership::directory(&mut tx, user, session)
@@ -116,9 +118,25 @@ impl Db {
                 .is_some(),
             "Room identity changed."
         );
-        let result = decide(&mut tx, &auth.challenge.room, now, true).await?;
+        let room = &auth.challenge.room;
+        let existing = if auth.opening.is_some()
+            && let Some(frozen) = awaiting(&mut tx, room).await?
+            && !frozen.retire(crate::history::now())
+            && frozen.opened.is_none()
+        {
+            super::groups::existing_open(&mut tx, session, &frozen).await?
+        } else {
+            false
+        };
+        let now = crate::history::now();
+        ensure!(auth.challenge.expires > now, "Room session expired.");
+        decide(&mut tx, room, now, existing).await?;
+        let exists = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM rooms WHERE id=?)")
+            .bind(room)
+            .fetch_one(&mut *tx)
+            .await?;
         tx.commit().await?;
-        Ok(result)
+        Ok(exists)
     }
 
     pub(super) async fn retire_unopened(&self, now: i64) -> anyhow::Result<()> {

@@ -8,6 +8,14 @@ conversations or listen in: the server does not have that to show. See
 
 ## Staying connected
 
+For an old group awaiting adoption, an existing device signs a
+separate opening claim using its saved membership key. The server
+checks the frozen position, account lifetime and current permission
+to open the room. An older confirmed epoch counts toward keeping
+the room, but only the current epoch can be adopted. A normal
+login, a new enrollment and an unused invitation leave the
+30-day retirement deadline in place.
+
 Each open channel has its own device proof. Leaving it clears that
 proof without disturbing the device's other channels. On disconnect
 the device must authenticate again for every room.

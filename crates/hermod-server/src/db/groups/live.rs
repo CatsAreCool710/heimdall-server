@@ -112,7 +112,7 @@ impl Live {
     }
 }
 
-async fn prepare(
+pub(super) async fn prepare(
     conn: &mut SqliteConnection,
     ch: &hermod_proto::binding::Challenge,
 ) -> anyhow::Result<Option<Event>> {

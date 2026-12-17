@@ -188,6 +188,55 @@ async fn access(
     Ok(true)
 }
 
+/// The proof names the earlier signer. Repeat all independent checks
+/// available before the observer has imported the first public tree.
+pub(super) async fn existing_open(
+    conn: &mut SqliteConnection,
+    session: &Session,
+    frozen: &hermod_proto::wire::Adoption,
+) -> anyhow::Result<bool> {
+    let b = session.binding();
+    let ch = &b.challenge;
+    let Some(open) = b.opening.as_ref().filter(|o| o.matches(frozen)) else {
+        return Ok(false);
+    };
+    if terminal::at_cutover(conn, &ch.account.address, ch.account.identity, &ch.hub)
+        .await?
+        .as_ref()
+        != Some(&ch.account)
+    {
+        return Ok(false);
+    }
+    let Some(Event::Preparation {
+        channel,
+        revision,
+        control_revision,
+        ..
+    }) = live::prepare(conn, ch).await?
+    else {
+        return Ok(false);
+    };
+    let Some(channel) = channel else {
+        // An old contact lacks an independent roster. Never treat
+        // a missing channel authority as a contact.
+        return Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM rooms r JOIN account_lifetimes a ON a.incarnation=?2
+             JOIN users u ON u.id=a.account WHERE r.id=?1 AND r.closable AND u.suspended_until<=unixepoch()
+             AND NOT EXISTS(SELECT 1 FROM channels WHERE room_id=?1)
+             AND NOT EXISTS(SELECT 1 FROM moved_rooms WHERE room=?1))"
+        ).bind(&ch.room).bind(ch.account.incarnation.0.as_slice()).fetch_one(conn).await?);
+    };
+    let check = Attempt {
+        group: open.group.clone(),
+        base: open.epoch,
+        revision,
+        control_revision,
+        operation: Operation::Adopt,
+        attempt: ch.session,
+    };
+    access(conn, session, &channel, &check).await
+}
+
 struct Accepted<'a> {
     at: Position,
     head: &'a Signed<Head>,
@@ -365,7 +414,18 @@ impl Db {
                     && base == 0
             }
             (Operation::Adopt, Some(r)) => {
-                r.try_get::<&str, _>("phase")? == "awaiting"
+                let Some(start) = super::generations::awaiting(&mut tx, room).await? else {
+                    return Ok(Some(Event::Refused {
+                        request: digest,
+                        reason: Reason::Stale,
+                    }));
+                };
+                session.binding().opening.as_ref().is_some_and(|open| {
+                    open.matches(&start)
+                        && open.epoch == a.base
+                        && open.group == a.group
+                        && open.leaf == signed.actor.leaf
+                }) && r.try_get::<&str, _>("phase")? == "awaiting"
                     && r.try_get::<Option<i64>, _>("opened")?.is_some()
                     && r.try_get::<i64, _>("generation")? == generation
                     && r.try_get::<i64, _>("revision")? == revision

@@ -294,10 +294,7 @@ pub(crate) async fn control(
             {
                 let _writing = state.room_locks.lock(&room).await;
                 if state.rooms.lock().is_open(conn, &room) {
-                    state
-                        .db
-                        .record_member_open(user, &session, history::now())
-                        .await?;
+                    state.db.record_member_open(user, &session).await?;
                 }
                 let talking = state
                     .rooms
