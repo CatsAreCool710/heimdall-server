@@ -25,6 +25,7 @@ const MAX_PING_NONCE: usize = 64;
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/s2s/1/ping", post(ping))
+        .route("/s2s/1/retirement", post(retirement))
         .route("/s2s/1/pair", post(super::pair::pair))
         .route("/s2s/1/keys-changed", post(keys_changed))
         .route("/s2s/1/directory", post(directory))
@@ -137,6 +138,18 @@ pub(crate) fn bad_request(reason: &str) -> Response {
         }),
     )
         .into_response()
+}
+
+async fn retirement(
+    State(state): State<AppState>,
+    signed: Signed,
+) -> Result<axum::Json<hermod_proto::record::Signed<hermod_proto::retirement::Answer>>, Response> {
+    let query = signed.json()?;
+    state
+        .retirement(query, true)
+        .await
+        .map(axum::Json)
+        .map_err(|_| bad_request("could not check channel retirement"))
 }
 
 async fn ping(State(state): State<AppState>, signed: Signed) -> Result<axum::Json<Pong>, Response> {

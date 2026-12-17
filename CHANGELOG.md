@@ -12,6 +12,9 @@ Start with an empty database and a configuration file that `hermod-server config
 
 ### Accounts and logging in
 
+- Returning devices can check a channel's closure across servers even
+  after notices expire or another device has acknowledged.
+
 - Account notices survive a disconnect and channel deletion. The server sends them in order to the member's own apps until acknowledged. Final notices expire after 30 days.
 
 - The server records a fixed 30-day adoption deadline for existing groups. A verified member open protects the room from timed retirement. Channel deletion retires the group in the same transaction.

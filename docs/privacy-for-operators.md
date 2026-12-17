@@ -316,3 +316,18 @@ server, or someone who took it over, could:
 It could not slip a device of its own into a conversation: each device is
 signed for by its account's identity key, and the members' apps take out
 any device the account did not sign for.
+
+## When a device returns after channel deletion
+
+The server deletes the channel immediately. It keeps a lookup digest,
+host, creation, origin digest, reach, generation and any known MLS
+group digest to answer devices that return later. This includes old
+rooms after a move. Only final deletion activates those answers.
+They remain after the last notice expires and contain no member list
+or content. The staff pages and commands cannot search these records.
+
+An app proves possession of the room key for each check. Its home
+forwards a remote check over the signed server connection. The host
+signs the answer for that request, even if the user has no capacity
+row or ticket. It keeps local-only results on the host. A notice by
+itself cannot authorize deletion on a device.

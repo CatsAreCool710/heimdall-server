@@ -5452,3 +5452,115 @@ async fn nothing_pairs_with_a_server_whose_federation_is_off() {
     // And it has nothing to use one with.
     assert!(Federation::open(&com.db, &com.config).await.is_err());
 }
+
+#[tokio::test]
+async fn retirement_after_a_public_member_aged_out_reaches_only_the_asking_copy()
+-> anyhow::Result<()> {
+    use hermod_proto::{
+        Reach, ServerMessage,
+        moderation::{Admin, ChannelState, Level, NextRoster},
+        record::Signed,
+        retirement::{Answer, CopyState, Decision},
+        wire::AccountResult,
+    };
+    let (host, home) = two(|_, _| {}).await;
+    let fed = home.federation().await;
+    let (owner, key) = account(&host, "Kim", 1).await;
+    let room = RoomKey::for_channel("Club", ORG, Reach::Federated);
+    let id = room.id();
+    let admin = Admin {
+        address: format!("kim@{ORG}"),
+        key: key.identity_key(),
+        level: Level::Owner,
+    };
+    let state = ChannelState::start(
+        &id,
+        key.sign_roster(&NextRoster::first(&id).roster(vec![admin])),
+    )
+    .unwrap();
+    let make = || {
+        host.db
+            .create_channel("Club", ORG, Some(&state), None, Reach::Federated)
+    };
+    assert!(make().await?.unwrap().is_some());
+    // The returning device's home has no current follower row. The
+    // public member never needed a ticket. One of the owner's devices
+    // has acknowledged before either returning device checks.
+    host.db.follow_room(&id, NET, 1).await?;
+    host.db.tidy_followers(crate::history::now()).await?;
+    assert!(host.db.room_followers(&id).await?.is_empty());
+    assert!(host.db.close_channel(&id).await?.is_some());
+    let Some(ServerMessage::AccountControl { answer }) = host.db.next_notice(owner, None).await?
+    else {
+        panic!("missing notice")
+    };
+    let AccountResult::Change { notice } = *answer else {
+        panic!("missing change")
+    };
+    let ack = Some((notice.id, notice.revision));
+    assert!(host.db.next_notice(owner, ack).await?.is_none());
+    let mut old = CopyState::new(None);
+    let pending = old.check(ORG, &id);
+    let q = room.retirement(&pending).unwrap();
+    let a: Signed<Answer> = fed.post(ORG, "/retirement", &q).await.unwrap();
+    let keys = host.info().await.unwrap().keys;
+    let record = a.open(&keys[0].key).unwrap().ended.unwrap();
+    assert_eq!(record.channel, notice.channel);
+    assert!(record.group.is_none());
+    assert_eq!(
+        pending.settle(&mut old, &a, ORG, &keys, crate::history::now()),
+        Some(Decision::Ask)
+    );
+    assert!(old.closed());
+
+    assert!(make().await?.unwrap().is_some());
+    let mut second = CopyState::new(Some(record));
+    let pending = second.check(ORG, &id);
+    let b: Signed<Answer> = fed
+        .post(ORG, "/retirement", &room.retirement(&pending).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        pending.settle(&mut second, &b, ORG, &keys, crate::history::now()),
+        Some(Decision::Ask)
+    );
+    // An answer for one copy is useless on another, even if it has
+    // the very same room secret. An old receipt cannot clear a later
+    // creation's notice.
+    let mut later = CopyState::new(None);
+    let p = later.check(ORG, &id);
+    assert_eq!(
+        p.settle(&mut later, &a, ORG, &keys, crate::history::now()),
+        None
+    );
+    assert!(!later.closed());
+    assert!(host.db.channel_by_room(&id).await?.is_some());
+    assert!(host.db.close_channel(&id).await?.is_some());
+    assert!(host.db.next_notice(owner, ack).await?.is_none());
+    let Some(ServerMessage::AccountControl { answer }) = host.db.next_notice(owner, None).await?
+    else {
+        panic!("lost new notice")
+    };
+    let AccountResult::Change { notice: new } = *answer else {
+        panic!("missing later change")
+    };
+    assert_ne!(new.channel.creation, notice.channel.creation);
+    let mut current = CopyState::new(Some(hermod_proto::retirement::End {
+        channel: new.channel,
+        generation: 1,
+        group: None,
+    }));
+    let p = current.check(ORG, &id);
+    assert_eq!(
+        p.settle(&mut current, &b, ORG, &keys, crate::history::now()),
+        None
+    );
+    let mut forged = q;
+    forged.check.room = RoomKey::random().id();
+    assert!(
+        fed.post::<_, Signed<Answer>>(ORG, "/retirement", &forged)
+            .await
+            .is_err()
+    );
+    Ok(())
+}

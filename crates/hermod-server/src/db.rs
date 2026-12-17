@@ -37,6 +37,7 @@ mod name_controls;
 mod notices;
 mod ownership;
 mod reports;
+mod retirements;
 mod security;
 mod staff;
 mod tickets;
@@ -445,14 +446,14 @@ async fn take_back_name_room(
     conn: &mut sqlx::SqliteConnection,
     room: &str,
 ) -> anyhow::Result<bool> {
-    let squatted = sqlx::query("DELETE FROM channels WHERE room_id = ? AND name IS NULL")
-        .bind(room)
-        .execute(&mut *conn)
-        .await?
-        .rows_affected()
-        > 0;
+    let squatted: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM channels WHERE room_id = ? AND name IS NULL)",
+    )
+    .bind(room)
+    .fetch_one(&mut *conn)
+    .await?;
     if squatted {
-        forget_room(conn, room).await?;
+        Db::close_in(conn, room).await?;
     }
     Ok(squatted)
 }
@@ -3183,6 +3184,7 @@ impl Db {
         if !authority::preserves(&mut tx, m.room, m.state).await? {
             return Ok(Err(authority::REFUSED.into()));
         }
+        retirements::remember(&mut tx, m.room, false).await?;
         // Opened to other servers, it stays open.
         sqlx::query(
             "UPDATE channels SET room_id = ?, name = ?, skeleton = ?, state = ?,
@@ -3645,6 +3647,7 @@ mod tests {
             (10, "0da9afe47be6654d"),
             (11, "3e18b481fd77bb50"),
             (12, "8c5339b17e15d685"),
+            (13, "ecb63b435e0012c7"),
         ];
         let found = MIGRATOR
             .iter()

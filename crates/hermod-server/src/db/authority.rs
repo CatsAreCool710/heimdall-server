@@ -303,6 +303,9 @@ impl Db {
         .await?;
         for room in pending {
             check_head(&mut tx, &room, domain, startup).await?;
+            if startup && !super::moved_from(&mut tx, &room).await?.is_empty() {
+                super::retirements::remember(&mut tx, &room, false).await?;
+            }
         }
         tx.commit().await?;
         Ok(())
@@ -757,6 +760,12 @@ mod tests {
         let pending = reopened.waiting_deliveries("hermod.test", 10).await?;
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].id, queued[0].id);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM channel_retirements WHERE ended")
+                .fetch_one(&reopened.pool)
+                .await?,
+            4
+        );
         assert_eq!(
             sqlx::query_as::<_, (String, String, i64)>(
                 "SELECT room,phase,revision FROM room_generations ORDER BY room"

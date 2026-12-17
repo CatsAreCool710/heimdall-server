@@ -1368,6 +1368,14 @@ async fn handle_inner(
     }
     match msg {
         ClientMessage::AccountControl { action } => match *action {
+            hermod_proto::wire::AccountRequest::CheckRetirement { query } => {
+                match state.retirement(query, false).await {
+                    Ok(answer) => send(ServerMessage::AccountControl {
+                        answer: Box::new(hermod_proto::wire::AccountResult::Retirement { answer }),
+                    }),
+                    Err(_) => send(error("Could not check whether the channel ended.")),
+                }
+            }
             hermod_proto::wire::AccountRequest::Acknowledge { notice, revision } => {
                 if let Some(next) = db.next_notice(user_id, Some((notice, revision))).await? {
                     state.hub.lock().send_first_party(user_id, &next);
