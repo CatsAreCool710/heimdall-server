@@ -1251,14 +1251,7 @@ async fn user_command(
             // Fence new assignments before signing a closure. Bind deletion to this lifetime.
             let runtime = FileConfig::load(config)?.runtime();
             db.begin_settlement(account.id, domain).await?;
-            hermod_server::closures::close(
-                db,
-                &runtime,
-                &account,
-                hermod_proto::due::ClosureKind::Deleted,
-            )
-            .await?;
-            db.erase_settled(account.id).await?;
+            db.erase_settled(account.id, &runtime).await?;
             say!(
                 "Deleted {name}. If the server is running, connections already open end within 30 seconds."
             );

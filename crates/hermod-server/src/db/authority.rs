@@ -463,6 +463,13 @@ mod tests {
     use hermod_proto::moderation::NextRoster;
     const HOST: &str = "example.org";
 
+    fn config() -> crate::Config {
+        crate::Config {
+            domain: HOST.into(),
+            ..Default::default()
+        }
+    }
+
     async fn owner(db: &Db, name: &str) -> anyhow::Result<(i64, AccountSecret, Admin)> {
         let id = db.create_user(name, "a password").await?.id;
         let secret = AccountSecret::generate();
@@ -521,7 +528,7 @@ mod tests {
         assert!(db.begin_settlement(sam, HOST).await.is_err());
         assert!(db.delete_user("Sam").await.is_err());
         db.begin_settlement(kim, HOST).await?;
-        db.erase_settled(kim).await?;
+        db.erase_settled(kim, &config()).await?;
         let next = state
             .admins(None)
             .unwrap()
@@ -542,7 +549,7 @@ mod tests {
         assert!(state.extend(second.sign_roster(&next)));
         assert!(db.set_channel_state(HOST, "den", &state).await.is_err());
         assert_eq!(assignments(&db).await?, before[1..]);
-        db.erase_settled(ana).await?;
+        db.erase_settled(ana, &config()).await?;
         db.reconcile_authority(HOST).await?;
         assert_eq!(assignments(&db).await?, before[1..]);
         Ok(())
@@ -594,7 +601,7 @@ mod tests {
         let old = principal(&mut *db.pool.acquire().await?, "kim@example.org", HOST)
             .await?
             .unwrap();
-        db.erase_settled(kim).await?;
+        db.erase_settled(kim, &config()).await?;
         let new = db.create_user("Kim", "another password").await?.id;
         db.set_identity(new, &key.identity_info()).await?;
         let fresh = principal(&mut *db.pool.acquire().await?, "kim@example.org", HOST)
@@ -609,7 +616,7 @@ mod tests {
         assert!(db.begin_settlement(new, HOST).await.is_err());
         let (other, _, _) = owner(&db, "Sam").await?;
         db.begin_settlement(other, HOST).await?;
-        db.erase_settled(other).await?;
+        db.erase_settled(other, &config()).await?;
         Ok(())
     }
 
@@ -696,7 +703,7 @@ mod tests {
         let (sam, _, _) = owner(&db, "Sam").await?;
         existing(&db, "den", &ChannelState::default(), kim).await?;
         db.begin_settlement(sam, HOST).await?;
-        db.erase_settled(sam).await?;
+        db.erase_settled(sam, &config()).await?;
         assert!(assignments(&db).await?.is_empty());
         assert_eq!(
             sqlx::query_scalar::<_, String>("SELECT status FROM authority_heads")
@@ -730,6 +737,50 @@ mod tests {
         .run(&pool)
         .await?;
         Ok(Db::from_pool(pool))
+    }
+
+    #[tokio::test]
+    async fn a_v4_closure_before_adoption_survives_restart_and_same_key_reuse() -> anyhow::Result<()>
+    {
+        use super::super::groups::terminal::at_cutover;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("waiting.db");
+        let db = before_upgrade(&path).await?;
+        let (bo, secret, _) = owner(&db, "Bo").await?;
+        let room = hermod_e2ee::RoomKey::random();
+        db.create_room(&room.id(), &room.auth_key(), b"sealed", b"tree", true, None)
+            .await?
+            .unwrap();
+        db.close().await;
+        let db = Db::open(&path).await?;
+        db.reconcile_authority(HOST).await?;
+        let address = "bo@example.org";
+        let identity = secret.identity_key().as_slice().try_into()?;
+        let old = db.local_principal(address, HOST).await?.unwrap();
+        assert_eq!(
+            at_cutover(&mut *db.pool.acquire().await?, address, identity, HOST).await?,
+            Some(old.clone())
+        );
+        db.begin_settlement(bo, HOST).await?;
+        db.erase_settled(bo, &config()).await?;
+        db.close().await;
+        let db = Db::open(&path).await?;
+        db.reconcile_authority(HOST).await?;
+        let fresh = db.create_user("Bo", "new password").await?;
+        db.set_identity(fresh.id, &secret.identity_info()).await?;
+        let other = db.local_principal(address, HOST).await?.unwrap();
+        assert_ne!(other.incarnation, old.incarnation);
+        let mut conn = db.pool.acquire().await?;
+        assert_eq!(
+            at_cutover(&mut conn, address, identity, HOST).await?,
+            Some(old)
+        );
+        assert_eq!(at_cutover(&mut conn, address, [4; 32], HOST).await?, None);
+        assert_eq!(
+            at_cutover(&mut conn, address, identity, "example.net").await?,
+            None
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -1096,7 +1147,7 @@ mod tests {
         }
         assert!(db.next_notice(sam, Some(ids[1])).await?.is_none());
         db.begin_settlement(sam, HOST).await?;
-        db.erase_settled(sam).await?;
+        db.erase_settled(sam, &config()).await?;
         db.close().await;
         let reopened = Db::open(&path).await?;
         reopened.reconcile_authority(HOST).await?;

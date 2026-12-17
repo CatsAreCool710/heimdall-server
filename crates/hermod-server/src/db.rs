@@ -1105,7 +1105,10 @@ impl Db {
         Ok(true)
     }
 
-    pub async fn erase_settled(&self, id: i64) -> anyhow::Result<()> {
+    pub async fn erase_settled(&self, id: i64, config: &crate::Config) -> anyhow::Result<()> {
+        let (key, signer) =
+            crate::federation::keys::signing_key(self, &config.federation, crate::history::now())
+                .await?;
         let mut tx = self.begin_write().await?;
         let fenced: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM account_lifetimes WHERE account=? AND fenced)",
@@ -1114,6 +1117,8 @@ impl Db {
         .fetch_one(&mut *tx)
         .await?;
         anyhow::ensure!(fenced, "Account settlement is incomplete.");
+        Self::check_settled(&mut tx, id).await?;
+        groups::terminal::close(&mut tx, id, &config.domain, &key, &signer, &self.permits).await?;
         Self::erase(&mut tx, id).await?;
         tx.commit().await?;
         Ok(())
@@ -1124,6 +1129,15 @@ impl Db {
         id: i64,
     ) -> anyhow::Result<()> {
         Self::check_settled(conn, id).await?;
+        let occupied: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM account_lifetimes a
+            JOIN group_admissions g ON g.lifetime=a.incarnation WHERE a.account=?
+            AND NOT EXISTS(SELECT 1 FROM closed_lifetimes l WHERE l.lifetime=a.incarnation))",
+        )
+        .bind(id)
+        .fetch_one(&mut **conn)
+        .await?;
+        anyhow::ensure!(!occupied, "Account settlement is incomplete.");
         ownership::lapse(conn, id, None).await?;
         Self::forget_reporter(conn, id).await?;
         sqlx::query("DELETE FROM users WHERE id = ?")
@@ -3396,6 +3410,14 @@ impl Db {
             .await?;
         if crate::clock::may_delete_by_time() {
             self.retire_unopened(crate::history::now()).await?;
+            sqlx::query("DELETE FROM adoption_lifetimes WHERE NOT EXISTS(SELECT 1 FROM room_generations WHERE phase='awaiting')")
+                .execute(&self.pool).await?;
+            // A verified open can hold an old group beyond the ordinary
+            // replay window. Keep only the evidence it may still need.
+            sqlx::query("DELETE FROM closed_lifetimes WHERE issued<? AND
+                NOT EXISTS(SELECT 1 FROM group_admissions g WHERE g.lifetime=closed_lifetimes.lifetime)
+                AND (NOT historical OR NOT EXISTS(SELECT 1 FROM room_generations WHERE phase='awaiting'))")
+                .bind(crate::history::now()-30*86400).execute(&self.pool).await?;
             sqlx::query("DELETE FROM account_places WHERE guest_until<=?")
                 .bind(crate::history::now())
                 .execute(&self.pool)
@@ -3656,6 +3678,7 @@ mod tests {
             (22, "57fb5220399a8315"),
             (23, "39541563cfcf7964"),
             (24, "6defd68ff8885cc1"),
+            (25, "ae23ef4f49f01235"),
         ];
         let found = MIGRATOR
             .iter()

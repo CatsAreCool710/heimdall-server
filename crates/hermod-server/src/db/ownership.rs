@@ -1180,7 +1180,15 @@ mod tests {
                 );
             } else if matches!(departure, Departure::Close) {
                 pair.db.begin_settlement(pair.sam, HOST).await?;
-                pair.db.erase_settled(pair.sam).await?;
+                pair.db
+                    .erase_settled(
+                        pair.sam,
+                        &crate::Config {
+                            domain: HOST.into(),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
             } else {
                 assert!(pair.db.forget_member(room(), pair.sam).await?);
                 pair.join().await?;

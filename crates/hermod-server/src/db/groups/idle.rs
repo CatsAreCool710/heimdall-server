@@ -6,29 +6,8 @@ use crate::{AppState, federation::keys};
 use hermod_proto::{
     control::Issuance,
     due::{LEAST_IDLE_DAYS, MOST_IDLE_DAYS},
-    federation::ServerKey,
     proposed::{Cause, Evidence, Idle},
 };
-
-async fn signing_key(conn: &mut SqliteConnection, id: &str) -> anyhow::Result<Option<ServerKey>> {
-    let Some(r) = sqlx::query(
-        "SELECT generation,public_key,valid_from,valid_to FROM signing_generations
-        WHERE key_id=? AND revoked_at IS NULL",
-    )
-    .bind(id)
-    .fetch_optional(conn)
-    .await?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(ServerKey {
-        id: id.into(),
-        generation: u64::try_from(r.try_get::<i64, _>("generation")?)?,
-        key: r.try_get("public_key")?,
-        since: r.try_get("valid_from")?,
-        expires: r.try_get("valid_to")?,
-    }))
-}
 
 pub(super) async fn verified(
     conn: &mut SqliteConnection,

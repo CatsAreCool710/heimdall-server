@@ -612,26 +612,23 @@ its devices out of every conversation while it lasts.
 
 #### Closed accounts
 
-When an account is disabled, by `user disable` or on its web page, or
-deleted with `user delete`, the server signs a closure: the account's
-address, the time, and whether it was deleted or banned, with the
-server's own key. That key is the one federation signs with, made the
-first time the server starts and sent to every device when it logs in.
+After settlement, `user delete` permanently closes the account.
+For an account with an identity, its home server signs the final
+status with its federation key, identifying the account lifetime,
+identity key, event, time and signing key generation. Registering the
+same name again creates a different lifetime.
 
-The server asks a member's device in each invite-only channel the
-account was a member of to take the account's devices out of the
-channel's encryption, and puts the closure in the account's directory
-entry, so that members of its other conversations do the same when
-they look the account up. With federation on, the server also sends the
-closure, within 30 seconds, to the other servers it has a live link to,
-which ask their own members to do the same in the account's
-conversations there; another server finds it in the directory entry.
-A local account's closure goes to no other server. Members' apps take
-a closure only from the account's own server: a closure signed by one
-server for an account of another counts for nothing.
+For groups hosted here the server checks every occupied device,
+including devices in contact conversations. It records the signed
+closure and the pending removals in the same transaction that erases
+the login. Sending waits until a member commits the removals.
+An older group still awaiting adoption can use an authenticated
+closure from after the upgrade. A name alone never authorizes removal.
+The server retains the proof for 30 days and longer while an affected
+device remains or a frozen group might need it for adoption.
 
-`user enable` forgets the closure. The account's devices join their
-conversations again when they are used.
+Disabling an account is reversible. It cannot supply a final closure
+for the public group.
 
 #### Keeping an account out of public channels
 
@@ -834,9 +831,9 @@ Every `hermod-server user` command:
   the account's web page.
 - `user delete NAME`: deletes the account and what the server keeps for
   it: its keys, devices and logins, its encrypted contacts and settings,
-  and messages waiting for it. This cannot be undone. As for `user
-  disable`, the server signs that it deleted the account, and the members
-  of its conversations take its devices out. Account settlement must
+  and messages waiting for it. This cannot be undone. The server signs
+  the [final closure](#closed-accounts) for an account with an identity.
+  Account settlement must
   finish first. A current assignment, a disputed key or an incomplete
   review can block deletion. The command reports the delay without
   listing any channels. The server checks signed ownership separately

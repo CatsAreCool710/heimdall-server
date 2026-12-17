@@ -1,5 +1,6 @@
 use super::*;
 mod channels;
+mod closure;
 mod inactivity;
 mod nominations;
 mod refusals;
@@ -113,6 +114,11 @@ fn delivery<'a>(draft: &'a Draft, proposals: &'a [Proposed]) -> Delivery<'a> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn final_closure_targets_the_occupied_lifetime_and_rolls_back_with_erasure()
+-> anyhow::Result<()> {
+    exercise(Scenario::Closure).await
+}
+#[tokio::test(flavor = "multi_thread")]
 async fn signed_departure_is_durable_exact_and_carried_by_another_member() -> anyhow::Result<()> {
     exercise(Scenario::Departure).await
 }
@@ -136,6 +142,7 @@ async fn renewal_invalidates_an_idle_scan_and_a_signed_interval_needs_corroborat
     exercise(Scenario::Idle).await
 }
 enum Scenario {
+    Closure,
     Idle,
     Departure,
     Rotate,
@@ -210,6 +217,7 @@ async fn exercise(scenario: Scenario) -> anyhow::Result<()> {
     );
     let place = join.actor();
     let rotation = match scenario {
+        Scenario::Closure => return closure::exercise(&server, &room, &mut kim, &bo, place).await,
         Scenario::Departure => None,
         Scenario::Rotate => Some(false),
         Scenario::Revoke => Some(true),

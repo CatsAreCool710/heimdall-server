@@ -9,6 +9,7 @@ use hermod_mls::{
 };
 use hermod_proto::{
     binding::{Admission, Attempt, Channel, Id, Operation, Session},
+    federation::ServerKey,
     keylog::{KeyStatus, Proposer},
     moderation::{ChannelState, first_link},
     objects::Object,
@@ -31,6 +32,27 @@ mod removals;
 mod repair;
 mod replay;
 mod snapshot;
+pub(super) mod terminal;
+
+async fn signing_key(conn: &mut SqliteConnection, id: &str) -> anyhow::Result<Option<ServerKey>> {
+    let Some(r) = sqlx::query(
+        "SELECT generation,public_key,valid_from,valid_to FROM signing_generations
+        WHERE key_id=? AND revoked_at IS NULL",
+    )
+    .bind(id)
+    .fetch_optional(conn)
+    .await?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(ServerKey {
+        id: id.into(),
+        generation: u64::try_from(r.try_get::<i64, _>("generation")?)?,
+        key: r.try_get("public_key")?,
+        since: r.try_get("valid_from")?,
+        expires: r.try_get("valid_to")?,
+    }))
+}
 
 fn actor(session: &Session) -> anyhow::Result<Vec<u8>> {
     let b = session.binding();
@@ -464,10 +486,14 @@ impl Db {
                 let places = tokio::task::block_in_place(|| {
                     old.admissions(|address, identity| {
                         tokio::runtime::Handle::current()
-                            .block_on(authority::principal(&mut tx, address, &key.domain))
+                            .block_on(terminal::at_cutover(
+                                &mut tx,
+                                address,
+                                identity.try_into().ok()?,
+                                &key.domain,
+                            ))
                             .ok()
                             .flatten()
-                            .filter(|owner| owner.identity == identity)
                     })
                 });
                 let Ok(places) = places else {
@@ -570,6 +596,9 @@ impl Db {
         if adopting {
             for place in &occupied {
                 if place.account.at_home(&key.domain) {
+                    if terminal::apply(&mut tx, place, &key.domain).await? {
+                        continue;
+                    }
                     let Some(list) = lists::current(&mut tx, place).await? else {
                         return Ok(refuse(Reason::MissingProof));
                     };
