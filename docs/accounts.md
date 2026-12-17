@@ -1025,6 +1025,11 @@ the join, the host keeps sealed replies for that admission alone.
 Removing it also erases incomplete replies. Rejoining on the same
 phone does not recover an earlier reply.
 
+The host matches a kick to the staff list and the devices in the
+group when the action was signed. It keeps the signed staff record
+with the change so a device which missed it can check the action.
+Lifting a ban cancels that reason alone.
+
 Each page of a tree, sealed joining key or list of occupied places
 belongs to one snapshot. If the revision changes during the read,
 start again. Returning members can fetch missed commits and their

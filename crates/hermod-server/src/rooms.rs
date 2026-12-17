@@ -4477,8 +4477,17 @@ async fn handle_inner(
             let _writing = state.room_locks.lock(&room).await;
             // Nobody acts on someone above them, or of their own rank:
             // only on those below.
+            let recorded = db.signed_kick(&room, &action, history::now()).await?;
+            if recorded == Some(false) {
+                return Ok(send(RoomEvent::Error {
+                    room: Some(room),
+                    request: Some("kick".into()),
+                    message: KICK_REFUSED.into(),
+                }));
+            }
             let watches = {
                 let mut rooms = state.rooms.lock();
+                rooms.stop_paused();
                 if rooms
                     .level_of_account(&room, &account)
                     .is_some_and(|l| l >= level)
@@ -4515,16 +4524,16 @@ async fn handle_inner(
                 // out has nobody to follow it for.
                 drop_emptied(state, &room).await?;
             }
-            // The members' devices take the account's devices out of
-            // the encrypted group.
-            crate::dues::raise(
-                state,
-                &room,
-                Due::Kicked {
-                    action: Box::new(action),
-                },
-            )
-            .await?;
+            if recorded.is_none() {
+                crate::dues::raise(
+                    state,
+                    &room,
+                    Due::Kicked {
+                        action: Box::new(action),
+                    },
+                )
+                .await?;
+            }
         }
         RoomRequest::SetPolicy { room, policy } => {
             if !open(&room) {
@@ -4653,7 +4662,8 @@ async fn handle_inner(
             // Rules that keep out someone the rules before let in: the
             // members' devices take out the devices of anyone in the
             // group the new rules ban.
-            if bans_more(before.as_ref(), &rules) {
+            state.rooms.lock().stop_paused();
+            if bans_more(before.as_ref(), &rules) && !db.observes(&room).await? {
                 crate::dues::raise(
                     state,
                     &room,
@@ -4771,7 +4781,8 @@ async fn handle_inner(
             // Rules that keep out someone the rules before let in: the
             // members' devices take out the devices of anyone in the
             // group the new rules ban.
-            if bans_more(before.as_ref(), &rules) {
+            state.rooms.lock().stop_paused();
+            if bans_more(before.as_ref(), &rules) && !db.observes(&room).await? {
                 crate::dues::raise(
                     state,
                     &room,

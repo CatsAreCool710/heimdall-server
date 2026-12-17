@@ -18,6 +18,8 @@ use hermod_proto::{
     wire::{Change, Event, Mutation},
 };
 use sqlx::{Row, SqliteConnection};
+mod announcement;
+pub(super) mod channels;
 mod lists;
 mod live;
 pub(super) mod permits;
@@ -333,6 +335,7 @@ impl Db {
         let mut installed = (!adopting).then(|| key.clone());
         let mut resulting = key.clone();
         let mut proposals = Vec::new();
+        let mut rosters = Vec::new();
         let occupied = if !starting {
             let Some(previous) = live::Live::load(&mut tx, room).await? else {
                 return Ok(refuse(Reason::Stale));
@@ -379,6 +382,7 @@ impl Db {
                     return Ok(refuse(Reason::MissingProof));
                 };
                 let backing = state.ready_batch().context("Incomplete removal batch")?;
+                rosters = channels::rosters(&mut tx, room, &backing.evidence).await?;
                 proposals = state.proposals;
                 Some(backing)
             } else {
@@ -525,6 +529,7 @@ impl Db {
                 successor: matches!(a.operation, Operation::Adopt | Operation::Rotate)
                     .then(|| key.clone()),
                 proposals,
+                rosters,
             },
             starting,
         }

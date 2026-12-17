@@ -138,6 +138,12 @@ impl Db {
             live,
             info: row.try_get("sealed_info")?,
         };
+        if let Request::Fetch { manifest, index } = ask
+            && manifest.object == Object::RemovalState
+            && existing
+        {
+            return announcement::part(&mut tx, &snap.live, manifest, *index).await;
+        }
         if matches!(ask, Request::Replay { .. })
             || matches!(ask,Request::Fetch{manifest,..} if !matches!(manifest.object,Object::SealedInfo|Object::PublicTree))
         {

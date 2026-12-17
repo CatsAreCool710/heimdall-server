@@ -69,7 +69,7 @@ pub(super) async fn causes(
     conn: &mut SqliteConnection,
     live: &Live,
 ) -> anyhow::Result<Vec<(Admission, Evidence)>> {
-    let rows = sqlx::query("SELECT cause,source FROM removal_causes WHERE room=?")
+    let rows = sqlx::query("SELECT cause,source,roster FROM removal_causes WHERE room=?")
         .bind(&live.at.group.room)
         .fetch_all(&mut *conn)
         .await?;
@@ -81,6 +81,16 @@ pub(super) async fn causes(
             Cause::Delisted { .. } => lists::current(&mut *conn, &target)
                 .await?
                 .is_some_and(|list| evidence.source.covers_delisting(&target, &list)),
+            Cause::Ban { .. } | Cause::Kick { .. } => {
+                channels::verified(
+                    conn,
+                    live,
+                    &target,
+                    &evidence.source,
+                    &serde_json::from_slice(row.try_get("roster")?)?,
+                )
+                .await?
+            }
             _ => evidence.source.covers_departure(&target),
         };
         ensure!(
@@ -218,13 +228,18 @@ pub(super) async fn batch(
                 proposal,
                 target: target.clone(),
             });
-            state.available.push(e.clone());
+            let added = !state.available.contains(e);
+            if added {
+                state.available.push(e.clone());
+            }
             state.available.sort_by_key(|e| e.id.0);
             if fits(&state) {
                 continue;
             }
             state.proposals.pop();
-            state.available.retain(|v| v.id != e.id);
+            if added {
+                state.available.retain(|v| v.id != e.id);
+            }
             full = true;
         }
         live.observer

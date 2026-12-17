@@ -12,6 +12,8 @@ Start with an empty database and a configuration file that `hermod-server config
 
 ### Accounts and logging in
 
+- Check signed bans and kicks against the channel's staff at the time. Lifting a ban preserves any separate reason a device must leave.
+
 - Check holds before granting a turn, forwarding voice and text or keeping a recording. End a turn if a new removal makes its keys unsafe.
 - Deliver sealed history to the device that joined. Removing that device cancels outstanding requests and drops any waiting parts.
 

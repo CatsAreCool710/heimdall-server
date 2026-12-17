@@ -213,7 +213,7 @@ impl AppState {
                         && key.origin(&ch.hub).issued(&s.issuer, time)
                 })
             {
-                return Ok(Some(Event::State { state }));
+                return Ok(Some(announcement::event(&mut tx, &live, state).await?));
             }
             // Reuse same-epoch references. Source changes already
             // advanced the revision, an issuer change alone must too.
@@ -231,12 +231,14 @@ impl AppState {
             removals::batch(&mut tx, &mut live, issuer, held, &active, prior).await?;
         let batch = selection.batch;
         let state = Signed::sign(&selection, &signer).context("Cannot sign removal state")?;
-        sqlx::query("INSERT INTO group_batches(room,batch,revision,state,backing) VALUES(?,?,?,?,?)
+        let pages = announcement::capture(&mut tx, &selection, &state).await?;
+        sqlx::query("INSERT INTO group_batches(room,batch,revision,state,backing,announcement) VALUES(?,?,?,?,?,?)
             ON CONFLICT(room) DO UPDATE SET batch=excluded.batch,revision=excluded.revision,state=excluded.state,
-            backing=excluded.backing,nominee=NULL,deadline=NULL")
+            backing=excluded.backing,announcement=excluded.announcement,nominee=NULL,deadline=NULL")
             .bind(room).bind(batch.0.as_slice()).bind(i64::try_from(live.at.revision)?)
-            .bind(serde_json::to_vec(&state)?).bind(serde_json::to_vec(&saved)?).execute(&mut *tx).await?;
+            .bind(serde_json::to_vec(&state)?).bind(serde_json::to_vec(&saved)?).bind(pages).execute(&mut *tx).await?;
+        let result = announcement::event(&mut tx, &live, state).await?;
         tx.commit().await?;
-        Ok(Some(Event::State { state }))
+        Ok(Some(result))
     }
 }

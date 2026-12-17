@@ -254,8 +254,18 @@ impl Db {
     /// made, as addresses are compared, and says how many still let
     /// someone in: a ticket ends with its maker's place in the channel.
     pub async fn revoke_tickets_of(&self, room: &str, by: &str) -> anyhow::Result<u32> {
-        let now = crate::history::now();
         let mut tx = self.begin_write().await?;
+        let count = Self::revoke_tickets_in(&mut tx, room, by).await?;
+        tx.commit().await?;
+        Ok(count)
+    }
+
+    pub(super) async fn revoke_tickets_in(
+        tx: &mut sqlx::SqliteConnection,
+        room: &str,
+        by: &str,
+    ) -> anyhow::Result<u32> {
+        let now = crate::history::now();
         let rows = sqlx::query(&open_at(
             "SELECT id, maker, {open} AS open FROM join_tickets WHERE room = ?1",
             "?2",
@@ -275,7 +285,6 @@ impl Db {
                 .execute(&mut *tx)
                 .await?;
         }
-        tx.commit().await?;
         Ok(open)
     }
 

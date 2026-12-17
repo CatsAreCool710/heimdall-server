@@ -128,7 +128,17 @@ impl Db {
     /// it left, and its place is free. True if it was one.
     pub async fn forget_member(&self, room: &str, user_id: i64) -> anyhow::Result<bool> {
         let mut tx = self.begin_write().await?;
-        let lapsed = super::ownership::lapse(&mut tx, user_id, Some(room)).await?;
+        let changed = Self::forget_member_in(&mut tx, room, user_id).await?;
+        tx.commit().await?;
+        Ok(changed)
+    }
+
+    async fn forget_member_in(
+        tx: &mut sqlx::SqliteConnection,
+        room: &str,
+        user_id: i64,
+    ) -> anyhow::Result<bool> {
+        let lapsed = super::ownership::lapse(tx, user_id, Some(room)).await?;
         let done = sqlx::query("DELETE FROM channel_members WHERE room = ? AND user_id = ?")
             .bind(room)
             .bind(user_id)
@@ -146,7 +156,6 @@ impl Db {
         .bind(crate::history::now())
         .execute(&mut *tx)
         .await?;
-        tx.commit().await?;
         Ok(true)
     }
 
@@ -160,6 +169,18 @@ impl Db {
         domain: &str,
         allowed: &(dyn Fn(&str) -> bool + Sync),
     ) -> anyhow::Result<u64> {
+        let mut tx = self.begin_write().await?;
+        let count = Self::forget_members_in(&mut tx, room, domain, allowed).await?;
+        tx.commit().await?;
+        Ok(count)
+    }
+
+    pub(super) async fn forget_members_in(
+        tx: &mut sqlx::SqliteConnection,
+        room: &str,
+        domain: &str,
+        allowed: &(dyn Fn(&str) -> bool + Sync),
+    ) -> anyhow::Result<u64> {
         let rows = sqlx::query(
             "SELECT m.user_id, u.username, r.address
                FROM channel_members m
@@ -168,7 +189,7 @@ impl Db {
               WHERE m.room = ?",
         )
         .bind(room)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
         let mut gone = 0;
         for row in rows {
@@ -183,8 +204,8 @@ impl Db {
                 continue;
             };
             // A ticket ends with its maker's place.
-            self.revoke_tickets_of(room, &address).await?;
-            if self.forget_member(room, user_id).await? {
+            Self::revoke_tickets_in(tx, room, &address).await?;
+            if Self::forget_member_in(tx, room, user_id).await? {
                 gone += 1;
             }
         }

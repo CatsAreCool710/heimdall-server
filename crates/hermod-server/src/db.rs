@@ -2723,6 +2723,7 @@ impl Db {
             authority::verified(&mut tx, room).await?,
             authority::REFUSED
         );
+        groups::channels::changed(&mut tx, room, &self.permits).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -3692,6 +3693,7 @@ mod tests {
             (18, "fc19084e7e0b7ca0"),
             (19, "03cb3a0aabc6b7d0"),
             (20, "9d39c5142f5e5671"),
+            (21, "8a7a3e6dfae86bf9"),
         ];
         let found = MIGRATOR
             .iter()

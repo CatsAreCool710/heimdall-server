@@ -1,4 +1,5 @@
 use super::*;
+mod channels;
 use crate::AppState;
 use hermod_e2ee::{
     Applied,

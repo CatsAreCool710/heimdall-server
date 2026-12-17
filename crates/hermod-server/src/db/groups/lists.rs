@@ -107,6 +107,25 @@ pub(super) async fn apply(
         "Unverified device reinstatement"
     );
     let Some(old) = old else { return Ok(false) };
+    withdraw(
+        conn,
+        place,
+        digest,
+        old.id,
+        Superseding::Devices { list: list.clone() },
+    )
+    .await?;
+    Ok(true)
+}
+
+pub(super) async fn withdraw(
+    conn: &mut SqliteConnection,
+    place: &Admission,
+    digest: Digest,
+    id: Id,
+    superseding: Superseding,
+) -> anyhow::Result<()> {
+    let room = &place.group.room;
     if let Some(data) =
         sqlx::query_scalar::<_, Vec<u8>>("SELECT backing FROM group_batches WHERE room=?")
             .bind(room)
@@ -115,13 +134,12 @@ pub(super) async fn apply(
     {
         let mut queue: Queue = serde_json::from_slice(&data)?;
         if let Some(p) = queue.items.iter().find(|p| {
-            p.target.place == *place
-                && (p.target.cause == old.id || p.target.overlaps.contains(&old.id))
+            p.target.place == *place && (p.target.cause == id || p.target.overlaps.contains(&id))
         }) {
             queue.canceled.push(Cancellation {
                 reference: p.target.reference,
-                cause: old.id,
-                superseding: Superseding::Devices { list: list.clone() },
+                cause: id,
+                superseding,
             });
             sqlx::query("UPDATE group_batches SET backing=? WHERE room=?")
                 .bind(serde_json::to_vec(&queue)?)
@@ -135,7 +153,7 @@ pub(super) async fn apply(
         .bind(digest.0.as_slice())
         .execute(conn)
         .await?;
-    Ok(true)
+    Ok(())
 }
 impl Db {
     pub(crate) async fn observes(&self, room: &str) -> anyhow::Result<bool> {
