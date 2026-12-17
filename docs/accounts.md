@@ -837,7 +837,11 @@ Every `hermod-server user` command:
   it: its keys, devices and logins, its encrypted contacts and settings,
   and messages waiting for it. This cannot be undone. As for `user
   disable`, the server signs that it deleted the account, and the members
-  of its conversations take its devices out.
+  of its conversations take its devices out. Account settlement must
+  finish first. A current assignment, a disputed key or an incomplete
+  review can block deletion. The command reports the delay without
+  listing any channels. The server checks signed ownership separately
+  from the limit on how many channels an account can create.
 - `user second-factor-off NAME`: turns off the account's authenticator
   app, passkeys and backup codes; see
   [two-step verification](#two-step-verification).

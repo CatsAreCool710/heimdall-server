@@ -23,6 +23,7 @@ pub use hermod_opaque::{MAX_PASSWORD_CHARS, MIN_PASSWORD_CHARS};
 mod accounts;
 mod across;
 mod actions;
+mod authority;
 mod channel_control;
 mod dues;
 mod federation;
@@ -1110,13 +1111,36 @@ impl Db {
         let Some(id) = id else {
             return Ok(false);
         };
-        Self::forget_reporter(&mut tx, id).await?;
-        sqlx::query("DELETE FROM users WHERE id = ?")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        Self::erase(&mut tx, id).await?;
         tx.commit().await?;
         Ok(true)
+    }
+
+    pub async fn erase_settled(&self, id: i64) -> anyhow::Result<()> {
+        let mut tx = self.begin_write().await?;
+        let fenced: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM account_lifetimes WHERE account=? AND fenced)",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        anyhow::ensure!(fenced, "Account settlement is incomplete.");
+        Self::erase(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn erase(
+        conn: &mut sqlx::Transaction<'static, sqlx::Sqlite>,
+        id: i64,
+    ) -> anyhow::Result<()> {
+        Self::check_settled(conn, id).await?;
+        Self::forget_reporter(conn, id).await?;
+        sqlx::query("DELETE FROM users WHERE id = ?")
+            .bind(id)
+            .execute(&mut **conn)
+            .await?;
+        Ok(())
     }
 
     /// An active account by name. Sign-ups still waiting for approval are
@@ -2542,6 +2566,7 @@ impl Db {
             .bind(&room)
             .execute(&mut *tx)
             .await?;
+        authority::index(&mut tx, &room, domain).await?;
         tx.commit().await?;
         Ok(Ok(Some(NewChannel { name, took_over })))
     }
@@ -2553,6 +2578,7 @@ impl Db {
     /// channels as it may.
     pub async fn create_private_channel(
         &self,
+        domain: &str,
         room: &str,
         state: &ChannelState,
         by: Maker,
@@ -2581,6 +2607,7 @@ impl Db {
         if done.rows_affected() == 0 {
             return Ok(Ok(false));
         }
+        authority::index(&mut tx, room, domain).await?;
         tx.commit().await?;
         Ok(Ok(true))
     }
@@ -2631,12 +2658,20 @@ impl Db {
     }
 
     /// Stores the moderation of the channel whose room is `room`.
-    pub async fn set_channel_state(&self, room: &str, state: &ChannelState) -> anyhow::Result<()> {
+    pub async fn set_channel_state(
+        &self,
+        domain: &str,
+        room: &str,
+        state: &ChannelState,
+    ) -> anyhow::Result<()> {
+        let mut tx = self.begin_write().await?;
         sqlx::query("UPDATE channels SET state = ? WHERE room_id = ?")
             .bind(serde_json::to_string(state)?)
             .bind(room)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        authority::index(&mut tx, room, domain).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -3244,6 +3279,7 @@ impl Db {
         ] {
             sqlx::query(sql).bind(m.room).execute(&mut *tx).await?;
         }
+        authority::index(&mut tx, m.new_room, m.domain).await?;
         tx.commit().await?;
         Ok(Ok(took_over))
     }
@@ -3590,6 +3626,7 @@ mod tests {
             (5, "4183b5f3282ac150"),
             (6, "673f456d1c506afc"),
             (7, "f4432b213954a596"),
+            (8, "9f0c18cc4b408ce8"),
         ];
         let found = MIGRATOR
             .iter()
@@ -4516,9 +4553,15 @@ mod tests {
         let make = |room: &str, by: Maker| {
             let (db, room) = (db.clone(), room.to_string());
             async move {
-                db.create_private_channel(&room, &state(), by, hermod_proto::Reach::Local)
-                    .await
-                    .unwrap()
+                db.create_private_channel(
+                    "example.org",
+                    &room,
+                    &state(),
+                    by,
+                    hermod_proto::Reach::Local,
+                )
+                .await
+                .unwrap()
             }
         };
         assert_eq!(db.channels_made(kim.id).await.unwrap(), (0, 0));
@@ -5410,7 +5453,7 @@ mod tests {
         let [local, open] = name_rooms("Crew", "example.org");
         for room in [&local, &open, &"p0".to_string(), &"p1".to_string()] {
             assert_eq!(
-                db.create_private_channel(room, &state, maker(kim.id), Reach::Local)
+                db.create_private_channel("example.org", room, &state, maker(kim.id), Reach::Local)
                     .await
                     .unwrap(),
                 Ok(true)
@@ -5465,6 +5508,7 @@ mod tests {
         };
         for private in ["p0", "p1"] {
             db.create_private_channel(
+                "example.org",
                 private,
                 &new_channel_state(1),
                 maker(kim.id),
@@ -5483,6 +5527,7 @@ mod tests {
         let e = room("E");
         assert_eq!(
             db.create_private_channel(
+                "example.org",
                 &e,
                 &new_channel_state(2),
                 maker(kim.id),

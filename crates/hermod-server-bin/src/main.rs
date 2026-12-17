@@ -1224,8 +1224,9 @@ async fn user_command(
                 .find_user(&name)
                 .await?
                 .with_context(|| format!("No account named {name}."))?;
-            // Signed first, while the server still knows its channels.
+            // Fence new assignments before signing a closure. Bind deletion to this lifetime.
             let runtime = FileConfig::load(config)?.runtime();
+            db.begin_settlement(account.id, domain).await?;
             hermod_server::closures::close(
                 db,
                 &runtime,
@@ -1233,9 +1234,7 @@ async fn user_command(
                 hermod_proto::due::ClosureKind::Deleted,
             )
             .await?;
-            if !db.delete_user(&name).await? {
-                bail!("No account named {name}.");
-            }
+            db.erase_settled(account.id).await?;
             say!(
                 "Deleted {name}. If the server is running, connections already open end within 30 seconds."
             );

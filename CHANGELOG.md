@@ -12,6 +12,8 @@ Start with an empty database and a configuration file that `hermod-server config
 
 ### Accounts and logging in
 
+- Ownership follows signed rosters. The server tracks each account and channel separately through name reuse and checks settlement before the operator can delete an account.
+
 - Old staff exclusions now hold new admissions for channel review. The server discards the individual records without issuing a ban or removing a device.
 
 - Moderators can hide public channels from discovery and lock new joins separately. A suspension can be lifted only by its own reference, and a name block requires a receipt for deleting a public channel.

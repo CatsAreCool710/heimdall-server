@@ -2987,7 +2987,13 @@ async fn handle_inner(
             // contact conversation's id could make it a channel they rule.
             let _writing = state.room_locks.lock(&room).await;
             match db
-                .create_private_channel(&room, &first, who.maker(state, role), reach)
+                .create_private_channel(
+                    &state.config.domain,
+                    &room,
+                    &first,
+                    who.maker(state, role),
+                    reach,
+                )
                 .await?
             {
                 Ok(true) => {
@@ -4504,7 +4510,8 @@ async fn handle_inner(
                 return Ok(());
             }
             current.policy = Some(policy);
-            db.set_channel_state(&room, &current).await?;
+            db.set_channel_state(&state.config.domain, &room, &current)
+                .await?;
             // The admins took the welcome message away.
             if rules.welcome.is_none() {
                 db.delete_welcome(&room).await?;
@@ -4622,7 +4629,8 @@ async fn handle_inner(
             }
             current.policy = Some(policy);
             current.trim();
-            db.set_channel_state(&room, &current).await?;
+            db.set_channel_state(&state.config.domain, &room, &current)
+                .await?;
             if rules.welcome.is_none() {
                 db.delete_welcome(&room).await?;
             }

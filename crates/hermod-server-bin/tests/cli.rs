@@ -292,9 +292,15 @@ fn admin_commands() {
         };
         let state = hermod_proto::moderation::ChannelState::default();
         assert_eq!(
-            db.create_private_channel(&den, &state, maker, hermod_proto::Reach::Federated)
-                .await
-                .unwrap(),
+            db.create_private_channel(
+                "example.org",
+                &den,
+                &state,
+                maker,
+                hermod_proto::Reach::Federated
+            )
+            .await
+            .unwrap(),
             Ok(true)
         );
         let by = format!("kim@{}", file.server.domain);
