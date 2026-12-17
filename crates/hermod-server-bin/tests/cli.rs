@@ -1072,37 +1072,50 @@ fn sigterm_stops_the_server_cleanly() {
 }
 
 /// A running server, stopped when the test ends.
-struct Running(std::process::Child);
+struct Running {
+    child: std::process::Child,
+    port: u16,
+    log: std::path::PathBuf,
+}
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let status = self.child.try_wait();
+        if matches!(status, Ok(None)) {
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait();
+        if std::thread::panicking() {
+            eprintln!(
+                "test server status {status:?}\n{}",
+                std::fs::read_to_string(&self.log).unwrap_or_default()
+            );
+        }
     }
 }
 
-/// A port nothing listens on, for a server to take.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// Hold both addresses until each child needs its own. The tests
+/// start in parallel and can otherwise pick another test's port.
+fn start_pair(org: &Path, net: &Path, more: &str) -> (Running, Running) {
+    const ORG: &str = "example.org.hermod.test";
+    const NET: &str = "example.net.hermod.test";
+    let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let org_port = first.local_addr().unwrap().port();
+    let net_port = second.local_addr().unwrap().port();
+    let a = start_federating(org, ORG, first, (NET, net_port), more);
+    let b = start_federating(net, NET, second, (ORG, org_port), more);
+    (a, b)
 }
-
-/// Writes a federating test server's config and starts it.
-fn start_federating(config: &Path, domain: &str, port: u16, peer: (&str, u16)) -> Running {
-    start_federating_with(config, domain, port, peer, "")
-}
-
-/// As [`start_federating`], with `more` lines under `[federation]`.
-fn start_federating_with(
+/// Write a federating test server's config and start it.
+fn start_federating(
     config: &Path,
     domain: &str,
-    port: u16,
+    reservation: std::net::TcpListener,
     peer: (&str, u16),
     more: &str,
 ) -> Running {
+    let port = reservation.local_addr().unwrap().port();
     std::fs::write(
         config,
         format!(
@@ -1114,6 +1127,9 @@ fn start_federating_with(
         ),
     )
     .unwrap();
+    let log = config.with_extension("log");
+    let errors = std::fs::File::create(&log).unwrap();
+    drop(reservation);
     let child = Command::new(env!("CARGO_BIN_EXE_hermod-server"))
         .env("HERMOD_ALLOW_ROOT", "1")
         .env_remove("RUST_LOG")
@@ -1123,12 +1139,22 @@ fn start_federating_with(
         .arg("serve")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(errors)
         .spawn()
         .unwrap();
-    let running = Running(child);
+    let mut running = Running { child, port, log };
     for _ in 0..300 {
-        if answers(port) {
+        assert!(
+            running.child.try_wait().unwrap().is_none(),
+            "{domain} exited during startup"
+        );
+        if let Some(document) = discovery(port) {
+            let check = ok(config, &["config", "check"], None);
+            let key = word_after(&check, "Federation signing key: ");
+            assert!(
+                key.len() == 22 && document.contains(&format!("\"{key}\"")),
+                "wrong listener on {port}"
+            );
             return running;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -1136,24 +1162,35 @@ fn start_federating_with(
     panic!("{domain} did not start");
 }
 
-/// Whether the server on `port` answers a request. Its port takes
-/// connections as soon as it is bound, before the server has opened its
-/// database and made what it makes the first time, such as its signing
-/// key for federation: those wait unanswered until it serves.
-fn answers(port: u16) -> bool {
+/// A socket can accept connections before the database opens.
+/// Require discovery to publish this child process's own signing key.
+fn discovery(port: u16) -> Option<String> {
     use std::io::{Read, Write};
-    let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
-        return false;
-    };
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?;
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
-    if stream
-        .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-        .is_err()
-    {
-        return false;
-    }
-    let mut byte = [0; 1];
-    matches!(stream.read(&mut byte), Ok(1))
+    stream
+        .write_all(
+            b"GET /.well-known/hermod HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .ok()?;
+    let mut reply = String::new();
+    stream.take(1 << 20).read_to_string(&mut reply).ok()?;
+    reply.starts_with("HTTP/1.1 200 ").then_some(reply)
+}
+
+#[test]
+fn a_listener_answering_one_byte_is_not_a_ready_server() {
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let unrelated = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0; 512];
+        assert!(stream.read(&mut buf).unwrap() > 0);
+        stream.write_all(b"H").unwrap();
+    });
+    assert!(discovery(port).is_none());
+    unrelated.join().unwrap();
 }
 
 /// The first word after `marker` in `text`, without punctuation after it.
@@ -1273,10 +1310,8 @@ fn two_servers_federate_from_the_command_line() {
     std::fs::create_dir_all(&org_dir).unwrap();
     std::fs::create_dir_all(&net_dir).unwrap();
     let (org, net) = (org_dir.join("hermod.toml"), net_dir.join("hermod.toml"));
-    let (org_port, net_port) = (free_port(), free_port());
-    let _org = start_federating(&org, ORG, org_port, (NET, net_port));
-    let _net = start_federating(&net, NET, net_port, (ORG, org_port));
-
+    let (org_server, _net) = start_pair(&org, &net, "");
+    let org_port = org_server.port;
     let check = ok(&org, &["config", "check"], None);
     let key = word_after(&check, "Federation signing key: ").to_string();
     assert_eq!(key.len(), 22, "{check}");
@@ -1407,11 +1442,8 @@ fn two_servers_pair_from_the_command_line() {
     std::fs::create_dir_all(&org_dir).unwrap();
     std::fs::create_dir_all(&net_dir).unwrap();
     let (org, net) = (org_dir.join("hermod.toml"), net_dir.join("hermod.toml"));
-    let (org_port, net_port) = (free_port(), free_port());
     // Each talks only to the servers on its allow list.
-    let listed = "mode = \"allowlist\"\n";
-    let _org = start_federating_with(&org, ORG, org_port, (NET, net_port), listed);
-    let _net = start_federating_with(&net, NET, net_port, (ORG, org_port), listed);
+    let _servers = start_pair(&org, &net, "mode = \"allowlist\"\n");
     let error = fails(&net, &["federation", "ping", ORG]);
     assert!(
         error.contains(&format!("this server does not talk to {ORG}")),
