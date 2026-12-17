@@ -121,6 +121,16 @@ impl KeyLog {
         })
     }
 
+    pub(crate) async fn current_proposer(&self) -> anyhow::Result<Proposer> {
+        self.inner
+            .lock()
+            .await
+            .proposer
+            .as_ref()
+            .map(|(_, p)| p.clone())
+            .ok_or_else(|| anyhow::anyhow!("No active Remove proposer"))
+    }
+
     /// Sign a fresh answer and head with the same current server key.
     /// Never return just an inclusion proof for an old proposer.
     pub(crate) async fn proposer(&self, query: Lookup) -> anyhow::Result<Option<ProposerProof>> {

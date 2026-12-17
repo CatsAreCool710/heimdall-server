@@ -974,3 +974,14 @@ key registered at login and its membership key for that room. Another
 phone on the same account cannot answer in its place. Closing or
 leaving the room discards that authorization. A new device list or
 identity requires a fresh check before another change.
+
+## Starting an encrypted group
+
+On creation and adoption the host verifies the initial public tree
+with OpenMLS. The initial joining key is visible to the host during
+this operation. There is no conversation in that starting epoch.
+The device advances the group immediately and seals the next joining
+key. A failed write publishes nothing. After a lost reply the same
+device can check the exact request without submitting the clear
+starting state again. The host keeps the public tree, including device
+membership, and sees key renewals. Staff receive no room key.

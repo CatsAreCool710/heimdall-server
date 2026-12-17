@@ -4,7 +4,7 @@
 use super::{Db, ownership::directory};
 use hermod_proto::{
     binding::{Attempt, Id, Operation, Session},
-    objects::{Assembly, Manifest, Object, Part, PartError, STAGING_SECONDS, Transfer},
+    objects::{Assembly, Commit, Manifest, Object, Part, PartError, STAGING_SECONDS, Transfer},
     proposed::Reason,
     record::Digest,
     wire::Event,
@@ -153,6 +153,53 @@ impl<'a> Scope<'a> {
         Ok(Ok(()))
     }
 }
+/// Reassemble against the device's signed manifest inside the accepting
+/// transaction. Deleting the upload rolls back with a failed MLS write.
+pub(super) async fn consume(
+    conn: &mut SqliteConnection,
+    session: &Session,
+    commit: &Commit,
+    now: i64,
+) -> anyhow::Result<Option<std::collections::HashMap<Object, Vec<u8>>>> {
+    let scope = Scope::new(session, &commit.attempt)?;
+    let Some(expires) = sqlx::query_scalar::<_, i64>(
+        "SELECT expires FROM group_uploads WHERE room=? AND actor=? AND scope=? AND expires>?",
+    )
+    .bind(scope.room)
+    .bind(scope.actor.0.as_slice())
+    .bind(&scope.bound)
+    .bind(now)
+    .fetch_optional(&mut *conn)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let mut objects = std::collections::HashMap::new();
+    for m in &commit.objects {
+        let mut a = Assembly::new(m.clone(), scope.session, expires - STAGING_SECONDS)?;
+        let rows=sqlx::query("SELECT manifest,part,bytes FROM group_parts WHERE room=? AND actor=? AND object=? ORDER BY part")
+            .bind(scope.room).bind(scope.actor.0.as_slice()).bind(object_name(m)?).fetch_all(&mut *conn).await?;
+        for row in rows {
+            let part = Part {
+                manifest: serde_json::from_slice(row.try_get("manifest")?)?,
+                index: row.try_get("part")?,
+                bytes: row.try_get("bytes")?,
+            };
+            if a.put(scope.session, part, now).is_err() {
+                return Ok(None);
+            }
+        }
+        let Ok(bytes) = a.finish(now) else {
+            return Ok(None);
+        };
+        if objects.insert(m.object, bytes).is_some() {
+            return Ok(None);
+        }
+    }
+    scope.discard(conn).await?;
+    Ok(Some(objects))
+}
+
 impl Db {
     pub(crate) async fn stage_part(
         &self,

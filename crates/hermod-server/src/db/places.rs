@@ -126,6 +126,16 @@ pub(super) async fn eligible(
     channel: i64,
     who: &Account,
 ) -> anyhow::Result<bool> {
+    admitted(conn, channel, who, false).await
+}
+
+/// A live guest may participate but may never take ownership.
+pub(super) async fn admitted(
+    conn: &mut SqliteConnection,
+    channel: i64,
+    who: &Account,
+    allow_guest: bool,
+) -> anyhow::Result<bool> {
     let Some(row)=sqlx::query("SELECT h.creation,p.place,p.evidence,p.guest_until,
         EXISTS(SELECT 1 FROM channel_owners o WHERE o.channel=h.channel AND o.active AND o.incarnation=a.incarnation AND o.identity=?3) AS owner
         FROM account_lifetimes a JOIN users u ON u.id=a.account JOIN authority_heads h ON h.channel=?1
@@ -141,8 +151,15 @@ pub(super) async fn eligible(
     };
     let admission: Admission = serde_json::from_slice(saved)?;
     let proof: Evidence = serde_json::from_slice(row.try_get("evidence")?)?;
-    Ok(row.try_get::<Option<i64>, _>("guest_until")?.is_none()
-        && !proof.accept.is_guest()
+    let guest = match row.try_get::<Option<i64>, _>("guest_until")? {
+        None => !proof.accept.is_guest(),
+        Some(end) => {
+            allow_guest
+                && end > crate::history::now()
+                && (!proof.accept.is_guest() || proof.accept.until() > crate::history::now() as u64)
+        }
+    };
+    Ok(guest
         && admission.creation.0 == row.try_get::<&[u8], _>("creation")?
         && proof.valid(&admission, who))
 }

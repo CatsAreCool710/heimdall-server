@@ -12,6 +12,8 @@ Start with an empty database and a configuration file that `hermod-server config
 
 ### Accounts and logging in
 
+- Verify a group's initial tree and advancing member commit together. Persist only the resulting public group, sealed successor and replay evidence with the exact device receipt.
+
 - Bind local room changes to the registered login device and recheck the current account identity before a write.
 
 - Close an old channel at first startup when a pending account deletion cannot be matched to an account lifetime. Notify members and retain the retirement answer for offline copies.

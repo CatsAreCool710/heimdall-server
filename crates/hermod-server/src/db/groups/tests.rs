@@ -1,0 +1,198 @@
+use super::*;
+use crate::{Config, keylog::KeyLog};
+use hermod_e2ee::{AccountSecret, Device, RoomKey, round::Base};
+use hermod_proto::{binding::Pending, keys::DeviceEntry};
+use std::sync::Arc;
+
+const HOST: &str = "example.org";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn public_start_requires_all_parts_and_rolls_back_with_its_receipt() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("start.db");
+    let db = Db::open(&path).await?;
+    let config = Arc::new(Config {
+        domain: HOST.into(),
+        ..Default::default()
+    });
+    let log = KeyLog::open(&db, &config).await?;
+    let key = log.current_proposer().await?;
+    let secret = AccountSecret::generate();
+    let user = db.create_user("Kim", "a password").await?.id;
+    let address = "kim@example.org";
+    db.set_identity(user, &secret.identity_info()).await?;
+    let who = db.local_principal(address, HOST).await?.unwrap();
+    let mut device = Device::open(None).await?;
+    device.bind(address).await?;
+    device.set_secret(secret.clone()).await?;
+    let list = secret.sign_device_list(
+        address,
+        1,
+        vec![DeviceEntry {
+            device: device.id().into(),
+            key: device.device_key(),
+        }],
+    );
+    assert!(db.set_device_list(user, 1, &list, 0, &[]).await?);
+    let room = RoomKey::random();
+    let auth = room.auth_key();
+    let name = room.id();
+    let group = device.fresh_group(&room, 1)?;
+    let slot = device.enroll(&who, &group)?;
+    let now = crate::history::now();
+    let pending = Pending::issue(
+        HOST.into(),
+        HOST.into(),
+        who,
+        name.clone(),
+        Id::fresh(),
+        now,
+    )
+    .unwrap();
+    let proof = slot.proof(&device, HOST, pending.challenge(), &list)?;
+    let session = pending.accept(proof.clone(), &list, now).unwrap();
+    let at = Position {
+        group,
+        epoch: 0,
+        revision: 1,
+        control_revision: 0,
+    };
+    let occupied = [slot.admission(0, Some(0))?];
+    let channel = Channel {
+        host: HOST.into(),
+        creation: Id::fresh(),
+        origin_hash: first_link(&name),
+    };
+    let base = Base {
+        channel: &channel,
+        at: &at,
+        occupied: &occupied,
+        installed: Some(&key),
+        previous: None,
+    };
+    let draft = device.start_group(&room, &base, &slot)?;
+    let m = draft.authorize(&device, &proof).unwrap();
+    let mut parts = draft.parts().collect::<Vec<_>>();
+    let last = parts.pop().unwrap();
+    for part in parts {
+        assert!(matches!(
+            db.stage_part(user, &session, part).await?,
+            Some(Event::Received { .. })
+        ));
+    }
+    assert!(matches!(
+        db.group_submit(user, &session, &m, &auth, &key).await?,
+        Some(Event::Refused {
+            reason: Reason::MissingProof,
+            ..
+        })
+    ));
+    assert!(matches!(
+        db.stage_part(user, &session, last).await?,
+        Some(Event::Received { .. })
+    ));
+    assert!(
+        db.group_submit(user, &session, &m, &[0; 32], &key)
+            .await?
+            .is_none()
+    );
+    sqlx::query(
+        "CREATE TRIGGER fail_receipt BEFORE INSERT ON group_attempts BEGIN
+        SELECT RAISE(ABORT,'test receipt failure'); END",
+    )
+    .execute(&db.pool)
+    .await?;
+    let failure = db
+        .group_submit(user, &session, &m, &auth, &key)
+        .await
+        .err()
+        .context("Missing receipt failure")?;
+    assert!(
+        failure.to_string().contains("test receipt failure"),
+        "{failure}"
+    );
+    for table in [
+        "rooms",
+        "public_heads",
+        "room_generations",
+        "group_admissions",
+        "group_replay",
+        "group_attempts",
+    ] {
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(&format!("SELECT count(*) FROM {table}"))
+                .fetch_one(&db.pool)
+                .await?,
+            0
+        );
+    }
+    sqlx::query("DROP TRIGGER fail_receipt")
+        .execute(&db.pool)
+        .await?;
+    // A second import of this exact group also proves that OpenMLS
+    // retained no partial state from the failed write.
+    let Some(Event::Status { status }) = db.group_submit(user, &session, &m, &auth, &key).await?
+    else {
+        panic!("no published group")
+    };
+    assert!(status.answers(&m.attempt, m.digest()));
+    assert_eq!(status.current.epoch, 1);
+    assert_eq!(status.outcome, Outcome::Accepted);
+    assert!(device.settle(&status)?);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM group_parts")
+            .fetch_one(&db.pool)
+            .await?,
+        0
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, Vec<u8>>("SELECT sealed_info FROM public_heads")
+            .fetch_one(&db.pool)
+            .await?,
+        draft.object(Object::SealedInfo).unwrap()
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, Vec<u8>>("SELECT change FROM group_replay")
+            .fetch_one(&db.pool)
+            .await?,
+        draft.object(Object::Commit).unwrap()
+    );
+    drop(log);
+    db.close().await;
+    let db = Db::open(&path).await?;
+    let reloaded = KeyLog::open(&db, &config).await?.current_proposer().await?;
+    assert_eq!(reloaded, key);
+    let current = Current {
+        at: &status.current,
+        occupied: &occupied,
+        installed: Some(&key),
+    };
+    let mut conn = db.pool.acquire().await?;
+    let observer = Observer::load(&Storage::new(&mut conn), &current)?;
+    assert!(!observer.tree()?.is_empty());
+    drop(conn);
+    for reply in [
+        db.group_status(user, &session, &m.attempt, m.digest())
+            .await?,
+        db.group_submit(user, &session, &m, &auth, &key).await?,
+    ] {
+        assert!(matches!(reply,Some(Event::Status{status:s}) if s==status))
+    }
+    assert!(
+        db.group_status(user, &session, &m.attempt, Digest([0; 32]))
+            .await
+            .is_err()
+    );
+    assert!(
+        db.commit_room(&name, 1, b"invalid", b"info", b"tree", None)
+            .await?
+            .is_none()
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM group_replay")
+            .fetch_one(&db.pool)
+            .await?,
+        1
+    );
+    Ok(())
+}

@@ -106,6 +106,13 @@ pub(super) async fn control(
                 session: ch.session,
                 expires: ch.expires,
             };
+            if state.rooms.lock().is_open(conn, &ch.room) {
+                let _writing = state.room_locks.lock(&ch.room).await;
+                state
+                    .db
+                    .record_member_open(user, &session, history::now())
+                    .await?;
+            }
             let mut rooms = state.rooms.lock();
             let Some(c) = rooms
                 .conns
@@ -130,6 +137,24 @@ pub(super) async fn control(
             state
                 .db
                 .owner_view(user, &session, candidate.as_deref(), offer)
+                .await
+        }
+        Request::Status {
+            attempt,
+            submission,
+        } => {
+            let Some(session) = state
+                .rooms
+                .lock()
+                .conns
+                .get(&conn)
+                .and_then(|c| c.binding.current.clone())
+            else {
+                return Ok(None);
+            };
+            state
+                .db
+                .group_status(user, &session, &attempt, submission)
                 .await
         }
         Request::Upload { part } => {
@@ -164,7 +189,18 @@ pub(super) async fn control(
                 .room_locks
                 .lock(&session.binding().challenge.room)
                 .await;
-            state.db.owner_submit(user, &session, &mutation).await
+            if mutation.attempt.operation == hermod_proto::binding::Operation::Control {
+                return state.db.owner_submit(user, &session, &mutation).await;
+            }
+            let room = &session.binding().challenge.room;
+            let Some(auth) = state.rooms.lock().pending_key(conn, room) else {
+                return Ok(None);
+            };
+            let proposer = state.key_log.current_proposer().await?;
+            state
+                .db
+                .group_submit(user, &session, &mutation, &auth, &proposer)
+                .await
         }
         _ => Ok(None),
     }

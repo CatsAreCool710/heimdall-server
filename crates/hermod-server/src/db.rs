@@ -29,6 +29,7 @@ mod dues;
 mod federation;
 mod freezes;
 mod generations;
+mod groups;
 mod guests;
 mod handoffs;
 mod keylog;
@@ -2815,27 +2816,33 @@ impl Db {
         if done.rows_affected() == 0 {
             return Ok(Ok(false));
         }
-        if let Some(user_id) = by {
-            // A count for today, not which rooms: rooms name nobody.
-            let counted = sqlx::query(
+        if let Some(user_id) = by
+            && !count_room(&mut tx, user_id).await?
+        {
+            return Ok(Err(format!(
+                "You have reached today's limit of {MAX_ROOMS_PER_DAY} new conversations. Try again tomorrow."
+            )));
+        }
+        tx.commit().await?;
+        Ok(Ok(true))
+    }
+}
+
+async fn count_room(conn: &mut sqlx::SqliteConnection, user_id: i64) -> anyhow::Result<bool> {
+    // A count for today, not which rooms.
+    let counted = sqlx::query(
                 "UPDATE users SET rooms_today = CASE WHEN rooms_day = unixepoch() / 86400 THEN rooms_today + 1 ELSE 1 END,
                         rooms_day = unixepoch() / 86400
                   WHERE id = ? AND (rooms_day != unixepoch() / 86400 OR rooms_today < ?)",
             )
             .bind(user_id)
             .bind(MAX_ROOMS_PER_DAY)
-            .execute(&mut *tx)
+            .execute(conn)
             .await?;
-            if counted.rows_affected() == 0 {
-                return Ok(Err(format!(
-                    "You have reached today's limit of {MAX_ROOMS_PER_DAY} new conversations. Try again tomorrow."
-                )));
-            }
-        }
-        tx.commit().await?;
-        Ok(Ok(true))
-    }
+    Ok(counted.rows_affected() == 1)
+}
 
+impl Db {
     /// Accepts a commit made in `epoch` if the room is still in it, and
     /// returns the new epoch. Only the first commit for an epoch gets in.
     /// `accept` is what the sender's account signed to join the channel
@@ -2853,7 +2860,8 @@ impl Db {
         let mut tx = self.pool.begin().await?;
         let done = sqlx::query(
             "UPDATE rooms SET epoch = epoch + 1, group_info = ?1, tree = ?2
-              WHERE id = ?3 AND epoch = ?4 AND NOT EXISTS (SELECT 1 FROM moved_rooms WHERE room = ?3)",
+              WHERE id = ?3 AND epoch = ?4 AND NOT EXISTS (SELECT 1 FROM moved_rooms WHERE room = ?3)
+              AND NOT EXISTS (SELECT 1 FROM room_generations WHERE room = ?3)",
         )
         .bind(group_info)
         .bind(tree)

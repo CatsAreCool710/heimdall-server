@@ -99,14 +99,21 @@ impl Db {
     /// Called only for an authenticated member after room access, the
     /// signed list and the membership signer have been checked. An open
     /// from a known but stale epoch still qualifies. A poll never does.
-    pub async fn record_member_open(
+    pub(crate) async fn record_member_open(
         &self,
+        user: i64,
         session: &Session,
         now: i64,
     ) -> anyhow::Result<Option<Adoption>> {
         let auth = session.binding();
         ensure!(auth.challenge.expires > now, "Room session expired.");
         let mut tx = self.begin_write().await?;
+        ensure!(
+            super::ownership::directory(&mut tx, user, session)
+                .await?
+                .is_some(),
+            "Room identity changed."
+        );
         let result = decide(&mut tx, &auth.challenge.room, now, true).await?;
         tx.commit().await?;
         Ok(result)

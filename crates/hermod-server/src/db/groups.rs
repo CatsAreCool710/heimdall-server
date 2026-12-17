@@ -1,0 +1,372 @@
+//! Public group writes. The caller holds the room lock and has verified
+//! the room key. Every MLS write uses the same SQLite transaction as
+//! the admission set, successor snapshot, replay and attempt outcome.
+use super::{Db, authority, ownership::directory, places, uploads};
+use anyhow::{Context, ensure};
+use hermod_mls::{
+    observer::{Current, Observer, Predecessor, Submission},
+    storage::{Provider, Storage},
+};
+use hermod_proto::{
+    binding::{Admission, Attempt, Channel, Id, Operation, Session},
+    keylog::{KeyStatus, Proposer},
+    moderation::{ChannelState, first_link},
+    objects::Object,
+    proposed::{Outcome, Position, Reason, Status},
+    record::{Digest, Signed},
+    restart::Head,
+    wire::{Change, Event, Mutation},
+};
+use sqlx::{Row, SqliteConnection};
+
+fn actor(session: &Session) -> anyhow::Result<Vec<u8>> {
+    let b = session.binding();
+    Ok(serde_json::to_vec(&(
+        &b.challenge.account,
+        &b.membership.cert.device,
+        &b.membership.cert.key,
+        b.membership_key,
+    ))?)
+}
+
+async fn outcome(
+    conn: &mut SqliteConnection,
+    session: &Session,
+    a: &Attempt,
+    digest: Digest,
+) -> anyhow::Result<Option<Event>> {
+    let Some(row)=sqlx::query("SELECT actor,digest,result FROM group_attempts WHERE room=? AND generation=? AND attempt=?")
+        .bind(&a.group.room).bind(i64::try_from(a.group.generation)?).bind(a.attempt.0.as_slice())
+        .fetch_optional(conn).await? else{return Ok(None)};
+    ensure!(
+        row.try_get::<&[u8], _>("actor")? == actor(session)?
+            && row.try_get::<&[u8], _>("digest")? == digest.0,
+        "Attempt already used"
+    );
+    let result: Event = serde_json::from_slice(row.try_get("result")?)?;
+    ensure!(
+        matches!(&result,Event::Status{status} if status.answers(a,digest)),
+        "Conflicting attempt"
+    );
+    Ok(Some(result))
+}
+
+async fn access(
+    conn: &mut SqliteConnection,
+    session: &Session,
+    channel: &Channel,
+    a: &Attempt,
+) -> anyhow::Result<bool> {
+    let ch = &session.binding().challenge;
+    let room = &ch.room;
+    if channel.host != ch.hub
+        || a.group.room != *room
+        || sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM moved_rooms WHERE room=?)
+         OR EXISTS(SELECT 1 FROM account_lifetimes l JOIN users u ON l.account=u.id
+            WHERE l.incarnation=? AND u.suspended_until>unixepoch())",
+        )
+        .bind(room)
+        .bind(ch.account.incarnation.0.as_slice())
+        .fetch_one(&mut *conn)
+        .await?
+    {
+        return Ok(false);
+    }
+    let Some(row)=sqlx::query("SELECT c.id,c.state,c.suspended_at,c.name IS NULL AS private,
+        h.host,h.origin,h.creation,x.revision,x.locked,
+        EXISTS(SELECT 1 FROM channel_holds WHERE channel=c.id) AS held
+        FROM channels c JOIN authority_heads h ON h.channel=c.id JOIN channel_controls x ON x.channel=c.id
+        WHERE c.room_id=?").bind(room).fetch_optional(&mut *conn).await?
+    else {
+        // A contact conversation never receives channel powers.
+        return Ok(channel.origin_hash==first_link(room) && a.control_revision==0);
+    };
+    if !authority::verified(conn, room).await?
+        || row.try_get::<Option<&str>, _>("host")? != Some(&ch.hub)
+        || row.try_get::<&[u8], _>("creation")? != channel.creation.0
+        || row.try_get::<&[u8], _>("origin")? != channel.origin_hash
+        || u64::try_from(row.try_get::<i64, _>("revision")?)? != a.control_revision
+        || row.try_get::<bool, _>("held")?
+        || row.try_get::<i64, _>("suspended_at")? != 0
+        || (a.operation == Operation::Join && row.try_get::<bool, _>("locked")?)
+    {
+        return Ok(false);
+    }
+    let state: ChannelState = serde_json::from_str(row.try_get("state")?)?;
+    let rules = state.rules_for(room, None);
+    if state.policy.is_some()
+        && !rules
+            .as_ref()
+            .is_some_and(|p| p.allows(&ch.account.address))
+    {
+        return Ok(false);
+    }
+    if row.try_get::<bool, _>("private")? || rules.is_some_and(|p| p.private) {
+        return places::admitted(conn, row.try_get("id")?, &ch.account, true).await;
+    }
+    Ok(true)
+}
+
+struct Accepted<'a> {
+    at: Position,
+    head: &'a Signed<Head>,
+    signer: &'a Admission,
+    occupied: &'a [Admission],
+    key: &'a Proposer,
+    info: &'a [u8],
+    commit: &'a [u8],
+}
+
+impl Accepted<'_> {
+    async fn persist(&self, conn: &mut SqliteConnection, now: i64) -> anyhow::Result<()> {
+        let at = &self.at;
+        let room = &at.group.room;
+        let generation = i64::try_from(at.group.generation)?;
+        let epoch = i64::try_from(at.epoch)?;
+        let revision = i64::try_from(at.revision)?;
+        let current = Current {
+            at,
+            occupied: self.occupied,
+            installed: Some(self.key),
+        };
+        // Load the merged state before publishing. A failed adapter write
+        // or a disagreement about even one leaf must roll back the lot.
+        Observer::load(&Storage::new(conn), &current)?;
+        sqlx::query("INSERT INTO room_generations(room,generation,revision,phase,epoch) VALUES(?,?,?,'active',?)
+            ON CONFLICT(room) DO UPDATE SET generation=excluded.generation,revision=excluded.revision,
+            phase='active',epoch=excluded.epoch,cutover=NULL,opened=NULL")
+            .bind(room).bind(generation).bind(revision).bind(epoch).execute(&mut *conn).await?;
+        let signed = serde_json::to_vec(&(self.head, &self.signer.device_key))?;
+        let key = serde_json::to_vec(self.key)?;
+        sqlx::query("INSERT INTO public_heads(room,generation,mls_group,position,signed_head,proposer,snapshot,sealed_info)
+            VALUES(?,?,?,?,?,?,?,?)")
+            .bind(room).bind(generation).bind(&at.group.group).bind(serde_json::to_vec(at)?)
+            .bind(&signed).bind(&key).bind(Id::fresh().0.as_slice()).bind(self.info).execute(&mut *conn).await?;
+        for p in self.occupied {
+            sqlx::query("INSERT INTO group_admissions(room,leaf,address,lifetime,device,admission,idle_since)
+                VALUES(?,?,?,?,?,?,?)")
+                .bind(room).bind(p.leaf).bind(&p.account.address).bind(p.account.incarnation.0.as_slice())
+                .bind(&p.device).bind(serde_json::to_vec(p)?).bind(now).execute(&mut *conn).await?;
+        }
+        // Only the advancing change can be replayed. The starting clear
+        // GroupInfo is deliberately absent, even for a lost reply.
+        sqlx::query(
+            "INSERT INTO group_replay(room,epoch,accepted,change,evidence) VALUES(?,?,?,?,?)",
+        )
+        .bind(room)
+        .bind(epoch)
+        .bind(now)
+        .bind(self.commit)
+        .bind(serde_json::to_vec(&(self.head, self.signer, self.key))?)
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+}
+
+impl Db {
+    pub(crate) async fn group_status(
+        &self,
+        user: i64,
+        session: &Session,
+        a: &Attempt,
+        digest: Digest,
+    ) -> anyhow::Result<Option<Event>> {
+        let mut tx = self.pool.begin().await?;
+        if session.binding().challenge.room != a.group.room
+            || directory(&mut tx, user, session).await?.is_none()
+        {
+            return Ok(None);
+        }
+        outcome(&mut tx, session, a, digest).await
+    }
+
+    pub(crate) async fn group_submit(
+        &self,
+        user: i64,
+        session: &Session,
+        m: &Mutation,
+        auth: &[u8],
+        key: &Proposer,
+    ) -> anyhow::Result<Option<Event>> {
+        let mut tx = self.begin_write().await?;
+        let now = crate::history::now();
+        let a = &m.attempt;
+        let room = &a.group.room;
+        let Some(list) = directory(&mut tx, user, session).await? else {
+            return Ok(None);
+        };
+        let Some(Change::Advance { commit, head }) = m.verified(session, &list, now) else {
+            return Ok(None);
+        };
+        let digest = m.digest();
+        if let Some(answer) = outcome(&mut tx, session, a, digest).await? {
+            return Ok(Some(answer));
+        }
+        let Some(signed) = head.open(&session.binding().membership.cert.key) else {
+            return Ok(None);
+        };
+        if key.status != KeyStatus::Active
+            || key.domain != session.binding().challenge.hub
+            || auth.len() != 32
+            || hermod_proto::room_id(auth) != *room
+            || !access(&mut tx, session, &signed.channel, a).await?
+        {
+            return Ok(None);
+        }
+        let frozen=sqlx::query("SELECT g.generation,g.revision,g.epoch,g.phase,g.opened,r.auth_key FROM room_generations g
+            LEFT JOIN rooms r ON g.room=r.id WHERE g.room=?").bind(room).fetch_optional(&mut *tx).await?;
+        let generation = i64::try_from(a.group.generation)?;
+        let revision = i64::try_from(a.revision)?;
+        let base = i64::try_from(a.base)?;
+        let valid = match (a.operation, &frozen) {
+            (Operation::Create, None) => generation == 1 && revision == 1 && base == 0,
+            (Operation::Create, Some(r)) => {
+                matches!(r.try_get::<&str, _>("phase")?, "retired" | "ended")
+                    && r.try_get::<i64, _>("generation")?.checked_add(1) == Some(generation)
+                    && r.try_get::<i64, _>("revision")? == revision
+                    && base == 0
+            }
+            (Operation::Adopt, Some(r)) => {
+                r.try_get::<&str, _>("phase")? == "awaiting"
+                    && r.try_get::<Option<i64>, _>("opened")?.is_some()
+                    && r.try_get::<i64, _>("generation")? == generation
+                    && r.try_get::<i64, _>("revision")? == revision
+                    && r.try_get::<i64, _>("epoch")? == base
+                    && r.try_get::<Option<&[u8]>, _>("auth_key")? == Some(auth)
+            }
+            _ => false,
+        };
+        let refuse = |reason| {
+            Some(Event::Refused {
+                request: digest,
+                reason,
+            })
+        };
+        if !valid {
+            return Ok(refuse(Reason::Stale));
+        }
+        let Some(bytes) = uploads::consume(&mut tx, session, &commit, now).await? else {
+            return Ok(refuse(Reason::MissingProof));
+        };
+        let at = Position {
+            group: a.group.clone(),
+            epoch: a.base,
+            revision: a.revision,
+            control_revision: a.control_revision,
+        };
+        let info = &bytes[&Object::InitialInfo];
+        let tree = &bytes[&Object::PublicTree];
+        let wire = &bytes[&Object::Commit];
+        let adopting = a.operation == Operation::Adopt;
+        let occupied = if adopting {
+            let Ok(old) = Predecessor::verify(&at, info, tree) else {
+                return Ok(refuse(Reason::Invalid));
+            };
+            // The resolver runs synchronously over authenticated members,
+            // using this transaction's view of the local directory.
+            let places = tokio::task::block_in_place(|| {
+                old.admissions(|address, identity| {
+                    tokio::runtime::Handle::current()
+                        .block_on(authority::principal(&mut tx, address, &key.domain))
+                        .ok()
+                        .flatten()
+                        .filter(|owner| owner.identity == identity)
+                })
+            });
+            let Ok(places) = places else {
+                return Ok(refuse(Reason::MissingProof));
+            };
+            places
+        } else {
+            vec![signed.actor.clone()]
+        };
+        let current = Current {
+            at: &at,
+            occupied: &occupied,
+            installed: (!adopting).then_some(key),
+        };
+        let change = Submission {
+            channel: &signed.channel,
+            attempt: a,
+            actor: &signed.actor,
+            head: &head,
+            prior: None,
+            next_key: adopting.then_some(key),
+            batch: None,
+            wire,
+        };
+        let crypto = Default::default();
+        if Observer::start(
+            &Provider::new(&mut tx, &crypto),
+            &current,
+            info,
+            tree,
+            &change,
+        )
+        .is_err()
+        {
+            return Ok(refuse(Reason::Invalid));
+        }
+        let next = Position {
+            epoch: a.base.checked_add(1).context("Epoch exhausted")?,
+            revision: a.revision.checked_add(1).context("Revision exhausted")?,
+            ..at
+        };
+        if adopting {
+            let done = sqlx::query(
+                "UPDATE rooms SET epoch=?,tree=X'',group_info=X'' WHERE id=? AND epoch=?",
+            )
+            .bind(i64::try_from(next.epoch)?)
+            .bind(room)
+            .bind(base)
+            .execute(&mut *tx)
+            .await?;
+            ensure!(done.rows_affected() == 1, "Frozen group changed");
+        } else {
+            if !super::count_room(&mut tx, user).await? {
+                return Ok(refuse(Reason::Unavailable));
+            }
+            let done = sqlx::query(
+                "INSERT OR IGNORE INTO rooms(id,auth_key,epoch,group_info,tree,closable)
+                VALUES(?1,?2,1,X'',X'',NOT EXISTS(SELECT 1 FROM channels WHERE room_id=?1))",
+            )
+            .bind(room)
+            .bind(auth)
+            .execute(&mut *tx)
+            .await?;
+            if done.rows_affected() != 1 {
+                return Ok(refuse(Reason::Conflict));
+            }
+        }
+        Accepted {
+            at: next.clone(),
+            head: &head,
+            signer: &signed.actor,
+            occupied: &occupied,
+            key,
+            info: &bytes[&Object::SealedInfo],
+            commit: wire,
+        }
+        .persist(&mut tx, now)
+        .await?;
+        let result = Event::Status {
+            status: Box::new(Status {
+                attempt: a.clone(),
+                submission: digest,
+                current: next,
+                outcome: Outcome::Accepted,
+                winner: Some(a.attempt),
+            }),
+        };
+        sqlx::query("INSERT INTO group_attempts(room,generation,attempt,actor,digest,result,at) VALUES(?,?,?,?,?,?,?)")
+            .bind(room).bind(generation).bind(a.attempt.0.as_slice()).bind(actor(session)?)
+            .bind(digest.0.as_slice()).bind(serde_json::to_vec(&result)?).bind(now).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(Some(result))
+    }
+}
+
+#[cfg(test)]
+mod tests;
