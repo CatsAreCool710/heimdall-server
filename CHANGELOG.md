@@ -12,6 +12,8 @@ Start with an empty database and a configuration file that `hermod-server config
 
 ### Accounts and logging in
 
+- Bind tree, sealed joining key and admission pages to a single group revision. Return the original change and its backing for offline replay.
+
 - Verify member renewals, proposer settings and self-joins against the stored public group. Keep the sealed self-join copy for replay.
 
 - Verify a group's initial tree and advancing member commit together. Persist only the resulting public group, sealed successor and replay evidence with the exact device receipt.

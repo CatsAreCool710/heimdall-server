@@ -84,6 +84,54 @@ impl Live {
     }
 }
 
+async fn prepare(
+    conn: &mut SqliteConnection,
+    ch: &hermod_proto::binding::Challenge,
+) -> anyhow::Result<Option<Event>> {
+    let room = &ch.room;
+    let frozen = super::super::generations::awaiting(conn, room).await?;
+    let (generation, revision) = if let Some(row) =
+        sqlx::query("SELECT generation,revision,phase FROM room_generations WHERE room=?")
+            .bind(room)
+            .fetch_optional(&mut *conn)
+            .await?
+    {
+        let current = u64::try_from(row.try_get::<i64, _>("generation")?)?;
+        let generation = match row.try_get::<&str, _>("phase")? {
+            "awaiting" => current,
+            "retired" | "ended" => current.checked_add(1).context("Generation exhausted")?,
+            _ => return Ok(None),
+        };
+        (
+            generation,
+            u64::try_from(row.try_get::<i64, _>("revision")?)?,
+        )
+    } else {
+        (1, 1)
+    };
+    let (channel,control_revision)=if let Some(row)=sqlx::query("SELECT h.host,h.creation,h.origin,x.revision
+        FROM channels c JOIN authority_heads h ON c.id=h.channel JOIN channel_controls x ON c.id=x.channel
+        WHERE c.room_id=?").bind(room).fetch_optional(&mut *conn).await?{
+        if !authority::verified(conn,room).await? || row.try_get::<Option<&str>,_>("host")?!=Some(&ch.hub){
+            return Ok(None)
+        }
+        let channel=Channel{
+            host:ch.hub.clone(),
+            creation:Id(row.try_get::<&[u8],_>("creation")?.try_into()?),
+            origin_hash:row.try_get::<&[u8],_>("origin")?.try_into()?,
+        };
+        (Some(channel),u64::try_from(row.try_get::<i64,_>("revision")?)?)
+    }else{(None,0)};
+    Ok(Some(Event::Preparation {
+        room: room.clone(),
+        channel,
+        generation,
+        revision,
+        control_revision,
+        frozen,
+    }))
+}
+
 impl AppState {
     pub(crate) async fn group_state(
         &self,
@@ -107,8 +155,7 @@ impl AppState {
             return Ok(None);
         }
         let Some(mut live) = Live::load(&mut tx, room).await? else {
-            let answer = super::super::generations::awaiting(&mut tx, room).await?;
-            return Ok(answer.map(|frozen| Event::AwaitingAdoption { frozen }));
+            return prepare(&mut tx, ch).await;
         };
         let mut access_check = live.head.attempt.clone();
         access_check.control_revision = live.at.control_revision;
@@ -147,8 +194,9 @@ impl AppState {
                 .bind(room)
                 .execute(&mut *tx)
                 .await?;
-            sqlx::query("UPDATE public_heads SET position=? WHERE room=?")
+            sqlx::query("UPDATE public_heads SET position=?,snapshot=? WHERE room=?")
                 .bind(serde_json::to_vec(&live.at)?)
+                .bind(Id::fresh().0.as_slice())
                 .bind(room)
                 .execute(&mut *tx)
                 .await?;

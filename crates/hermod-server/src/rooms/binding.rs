@@ -139,6 +139,26 @@ pub(super) async fn control(
                 .owner_view(user, &session, candidate.as_deref(), offer)
                 .await
         }
+        Request::Replay { .. }
+        | Request::Snapshot { .. }
+        | Request::Admissions { .. }
+        | Request::Fetch { .. } => {
+            let Some(session) = state
+                .rooms
+                .lock()
+                .conns
+                .get(&conn)
+                .and_then(|c| c.binding.current.clone())
+            else {
+                return Ok(None);
+            };
+            let room = &session.binding().challenge.room;
+            let _writing = state.room_locks.lock(room).await;
+            if !state.rooms.lock().is_open(conn, room) {
+                return Ok(None);
+            }
+            state.db.group_snapshot(user, &session, &ask).await
+        }
         Request::State { room } => {
             let _writing = state.room_locks.lock(&room).await;
             let session = {

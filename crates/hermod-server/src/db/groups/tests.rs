@@ -202,6 +202,111 @@ async fn public_start_requires_all_parts_and_rolls_back_with_its_receipt() -> an
         panic!("missing retry")
     };
     assert_eq!(state, again);
+    use hermod_proto::{
+        objects::{Assembly, Manifest},
+        wire::Request,
+    };
+    let request = Request::Snapshot {
+        position: status.current.clone(),
+    };
+    let Some(Event::Snapshot {
+        position,
+        snapshot,
+        tree,
+        sealed_info,
+        head,
+        signer_leaf,
+    }) = db.group_snapshot(user, &session, &request).await?
+    else {
+        panic!("missing snapshot")
+    };
+    assert_eq!(position, status.current);
+    assert_eq!(signer_leaf, 0);
+    assert_eq!(head, *draft.head());
+    let Some(Event::Admissions { page }) = db
+        .group_snapshot(
+            user,
+            &session,
+            &Request::Admissions {
+                position: position.clone(),
+                snapshot,
+                after: None,
+            },
+        )
+        .await?
+    else {
+        panic!("missing places")
+    };
+    assert!(page.answers(&position, snapshot, None));
+    assert_eq!(page.places, occupied);
+    assert!(!page.more);
+    let fetch = async |manifest: &Manifest| -> anyhow::Result<Vec<u8>> {
+        let mut a = Assembly::new(manifest.clone(), snapshot, now)?;
+        for index in 0..manifest.count {
+            let Some(Event::Part { part }) = db
+                .group_snapshot(
+                    user,
+                    &session,
+                    &Request::Fetch {
+                        manifest: manifest.clone(),
+                        index,
+                    },
+                )
+                .await?
+            else {
+                panic!("missing part")
+            };
+            a.put(snapshot, part, now)?;
+        }
+        Ok(a.finish(now)?)
+    };
+    assert_eq!(fetch(&tree).await?, observer.tree()?);
+    assert_eq!(
+        fetch(&sealed_info).await?,
+        draft.object(Object::SealedInfo).unwrap()
+    );
+    let Some(Event::Commit {
+        record,
+        head: replayed,
+    }) = db
+        .group_snapshot(
+            user,
+            &session,
+            &Request::Replay {
+                snapshot,
+                position: position.clone(),
+                after: 0,
+            },
+        )
+        .await?
+    else {
+        panic!("missing replay")
+    };
+    assert_eq!(head, replayed);
+    assert_eq!(
+        fetch(&record.fetch(Object::Commit).unwrap()).await?,
+        draft.object(Object::Commit).unwrap()
+    );
+    assert!(record.fetch(Object::InitialInfo).is_none());
+    let evidence: hermod_proto::proposed::ReplayEvidence =
+        serde_json::from_slice(&fetch(&record.replay).await?)?;
+    assert_eq!(evidence.actor, occupied[0]);
+    assert_eq!(evidence.installed, Some(key.clone()));
+    assert!(evidence.proposals.is_empty());
+    let mut wrong = tree.as_ref().clone();
+    wrong.digest = Digest([1; 32]);
+    assert!(
+        db.group_snapshot(
+            user,
+            &session,
+            &Request::Fetch {
+                manifest: wrong,
+                index: 0
+            }
+        )
+        .await?
+        .is_none()
+    );
     let keys = crate::federation::keys::published(&db, crate::history::now()).await?;
     let origin = keys[0].origin(HOST);
     let first = draft.head().open(&occupied[0].device_key).unwrap();
@@ -229,6 +334,31 @@ async fn public_start_requires_all_parts_and_rolls_back_with_its_receipt() -> an
     };
     assert!(device.settle(&second)?);
     assert_eq!(second.current.epoch, 2);
+    assert!(
+        db.group_snapshot(
+            user,
+            &session,
+            &Request::Fetch {
+                manifest: *tree,
+                index: 0
+            }
+        )
+        .await?
+        .is_none()
+    );
+    assert!(
+        db.group_snapshot(
+            user,
+            &session,
+            &Request::Admissions {
+                position,
+                snapshot,
+                after: None
+            }
+        )
+        .await?
+        .is_none()
+    );
     let current = live::Live::load(&mut *db.pool.acquire().await?, &name)
         .await?
         .unwrap();

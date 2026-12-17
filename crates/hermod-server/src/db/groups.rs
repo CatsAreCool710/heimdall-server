@@ -19,6 +19,8 @@ use hermod_proto::{
 };
 use sqlx::{Row, SqliteConnection};
 mod live;
+mod replay;
+mod snapshot;
 
 fn actor(session: &Session) -> anyhow::Result<Vec<u8>> {
     let b = session.binding();
@@ -146,6 +148,8 @@ struct Accepted<'a> {
     info: &'a [u8],
     commit: &'a [u8],
     sealed_join: Option<&'a Vec<u8>>,
+    manifest: &'a hermod_proto::objects::Commit,
+    evidence: hermod_proto::proposed::ReplayEvidence,
     starting: bool,
 }
 
@@ -195,12 +199,15 @@ impl Accepted<'_> {
         .bind(epoch)
         .bind(now)
         .bind(self.commit)
-        .bind(serde_json::to_vec(&(
-            self.head,
-            self.signer,
-            self.key,
-            self.sealed_join.map(|s| hermod_proto::to_b64(s)),
-        ))?)
+        .bind(
+            replay::Saved {
+                commit: self.manifest.clone(),
+                head: self.head.clone(),
+                evidence: self.evidence.clone(),
+                sealed_join: self.sealed_join.map(|s| hermod_proto::to_b64(s)),
+            }
+            .encode()?,
+        )
         .execute(&mut *conn)
         .await?;
         sqlx::query("DELETE FROM group_batches WHERE room=?")
@@ -309,11 +316,13 @@ impl Db {
         let wire = &bytes[&Object::Commit];
         let adopting = a.operation == Operation::Adopt;
         let starting = adopting || a.operation == Operation::Create;
+        let mut installed = (!adopting).then(|| key.clone());
         let occupied = if !starting {
             let Some(previous) = live::Live::load(&mut tx, room).await? else {
                 return Ok(refuse(Reason::Stale));
             };
             let rotating = a.operation == Operation::Rotate;
+            installed = Some(previous.key.clone());
             if previous.at != at
                 || previous.head.channel != signed.channel
                 || (previous.key != *key) != rotating
@@ -467,6 +476,14 @@ impl Db {
             info: &bytes[&Object::SealedInfo],
             commit: wire,
             sealed_join: bytes.get(&Object::SealedJoin),
+            manifest: &commit,
+            evidence: hermod_proto::proposed::ReplayEvidence {
+                actor: signed.actor.clone(),
+                installed,
+                successor: matches!(a.operation, Operation::Adopt | Operation::Rotate)
+                    .then(|| key.clone()),
+                proposals: vec![],
+            },
             starting,
         }
         .persist(&mut tx, now)
