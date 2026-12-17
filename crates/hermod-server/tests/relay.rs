@@ -10447,16 +10447,12 @@ async fn an_invite_only_channel_takes_new_members_only_with_a_ticket() {
     assert!(server.db.audit_list(0).await.unwrap().is_empty());
 }
 
-/// What a join with a ticket was signed with reaches the members'
-/// devices, which decide by it and not by this server's word: the
-/// ticket as its maker signed it goes to the one who joins, whose
-/// device shows it in the encrypted group, and what the joiner signed
-/// goes with the joiner's changes to the group. A ticket ends with its
-/// maker's place in the channel.
+/// Each device can retrieve the signed invitation until the account
+/// leaves. Its own outstanding tickets lapse on departure or a ban.
 #[tokio::test]
-async fn a_join_with_a_ticket_carries_what_the_members_devices_check() {
+async fn a_ticket_follows_membership_and_lapses_with_its_maker() {
     use hermod_proto::moderation::Policy;
-    use hermod_proto::{JoinTicket, RoomCommit, TicketRefusal};
+    use hermod_proto::{JoinTicket, TicketRefusal};
     let server = start().await;
     server.db.create_user("Bo", PASSWORD).await.unwrap();
     let mut kim = connect(&server.url, "Kim").await;
@@ -10472,7 +10468,6 @@ async fn a_join_with_a_ticket_carries_what_the_members_devices_check() {
         open_with(&mut kim, &key, None).await,
         RoomEvent::Opened { ticket: None, .. }
     ));
-    start_group(&mut kim, &key).await;
     let created = |event: RoomEvent| match event {
         RoomEvent::TicketCreated { .. } => {}
         other => panic!("expected a ticket, got {other:?}"),
@@ -10508,64 +10503,6 @@ async fn a_join_with_a_ticket_carries_what_the_members_devices_check() {
     assert_eq!(
         shown(open_with(&mut sam, &key, None).await),
         Some(record.clone())
-    );
-
-    // Sam's device comes into the group. What he signed to join goes
-    // with that change to every member, and it fits the ticket.
-    let commit = |epoch: u64, data: &[u8]| RoomRequest::Commit {
-        room: room.clone(),
-        epoch,
-        commit: data.to_vec(),
-        group_info: b"group info".to_vec(),
-    };
-    let committed = |e: &RoomEvent| matches!(e, RoomEvent::Committed { .. });
-    send_room(&mut sam.ws, commit(0, b"sam joins")).await;
-    let RoomEvent::Committed {
-        accept: Some(accept),
-        ..
-    } = wait_room(&mut kim.ws, committed).await
-    else {
-        panic!("a join with no signature");
-    };
-    let sams_key = sam.secret.as_ref().unwrap().identity_info().identity_key;
-    assert!(accept.holds(&room, &sams_key));
-    assert!(record.fits(&accept));
-    assert_eq!(accept.address, sam.address());
-    // A change of Kim's, who joined with no ticket, has nothing with
-    // it.
-    send_room(&mut kim.ws, commit(1, b"kim renews")).await;
-    assert!(matches!(
-        wait_room(&mut sam.ws, committed).await,
-        RoomEvent::Committed { accept: None, .. }
-    ));
-    // A device that catches up later is given the same.
-    send_room(
-        &mut kim.ws,
-        RoomRequest::Fetch {
-            room: room.clone(),
-            from_epoch: Some(0),
-        },
-    )
-    .await;
-    let RoomEvent::State { commits, .. } =
-        wait_room(&mut kim.ws, |e| matches!(e, RoomEvent::State { .. })).await
-    else {
-        unreachable!();
-    };
-    assert_eq!(
-        commits,
-        [
-            RoomCommit {
-                epoch: 0,
-                commit: b"sam joins".to_vec(),
-                accept: Some(accept),
-            },
-            RoomCommit {
-                epoch: 1,
-                commit: b"kim renews".to_vec(),
-                accept: None,
-            },
-        ]
     );
 
     // Sam makes a ticket and leaves the channel: his ticket goes with
