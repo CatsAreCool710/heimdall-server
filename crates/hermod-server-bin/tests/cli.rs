@@ -146,16 +146,16 @@ fn admin_commands() {
 
     // Channels: names and sizes only. There is no command to see who is
     // in one, or what anyone's lists hold.
-    assert!(ok(&config, &["channel", "list"], None).contains("No channels"));
+    assert_eq!(
+        ok(&config, &["channel", "list"], None).trim(),
+        "No public channels."
+    );
     assert!(fails(&config, &["channel", "members", "Hiking"]).contains("unrecognized"));
-    assert!(fails(&config, &["channel", "reset-room", "nowhere"]).contains("not a channel"));
+    assert!(fails(&config, &["channel", "reset-room", "nowhere"]).contains("unrecognized"));
     assert!(fails(&config, &["user", "show", "Sam"]).contains("unrecognized"));
 
     // The servers a public channel takes people from.
-    assert!(
-        fails(&config, &["channel", "servers", "Hiking"])
-            .contains("No public channel named Hiking")
-    );
+    assert!(fails(&config, &["channel", "servers", "Hiking"]).contains("No such public channel."));
     let file = hermod_server::config::FileConfig::load(&config).unwrap();
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let db = hermod_server::db::Db::open_with_backup(
@@ -271,85 +271,8 @@ fn admin_commands() {
     );
     assert!(ok(&config, &["channel", "any-server", "Hiking"], None).contains("had no list"));
 
-    // Suspending a channel, by name, and lifting it.
-    assert!(
-        fails(&config, &["channel", "suspend", "Climbing"])
-            .contains("No channel named Climbing. For an invite-only channel that is not on the public list, give its room id")
-    );
-    let done = ok(
-        &config,
-        &[
-            "channel",
-            "suspend",
-            "hiking",
-            "--reason",
-            "Reports about it",
-        ],
-        None,
-    );
-    assert!(
-        done.starts_with("Hiking is suspended. Nobody can open it until you lift the suspension."),
-        "{done}"
-    );
-    assert!(done.contains("within 30 seconds"), "{done}");
-    assert!(fails(&config, &["channel", "suspend", "Hiking"]).contains("already suspended"));
-    let rooms = ok(&config, &["channel", "list", "--rooms"], None);
-    let room = hermod_proto::channel_room_id(
-        "Hiking",
-        &file.server.domain,
-        hermod_proto::Reach::Federated,
-    );
-    assert_eq!(
-        rooms.trim(),
-        format!("{whole}: room {room}, 0 members, suspended")
-    );
-    assert!(ok(&config, &["audit", "list"], None).contains(&format!(
-        "operator suspended the channel #Hiking@{}: Reports about it.",
-        file.server.domain
-    )));
-    // By its room id, as for an invite-only channel.
-    assert!(ok(&config, &["channel", "unsuspend", &room], None).contains("can be opened again"));
-    assert!(
-        fails(&config, &["channel", "unsuspend", "Hiking"]).contains("Hiking is not suspended.")
-    );
-    assert!(!ok(&config, &["channel", "list", "--rooms"], None).contains("suspended"));
-
-    // One channel's own number of members: a number, no limit, or the
-    // server's number again, by its name, its address or its room id.
-    assert!(
-        ok(&config, &["channel", "max-members", "Hiking", "40"], None)
-            .contains("Hiking can have 40 members.")
-    );
-    assert!(
-        ok(&config, &["channel", "max-members", "#hiking", "0"], None)
-            .contains("Hiking can have any number of members.")
-    );
-    assert!(
-        ok(&config, &["channel", "max-members", &room, "default"], None).contains(
-            "Hiking can have as many members as the server allows a channel of its kind."
-        )
-    );
-    assert!(
-        fails(&config, &["channel", "max-members", "Hiking", "many"])
-            .contains("Give a number, 0 for no limit, or default for the server's number.")
-    );
-    assert!(
-        fails(&config, &["channel", "max-members", "Hiking", "100001"]).contains("at most 100000")
-    );
-    assert!(
-        fails(&config, &["channel", "max-members", "Nothing", "5"]).contains("No channel named")
-    );
-    let record = ok(&config, &["audit", "list"], None);
-    for detail in ["40", "no limit", "the server's number"] {
-        let line = format!(
-            "operator set how many members there can be in #Hiking@{}: {detail}.",
-            file.server.domain
-        );
-        assert!(record.contains(&line), "{line}: {record}");
-    }
-    // An invite-only channel's invite links: listed with who made
-    // each, what is left and when it ends, and revoked one by one or
-    // all at once. Never a link or a ticket, which the server has not.
+    // Invite-only channels and their tickets stay outside staff tools.
+    assert!(fails(&config, &["channel", "suspend", "Hiking"]).contains("unrecognized"));
     let den = hermod_proto::keys::room_id(b"an invite-only channel");
     let ticket = hermod_proto::JoinTicket::random();
     let ids = tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -394,45 +317,8 @@ fn admin_commands() {
         db.close().await;
         ids
     });
-    let listed = ok(&config, &["channel", "link", "list", &den], None);
-    assert_eq!(listed.lines().count(), 3, "{listed}");
-    assert!(
-        listed.contains(&format!(
-            "{}: made by kim@{} at ",
-            ids[0], file.server.domain
-        )) && listed.contains(", label Choir, does not end, 5 uses left, used 0 times."),
-        "{listed}"
-    );
-    assert!(listed.contains("any number of uses"), "{listed}");
-    assert!(listed.contains("1 use left"), "{listed}");
-    let hash = hermod_proto::to_b64(&ticket.hash());
-    assert!(
-        !listed.contains(&ticket.to_text()) && !listed.contains(&hash),
-        "{listed}"
-    );
-    let first = ids[0].to_string();
-    assert!(
-        ok(&config, &["channel", "link", "revoke", &den, &first], None)
-            .contains(&format!("Revoked invite link {first}."))
-    );
-    assert!(
-        fails(&config, &["channel", "link", "revoke", &den, &first])
-            .contains(&format!("no open invite link {first}"))
-    );
-    assert!(
-        ok(&config, &["channel", "link", "revoke-all", &den], None).contains(
-            "Revoked 2 invite links. The channel's key did not change, nobody is banned, and its members stay."
-        )
-    );
-    assert!(
-        ok(&config, &["channel", "link", "list", &den], None).contains("No open invite links.")
-    );
-    assert!(
-        fails(&config, &["channel", "link", "revoke-all", &den]).contains("no open invite links")
-    );
-    // The channel's owner put it on the public list: it is shown there
-    // with its description, a command takes it by that name, and the
-    // operator takes it off the list.
+    assert_eq!(ids.len(), 3);
+    // A voluntary alias remains visible only through the ordinary directory.
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let db = hermod_server::db::Db::open_with_backup(
             &file.database.path,
@@ -463,48 +349,31 @@ fn admin_commands() {
         // the database locked, as on Windows.
         db.close().await;
     });
-    let den_address = format!("#Den@{}", file.server.domain);
-    let all = ok(&config, &["channel", "list"], None);
-    assert!(
-        all.contains(&format!(
-            "{den_address}: invite only, on the public list. For the choir"
-        )) && !all.contains("not listed"),
-        "{all}"
-    );
-    assert!(
-        ok(&config, &["channel", "list", "--rooms"], None).contains(&format!(
-            "Invite-only, on the public list as {den_address}: room {den}"
-        ))
-    );
-    assert!(
-        ok(&config, &["channel", "link", "list", "den"], None).contains("No open invite links.")
-    );
-    assert_eq!(
-        ok(&config, &["channel", "unlist", "Den"], None).trim(),
-        format!(
-            "Took {den_address} off the public list. Requests to join it that waited are dropped. Its Owners can list it again."
-        )
-    );
-    assert!(fails(&config, &["channel", "unlist", &den]).contains("is not on the public list"));
-    assert!(fails(&config, &["channel", "unlist", "Den"]).contains("No channel named Den"));
-    assert!(ok(&config, &["channel", "list"], None).contains("1 invite-only, not listed."));
-    let record = ok(&config, &["audit", "list"], None);
-    let line = format!("operator took off the public list {den}: {den_address}.");
-    assert!(record.contains(&line), "{line}: {record}");
-    // A public channel has none, and there is no making one here.
-    assert!(
-        fails(&config, &["channel", "link", "list", "Hiking"])
-            .contains("is a public channel: anyone can join it")
-    );
-    assert!(fails(&config, &["channel", "link", "create", &den]).contains("unrecognized"));
-    let record = ok(&config, &["audit", "list"], None);
-    for detail in [format!("link {first}"), "all, 2".to_string()] {
-        let line = format!("operator revoked invite links to {den}: {detail}.");
-        assert!(record.contains(&line), "{line}: {record}");
+    for args in [
+        vec!["channel", "list"],
+        vec!["channel", "list", "--rooms"],
+        vec!["audit", "list"],
+    ] {
+        let out = ok(&config, &args, None);
+        for hidden in [&den, "Den", "Choir", "For the choir", "invite-only"] {
+            assert!(!out.contains(hidden), "{out}");
+        }
     }
-    assert!(
-        !record.contains(&ticket.to_text()) && !record.contains(&hash),
-        "{record}"
+    for target in [&den, "Den"] {
+        for args in [
+            vec!["channel", "link", "list", target],
+            vec!["channel", "unlist", target],
+            vec!["channel", "servers", target],
+            vec!["channel", "max-members", target, "3"],
+            vec!["channel", "reset-room", target],
+            vec!["room", "purge", target],
+        ] {
+            assert!(!fails(&config, &args).contains(&den));
+        }
+    }
+    assert_eq!(
+        ok(&config, &["channel", "capacity"], None).trim(),
+        "1 invite-only channel, 0 bytes of stored history."
     );
     // The config that `config init` writes names the two limits, and
     // one that still names the old `members` is refused.
@@ -515,72 +384,13 @@ fn admin_commands() {
     );
     assert!(!text.contains("\nmembers = 0"), "{text}");
 
-    // Blocking an account from one channel: one of this server's by
-    // name, one of another server's by its full address.
-    let block = |account: &str| ok(&config, &["channel", "block", "Hiking", account], None);
-    let done = block("sam");
-    assert!(
-        done.starts_with("Sam is blocked from that channel until you let them back in."),
-        "{done}"
-    );
-    assert!(done.contains("within 30 seconds"), "{done}");
-    assert!(
-        block("Ana@Example.NET").starts_with(
-            "ana@example.net is blocked from that channel until you let them back in."
-        )
-    );
-    for (account, said) in [
-        ("Sam", "Sam is already blocked from that channel."),
-        ("ana@example.net", "ana@example.net is already blocked"),
-        ("Nobody", "No account named Nobody."),
-        // An account may be typed with @ in front. A channel is not one.
-        ("@ana@example.net", "ana@example.net is already blocked"),
-        (
-            "#Hiking",
-            "#Hiking is a channel, not a person. A person's address looks like kim@example.org.",
-        ),
-        (
-            "ana@not a server",
-            "ana@not a server is not an address. Write it as name@server.",
-        ),
-    ] {
-        let refused = fails(&config, &["channel", "block", "Hiking", account]);
-        assert!(refused.contains(said), "{account}: {refused}");
+    for command in ["block", "unblock"] {
+        for account in ["Sam", "sam@example.net"] {
+            assert!(
+                fails(&config, &["channel", command, "Hiking", account]).contains("unrecognized")
+            );
+        }
     }
-    assert!(
-        fails(&config, &["channel", "block", "Climbing", "Sam"])
-            .contains("No channel named Climbing.")
-    );
-    assert_eq!(
-        ok(&config, &["channel", "list", "--rooms"], None).trim(),
-        format!(
-            "{whole}: room {room}, 0 members, blocked: Sam, ana@example.net\nInvite-only: room {den}, 0 members"
-        )
-    );
-    assert!(ok(&config, &["audit", "list"], None).contains(&format!(
-        "operator blocked from a channel ana@example.net: #Hiking@{}.",
-        file.server.domain
-    )));
-    // By the channel's room id too.
-    assert!(
-        ok(
-            &config,
-            &["channel", "unblock", &room, "ana@example.net"],
-            None
-        )
-        .contains("ana@example.net can open that channel again.")
-    );
-    assert!(
-        ok(&config, &["channel", "unblock", "Hiking", "SAM"], None)
-            .contains("Sam can open that channel again.")
-    );
-    assert!(
-        fails(&config, &["channel", "unblock", "Hiking", "Sam"])
-            .contains("Sam is not blocked from that channel.")
-    );
-    assert!(!ok(&config, &["channel", "list", "--rooms"], None).contains("blocked"));
-    ok(&config, &["channel", "delete", "Hiking"], None);
-
     // Sign-ups.
     assert!(ok(&config, &["signups", "list"], None).contains("Sign-ups: closed"));
     assert!(ok(&config, &["signups", "require-approval"], None).contains("an Admin approves"));
@@ -632,22 +442,9 @@ fn admin_commands() {
     ok(&config, &["user", "delete", "Sam"], None);
     assert!(fails(&config, &["user", "delete", "Sam"]).contains("No account named"));
 
-    // Reports: none yet, and none is passed on while federation is off.
-    assert!(ok(&config, &["report", "list"], None).contains("No reports are open."));
-    assert!(
-        ok(&config, &["report", "list", "--all"], None)
-            .contains("The server remembers no reports.")
-    );
-    assert!(fails(&config, &["report", "show", "7"]).contains("There is no report 7."));
-    assert!(fails(&config, &["report", "forward", "7"]).contains("Federation is off"));
-    // So far the record holds that a channel was suspended and let
-    // open again, that it was given its own number of members three
-    // times, that invite links were revoked twice, that a channel was
-    // taken off the public list, that two accounts were blocked from a
-    // channel and let back in, and that Sam was disabled, and nothing
-    // about reports.
+    // A database operator has no case permissions.
+    assert!(fails(&config, &["report", "list"]).contains("unrecognized"));
     let record = ok(&config, &["audit", "list"], None);
-    assert!(record.contains("13 entries."), "{record}");
     assert!(
         record.contains("operator disabled Sam@ptt.example.org."),
         "{record}"
@@ -713,134 +510,12 @@ fn admin_commands() {
         // the database locked, as on Windows.
         db.close().await;
     });
-    let list = ok(&config, &["report", "list"], None);
-    assert!(
-        list.contains("1 open report. What a report holds"),
-        "{list}"
-    );
-    assert!(
-        list.contains(
-            "sam@example.net: 1 open report from 1 reporter since 10 December 2025. Harassment or threats (1)."
-        ),
-        "{list}"
-    );
-    assert!(
-        list.contains(&format!(
-            "Report {id}, 2025-12-10 20:55 UTC: from Kim@{}, Harassment or threats, 2 items, 1 recording, with a note. example.net is another server; the reporter allows passing it on, without their name and without their note.",
-            file.server.domain
-        )),
-        "{list}"
-    );
-    assert!(
-        ok(&config, &["report", "list", "--about", "kim"], None)
-            .contains("No reports about kim are open.")
-    );
-    assert!(
-        ok(
-            &config,
-            &["report", "list", "--about", "SAM@example.net"],
-            None
-        )
-        .contains("1 open report.")
-    );
-
-    // The whole report, by the start of its id, with its recording
-    // saved to play elsewhere. The server plays nothing itself.
-    let audio = dir.path().join("audio");
-    let show = ok(
-        &config,
-        &[
-            "report",
-            "show",
-            "019b0f5e",
-            "--save-audio",
-            audio.to_str().unwrap(),
-        ],
-        None,
-    );
-    for line in [
-        format!("Report {id}, open."),
-        format!("From: Kim@{}", file.server.domain),
-        "About: sam@example.net".to_string(),
-        "What happened: Harassment or threats".to_string(),
-        "2 items:".to_string(),
-        "1. sam@example.net, 2025-12-10 20:53 UTC: the words".to_string(),
-        "2. sam@example.net, 2025-12-10 20:53 UTC: a voice message, 4 seconds, with a recording of 1 kilobyte".to_string(),
-        "Note: every day".to_string(),
-        format!(
-            "Kim@{} has sent 1 report: none led to action, none to none, none found false, none withdrawn, 1 open.",
-            file.server.domain
-        ),
-        "It is not proof of what was said.".to_string(),
-        "Saved item 2 to ".to_string(),
-    ] {
-        assert!(show.contains(&line), "{line} is not in: {show}");
+    for action in ["show", "resolve", "forward", "delete"] {
+        let error = fails(&config, &["report", action, id]);
+        assert!(error.contains("unrecognized"));
+        assert!(!error.contains("reporter's device"));
     }
-    assert_eq!(
-        std::fs::read(audio.join(format!("report-{id}-item-2.ogg"))).unwrap(),
-        recording
-    );
-
-    // What came of it. Its reporter is told only that it was looked at.
-    assert!(
-        fails(&config, &["report", "resolve", id, "maybe"])
-            .contains("maybe is not an outcome. Type acted, no-action or false.")
-    );
-    let resolved = ok(&config, &["report", "resolve", id, "acted"], None);
-    assert!(
-        resolved.contains(&format!("Report {id} is resolved: acted on.")),
-        "{resolved}"
-    );
-    assert!(resolved.contains("and not what they did"), "{resolved}");
-    assert!(
-        fails(&config, &["report", "resolve", id, "false"])
-            .contains(&format!("Report {id} is not open."))
-    );
-    assert!(ok(&config, &["report", "list"], None).contains("No reports are open."));
-    let all = ok(&config, &["report", "list", "--all"], None);
-    assert!(all.contains("1 report, 0 of them open."), "{all}");
-    assert!(all.contains("sam@example.net: no open reports."), "{all}");
-    assert!(all.contains("It is resolved, acted on."), "{all}");
-    assert!(
-        ok(&config, &["report", "show", id], None).contains("Resolved: "),
-        "who resolved it and when"
-    );
-
-    // What was done with it is recorded, reading it too.
-    let record = ok(&config, &["audit", "list"], None);
-    for line in [
-        "17 entries.",
-        &format!("operator read a report about sam@example.net (report {id})."),
-        &format!("operator saved the recordings of a report about sam@example.net (report {id})."),
-        &format!("operator resolved a report about sam@example.net (report {id}): acted."),
-    ] {
-        assert!(record.contains(line), "{line} is not in: {record}");
-    }
-    assert!(
-        ok(
-            &config,
-            &[
-                "audit",
-                "list",
-                "--about",
-                "sam@example.net",
-                "--admin",
-                "operator",
-                "--since",
-                "2020-01-01"
-            ],
-            None
-        )
-        .contains("4 entries.")
-    );
-    assert!(
-        ok(&config, &["audit", "list", "--about", "kim"], None).contains("Nothing is recorded.")
-    );
-    assert!(
-        fails(&config, &["audit", "list", "--since", "yesterday"])
-            .contains("yesterday is not a date. Type it as 2026-12-01.")
-    );
-
+    assert!(!ok(&config, &["audit", "list"], None).contains(id));
     // An account whose reports the server stops taking, and takes again.
     assert!(
         ok(&config, &["user", "no-reports", "kim"], None)
@@ -854,16 +529,6 @@ fn admin_commands() {
     assert!(
         ok(&config, &["audit", "list", "--about", "kim"], None)
             .contains("operator stopped taking reports from Kim@")
-    );
-
-    // Deleted, with what the server remembered of it.
-    assert!(
-        ok(&config, &["report", "delete", id], None).contains(&format!("Report {id} is deleted"))
-    );
-    assert!(fails(&config, &["report", "show", id]).contains(&format!("There is no report {id}.")));
-    assert!(
-        ok(&config, &["report", "list", "--all"], None)
-            .contains("The server remembers no reports.")
     );
 
     // The database sits next to the config file.
@@ -898,7 +563,7 @@ fn accounts_are_warned_suspended_and_kept_out_from_the_command_line() {
             &config,
             &["user", "warn", "Sam", "Stop.", "--report", "0199"]
         )
-        .contains("There is no report 0199.")
+        .contains("unexpected argument")
     );
 
     // A suspension, for a length of time.
@@ -1019,20 +684,18 @@ fn accounts_are_warned_suspended_and_kept_out_from_the_command_line() {
     assert!(list.contains("Lee (local to this server)"), "{list}");
     assert!(!list.contains("Sam ("), "{list}");
 
-    // Each is in the record, the warning with its text and the
-    // suspension with its end and reason; the reason for keeping
-    // someone out is there too, and nowhere else.
+    // The record shows decisions, never free text.
     let record = ok(&config, &["audit", "list", "--about", "sam"], None);
     for line in [
-        "operator warned Sam@example.org: Stop shouting..",
-        "operator suspended Sam@example.org: until ",
-        ": Spam..",
+        "operator warned Sam@example.org.",
+        "operator suspended Sam@example.org.",
         "operator lifted the suspension of Sam@example.org.",
-        "operator closed public channels to Sam@example.org: Spam in Lobby..",
+        "operator closed public channels to Sam@example.org.",
         "operator opened public channels to Sam@example.org.",
     ] {
         assert!(record.contains(line), "{line}: {record}");
     }
+    assert!(!record.contains("Spam") && !record.contains("Stop shouting."));
     let record = ok(
         &config,
         &["audit", "list", "--about", "ana@example.net"],
@@ -1117,8 +780,9 @@ fn channels_on_this_server_only_from_the_command_line() {
         "&Camping\n#Hiking@example.org"
     );
     let rooms = ok(&config, &["channel", "list", "--rooms"], None);
-    assert!(rooms.contains("&Camping: room "), "{rooms}");
-    assert!(rooms.contains("#Hiking@example.org: room "), "{rooms}");
+    assert!(rooms.contains("&Camping,"), "{rooms}");
+    assert!(rooms.contains("#Hiking@example.org,"), "{rooms}");
+    assert!(!rooms.contains("room "));
     // Named with either sign or none: a server has one of a name.
     let only = "Camping is on this server only: it takes nobody from another server. One of its Owners opens it to other servers from an app.";
     for typed in ["Camping", "&camping", "#camping", "#Camping@example.org"] {
@@ -1143,20 +807,11 @@ fn channels_on_this_server_only_from_the_command_line() {
         ok(&config, &["channel", "servers", "&hiking"], None)
             .contains("Hiking takes people from any server")
     );
-    // What the staff did names it as it is written.
-    ok(&config, &["channel", "suspend", "Camping"], None);
-    let record = ok(&config, &["audit", "list"], None);
-    assert!(
-        record.contains("operator suspended the channel &Camping"),
-        "{record}"
-    );
+    assert!(fails(&config, &["channel", "suspend", "Camping"]).contains("unrecognized"));
 }
 
-/// A room id is base64url: about one in 64 starts with a dash, and is
-/// still a room id, not an option. An invite-only channel has no other
-/// name to go by.
 #[test]
-fn a_room_id_that_starts_with_a_dash_is_taken_as_one() {
+fn a_room_id_that_starts_with_a_dash_is_never_an_operator_target() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("hermod.toml");
     ok(
@@ -1186,16 +841,8 @@ fn a_room_id_that_starts_with_a_dash_is_taken_as_one() {
         vec!["channel", "any-server", "-Zabc"],
     ] {
         let out = run(&config, &command, None);
-        let said = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            !said.contains("unexpected argument") && !said.contains("Usage:"),
-            "{command:?}: {said}"
-        );
-    }
-    // Nor is one that begins like `-h` or `-c FILE` read as those.
-    for id in ["-hAbc", "-cAbc"] {
-        let said = fails(&config, &["channel", "suspend", id]);
-        assert!(said.contains(&format!("No channel named {id}.")), "{said}");
+        assert!(!out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("-Zabc"));
     }
 }
 

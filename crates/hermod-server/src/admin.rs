@@ -24,10 +24,14 @@ pub(crate) enum Answer {
     State,
     /// Done: a line for the one who asked.
     Done(String),
-    /// The server's channels.
+    Detail(Box<hermod_proto::CaseDetail>),
+    /// Hosted public channels.
     Channels(Vec<ServerChannel>),
     /// The server took a pairing ticket by its hash.
-    PairTicket { hash: Vec<u8>, expires_at: u64 },
+    PairTicket {
+        hash: Vec<u8>,
+        expires_at: u64,
+    },
 }
 
 /// What someone without the role a request needs is told.
@@ -64,17 +68,9 @@ pub(crate) async fn apply(
     }
     let result = run(state, &actor, request).await;
     match &result {
-        // What was done names accounts, so it is said at debug only:
-        // info lines name nobody.
-        Ok(Answer::Done(done)) => {
-            tracing::info!("an admin request was carried out");
-            tracing::debug!(admin = %actor.username, "{done}");
-        }
+        Ok(Answer::Done(_)) => tracing::info!("an admin request was carried out"),
         Ok(_) => {}
-        Err(problem) => {
-            tracing::info!("an admin request was refused");
-            tracing::debug!(admin = %actor.username, "admin request refused: {problem}");
-        }
+        Err(_) => tracing::info!("an admin request was refused"),
     }
     result
 }
@@ -90,7 +86,7 @@ async fn may_handle(state: &AppState, actor: &Account, id: &str) -> Result<(), S
     let Some(kept) = state.db.report(id).await.map_err(failed)? else {
         return Ok(());
     };
-    crate::reports::may_handle(&state.db, actor, &kept.report.about, &state.config.domain)
+    crate::reports::check_case(&state.db, actor, &kept, &state.config.domain)
         .await
         .map_err(failed)?
 }
@@ -113,64 +109,42 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
     };
     Ok(Answer::Done(match request {
         AdminRequest::State => return Ok(Answer::State),
-        AdminRequest::Channels => {
+        AdminRequest::PublicChannels => {
             let channels = db
                 .server_channels(|room| state.rooms.lock().online(room))
                 .await
                 .map_err(internal)?;
             return Ok(Answer::Channels(channels));
         }
-        AdminRequest::CloseChannel { room } => {
-            if !crate::rooms::close_channel(state, &room)
-                .await
-                .map_err(internal)?
-            {
-                return Err("That channel no longer exists.".into());
-            }
-            "Channel deleted, with its history and rules.".to_string()
-        }
-        AdminRequest::RemoveFromChannel { room, name } => {
-            use crate::actions::KeptOut;
-            let (done, out) = crate::actions::remove_from_channel(db, by(), &room, &name)
+        AdminRequest::CaseDetail { id } => {
+            let Some(kept) = db.report(&id).await.map_err(internal)? else {
+                return Err("That report is unavailable.".into());
+            };
+            let domain = &state.config.domain;
+            crate::reports::check_case(db, actor, &kept, domain)
                 .await
                 .map_err(internal)??;
-            match out {
-                KeptOut::Local(id) => {
-                    let watches = state.rooms.lock().put_out(&room, id);
-                    for watch in watches {
-                        db.unwatch(&room, &watch).await.map_err(internal)?;
-                    }
-                }
-                KeptOut::Remote(address) => {
-                    state.rooms.lock().put_out_address(&room, &address);
-                    // Their server has nobody left in it, perhaps.
-                    crate::rooms::drop_emptied_alone(state, &room)
-                        .await
-                        .map_err(internal)?;
-                }
-            }
-            done
+            let who = format!("{}@{}", actor.username, domain);
+            let revision = db.case_revision(&id, &who).await.map_err(internal)?;
+            db.audit(
+                &who,
+                crate::reports::did::READ,
+                kept.report.about.name(),
+                Some(&id),
+                "",
+            )
+            .await
+            .map_err(internal)?;
+            return Ok(Answer::Detail(Box::new(
+                kept.report.detail(domain, revision),
+            )));
         }
-        AdminRequest::AllowInChannel { room, name } => {
-            crate::actions::allow_in_channel(db, by(), &room, &name)
-                .await
-                .map_err(internal)??
-        }
-        AdminRequest::SuspendChannel { room, reason } => {
-            // Held as for opening, so nobody opens it between the
-            // database and the room.
-            let _writing = state.room_locks.lock(&room).await;
-            let done = crate::actions::suspend_channel(db, by(), &room, &reason)
-                .await
-                .map_err(internal)??;
-            state.rooms.lock().suspended(&room, &state.config.domain);
-            done
-        }
-        AdminRequest::UnsuspendChannel { room } => {
-            crate::actions::unsuspend_channel(db, by(), &room)
-                .await
-                .map_err(internal)??
-        }
+        AdminRequest::PublicChannelAction { .. }
+        | AdminRequest::ReportChannelAction { .. }
+        | AdminRequest::SetChannelMembers { .. } => db
+            .control_channel(state, actor, &request)
+            .await
+            .map_err(internal)??,
         AdminRequest::BlockName { name } => match db.block_name(&name).await.map_err(internal)? {
             Ok(true) => format!("Nobody can create a channel named {} now.", name.trim()),
             Ok(false) => return Err(format!("{} is already blocked.", name.trim())),
@@ -282,11 +256,6 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
                 hash,
                 expires_at: u64::try_from(expires_at).unwrap_or(0),
             });
-        }
-        AdminRequest::SetChannelMembers { room, most } => {
-            crate::actions::set_channel_members(db, by(), &room, most)
-                .await
-                .map_err(internal)??
         }
         AdminRequest::SetPrivateChannels { name, most } => {
             crate::actions::set_private_channels(db, by(), &name, most)
@@ -514,11 +483,25 @@ pub(crate) async fn admin_state(
         state.db.blocked_names()
     )?;
     let domain = &state.config.domain;
-    let (reports, more_reports) = that_fit(
-        open.into_iter()
-            .map(|kept| kept.report)
-            .filter(|report| !crate::reports::is_about(&report.about, viewer, domain)),
+    let Some(actor) = state.db.find_user(viewer).await? else {
+        anyhow::bail!("staff account unavailable")
+    };
+    anyhow::ensure!(
+        actor.role == Some(role)
+            && !actor.disabled
+            && actor.suspension(crate::history::now()).is_none(),
+        "staff account unavailable"
     );
+    let mut summaries = Vec::new();
+    for kept in open {
+        if crate::reports::check_case(&state.db, &actor, &kept, domain)
+            .await?
+            .is_ok()
+        {
+            summaries.push(kept.report.summary());
+        }
+    }
+    let (reports, more_reports) = that_fit(summaries.into_iter());
     let (pending, accounts, bots) = if role >= ServerRole::Admin {
         tokio::try_join!(
             state.db.pending_signups(),
@@ -546,7 +529,9 @@ const REPORTS_BUDGET: usize = 256 * 1024;
 /// The open reports that fit in one message, oldest first, and how
 /// many are left out. One too large to fit is left out, and the ones
 /// after it still go.
-fn that_fit(open: impl Iterator<Item = hermod_proto::Report>) -> (Vec<hermod_proto::Report>, u32) {
+fn that_fit(
+    open: impl Iterator<Item = hermod_proto::CaseSummary>,
+) -> (Vec<hermod_proto::CaseSummary>, u32) {
     let mut left = REPORTS_BUDGET;
     let mut fit = Vec::new();
     let mut more = 0u32;
@@ -565,56 +550,19 @@ fn that_fit(open: impl Iterator<Item = hermod_proto::Report>) -> (Vec<hermod_pro
 /// Sends every member of staff who is online the state for their role.
 pub(crate) async fn broadcast_state(state: &AppState) {
     let conns = state.hub.lock().staff_conns(ServerRole::Moderator);
-    if conns.is_empty() {
-        return;
-    }
-    let mut made: Vec<(bool, ServerMessage)> = Vec::new();
-    for full in [false, true] {
-        if !conns.iter().any(|(_, r)| (*r >= ServerRole::Admin) == full) {
+    for (conn, role) in conns {
+        let Some(name) = state.hub.lock().name_of(conn) else {
             continue;
-        }
-        let role = if full {
-            ServerRole::Admin
-        } else {
-            ServerRole::Moderator
         };
-        match admin_state(state, role, "").await {
-            Ok(msg) => made.push((full, msg)),
-            Err(e) => {
-                tracing::error!("admin state: {e:#}");
-                return;
+        if let Ok(message) = admin_state(state, role, &name).await {
+            let mut hub = state.hub.lock();
+            if hub.name_of(conn).as_ref() == Some(&name)
+                && hub.staff_conns(role).contains(&(conn, role))
+            {
+                hub.send(conn, &message);
             }
         }
     }
-    let mut hub = state.hub.lock();
-    for (conn, role) in conns {
-        let Some((_, msg)) = made.iter().find(|(f, _)| *f == (role >= ServerRole::Admin)) else {
-            continue;
-        };
-        // Whoever a report is about is not sent it.
-        let own = hub
-            .name_of(conn)
-            .and_then(|name| without_own(msg, &name, &state.config.domain));
-        hub.send(conn, own.as_ref().unwrap_or(msg));
-    }
-}
-
-/// `state` without the reports about the account named `name`, if it
-/// holds any.
-fn without_own(state: &ServerMessage, name: &str, domain: &str) -> Option<ServerMessage> {
-    let about_them =
-        |report: &hermod_proto::Report| crate::reports::is_about(&report.about, name, domain);
-    let ServerMessage::AdminState { reports, .. } = state else {
-        return None;
-    };
-    if !reports.iter().any(about_them) {
-        return None;
-    }
-    let mut own = state.clone();
-    if let ServerMessage::AdminState { reports, .. } = &mut own {
-        reports.retain(|report| !about_them(report));
-    }
-    Some(own)
 }
 
 /// Tells online staff with at least role `least` something.
@@ -626,21 +574,30 @@ pub(crate) fn tell_staff(state: &AppState, least: ServerRole, message: String) {
     }
 }
 
-/// Tells online staff that a report about `about` waits: all but the
-/// account it is about, who is not shown the report either.
-pub(crate) fn tell_staff_of_report(
-    state: &AppState,
-    about: &hermod_proto::ReportAbout,
-    message: String,
-) {
-    let mut hub = state.hub.lock();
+/// Even a notice that a case exists goes only to eligible reviewers.
+pub(crate) async fn tell_staff_of_report(state: &AppState, id: &str, message: String) {
+    let Ok(Some(kept)) = state.db.report(id).await else {
+        return;
+    };
+    let conns = state.hub.lock().staff_conns(ServerRole::Moderator);
     let notice = ServerMessage::Notice { message };
-    for (conn, _) in hub.staff_conns(ServerRole::Moderator) {
-        let own = hub
-            .name_of(conn)
-            .is_some_and(|name| crate::reports::is_about(about, &name, &state.config.domain));
-        if !own {
-            hub.send(conn, &notice);
+    for (conn, role) in conns {
+        let Some(name) = state.hub.lock().name_of(conn) else {
+            continue;
+        };
+        let Ok(Some(actor)) = state.db.find_user(&name).await else {
+            continue;
+        };
+        if matches!(
+            crate::reports::check_case(&state.db, &actor, &kept, &state.config.domain).await,
+            Ok(Ok(()))
+        ) {
+            let mut hub = state.hub.lock();
+            if hub.name_of(conn).as_ref() == Some(&name)
+                && hub.staff_conns(role).contains(&(conn, role))
+            {
+                hub.send(conn, &notice);
+            }
         }
     }
 }

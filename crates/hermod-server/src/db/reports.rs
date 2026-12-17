@@ -146,6 +146,51 @@ pub struct AuditEntry {
 
 const REPORT_COLUMNS: &str = "id, reporter, from_address, about_kind, about, category, note, items, room, channel, hub, at, state, outcome, resolved_at, resolved_by, forward, forward_with_name, forward_note, forwarded_by, passed_to, contents";
 
+// Older actions can have a private routing id in either field. Keep the
+// original rows under their existing retention and project safe values on read.
+fn audit_subject(subject: &str) -> &str {
+    if hermod_proto::valid_room(subject) {
+        "Invite-only channel"
+    } else {
+        subject
+    }
+}
+
+fn audit_detail<'a>(action: &str, detail: &'a str) -> &'a str {
+    use crate::federation::pair_did;
+    let numbered = |prefix: &str| {
+        detail
+            .strip_prefix(prefix)
+            .is_some_and(|n| n.parse::<u64>().is_ok())
+    };
+    match action {
+        crate::reports::did::DOWNLOADED if numbered("item ") => detail,
+        pair_did::TICKET_MADE | pair_did::TICKET_REVOKED if numbered("number ") => detail,
+        pair_did::PAIRED
+            if numbered("with pairing ticket number ")
+                || detail == "with a pairing ticket that server made" =>
+        {
+            detail
+        }
+        crate::reports::did::RESOLVED if hermod_proto::ReportOutcome::named(detail).is_some() => {
+            detail
+        }
+        crate::reports::did::PASSED_ON
+            if hermod_proto::validate_domain(detail).is_ok()
+                && !hermod_proto::valid_room(detail) =>
+        {
+            detail
+        }
+        crate::actions::did::PRIVATE_CHANNELS | crate::actions::did::CHANNEL_MEMBERS
+            if matches!(detail, "no limit" | "the server's number")
+                || detail.parse::<u32>().is_ok() =>
+        {
+            detail
+        }
+        _ => "",
+    }
+}
+
 fn about_parts(about: &ReportAbout) -> (&'static str, &str) {
     match about {
         ReportAbout::Person { address } => ("person", address),
@@ -242,6 +287,15 @@ impl Db {
         let (kind, about) = about_parts(report.about);
         let items: Vec<ReportedItem> = report.items.iter().map(without_audio).collect();
         let mut tx = self.begin_write().await?;
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM channel_controls WHERE suspension_case=?)",
+        )
+        .bind(report.id)
+        .fetch_one(&mut *tx)
+        .await?
+        {
+            return Ok(false);
+        }
         let added = sqlx::query(
             "INSERT OR IGNORE INTO reports
                  (id, reporter, from_address, about_kind, about, category, note, items, room,
@@ -273,6 +327,7 @@ impl Db {
         if !added {
             return Ok(false);
         }
+        super::channel_control::bind_case(&mut tx, report).await?;
         for (n, item) in report.items.iter().enumerate() {
             if let ReportedKind::Voice {
                 audio: Some(audio), ..
@@ -970,9 +1025,9 @@ impl Db {
         .bind(crate::history::now())
         .bind(admin)
         .bind(action)
-        .bind(about)
+        .bind(audit_subject(about))
         .bind(report)
-        .bind(detail)
+        .bind(audit_detail(action, detail))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -994,9 +1049,9 @@ impl Db {
                 at: r.get("at"),
                 admin: r.get("admin"),
                 action: r.get("action"),
-                about: r.get("about"),
+                about: audit_subject(r.get("about")).into(),
                 report: r.get("report"),
-                detail: r.get("detail"),
+                detail: audit_detail(r.get("action"), r.get("detail")).into(),
             })
             .collect())
     }
@@ -1007,6 +1062,20 @@ mod tests {
     use super::*;
 
     const ID: &str = "019b0f5e-7c3a-7abc-8def-0123456789ab";
+
+    #[test]
+    fn legacy_channel_audit_fields_are_not_routing_handles() {
+        let room = "x".repeat(43);
+        assert_eq!(audit_subject(&room), "Invite-only channel");
+        assert_eq!(
+            audit_detail("suspended the channel", &format!("about {room}")),
+            ""
+        );
+        assert_eq!(
+            audit_detail(crate::reports::did::DOWNLOADED, &format!("item {room}")),
+            ""
+        );
+    }
 
     fn id(n: i64) -> String {
         format!("019b0f5e-7c3a-7abc-8def-{n:012x}")

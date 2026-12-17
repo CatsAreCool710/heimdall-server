@@ -1795,6 +1795,7 @@ async fn handle_inner(
                 let name = account.map(|a| a.username).unwrap_or_default();
                 send(admin::admin_state(state, role, &name).await?)
             }
+            Ok(admin::Answer::Detail(detail)) => send(ServerMessage::CaseDetail { detail }),
             Ok(admin::Answer::Channels(channels)) => {
                 send(ServerMessage::ServerChannels { channels })
             }

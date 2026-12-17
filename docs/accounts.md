@@ -278,13 +278,10 @@ Owner.
 ### Reports
 
 Anyone with an account can report a person or a channel to the server's
-staff from the apps. The apps call all of the staff Admins: they are its
-Owners, Admins and Moderators, and each of them can read a report. A
-report holds:
+staff from the apps. A report can include the following information.
 
 - Whom or what it is about: a person's full address, a public channel
-  as `#Name@domain`, or an invite-only channel, which the server knows
-  only by its room id.
+  as `#Name@domain`, or the generic label “Invite-only channel”.
 - What happened, one of: Spam, Harassment or threats, Hate, Sexual
   content, Pretending to be someone else, Illegal, Something else.
 - A note in the reporter's own words, at most 1,000 characters. It can
@@ -346,88 +343,32 @@ one report to read, not several.
 
 #### Reading reports
 
-The staff read the open reports in the apps, without the recordings:
-the apps show how large each recording is. An operator reads them from
-the command line, and saves the recordings there. The commands work
-whether or not the server is running.
+Sign in with a staff account. Open **Reports** on the web or in an
+app. Open a case to see what was submitted. A recording is available
+from its web page after another access check. The server records the
+read and each download. Operators have no direct case commands.
 
-When the web pages are on, the `/admin/reports` web page shows the
-same list and the same reports, and has forms for the same actions. It
-is for Owners, Admins and Moderators, who can also download each
-recording there. See [the pages](web-pages-and-oauth.md#the-pages).
-
-- `hermod-server report list` shows the open reports. For each person
-  or channel there is one line that sums up the reports about them,
-  then one line for each report:
-
-  ```
-  2 open reports. What a report holds is what its reporter copied out. It is not proof of what was said.
-  sam@example.org: 2 open reports from 2 reporters since 10 December 2026. Harassment or threats (1), Spam (1).
-  Report 019b0f5e-7c3a-7abc-8def-0123456789ab, 2026-12-10 20:55 UTC: from kim@example.org, Harassment or threats, in Lobby, 3 items, 1 recording, with a note.
-  Report 019b0f61-22d0-7f01-9c2e-5a1b3c4d5e6f, 2026-12-11 09:12 UTC: from ana@example.org, Spam, 1 item.
-  ```
-
-  With none it says "No reports are open."
-- `report list --all` also shows the reports that were resolved or
-  withdrawn, for as long as the server remembers them. Such a line ends
-  with "It is resolved, acted on.", "It is resolved, no action.", "It
-  is resolved, found false." or "It is withdrawn by its reporter.", and
-  with "What it held is deleted." once that is so.
-- `report list --about NAME` shows only the reports about one person or
-  channel. `NAME` is a name on your server or a full address.
-- `hermod-server report show ID` prints one report in full: where it
-  stands, who made it, whom or what it is about, what happened, where,
-  when, every item, and the note. Then it says what came of the
-  reporter's earlier reports, for example "kim@example.org has sent 6
-  reports: 3 led to action, 2 to none, none found false, none
-  withdrawn, 1 open.", when the reporter's account was made, when the
-  reported account was made if it is on your server, and what the staff
-  did before about the same person or channel. `ID` is the report's id
-  or the start of it, when no other report's id starts the same.
-- `report show ID --save-audio DIR` also writes each recording into the
-  folder `DIR` as `report-ID-item-N.ogg`, and says "Saved item N to
-  PATH." for each. Play the files with any audio player. The server
-  plays nothing itself.
-
-A deleted account's report says "a deleted account" in place of the
-reporter.
+For an invite-only channel the host checks the reporter's admission
+when the case is filed. Only an authorized case can offer a channel
+action. The case never reveals an internal routing id, a link to join,
+or other cases about that private room.
 
 #### Reports about the staff
 
-A report names its reporter, so a member of the staff is never shown a
-report about their own account. It is not in the list in their apps or
-on their `/admin/reports` page, and the report's own page and its
-recordings are answered "No such report" for them. They are not sent
-"A new report is waiting." when it is made, and their own account page
-leaves out what the staff did with it. The command line shows every
-report.
-
-- Nobody resolves, deletes or passes on a report about their own
-  account. The apps say "That report is about your own account. Someone
-  else on the staff handles it."
-- A report about one of the staff is for the staff above them: an Admin
-  or Owner handles a report about a Moderator, and an Owner handles one
-  about an Admin. Staff at the same level or below see the report and
-  are refused with "Sam is one of the server's staff at your level or
-  above. Ask an Owner."
-- A report about an Owner is for the other Owners. On a server with one
-  Owner, the operator handles it from the command line.
-- Warning, suspending or restricting the reported account from a report
-  follows the same order, as it does without a report.
+Staff cannot review their own complaint or a case about their account
+or channel. An Admin or Owner can review a case about a Moderator.
+A case about an Admin needs an Owner. A case about an Owner needs
+another Owner. If nobody qualifies the case stays unavailable until
+an eligible reviewer exists or the retention period ends.
 
 #### Resolving, withdrawing and deleting
 
-- `hermod-server report resolve ID OUTCOME` says what came of a
-  report. `OUTCOME` is `acted`, `no-action` or `false`. It says "Report
-  ID is resolved: acted on.", "no action." or "found false." A report
-  that is not open is refused with "Report ID is not open." Moderators
-  do the same in the apps.
+- Resolve an open report as acted on, no action needed or false.
 - The reporter is told once that the Admins looked at the report,
   and never what they did. The apps say "example.org's Admins have
   looked at your report about Sam." The reporter is told within a
   minute if they are logged in, and otherwise when they next log in.
-- `false` counts against the reporter in what `report show` says of
-  their earlier reports. To stop taking reports from an account, run
+- A false report counts against its reporter. To stop taking reports from an account, run
   `hermod-server user no-reports NAME`. Their reports are then
   refused with "Your server does not take reports from your account."
   `hermod-server user reports-ok NAME` takes them again.
@@ -455,9 +396,7 @@ report.
   withdrawn here when that server says its reporter took it back. Your
   staff then see "It is withdrawn by its reporter." A server can
   withdraw only the reports that it passed on itself.
-- `hermod-server report delete ID` deletes a report and everything
-  the server remembers of it, at once. Moderators do the same in the
-  apps.
+- Authorized reviewers can delete a report. This does not delete a channel.
 
 #### How long reports are kept
 
@@ -476,37 +415,12 @@ The [`[reports]`](configuration.md#reports) section sets these.
 
 #### The record of what the staff did
 
-The server records what the staff do with reports: reading one from
-the command line or on the `/admin/reports` web page, saving its
-recordings, downloading one recording from the web page, resolving,
-deleting and passing one on, and `user no-reports` and `user
-reports-ok`. It also
-records what the staff do to accounts: warning, suspending and ending
-a suspension, keeping an account out of public channels and letting it
-back in, and disabling and enabling. Each entry says when, who, what,
-about whom, and for which report. A warning's entry ends with its
-text, and a suspension's with its end and its reason. Who is a
-staff member's address, or `operator` for the command line. Reading
-reports in the apps is not recorded.
-
-- `hermod-server audit list` shows the entries, oldest first:
-
-  ```
-  2 entries.
-  1. 2026-12-11 14:03 UTC: operator read a report about sam@example.org (report 019b0f5e-7c3a-7abc-8def-0123456789ab).
-  2. 2026-12-11 14:05 UTC: operator resolved a report about sam@example.org (report 019b0f5e-7c3a-7abc-8def-0123456789ab): acted.
-  ```
-
-  With none it says "Nothing is recorded."
-- `audit list --about NAME` shows only what concerns one person or
-  channel, `--admin NAME` only what one staff member did, with
-  `operator` for the command line, and `--since DATE` only from a day
-  on, written as `2026-12-01`.
-
-No command changes or deletes an entry. Entries are deleted after 730
-days (`audit_days`). Whoever can write to the database file can change
-it, so the record is for staff who mean well to keep each other
-straight.
+Staff actions record the actor, time and outcome. The operator command
+`hermod-server audit list` shows public actions only. Use `--about NAME`,
+`--admin NAME` and `--since YYYY-MM-DD` to filter them. It discloses
+no report contents, private targets or free text from a warning.
+An authorized reviewer sees the record for a private case only within
+that case.
 
 #### Reports and other servers
 
@@ -523,7 +437,7 @@ the app:
 - Whether the reporter's note goes with it. It does not, to start
   with.
 
-`report list` ends such a report with one of these:
+The case shows the forwarding choices.
 
 - "example.net is another server; the reporter allows passing it on,
   without their name and without their note." The words "with" and
@@ -532,13 +446,10 @@ the app:
   it on."
 - "Passed on to example.net."
 
-A Moderator passes a report on from the apps, or you run
-`hermod-server report forward ID` while the server is running. It
-goes to the server the reported person or channel is on. If that is
-your server, it goes to the server that hosts the conversation. The
-command says "Passed report ID on to example.net, without the
-reporter's name and without their note.", with "with" where the
-reporter chose so. It refuses when the reporter did not allow it, when
+An authorized staff member can forward a report from the apps. It
+goes to the server of the reported person or channel or, if that is
+your server, the host of the conversation. Forwarding is refused
+when the reporter withheld permission, when
 the report is not open, when it was passed on before, and when it is
 about nobody and no conversation on another server.
 
@@ -562,14 +473,14 @@ A report never carries a signed message, so it proves nothing on the
 other server either.
 
 A report that another server passed on to yours is in the same list,
-under an id of your server's own. `report list` says "someone on
+under an id of your server's own. The case says "someone on
 example.net, who is not named" in place of the reporter when the
 address was left out, and ends the line with "Passed on by
 example.net." When that server passed on more than one open report
 about the same person or channel, the line that sums them up says
 "example.net passed on 2 of them; those it passed on in one day count
 as one reporter.", so that one server cannot make a person look
-reported by many. `report show` says what came of that server's
+reported by many. The case shows what came of that server's
 earlier reports in place of the reporter's. Your server takes a report
 from another server only about one of your accounts, one of your
 channels or a conversation your server hosts, holds it to the same
@@ -617,11 +528,8 @@ for the three are `warn`, `suspend` and `restrict`.
 - An Owner is acted on only from the command line: "Kim is a server
   Owner. Owners are acted on only from the server's command line." The
   command line acts on any account.
-- Each action can name the report it answers, with `--report ID` on the
-  command line. The id is written in
-  [the record of what the staff did](#the-record-of-what-the-staff-did).
-  The report itself is not changed: resolve it as well. An id with no
-  report is refused: "There is no report ID."
+- A signed-in reviewer may act on an account from an eligible report.
+  The action is recorded. Resolve the report separately.
 - Each action is recorded: who did it, to whom, and when.
 - Done from the apps, an action holds at once. Done from the command
   line, it holds within 30 seconds on a running server.
@@ -902,13 +810,13 @@ Every `hermod-server user` command:
   see [closed accounts](#closed-accounts).
 - `user enable NAME`: lets a disabled account log in again. Its devices
   join their conversations again when they are used.
-- `user warn NAME TEXT [--report ID]`: sends the account a warning from
+- `user warn NAME TEXT`: sends the account a warning from
   the server's Admins; see [warnings](#warnings).
-- `user suspend NAME --for TIME [--reason TEXT] [--report ID]`: keeps
+- `user suspend NAME --for TIME [--reason TEXT]`: keeps
   the account from logging in for a time; see
   [suspensions](#suspensions).
 - `user unsuspend NAME`: ends a suspension early.
-- `user restrict NAME [--reason TEXT] [--report ID]`: keeps the account
+- `user restrict NAME [--reason TEXT]`: keeps the account
   out of public channels. `NAME` can be the full address of an account
   on another server; see
   [keeping an account out of public channels](#keeping-an-account-out-of-public-channels).

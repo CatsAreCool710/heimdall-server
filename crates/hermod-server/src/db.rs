@@ -23,6 +23,7 @@ pub use hermod_opaque::{MAX_PASSWORD_CHARS, MIN_PASSWORD_CHARS};
 mod accounts;
 mod across;
 mod actions;
+mod channel_control;
 mod dues;
 mod federation;
 mod guests;
@@ -48,6 +49,7 @@ pub use security::{
     BACKUP_CODES, Grant, GrantKind, GrantState, LoginRecord, StoredPasskey, TotpSecret,
     normalize_user_code,
 };
+pub use staff::{LinkChange, PublicLinks};
 pub use tickets::{PAIR_SCOPE, TicketPass, contact_scope, ends_at, ticket_terms};
 
 /// The schema, as sqlx migrations in `migrations/`, built into the program.
@@ -2624,10 +2626,8 @@ impl Db {
             // than failing every request for it.
             let state = state.and_then(|s| match serde_json::from_str(&s) {
                 Ok(state) => Some(state),
-                Err(e) => {
-                    // The room id, not a name: invite-only channels have
-                    // none, and a room id is in the log either way.
-                    tracing::warn!(room, "unreadable channel state, taken as none: {e}");
+                Err(_) => {
+                    tracing::warn!("unreadable channel state, taken as none");
                     None
                 }
             });
@@ -3533,6 +3533,7 @@ mod tests {
             (2, "d931d73b7b40de1b"),
             (3, "4b3bc446dc538776"),
             (4, "334dfb8b5ea1c379"),
+            (5, "4183b5f3282ac150"),
         ];
         let found = MIGRATOR
             .iter()

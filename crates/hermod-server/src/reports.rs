@@ -87,6 +87,47 @@ pub async fn may_handle(
     Ok(crate::actions::below(actor, &account))
 }
 
+/// Only a current, unconflicted staff member may see a case, including
+/// its queue entry, a recording, or an action based on it.
+pub async fn check_case(
+    db: &crate::Db,
+    actor: &crate::db::Account,
+    kept: &crate::db::KeptReport,
+    domain: &str,
+) -> anyhow::Result<Result<(), String>> {
+    let r = &kept.report;
+    let address = format!("{}@{}", actor.username, domain);
+    if actor.role.is_none()
+        || actor.disabled
+        || actor.suspension(history::now()).is_some()
+        || kept.reporter == Some(actor.id)
+        || hermod_proto::same_address(&address, &r.from)
+    {
+        return Ok(Err("That report is unavailable.".into()));
+    }
+    let channel = match &r.about {
+        ReportAbout::PrivateChannel { room } if r.hub.is_none() => db.channel_by_room(room).await?,
+        ReportAbout::Channel { address }
+            if hermod_proto::split_channel(address)
+                .is_some_and(|(_, d)| d.eq_ignore_ascii_case(domain)) =>
+        {
+            match &r.room {
+                Some(room) => db.channel_by_room(room).await?,
+                None => None,
+            }
+        }
+        _ => None,
+    };
+    if channel
+        .and_then(|(_, c)| c)
+        .and_then(|c| c.admins(None))
+        .is_some_and(|a| a.roster.level_of(&address).is_some())
+    {
+        return Ok(Err("That report is unavailable.".into()));
+    }
+    may_handle(db, actor, &r.about, domain).await
+}
+
 /// Whether `address` is a full address, `name@domain`.
 pub(crate) fn full_address(address: &str) -> bool {
     let (name, domain) = split_address(address);
@@ -288,7 +329,7 @@ pub(crate) async fn make(
     }
     // Nobody named, and nothing it says.
     tracing::info!("a report was made");
-    admin::tell_staff_of_report(state, &report.about, "A new report is waiting.".into());
+    admin::tell_staff_of_report(state, &report.id, "A new report is waiting.".into()).await;
     admin::broadcast_state(state).await;
     Ok(Ok((report.id, None)))
 }

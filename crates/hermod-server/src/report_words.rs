@@ -1,6 +1,4 @@
-//! A report in words, for the staff who read it: the lines of
-//! `hermod-server report list` and `report show`, and of the
-//! `/admin/reports` web page.
+//! Reports on the staff pages and the operator’s redacted audit record.
 //!
 //! A report is a claim. It holds what its reporter copied out of a
 //! conversation, as plain text and plain audio: never a signed message,
@@ -57,7 +55,7 @@ pub fn is_about(about: &str, wanted: &str, domain: &str) -> bool {
 pub fn about_words(about: &ReportAbout) -> String {
     match about {
         ReportAbout::Person { address } | ReportAbout::Channel { address } => address.clone(),
-        ReportAbout::PrivateChannel { room } => format!("the invite-only channel {room}"),
+        ReportAbout::PrivateChannel { .. } => "an invite-only channel".into(),
     }
 }
 
@@ -112,162 +110,21 @@ pub fn passing_words(r: &Report, domain: &str) -> Option<String> {
     ))
 }
 
-/// How many recordings a report's items hold.
-pub fn recordings(items: &[ReportedItem]) -> usize {
-    items
-        .iter()
-        .filter(|i| {
-            matches!(
-                &i.kind,
-                ReportedKind::Voice { audio, kept_audio, .. } if audio.is_some() || *kept_audio > 0
-            )
-        })
-        .count()
-}
-
-/// One report's line in `report list`.
-pub fn line(kept: &KeptReport, domain: &str) -> String {
-    let r = &kept.report;
-    let mut line = format!(
-        "Report {}, {}: from {}, {}",
+/// Use the wire projection on the web too. Only opening the case
+/// reveals the permitted evidence and reporter details.
+pub fn case_line(r: &hermod_proto::CaseSummary) -> String {
+    let consent = if r.forward {
+        "Passing on allowed."
+    } else {
+        "No permission to pass it on."
+    };
+    format!(
+        "Report {}, {}, {}, {}. {consent}",
         r.id,
         when(r.at),
-        reporter_words(r),
-        r.category.label()
-    );
-    if let Some(place) = place_words(r) {
-        line.push_str(&format!(", in {place}"));
-    }
-    if kept.contents {
-        line.push_str(&format!(", {}", count(r.items.len(), "item", "items")));
-        match recordings(&r.items) {
-            0 => {}
-            n => line.push_str(&format!(", {}", count(n, "recording", "recordings"))),
-        }
-        if !r.note.is_empty() {
-            line.push_str(", with a note");
-        }
-    }
-    line.push('.');
-    if r.state != ReportState::Open {
-        line.push_str(&format!(" It is {}.", state_words(r)));
-        if !kept.contents && r.state == ReportState::Resolved {
-            line.push_str(" What it held is deleted.");
-        }
-    }
-    if let Some(passing) = passing_words(r, domain) {
-        line.push(' ');
-        line.push_str(&passing);
-    }
-    line
-}
-
-/// How many different reporters made these reports. Reports one server
-/// passed on about one person on one day count as one, whoever made
-/// them.
-pub fn reporters(reports: &[&KeptReport]) -> usize {
-    let mut seen = std::collections::HashSet::new();
-    for kept in reports {
-        let r = &kept.report;
-        seen.insert(match &r.forwarded_by {
-            Some(by) => format!("{by} {}", r.at.div_euclid(86_400)),
-            None if r.from.is_empty() => format!("deleted {}", r.id),
-            None => hermod_proto::account_key(&r.from),
-        });
-    }
-    seen.len()
-}
-
-/// The reports about one person or channel, with a line that sums up
-/// the open ones.
-pub struct Group<'a> {
-    pub about: &'a ReportAbout,
-    pub summary: String,
-    pub reports: Vec<&'a KeptReport>,
-}
-
-/// The lines of `report list`: for each person or channel, a line that
-/// sums up the reports about them, then one line for each report.
-pub fn lines(reports: &[KeptReport], domain: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for group in groups(reports) {
-        out.push(group.summary);
-        out.extend(group.reports.iter().map(|kept| line(kept, domain)));
-    }
-    out
-}
-
-/// The reports grouped by whom or what they are about, in the order
-/// given.
-pub fn groups(reports: &[KeptReport]) -> Vec<Group<'_>> {
-    let mut subjects: Vec<&ReportAbout> = Vec::new();
-    for kept in reports {
-        if !subjects.contains(&&kept.report.about) {
-            subjects.push(&kept.report.about);
-        }
-    }
-    let mut out = Vec::new();
-    for about in subjects {
-        let all: Vec<&KeptReport> = reports
-            .iter()
-            .filter(|k| &k.report.about == about)
-            .collect();
-        let open: Vec<&KeptReport> = all
-            .iter()
-            .copied()
-            .filter(|k| k.report.state == ReportState::Open)
-            .collect();
-        let mut summary = format!("{}: ", about_words(about));
-        if open.is_empty() {
-            summary.push_str("no open reports.");
-        } else {
-            let mut categories: Vec<(hermod_proto::ReportCategory, usize)> = Vec::new();
-            for kept in &open {
-                match categories
-                    .iter_mut()
-                    .find(|(c, _)| *c == kept.report.category)
-                {
-                    Some((_, n)) => *n += 1,
-                    None => categories.push((kept.report.category, 1)),
-                }
-            }
-            let first = open.iter().map(|k| k.report.at).min().unwrap_or_default();
-            summary.push_str(&format!(
-                "{} from {} since {}. {}.",
-                count(open.len(), "open report", "open reports"),
-                count(reporters(&open), "reporter", "reporters"),
-                day(first),
-                categories
-                    .iter()
-                    .map(|(c, n)| format!("{} ({n})", c.label()))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-            let mut servers: Vec<&str> = open
-                .iter()
-                .filter_map(|k| k.report.forwarded_by.as_deref())
-                .collect();
-            servers.sort_unstable();
-            servers.dedup();
-            for server in servers {
-                let n = open
-                    .iter()
-                    .filter(|k| k.report.forwarded_by.as_deref() == Some(server))
-                    .count();
-                if n > 1 {
-                    summary.push_str(&format!(
-                        " {server} passed on {n} of them; those it passed on in one day count as one reporter."
-                    ));
-                }
-            }
-        }
-        out.push(Group {
-            about,
-            summary,
-            reports: all,
-        });
-    }
-    out
+        r.category.label(),
+        r.state.name()
+    )
 }
 
 /// What came of someone's earlier reports, in a sentence.
@@ -397,7 +254,14 @@ pub async fn shown(db: &Db, domain: &str, kept: &KeptReport) -> anyhow::Result<V
         .audit_list(0)
         .await?
         .into_iter()
-        .filter(|e| is_about(&e.about, r.about.name(), domain) && e.action != did::READ)
+        .filter(|e| {
+            e.action != did::READ
+                && if matches!(r.about, ReportAbout::PrivateChannel { .. }) {
+                    e.report.as_ref() == Some(&r.id)
+                } else {
+                    is_about(&e.about, r.about.name(), domain)
+                }
+        })
         .collect();
     if !earlier.is_empty() {
         out.push(format!(
@@ -473,9 +337,10 @@ mod tests {
     #[test]
     fn a_report_says_what_it_holds_where_it_may_go_and_where_it_came_from() {
         let mut here = kept("a1", "sam@example.org");
+        let queue = case_line(&here.report.summary());
         assert_eq!(
-            line(&here, "example.org"),
-            "Report a1, 2025-12-10 20:53 UTC: from kim@example.org, Spam, 0 items."
+            queue,
+            "Report a1, 2025-12-10 20:53 UTC, Spam, open. No permission to pass it on."
         );
         here.report.items = vec![
             ReportedItem {
@@ -499,9 +364,10 @@ mod tests {
         ];
         here.report.note = "every day".into();
         here.report.channel = Some("#Lobby@example.org".into());
+        assert_eq!(case_line(&here.report.summary()), queue);
         assert_eq!(
-            line(&here, "example.org"),
-            "Report a1, 2025-12-10 20:53 UTC: from kim@example.org, Spam, in #Lobby@example.org, 2 items, 1 recording, with a note."
+            place_words(&here.report).as_deref(),
+            Some("#Lobby@example.org")
         );
         assert_eq!(
             item_words(1, &here.report.items[0]),
@@ -512,75 +378,54 @@ mod tests {
             "2. sam@example.org, 2025-12-10 20:53 UTC: a voice message, 8 seconds, with a recording of 2 kilobytes"
         );
 
-        // About someone on another server.
         let mut there = kept("a2", "sam@example.net");
-        assert!(line(&there, "example.org").ends_with(
-            "0 items. example.net is another server; the reporter does not allow passing it on."
-        ));
+        let permission = |k: &KeptReport| passing_words(&k.report, "example.org").unwrap();
+        assert!(permission(&there).ends_with("the reporter does not allow passing it on."));
         there.report.forward = true;
-        assert!(
-            line(&there, "example.org")
-                .ends_with("allows passing it on, without their name and without their note.")
-        );
+        assert!(case_line(&there.report.summary()).ends_with("Passing on allowed."));
+        assert!(permission(&there).ends_with("without their name and without their note."));
         there.report.forward_with_name = true;
         there.report.forward_note = true;
-        assert!(
-            line(&there, "example.org")
-                .ends_with("allows passing it on, with their name and with their note.")
-        );
+        assert!(permission(&there).ends_with("with their name and with their note."));
         there.report.passed_to = Some("example.net".into());
-        assert!(line(&there, "example.org").ends_with("Passed on to example.net."));
+        assert_eq!(permission(&there), "Passed on to example.net.");
 
-        // In a conversation another server hosts.
         let mut hosted = kept("a3", "sam@example.org");
         hosted.report.room = Some("room".into());
         hosted.report.hub = Some("example.net".into());
         hosted.report.forward = true;
-        assert!(line(&hosted, "example.org").contains(
-            "Spam, in a conversation on example.net, 0 items. example.net is another server"
-        ));
-
-        // Resolved, and what it held deleted.
-        let mut done = kept("a4", "sam@example.org");
-        done.report.state = ReportState::Resolved;
-        done.report.outcome = Some(ReportOutcome::False);
-        done.contents = false;
         assert_eq!(
-            line(&done, "example.org"),
-            "Report a4, 2025-12-10 20:53 UTC: from kim@example.org, Spam. It is resolved, found false. What it held is deleted."
+            place_words(&hosted.report).as_deref(),
+            Some("a conversation on example.net")
         );
+        assert!(permission(&hosted).starts_with("example.net is another server"));
+
+        here.report.state = ReportState::Resolved;
+        here.report.outcome = Some(ReportOutcome::False);
+        assert_eq!(state_words(&here.report), "resolved, found false");
+        assert!(case_line(&here.report.summary()).contains("Spam, resolved."));
     }
 
     #[test]
-    fn reports_are_listed_by_whom_they_are_about() {
-        let first = kept("a1", "sam@example.org");
-        let mut second = kept("a2", "sam@example.org");
-        second.report.from = "ana@example.org".into();
-        second.report.category = ReportCategory::Harassment;
-        // From another server: who made it is not named unless they
-        // chose, and several about one person in a day count as one.
-        let mut passed = kept("a3", "sam@example.org");
-        passed.report.from = String::new();
-        passed.report.forwarded_by = Some("example.net".into());
-        passed.reporter = None;
-        let mut named = passed.clone();
-        named.report.id = "a4".into();
-        named.report.from = "bo@example.net".into();
-        let other = kept("a5", "Lobby@example.org");
-        let all = lines(&[first, second, passed, named, other], "example.org");
+    fn the_queue_cannot_link_private_cases_or_identify_reporters() {
+        let mut k = kept("a1", "sam@example.org");
+        k.report.about = ReportAbout::PrivateChannel {
+            room: "hidden".into(),
+        };
+        let first = k.report.summary();
+        k.report.about = ReportAbout::PrivateChannel {
+            room: "another".into(),
+        };
+        k.report.forwarded_by = Some("example.net".into());
+        k.report.from.clear();
         assert_eq!(
-            all[0],
-            "sam@example.org: 4 open reports from 3 reporters since 10 December 2025. Spam (3), Harassment or threats (1). example.net passed on 2 of them; those it passed on in one day count as one reporter."
+            reporter_words(&k.report),
+            "someone on example.net, who is not named"
         );
-        assert!(all[1].starts_with("Report a1, "));
-        assert!(all[3].contains(": from someone on example.net, who is not named, Spam"));
-        assert!(all[3].ends_with("Passed on by example.net."));
-        assert!(all[4].contains(": from bo@example.net, Spam"));
-        assert_eq!(
-            all[5],
-            "Lobby@example.org: 1 open report from 1 reporter since 10 December 2025. Spam (1)."
-        );
-        assert_eq!(all.len(), 7);
+        assert_eq!(first, k.report.summary());
+        assert_eq!(about_words(&k.report.about), "an invite-only channel");
+        k.report.from = "bo@example.net".into();
+        assert_eq!(first, k.report.summary());
     }
 
     #[test]

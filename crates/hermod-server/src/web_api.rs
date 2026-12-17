@@ -92,6 +92,7 @@ impl AppState {
         Ok(match admin::apply(self, actor_id, request).await? {
             admin::Answer::Done(said) => Some(said),
             admin::Answer::State
+            | admin::Answer::Detail(_)
             | admin::Answer::Channels(_)
             | admin::Answer::PairTicket { .. } => None,
         })
@@ -111,4 +112,9 @@ impl AppState {
     pub async fn current_motd(&self) -> anyhow::Result<Option<String>> {
         history::current_motd(self).await
     }
+}
+
+/// A distinct operation for each staff form, including forms for the same case.
+pub fn staff_operation() -> String {
+    uuid::Uuid::now_v7().to_string()
 }

@@ -22,7 +22,7 @@ use hermod_proto::{
 use hermod_server::AppState;
 use hermod_server::db::{KeptReport, TokenUse};
 use hermod_server::report_words::{
-    NOT_PROOF, about_words, audit_line, count, groups, line, plain, shown, when,
+    NOT_PROOF, about_words, audit_line, case_line, count, plain, shown, when,
 };
 use hermod_server::reports::did;
 use maud::{Markup, html};
@@ -76,8 +76,7 @@ pub(crate) struct ListQuery {
     all: Option<String>,
 }
 
-/// `GET /admin/reports`: the open reports, grouped by whom or what they
-/// are about.
+/// `GET /admin/reports`: the reports the caller can review.
 pub(crate) async fn list(
     State(state): State<AppState>,
     jar: CookieJar,
@@ -90,23 +89,25 @@ pub(crate) async fn list(
     list_view(&state, &s, query.all.is_some(), Flash::None).await
 }
 
-/// Whether the report is about the logged-in staff member's own
-/// account. Such a report is not shown to them: it names its reporter.
-fn about_viewer(state: &AppState, s: &TokenUse, kept: &KeptReport) -> bool {
-    hermod_server::reports::is_about(
-        &kept.report.about,
-        &s.account.username,
-        &state.config().domain,
+async fn permitted(state: &AppState, s: &TokenUse, kept: &KeptReport) -> bool {
+    matches!(
+        hermod_server::reports::check_case(state.db(), &s.account, kept, &state.config().domain)
+            .await,
+        Ok(Ok(()))
     )
 }
 
 async fn list_view(state: &AppState, s: &TokenUse, all: bool, f: Flash) -> Response {
-    let mut reports = match state.db().reports(all).await {
+    let found = match state.db().reports(all).await {
         Ok(reports) => reports,
         Err(e) => return internal(e),
     };
-    reports.retain(|kept| !about_viewer(state, s, kept));
-    let domain = &state.config().domain;
+    let mut reports = Vec::new();
+    for kept in found {
+        if permitted(state, s, &kept).await {
+            reports.push(kept)
+        }
+    }
     let open = reports
         .iter()
         .filter(|k| k.report.state == ReportState::Open)
@@ -125,16 +126,11 @@ async fn list_view(state: &AppState, s: &TokenUse, all: bool, f: Flash) -> Respo
                     a href="/admin/reports?all=1" { "Also show the reports that are resolved or withdrawn" }
                 }
             }
-            @for group in groups(&reports) {
-                section class="card" {
-                    h2 { (plain(&about_words(group.about))) }
-                    p { (plain(&group.summary)) }
-                    ul class="rows" {
-                        @for kept in &group.reports {
-                            li {
-                                a href={ "/admin/reports/" (kept.report.id) } { (plain(&line(kept, domain))) }
-                            }
-                        }
+            ul class="rows" {
+                @for kept in &reports {
+                    li {
+                        (plain(&about_words(&kept.report.about))) " "
+                        a href={ "/admin/reports/" (kept.report.id) } { (plain(&case_line(&kept.report.summary()))) }
                     }
                 }
             }
@@ -176,7 +172,7 @@ async fn show_view(state: &AppState, s: &TokenUse, id: &str, f: Flash, opened: b
     }
     let db = state.db();
     let kept = match db.report(id).await {
-        Ok(Some(kept)) if !about_viewer(state, s, &kept) => kept,
+        Ok(Some(kept)) if permitted(state, s, &kept).await => kept,
         Ok(_) => return no_report(),
         Err(e) => return internal(e),
     };
@@ -199,6 +195,10 @@ async fn show_view(state: &AppState, s: &TokenUse, id: &str, f: Flash, opened: b
         return internal(e);
     }
     let r = &kept.report;
+    let revision = match db.case_revision(id, &by(state, s)).await {
+        Ok(value) => value,
+        Err(e) => return internal(e),
+    };
     let action = format!("/admin/reports/{}", r.id);
     let recordings: Vec<(usize, usize)> = r
         .items
@@ -239,6 +239,22 @@ async fn show_view(state: &AppState, s: &TokenUse, id: &str, f: Flash, opened: b
                                 }
                             }
                         }
+                    }
+                }
+            }
+            @if let Some(revision)=revision {
+                section class="card" {
+                    h2 { "Reported channel" }
+                    form method="post" action=(action) {
+                        (csrf_field(s))
+                        input type="hidden" name="revision" value=(revision);
+                        input type="hidden" name="operation" value=(hermod_server::web_api::staff_operation());
+                        @if r.state == ReportState::Open {
+                            button type="submit" name="action" value="channel-suspend" { "Suspend the reported channel" }
+                            label { input type="checkbox" name="sure" value="yes"; " Permanently delete the channel and its stored history for everyone" }
+                            button type="submit" class="danger" name="action" value="channel-delete" { "Delete the reported channel" }
+                        }
+                        button type="submit" name="action" value="channel-lift" { "Lift this suspension" }
                     }
                 }
             }
@@ -410,6 +426,10 @@ pub(crate) struct ActForm {
     unit: String,
     #[serde(default)]
     sure: String,
+    #[serde(default)]
+    revision: u64,
+    #[serde(default)]
+    operation: String,
 }
 
 /// The request a form about account `name` asks for, or what is wrong
@@ -479,14 +499,8 @@ fn account_request(
     }))
 }
 
-/// How many invite-only channels an account has made and still has,
-/// and how many it may have: its own number, the server's, or any
-/// number for the staff.
-fn pool_words(has: u32, own: Option<u32>, server: u32, staff: bool) -> String {
-    let has = match has {
-        1 => "It has made 1 invite-only channel that still exists".to_string(),
-        n => format!("It has made {n} invite-only channels that still exist"),
-    };
+/// The configured limit, without any measure of current use.
+fn pool_words(own: Option<u32>, server: u32, staff: bool) -> String {
     let most = match (staff, own, server) {
         (true, _, _) => "The server's staff can have any number.".to_string(),
         (_, Some(0), _) => "An Admin gave it no limit.".to_string(),
@@ -494,7 +508,7 @@ fn pool_words(has: u32, own: Option<u32>, server: u32, staff: bool) -> String {
         (_, None, 0) => "The server sets no limit.".to_string(),
         (_, None, server) => format!("The most it can have is {server}, the server's number."),
     };
-    format!("{has}. {most}")
+    format!("Invite-only channel limit. {most}")
 }
 
 const TRY_AGAIN: &str = "Something went wrong. Reload the page and try again.";
@@ -519,13 +533,39 @@ pub(crate) async fn act(
         return no_report();
     }
     let kept: KeptReport = match state.db().report(&id).await {
-        Ok(Some(kept)) if !about_viewer(&state, &s, &kept) => kept,
+        Ok(Some(kept)) if permitted(&state, &s, &kept).await => kept,
         Ok(_) => return no_report(),
         Err(e) => return internal(e),
     };
     let id = kept.report.id.clone();
     let problem = |text: &str| Flash::Problem(text.to_string());
     let request = match form.action.as_str() {
+        "channel-suspend" | "channel-lift" | "channel-delete" => {
+            use hermod_proto::ChannelAction;
+            let change = match form.action.as_str() {
+                "channel-suspend" => ChannelAction::Suspend {
+                    reason: String::new(),
+                },
+                "channel-lift" => ChannelAction::Lift,
+                _ if form.sure == "yes" => ChannelAction::Delete { confirmed: true },
+                _ => {
+                    return show_view(
+                        &state,
+                        &s,
+                        &id,
+                        problem("Confirm permanent deletion of the channel and its history."),
+                        false,
+                    )
+                    .await;
+                }
+            };
+            AdminRequest::ReportChannelAction {
+                id: id.clone(),
+                revision: form.revision,
+                operation: form.operation,
+                change,
+            }
+        }
         "resolve" => match ReportOutcome::ALL
             .into_iter()
             .find(|o| o.name() == form.outcome)
@@ -585,7 +625,7 @@ pub(crate) async fn recording(
         return no_report();
     }
     let kept = match state.db().report_with_audio(&id).await {
-        Ok(Some(kept)) if !about_viewer(&state, &s, &kept) => kept,
+        Ok(Some(kept)) if permitted(&state, &s, &kept).await => kept,
         Ok(_) => return no_report(),
         Err(e) => return internal(e),
     };
@@ -683,12 +723,8 @@ async fn account_view(state: &AppState, s: &TokenUse, name: &str, f: Flash) -> R
         earlier.retain(|entry| entry.report.is_none());
     }
     let now = hermod_server::history::now();
-    let pool = match tokio::try_join!(
-        db.channels_made(account.id),
-        db.private_channels_most(account.id)
-    ) {
-        Ok(((_, has), own)) => pool_words(
-            has,
+    let pool = match db.private_channels_most(account.id).await {
+        Ok(own) => pool_words(
             own,
             state.settings().channels.private_per_account,
             account.role.is_some(),
@@ -820,6 +856,8 @@ mod tests {
             amount: amount.into(),
             unit: unit.into(),
             sure: String::new(),
+            revision: 0,
+            operation: String::new(),
         }
     }
 
@@ -842,18 +880,16 @@ mod tests {
             assert!(asked(bad).is_err(), "{bad}");
         }
         assert_eq!(
-            pool_words(2, None, 25, false),
-            "It has made 2 invite-only channels that still exist. The most it can have is 25, the server's number."
+            pool_words(None, 25, false),
+            "Invite-only channel limit. The most it can have is 25, the server's number."
         );
         assert_eq!(
-            pool_words(1, Some(40), 25, false),
-            "It has made 1 invite-only channel that still exists. An Admin set the most it can have to 40."
+            pool_words(Some(40), 25, false),
+            "Invite-only channel limit. An Admin set the most it can have to 40."
         );
-        assert!(pool_words(0, Some(0), 25, false).ends_with("An Admin gave it no limit."));
-        assert!(pool_words(0, None, 0, false).ends_with("The server sets no limit."));
-        assert!(
-            pool_words(9, Some(3), 25, true).ends_with("The server's staff can have any number.")
-        );
+        assert!(pool_words(Some(0), 25, false).ends_with("An Admin gave it no limit."));
+        assert!(pool_words(None, 0, false).ends_with("The server sets no limit."));
+        assert!(pool_words(Some(3), 25, true).ends_with("The server's staff can have any number."));
     }
 
     #[test]

@@ -1130,9 +1130,10 @@ struct AdminForm {
     mode: String,
     #[serde(default)]
     text: String,
-    /// The channel a form is about, by its room.
     #[serde(default)]
-    room: String,
+    public: String,
+    #[serde(default)]
+    operation: String,
     #[serde(default)]
     amount: String,
 }
@@ -1151,22 +1152,8 @@ fn members_most(typed: &str) -> Result<Option<u32>, String> {
     }
 }
 
-/// A channel as the form to set its members lists it: its address or,
-/// for an invite-only one, when it was made and by whom, then how many
-/// members it has and can have. `server` is the server's number for a
-/// channel of its kind.
 fn channel_line(c: &hermod_proto::ServerChannel, domain: &str, server: u32) -> String {
-    let what = match &c.name {
-        Some(name) => hermod_proto::channel_address(name, domain),
-        None if c.owners.is_empty() => {
-            format!("Invite-only channel made {}", when(c.created_at))
-        }
-        None => format!(
-            "Invite-only channel made {} by {}",
-            when(c.created_at),
-            c.owners.join(", ")
-        ),
-    };
+    let what = hermod_proto::channel_address(&c.name, domain);
     let members = match c.members {
         1 => "1 member".to_string(),
         n => format!("{n} members"),
@@ -1214,13 +1201,31 @@ async fn admin_action(
         "disable" => AdminRequest::Disable { name },
         "enable" => AdminRequest::Enable { name },
         "announce" => AdminRequest::Announce { text: form.text },
-        "channel_members" => match members_most(&form.amount) {
-            Ok(most) => AdminRequest::SetChannelMembers {
-                room: form.room,
-                most,
-            },
-            Err(problem) => return admin_view(&state, &s, Flash::Problem(problem)).await,
-        },
+        "channel_members" => {
+            let selected = form.public.split_once('.').and_then(|(key, rev)| {
+                Some((
+                    hermod_proto::PublicChannelRef(hermod_proto::from_b64(key)?.try_into().ok()?),
+                    rev.parse().ok()?,
+                ))
+            });
+            let Some((reference, revision)) = selected else {
+                return admin_view(
+                    &state,
+                    &s,
+                    Flash::Problem("Select a public channel.".into()),
+                )
+                .await;
+            };
+            match members_most(&form.amount) {
+                Ok(most) => AdminRequest::SetChannelMembers {
+                    reference,
+                    revision,
+                    operation: form.operation,
+                    most,
+                },
+                Err(problem) => return admin_view(&state, &s, Flash::Problem(problem)).await,
+            }
+        }
         "motd" => AdminRequest::SetMotd {
             motd: Some(form.text).filter(|t| !t.trim().is_empty()),
         },
@@ -1382,18 +1387,19 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
 
             section class="card" {
                 h2 { "Members per channel" }
-                p { "A channel's members are the accounts that opened it in the last " (hermod_proto::ACTIVE_MEMBER_DAYS) " days, from this server or another. An invite-only channel can have " (limit_words(rules.private_members)) " and a public channel " (limit_words(rules.public_members)) ", unless you give a channel its own number here. Those who are members already stay." }
+                p { "A channel's members are the accounts that opened it in the last " (hermod_proto::ACTIVE_MEMBER_DAYS) " days, from this server or another. An invite-only channel can have " (limit_words(rules.private_members)) " and a public channel " (limit_words(rules.public_members)) ", unless you give a public channel its own number here. Those who are members already stay." }
                 @if channels.is_empty() {
                     p { "This server has no channels." }
                 } @else {
                     form method="post" action="/admin" {
                         (csrf_field(s))
                         input type="hidden" name="action" value="channel_members";
+                        input type="hidden" name="operation" value=(hermod_server::web_api::staff_operation());
                         div class="field" {
                             label for="members-room" { "Channel" }
-                            select id="members-room" name="room" required {
+                            select id="members-room" name="public" required {
                                 @for c in &channels {
-                                    option value=(c.room) { (channel_line(c, &state.config().domain, rules.members(c.name.is_none()))) }
+                                    option value={ (hermod_proto::to_b64(&c.reference.0)) "." (c.revision) } { (channel_line(c, &state.config().domain, rules.public_members)) }
                                 }
                             }
                         }
@@ -1457,26 +1463,25 @@ mod tests {
             assert!(members_most(bad).is_err(), "{bad}");
         }
         let mut channel = hermod_proto::ServerChannel {
-            room: "r".into(),
-            name: Some("General".into()),
+            reference: hermod_proto::PublicChannelRef([1; 16]),
+            revision: 2,
+            name: "General".into(),
             created_at: 0,
             owners: vec!["kim@example.org".into()],
             members: 12,
             members_most: None,
             online: 0,
-            removed: Vec::new(),
             suspended: false,
         };
         assert_eq!(
             channel_line(&channel, "example.org", 1000),
             "#General@example.org: 12 members, at most 1000"
         );
-        channel.name = None;
         channel.members = 1;
         channel.members_most = Some(40);
         assert_eq!(
             channel_line(&channel, "example.org", 100),
-            "Invite-only channel made 1970-01-01 00:00 UTC by kim@example.org: 1 member, at most 40, set for this channel"
+            "#General@example.org: 1 member, at most 40, set for this channel"
         );
         channel.members_most = Some(0);
         assert!(

@@ -4228,7 +4228,9 @@ async fn a_report_is_passed_on_only_as_its_reporter_allows() {
         "numbers in a conversation this server does not host mean nothing here"
     );
     // Nothing in what crossed names Kim or the bystander.
-    let crossed = serde_json::to_string(unnamed).unwrap().to_lowercase();
+    let crossed = serde_json::to_string(&unnamed.detail(NET, None))
+        .unwrap()
+        .to_lowercase();
     assert!(!crossed.contains("kim") && !crossed.contains("ana@"));
     // The words and the recording are the ones Kim chose.
     let full = net
@@ -4481,10 +4483,24 @@ async fn a_report_is_kept_for_the_staff_withdrawn_and_resolved() {
         .await;
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].id, id);
-    assert_eq!(seen[0].note, "every day");
-    assert_eq!(seen[0].items[0], first.items[0]);
+    assert!(!serde_json::to_string(&seen).unwrap().contains("every day"));
+    staff
+        .send(ClientMessage::Admin(
+            hermod_proto::AdminRequest::CaseDetail { id: id.clone() },
+        ))
+        .await;
+    let detail = staff
+        .wait(|m| match m {
+            ServerMessage::CaseDetail { detail } => Some(detail),
+            _ => None,
+        })
+        .await;
+    assert_eq!(detail.note, "every day");
+    let mut text = first.items[0].clone();
+    text.seq = None;
+    assert_eq!(detail.items[0], text);
     assert!(matches!(
-        seen[0].items[1].kind,
+        detail.items[1].kind,
         ReportedKind::Voice {
             audio: None,
             kept_audio,
@@ -4629,6 +4645,7 @@ async fn a_report_is_kept_for_the_staff_withdrawn_and_resolved() {
     assert_eq!(
         record,
         [
+            (by.clone(), "read a report about".to_string(), String::new()),
             (
                 by.clone(),
                 "resolved a report about".to_string(),
@@ -5708,17 +5725,46 @@ async fn a_suspended_channel_opens_for_nobody_on_any_server() {
     start_room(&mut kim, &talk).await;
     sam.open(&talk, Some(ORG)).await;
 
-    // The staff of the server that hosts it suspend it. Its owner and
-    // the member on another server are put out, and told whose staff
-    // did it.
-    let suspend = || AdminRequest::SuspendChannel {
-        room: room.clone(),
-        reason: String::new(),
+    // Only the host can use the case, bound to Kim's signed roster.
+    let case = reported(
+        &mut kim,
+        hermod_proto::NewReport {
+            about: hermod_proto::ReportAbout::PrivateChannel { room: room.clone() },
+            room: Some(room.clone()),
+            note: "Please review".into(),
+            ..report_about("sam@example.org")
+        },
+    )
+    .await;
+    let change = |revision, change| AdminRequest::ReportChannelAction {
+        id: case.clone(),
+        revision,
+        operation: report_id(),
+        change,
     };
-    let lift = || AdminRequest::UnsuspendChannel { room: room.clone() };
+    staff
+        .send(ClientMessage::Admin(AdminRequest::CaseDetail {
+            id: case.clone(),
+        }))
+        .await;
+    let detail = staff
+        .wait(|m| match m {
+            ServerMessage::CaseDetail { detail } => Some(detail),
+            _ => None,
+        })
+        .await;
+    assert!(!serde_json::to_string(&detail).unwrap().contains(&room));
+    let revision = detail.revision.unwrap();
+    let lift = || change(revision + 1, hermod_proto::ChannelAction::Lift);
+    let suspend = change(
+        revision,
+        hermod_proto::ChannelAction::Suspend {
+            reason: String::new(),
+        },
+    );
     assert_eq!(
-        staff_asks(&mut staff, suspend()).await,
-        "That invite-only channel is suspended. Nobody can open it until you lift the suspension. Nothing in it is deleted."
+        staff_asks(&mut staff, suspend).await,
+        "Channel suspended. Nobody can open it until the suspension is lifted."
     );
     told_suspended(&mut kim, &room, ORG).await;
     told_suspended(&mut sam, &room, ORG).await;
@@ -5732,7 +5778,7 @@ async fn a_suspended_channel_opens_for_nobody_on_any_server() {
     let mut net_staff = Person::login(&all[1], "Kim", "staff-device").await;
     assert_eq!(
         staff_asks(&mut net_staff, lift()).await,
-        "That channel no longer exists."
+        "That channel action is unavailable."
     );
     assert_eq!(let_in(&mut sam, &key, Some(ORG)).await, suspended);
     // The conversation the same server hosts goes on.
@@ -5742,175 +5788,42 @@ async fn a_suspended_channel_opens_for_nobody_on_any_server() {
     // Lifted: it opens again on both servers, and goes on as it was.
     assert_eq!(
         staff_asks(&mut staff, lift()).await,
-        "That invite-only channel can be opened again."
+        "The channel can be opened again."
     );
     assert_eq!(let_in(&mut kim, &key, None).await, Ok(()));
     assert_eq!(let_in(&mut sam, &key, Some(ORG)).await, Ok(()));
     kim.say(&key, b"three", b"t3").await;
     assert_eq!(sam.hears().await.1, b"three");
 
-    // From the command line, which writes to the database alone: the
-    // running server puts everyone out at its next check.
-    let by = hermod_server::actions::By::operator(ORG);
-    let done = hermod_server::actions::suspend_channel(&all[0].db, by, &room, "Spam.")
-        .await
-        .unwrap();
-    assert!(done.is_ok(), "{done:?}");
-    told_suspended(&mut kim, &room, ORG).await;
-    told_suspended(&mut sam, &room, ORG).await;
-    assert_eq!(let_in(&mut sam, &key, Some(ORG)).await, suspended);
+    assert_eq!(
+        staff_asks(&mut staff, lift()).await,
+        "That channel action is unavailable."
+    );
+    assert!(
+        all[0]
+            .db
+            .server_channels(|_| panic!("a private channel was counted"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        all[1]
+            .db
+            .server_channels(|_| panic!("a remote room was counted"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
-/// The staff of the server that hosts a channel keep one account of
-/// another server out of that channel alone, as they can one of their
-/// own.
-#[tokio::test]
-async fn staff_keep_an_account_of_another_server_out_of_one_channel() {
-    use hermod_proto::AdminRequest;
-    use hermod_proto::moderation::{Admin, Level, NextRoster};
-    let all = servers(&[ORG, NET], |_, _| {}).await;
-    let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
-    let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
-    sam.publish_keys().await;
-    let mut ana = Person::login(&all[1], "Ana", "ana-device").await;
-    ana.publish_keys().await;
-    let mut own_sam = Person::login(&all[0], "Sam", "own-device").await;
-    own_sam.publish_keys().await;
-    all[0].db.set_moderator("Ana", true).await.unwrap();
-    let mut staff = Person::login(&all[0], "Ana", "staff-device").await;
-
-    // An invite-only channel, and a conversation the same server hosts
-    // beside it.
-    let key = RoomKey::random();
-    let room = key.id();
-    let roster = kim_secret.sign_roster(&NextRoster::first(&room).roster(vec![Admin {
-        address: kim.address.clone(),
-        key: kim_secret.identity_key(),
-        level: Level::Owner,
-    }]));
-    kim.ask(RoomRequest::PrivateChannelCreate {
-        federated: true,
-        room: room.clone(),
-        roster,
-        rules: None,
-    })
-    .await;
-    kim.find(|e| matches!(e, RoomEvent::PrivateChannel { .. }).then_some(()))
-        .await;
-    kim.open(&key, None).await;
-    kim.make_ticket_as(&key, &kim_secret).await;
-    kim.ask(RoomRequest::Create {
-        room: room.clone(),
-        group_info: b"info 0".to_vec(),
-        closable: false,
-    })
-    .await;
-    kim.find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
-        .await;
-    sam.open(&key, Some(ORG)).await;
-    ana.open(&key, Some(ORG)).await;
-    own_sam.open(&key, None).await;
-    let other = RoomKey::random();
-    start_room(&mut kim, &other).await;
-    sam.open(&other, Some(ORG)).await;
-
-    let block = |name: &str| AdminRequest::RemoveFromChannel {
-        room: room.clone(),
-        name: name.into(),
-    };
-    let unblock = |name: &str| AdminRequest::AllowInChannel {
-        room: room.clone(),
-        name: name.into(),
-    };
-    let sam_address = format!("sam@{NET}");
-    // What is no address is refused, and nobody is kept out by it.
-    for bad in ["sam@", "sam@not a server", "@example.net"] {
-        let said = staff_asks(&mut staff, block(bad)).await;
-        assert!(
-            said.contains("is not an address") || said.starts_with("No account named"),
-            "{bad}: {said}"
-        );
+#[test]
+fn staff_cannot_target_a_remote_member_of_a_hosted_channel() {
+    let room = RoomKey::random().id();
+    for action in ["remove_from_channel", "allow_in_channel"] {
+        let value = serde_json::json!({"action":action,"room":room,"name":"kim@example.net"});
+        assert!(serde_json::from_value::<hermod_proto::AdminRequest>(value).is_err());
     }
-    // He is put out, and cannot open it again.
-    assert_eq!(
-        staff_asks(&mut staff, block(&format!("Sam@{}", NET.to_uppercase()))).await,
-        format!("{sam_address} is blocked from that channel until you let them back in.")
-    );
-    sam.find(|e| matches!(e, RoomEvent::Kicked { room: out } if *out == room).then_some(()))
-        .await;
-    let blocked = Err("Server staff have blocked you from this channel.".to_string());
-    assert_eq!(let_in(&mut sam, &key, Some(ORG)).await, blocked);
-    assert_eq!(
-        staff_asks(&mut staff, block(&sam_address)).await,
-        format!("{sam_address} is already blocked from that channel.")
-    );
-    // The staff see whom they keep out of it.
-    staff
-        .send(ClientMessage::Admin(AdminRequest::Channels))
-        .await;
-    let listed = loop {
-        if let ServerMessage::ServerChannels { channels } = staff.next().await {
-            break channels;
-        }
-    };
-    let row = listed.iter().find(|c| c.room == room).unwrap();
-    assert_eq!(row.removed, std::slice::from_ref(&sam_address));
-    // Nobody else is kept out: someone else of his server, the account
-    // of the hub's own with his name, and he himself in the other
-    // conversation the server hosts.
-    kim.say(&key, b"one", b"t1").await;
-    assert_eq!(ana.hears().await.1, b"one");
-    assert_eq!(own_sam.hears().await.1, b"one");
-    kim.say(&other, b"two", b"t2").await;
-    assert_eq!(sam.hears().await.1, b"two");
-    // The staff of his own server cannot let him back in: the channel
-    // is not theirs.
-    all[1].db.set_moderator("Kim", true).await.unwrap();
-    let mut net_staff = Person::login(&all[1], "Kim", "staff-device").await;
-    let said = staff_asks(&mut net_staff, unblock("Sam")).await;
-    assert_eq!(said, "Sam is not blocked from that channel.");
-    assert_eq!(let_in(&mut sam, &key, Some(ORG)).await, blocked);
-
-    // Let back in, he opens it again.
-    assert_eq!(
-        staff_asks(&mut staff, unblock(&sam_address)).await,
-        format!("{sam_address} can open that channel again.")
-    );
-    assert_eq!(
-        staff_asks(&mut staff, unblock(&sam_address)).await,
-        format!("{sam_address} is not blocked from that channel.")
-    );
-    assert_eq!(let_in(&mut sam, &key, Some(ORG)).await, Ok(()));
-
-    // From the command line, which writes to the database alone: the
-    // running server puts him out at its next check.
-    let by = hermod_server::actions::By::operator(ORG);
-    let done = hermod_server::actions::remove_from_channel(&all[0].db, by, &room, &sam_address)
-        .await
-        .unwrap();
-    assert!(done.is_ok(), "{done:?}");
-    sam.find(|e| matches!(e, RoomEvent::Kicked { room: out } if *out == room).then_some(()))
-        .await;
-    assert_eq!(let_in(&mut sam, &key, Some(ORG)).await, blocked);
-    // The record of what the staff did names him and the channel by
-    // its room, and nothing of what was said.
-    let audit = all[0].db.audit_about(&sam_address, 10).await.unwrap();
-    let did: Vec<(&str, &str, &str)> = audit
-        .iter()
-        .map(|a| (a.admin.as_str(), a.action.as_str(), a.detail.as_str()))
-        .collect();
-    assert!(
-        did.contains(&("operator", "blocked from a channel", room.as_str())),
-        "{did:?}"
-    );
-    assert!(
-        did.contains(&(
-            format!("Ana@{ORG}").as_str(),
-            "let back into a channel",
-            room.as_str()
-        )),
-        "{did:?}"
-    );
 }
 
 /// A server follows a channel for its people in it. When the last of
@@ -5919,7 +5832,6 @@ async fn staff_keep_an_account_of_another_server_out_of_one_channel() {
 /// waited for it is dropped, and it deletes what it kept.
 #[tokio::test]
 async fn a_server_with_nobody_left_in_a_channel_follows_it_no_more() {
-    use hermod_proto::AdminRequest;
     use hermod_proto::moderation::{Admin, Level, NextRoster, Policy};
     let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
     let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
@@ -5929,8 +5841,6 @@ async fn a_server_with_nobody_left_in_a_channel_follows_it_no_more() {
     ana.publish_keys().await;
     let mut eve = Person::login(&all[2], "Ana", "eve-device").await;
     eve.publish_keys().await;
-    all[0].db.set_moderator("Ana", true).await.unwrap();
-    let mut staff = Person::login(&all[0], "Ana", "staff-device").await;
 
     // An invite-only channel on Kim's server.
     let key = RoomKey::random();
@@ -6100,20 +6010,14 @@ async fn a_server_with_nobody_left_in_a_channel_follows_it_no_more() {
     })
     .await;
 
-    // The hub's own staff block her from the channel: with the other
-    // one banned, their server has nobody left in it again.
-    let said = staff_asks(
-        &mut staff,
-        AdminRequest::RemoveFromChannel {
-            room: room.clone(),
-            name: ana_address.clone(),
-        },
-    )
+    // Only the channel's signed rules remove her. This is also true after a rejoin.
+    kim.ask(RoomRequest::SetPolicy {
+        room: room.clone(),
+        policy: rules(4, &[&sam_address, &ana_address]),
+    })
     .await;
-    assert!(said.contains("is blocked from that channel"), "{said}");
-    ana.find(|e| matches!(e, RoomEvent::Kicked { .. }).then_some(()))
-        .await;
-    settles("a server whose people are blocked follows it", || async {
+    ana.find(banned).await;
+    settles("a server whose people are banned follows it", || async {
         followers().await == vec![EDU.to_string()] && at_net().await == 0
     })
     .await;
@@ -6929,8 +6833,20 @@ async fn the_hosting_server_counts_members_of_every_server() {
     // The hosting server's admin gives the channel room for one more.
     let mut owner = Person::login(&all[0], "Ana", "owner-device-2").await;
     owner
+        .send(ClientMessage::Admin(AdminRequest::PublicChannels))
+        .await;
+    let listed = owner
+        .wait(|m| match m {
+            ServerMessage::ServerChannels { channels } => Some(channels),
+            _ => None,
+        })
+        .await;
+    let lobby = listed.iter().find(|c| c.name == "Lobby").unwrap();
+    owner
         .send(ClientMessage::Admin(AdminRequest::SetChannelMembers {
-            room: room.clone(),
+            reference: lobby.reference,
+            revision: lobby.revision,
+            operation: report_id(),
             most: Some(3),
         }))
         .await;

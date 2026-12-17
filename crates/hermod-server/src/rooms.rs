@@ -6458,7 +6458,7 @@ mod tests {
         assert_eq!(look("den", true, false).await, None);
         assert!(db.set_restricted("Kim", false).await.unwrap());
         // Kept out of one channel: out of that one.
-        assert!(db.remove_from_channel("den", kim).await.unwrap());
+        assert!(db.seed_old_exclusion("den", kim).await.unwrap());
         assert!(matches!(
             look("den", true, false).await,
             Some(RoomEvent::Error { message, .. })

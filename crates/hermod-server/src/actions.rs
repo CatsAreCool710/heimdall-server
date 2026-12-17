@@ -145,16 +145,33 @@ async fn local(db: &Db, by: By<'_>, name: &str) -> anyhow::Result<Result<Account
         .ok_or_else(|| format!("No account named {local}.")))
 }
 
-/// The report an action answers, checked: its id, if there is such a
-/// report.
-async fn answered(db: &Db, report: Option<&str>) -> anyhow::Result<Result<Option<String>, String>> {
+/// A case can accompany an account action only for its actual subject.
+async fn answered(
+    db: &Db,
+    by: By<'_>,
+    subject: &str,
+    report: Option<&str>,
+) -> anyhow::Result<Result<Option<String>, String>> {
     let Some(id) = report.map(str::trim).filter(|id| !id.is_empty()) else {
         return Ok(Ok(None));
     };
-    Ok(match db.report(id).await? {
-        Some(_) => Ok(Some(id.to_string())),
-        None => Err(format!("There is no report {id}.")),
-    })
+    let missing = || Err("There is no report available for this action.".into());
+    let (Some(actor), Some(kept)) = (by.actor, db.report(id).await?) else {
+        return Ok(missing());
+    };
+    if kept.report.state != hermod_proto::ReportState::Open
+        || !kept
+            .report
+            .about
+            .person()
+            .is_some_and(|address| hermod_proto::same_address(address, subject))
+        || crate::reports::check_case(db, actor, &kept, by.domain)
+            .await?
+            .is_err()
+    {
+        return Ok(missing());
+    }
+    Ok(Ok(Some(id.to_owned())))
 }
 
 /// Sends an account a warning from the server's admins. It waits in the
@@ -178,7 +195,14 @@ pub async fn warn(
     if let Err(problem) = by.may(&account, "warn") {
         return Ok(Err(problem));
     }
-    let report = match answered(db, report).await? {
+    let report = match answered(
+        db,
+        by,
+        &format!("{}@{}", account.username, by.domain),
+        report,
+    )
+    .await?
+    {
         Ok(report) => report,
         Err(problem) => return Ok(Err(problem)),
     };
@@ -218,7 +242,14 @@ pub async fn suspend(
     if let Err(problem) = by.may(&account, "suspend") {
         return Ok(Err(problem));
     }
-    let report = match answered(db, report).await? {
+    let report = match answered(
+        db,
+        by,
+        &format!("{}@{}", account.username, by.domain),
+        report,
+    )
+    .await?
+    {
         Ok(report) => report,
         Err(problem) => return Ok(Err(problem)),
     };
@@ -359,7 +390,11 @@ pub async fn restrict(
         Ok(whom) => whom,
         Err(problem) => return Ok(Err(problem)),
     };
-    let report = match answered(db, report).await? {
+    let subject = match &whom {
+        Whom::Local(account) => format!("{}@{}", account.username, by.domain),
+        Whom::Remote(address) => address.clone(),
+    };
+    let report = match answered(db, by, &subject, report).await? {
         Ok(report) => report,
         Err(problem) => return Ok(Err(problem)),
     };
@@ -446,309 +481,6 @@ pub async fn unrestrict(db: &Db, by: By<'_>, name: &str) -> anyhow::Result<Resul
     db.audit(&by.name(), did::UNRESTRICTED, &about, None, "")
         .await?;
     Ok(Ok(said))
-}
-
-/// How a channel is named to the staff and in their record: a public
-/// channel by its address, an invite-only one by its room, which is all
-/// the server knows of it. `None` if `room` is no channel's.
-async fn channel_named(
-    db: &Db,
-    room: &str,
-    domain: &str,
-) -> anyhow::Result<Option<(String, String)>> {
-    Ok(match db.channel_by_room(room).await? {
-        Some((Some(name), _)) => {
-            let address = db.shown_address(room, &name, domain).await?;
-            Some((name, address))
-        }
-        Some((None, _)) => Some(("That invite-only channel".to_string(), room.to_string())),
-        None => None,
-    })
-}
-
-/// Whom the staff keep out of a channel, for putting them out of its
-/// room: an account of this server by id, or one of another server by
-/// its address.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum KeptOut {
-    Local(i64),
-    Remote(String),
-}
-
-/// Keeps an account out of the channel in `room`: one of this server's
-/// by name, or one of another server's by its full address. It cannot
-/// open the channel until [`allow_in_channel`]. Says what was done, and
-/// whom to put out of the room.
-pub async fn remove_from_channel(
-    db: &Db,
-    by: By<'_>,
-    room: &str,
-    name: &str,
-) -> anyhow::Result<Result<(String, KeptOut), String>> {
-    let Some((_, channel)) = channel_named(db, room, by.domain).await? else {
-        return Ok(Err("That channel no longer exists.".into()));
-    };
-    let whom = match whom(db, by, name).await? {
-        Ok(whom) => whom,
-        Err(problem) => return Ok(Err(problem)),
-    };
-    let (about, said, out) = match whom {
-        Whom::Local(account) => {
-            if by.actor.is_some_and(|actor| actor.id == account.id) {
-                return Ok(Err("You cannot block yourself from a channel.".into()));
-            }
-            if let Err(problem) = by.may(&account, "block") {
-                return Ok(Err(problem));
-            }
-            if !db.remove_from_channel(room, account.id).await? {
-                return Ok(Err(format!(
-                    "{} is already blocked from that channel.",
-                    account.username
-                )));
-            }
-            (
-                format!("{}@{}", account.username, by.domain),
-                account.username,
-                KeptOut::Local(account.id),
-            )
-        }
-        Whom::Remote(address) => {
-            if !db.remove_remote_from_channel(room, &address).await? {
-                return Ok(Err(format!(
-                    "{address} is already blocked from that channel."
-                )));
-            }
-            (address.clone(), address.clone(), KeptOut::Remote(address))
-        }
-    };
-    // A ticket ends with its maker's place.
-    db.revoke_tickets_of(room, &about).await?;
-    db.audit(&by.name(), did::CHANNEL_BLOCKED, &about, None, &channel)
-        .await?;
-    Ok(Ok((
-        format!("{said} is blocked from that channel until you let them back in."),
-        out,
-    )))
-}
-
-/// Lets an account the staff kept out of the channel in `room` open it
-/// again.
-pub async fn allow_in_channel(
-    db: &Db,
-    by: By<'_>,
-    room: &str,
-    name: &str,
-) -> anyhow::Result<Result<String, String>> {
-    let channel = channel_named(db, room, by.domain)
-        .await?
-        .map(|(_, channel)| channel)
-        .unwrap_or_else(|| room.to_string());
-    let whom = match whom(db, by, name).await? {
-        Ok(whom) => whom,
-        Err(problem) => return Ok(Err(problem)),
-    };
-    let (about, said) = match whom {
-        Whom::Local(account) => {
-            if let Err(problem) = by.may(&account, "unblock") {
-                return Ok(Err(problem));
-            }
-            if !db.allow_in_channel(room, account.id).await? {
-                return Ok(Err(format!(
-                    "{} is not blocked from that channel.",
-                    account.username
-                )));
-            }
-            (
-                format!("{}@{}", account.username, by.domain),
-                account.username,
-            )
-        }
-        Whom::Remote(address) => {
-            if !db.allow_remote_in_channel(room, &address).await? {
-                return Ok(Err(format!("{address} is not blocked from that channel.")));
-            }
-            (address.clone(), address)
-        }
-    };
-    db.audit(&by.name(), did::CHANNEL_UNBLOCKED, &about, None, &channel)
-        .await?;
-    Ok(Ok(format!("{said} can open that channel again.")))
-}
-
-/// Suspends the channel in `room`, public or invite-only: nobody opens
-/// it until [`unsuspend_channel`]. Nothing of it is deleted. A running
-/// server puts out those who have it open ([`enforce`]).
-pub async fn suspend_channel(
-    db: &Db,
-    by: By<'_>,
-    room: &str,
-    reason: &str,
-) -> anyhow::Result<Result<String, String>> {
-    let reason = match written(reason, MAX_REASON_CHARS, "The reason") {
-        Ok(reason) => reason,
-        Err(problem) => return Ok(Err(problem)),
-    };
-    let Some((name, about)) = channel_named(db, room, by.domain).await? else {
-        return Ok(Err("That channel no longer exists.".into()));
-    };
-    if !db.set_channel_suspended(room, true).await? {
-        return Ok(Err(format!("{name} is already suspended.")));
-    }
-    db.audit(&by.name(), did::CHANNEL_SUSPENDED, &about, None, &reason)
-        .await?;
-    Ok(Ok(format!(
-        "{name} is suspended. Nobody can open it until you lift the suspension. Nothing in it is deleted."
-    )))
-}
-
-/// Lifts a channel's suspension.
-pub async fn unsuspend_channel(
-    db: &Db,
-    by: By<'_>,
-    room: &str,
-) -> anyhow::Result<Result<String, String>> {
-    let Some((name, about)) = channel_named(db, room, by.domain).await? else {
-        return Ok(Err("That channel no longer exists.".into()));
-    };
-    if !db.set_channel_suspended(room, false).await? {
-        return Ok(Err(format!("{name} is not suspended.")));
-    }
-    db.audit(&by.name(), did::CHANNEL_UNSUSPENDED, &about, None, "")
-        .await?;
-    Ok(Ok(format!("{name} can be opened again.")))
-}
-
-/// Gives the channel in `room` its own number of members it may have,
-/// in place of the server's number for its kind: 0 for no limit, none
-/// to follow the server's number again. Those who are members already
-/// stay, whatever the number.
-pub async fn set_channel_members(
-    db: &Db,
-    by: By<'_>,
-    room: &str,
-    most: Option<u32>,
-) -> anyhow::Result<Result<String, String>> {
-    let Some((name, about)) = channel_named(db, room, by.domain).await? else {
-        return Ok(Err("That channel no longer exists.".into()));
-    };
-    if most.is_some_and(|most| most > hermod_proto::MOST_CHANNEL_LIMIT) {
-        return Ok(Err(format!(
-            "A channel can have at most {} members, or 0 for no limit.",
-            hermod_proto::MOST_CHANNEL_LIMIT
-        )));
-    }
-    if !db.set_channel_members_most(room, most).await? {
-        return Ok(Err("That channel no longer exists.".into()));
-    }
-    let (detail, done) = match most {
-        None => (
-            "the server's number".to_string(),
-            format!("{name} can have as many members as the server allows a channel of its kind."),
-        ),
-        Some(0) => (
-            "no limit".to_string(),
-            format!("{name} can have any number of members."),
-        ),
-        Some(most) => (most.to_string(), format!("{name} can have {most} members.")),
-    };
-    db.audit(&by.name(), did::CHANNEL_MEMBERS, &about, None, &detail)
-        .await?;
-    Ok(Ok(done))
-}
-
-/// The invite links of the invite-only channel in `room` that still let
-/// someone in: each one's number, who made it, its label, when it ends
-/// and how many uses it has left. Never a link itself, or its ticket,
-/// which the server does not have.
-pub async fn channel_links(
-    db: &Db,
-    room: &str,
-    domain: &str,
-) -> anyhow::Result<Result<Vec<hermod_proto::TicketInfo>, String>> {
-    match invite_only(db, room, domain).await? {
-        Ok(_) => Ok(Ok(db.tickets(room, None).await?)),
-        Err(problem) => Ok(Err(problem)),
-    }
-}
-
-/// The room's name for the record, if it is an invite-only channel's:
-/// otherwise why it has no invite links.
-async fn invite_only(db: &Db, room: &str, domain: &str) -> anyhow::Result<Result<String, String>> {
-    Ok(match db.channel_by_room(room).await? {
-        None => Err("That channel no longer exists.".into()),
-        Some((Some(name), _)) => Err(format!(
-            "{} is a public channel: anyone can join it, and it has no invite links.",
-            db.shown_address(room, &name, domain).await?
-        )),
-        Some((None, _)) => Ok(room.to_string()),
-    })
-}
-
-/// Revokes invite link `id` of the invite-only channel in `room`, or
-/// all of its links when no number is given. Nobody joins with a
-/// revoked link. The channel's key stays, nobody is banned, and those
-/// who are members stay.
-pub async fn revoke_channel_links(
-    db: &Db,
-    by: By<'_>,
-    room: &str,
-    id: Option<u64>,
-) -> anyhow::Result<Result<String, String>> {
-    let about = match invite_only(db, room, by.domain).await? {
-        Ok(about) => about,
-        Err(problem) => return Ok(Err(problem)),
-    };
-    let (detail, done) = match id {
-        Some(id) => {
-            if !db.revoke_ticket(room, id, None).await? {
-                return Ok(Err(format!("That channel has no open invite link {id}.")));
-            }
-            (
-                format!("link {id}"),
-                format!(
-                    "Revoked invite link {id}. Nobody can join with it now. Those who joined with it stay."
-                ),
-            )
-        }
-        None => {
-            let count = db.revoke_tickets(room).await?;
-            if count == 0 {
-                return Ok(Err("That channel has no open invite links.".into()));
-            }
-            (
-                format!("all, {count}"),
-                format!(
-                    "Revoked {count} invite link{}. The channel's key did not change, nobody is banned, and its members stay.",
-                    if count == 1 { "" } else { "s" }
-                ),
-            )
-        }
-    };
-    db.audit(&by.name(), did::LINKS_REVOKED, &about, None, &detail)
-        .await?;
-    Ok(Ok(done))
-}
-
-/// Takes the invite-only channel in `room` off the server's public
-/// list. Requests to join it that waited are dropped. Nothing else of
-/// the channel changes, and its owners can list it again: suspending
-/// the channel keeps it off the list.
-pub async fn unlist_channel(
-    db: &Db,
-    by: By<'_>,
-    room: &str,
-) -> anyhow::Result<Result<String, String>> {
-    let Some(listing) = db.listing(room).await? else {
-        return Ok(Err("That channel is not on the public list.".into()));
-    };
-    // Read before it is unlisted: the listing does not outlive it.
-    let name = db.shown_address(room, &listing.name, by.domain).await?;
-    db.unlist_channel(room).await?;
-    db.audit(&by.name(), did::UNLISTED, room, None, &name)
-        .await?;
-    Ok(Ok(format!(
-        "Took {name} off the public list. Requests to join it that waited are dropped. Its Owners can list it again."
-    )))
 }
 
 /// Makes what the database says so for those logged in: ends the

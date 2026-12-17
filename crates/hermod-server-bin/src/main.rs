@@ -11,8 +11,8 @@ use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use hermod_proto::SignupMode;
 use hermod_server::config::{self, FileConfig};
-use hermod_server::db::{AuthError, Db, NewAccount};
-use hermod_server::report_words::{count, plain};
+use hermod_server::db::{AuthError, Db, LinkChange, NewAccount, PublicLinks};
+use hermod_server::report_words::plain;
 use hermod_server::{BUILD_INFO, VERSION, WebPages, crash, history, logging, serve_until};
 use secrecy::{ExposeSecret, SecretString};
 
@@ -63,8 +63,7 @@ enum Command {
     /// Manage accounts.
     #[command(subcommand)]
     User(UserCommand),
-    /// The public channel directory. The server does not know who is in a
-    /// channel or what is said there.
+    /// Public channels hosted here. Use a signed-in staff client for case work.
     #[command(subcommand)]
     Channel(ChannelCommand),
     /// Sign-ups: whether they are allowed, and the requests waiting.
@@ -93,19 +92,11 @@ enum Command {
         #[arg(long, conflicts_with = "text")]
         reset: bool,
     },
-    /// Stored conversations, which the server keeps sealed and cannot read.
-    #[command(subcommand)]
-    Room(RoomCommand),
     /// Federation: the servers of other domains this one talks to, and
     /// the keys it signs with. Off unless the config file turns it on.
     #[command(subcommand)]
     Federation(federation::FederationCommand),
-    /// Reports people sent the server's Admins: read them, say
-    /// what came of one, pass one on to another server's Admins,
-    /// or delete one.
-    #[command(subcommand)]
-    Report(reports::ReportCommand),
-    /// The record of what the staff did with reports.
+    /// Public audit entries without reports or private channel activity.
     #[command(subcommand)]
     Audit(reports::AuditCommand),
 }
@@ -137,17 +128,6 @@ enum ServerCommand {
         /// Cancel the scheduled restart.
         #[arg(long)]
         cancel: bool,
-    },
-}
-
-#[derive(Subcommand)]
-enum RoomCommand {
-    /// Delete everything a conversation has stored (its text and voice
-    /// messages), by room id. For a channel in the directory, `channel
-    /// purge` takes its name; an invite-only channel has only its room id.
-    Purge {
-        #[arg(allow_hyphen_values = true)]
-        room: String,
     },
 }
 
@@ -283,9 +263,6 @@ enum UserCommand {
         name: String,
         /// What the person is told, at most 1,000 characters.
         text: String,
-        /// The id of the report this answers, for the record.
-        #[arg(long)]
-        report: Option<String>,
     },
     /// Keep an account from logging in for a time. It ends by itself.
     /// The person is told until when, and the reason if you give one.
@@ -298,9 +275,6 @@ enum UserCommand {
         /// What the person is told, at most 500 characters.
         #[arg(long)]
         reason: Option<String>,
-        /// The id of the report this answers, for the record.
-        #[arg(long)]
-        report: Option<String>,
     },
     /// End an account's suspension early.
     Unsuspend { name: String },
@@ -314,9 +288,6 @@ enum UserCommand {
         /// Why, for the record. The person is not told the reason.
         #[arg(long)]
         reason: Option<String>,
-        /// The id of the report this answers, for the record.
-        #[arg(long)]
-        report: Option<String>,
     },
     /// Let an account into public channels again.
     Unrestrict { name: String },
@@ -365,128 +336,15 @@ enum UserCommand {
 }
 
 #[derive(Subcommand)]
-enum LinkCommand {
-    /// List the channel's open invite links: each one's number, who
-    /// made it, its label, when it ends, and how many uses it has left.
-    /// ROOM is the invite-only channel's room id, which `channel list
-    /// --rooms` shows.
-    List {
-        #[arg(allow_hyphen_values = true)]
-        room: String,
-    },
-    /// Revoke one invite link, by the number `channel link list` shows.
-    /// Nobody can join with it afterwards. Those who joined with it
-    /// stay.
-    Revoke {
-        #[arg(allow_hyphen_values = true)]
-        room: String,
-        id: u64,
-    },
-    /// Revoke every invite link of the channel. Its key does not
-    /// change, nobody is banned, and its members stay.
-    RevokeAll {
-        #[arg(allow_hyphen_values = true)]
-        room: String,
-    },
-}
-
-// A room id is base64url, so one in 64 starts with `-`: every NAME and
-// ROOM below is taken as it is written.
-#[derive(Subcommand)]
 enum ChannelCommand {
-    /// List channel names, and count invite-only channels, which have none.
+    /// List public channels. Private directory aliases are excluded.
     List {
-        /// Show each channel with its room id, its Owners, how many
-        /// members it has and whether it is suspended. Invite-only
-        /// channels are shown too, by room id.
+        /// Include public channel activity and limits.
         #[arg(long)]
         rooms: bool,
     },
-    /// Suspend a channel: nobody can open it until you lift that, and
-    /// those in it are put out. Nothing in it is deleted. NAME is a
-    /// public channel's name, or an invite-only channel's room id.
-    Suspend {
-        #[arg(allow_hyphen_values = true)]
-        name: String,
-        /// Why, for the record of what the staff did. At most 500
-        /// characters.
-        #[arg(long)]
-        reason: Option<String>,
-    },
-    /// Lift a channel's suspension.
-    Unsuspend {
-        #[arg(allow_hyphen_values = true)]
-        name: String,
-    },
-    /// Take an invite-only channel off the server's public list. NAME
-    /// is the name it is listed under, or its room id. Requests to join
-    /// it that waited are dropped. Its Owners can list it again: to
-    /// keep it off the list, suspend the channel.
-    Unlist {
-        #[arg(allow_hyphen_values = true)]
-        name: String,
-    },
-    /// The invite links of an invite-only channel: list those that
-    /// still let someone in, or revoke them. The server never has a
-    /// link itself, so it cannot make or show one.
-    Link {
-        #[command(subcommand)]
-        command: LinkCommand,
-    },
-    /// Give one channel its own number of members it may have, in place
-    /// of `[channels] private_members` or `public_members`. NAME is a
-    /// public channel's name, or an invite-only channel's room id. N is
-    /// a number, with 0 for no limit, or `default` to follow the
-    /// server's number again.
-    MaxMembers {
-        #[arg(allow_hyphen_values = true)]
-        name: String,
-        /// A number, or `default`.
-        #[arg(value_name = "N", value_parser = pool_size)]
-        most: PoolSize,
-    },
-    /// Block an account from one channel: it is put out and cannot open
-    /// the channel until you unblock it. NAME is a public channel's
-    /// name, or an invite-only channel's room id. ACCOUNT is the name of
-    /// an account here, or a full address on another server, such as
-    /// kim@example.net.
-    Block {
-        #[arg(allow_hyphen_values = true)]
-        name: String,
-        account: String,
-    },
-    /// Let an account you blocked from a channel open it again.
-    Unblock {
-        #[arg(allow_hyphen_values = true)]
-        name: String,
-        account: String,
-    },
-    /// Take a channel out of the directory, and delete its conversation
-    /// and stored history. Those in it are removed from the conversation;
-    /// a channel created later with the name starts a new one.
-    Delete {
-        #[arg(allow_hyphen_values = true)]
-        name: String,
-    },
-    /// Start a channel's conversation over with a fresh group, for one
-    /// that was broken or taken over. Members join the new one the next
-    /// time they connect.
-    Reset {
-        #[arg(allow_hyphen_values = true)]
-        name: String,
-    },
-    /// Like `reset`, by room id: for an invite-only channel, whose name the
-    /// server does not know.
-    ResetRoom {
-        #[arg(allow_hyphen_values = true)]
-        room: String,
-    },
-    /// Delete everything a channel's conversation has stored: its text
-    /// and voice messages.
-    Purge {
-        #[arg(allow_hyphen_values = true)]
-        name: String,
-    },
+    /// Total invite-only channels and their combined stored history size.
+    Capacity,
     /// Show which other servers a public channel takes people from: the
     /// list set here, and the list in the rules its staff signed.
     Servers {
@@ -607,24 +465,11 @@ async fn main() -> anyhow::Result<()> {
             let db = open_db(&args.config).await?;
             federation::command(cmd, &db, &config, &args.config).await
         }
-        Command::Report(cmd) => {
-            logging::init_for_commands();
-            let config = FileConfig::load(&args.config)?;
-            let db = open_db(&args.config).await?;
-            reports::command(cmd, &db, &config, &args.config).await
-        }
         Command::Audit(cmd) => {
             logging::init_for_commands();
             let config = FileConfig::load(&args.config)?;
             let db = open_db(&args.config).await?;
             reports::audit(cmd, &db, &config).await
-        }
-        Command::Room(RoomCommand::Purge { room }) => {
-            logging::init_for_commands();
-            let db = open_db(&args.config).await?;
-            let gone = db.purge_room(room.trim()).await?;
-            say!("Deleted {gone} stored items.");
-            Ok(())
         }
     }
 }
@@ -1264,19 +1109,14 @@ async fn user_command(
             .await?;
             say!("Enabled {name}.");
         }
-        UserCommand::Warn { name, text, report } => {
+        UserCommand::Warn { name, text } => {
             let by = hermod_server::actions::By::operator(domain);
-            let done = hermod_server::actions::warn(db, by, &name, &text, report.as_deref())
+            let done = hermod_server::actions::warn(db, by, &name, &text, None)
                 .await?
                 .map_err(anyhow::Error::msg)?;
             say!("{done} A running server gives it to them within 30 seconds.");
         }
-        UserCommand::Suspend {
-            name,
-            time,
-            reason,
-            report,
-        } => {
+        UserCommand::Suspend { name, time, reason } => {
             let by = hermod_server::actions::By::operator(domain);
             let done = hermod_server::actions::suspend(
                 db,
@@ -1284,7 +1124,7 @@ async fn user_command(
                 &name,
                 suspend_seconds(&time)?,
                 reason.as_deref().unwrap_or_default(),
-                report.as_deref(),
+                None,
             )
             .await?
             .map_err(anyhow::Error::msg)?;
@@ -1299,18 +1139,14 @@ async fn user_command(
                 .map_err(anyhow::Error::msg)?;
             say!("{done}");
         }
-        UserCommand::Restrict {
-            name,
-            reason,
-            report,
-        } => {
+        UserCommand::Restrict { name, reason } => {
             let by = hermod_server::actions::By::operator(domain);
             let done = hermod_server::actions::restrict(
                 db,
                 by,
                 &name,
                 reason.as_deref().unwrap_or_default(),
-                report.as_deref(),
+                None,
             )
             .await?
             .map_err(anyhow::Error::msg)?;
@@ -1522,211 +1358,49 @@ async fn user_command(
 
 async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::Result<()> {
     match cmd {
-        ChannelCommand::List { rooms: true } => {
-            let channels = db.server_channels(|_| 0).await?;
+        ChannelCommand::List { rooms } => {
+            let channels = db.public_rows(|_| 0).await?;
             if channels.is_empty() {
-                say!("No channels yet.");
+                say!("No public channels.")
             }
-            for channel in channels {
-                let local = db.channel_is_local(&channel.room).await?;
-                let mut line = match &channel.name {
-                    Some(name) => format!(
-                        "{}: room {}",
-                        db.shown_address(&channel.room, name, domain).await?,
-                        channel.room
-                    ),
-                    None => match db.listing(&channel.room).await? {
-                        Some(listing) => format!(
-                            "Invite-only, on the public list as {}: room {}",
-                            db.shown_address(&channel.room, &listing.name, domain)
-                                .await?,
-                            channel.room
-                        ),
-                        // It has no address to say it with.
-                        None if local => {
-                            format!("Invite-only, this server only: room {}", channel.room)
-                        }
-                        None => format!("Invite-only: room {}", channel.room),
-                    },
-                };
-                if !channel.owners.is_empty() {
-                    line.push_str(&format!(", owned by {}", channel.owners.join(" and ")));
-                }
-                let members = usize::try_from(channel.members).unwrap_or(usize::MAX);
-                line.push_str(&format!(", {}", count(members, "member", "members")));
-                if channel.suspended {
-                    line.push_str(", suspended");
-                }
-                if !channel.removed.is_empty() {
-                    line.push_str(&format!(", blocked: {}", channel.removed.join(", ")));
-                }
-                // The owners' addresses are what their apps wrote.
-                say!("{}", plain(&line));
-            }
-        }
-        ChannelCommand::Suspend { name, reason } => {
-            let room = any_channel(db, &name, domain).await?;
-            let by = hermod_server::actions::By::operator(domain);
-            let done = hermod_server::actions::suspend_channel(
-                db,
-                by,
-                &room,
-                reason.as_deref().unwrap_or_default(),
-            )
-            .await?
-            .map_err(anyhow::Error::msg)?;
-            say!("{done} A running server puts out those who have it open within 30 seconds.");
-        }
-        ChannelCommand::Block { name, account } => {
-            let room = any_channel(db, &name, domain).await?;
-            let by = hermod_server::actions::By::operator(domain);
-            let (done, _) = hermod_server::actions::remove_from_channel(db, by, &room, &account)
-                .await?
-                .map_err(anyhow::Error::msg)?;
-            say!(
-                "{} A running server puts them out within 30 seconds, if they have it open.",
-                plain(&done)
-            );
-        }
-        ChannelCommand::Unblock { name, account } => {
-            let room = any_channel(db, &name, domain).await?;
-            let by = hermod_server::actions::By::operator(domain);
-            let done = hermod_server::actions::allow_in_channel(db, by, &room, &account)
-                .await?
-                .map_err(anyhow::Error::msg)?;
-            say!("{}", plain(&done));
-        }
-        ChannelCommand::MaxMembers { name, most } => {
-            let room = any_channel(db, &name, domain).await?;
-            let by = hermod_server::actions::By::operator(domain);
-            let done = hermod_server::actions::set_channel_members(db, by, &room, most.0)
-                .await?
-                .map_err(anyhow::Error::msg)?;
-            say!("{done}");
-        }
-        ChannelCommand::Link { command } => {
-            use hermod_server::actions;
-            let (LinkCommand::List { room }
-            | LinkCommand::Revoke { room, .. }
-            | LinkCommand::RevokeAll { room }) = &command;
-            let room = any_channel(db, room, domain).await?;
-            let by = actions::By::operator(domain);
-            match command {
-                LinkCommand::List { .. } => {
-                    let links = actions::channel_links(db, &room, domain)
-                        .await?
-                        .map_err(anyhow::Error::msg)?;
-                    if links.is_empty() {
-                        say!("No open invite links.");
-                    }
-                    for link in links {
-                        say!("{}", invite_link_line(&link));
-                    }
-                }
-                LinkCommand::Revoke { id, .. } => {
-                    let done = actions::revoke_channel_links(db, by, &room, Some(id))
-                        .await?
-                        .map_err(anyhow::Error::msg)?;
-                    say!("{done}");
-                }
-                LinkCommand::RevokeAll { .. } => {
-                    let done = actions::revoke_channel_links(db, by, &room, None)
-                        .await?
-                        .map_err(anyhow::Error::msg)?;
-                    say!("{done}");
-                }
-            }
-        }
-        ChannelCommand::Unsuspend { name } => {
-            let room = any_channel(db, &name, domain).await?;
-            let by = hermod_server::actions::By::operator(domain);
-            let done = hermod_server::actions::unsuspend_channel(db, by, &room)
-                .await?
-                .map_err(anyhow::Error::msg)?;
-            say!("{done}");
-        }
-        ChannelCommand::Unlist { name } => {
-            let room = any_channel(db, &name, domain).await?;
-            let by = hermod_server::actions::By::operator(domain);
-            let done = hermod_server::actions::unlist_channel(db, by, &room)
-                .await?
-                .map_err(anyhow::Error::msg)?;
-            say!("{}", plain(&done));
-        }
-        ChannelCommand::List { rooms: false } => {
-            // The operator is shown the whole list.
-            let listed = db.public_list(0, u32::MAX).await?;
-            let private = db.count_private_channels().await?;
-            if listed.is_empty() && private == 0 {
-                say!("No channels yet.");
-            }
-            let mut on_the_list = 0;
-            for channel in listed {
-                // `&General` lives on this server only; other servers can
-                // reach `#General@example.org`.
-                let address = if channel.local {
-                    hermod_proto::local_channel_address(&channel.name)
+            for (c, local) in channels {
+                let name = if local {
+                    hermod_proto::local_channel_address(&plain(&c.name))
                 } else {
-                    hermod_proto::channel_address(&channel.name, domain)
+                    hermod_proto::channel_address(&plain(&c.name), domain)
                 };
-                if !channel.invite_only {
-                    say!("{address}");
-                    continue;
+                if rooms {
+                    let limit = match c.members_most {
+                        None => "server default".into(),
+                        Some(0) => "unlimited".into(),
+                        Some(n) => n.to_string(),
+                    };
+                    let status = if c.suspended { "suspended" } else { "active" };
+                    say!("{name}, {status}, {} members, limit {limit}.", c.members);
+                } else {
+                    say!("{name}");
                 }
-                on_the_list += 1;
-                // The name and the description are what its owner wrote.
-                let line = match &channel.description {
-                    Some(about) => {
-                        format!("{address}: invite only, on the public list. {about}")
-                    }
-                    None => format!("{address}: invite only, on the public list."),
-                };
-                say!("{}", plain(&line));
-            }
-            // A count only: the server knows nothing else to show of them.
-            let unlisted = private - on_the_list;
-            if unlisted > 0 {
-                say!("{unlisted} invite-only, not listed.");
             }
         }
-        ChannelCommand::Reset { name } => {
-            let name = own_channel(&name, domain)?;
-            let room = name_room(db, &name, domain).await?;
-            if db.reset_room(&room).await? {
-                say!(
-                    "Started {} over. Members join the new conversation the next time they connect.",
-                    name.trim()
-                );
-            } else {
-                say!("{} had no conversation yet.", name.trim());
-            }
-        }
-        ChannelCommand::ResetRoom { room } => {
-            let room = room.trim();
-            if db.channel_by_room(room).await?.is_none() {
-                anyhow::bail!("{room} is not a channel's room");
-            }
-            if db.reset_room(room).await? {
-                say!(
-                    "Started {room} over. Members join the new conversation the next time they connect."
-                );
-            } else {
-                say!("{room} had no conversation yet.");
-            }
-        }
-        ChannelCommand::Purge { name } => {
-            let name = own_channel(&name, domain)?;
-            let room = name_room(db, &name, domain).await?;
-            let gone = db.purge_room(&room).await?;
-            say!("Deleted {gone} stored items from {}.", name.trim());
+        ChannelCommand::Capacity => {
+            let (channels, bytes) = db.private_capacity().await?;
+            let noun = if channels == 1 { "channel" } else { "channels" };
+            say!("{channels} invite-only {noun}, {bytes} bytes of stored history.");
         }
         ChannelCommand::Servers { name } => {
-            let (room, name) = public_channel(db, &name, domain).await?;
-            if db.channel_is_local(&room).await? {
+            let PublicLinks {
+                name,
+                local,
+                listed,
+                signed,
+                ..
+            } = db
+                .public_links(&own_channel(&name, domain)?, LinkChange::Read)
+                .await?;
+            if local {
                 say!("{}", local_only(&name));
                 return Ok(());
             }
-            let listed = db.channel_servers(&room).await?;
             if listed.is_empty() {
                 say!("{name} takes people from any server: no list is set here.");
             } else {
@@ -1735,13 +1409,6 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
                     listed.join(", ")
                 );
             }
-            let signed = db
-                .channel_by_room(&room)
-                .await?
-                .and_then(|(_, state)| state)
-                .and_then(|state| state.rules_for(&room, None))
-                .map(|rules| rules.servers)
-                .unwrap_or_default();
             if signed.is_empty() {
                 say!("Its staff's rules list no servers.");
             } else {
@@ -1755,15 +1422,22 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
             name,
             domain: server,
         } => {
-            let (room, name) = public_channel(db, &name, domain).await?;
-            if db.channel_is_local(&room).await? {
+            let server = other_server(&server, domain)?;
+            let PublicLinks {
+                name,
+                local,
+                changed,
+                listed,
+                ..
+            } = db
+                .public_links(&own_channel(&name, domain)?, LinkChange::Allow(&server))
+                .await?;
+            if local {
                 anyhow::bail!("{}", local_only(&name));
             }
-            let server = other_server(&server, domain)?;
-            let first = db.channel_servers(&room).await?.is_empty();
-            if !db.allow_channel_server(&room, &server).await? {
+            if !changed {
                 say!("{server} is on {name}'s list already.");
-            } else if first {
+            } else if listed.len() == 1 {
                 say!(
                     "{name} now takes people on other servers only from {server}. People on any other server are put out of it. A running server follows within seconds."
                 );
@@ -1777,14 +1451,21 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
             name,
             domain: server,
         } => {
-            let (room, name) = public_channel(db, &name, domain).await?;
             let server = other_server(&server, domain)?;
-            if db.remove_channel_server(&room, Some(&server)).await? == 0 {
+            let PublicLinks {
+                name,
+                changed,
+                listed,
+                ..
+            } = db
+                .public_links(&own_channel(&name, domain)?, LinkChange::Remove(&server))
+                .await?;
+            if !changed {
                 anyhow::bail!(
                     "{server} is not on {name}'s list. `hermod-server channel servers {name}` shows the list."
                 );
             }
-            if db.channel_servers(&room).await?.is_empty() {
+            if listed.is_empty() {
                 say!(
                     "Took {server} off {name}'s list. The list is empty now, so {name} takes people from any server again."
                 );
@@ -1795,22 +1476,13 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
             }
         }
         ChannelCommand::AnyServer { name } => {
-            let (room, name) = public_channel(db, &name, domain).await?;
-            if db.remove_channel_server(&room, None).await? == 0 {
+            let PublicLinks { name, changed, .. } = db
+                .public_links(&own_channel(&name, domain)?, LinkChange::Clear)
+                .await?;
+            if !changed {
                 say!("{name} had no list: it takes people from any server.");
             } else {
                 say!("Deleted {name}'s list. It takes people from any server again.");
-            }
-        }
-        ChannelCommand::Delete { name } => {
-            let name = own_channel(&name, domain)?;
-            if db.delete_channel(&name, domain).await? {
-                say!(
-                    "Took {} out of the directory and deleted its conversation and stored history.",
-                    name.trim()
-                );
-            } else {
-                anyhow::bail!("No channel named {}.", name.trim());
             }
         }
     }
@@ -1835,11 +1507,11 @@ fn pool_size(typed: &str) -> Result<PoolSize, String> {
 
 /// The name of one of this server's channels as it is typed: `General`,
 /// `&General`, `#General`, or its whole address, `#General@example.org`.
-/// Anything else that has no `@` in it is given back as it is, for a
-/// room id. A server has one public channel of a name, so the sign in
-/// front does not choose between two.
 fn own_channel(raw: &str, domain: &str) -> anyhow::Result<String> {
     let typed = hermod_proto::typed_channel(raw).map_err(anyhow::Error::msg)?;
+    if hermod_proto::valid_room(typed.name) {
+        bail!("Choose a public channel name.")
+    }
     match typed.domain {
         Some(other) if !hermod_proto::same_domain(other, domain) => anyhow::bail!(
             "{} is on another server. This command is for the channels of {domain}.",
@@ -1854,78 +1526,6 @@ fn own_channel(raw: &str, domain: &str) -> anyhow::Result<String> {
 fn local_only(name: &str) -> String {
     format!(
         "{name} is on this server only: it takes nobody from another server. One of its Owners opens it to other servers from an app."
-    )
-}
-
-/// The room the public channel called `name` is in: the one its name
-/// gives a channel of its reach. With no such channel, the one the name
-/// gives a channel that lives on this server only.
-async fn name_room(db: &Db, name: &str, domain: &str) -> anyhow::Result<String> {
-    let reach = db
-        .find_channel(name, domain, None)
-        .await?
-        .map_or(hermod_proto::Reach::Local, |(_, reach)| reach);
-    Ok(hermod_proto::channel_room_id(name, domain, reach))
-}
-
-/// The room of the public channel called `name` and the name as the
-/// channel spells it.
-async fn public_channel(db: &Db, name: &str, domain: &str) -> anyhow::Result<(String, String)> {
-    let name = &own_channel(name, domain)?;
-    match db.find_channel(name, domain, None).await? {
-        Some((found, reach)) => Ok((hermod_proto::channel_room_id(name, domain, reach), found)),
-        None => anyhow::bail!(
-            "No public channel named {}. An invite-only channel's staff set its servers from the app.",
-            name.trim()
-        ),
-    }
-}
-
-/// The room of the channel `name` names: a public channel by its name,
-/// or an invite-only one by its room id, which is all the server knows
-/// of it.
-/// An invite link as `channel link list` shows it: never the link.
-fn invite_link_line(link: &hermod_proto::TicketInfo) -> String {
-    let when = |at: u64| hermod_server::clock::when(i64::try_from(at).unwrap_or(i64::MAX));
-    let mut line = format!(
-        "{}: made by {} at {}",
-        link.id,
-        plain(&link.by),
-        when(link.created_at)
-    );
-    if let Some(label) = &link.label {
-        line.push_str(&format!(", label {}", plain(label)));
-    }
-    line.push_str(&match link.expires_at {
-        Some(at) => format!(", ends {}", when(at)),
-        None => ", does not end".to_string(),
-    });
-    line.push_str(&match link.uses_left {
-        Some(left) => format!(", {left} use{} left", if left == 1 { "" } else { "s" }),
-        None => ", any number of uses".to_string(),
-    });
-    line.push_str(&format!(
-        ", used {} time{}.",
-        link.used,
-        if link.used == 1 { "" } else { "s" }
-    ));
-    line
-}
-
-async fn any_channel(db: &Db, name: &str, domain: &str) -> anyhow::Result<String> {
-    let name = &own_channel(name, domain)?;
-    if let Some((_, reach)) = db.find_channel(name, domain, None).await? {
-        return Ok(hermod_proto::channel_room_id(name, domain, reach));
-    }
-    if db.channel_by_room(name).await?.is_some() {
-        return Ok(name.to_string());
-    }
-    // An invite-only channel on the public list has a name there.
-    if let Some((room, _)) = db.listed_room(name, domain).await? {
-        return Ok(room);
-    }
-    anyhow::bail!(
-        "No channel named {name}. For an invite-only channel that is not on the public list, give its room id, which `channel list --rooms` shows."
     )
 }
 
@@ -2084,6 +1684,40 @@ fn web_logins(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operators_cannot_read_cases_or_target_a_private_room() {
+        for args in [
+            "room purge r",
+            "channel reset-room r",
+            "channel reset Lobby",
+            "channel purge Lobby",
+            "channel block Lobby Kim",
+            "channel unblock Lobby Kim",
+            "channel link list r",
+            "channel unlist r",
+            "report list",
+            "report show id",
+            "user warn Kim hello --report id",
+        ] {
+            assert!(
+                Args::try_parse_from(
+                    std::iter::once("hermod-server").chain(args.split_whitespace())
+                )
+                .is_err(),
+                "{args}"
+            );
+        }
+        for args in ["channel list", "channel list --rooms", "channel capacity"] {
+            assert!(
+                Args::try_parse_from(
+                    std::iter::once("hermod-server").chain(args.split_whitespace())
+                )
+                .is_ok(),
+                "{args}"
+            );
+        }
+    }
 
     #[test]
     fn suspensions_are_read_as_lengths_of_time() {

@@ -515,9 +515,10 @@ async fn keep(
     tracing::info!(peer = %origin, "another server passed on a report");
     crate::admin::tell_staff_of_report(
         state,
-        &report.about,
+        &id,
         format!("A new report is waiting, passed on by {origin}."),
-    );
+    )
+    .await;
     crate::admin::broadcast_state(state).await;
     Ok(())
 }

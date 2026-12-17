@@ -8,6 +8,22 @@ use sqlx::Row;
 
 use super::{Db, forget_room, moved_from};
 
+/// Operator maintenance applies only to a named public channel on this server.
+pub enum LinkChange<'a> {
+    Read,
+    Allow(&'a str),
+    Remove(&'a str),
+    Clear,
+}
+
+pub struct PublicLinks {
+    pub name: String,
+    pub local: bool,
+    pub listed: Vec<String>,
+    pub signed: Vec<String>,
+    pub changed: bool,
+}
+
 /// The Unix time members who opened a channel before it no longer count.
 fn members_since() -> i64 {
     crate::history::now() - i64::from(ACTIVE_MEMBER_DAYS) * 86_400
@@ -112,22 +128,6 @@ impl Db {
                 .fetch_optional(&self.pool)
                 .await?;
         Ok(own.flatten().map(|n| u32::try_from(n).unwrap_or(u32::MAX)))
-    }
-
-    /// Gives the channel in `room` its own number of members, or with
-    /// none puts it back on the server's. False if there is no such
-    /// channel.
-    pub async fn set_channel_members_most(
-        &self,
-        room: &str,
-        most: Option<u32>,
-    ) -> anyhow::Result<bool> {
-        let done = sqlx::query("UPDATE channels SET members_most = ? WHERE room_id = ?")
-            .bind(most.map(i64::from))
-            .bind(room)
-            .execute(&self.pool)
-            .await?;
-        Ok(done.rows_affected() > 0)
     }
 
     /// Forgets that account `user_id` is a member of channel `room`:
@@ -256,56 +256,18 @@ impl Db {
 
     // --- kept out ---------------------------------------------------------
 
-    /// Keeps account `user_id` out of channel `room`. False if it was
-    /// already.
-    pub async fn remove_from_channel(&self, room: &str, user_id: i64) -> anyhow::Result<bool> {
-        let done =
-            sqlx::query("INSERT OR IGNORE INTO channel_removals (room, user_id) VALUES (?, ?)")
+    // Pre-cutover exclusions still deny admission. No staff mutation remains.
+    #[cfg(test)]
+    pub(crate) async fn seed_old_exclusion(&self, room: &str, user: i64) -> anyhow::Result<bool> {
+        Ok(
+            sqlx::query("INSERT INTO channel_removals(room, user_id) VALUES (?,?)")
                 .bind(room)
-                .bind(user_id)
+                .bind(user)
                 .execute(&self.pool)
-                .await?;
-        Ok(done.rows_affected() > 0)
-    }
-
-    /// Lets account `user_id` into channel `room` again. False if it was
-    /// not kept out.
-    pub async fn allow_in_channel(&self, room: &str, user_id: i64) -> anyhow::Result<bool> {
-        let done = sqlx::query("DELETE FROM channel_removals WHERE room = ? AND user_id = ?")
-            .bind(room)
-            .bind(user_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(done.rows_affected() > 0)
-    }
-
-    /// Keeps the account of another server with the address `address`
-    /// out of channel `room`. False if it was already.
-    pub async fn remove_remote_from_channel(
-        &self,
-        room: &str,
-        address: &str,
-    ) -> anyhow::Result<bool> {
-        let done = sqlx::query(
-            "INSERT OR IGNORE INTO channel_removals_remote (room, address) VALUES (?, ?)",
+                .await?
+                .rows_affected()
+                == 1,
         )
-        .bind(room)
-        .bind(hermod_proto::account_key(address))
-        .execute(&self.pool)
-        .await?;
-        Ok(done.rows_affected() > 0)
-    }
-
-    /// Lets that account into channel `room` again. False if it was
-    /// not kept out.
-    pub async fn allow_remote_in_channel(&self, room: &str, address: &str) -> anyhow::Result<bool> {
-        let done =
-            sqlx::query("DELETE FROM channel_removals_remote WHERE room = ? AND address = ?")
-                .bind(room)
-                .bind(hermod_proto::account_key(address))
-                .execute(&self.pool)
-                .await?;
-        Ok(done.rows_affected() > 0)
     }
 
     /// Whether the account of another server with the address
@@ -344,20 +306,6 @@ impl Db {
 
     // --- suspended channels ----------------------------------------------
 
-    /// Suspends the channel in `room`, or lifts that. False if it was
-    /// so already, or `room` is no channel's.
-    pub async fn set_channel_suspended(&self, room: &str, on: bool) -> anyhow::Result<bool> {
-        let done = sqlx::query(
-            "UPDATE channels SET suspended_at = CASE WHEN ?2 THEN unixepoch() ELSE 0 END
-              WHERE room_id = ?1 AND (suspended_at != 0) != ?2",
-        )
-        .bind(room)
-        .bind(on)
-        .execute(&self.pool)
-        .await?;
-        Ok(done.rows_affected() > 0)
-    }
-
     /// Whether the channel in `room` is suspended.
     pub async fn channel_suspended(&self, room: &str) -> anyhow::Result<bool> {
         Ok(sqlx::query_scalar(
@@ -390,35 +338,117 @@ impl Db {
 
     // --- channels ---------------------------------------------------------
 
-    /// Every channel as the server's staff see it, with `online` saying
+    /// Resolve and apply in one snapshot, without a room handle for the caller.
+    pub async fn public_links(
+        &self,
+        name: &str,
+        change: LinkChange<'_>,
+    ) -> anyhow::Result<PublicLinks> {
+        let key = hermod_proto::channel_key(name);
+        let mut tx = self.pool.begin().await?;
+        let (room, name, local) = sqlx::query_as::<_, (String, String, bool)>(
+            "SELECT room_id,name,local FROM channels WHERE name IS NOT NULL",
+        )
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .find(|(_, n, _)| hermod_proto::channel_key(n) == key && !hermod_proto::valid_room(n))
+        .ok_or_else(|| anyhow::anyhow!("No such public channel."))?;
+        let changed = match change {
+            LinkChange::Read => false,
+            LinkChange::Allow(_) if local => false,
+            LinkChange::Allow(domain) => {
+                sqlx::query("INSERT OR IGNORE INTO channel_servers(room,domain) VALUES(?,?)")
+                    .bind(&room)
+                    .bind(domain)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected()
+                    > 0
+            }
+            LinkChange::Remove(domain) => {
+                sqlx::query("DELETE FROM channel_servers WHERE room=? AND domain=?")
+                    .bind(&room)
+                    .bind(domain)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected()
+                    > 0
+            }
+            LinkChange::Clear => {
+                sqlx::query("DELETE FROM channel_servers WHERE room=?")
+                    .bind(&room)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected()
+                    > 0
+            }
+        };
+        let listed =
+            sqlx::query_scalar("SELECT domain FROM channel_servers WHERE room=? ORDER BY domain")
+                .bind(&room)
+                .fetch_all(&mut *tx)
+                .await?;
+        let state: Option<String> =
+            sqlx::query_scalar("SELECT state FROM channels WHERE room_id=? AND name=?")
+                .bind(&room)
+                .bind(&name)
+                .fetch_one(&mut *tx)
+                .await?;
+        let signed = state
+            .and_then(|json| serde_json::from_str::<ChannelState>(&json).ok())
+            .and_then(|state| state.rules_for(&room, None))
+            .map(|rules| rules.servers)
+            .unwrap_or_default();
+        tx.commit().await?;
+        if changed {
+            self.bump_federation().await?
+        }
+        Ok(PublicLinks {
+            name,
+            local,
+            listed,
+            signed,
+            changed,
+        })
+    }
+
+    /// No filters and no per-account counts. Only stored history is measured.
+    pub async fn private_capacity(&self) -> anyhow::Result<(i64, i64)> {
+        Ok(sqlx::query_as("SELECT COUNT(*),COALESCE(SUM((SELECT SUM(size) FROM room_items WHERE room=c.room_id)),0)
+            FROM channels c WHERE c.name IS NULL").fetch_one(&self.pool).await?)
+    }
+
+    /// Hosted public channels as the server's staff see it, with `online` saying
     /// how many connections are in a room now.
     pub async fn server_channels(
         &self,
         online: impl Fn(&str) -> u32,
     ) -> anyhow::Result<Vec<ServerChannel>> {
+        Ok(self
+            .public_rows(online)
+            .await?
+            .into_iter()
+            .map(|(row, _)| row)
+            .collect())
+    }
+
+    /// Public channel rows paired with their actual reach in the same snapshot.
+    pub async fn public_rows(
+        &self,
+        online: impl Fn(&str) -> u32,
+    ) -> anyhow::Result<Vec<(ServerChannel, bool)>> {
         let rows = sqlx::query(
-            "SELECT c.room_id, c.name, c.created_at, c.state, c.suspended_at, c.members_most,
+            "SELECT c.room_id, c.name,c.local, c.created_at, c.state, c.suspended_at, c.members_most, x.reference, x.revision,
                     (SELECT COUNT(*) FROM channel_members m
                       WHERE m.room = c.room_id AND m.last_open >= ?) AS members
-               FROM channels c WHERE c.room_id IS NOT NULL ORDER BY c.name IS NULL, c.name, c.created_at",
+               FROM channels c JOIN channel_controls x ON x.channel = c.id
+              WHERE c.name IS NOT NULL ORDER BY c.name, c.created_at",
         )
         .bind(members_since())
         .fetch_all(&self.pool)
         .await?;
-        // Accounts of this server by name, then those of other servers
-        // by address.
-        let removals = sqlx::query(
-            "SELECT room, username FROM
-               (SELECT r.room AS room, u.username AS username, 0 AS remote
-                  FROM channel_removals r JOIN users u ON u.id = r.user_id
-                UNION ALL
-                SELECT room, address, 1 FROM channel_removals_remote)
-              ORDER BY remote, username",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows
-            .into_iter()
+        rows.into_iter()
             .map(|r| {
                 let room: String = r.get("room_id");
                 let state = r
@@ -435,26 +465,26 @@ impl Db {
                             .collect()
                     })
                     .unwrap_or_default();
-                let removed = removals
-                    .iter()
-                    .filter(|x| x.get::<String, _>("room") == room)
-                    .map(|x| x.get("username"))
-                    .collect();
-                ServerChannel {
-                    online: online(&room),
-                    name: r.get("name"),
-                    created_at: r.get("created_at"),
-                    owners,
-                    members: u32::try_from(r.get::<i64, _>("members")).unwrap_or(u32::MAX),
-                    members_most: r
-                        .get::<Option<i64>, _>("members_most")
-                        .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
-                    removed,
-                    suspended: r.get::<i64, _>("suspended_at") != 0,
-                    room,
-                }
+                Ok((
+                    ServerChannel {
+                        reference: hermod_proto::PublicChannelRef(
+                            r.try_get::<&[u8], _>("reference")?.try_into()?,
+                        ),
+                        revision: r.get::<i64, _>("revision") as u64,
+                        online: online(&room),
+                        name: r.get("name"),
+                        created_at: r.get("created_at"),
+                        owners,
+                        members: u32::try_from(r.get::<i64, _>("members")).unwrap_or(u32::MAX),
+                        members_most: r
+                            .get::<Option<i64>, _>("members_most")
+                            .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
+                        suspended: r.get::<i64, _>("suspended_at") != 0,
+                    },
+                    r.get("local"),
+                ))
             })
-            .collect())
+            .collect()
     }
 
     /// Closes the channel in `room`: it leaves the directory, and its room,
@@ -464,19 +494,27 @@ impl Db {
     /// not a channel's.
     pub async fn close_channel(&self, room: &str) -> anyhow::Result<Option<Vec<String>>> {
         let mut tx = self.begin_write().await?;
+        let gone = Self::close_in(&mut tx, room).await?;
+        tx.commit().await?;
+        Ok(gone)
+    }
+
+    pub(super) async fn close_in(
+        conn: &mut sqlx::SqliteConnection,
+        room: &str,
+    ) -> anyhow::Result<Option<Vec<String>>> {
         let done = sqlx::query("DELETE FROM channels WHERE room_id = ?")
             .bind(room)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         if done.rows_affected() == 0 {
             return Ok(None);
         }
         let mut gone = vec![room.to_string()];
-        gone.extend(moved_from(&mut tx, room).await?);
+        gone.extend(moved_from(conn, room).await?);
         for r in &gone {
-            forget_room(&mut tx, r).await?;
+            forget_room(conn, r).await?;
         }
-        tx.commit().await?;
         Ok(Some(gone))
     }
 
@@ -574,26 +612,25 @@ mod tests {
         );
         assert_eq!(db.member_status("room", local[0]).await.unwrap(), (5, true));
 
-        // The staff block Ana and Bo from the channel: neither holds a
-        // place meanwhile, and both do again when let back in.
-        assert!(db.remove_from_channel("room", local[2]).await.unwrap());
-        assert!(
-            db.remove_remote_from_channel("room", "Bo@Example.net")
-                .await
-                .unwrap()
-        );
+        // An exclusion from before the change still counts during review.
+        assert!(db.seed_old_exclusion("room", local[2]).await.unwrap());
+        sqlx::query("INSERT INTO channel_removals_remote(room,address) VALUES('room',?)")
+            .bind(hermod_proto::account_key("Bo@Example.net"))
+            .execute(&db.pool)
+            .await
+            .unwrap();
         assert_eq!(members(db.clone()).await, 3);
         // Nor does Bo count against his server's share of the places.
         assert_eq!(
             db.members_of_server("room", "example.net").await.unwrap(),
             1
         );
-        assert!(db.allow_in_channel("room", local[2]).await.unwrap());
-        assert!(
-            db.allow_remote_in_channel("room", "bo@example.net")
-                .await
-                .unwrap()
-        );
+        for sql in [
+            "DELETE FROM channel_removals",
+            "DELETE FROM channel_removals_remote",
+        ] {
+            sqlx::query(sql).execute(&db.pool).await.unwrap();
+        }
         assert_eq!(members(db.clone()).await, 5);
         assert_eq!(
             db.members_of_server("room", "example.net").await.unwrap(),

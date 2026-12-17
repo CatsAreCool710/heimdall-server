@@ -562,6 +562,18 @@ async fn report_about(site: &Site, id: &str, about: &str, note: &str) -> String 
         Some(sam) => sam,
         None => site.db.create_user("Sam", PASSWORD).await.unwrap(),
     };
+    let room = hermod_proto::valid_room(about).then_some(about);
+    let subject = match room {
+        Some(room) => ReportAbout::PrivateChannel { room: room.into() },
+        None => ReportAbout::Person {
+            address: about.into(),
+        },
+    };
+    let about = if room.is_some() {
+        "kim@example.org"
+    } else {
+        about
+    };
     let items = [
         ReportedItem {
             seq: None,
@@ -588,13 +600,11 @@ async fn report_about(site: &Site, id: &str, about: &str, note: &str) -> String 
             id,
             reporter: Some(sam.id),
             from: "sam@example.org",
-            about: &ReportAbout::Person {
-                address: about.into(),
-            },
+            about: &subject,
             category: ReportCategory::Harassment,
             note,
             items: &items,
-            room: None,
+            room,
             channel: None,
             hub: None,
             forward: false,
@@ -775,15 +785,22 @@ async fn the_reports_pages_are_for_staff_and_show_what_a_report_holds() {
     assert!(!page.contains("href=\"/admin\""), "{page}");
     assert!(page.contains("1 open report."), "{page}");
     assert!(
-        page.contains("kim@example.org: 1 open report from 1 reporter since"),
+        page.contains("kim@example.org") && !page.contains("sam@example.org"),
         "{page}"
     );
     assert!(
         page.contains(&format!("<a href=\"{one}\">Report {id}, ")),
         "{page}"
     );
-    // The list says how much a report holds, not what.
-    assert!(page.contains("2 items, 1 recording, with a note"), "{page}");
+    // The summary gives the category and consent. Evidence requires a read.
+    assert!(
+        page.contains("Harassment or threats, open. No permission to pass it on."),
+        "{page}"
+    );
+    assert!(
+        !page.contains("2 items") && !page.contains("with a note"),
+        "{page}"
+    );
     assert!(
         !page.contains("get lost") && !page.contains("alert(1)"),
         "{page}"
@@ -1275,4 +1292,32 @@ async fn staff_act_on_a_report_and_an_account_from_the_web_pages() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _) = post("Moe", one, form(&[("action", "delete"), ("sure", "yes")])).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn private_report_html_never_has_a_routing_id_or_an_unverified_action() {
+    let site = start().await;
+    site.db.create_user("Moe", PASSWORD).await.unwrap();
+    site.db.set_moderator("Moe", true).await.unwrap();
+    let room = "x".repeat(43);
+    let id = report_about(
+        &site,
+        "019b0f5e-7c3a-7abc-8def-0123456789ab",
+        &room,
+        "Check this.",
+    )
+    .await;
+    let who = site.log_in("Moe").await;
+    for path in ["/admin/reports".to_owned(), format!("/admin/reports/{id}")] {
+        let (status, page) = site.get(&path, Some(&who)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("an invite-only channel"));
+        assert!(!page.contains(&room));
+        assert!(
+            !page.contains("channel-suspend")
+                && !page.contains("channel-delete")
+                && !page.contains("channel-lift")
+        );
+    }
+    assert!(!format!("{:?}", site.db.audit_list(0).await.unwrap()).contains(&room));
 }

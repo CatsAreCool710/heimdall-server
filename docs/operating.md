@@ -46,24 +46,10 @@ the server's own user, `sudo -u hermod hermod-server ...`; see
   [announcements](#announcements-and-the-message-of-the-day).
 - `motd [TEXT]`, `motd --clear` and `motd --reset`: show or set the
   message of the day.
-- `channel list`, `channel delete NAME`, `channel reset NAME`,
-  `channel reset-room ROOM` and `channel purge NAME`: see
-  [channels and rooms](#channels-and-rooms).
-- `channel block NAME ACCOUNT` and `channel unblock NAME ACCOUNT`: see
-  [blocking an account from one channel](#blocking-an-account-from-one-channel).
-- `channel suspend NAME` and `channel unsuspend NAME`: see
-  [suspending a channel](#suspending-a-channel).
-- `channel unlist NAME`: see
-  [the public list](#the-public-list).
-- `channel max-members NAME N` and `channel max-members NAME default`:
-  see [a channel's own member limit](#a-channels-own-member-limit).
-- `channel link list ROOM`, `channel link revoke ROOM ID` and
-  `channel link revoke-all ROOM`: see
-  [invite links to an invite-only channel](#invite-links-to-an-invite-only-channel).
+- `channel list`, `channel list --rooms` and `channel capacity` are described under [Channels and rooms](#channels-and-rooms).
 - `channel servers NAME`, `channel allow-server NAME DOMAIN`,
   `channel remove-server NAME DOMAIN` and `channel any-server NAME`:
   see [which servers a channel takes people from](#which-servers-a-channel-takes-people-from).
-- `room purge ROOM`: delete a room's stored history.
 - `federation list`, `federation block DOMAIN`, `federation allow DOMAIN`,
   `federation unblock DOMAIN`, `federation block-account ADDRESS`,
   `federation unblock-account ADDRESS`, `federation forget DOMAIN`,
@@ -72,8 +58,7 @@ the server's own user, `sudo -u hermod hermod-server ...`; see
 - `federation pair create`, `federation pair use`,
   `federation pair list` and `federation pair revoke ID`: see
   [pairing with another server](#pairing-with-another-server).
-- `report list`, `report show ID`, `report resolve ID OUTCOME`,
-  `report forward ID`, `report delete ID`, `audit list`,
+- `audit list`,
   `user no-reports NAME` and `user reports-ok NAME`: see
   [reports](accounts.md#reports).
 
@@ -537,9 +522,7 @@ is stored.
 - When a member deletes their own message for everyone, or a channel's
   staff delete one.
 - When a contact conversation is closed.
-- When a channel is deleted, by its Owners, by the server's staff, or with
-  `channel delete`; or its history is purged with `channel purge` or
-  `room purge`.
+- When the channel's Owners or authorized staff delete the channel.
 - When a channel moves to a new room, which gives it a new key: the old
   room's history and welcome message are deleted, and members encrypt the
   welcome message again in the new room.
@@ -677,40 +660,15 @@ account, a whole address may have `@` in front, as in
 "#General@example.org is a channel, not a person. A person's address
 looks like kim@example.org."
 
-- `channel list`: lists the public channels' addresses, one on each
-  line: `&General` for a channel on this server only,
-  `#General@example.org` for one that is open to other servers. An
-  invite-only channel that is on the public list has a line too, such
-  as "&Choir: invite only, on the public list. For the choir". The last
-  line counts the rest: "N invite-only, not listed." With none, "No
-  channels yet."
-- `channel list --rooms`: lists every channel on one line each, with its
-  room id, its Owners, how many members it has and, if it is suspended,
-  "suspended". A public channel starts with its address, such as
-  "&General: room ROOM, owned by kim@example.org, 12 members". An
-  invite-only channel starts with "Invite-only, this server only: room
-  ROOM" or, when it is open to other servers, "Invite-only: room ROOM".
-  When it is on the public list it starts with "Invite-only, on the
-  public list as &Choir: room ROOM". Members are the accounts that
-  opened the channel in the last 30 days.
-- `channel delete NAME`: takes a public channel out of the directory,
-  deletes its conversation, stored history and members, and forgets the
-  rooms it moved away from. Those in it are removed from the conversation;
-  a channel created later with the name starts a new one.
-- `channel reset NAME`: starts a broken or taken-over public channel's
-  conversation over with a fresh group. Members join the new one the next
-  time they connect.
-- `channel reset-room ROOM`: the same by room id, for an invite-only
-  channel.
-- `channel purge NAME`: deletes a public channel's stored history and
-  welcome message, and answers "Deleted N stored items from NAME."
-- `room purge ROOM`: deletes any room's stored history and welcome
-  message, by room id. For a room a channel moved away from, it forgets
-  the room altogether.
+`channel list` shows the public channels hosted here. `channel list
+--rooms` adds activity, suspension status and member limits. Both
+omit private channels, including those with a published alias. Neither
+shows room ids. `channel capacity` shows the total number of private
+channels and their combined stored history size.
 
-`channel delete` needs a name, so it cannot delete an invite-only
-channel; the server's Moderators can, from the apps. `channel reset-room`
-and `room purge` work on one by room id.
+Use the signed-in staff tools to manage public channels and to
+review a report. The operator commands cannot open cases, manage
+tickets, reset groups or purge conversations.
 
 ### The public list
 
@@ -777,17 +735,8 @@ that is deleted, or that is made public, leaves the list, and the
 requests to join it are deleted. A channel that moves to a new key stays
 on the list with its requests.
 
-- `channel unlist NAME` takes an invite-only channel off the list:
-  "Took #Choir@example.org off the public list. Requests to join it that
-  waited are dropped. Its Owners can list it again." NAME is the name on
-  the list, or the room id. It is in `audit list` as "operator took off
-  the public list ROOM: #Choir@example.org." Members who have the
-  channel open learn of it the next time they open it. To keep a channel
-  off the list, suspend it with `channel suspend`.
-
-The commands that take an invite-only channel's room id also take the
-name it is listed under: `channel suspend Choir`,
-`channel link list Choir`, `channel max-members Choir 50`.
+Only the channel's own staff manage its listing. Publishing an alias
+does not make a private channel a public one.
 
 With federation on, the servers yours talks to can ask for the list, and
 their people can ask to join a listed channel. See
@@ -795,28 +744,11 @@ their people can ask to join a listed channel. See
 
 ### A channel's own member limit
 
-A channel can have as many members as `[channels] private_members` says
-for an invite-only channel, 100 to start with, and `[channels]
-public_members` for a public one, 1,000 to start with. You can give one
-channel its own number, larger or smaller.
-
-- `channel max-members NAME N` sets it: "General can have 40 members."
-  `N` is at most 100,000. `0` is no limit: "General can have any number
-  of members."
-- `channel max-members NAME default` puts the channel back on the
-  server's number for its kind: "General can have as many members as the
-  server allows a channel of its kind."
-
-`NAME` is a public channel's name, or an invite-only channel's room id,
-which `channel list --rooms` shows. For an invite-only channel the
-answers start with "That invite-only channel" in place of a name. The
-number stays with the channel when its Owner moves it, makes it public
-or makes it invite-only. Those who are members already stay, whatever the
-number: a lower number only keeps new members out. Each change is in
-`audit list`, as "operator set how many members there can be in
-#General@example.org: 40." Admins and Owners can do the same under
-**Members per channel** on the `/admin` web page. There is no command
-that shows who a channel's members are.
+The default limits are `[channels] public_members` and
+`[channels] private_members`. Admins may change a public channel's
+limit from the admin page. Current members keep their places when
+the number drops. Use 0 for unlimited or leave the field empty to
+follow the server setting.
 
 ### Invite links to an invite-only channel
 
@@ -906,32 +838,8 @@ says "You are making links too fast. Wait a few minutes." Of the links
 that ended, the server keeps the newest 200 for each channel and
 forgets the older ones at once.
 
-The channel's own Admins and Owners manage its links from their apps.
-Any member can make a link unless the channel's Admins keep that to the
-channel's staff. You can list and revoke links from the command line:
-
-- `channel link list ROOM` lists the open links, one a line, as in "12:
-  made by kim@example.org at 2026-12-12 09:30 UTC, label Choir, ends
-  2026-12-19 09:30 UTC, 3 uses left, used 2 times." A link with no end
-  says "does not end", and one with no number says "any number of uses".
-  With none it says "No open invite links."
-- `channel link revoke ROOM ID` revokes one link by its number: "Revoked
-  invite link 12. Nobody can join with it now. Those who joined with it
-  stay."
-- `channel link revoke-all ROOM` revokes every link of the channel:
-  "Revoked 3 invite links. The channel's key did not change, nobody is
-  banned, and its members stay."
-
-`ROOM` is the channel's room id, which `channel list --rooms` shows.
-Each revocation is in `audit list`, as "operator revoked invite links to
-ROOM: link 12." or "operator revoked invite links to ROOM: all, 3." A
-public channel has no invite links: "#General@example.org is a public
-channel: anyone can join it, and it has no invite links."
-
-Revoking links does not put anyone out. To close a channel, see
-[suspending a channel](#suspending-a-channel). Links and invitations
-made before your server had join tickets hold a key and no ticket, and
-let nobody new in. Members share new links.
+The channel's own Admins and Owners manage its links in their apps.
+The operator cannot list tickets or revoke them individually.
 
 ### Guest passes
 
@@ -1070,35 +978,16 @@ things:
   its rules, and revoke its links.
 - Reports from its members, to the channel's staff and to you. A report
   shows you only what the reporter chose to include.
-- `channel suspend ROOM`, which closes the channel for everyone when a
-  report shows that the channel itself is the problem.
+- A suspension through an authorized member report if needed.
 - The member limit, `[channels] private_members`, 100 to start with, and
   the limits a link has: its expiry and its number of uses.
 
 ### Suspending a channel
 
-Suspending a channel closes it for everyone until you lift the
-suspension. Use it when a channel itself is the problem and you want
-time to look into it without deleting anything.
-
-- `channel suspend NAME [--reason TEXT]` suspends the channel: "General
-  is suspended. Nobody can open it until you lift the suspension.
-  Nothing in it is deleted. A running server puts out those who have it
-  open within 30 seconds." `--reason` is for the record of what the
-  staff did, at most 500 characters. Nobody in the channel is shown it.
-- `channel unsuspend NAME` lifts it: "General can be opened again."
-
-Lifting a suspension gives the channel back to its own Owners, as it
-was. You can suspend, lift and delete a channel, but never take it
-over or give it to another account: its Owners are named on a staff
-list they sign, which the server cannot sign or change. Only an Owner
-hands a channel to someone else, from their app.
-
-`NAME` is a public channel's name, or an invite-only channel's room id.
-The server knows an invite-only channel only by its room id.
-`channel list --rooms` shows the room ids, and a report about an
-invite-only channel names its room id too. For an invite-only channel
-the answers start with "That invite-only channel" in place of a name.
+A Moderator, Admin or server Owner can suspend a public channel
+from the staff list. For a private channel, open the member's
+report. Only a verified case at the host can authorize suspension
+or deletion. A contact report has no such power.
 
 While a channel is suspended:
 
@@ -1116,53 +1005,15 @@ While a channel is suspended:
   its name. When you lift the suspension the channel goes on as it was.
 - The channel stays in the directory and in people's channel lists.
 
-Suspending and lifting are written to the record of what the staff did
-(`audit list`), with the reason. A public channel is recorded by its
-address, such as `#General@example.org`, and an invite-only channel by
-its room id.
+The audit records a public address or a case reference. Free text
+and private room ids stay out of the operator audit. A suspension
+never gives the server access to the channel's encryption keys.
 
-Your server's Moderators, Admins and Owners can suspend a channel from
-the apps too, in the staff's list of channels.
+### Individual membership
 
-Suspending a channel does not let anyone read it. The server cannot
-read what is said in a channel, suspended or not.
-
-### Blocking an account from one channel
-
-Your staff can keep one account out of one channel that your server
-hosts. The account is put out of the channel and cannot open it until
-it is unblocked. Nothing else about the account changes: it keeps its
-contacts, its other channels and its login.
-
-- `channel block NAME ACCOUNT` blocks the account: "Kim is blocked from
-  that channel until you let them back in. A running server puts them
-  out within 30 seconds, if they have it open."
-- `channel unblock NAME ACCOUNT` lets the account in again: "Kim can
-  open that channel again."
-
-`NAME` is a public channel's name, or an invite-only channel's room id.
-`ACCOUNT` is the name of an account on your server, or the full address
-of an account on another server, such as `kim@example.net`. With
-[federation](#federation) on, people on other servers can join the
-channels your server hosts, and this is how you keep one of them out of
-one channel. To keep an account of another server out of all your
-public channels, use `user restrict` with its full address. To stop
-hearing from an account or a whole server everywhere, use the
-[federation blocks](#federation).
-
-Someone who is blocked from a channel and tries to open it is told
-"Server staff have blocked you from this channel." This is separate
-from a ban by the channel's own Owners, Admins and Moderators, which is
-part of the channel's signed rules. A block here is kept only by your
-server, and only your server's staff can lift it.
-
-`channel list --rooms` shows who is blocked from each channel, after
-"blocked:". Blocking and unblocking are written to the record of what
-the staff did (`audit list`), with the account and the channel.
-
-Your server's Moderators, Admins and Owners can do the same from the
-apps, in the staff's list of channels. There they type an account's
-name, or its full address for an account on another server.
+Channel staff apply signed membership rules. Server staff cannot
+block or restore a particular member of a channel. Existing exclusions
+remain in force during the transition.
 
 ### Which servers a channel takes people from
 
@@ -1290,8 +1141,7 @@ what the channel keeps from then on: the encrypted messages and when
 each was sent. Your server stops sending it when that server has nobody
 left who may be in the channel. That is the case when every account of
 that server that opened the channel in the last 30 days is banned by
-the channel's rules, blocked from the channel by your staff with
-`channel block`, cut off with `federation block-account` or, for a
+the channel's rules, cut off with `federation block-account` or, for a
 public channel, kept out of public channels with `user restrict`. Your
 server then drops what waited for that server of the channel and tells
 it to delete what it kept of it. This happens within 30 seconds of the

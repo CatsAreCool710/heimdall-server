@@ -195,7 +195,7 @@ pub(crate) async fn refused(
     id: u64,
     reason: DueRefusal,
 ) -> anyhow::Result<()> {
-    tracing::debug!(room, id, ?reason, "a due was refused");
+    tracing::debug!(id, ?reason, "a due was refused");
     if state.rooms.lock().due_refused(room, id, conn) {
         state.db.dues_done(room, &[id]).await?;
     }

@@ -88,13 +88,9 @@ Admins and Owners) or **Log in** and **Sign up**.
   - **Bot requests**: each request, with what the bot does and who runs
     it, and **Approve NAME as a bot** and **Reject NAME as a bot**.
   - **Members per channel**: the server's numbers, then one form.
-    **Channel** lists every channel with how many members it has and can
-    have, as in "#General@example.org: 12 members, at most 1000". An
-    invite-only channel is listed by when it was created and its Owners,
-    since the server does not know its name. **Most members this channel
-    can have** takes a number, with 0 for no limit; leave it empty to
-    follow the server's number for its kind. Then **Set the most
-    members**.
+    **Channel** lists only hosted public channels with current counts
+    and limits. **Most members this channel can have** takes a number.
+    Use 0 for unlimited or leave it empty to follow the server setting.
   - **Accounts**: each account with its role, whether it is disabled,
     suspended and until when, or kept out of public channels, then
     **Disable** or **Enable** followed by the name (not for your own
@@ -102,14 +98,11 @@ Admins and Owners) or **Log in** and **Sign up**.
     **Warn, suspend or restrict NAME** to the account's page.
 - `/admin/reports`, **Reports**, for the server's Owners, Admins and
   Moderators. The site header shows **Reports** to them. It lists the
-  open reports, grouped by whom or what they are about, as
-  `hermod-server report list` does: a line that sums up each group,
-  then a link for each report that says who sent it, what kind of thing
-  happened and how much it holds. **Also show the reports that are
-  resolved or withdrawn** shows all of them. The list shows nothing that
-  a report holds.
-- `/admin/reports/ID`, **Report about NAME**: one report in full, as
-  `hermod-server report show ID` prints it. Its sections:
+  open cases available to that reviewer. The option to include resolved
+  or withdrawn reports uses the same access checks.
+- `/admin/reports/ID`, **Report about NAME**, shows one case. A verified
+  private case offers actions for that channel only. Deletion requires
+  an explicit confirmation. Closing a report does not lift a suspension.
   - **The report**: who sent it, about whom, what happened, its items
     and its note, the reporter's earlier reports, how old both accounts
     are, and what the staff did before about the same person or

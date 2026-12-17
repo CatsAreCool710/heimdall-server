@@ -453,9 +453,8 @@ has that many members in a channel, another of its accounts does not
 get in, and its app says "General on example.org takes no more
 members from example.net: it has 500 members from there, the most it
 allows one other server." Your own server's accounts are not held to a share, and a
-channel with no member limit has none. An Admin can give one channel its own number with
-`hermod-server channel max-members NAME N`, or on the `/admin` web
-page; see [a channel's own member limit](operating.md#a-channels-own-member-limit).
+limit has none. Admins can change a public channel's own limit on
+the `/admin` web page. See [member limits](operating.md#a-channels-own-member-limit).
 
 - `auto_join` (`[]` to start with, none): public channels everyone's apps
   join once, such as `["Lobby"]`, at most 20.

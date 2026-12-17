@@ -7318,7 +7318,7 @@ async fn admin_done(ws: &mut Ws, request: AdminRequest) -> ServerMessage {
 
 /// The server's channels, as staff list them.
 async fn server_channels(ws: &mut Ws) -> Vec<hermod_proto::ServerChannel> {
-    send(ws, ClientMessage::Admin(AdminRequest::Channels)).await;
+    send(ws, ClientMessage::Admin(AdminRequest::PublicChannels)).await;
     wait_for(ws, |m| match m {
         ServerMessage::ServerChannels { channels } => Some(channels),
         _ => None,
@@ -7394,7 +7394,7 @@ async fn each_server_role_may_do_what_it_needs_and_no_more() {
     let club = plain_channel(&mut kim, "Club").await;
     let listed = server_channels(&mut sam).await;
     assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].name.as_deref(), Some("Club"));
+    assert_eq!(listed[0].name, "Club");
     assert_eq!((listed[0].members, listed[0].online), (1, 1));
     admin_says_no(
         &mut sam,
@@ -7415,7 +7415,11 @@ async fn each_server_role_may_do_what_it_needs_and_no_more() {
     ] {
         admin_says_no(&mut sam, request, "Only server Admins and Owners").await;
     }
-    admin_done(&mut sam, AdminRequest::CloseChannel { room: club.id() }).await;
+    let request = public_action(
+        &listed[0],
+        hermod_proto::ChannelAction::Delete { confirmed: true },
+    );
+    admin_done(&mut sam, request).await;
     assert_eq!(
         next_room_news(&mut kim.ws).await,
         RoomEvent::Closed { room: club.id() }
@@ -7501,7 +7505,7 @@ async fn each_server_role_may_do_what_it_needs_and_no_more() {
         "is a server Owner",
     )
     .await;
-    admin_says_no(&mut sam, AdminRequest::Channels, "Only server staff").await;
+    admin_says_no(&mut sam, AdminRequest::PublicChannels, "Only server staff").await;
 }
 
 #[tokio::test]
@@ -7629,65 +7633,54 @@ async fn nobody_on_a_channels_staff_acts_on_someone_above_them() {
 }
 
 #[tokio::test]
-async fn moderators_keep_someone_out_of_a_channel_until_allowed_back() {
+async fn moderators_cannot_act_on_a_private_room_or_a_stale_public_reference() {
     let server = start().await;
     server.db.set_moderator("Sam", true).await.unwrap();
-    let mut kim = connect(&server.url, "Kim").await;
-    let mut ana = connect(&server.url, "Ana").await;
     let mut sam = login(&server.url, "Sam").await;
-    admin_state(&mut sam).await;
+    let mut kim = connect(&server.url, "Kim").await;
+    let key = RoomKey::random();
+    private_channel(&mut kim, &key, &ChannelAdmin::generate()).await;
+    server
+        .db
+        .list_channel(&key.id(), "Garden", "example.org", None)
+        .await
+        .unwrap()
+        .unwrap();
     let club = plain_channel(&mut kim, "Club").await;
-    ana.open(&club).await;
-
-    admin_done(
-        &mut sam,
-        AdminRequest::RemoveFromChannel {
-            room: club.id(),
-            name: "Ana".into(),
-        },
-    )
-    .await;
-    assert_eq!(
-        next_room_news(&mut ana.ws).await,
-        RoomEvent::Kicked { room: club.id() }
-    );
-    let open = ana.open_request(&club, None);
-    send_room(&mut ana.ws, open.clone()).await;
-    refused(&mut ana.ws, &club.id(), "open", "blocked you from").await;
     let listed = server_channels(&mut sam).await;
-    assert_eq!(listed[0].removed, ["Ana"]);
-    assert_eq!(listed[0].members, 2, "she opened it before");
-    admin_says_no(
-        &mut sam,
-        AdminRequest::RemoveFromChannel {
-            room: club.id(),
-            name: "Sam".into(),
-        },
-        "yourself",
-    )
-    .await;
-
-    admin_done(
-        &mut sam,
-        AdminRequest::AllowInChannel {
-            room: club.id(),
-            name: "ana".into(),
-        },
-    )
-    .await;
-    ana.open(&club).await;
-
-    // Closed by staff: everyone in it is told, and the name may be made
-    // again.
-    admin_done(&mut sam, AdminRequest::CloseChannel { room: club.id() }).await;
-    for ws in [&mut kim.ws, &mut ana.ws] {
-        assert_eq!(
-            next_room_news(ws).await,
-            RoomEvent::Closed { room: club.id() }
-        );
+    assert_eq!(listed.len(), 1);
+    let json = serde_json::to_string(&listed).unwrap();
+    for word in [&key.id(), &club.id(), "Garden", "removed"] {
+        assert!(!json.contains(word));
     }
-    assert!(server_channels(&mut sam).await.is_empty());
+    let delete = |confirmed| {
+        public_action(
+            &listed[0],
+            hermod_proto::ChannelAction::Delete { confirmed },
+        )
+    };
+    admin_says_no(&mut sam, delete(false), "unavailable").await;
+    let once = delete(true);
+    admin_done(&mut sam, once.clone()).await;
+    wait_room(&mut kim.ws, |e| matches!(e, RoomEvent::Closed { .. })).await;
     plain_channel(&mut kim, "Club").await;
+    assert_eq!(
+        admin_said(&mut sam, once).await,
+        "Channel action already applied."
+    );
+    admin_says_no(&mut sam, delete(true), "unavailable").await;
+    assert_ne!(
+        server_channels(&mut sam).await[0].reference,
+        listed[0].reference
+    );
+    assert!(
+        server
+            .db
+            .channel_by_room(&key.id())
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[tokio::test]
@@ -7793,30 +7786,8 @@ async fn a_full_channel_takes_no_new_members_not_even_staff() {
     ana.open(&club).await;
     send_room(&mut ana.ws, RoomRequest::Leave { room: club.id() }).await;
     full(&mut sam, &club, 2).await;
-    // The staff block Ana from the channel: she holds no place while
-    // she is blocked, and Sam comes in.
-    admin_done(
-        &mut kim.ws,
-        AdminRequest::RemoveFromChannel {
-            room: club.id(),
-            name: "Ana".into(),
-        },
-    )
-    .await;
-    sam.open(&club).await;
-    // Let back in, she is a member as before, and the channel has one
-    // more than its number: nobody is put out for her.
-    admin_done(
-        &mut kim.ws,
-        AdminRequest::AllowInChannel {
-            room: club.id(),
-            name: "Ana".into(),
-        },
-    )
-    .await;
-    members(&server, &club, 3).await;
-    // She leaves for good, without having the channel open, and is
-    // one too many when she comes again.
+    // Nobody on the server staff can clear a particular place.
+    // Ana leaves for good, freeing a place for Sam.
     send_room(
         &mut ana.ws,
         RoomRequest::LeaveChannel {
@@ -7825,6 +7796,8 @@ async fn a_full_channel_takes_no_new_members_not_even_staff() {
         },
     )
     .await;
+    members(&server, &club, 1).await;
+    sam.open(&club).await;
     members(&server, &club, 2).await;
     full(&mut ana, &club, 2).await;
 
@@ -7871,69 +7844,67 @@ async fn a_full_channel_takes_no_new_members_not_even_staff() {
     sam.open(&lobby).await;
     full(&mut ana, &lobby, 2).await;
 
-    // An admin gives one channel its own number, which counts in place
-    // of the server's: more, none at all, and the server's again.
-    let own = |room: String, most| AdminRequest::SetChannelMembers { room, most };
-    admin_done(&mut kim.ws, own(den.id(), Some(2))).await;
-    sam.open(&den).await;
-    send_room(&mut sam.ws, RoomRequest::Leave { room: den.id() }).await;
-    full(&mut ana, &den, 2).await;
-    admin_done(&mut kim.ws, own(den.id(), Some(0))).await;
-    ana.open(&den).await;
-    send_room(&mut ana.ws, RoomRequest::Leave { room: den.id() }).await;
-    admin_done(&mut kim.ws, own(club.id(), Some(1))).await;
+    // Limits are per public channel. A private one cannot be selected.
+    let limit = |c: &hermod_proto::ServerChannel, most| AdminRequest::SetChannelMembers {
+        reference: c.reference,
+        revision: c.revision,
+        operation: operation(),
+        most,
+    };
     let listed = server_channels(&mut kim.ws).await;
-    let most = |room: &str| {
+    assert_eq!(listed.len(), 2);
+    let club_row = listed.iter().find(|c| c.name == "Club").unwrap();
+    admin_done(&mut kim.ws, limit(club_row, Some(1))).await;
+    let listed = server_channels(&mut kim.ws).await;
+    let most = |name: &str| {
         listed
             .iter()
-            .find(|c| c.room == room)
+            .find(|c| c.name == name)
             .map(|c| (c.members, c.members_most))
     };
-    assert_eq!(most(&den.id()), Some((3, Some(0))));
-    assert_eq!(most(&club.id()), Some((2, Some(1))));
-    assert_eq!(most(&lobby.id()), Some((2, None)));
+    assert_eq!(most("Club"), Some((2, Some(1))));
+    assert_eq!(most("Lobby"), Some((2, None)));
+    assert!(!serde_json::to_string(&listed).unwrap().contains(&den.id()));
     // A lower number puts nobody out: those who are members stay, and
     // nobody new comes in.
     send_room(&mut sam.ws, RoomRequest::Leave { room: club.id() }).await;
     sam.open(&club).await;
     full(&mut ana, &club, 2).await;
-    admin_done(&mut kim.ws, own(den.id(), None)).await;
-    assert_eq!(
-        server_channels(&mut kim.ws)
-            .await
-            .iter()
-            .find(|c| c.room == den.id())
-            .map(|c| c.members_most),
-        Some(None)
-    );
-    // Moderators do not set it, a channel that is not there has none,
-    // and each change is on the record.
-    admin_state(&mut ana.ws).await;
-    admin_says_no(&mut ana.ws, own(den.id(), Some(9)), "").await;
-    admin_says_no(
-        &mut kim.ws,
-        own("no-such-room".into(), Some(9)),
-        "That channel no longer exists.",
-    )
-    .await;
-    admin_says_no(
-        &mut kim.ws,
-        own(den.id(), Some(hermod_proto::MOST_CHANNEL_LIMIT + 1)),
-        "A channel can have at most 100000 members, or 0 for no limit.",
-    )
-    .await;
-    let record = server.db.audit_about("&Club", 10).await.unwrap();
-    assert!(
-        record
-            .iter()
-            .any(|e| e.action == "set how many members there can be in" && e.detail == "1"),
-        "{record:?}"
-    );
-    let record = server.db.audit_about(&den.id(), 10).await.unwrap();
-    let details: Vec<_> = record.iter().map(|e| e.detail.as_str()).collect();
-    for detail in ["2", "no limit", "the server's number"] {
-        assert!(details.contains(&detail), "{details:?}");
+    for amount in [Some(3), Some(0), None] {
+        let channels = server_channels(&mut kim.ws).await;
+        let lobby = channels.iter().find(|c| c.name == "Lobby").unwrap();
+        admin_done(&mut kim.ws, limit(lobby, amount)).await;
+        let channels = server_channels(&mut kim.ws).await;
+        assert_eq!(
+            channels
+                .iter()
+                .find(|c| c.name == "Lobby")
+                .unwrap()
+                .members_most,
+            amount
+        );
     }
+    let current = server_channels(&mut kim.ws).await;
+    let row = &current[0];
+    admin_says_no(&mut ana.ws, limit(row, Some(9)), "Only server Admins").await;
+    admin_says_no(&mut kim.ws, limit(club_row, Some(9)), "unavailable").await;
+    admin_says_no(
+        &mut kim.ws,
+        limit(row, Some(hermod_proto::MOST_CHANNEL_LIMIT + 1)),
+        "unavailable",
+    )
+    .await;
+    assert_eq!(server.db.audit_about("&Club", 10).await.unwrap().len(), 1);
+    assert_eq!(server.db.audit_about("&Lobby", 10).await.unwrap().len(), 3);
+    assert!(
+        server
+            .db
+            .audit_about(&den.id(), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    full(&mut sam, &den, 1).await;
 }
 
 /// As a server starts, an invite-only channel has 100 members at most
@@ -8025,6 +7996,25 @@ async fn owners_say_who_makes_channels_and_how_many() {
 #[derive(Clone, Default)]
 struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
+impl LogBuf {
+    fn capture(&self) -> (tracing::dispatcher::DefaultGuard, tracing::Dispatch) {
+        // With just one live dispatcher, tracing-core caches interest
+        // using the thread that first hits a callsite. Another test can
+        // hit the report event before us with no subscriber. Keep both
+        // dispatchers registered so it considers our subscriber too.
+        let silent = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let writer = self.clone();
+        let guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        (guard, silent)
+    }
+}
+
 impl std::io::Write for LogBuf {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.0.lock().unwrap().extend_from_slice(buf);
@@ -8093,8 +8083,7 @@ async fn a_report_about_one_of_the_staff_is_for_the_staff_above_them() {
         id_of("ana@example.org"),
         id_of("kim@example.org"),
     );
-    // Each of the staff is sent the reports about the others, and never
-    // the one about themselves, which names who reported them.
+    // The queue and notice have the same conflict and rank checks.
     // It says how many times they were told that a report waits.
     async fn sees(ws: &mut Ws, ids: &[&String]) -> usize {
         let mut told = 0;
@@ -8118,8 +8107,8 @@ async fn a_report_about_one_of_the_staff_is_for_the_staff_above_them() {
     // Nor are they told that the one about themselves was made: with
     // the time and where they just were, that alone often says who
     // made it.
-    assert_eq!(sees(&mut sam, &[&about_ana, &about_kim]).await, 2);
-    assert_eq!(sees(&mut ana, &[&about_sam, &about_kim]).await, 2);
+    assert_eq!(sees(&mut sam, &[]).await, 0);
+    assert_eq!(sees(&mut ana, &[&about_sam]).await, 1);
     assert_eq!(sees(&mut kim, &[&about_sam, &about_ana]).await, 2);
     assert_eq!(
         sees(&mut eve, &[&about_sam, &about_ana, &about_kim]).await,
@@ -8127,7 +8116,15 @@ async fn a_report_about_one_of_the_staff_is_for_the_staff_above_them() {
     );
     // Asking for the state anew leaves it out too.
     send(&mut sam, ClientMessage::Admin(AdminRequest::State)).await;
-    sees(&mut sam, &[&about_ana, &about_kim]).await;
+    assert_eq!(sees(&mut sam, &[]).await, 0);
+    admin_says_no(
+        &mut sam,
+        AdminRequest::CaseDetail {
+            id: about_ana.clone(),
+        },
+        "at your level or above",
+    )
+    .await;
 
     // Nobody resolves or deletes the report about themselves, though
     // they know its id.
@@ -8152,7 +8149,7 @@ async fn a_report_about_one_of_the_staff_is_for_the_staff_above_them() {
     // one about the Admin, and the other Owner deletes the one about
     // the first.
     send(&mut ana, ClientMessage::Admin(resolve(&about_sam))).await;
-    sees(&mut ana, &[&about_kim]).await;
+    sees(&mut ana, &[]).await;
     send(&mut kim, ClientMessage::Admin(resolve(&about_ana))).await;
     sees(&mut kim, &[]).await;
     send(&mut eve, ClientMessage::Admin(delete(&about_kim))).await;
@@ -8163,14 +8160,7 @@ async fn a_report_about_one_of_the_staff_is_for_the_staff_above_them() {
 #[tokio::test]
 async fn reports_reach_moderators_and_stay_out_of_logs() {
     let logs = LogBuf::default();
-    let writer = logs.clone();
-    let _logging = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish(),
-    );
+    let _logging = logs.capture();
     let server = start().await;
     server.db.set_moderator("Sam", true).await.unwrap();
     let mut sam = login(&server.url, "Sam").await;
@@ -8254,18 +8244,36 @@ async fn reports_reach_moderators_and_stay_out_of_logs() {
         unreachable!()
     };
     assert_eq!(reports.len(), 1);
-    let kept = &reports[0];
+    let summary = &reports[0];
+    let queue = serde_json::to_string(summary).unwrap();
+    assert!(!queue.contains("Kim@") && !queue.contains("secret") && !queue.contains(&club.id()));
+    let kept = read_case(&mut sam, &summary.id).await;
     assert_eq!(kept.from, "Kim@example.org");
-    assert_eq!(kept.about.name(), "ana@example.org");
-    // The channel is on this server only, and is written so.
-    assert_eq!(kept.channel.as_deref(), Some("&Club"));
+    assert_eq!(
+        kept.summary.about,
+        hermod_proto::CaseSubject::Person {
+            address: "ana@example.org".into()
+        }
+    );
+    assert_eq!(
+        server
+            .db
+            .report(&summary.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .report
+            .channel
+            .as_deref(),
+        Some("&Club")
+    );
     assert_eq!(kept.note, "a secret reason");
     assert_eq!(kept.items, [words("the very secret words")]);
 
     let ServerMessage::AdminState { reports, .. } = admin_done(
         &mut sam,
         AdminRequest::ResolveReport {
-            id: kept.id.clone(),
+            id: summary.id.clone(),
             outcome: hermod_proto::ReportOutcome::Acted,
         },
     )
@@ -8388,27 +8396,6 @@ async fn staff_lift_nothing_of_their_own_or_of_those_at_their_level() {
     }
     let done = admin_said(&mut kim, AdminRequest::Unrestrict { name: named("Ana") }).await;
     assert_eq!(done, "Ana can open public channels again.");
-
-    // Blocked from one channel: a moderator blocks nobody above her,
-    // and lets neither herself nor them back in.
-    let mut owner = connect(&server.url, "Kim").await;
-    let club = plain_channel(&mut owner, "Club").await;
-    let block = |name: &str| AdminRequest::RemoveFromChannel {
-        room: club.id(),
-        name: named(name),
-    };
-    let allow = |name: &str| AdminRequest::AllowInChannel {
-        room: club.id(),
-        name: named(name),
-    };
-    admin_says_no(&mut ana, block("Sam"), "at your level or above").await;
-    admin_done(&mut kim, block("Ana")).await;
-    admin_says_no(&mut ana, allow("Ana"), "your own account").await;
-    let sam_id = db.find_user("Sam").await.unwrap().unwrap().id;
-    assert!(db.remove_from_channel(&club.id(), sam_id).await.unwrap());
-    admin_says_no(&mut ana, allow("Sam"), "at your level or above").await;
-    assert!(db.removed_from(&club.id(), sam_id).await.unwrap());
-    admin_done(&mut kim, allow("Ana")).await;
 
     // Disabling and enabling: not someone at the same level, whichever
     // way. Someone below, both ways.
@@ -8839,18 +8826,39 @@ async fn an_account_kept_out_of_public_channels_opens_and_creates_none() {
     assert_eq!(
         steps,
         [
-            ("closed public channels to", "Spam in Club."),
+            ("closed public channels to", ""),
             ("opened public channels to", ""),
         ]
     );
 }
 
-/// Suspends the channel in `room`, as staff do from the apps.
-fn suspend_channel(room: &str) -> AdminRequest {
-    AdminRequest::SuspendChannel {
-        room: room.into(),
-        reason: "Reports about it.".into(),
+fn operation() -> String {
+    uuid::Uuid::now_v7().to_string()
+}
+
+fn public_action(
+    c: &hermod_proto::ServerChannel,
+    change: hermod_proto::ChannelAction,
+) -> AdminRequest {
+    AdminRequest::PublicChannelAction {
+        reference: c.reference,
+        revision: c.revision,
+        operation: operation(),
+        change,
     }
+}
+
+async fn read_case(ws: &mut Ws, id: &str) -> Box<hermod_proto::CaseDetail> {
+    send(
+        ws,
+        ClientMessage::Admin(AdminRequest::CaseDetail { id: id.into() }),
+    )
+    .await;
+    wait_for(ws, |m| match m {
+        ServerMessage::CaseDetail { detail } => Some(detail),
+        _ => None,
+    })
+    .await
 }
 
 /// Waits to be told the channel in `room` is suspended, and by whom.
@@ -8876,24 +8884,34 @@ async fn a_suspended_channel_opens_for_nobody_until_it_is_lifted() {
     sam.open(&talk).await;
     drain(&mut ana.ws).await;
 
-    // Only the server's staff suspend a channel, and only a channel.
-    admin_says_no(
-        &mut sam.ws,
-        suspend_channel(&club.id()),
-        "Only server staff",
-    )
-    .await;
+    let listed = server_channels(&mut kim.ws).await;
+    let suspend = || {
+        public_action(
+            &listed[0],
+            hermod_proto::ChannelAction::Suspend {
+                reason: "Reports about it.".into(),
+            },
+        )
+    };
+    admin_says_no(&mut sam.ws, suspend(), "Only server staff").await;
     admin_says_no(
         &mut kim.ws,
-        suspend_channel(&talk.id()),
-        "That channel no longer exists.",
+        AdminRequest::ReportChannelAction {
+            id: talk.id(),
+            revision: 1,
+            operation: operation(),
+            change: hermod_proto::ChannelAction::Suspend {
+                reason: String::new(),
+            },
+        },
+        "unavailable",
     )
     .await;
 
-    let done = admin_said(&mut kim.ws, suspend_channel(&club.id())).await;
+    let done = admin_said(&mut kim.ws, suspend()).await;
     assert_eq!(
         done,
-        "Club is suspended. Nobody can open it until you lift the suspension. Nothing in it is deleted."
+        "Channel suspended. Nobody can open it until the suspension is lifted."
     );
     // Everyone in it is put out and told whose staff did it: its
     // owner as much as anyone.
@@ -8941,21 +8959,16 @@ async fn a_suspended_channel_opens_for_nobody_until_it_is_lifted() {
 
     // The staff's list says so, and doing it twice does nothing.
     let listed = server_channels(&mut kim.ws).await;
-    let club_listed = listed.iter().find(|c| c.room == club.id()).unwrap();
+    let club_listed = listed.iter().find(|c| c.name == "Club").unwrap();
     assert!(club_listed.suspended);
     assert_eq!(club_listed.online, 0);
-    admin_says_no(
-        &mut kim.ws,
-        suspend_channel(&club.id()),
-        "Club is already suspended.",
-    )
-    .await;
+    admin_says_no(&mut kim.ws, suspend(), "unavailable").await;
 
     // Lifted: it opens again, for everyone.
-    let lift = || AdminRequest::UnsuspendChannel { room: club.id() };
+    let lift = || public_action(club_listed, hermod_proto::ChannelAction::Lift);
     assert_eq!(
         admin_said(&mut kim.ws, lift()).await,
-        "Club can be opened again."
+        "The channel can be opened again."
     );
     sam.open(&club).await;
     ana.open(&club).await;
@@ -8965,9 +8978,8 @@ async fn a_suspended_channel_opens_for_nobody_until_it_is_lifted() {
             .iter()
             .any(|c| c.suspended)
     );
-    admin_says_no(&mut kim.ws, lift(), "Club is not suspended.").await;
-
-    // The record holds each step, with the reason the staff gave.
+    admin_says_no(&mut kim.ws, lift(), "unavailable").await;
+    // Free text is never an audit field.
     let audit = server.db.audit_list(0).await.unwrap();
     let steps: Vec<(&str, &str, &str, &str)> = audit
         .iter()
@@ -8983,12 +8995,7 @@ async fn a_suspended_channel_opens_for_nobody_until_it_is_lifted() {
     assert_eq!(
         steps,
         [
-            (
-                "Kim@example.org",
-                "suspended the channel",
-                "&Club",
-                "Reports about it."
-            ),
+            ("Kim@example.org", "suspended the channel", "&Club", ""),
             (
                 "Kim@example.org",
                 "lifted the suspension of the channel",
@@ -9000,7 +9007,9 @@ async fn a_suspended_channel_opens_for_nobody_until_it_is_lifted() {
 }
 
 #[tokio::test]
-async fn an_invite_only_channel_is_suspended_by_its_room() {
+async fn an_invite_only_channel_requires_a_bound_case_and_never_discloses_its_id() {
+    let logs = LogBuf::default();
+    let _logging = logs.capture();
     let server = start().await;
     server.db.set_moderator("Kim", true).await.unwrap();
     let mut kim = connect(&server.url, "Kim").await;
@@ -9014,11 +9023,49 @@ async fn an_invite_only_channel_is_suspended_by_its_room() {
     sam.open(&key).await;
     drain(&mut ana.ws).await;
 
-    // The server knows it by its room alone, and says no name.
-    let done = admin_said(&mut kim.ws, suspend_channel(&key.id())).await;
+    assert!(server_channels(&mut kim.ws).await.is_empty());
+    let file = |id: String| ClientMessage::Report {
+        report: hermod_proto::NewReport {
+            id,
+            about: hermod_proto::ReportAbout::PrivateChannel { room: key.id() },
+            category: hermod_proto::ReportCategory::Harassment,
+            note: "Please review.".into(),
+            items: vec![],
+            room: Some(key.id()),
+            hub: None,
+            forward: false,
+            forward_note: false,
+            forward_with_name: false,
+        },
+    };
+    let case = operation();
+    send(&mut sam.ws, file(case.clone())).await;
+    wait_for(&mut sam.ws, |m| {
+        matches!(m, ServerMessage::ReportSent { .. }).then_some(())
+    })
+    .await;
+    let detail = read_case(&mut kim.ws, &case).await;
+    assert!(!serde_json::to_string(&detail).unwrap().contains(&key.id()));
+    let revision = detail.revision.unwrap();
+    let action = |id: &str, revision, change| AdminRequest::ReportChannelAction {
+        id: id.into(),
+        revision,
+        operation: operation(),
+        change,
+    };
+    let suspend = || hermod_proto::ChannelAction::Suspend {
+        reason: "Please review.".into(),
+    };
+    admin_says_no(
+        &mut kim.ws,
+        action(&key.id(), revision, suspend()),
+        "unavailable",
+    )
+    .await;
+    let done = admin_said(&mut kim.ws, action(&case, revision, suspend())).await;
     assert_eq!(
         done,
-        "That invite-only channel is suspended. Nobody can open it until you lift the suspension. Nothing in it is deleted."
+        "Channel suspended. Nobody can open it until the suspension is lifted."
     );
     told_suspended(&mut ana.ws, &key.id()).await;
     told_suspended(&mut sam.ws, &key.id()).await;
@@ -9037,23 +9084,36 @@ async fn an_invite_only_channel_is_suspended_by_its_room() {
     send_room(&mut sam.ws, open).await;
     room_error(&mut sam.ws, "You do not have access to that conversation.").await;
     let listed = server_channels(&mut kim.ws).await;
-    let it = listed.iter().find(|c| c.room == key.id()).unwrap();
-    assert!(it.suspended && it.name.is_none());
-
-    // The record names it by its room, which is all the server knows.
+    assert!(listed.is_empty());
     let audit = server.db.audit_list(0).await.unwrap();
-    assert_eq!(audit.len(), 1);
-    assert_eq!(audit[0].action, "suspended the channel");
-    assert_eq!(audit[0].about, key.id());
-
+    assert!(!format!("{audit:?}").contains(&key.id()));
+    assert!(
+        audit
+            .iter()
+            .any(|a| a.action == "suspended the channel" && a.report.as_ref() == Some(&case))
+    );
+    let receipt = read_case(&mut kim.ws, &case).await.revision.unwrap();
+    admin_says_no(
+        &mut kim.ws,
+        action(
+            &case,
+            receipt,
+            hermod_proto::ChannelAction::Delete { confirmed: true },
+        ),
+        "unavailable",
+    )
+    .await;
     assert_eq!(
         admin_said(
             &mut kim.ws,
-            AdminRequest::UnsuspendChannel { room: key.id() }
+            action(&case, receipt, hermod_proto::ChannelAction::Lift)
         )
         .await,
-        "That invite-only channel can be opened again."
+        "The channel can be opened again."
     );
+    let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert!(logged.contains("a report was made"));
+    assert!(!logged.contains(&key.id()));
     ana.open(&key).await;
     sam.open(&key).await;
 }
@@ -12318,27 +12378,24 @@ async fn a_device_that_is_turned_away_is_woken_no_more() {
         }
     };
 
-    // Server staff block Ana from a public channel while her phone is
-    // not connected.
+    // Server staff restrict Ana from public channels while she is offline.
     let hiking = plain_channel(&mut kim, "Hiking").await;
     start_group(&mut kim, &hiking).await;
     ana.open(&hiking).await;
     send_room(&mut ana.ws, watch_request(&hiking.id(), "ana-watch")).await;
     assert!(watches(&hiking.id(), 1).await, "the watch was not kept");
     drop(ana);
-    let ana_id = server.db.find_user("Ana").await.unwrap().unwrap().id;
-    assert!(
-        server
-            .db
-            .remove_from_channel(&hiking.id(), ana_id)
-            .await
-            .unwrap()
-    );
+    assert!(server.db.set_restricted("Ana", true).await.unwrap());
     assert_eq!(server.db.watches(&hiking.id()).await.unwrap().len(), 1);
     let mut ana = connect(&server.url, "Ana").await;
     let open = ana.open_request(&hiking, Some("ana-watch"));
     send_room(&mut ana.ws, open).await;
-    error_saying(&mut ana.ws, "blocked you from this channel").await;
+    wait_room(
+        &mut ana.ws,
+        |e| matches!(e,RoomEvent::Restricted{room,..} if room==&hiking.id()),
+    )
+    .await;
+    assert!(server.db.set_restricted("Ana", false).await.unwrap());
     assert!(server.db.watches(&hiking.id()).await.unwrap().is_empty());
 
     // Ana is put out of an invite-only channel: without a ticket she
@@ -12371,6 +12428,7 @@ async fn a_device_that_is_turned_away_is_woken_no_more() {
         RoomEvent::Opened { .. }
     ));
     start_group(&mut sam, &key).await;
+    let ana_id = server.db.find_user("Ana").await.unwrap().unwrap().id;
     server.db.note_member(&room, ana_id).await.unwrap();
     assert!(matches!(
         open_with(&mut ana, &key, None).await,
