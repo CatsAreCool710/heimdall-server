@@ -2,6 +2,9 @@
 //! with WebSocket clients logged in as the apps are: what people on one
 //! server can do with people on the others.
 
+#[path = "common/owner.rs"]
+mod owner;
+
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -3271,7 +3274,7 @@ async fn refused(person: &mut Person) -> String {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_channels_staff_act_from_another_server() {
     use hermod_proto::moderation::{Admin, Level, NextRoster, Policy};
     let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
@@ -3689,24 +3692,17 @@ async fn a_channels_staff_act_from_another_server() {
     );
     assert!(answers.iter().all(|a| *a == answers[0]), "{answers:?}");
 
-    // A foreign Admin cannot delete it, even with a valid signature.
-    sam.ask(RoomRequest::CloseChannel {
-        room: new_room.clone(),
-        signature: sam_secret.sign_admin_action(&sam.challenge, &new_room, "close"),
-    })
-    .await;
+    // Neither a foreign Admin's signature nor forwarding the local
+    // Owner's exact signed decision grants authority on this link.
+    let mut owner = owner::Owner::bind(&all[0].url, &all[0].db, ORG, &kim_secret, &new_key).await;
+    sam.ask(owner.request(&sam_secret, true)).await;
     assert!(refused(&mut sam).await.contains("Owner"));
-    sam.ask(RoomRequest::CloseChannel {
-        room: new_room.clone(),
-        signature: staff_signs(&sam, &sam_secret, &new_room, ORG, unix_now(), "close"),
-    })
-    .await;
+    let request = owner.request(&kim_secret, true);
+    sam.ask(request.clone()).await;
     assert!(refused(&mut sam).await.contains("Owner"));
-    kim.ask(RoomRequest::CloseChannel {
-        room: new_room.clone(),
-        signature: kim_secret.sign_admin_action(&kim.challenge, &new_room, "close"),
-    })
-    .await;
+    assert!(
+        matches!(owner.submit(request).await,ServerMessage::Room{event:RoomEvent::Group{answer}} if matches!(*answer,hermod_proto::wire::Event::Received{..}))
+    );
     for person in [&mut kim, &mut sam] {
         person
             .find(|e| matches!(e, RoomEvent::Closed { .. }).then_some(()))
@@ -3718,7 +3714,7 @@ async fn a_channels_staff_act_from_another_server() {
 /// server that hosts the channel, whatever their own server passes on:
 /// a moderator there does not act on an admin or an owner, and does not
 /// change the rules.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn staff_on_another_server_do_not_act_on_those_above_them() {
     use hermod_proto::moderation::{Admin, Level, NextRoster, Policy};
     let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
@@ -3791,11 +3787,8 @@ async fn staff_on_another_server_do_not_act_on_those_above_them() {
         assert!(refused(&mut sam).await.contains("Admins or Owners"));
     }
     // Nor does he delete the channel.
-    sam.ask(RoomRequest::CloseChannel {
-        room: room.clone(),
-        signature: staff_signs(&sam, &sam_secret, &room, ORG, unix_now(), "close"),
-    })
-    .await;
+    let owner = owner::Owner::bind(&all[0].url, &all[0].db, ORG, &kim_secret, &key).await;
+    sam.ask(owner.request(&sam_secret, true)).await;
     assert!(refused(&mut sam).await.contains("Owner"));
     // Nobody was put out by any of it, and the channel is still there.
     for person in [&mut kim, &mut ana] {

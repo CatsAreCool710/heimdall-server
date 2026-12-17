@@ -352,7 +352,15 @@ pub(crate) async fn control(
                 .lock(&session.binding().challenge.room)
                 .await;
             if mutation.attempt.operation == hermod_proto::binding::Operation::Control {
-                return state.db.owner_submit(user, &session, &mutation).await;
+                let event = state.db.owner_submit(user, &session, &mutation).await?;
+                if matches!(event, Some(Event::Received { .. })) {
+                    state.rooms.lock().stop_paused();
+                    let room = &session.binding().challenge.room;
+                    if let Some((_, Some(current))) = state.db.channel_by_room(room).await? {
+                        super::channel_changed(state, room, current);
+                    }
+                }
+                return Ok(event);
             }
             let room = &session.binding().challenge.room;
             let Some(auth) = state.rooms.lock().pending_key(conn, room) else {

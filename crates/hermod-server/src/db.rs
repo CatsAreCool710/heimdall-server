@@ -3104,10 +3104,8 @@ impl Db {
             }
             // A public channel of the name, or another channel that is
             // on the public list by it.
-            // The name is taken whatever the reach of the channel that
-            // has it, and however it is spelled. An invite-only
-            // channel made in one of the name's rooms does not have
-            // it.
+            // The name is taken across both reaches and spellings.
+            // A private room never occupies either public address.
             let [local_room, open_room] = name_rooms(name, m.domain);
             let taken: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM channels
@@ -3388,6 +3386,7 @@ impl Db {
             .await?;
         for sql in [
             "DELETE FROM deletion_results WHERE expires<=unixepoch()",
+            "DELETE FROM owner_end_receipts WHERE expires<=unixepoch()",
             "DELETE FROM deletion_plans WHERE touched<=unixepoch()-30*86400",
             // A moved room's are kept as long as it is: members who were
             // away need them to read where the channel went.
@@ -3700,6 +3699,7 @@ mod tests {
             (26, "a31e1bb1bd00a3b9"),
             (27, "22a39eb4a5b2057b"),
             (28, "1cd43b9315dd1acb"),
+            (29, "7b9b51a2fb6b8d3b"),
         ];
         let found = MIGRATOR
             .iter()

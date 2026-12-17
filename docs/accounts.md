@@ -610,6 +610,20 @@ gives no reason; see [account commands](#account-commands). A suspension
 takes the account out of no conversation's encryption: the server keeps
 its devices out of every conversation while it lasts.
 
+#### Leaving ownership or ending a channel
+
+On a public channel, **Leave with another Owner** keeps every
+other Owner and moderator in place. The server checks all surviving
+account lifetimes, preserves the existing signed rules and records
+the departure. A move, promotion or another departure can change
+the list. Review the channel again if it changes.
+
+Only the sole remaining Owner can choose **Delete channel**. The
+server verifies the current device, account, channel and assignment.
+It tells members, retires the room and keeps a receipt for 30 days.
+Replaying the request cannot close another channel under the same
+name. Staff actions use separate public or report controls.
+
 #### Deleting your own account
 
 Log in again with your password and any second factor. A saved device

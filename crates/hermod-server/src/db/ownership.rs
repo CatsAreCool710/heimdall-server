@@ -172,6 +172,57 @@ async fn apply(
     let holding = live.assignment.holding.0;
     let mut changed = false;
     match (&request.change, action) {
+        (Change::LeaveWithOwners { .. }, wire::Change::Owner { .. }) if !live.suspended => {
+            let mut survivors = Vec::new();
+            let peers=sqlx::query("SELECT address,identity,incarnation,active FROM channel_owners WHERE channel=? AND holding!=? ORDER BY address")
+                .bind(live.id).bind(holding.as_slice()).fetch_all(&mut *conn).await?;
+            for peer in peers {
+                let Some(person) = principal(conn, peer.try_get("address")?, host).await? else {
+                    return Ok(false);
+                };
+                if !peer.try_get::<bool, _>("active")?
+                    || person.identity != peer.try_get::<&[u8], _>("identity")?
+                    || person.incarnation.0 != peer.try_get::<&[u8], _>("incarnation")?
+                {
+                    return Ok(false);
+                }
+                survivors.push(person);
+            }
+            let step = super::succession::Departure {
+                assignment: live.assignment,
+                survivors,
+                request: signed.clone(),
+            };
+            let mut state = live.state;
+            if step.apply(&mut state, room, &live.head).is_none() {
+                return Ok(false);
+            }
+            let decision = signed.digest();
+            sqlx::query(
+                "INSERT INTO owner_departures(channel,revision,decision,proof) VALUES(?,?,?,?)",
+            )
+            .bind(live.id)
+            .bind(i64::try_from(revision)?)
+            .bind(decision.0.as_slice())
+            .bind(serde_json::to_vec(&step)?)
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query("UPDATE channels SET state=? WHERE id=?")
+                .bind(serde_json::to_string(&state)?)
+                .bind(live.id)
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query("UPDATE authority_heads SET transition=? WHERE channel=?")
+                .bind(decision.0.as_slice())
+                .bind(live.id)
+                .execute(&mut *conn)
+                .await?;
+            index(conn, room, host).await?;
+            if !verified(conn, room).await? {
+                return Ok(false);
+            }
+            changed = true;
+        }
         (Change::ContinueRoster { .. }, wire::Change::ContinueRoster { link })
             if !live.suspended =>
         {
@@ -183,7 +234,9 @@ async fn apply(
             };
             let updated = sqlx::query("UPDATE conditional_roles SET continued_at=? WHERE channel=? AND continued_at IS NULL")
                 .bind(i64::try_from(revision)?).bind(live.id).execute(&mut *conn).await?;
-            if updated.rows_affected() == 0 {
+            let left=sqlx::query("UPDATE owner_departures SET continued_at=? WHERE channel=? AND continued_at IS NULL")
+                .bind(i64::try_from(revision)?).bind(live.id).execute(&mut *conn).await?;
+            if updated.rows_affected() == 0 && left.rows_affected() == 0 {
                 return Ok(false);
             }
             sqlx::query("INSERT INTO ownership_changes(channel,revision,proof) VALUES(?,?,?)")
@@ -536,6 +589,84 @@ impl Db {
         principal(&mut *self.pool.acquire().await?, address, host).await
     }
 
+    /// The request and binding are both local even for a federated
+    /// channel. An exact retry cannot fall through to a reused room.
+    pub(crate) async fn end_by_owner(
+        &self,
+        state: &crate::AppState,
+        user: i64,
+        session: &Session,
+        room: &str,
+        signed: &Signed<OwnerChange>,
+    ) -> anyhow::Result<bool> {
+        let ch = &session.binding().challenge;
+        let host = &state.config.domain;
+        if ch.room != room || ch.hub != *host || ch.home != *host {
+            return Ok(false);
+        }
+        let mut tx = self.begin_write().await?;
+        if directory(&mut tx, user, session).await?.is_none() {
+            return Ok(false);
+        }
+        let Some(s) = signed.open(&ch.account.identity) else {
+            return Ok(false);
+        };
+        if s.actor != ch.account
+            || s.assignment.owner != ch.account
+            || s.authority.channel.host != *host
+            || !matches!(s.change, Change::DeleteChannel { confirmed: true })
+        {
+            return Ok(false);
+        }
+        let operation = Digest::of(
+            "local Owner operation",
+            &[&ch.account.incarnation.0, &s.operation.0],
+        );
+        let digest = signed.digest();
+        let issued = crate::history::now();
+        if let Some(stored) = sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT decision FROM owner_end_receipts WHERE operation=? AND expires>?",
+        )
+        .bind(operation.0.as_slice())
+        .bind(issued)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            return Ok(stored == digest.0);
+        }
+        let Some(live) = Live::load(&mut tx, room, host, s.assignment.holding).await? else {
+            return Ok(false);
+        };
+        if !live
+            .state
+            .can_end_channel(room, &live.head, &live.assignment, signed)
+            || !verified(&mut tx, room).await?
+        {
+            return Ok(false);
+        }
+        let before =
+            sqlx::query_scalar::<_, i64>("SELECT COALESCE(MAX(sequence),0) FROM member_notices")
+                .fetch_one(&mut *tx)
+                .await?;
+        self.permits.pause(room);
+        let Some(gone) = Self::close_in(&mut tx, room).await? else {
+            return Ok(false);
+        };
+        sqlx::query("INSERT INTO owner_end_receipts(operation,decision,expires) VALUES(?,?,?)")
+            .bind(operation.0.as_slice())
+            .bind(digest.0.as_slice())
+            .bind(issued + 30 * 86400)
+            .execute(&mut *tx)
+            .await?;
+        let messages = notices::ready(&mut tx, before).await?;
+        tx.commit().await?;
+        for old in gone {
+            state.rooms.lock().closed(&old)
+        }
+        notices::deliver(state, messages);
+        Ok(true)
+    }
+
     pub(crate) async fn owner_submit(
         &self,
         user: i64,
@@ -861,9 +992,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_public_promotion_keeps_the_owner_and_requires_fresh_signed_consent()
-    -> anyhow::Result<()> {
+    async fn accepted_promotion() -> anyhow::Result<Pair> {
         let pair = Pair::setup().await?;
         pair.join().await?;
         let live = pair.live().await?;
@@ -927,6 +1056,66 @@ mod tests {
         let grown = pair.live().await?;
         assert_eq!(grown.assignment, live.assignment);
         assert_eq!(grown.state.admins(None).unwrap().roster, next);
+        Ok(pair)
+    }
+
+    #[tokio::test]
+    async fn a_public_owner_can_leave_only_the_actual_coowners_and_replay_retains_their_roles()
+    -> anyhow::Result<()> {
+        let pair = accepted_promotion().await?;
+        let live = pair.live().await?;
+        let end = pair
+            .sign(Change::DeleteChannel { confirmed: true }, true)
+            .await?;
+        assert!(
+            !live
+                .state
+                .can_end_channel(room(), &live.head, &live.assignment, &end)
+        );
+        let mut later = pair.candidate.clone();
+        later.incarnation = Id::fresh();
+        for (remaining, valid) in [(vec![later], false), (vec![pair.candidate.clone()], true)] {
+            let request = pair
+                .sign(Change::LeaveWithOwners { remaining }, true)
+                .await?;
+            assert_eq!(pair.run(&Action::Owner { request }, true).await?, valid);
+        }
+        assert!(pair.db.find_user("Kim").await?.is_some());
+        pair.db.reconcile_authority(HOST).await?;
+        let current = pair.db.channel_by_room(room()).await?.unwrap().1.unwrap();
+        assert_eq!(current.rosters, live.state.rosters);
+        assert_eq!(
+            current.admins(None).unwrap().roster.admins,
+            [admin(&pair.candidate)]
+        );
+        pair.db.begin_settlement(pair.kim, HOST).await?;
+        assert!(pair.db.begin_settlement(pair.sam, HOST).await.is_err());
+        pair.db.erase_settled(pair.kim, &config()).await?;
+        pair.db.reconcile_authority(HOST).await?;
+        assert_eq!(
+            pair.db
+                .channel_by_room(room())
+                .await?
+                .unwrap()
+                .1
+                .unwrap()
+                .admins(None)
+                .unwrap()
+                .roster
+                .admins,
+            [admin(&pair.candidate)]
+        );
+        sqlx::query("DELETE FROM owner_departures")
+            .execute(&pair.db.pool)
+            .await?;
+        assert!(pair.db.channel_by_room(room()).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_public_promotion_keeps_the_owner_and_requires_fresh_signed_consent()
+    -> anyhow::Result<()> {
+        let pair = accepted_promotion().await?;
         let now = crate::history::now();
         pair.db
             .suspend(

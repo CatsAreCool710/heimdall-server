@@ -12,6 +12,8 @@ Start with an empty database and a configuration file that `hermod-server config
 
 ### Accounts and logging in
 
+- Let one public Owner leave the others in place. Require an exact signed decision from the sole Owner's bound device to end a channel.
+
 - Recheck every holding on self-deletion. Share the checklist across fresh logins and recover a lost receipt for 30 days without retaining the account.
 
 - Review permanent account closure separately in the app protocol or on the web. A confirmation works for just that account and staff login.

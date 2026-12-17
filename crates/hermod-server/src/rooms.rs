@@ -2204,6 +2204,7 @@ fn not_for_remote(request: &RoomRequest) -> Option<&'static str> {
     use RoomRequest as R;
     match request {
         R::Group { .. } => Some("A bound room session is required."),
+        R::CloseChannel { .. } => Some("Only a local Owner can delete the channel."),
         R::Open { .. }
         | R::Leave { .. }
         | R::LeaveChannel { .. }
@@ -2227,7 +2228,6 @@ fn not_for_remote(request: &RoomRequest) -> Option<&'static str> {
         | R::SetAdmins { .. }
         | R::SetWelcome { .. }
         | R::Kick { .. }
-        | R::CloseChannel { .. }
         | R::MoveChannel { .. }
         | R::CreateTicket { .. }
         | R::ListTickets { .. }
@@ -5495,9 +5495,8 @@ async fn handle_inner(
             }
             {
                 let mut rooms = state.rooms.lock();
-                // Anyone still in the room it takes over had it as a moved
-                // room, or as someone else's: they open it again as the
-                // channel's.
+                // Release only a former public redirect. Anyone still
+                // following that redirect must open the new channel.
                 if took_over {
                     rooms.closed(&new_room);
                 }
@@ -5515,22 +5514,28 @@ async fn handle_inner(
             }
             channel_changed(state, &new_room, moved);
         }
-        RoomRequest::CloseChannel { room, signature } => {
-            let err = |message: &str| RoomEvent::Error {
-                room: Some(room.clone()),
+        RoomRequest::CloseChannel { room, request } => {
+            let refused = || RoomEvent::Error {
+                room: None,
                 request: Some("close_channel".into()),
-                message: message.into(),
+                message: "Only a current sole Owner can delete this channel. Review it again."
+                    .into(),
             };
-            if !open(&room) {
-                return Ok(send(err("Open the conversation first.")));
+            let _writing = state.room_locks.lock(&room).await;
+            let Some(binding) = session() else {
+                return Ok(send(refused()));
+            };
+            if !db
+                .end_by_owner(state, user_id, &binding, &room, &request)
+                .await?
+            {
+                return Ok(send(refused()));
             }
-            if signer_level(state, by, &room, "close", &signature) != Some(Level::Owner) {
-                return Ok(send(err("Only a channel Owner can delete it.")));
-            }
-            if !close_channel(state, &room).await? {
-                return Ok(send(err("This is not a channel.")));
-            }
-            tracing::info!("a channel was closed by its owner");
+            send(RoomEvent::Group {
+                answer: Box::new(hermod_proto::wire::Event::Received {
+                    request: request.digest(),
+                }),
+            });
         }
         RoomRequest::SetRetention { room, retention } => {
             if !open(&room) {
@@ -6500,22 +6505,6 @@ fn roster_refused(
         _ if !roster.keeps_owners_from(&now) => Some(crate::db::authority::REFUSED),
         _ => None,
     }
-}
-
-/// Closes the channel in `room` for everyone: its room, history, rules,
-/// members and those kept out of it are deleted, and whoever has it open
-/// is told ([`RoomEvent::Closed`]). For its owners and for the server's
-/// moderators alike. False if `room` is not a channel's.
-pub(crate) async fn close_channel(state: &AppState, room: &str) -> anyhow::Result<bool> {
-    let _writing = state.room_locks.lock(room).await;
-    let Some(gone) = state.db.close_channel(room).await? else {
-        return Ok(false);
-    };
-    let mut rooms = state.rooms.lock();
-    for room in &gone {
-        rooms.closed(room);
-    }
-    Ok(true)
 }
 
 /// Whether `signature` is identity key `key`'s, for `action` in `room` on the

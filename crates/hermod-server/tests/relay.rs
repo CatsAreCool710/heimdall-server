@@ -1,6 +1,9 @@
 //! Starts a real server on a free port, with an in-memory database, and
 //! drives it with WebSocket clients, logged in as the apps are.
 
+#[path = "common/owner.rs"]
+mod owner;
+
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -7713,7 +7716,7 @@ async fn each_server_role_may_do_what_it_needs_and_no_more() {
     admin_says_no(&mut sam, AdminRequest::PublicChannels, "Only server staff").await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nobody_on_a_channels_staff_acts_on_someone_above_them() {
     use hermod_proto::moderation::Level;
     let server = start().await;
@@ -7824,13 +7827,27 @@ async fn nobody_on_a_channels_staff_acts_on_someone_above_them() {
     room_error(&mut ana.ws, "change its Moderators").await;
 
     // Only an owner closes the channel; everyone in it is told.
-    let close = |by: &ChannelAdmin, challenge: &[u8]| RoomRequest::CloseChannel {
-        room: room.clone(),
-        signature: by.sign_action(challenge, &room, "close"),
-    };
-    send_room(&mut ana.ws, close(&ana_key, &ana.challenge)).await;
+    let mut owner =
+        owner::Owner::bind(&server.url, &server.db, "example.org", &kim_key.0, &channel).await;
+    send_room(&mut ana.ws, owner.request(&ana_key.0, true)).await;
     room_error(&mut ana.ws, "Owner can delete").await;
-    send_room(&mut kim.ws, close(&kim_key, &kim.challenge)).await;
+    for invalid in [
+        owner.request(&ana_key.0, true),
+        owner.request(&kim_key.0, false),
+    ] {
+        assert!(matches!(
+            owner.submit(invalid).await,
+            ServerMessage::Room {
+                event: RoomEvent::Error { .. }
+            }
+        ));
+    }
+    let request = owner.request(&kim_key.0, true);
+    let answer = owner.submit(request.clone()).await;
+    assert!(
+        matches!(answer,ServerMessage::Room{event:RoomEvent::Group{ref answer}} if matches!(**answer,hermod_proto::wire::Event::Received{..}))
+    );
+    assert_eq!(owner.submit(request).await, answer);
     for ws in [&mut kim.ws, &mut sam.ws, &mut ana.ws] {
         wait_room(ws, |e| matches!(e, RoomEvent::Closed { .. })).await;
     }

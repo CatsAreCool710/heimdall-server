@@ -114,6 +114,27 @@ impl Step {
     }
 }
 
+/// The verified local assignments at this exact revision. The signed
+/// request binds the prior decision, the leaving holding, and every
+/// remaining Owner. The old signed roster supplies the keys on replay.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct Departure {
+    pub(super) assignment: Assignment,
+    pub(super) survivors: Vec<Account>,
+    pub(super) request: Signed<hermod_proto::control::OwnerChange>,
+}
+
+impl Departure {
+    pub(super) fn apply(
+        &self,
+        state: &mut ChannelState,
+        room: &str,
+        head: &Authority,
+    ) -> Option<Authority> {
+        state.leave_with_owners(room, head, &self.assignment, &self.survivors, &self.request)
+    }
+}
+
 /// The saved head, not a key supplied with a proof, identifies the
 /// accepted decision. A missing link denies authority and policy edits.
 pub(super) async fn restore(
@@ -134,7 +155,9 @@ pub(super) async fn restore(
     head.transition = None;
     let steps = sqlx::query(
         "SELECT revision,decision,signer,proof FROM conditional_roles
-        WHERE channel=? AND continued_at IS NULL ORDER BY revision",
+        WHERE channel=?1 AND continued_at IS NULL
+        UNION ALL SELECT revision,decision,NULL,proof FROM owner_departures
+        WHERE channel=?1 AND continued_at IS NULL ORDER BY revision",
     )
     .bind(row.try_get::<i64, _>("id")?)
     .fetch_all(&mut *conn)
@@ -142,21 +165,29 @@ pub(super) async fn restore(
     let mut floor = 0;
     let now = crate::history::now();
     for r in steps {
-        let step: Step = serde_json::from_slice(r.try_get("proof")?)?;
         head.revision = r.try_get::<i64, _>("revision")?.try_into()?;
         ensure!(
-            head.revision >= floor
-                && head.revision < ceiling
-                && step.proof.decision.digest().0 == r.try_get::<&[u8], _>("decision")?,
+            head.revision >= floor && head.revision < ceiling,
             UNVERIFIED
         );
-        let Resolution::Inherit { head: next, .. } = step
-            .apply(conn, r.try_get("signer")?, &mut state, room, &head, now)
-            .await?
-        else {
-            anyhow::bail!(UNVERIFIED)
-        };
-        head = *next;
+        let proof: &[u8] = r.try_get("proof")?;
+        if let Some(signer) = r.try_get::<Option<&str>, _>("signer")? {
+            let step: Step = serde_json::from_slice(proof)?;
+            let Resolution::Inherit { head: next, .. } = step
+                .apply(conn, signer, &mut state, room, &head, now)
+                .await?
+            else {
+                anyhow::bail!(UNVERIFIED)
+            };
+            head = *next;
+        } else {
+            let step: Departure = serde_json::from_slice(proof)?;
+            head = step.apply(&mut state, room, &head).context(UNVERIFIED)?;
+        }
+        ensure!(
+            head.transition.context(UNVERIFIED)?.0 == r.try_get::<&[u8], _>("decision")?,
+            UNVERIFIED
+        );
         floor = head.revision;
     }
     ensure!(head.transition == Some(tip), UNVERIFIED);
