@@ -261,10 +261,15 @@ enum UserCommand {
     Disable { name: String },
     /// Let a disabled account log in again.
     Enable { name: String },
-    /// Delete an account and what the server keeps for it: its keys,
-    /// devices and logins, its encrypted contacts and settings, and
-    /// messages waiting for it. This cannot be undone.
-    Delete { name: String },
+    /// Permanently delete the account, its keys, logins and queued
+    /// messages. Channels without a remaining Owner or accepted
+    /// successor are deleted for everyone. This cannot be undone.
+    Delete {
+        name: String,
+        /// Confirm final account closure and its channel consequences.
+        #[arg(long)]
+        confirm: bool,
+    },
     /// Send an account a warning from the server's Admins. The person
     /// is told once: now if they are logged in, at their next login
     /// otherwise. Write the warning yourself: it names no reporter, and
@@ -1233,15 +1238,18 @@ async fn user_command(
             .await?;
             say!("The server takes reports from {name} again.");
         }
-        UserCommand::Delete { name } => {
+        UserCommand::Delete { name, confirm } => {
             let account = db
                 .find_user(&name)
                 .await?
                 .with_context(|| format!("No account named {name}."))?;
-            // Fence new assignments before signing a closure. Bind deletion to this lifetime.
+            if !confirm {
+                bail!(
+                    "This permanently deletes the account. Channels without a remaining Owner or accepted successor are deleted for everyone. Use --confirm to proceed."
+                );
+            }
             let runtime = FileConfig::load(config)?.runtime();
-            db.begin_settlement(account.id, domain).await?;
-            db.erase_settled(account.id, &runtime).await?;
+            db.operator_closure(account.id, &runtime).await?;
             say!(
                 "Deleted {name}. If the server is running, connections already open end within 30 seconds."
             );

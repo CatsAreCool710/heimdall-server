@@ -158,7 +158,9 @@ async fn access(
     {
         return Ok(false);
     }
-    let state: ChannelState = serde_json::from_str(row.try_get("state")?)?;
+    let state =
+        super::succession::restore(conn, room, serde_json::from_str(row.try_get("state")?)?)
+            .await?;
     let rules = state.rules_for(room, None);
     if state.policy.is_some()
         && !rules

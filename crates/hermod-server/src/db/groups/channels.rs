@@ -37,7 +37,12 @@ impl Rules {
                 && authority::verified(conn, room).await?,
             "Channel authority changed"
         );
-        let state: ChannelState = serde_json::from_str(row.try_get("state")?)?;
+        let state = super::super::succession::restore(
+            conn,
+            room,
+            serde_json::from_str(row.try_get("state")?)?,
+        )
+        .await?;
         let private = row.try_get("private")?;
         let head = Authority {
             channel: channel.clone(),
@@ -207,7 +212,18 @@ impl Db {
             action: action.clone(),
         };
         let addressed = &action.action.account;
-        if !cause.authorized_action(&rules.head, &rules.roster, room, addressed)
+        let effective = rules
+            .state
+            .admins(None)
+            .context("Missing signed channel roles")?;
+        let Some(actor) = effective.roster.admin(&action.by) else {
+            return Ok(Some(false));
+        };
+        if effective
+            .roster
+            .level_of(addressed)
+            .is_some_and(|level| level >= actor.level)
+            || !cause.authorized_action(&rules.head, &rules.roster, room, addressed)
             || action.action.at.abs_diff(u64::try_from(now)?) > ACTION_SKEW_SECONDS
             || action.action.group != live.at.group.group
             || action.action.epoch > live.at.epoch

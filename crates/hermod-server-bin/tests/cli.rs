@@ -458,8 +458,10 @@ fn admin_commands() {
     assert!(ok(&config, &["user", "second-factor-off", "kim"], None).contains("Turned off"));
     assert!(fails(&config, &["user", "second-factor-off", "Nobody"]).contains("No account named"));
 
-    ok(&config, &["user", "delete", "Sam"], None);
-    assert!(fails(&config, &["user", "delete", "Sam"]).contains("No account named"));
+    let warning = fails(&config, &["user", "delete", "Sam"]);
+    assert!(warning.contains("deleted for everyone") && warning.contains("--confirm"));
+    ok(&config, &["user", "delete", "Sam", "--confirm"], None);
+    assert!(fails(&config, &["user", "delete", "Sam", "--confirm"]).contains("No account named"));
 
     // A database operator has no case permissions.
     assert!(fails(&config, &["report", "list"]).contains("unrecognized"));

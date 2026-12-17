@@ -12,6 +12,8 @@ Start with an empty database and a configuration file that `hermod-server config
 
 ### Accounts and logging in
 
+- Require `user delete NAME --confirm` for final closure. Keep public co-owners, transfer to a verified successor or end the channel for everyone in the same transaction as account erasure.
+
 - Refresh the room when staff change access or an ownership offer changes. A join lock admits a replacement phone only for a verified continuing account.
 
 - Sign and order independent account restrictions together with their channel holds. Disabling an account no longer sends requests to remove its devices.

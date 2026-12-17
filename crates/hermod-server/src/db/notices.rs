@@ -137,6 +137,7 @@ pub(super) async fn record(
         && let Some(json) = head.try_get::<Option<&str>, _>("state")?
         && let Ok(state) = serde_json::from_str::<ChannelState>(json)
     {
+        let state = super::succession::restore(conn, room, state).await?;
         terminal_audience(conn, room, &channel.host, &state, &mut users).await?;
     }
     for user in users {

@@ -612,7 +612,17 @@ its devices out of every conversation while it lasts.
 
 #### Closed accounts
 
-After settlement, `user delete` permanently closes the account.
+Running `user delete NAME` explains the consequences. Add `--confirm`
+to close the account permanently. The warning is the same for every
+account. The command reveals no channel list or count.
+
+Existing local co-owners continue a public channel. If the last Owner
+has named a successor who accepted and still holds a signed place, the
+channel passes to that member. A suspended successor inherits the
+channel with the suspension in force. Without a successor the channel
+ends for everyone. Missing evidence blocks closure. A new Owner signs
+the next staff list and the unchanged rules before making edits.
+
 For an account with an identity, its home server signs the final
 status with its federation key, identifying the account lifetime,
 identity key, event, time and signing key generation. Registering the
@@ -828,13 +838,12 @@ Every `hermod-server user` command:
   of this server; an account of another server creates no channels here.
   Each change is in `audit list`. Admins and Owners can do the same on
   the account's web page.
-- `user delete NAME`: deletes the account and what the server keeps for
+- `user delete NAME --confirm` deletes the account and what the server keeps for
   it: its keys, devices and logins, its encrypted contacts and settings,
   and messages waiting for it. This cannot be undone. The server signs
   the [final closure](#closed-accounts) for an account with an identity.
-  Account settlement must
-  finish first. A current assignment, a disputed key or an incomplete
-  review can block deletion. The command reports the delay without
+  A disputed key or an incomplete review can block deletion.
+  The command reports the delay without
   listing any channels. The server checks signed ownership separately
   from the limit on how many channels an account can create. An
   unrelated disputed channel or a moderation role cannot block deletion.

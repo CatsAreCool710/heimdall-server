@@ -5460,6 +5460,7 @@ async fn handle_inner(
             let moved = ChannelState {
                 rosters: current.rosters.clone(),
                 policy: Some(policy),
+                inheritance: current.inheritance.clone(),
             };
             let took_over = match db
                 .move_channel(&crate::db::ChannelMove {

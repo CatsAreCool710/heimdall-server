@@ -1,0 +1,425 @@
+//! Apply the home server's signed final account event to each holding
+//! in the same write as erasure. Recheck the proof after restart. The
+//! stored projection can never appoint an Owner.
+use super::{Db, authority, groups, notices, places};
+use anyhow::{Context, ensure};
+use hermod_proto::{
+    binding::{Account, Channel, Id},
+    control::{
+        AccountStanding, Assignment, Authority, Change, Consent, CurrentMember, Holding,
+        OwnershipDecision, Standing,
+        closure::{Before, ClosureProof, Designation, Resolution},
+        settlement::MemberReason,
+    },
+    moderation::{ChannelState, Level},
+    record::{Digest, Signed},
+};
+use sqlx::{Row, SqliteConnection};
+
+const UNVERIFIED: &str = "Account settlement is incomplete.";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Step {
+    proof: ClosureProof,
+    previous: Option<(String, Signed<AccountStanding>)>,
+    place: Option<places::Proven>,
+}
+
+fn nominee(consent: &Consent, owner: &Account) -> anyhow::Result<(Account, Authority, Authority)> {
+    let offered = consent.offer.open(&owner.identity).context(UNVERIFIED)?;
+    let Change::SuccessorOffer { candidate } = offered.change else {
+        anyhow::bail!(UNVERIFIED)
+    };
+    let accepted = consent
+        .reply
+        .open(&candidate.identity)
+        .context(UNVERIFIED)?;
+    Ok((candidate, offered.authority, accepted.authority))
+}
+
+impl Step {
+    async fn apply(
+        &self,
+        conn: &mut SqliteConnection,
+        signer: &str,
+        state: &mut ChannelState,
+        room: &str,
+        expected: &Authority,
+        now: i64,
+    ) -> anyhow::Result<Resolution> {
+        let key = groups::signing_key(conn, signer)
+            .await?
+            .context(UNVERIFIED)?;
+        let host = &expected.channel.host;
+        let event = self.proof.event.open(&key.key).context(UNVERIFIED)?;
+        let order = self.proof.decision.open(&key.key).context(UNVERIFIED)?;
+        let assignment = Assignment {
+            owner: event.account,
+            holding: order.holding,
+        };
+        let previous = if let Some((id, record)) = &self.previous {
+            let old = groups::signing_key(conn, id).await?.context(UNVERIFIED)?;
+            let previous = record.open(&old.key).context(UNVERIFIED)?;
+            ensure!(old.origin(host).issued(&previous.issuer, now), UNVERIFIED);
+            Some(previous)
+        } else {
+            None
+        };
+        let facts = self
+            .proof
+            .consent
+            .as_ref()
+            .map(|grant| nominee(grant, &assignment.owner))
+            .transpose()?;
+        let successor = match (&facts, &self.place) {
+            (Some((candidate, offered, accepted)), Some(place)) => {
+                ensure!(
+                    place.valid(expected.channel.creation, candidate)
+                        && (state.policy.is_none()
+                            || state
+                                .rules_for(room, None)
+                                .is_some_and(|p| p.allows(&candidate.address))),
+                    UNVERIFIED
+                );
+                Some(Designation {
+                    member: CurrentMember {
+                        account: candidate,
+                        channel: &expected.channel,
+                    },
+                    offered,
+                    accepted,
+                })
+            }
+            (None, None) => None,
+            _ => anyhow::bail!(UNVERIFIED),
+        };
+        let admins = state
+            .admins_at(None, host, expected.private)
+            .context(UNVERIFIED)?;
+        let before = Before {
+            holding: Holding {
+                assignment: &assignment,
+                head: expected,
+                grant: self.proof.consent.as_ref().map(Consent::digest),
+            },
+            effective: &admins.roster.admins,
+            standing: previous.as_ref(),
+            resolved: true,
+            successor,
+        };
+        let origin = key.origin(host);
+        state
+            .apply_closure(room, &self.proof, before, &origin, &origin, now)
+            .context(UNVERIFIED)
+    }
+}
+
+/// The saved head, not a key supplied with a proof, identifies the
+/// accepted decision. A missing link denies authority and policy edits.
+pub(super) async fn restore(
+    conn: &mut SqliteConnection,
+    room: &str,
+    mut state: ChannelState,
+) -> anyhow::Result<ChannelState> {
+    let Some(proof) = state.inheritance.take() else {
+        return Ok(state);
+    };
+    let row=sqlx::query("SELECT c.id,c.name IS NULL AS private,h.creation,h.origin,h.host,h.roster,h.policy,h.transition,x.revision
+        FROM channels c JOIN authority_heads h ON h.channel=c.id JOIN channel_controls x ON x.channel=c.id WHERE c.room_id=?")
+        .bind(room).fetch_one(&mut *conn).await?;
+    let mut head = authority_at(&row)?;
+    let tip = head.transition.context(UNVERIFIED)?;
+    ensure!(proof.digest() == tip, UNVERIFIED);
+    let ceiling = head.revision;
+    head.transition = None;
+    let steps = sqlx::query(
+        "SELECT revision,decision,signer,proof FROM conditional_roles
+        WHERE channel=? AND continued_at IS NULL ORDER BY revision",
+    )
+    .bind(row.try_get::<i64, _>("id")?)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut floor = 0;
+    let now = crate::history::now();
+    for r in steps {
+        let step: Step = serde_json::from_slice(r.try_get("proof")?)?;
+        head.revision = r.try_get::<i64, _>("revision")?.try_into()?;
+        ensure!(
+            head.revision >= floor
+                && head.revision < ceiling
+                && step.proof.decision.digest().0 == r.try_get::<&[u8], _>("decision")?,
+            UNVERIFIED
+        );
+        let Resolution::Inherit { head: next, .. } = step
+            .apply(conn, r.try_get("signer")?, &mut state, room, &head, now)
+            .await?
+        else {
+            anyhow::bail!(UNVERIFIED)
+        };
+        head = *next;
+        floor = head.revision;
+    }
+    ensure!(head.transition == Some(tip), UNVERIFIED);
+    Ok(state)
+}
+
+fn authority_at(row: &sqlx::sqlite::SqliteRow) -> anyhow::Result<Authority> {
+    Ok(Authority {
+        channel: Channel {
+            host: row.try_get("host")?,
+            creation: Id(row.try_get::<&[u8], _>("creation")?.try_into()?),
+            origin_hash: row.try_get::<&[u8], _>("origin")?.try_into()?,
+        },
+        private: row.try_get("private")?,
+        revision: row.try_get::<i64, _>("revision")?.try_into()?,
+        roster: Digest(row.try_get::<&[u8], _>("roster")?.try_into()?),
+        policy: row
+            .try_get::<Option<&[u8]>, _>("policy")?
+            .map(|v| v.try_into().map(Digest))
+            .transpose()?,
+        transition: row
+            .try_get::<Option<&[u8]>, _>("transition")?
+            .map(|v| v.try_into().map(Digest))
+            .transpose()?,
+    })
+}
+
+/// Final closure and all its effects are either visible together or
+/// rolled back. An unresolved holding is never interpreted as absence.
+impl Db {
+    pub async fn operator_closure(&self, id: i64, config: &crate::Config) -> anyhow::Result<()> {
+        let host = &config.domain;
+        self.index_stored(host, false).await?;
+        let now = crate::history::now();
+        let (key, signer) =
+            crate::federation::keys::signing_key(self, &config.federation, now).await?;
+        let mut tx = self.begin_write().await?;
+        let account = sqlx::query(
+            "UPDATE account_lifetimes SET fenced=1 WHERE account=?
+            AND EXISTS (SELECT 1 FROM users u WHERE u.id=account AND NOT u.pending)
+            RETURNING incarnation",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let lifetime = Id(account.try_get::<&[u8], _>("incarnation")?.try_into()?);
+        let username: String = sqlx::query_scalar("SELECT name_key FROM users WHERE id=?")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+        groups::terminal::close(&mut tx, id, host, &key, &signer, &self.permits).await?;
+        let held = sqlx::query(
+            "SELECT o.holding,o.active,o.address,o.identity,c.room_id FROM channel_owners o
+            JOIN channels c ON c.id=o.channel WHERE o.incarnation=? ORDER BY o.channel",
+        )
+        .bind(lifetime.0.as_slice())
+        .fetch_all(&mut *tx)
+        .await?;
+        if !held.is_empty() {
+            let row =
+                sqlx::query("SELECT signed FROM closed_lifetimes WHERE lifetime=? AND signer=?")
+                    .bind(lifetime.0.as_slice())
+                    .bind(&key)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            let event: Signed<AccountStanding> = serde_json::from_slice(row.try_get("signed")?)?;
+            let status = event
+                .open(signer.verifying_key().as_bytes())
+                .context(UNVERIFIED)?;
+            ensure!(
+                status.account.incarnation == lifetime && status.standing == Standing::Closed,
+                UNVERIFIED
+            );
+            let previous = if status.sequence > 1 {
+                let r = sqlx::query(
+                    "SELECT signer,signed FROM signed_standing WHERE lifetime=? AND sequence=?",
+                )
+                .bind(lifetime.0.as_slice())
+                .bind(i64::try_from(status.sequence - 1)?)
+                .fetch_one(&mut *tx)
+                .await?;
+                Some((
+                    r.try_get::<String, _>("signer")?,
+                    serde_json::from_slice::<Signed<AccountStanding>>(r.try_get("signed")?)?,
+                ))
+            } else {
+                None
+            };
+            for row in held {
+                let room: &str = row.try_get("room_id")?;
+                ensure!(
+                    row.try_get::<bool, _>("active")?
+                        && row.try_get::<&[u8], _>("identity")? == status.account.identity
+                        && row.try_get::<&str, _>("address")? == status.account.address,
+                    UNVERIFIED
+                );
+                let holding = Id(row.try_get::<&[u8], _>("holding")?.try_into()?);
+                let id = Id::fresh();
+                let closure = Closing {
+                    event: &event,
+                    previous: previous.clone(),
+                    signer: &signer,
+                    operation: id,
+                };
+                self.dispose(&mut tx, room, holding, &status, closure)
+                    .await?;
+            }
+        }
+        self.erase(&mut tx, id).await?;
+        sqlx::query("INSERT INTO admin_actions(at,admin,action,about,detail) VALUES(?,?,?,?, '')")
+            .bind(now)
+            .bind(crate::reports::OPERATOR)
+            .bind("closed the account")
+            .bind(format!("{username}@{host}"))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn dispose(
+        &self,
+        conn: &mut SqliteConnection,
+        room: &str,
+        holding: Id,
+        status: &AccountStanding,
+        closing: Closing<'_>,
+    ) -> anyhow::Result<()> {
+        let domain = &status.issuer.domain;
+        ensure!(authority::verified(conn, room).await?, UNVERIFIED);
+        let row=sqlx::query("SELECT c.id,c.state,c.name IS NULL AS private,h.creation,h.origin,h.host,h.roster,h.policy,h.transition,x.revision
+            FROM channels c JOIN authority_heads h ON h.channel=c.id JOIN channel_controls x ON x.channel=c.id WHERE c.room_id=?")
+            .bind(room).fetch_one(&mut *conn).await?;
+        let id: i64 = row.try_get("id")?;
+        let head = authority_at(&row)?;
+        ensure!(head.channel.host == *domain, UNVERIFIED);
+        let mut state = restore(conn, room, serde_json::from_str(row.try_get("state")?)?).await?;
+        let admins = state
+            .admins_at(None, domain, head.private)
+            .context(UNVERIFIED)?;
+        let mut owners = 0;
+        for owner in admins
+            .roster
+            .admins
+            .iter()
+            .filter(|a| a.level == Level::Owner)
+        {
+            let person = authority::principal(conn, &owner.address, domain)
+                .await?
+                .context(UNVERIFIED)?;
+            let active = sqlx::query_scalar::<_, Vec<u8>>(
+                "SELECT holding FROM channel_owners WHERE channel=?
+                AND incarnation=? AND identity=? AND address=? AND active",
+            )
+            .bind(id)
+            .bind(person.incarnation.0.as_slice())
+            .bind(person.identity.as_slice())
+            .bind(&person.address)
+            .fetch_one(&mut *conn)
+            .await?;
+            ensure!(
+                person.identity.as_slice() == owner.key
+                    && (person == status.account) == (active == holding.0),
+                UNVERIFIED
+            );
+            owners += 1;
+        }
+        let (consent, place) = if owners == 1 {
+            designation(conn, &head, id, holding, &status.account).await?
+        } else {
+            (None, None)
+        };
+        let order = OwnershipDecision {
+            authority: head.clone(),
+            holding,
+            issuer: status.issuer.clone(),
+            event: closing.event.digest(),
+            grant: consent.as_ref().map(Consent::digest),
+            operation: closing.operation,
+        };
+        let proof = ClosureProof {
+            event: closing.event.clone(),
+            decision: Signed::sign(&order, closing.signer).context(UNVERIFIED)?,
+            consent,
+        };
+        let step = Step {
+            proof,
+            previous: closing.previous,
+            place,
+        };
+        let signer = &status.issuer.key;
+        let applied = step
+            .apply(conn, signer, &mut state, room, &head, crate::history::now())
+            .await?;
+        self.permits.pause(room);
+        match applied {
+            Resolution::End => {
+                Self::close_in(conn, room).await?.context(UNVERIFIED)?;
+            }
+            Resolution::Inherit { head: next, .. } => {
+                let decision = next.transition.context(UNVERIFIED)?;
+                sqlx::query("INSERT INTO conditional_roles(channel,revision,decision,signer,proof) VALUES(?,?,?,?,?)")
+                    .bind(id).bind(i64::try_from(head.revision)?).bind(decision.0.as_slice())
+                    .bind(signer).bind(serde_json::to_vec(&step)?).execute(&mut *conn).await?;
+                sqlx::query("UPDATE channels SET state=? WHERE id=?")
+                    .bind(serde_json::to_string(&state)?)
+                    .bind(id)
+                    .execute(&mut *conn)
+                    .await?;
+                sqlx::query("UPDATE authority_heads SET transition=? WHERE channel=?")
+                    .bind(decision.0.as_slice())
+                    .bind(id)
+                    .execute(&mut *conn)
+                    .await?;
+                authority::index(conn, room, domain).await?;
+                ensure!(authority::verified(conn, room).await?, UNVERIFIED);
+                groups::channels::access_changed(conn, room, &self.permits).await?;
+                notices::record(conn, room, Some(MemberReason::Ownership)).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Closing<'a> {
+    event: &'a Signed<AccountStanding>,
+    previous: Option<(String, Signed<AccountStanding>)>,
+    signer: &'a ed25519_dalek::SigningKey,
+    operation: Id,
+}
+
+async fn designation(
+    conn: &mut SqliteConnection,
+    head: &Authority,
+    id: i64,
+    holding: Id,
+    owner: &Account,
+) -> anyhow::Result<(Option<Consent>, Option<places::Proven>)> {
+    let Some(row) = sqlx::query(
+        "SELECT candidate,offer,grant_record,acceptance FROM channel_designations
+        WHERE channel=? AND holding=? AND acceptance IS NOT NULL",
+    )
+    .bind(id)
+    .bind(holding.0.as_slice())
+    .fetch_optional(&mut *conn)
+    .await?
+    else {
+        return Ok((None, None));
+    };
+    let grant = Consent {
+        offer: serde_json::from_slice(row.try_get("grant_record")?)?,
+        reply: serde_json::from_slice(row.try_get("acceptance")?)?,
+    };
+    let (candidate, _, _) = nominee(&grant, owner)?;
+    ensure!(
+        grant.offer.digest().0 == row.try_get::<&[u8], _>("offer")?
+            && candidate.incarnation.0 == row.try_get::<&[u8], _>("candidate")?
+            && authority::principal(conn, &candidate.address, &head.channel.host)
+                .await?
+                .as_ref()
+                == Some(&candidate),
+        UNVERIFIED
+    );
+    let place = places::succession(conn, id, &candidate).await?;
+    Ok((Some(grant), Some(place)))
+}

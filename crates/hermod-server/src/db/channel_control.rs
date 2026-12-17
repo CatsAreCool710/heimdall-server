@@ -13,9 +13,19 @@ use crate::{actions::did, history::now};
 
 pub(crate) const UNAVAILABLE: &str = "That channel action is unavailable.";
 
-fn on_roster(json: Option<&str>, address: &str) -> Option<bool> {
-    let state: ChannelState = serde_json::from_str(json?).ok()?;
-    Some(state.admins(None)?.roster.level_of(address).is_some())
+async fn on_roster(
+    conn: &mut SqliteConnection,
+    room: &str,
+    json: Option<&str>,
+    address: &str,
+) -> anyhow::Result<Option<bool>> {
+    let Some(state) = json.and_then(|s| serde_json::from_str::<ChannelState>(s).ok()) else {
+        return Ok(None);
+    };
+    let state = super::succession::restore(conn, room, state).await?;
+    Ok(state
+        .admins(None)
+        .map(|a| a.roster.level_of(address).is_some()))
 }
 
 // Written atomically with a new case. An old report cannot gain authority
@@ -54,7 +64,9 @@ pub(super) async fn bind_case(
                 && ticket.taken_with(room, &accept),
         )
     };
-    if on_roster(row.get("state"), report.from) == Some(true) || retained() == Some(true) {
+    if on_roster(conn, room, row.get("state"), report.from).await? == Some(true)
+        || retained() == Some(true)
+    {
         sqlx::query("INSERT INTO private_cases(report,channel) VALUES(?,?)")
             .bind(report.id)
             .bind(row.get::<i64, _>("id"))
@@ -86,14 +98,14 @@ async fn private_target(
            LEFT JOIN reports r ON r.id=?1 AND r.about_kind='private_channel' AND r.about=c.room_id
            LEFT JOIN private_cases p ON p.report=r.id AND p.channel=c.id
           WHERE c.name IS NULL AND (x.suspension_case=?1 OR (p.channel IS NOT NULL AND r.state='open' AND r.contents=1))")
-        .bind(id).fetch_optional(conn).await?;
+        .bind(id).fetch_optional(&mut *conn).await?;
     let Some(row) = row else { return Ok(None) };
     let continuing = row.get::<Option<&str>, _>("suspension_case") == Some(id);
     if continuing && !lift
         || row
             .get::<Option<&str>, _>("from_address")
             .is_some_and(|from| hermod_proto::same_address(from, actor))
-        || on_roster(row.get("state"), actor) != Some(false)
+        || on_roster(conn, row.get("room_id"), row.get("state"), actor).await? != Some(false)
     {
         return Ok(None);
     }

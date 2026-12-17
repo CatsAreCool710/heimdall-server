@@ -395,6 +395,10 @@ impl Db {
             let state = r
                 .get::<Option<String>, _>("state")
                 .and_then(|s| serde_json::from_str::<ChannelState>(&s).ok());
+            let state = match state {
+                Some(state) => Some(super::succession::restore(&mut tx, &room, state).await?),
+                None => None,
+            };
             let owners = state
                 .and_then(|s| s.admins(None))
                 .map(|a| {

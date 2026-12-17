@@ -55,7 +55,9 @@ pub(super) async fn recover(
     };
     let channel: i64 = row.try_get("id")?;
     let host: &str = row.try_get("host")?;
-    let state: ChannelState = serde_json::from_str(row.try_get("state")?)?;
+    let state: ChannelState =
+        super::succession::restore(conn, room, serde_json::from_str(row.try_get("state")?)?)
+            .await?;
     let Some(admins) = state.admins(None) else {
         return Ok(());
     };
@@ -117,6 +119,45 @@ pub(super) async fn recover(
             .bind(until).bind(row.try_get::<i64,_>("revision")?).execute(&mut *conn).await?;
     }
     Ok(())
+}
+
+/// Capture the exact existing, non-guest place at final closure. A
+/// suspended successor inherits the channel with the suspension intact.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct Proven {
+    admission: Admission,
+    evidence: Evidence,
+}
+
+impl Proven {
+    pub(super) fn valid(&self, creation: Id, who: &Account) -> bool {
+        self.admission.creation == creation
+            && !self.evidence.accept.is_guest()
+            && self.evidence.valid(&self.admission, who)
+    }
+}
+
+pub(super) async fn succession(
+    conn: &mut SqliteConnection,
+    id: i64,
+    who: &Account,
+) -> anyhow::Result<Proven> {
+    let r = sqlx::query(
+        "SELECT p.place,p.evidence FROM account_places p
+        JOIN account_lifetimes a ON a.incarnation=p.lifetime
+        WHERE p.channel=? AND p.lifetime=? AND p.identity=? AND p.address=?
+        AND NOT a.fenced AND p.guest_until IS NULL",
+    )
+    .bind(id)
+    .bind(who.incarnation.0.as_slice())
+    .bind(who.identity.as_slice())
+    .bind(&who.address)
+    .fetch_one(conn)
+    .await?;
+    Ok(Proven {
+        admission: serde_json::from_slice(r.try_get("place")?)?,
+        evidence: serde_json::from_slice(r.try_get("evidence")?)?,
+    })
 }
 
 /// Live standing and policy are independent of the original ticket.

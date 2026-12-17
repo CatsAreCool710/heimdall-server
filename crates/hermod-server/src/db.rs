@@ -46,6 +46,7 @@ mod rotation;
 mod security;
 mod staff;
 mod standing;
+mod succession;
 pub use freezes::RestrictionBy;
 mod tickets;
 mod uploads;
@@ -2662,36 +2663,37 @@ impl Db {
         &self,
         room: &str,
     ) -> anyhow::Result<Option<(Option<String>, Option<ChannelState>)>> {
-        let row = sqlx::query(
-            "SELECT c.name, c.state, h.status FROM channels c
+        let mut tx = self.pool.begin().await?;
+        let Some(row) = sqlx::query(
+            "SELECT c.name,c.state,h.status,h.transition FROM channels c
             JOIN authority_heads h ON h.channel=c.id WHERE c.room_id = ?",
         )
         .bind(room)
-        .fetch_optional(&self.pool)
-        .await?;
-        // Do not confer authority from a rejected historical roster.
-        // Treating it as absent could also bypass the signed bans.
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            return Ok(None);
+        };
+        // Omitting unverified authority would bypass the signed bans.
         anyhow::ensure!(
-            !row.as_ref()
-                .is_some_and(|r| r.get::<&str, _>("status") == "unknown"),
+            row.try_get::<&str, _>("status")? != "unknown",
             "Channel authority needs verification."
         );
-        Ok(row.map(|row| {
-            let state: Option<String> = row.get("state");
-            let name: Option<String> = row.get("name");
-            // Damaged: the channel is treated as having no admins rather
-            // than failing every request for it.
-            let state = state.and_then(|s| match serde_json::from_str(&s) {
-                Ok(state) => Some(state),
-                Err(_) => {
-                    tracing::warn!("unreadable channel state, taken as none");
-                    None
-                }
-            });
-            (name, state)
-        }))
+        let state = if let Some(json) = row.try_get::<Option<&str>, _>("state")? {
+            let state: ChannelState = serde_json::from_str(json)
+                .map_err(|_| anyhow::anyhow!("Unreadable channel authority."))?;
+            let proof = state.inheritance.as_ref().map(|p| p.digest());
+            anyhow::ensure!(
+                proof.as_ref().map(|p| p.0.as_slice())
+                    == row.try_get::<Option<&[u8]>, _>("transition")?,
+                "Missing ownership history."
+            );
+            Some(succession::restore(&mut tx, room, state).await?)
+        } else {
+            None
+        };
+        Ok(Some((row.try_get("name")?, state)))
     }
-
     /// Stores the moderation of the channel whose room is `room`.
     pub async fn set_channel_state(
         &self,
@@ -3693,6 +3695,7 @@ mod tests {
             (24, "6defd68ff8885cc1"),
             (25, "ae23ef4f49f01235"),
             (26, "a31e1bb1bd00a3b9"),
+            (27, "22a39eb4a5b2057b"),
         ];
         let found = MIGRATOR
             .iter()
@@ -4301,7 +4304,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unreadable_channel_state_counts_as_none() {
+    async fn an_unreadable_channel_state_cannot_open_without_its_rules() {
         let db = Db::open_in_memory().await.unwrap();
         local_owner(&db).await;
         db.create_channel(
@@ -4322,9 +4325,19 @@ mod tests {
             .unwrap();
         let room =
             hermod_proto::channel_room_id("hiking", "example.org", hermod_proto::Reach::Local);
-        let (name, state) = db.channel_by_room(&room).await.unwrap().unwrap();
-        assert_eq!(name.as_deref(), Some("hiking"));
-        assert_eq!(state, None);
+        assert_eq!(
+            db.channel_by_room(&room).await.unwrap_err().to_string(),
+            "Unreadable channel authority."
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT name FROM channels WHERE room_id=?")
+                .bind(room)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap(),
+            "hiking"
+        );
+        assert!(db.public_list(0, 10).await.unwrap().is_empty());
     }
 
     #[tokio::test]

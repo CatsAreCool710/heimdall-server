@@ -143,6 +143,13 @@ async fn check_head(
     let Ok(state) = serde_json::from_str::<ChannelState>(json) else {
         return unknown(conn, id).await;
     };
+    let transition = state.inheritance.as_ref().map(|i| i.digest());
+    if transition.as_ref().map(|v| v.0.as_slice())
+        != row.try_get::<Option<&[u8]>, _>("transition")?
+    {
+        return unknown(conn, id).await;
+    }
+    let state = super::succession::restore(conn, room, state).await?;
     let admins = state.admins(None);
     let head = admins.as_ref().map(|a| &a.roster);
     let ownerless = if head.is_none() && startup {
@@ -167,7 +174,6 @@ async fn check_head(
         .try_get::<Option<&[u8]>, _>("origin")?
         .is_some_and(|h| h != origin_hash)
         || prev.is_some_and(|h| !state.rosters.iter().any(|r| r.hash() == h))
-        || row.try_get::<Option<&[u8]>, _>("transition")?.is_some()
     {
         return unknown(conn, id).await;
     }
@@ -220,7 +226,7 @@ async fn check_head(
         revision: u64::try_from(row.try_get::<i64, _>("revision")?)?,
         roster: Digest(admins.pin.hash.as_slice().try_into()?),
         policy: state.policy.as_ref().map(rules_hash),
-        transition: None,
+        transition,
     };
     let old = sqlx::query(
         "SELECT holding,address,identity,active,incarnation FROM channel_owners WHERE channel=?",
@@ -390,7 +396,7 @@ impl Db {
         self.index_stored(domain, true).await
     }
 
-    async fn index_stored(&self, domain: &str, startup: bool) -> anyhow::Result<()> {
+    pub(super) async fn index_stored(&self, domain: &str, startup: bool) -> anyhow::Result<()> {
         let mut tx = self.begin_write().await?;
         if startup {
             // The connection that authenticated each partial upload

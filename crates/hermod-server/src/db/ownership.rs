@@ -38,10 +38,10 @@ impl Live {
     ) -> anyhow::Result<Option<Self>> {
         let Some(row) = sqlx::query(
             "SELECT c.id,c.name IS NULL AS private,c.state,c.suspended_at!=0 AS suspended,
-            h.creation,h.origin,h.roster,h.policy,x.revision,o.address,o.identity,o.incarnation
+            h.creation,h.origin,h.roster,h.policy,h.transition,x.revision,o.address,o.identity,o.incarnation
             FROM channels c JOIN authority_heads h ON h.channel=c.id
             JOIN channel_controls x ON x.channel=c.id JOIN channel_owners o ON o.channel=c.id
-            WHERE c.room_id=? AND h.host=? AND h.status='verified' AND h.transition IS NULL
+            WHERE c.room_id=? AND h.host=? AND h.status='verified'
             AND o.active AND o.holding=?",
         )
         .bind(room)
@@ -65,9 +65,17 @@ impl Live {
                 .try_get::<Option<&[u8]>, _>("policy")?
                 .map(|bytes| bytes.try_into().map(Digest))
                 .transpose()?,
-            transition: None,
+            transition: row
+                .try_get::<Option<&[u8]>, _>("transition")?
+                .map(|v| v.try_into().map(Digest))
+                .transpose()?,
         };
-        let state: ChannelState = serde_json::from_str(row.try_get("state")?)?;
+        let state =
+            super::succession::restore(conn, room, serde_json::from_str(row.try_get("state")?)?)
+                .await?;
+        if state.inheritance.as_ref().map(|p| p.digest()) != head.transition {
+            return Ok(None);
+        }
         let Some(owner) = principal(conn, row.try_get("address")?, host).await? else {
             return Ok(None);
         };
@@ -144,6 +152,7 @@ async fn apply(
     let signed = match action {
         wire::Change::Owner { request } => request,
         wire::Change::TransferComplete { transfer } => &transfer.consent.reply,
+        wire::Change::ContinueRoster { link } => &link.authority,
         _ => return Ok(false),
     };
     let Some(raw) = signed.open(&actor.identity) else {
@@ -163,6 +172,42 @@ async fn apply(
     let holding = live.assignment.holding.0;
     let mut changed = false;
     match (&request.change, action) {
+        (Change::ContinueRoster { .. }, wire::Change::ContinueRoster { link })
+            if !live.suspended =>
+        {
+            let Some(next) = live
+                .state
+                .continued(room, &live.head, &live.assignment, link)
+            else {
+                return Ok(false);
+            };
+            let updated = sqlx::query("UPDATE conditional_roles SET continued_at=? WHERE channel=? AND continued_at IS NULL")
+                .bind(i64::try_from(revision)?).bind(live.id).execute(&mut *conn).await?;
+            if updated.rows_affected() == 0 {
+                return Ok(false);
+            }
+            sqlx::query("INSERT INTO ownership_changes(channel,revision,proof) VALUES(?,?,?)")
+                .bind(live.id)
+                .bind(i64::try_from(revision)?)
+                .bind(serde_json::to_vec(&(&live.state, link))?)
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query("UPDATE channels SET state=? WHERE id=?")
+                .bind(serde_json::to_string(&next)?)
+                .bind(live.id)
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query("UPDATE authority_heads SET transition=NULL,roster=? WHERE channel=?")
+                .bind(link.next.roster.hash().as_slice())
+                .bind(live.id)
+                .execute(&mut *conn)
+                .await?;
+            index(conn, room, host).await?;
+            if !verified(conn, room).await? {
+                return Ok(false);
+            }
+            changed = true;
+        }
         (
             Change::SuccessorOffer { candidate }
             | Change::HandoverOffer { candidate, .. }
@@ -535,7 +580,14 @@ impl Db {
         {
             return Ok(None);
         }
-        super::groups::channels::access_changed(&mut tx, room, &self.permits).await?;
+        if matches!(
+            action,
+            wire::Change::ContinueRoster { .. } | wire::Change::TransferComplete { .. }
+        ) {
+            super::groups::channels::changed(&mut tx, room, &self.permits).await?;
+        } else {
+            super::groups::channels::access_changed(&mut tx, room, &self.permits).await?;
+        }
         let result = wire::Event::Received { request: digest };
         sqlx::query("INSERT INTO group_attempts(room,generation,attempt,actor,digest,result,at) VALUES(?,?,?,?,?,?,?)")
             .bind(room).bind(i64::try_from(a.group.generation)?).bind(a.attempt.0.as_slice())
@@ -906,6 +958,16 @@ mod tests {
                 .await?,
             2
         );
+        pair.db.operator_closure(pair.kim, &config()).await?;
+        let kept = pair.db.channel_by_room(room()).await?.unwrap().1.unwrap();
+        assert_eq!(
+            kept.admins(None).unwrap().roster.admins,
+            [admin(&pair.candidate)]
+        );
+        assert_eq!(
+            pair.db.server_channels(|_| 0).await?[0].owners,
+            [pair.candidate.address]
+        );
         Ok(())
     }
 
@@ -1192,6 +1254,198 @@ mod tests {
         Ok(())
     }
 
+    fn config() -> crate::Config {
+        crate::Config {
+            domain: HOST.into(),
+            ..Default::default()
+        }
+    }
+
+    impl Pair {
+        async fn designate(&self) -> anyhow::Result<(Digest, Action)> {
+            self.join().await?;
+            let grant = self
+                .sign(
+                    Change::SuccessorOffer {
+                        candidate: self.candidate.clone(),
+                    },
+                    true,
+                )
+                .await?;
+            let offer = grant.digest();
+            assert!(self.run(&Action::Owner { request: grant }, true).await?);
+            let accept = self
+                .sign(
+                    Change::SuccessorReply {
+                        offer,
+                        answer: Reply::Accept,
+                    },
+                    false,
+                )
+                .await?;
+            let action = Action::Owner { request: accept };
+            assert!(self.run(&action, false).await?);
+            Ok((offer, action))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_suspended_successor_inherits_the_freeze_and_continues_the_unchanged_roster()
+    -> anyhow::Result<()> {
+        use hermod_proto::control::transfer::ContinueRoster;
+        let pair = Pair::setup().await?;
+        pair.designate().await?;
+        let db = &pair.db;
+        let prior = pair.live().await?.state;
+        let now = crate::history::now();
+        db.suspend(
+            crate::db::RestrictionBy::fixture(),
+            "Sam",
+            now + 3600,
+            "review",
+        )
+        .await?;
+        assert!(!db.channel_suspended(room()).await?);
+        db.operator_closure(pair.kim, &config()).await?;
+        assert!(db.find_user("Kim").await?.is_none());
+        assert!(db.channel_suspended(room()).await?);
+        db.reconcile_authority(HOST).await?;
+        let state = db.channel_by_room(room()).await?.unwrap().1.unwrap();
+        assert_eq!(state.rosters, prior.rosters);
+        let admins = state.admins(None).unwrap();
+        assert_eq!(admins.roster.admins, [admin(&pair.candidate)]);
+        assert!(db.next_notice(pair.sam, None).await?.is_some());
+        assert!(db.begin_settlement(pair.sam, HOST).await.is_err());
+        assert!(db.set_channel_state(HOST, room(), &prior).await.is_err());
+        db.unsuspend(crate::db::RestrictionBy::fixture(), "Sam", now)
+            .await?;
+        let view = view(
+            &mut *db.pool.acquire().await?,
+            room(),
+            HOST,
+            &pair.candidate,
+            None,
+            None,
+        )
+        .await?
+        .unwrap();
+        let roster = pair
+            .incoming
+            .sign_roster(&admins.next().unwrap().roster(admins.roster.admins));
+        let authority = pair
+            .incoming
+            .sign_owner_change(&OwnerChange {
+                authority: view.head.clone(),
+                actor: pair.candidate.clone(),
+                assignment: view.assignment,
+                operation: Id::fresh(),
+                change: Change::ContinueRoster {
+                    next_roster: Digest(roster.hash()),
+                    carried_rules: None,
+                },
+            })
+            .unwrap();
+        let link = Action::ContinueRoster {
+            link: Box::new(ContinueRoster {
+                authority,
+                next: Carried {
+                    roster: roster.clone(),
+                    rules: None,
+                },
+            }),
+        };
+        let mut tx = db.begin_write().await?;
+        assert!(
+            apply(
+                &mut tx,
+                room(),
+                HOST,
+                &pair.candidate,
+                &link,
+                view.head.revision
+            )
+            .await?
+        );
+        assert!(
+            !apply(
+                &mut tx,
+                room(),
+                HOST,
+                &pair.candidate,
+                &link,
+                view.head.revision
+            )
+            .await?
+        );
+        tx.commit().await?;
+        let current = db.channel_by_room(room()).await?.unwrap().1.unwrap();
+        assert_eq!(current.rosters, [roster]);
+        assert!(current.inheritance.is_none());
+        assert_eq!(
+            current.admins(None).unwrap().roster.admins,
+            [admin(&pair.candidate)]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_damaged_grant_blocks_erasure_and_a_missing_link_blocks_authority()
+    -> anyhow::Result<()> {
+        let pair = Pair::setup().await?;
+        pair.designate().await?;
+        let db = &pair.db;
+        let saved: Vec<u8> = sqlx::query_scalar("SELECT acceptance FROM channel_designations")
+            .fetch_one(&db.pool)
+            .await?;
+        sqlx::query("UPDATE channel_designations SET acceptance=x'00'")
+            .execute(&db.pool)
+            .await?;
+        assert!(db.operator_closure(pair.kim, &config()).await.is_err());
+        assert!(db.find_user("Kim").await?.is_some());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM signed_standing")
+                .fetch_one(&db.pool)
+                .await?,
+            0
+        );
+        assert_eq!(
+            pair.live().await?.assignment.owner.identity.as_slice(),
+            pair.owner.identity_key()
+        );
+        sqlx::query("UPDATE channel_designations SET acceptance=?")
+            .bind(saved)
+            .execute(&db.pool)
+            .await?;
+        db.operator_closure(pair.kim, &config()).await?;
+        sqlx::query("DELETE FROM conditional_roles")
+            .execute(&db.pool)
+            .await?;
+        assert!(db.channel_by_room(room()).await.is_err());
+        assert!(db.operator_closure(pair.sam, &config()).await.is_err());
+        assert!(db.find_user("Sam").await?.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn closing_the_successor_without_another_grant_ends_the_channel_once()
+    -> anyhow::Result<()> {
+        let pair = Pair::setup().await?;
+        pair.designate().await?;
+        let db = &pair.db;
+        db.operator_closure(pair.kim, &config()).await?;
+        assert!(db.channel_by_room(room()).await?.is_some());
+        db.operator_closure(pair.sam, &config()).await?;
+        assert!(db.channel_by_room(room()).await?.is_none());
+        assert!(db.operator_closure(pair.sam, &config()).await.is_err());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM conditional_roles")
+                .fetch_one(&db.pool)
+                .await?,
+            0
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn leaving_the_channel_or_server_or_a_ban_lapses_an_accepted_successor_and_tells_the_owner()
     -> anyhow::Result<()> {
@@ -1202,29 +1456,7 @@ mod tests {
         }
         for departure in [Departure::Leave, Departure::Close, Departure::Ban] {
             let pair = Pair::setup().await?;
-            pair.join().await?;
-            let grant = pair
-                .sign(
-                    Change::SuccessorOffer {
-                        candidate: pair.candidate.clone(),
-                    },
-                    true,
-                )
-                .await?;
-            let offer = grant.digest();
-            assert!(pair.run(&Action::Owner { request: grant }, true).await?);
-            let accept = Action::Owner {
-                request: pair
-                    .sign(
-                        Change::SuccessorReply {
-                            offer,
-                            answer: Reply::Accept,
-                        },
-                        false,
-                    )
-                    .await?,
-            };
-            assert!(pair.run(&accept, false).await?);
+            let (offer, accept) = pair.designate().await?;
             assert!(pair.db.next_notice(pair.kim, None).await?.is_none());
             if matches!(departure, Departure::Ban) {
                 sqlx::query("UPDATE channel_members SET last_open=1")

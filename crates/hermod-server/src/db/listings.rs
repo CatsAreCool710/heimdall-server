@@ -171,6 +171,7 @@ impl Db {
     /// invite-only channel that is not suspended, by name. A page of
     /// it: at most `most` channels, after the first `after`.
     pub async fn public_list(&self, after: u32, most: u32) -> anyhow::Result<Vec<Listed>> {
+        let mut tx = self.pool.begin().await?;
         let rows = sqlx::query(
             "SELECT room_id AS room, name, NULL AS description, 0 AS invite_only, state, local
                FROM channels WHERE name IS NOT NULL AND suspended_at = 0 AND id NOT IN (SELECT channel FROM channel_controls WHERE delisted)
@@ -183,23 +184,28 @@ impl Db {
         )
         .bind(after)
         .bind(most)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| Listed {
+        let mut listed = Vec::with_capacity(rows.len());
+        for row in rows {
+            let state = if let Some(s) = row.try_get::<Option<&str>, _>("state")? {
+                let Ok(signed) = serde_json::from_str(s) else {
+                    continue;
+                };
+                Some(super::succession::restore(&mut tx, row.get("room"), signed).await?)
+            } else {
+                None
+            };
+            listed.push(Listed {
                 room: row.get("room"),
                 name: row.get("name"),
                 description: row.get("description"),
                 invite_only: row.get::<i64, _>("invite_only") != 0,
                 local: row.get::<i64, _>("local") != 0,
-                // A damaged one counts as having no rules, as when the
-                // channel is opened.
-                state: row
-                    .get::<Option<String>, _>("state")
-                    .and_then(|s| serde_json::from_str(&s).ok()),
-            })
-            .collect())
+                state,
+            });
+        }
+        Ok(listed)
     }
 
     /// The servers each channel takes people from by the operator's
