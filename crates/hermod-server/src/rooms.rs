@@ -1338,13 +1338,8 @@ impl Rooms {
             c.asked.clear();
         }
         let askable = |conn: &RoomConnId| -> Vec<&(u64, Due)> {
-            let account = self
-                .conns
-                .get(conn)
-                .map(|c| hermod_proto::account_key(&c.account));
             dues.iter()
                 .filter(|(id, _)| !c.refused.get(id).is_some_and(|r| r.contains(conn)))
-                .filter(|(_, due)| crate::dues::subject(due).is_none_or(|s| Some(s) != account))
                 .collect()
         };
         let mut pick = match current {
@@ -2410,7 +2405,6 @@ async fn handle_inner(
                 device_list: None,
                 profile: None,
                 bot: false,
-                closed: None,
                 server_keys: Vec::new(),
                 log: None,
                 problem,
@@ -2434,9 +2428,7 @@ async fn handle_inner(
                     // A closure, and a key log's head, come with the keys
                     // they are checked against.
                     let server_keys = match (&found, &state.federation) {
-                        (Ok(entry), Some(federation))
-                            if entry.closed.is_some() || entry.log.is_some() =>
-                        {
+                        (Ok(entry), Some(federation)) if entry.log.is_some() => {
                             federation.published_keys(&domain).await
                         }
                         _ => Vec::new(),
@@ -2451,7 +2443,6 @@ async fn handle_inner(
                             device_list: entry.device_list,
                             profile: entry.profile,
                             bot: entry.bot,
-                            closed: entry.closed,
                             server_keys,
                             log: entry.log,
                             problem: None,
@@ -2484,34 +2475,13 @@ async fn handle_inner(
                         device_list: entry.device_list,
                         profile: entry.profile,
                         bot: entry.bot,
-                        closed: None,
                         server_keys: Vec::new(),
                         log,
                         problem: None,
                     }
                 }
-                // Closed by this server's staff: no keys, and the closure
-                // it signed, for members anywhere to take its devices out.
-                None => {
-                    let name = name.trim().to_string();
-                    let address = hermod_proto::address_key(&name, &state.config.domain);
-                    match db.closure(&address).await? {
-                        Some(closure) => RoomEvent::DirectoryEntry {
-                            name,
-                            identity: None,
-                            devices: Vec::new(),
-                            device_list: None,
-                            profile: None,
-                            bot: false,
-                            closed: Some(closure),
-                            server_keys: crate::federation::keys::published(db, history::now())
-                                .await?,
-                            log: None,
-                            problem: None,
-                        },
-                        None => unknown(name, None),
-                    }
-                }
+                // Terminal standing goes only to an affected group.
+                None => unknown(name.trim().to_string(), None),
             };
             send(event);
         }

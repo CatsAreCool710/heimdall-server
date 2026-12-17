@@ -227,7 +227,6 @@ async fn directory(
                     device_list: entry.device_list,
                     profile: entry.profile,
                     bot: entry.bot,
-                    closed: None,
                     log,
                 }
             }
@@ -236,13 +235,6 @@ async fn directory(
                 // long the answer takes does not say which names exist.
                 let _ = state.db.device_certs(0).await;
                 let name: String = name.trim().chars().take(MAX_ASKED_NAME).collect();
-                // An account its staff closed: what they signed, for
-                // members there to take its devices out.
-                let closed = state
-                    .db
-                    .closure_for_remote(&hermod_proto::address_key(&name, &state.config.domain))
-                    .await
-                    .map_err(|e| failed("a directory lookup for another server", &e))?;
                 RemoteAccount {
                     name,
                     identity: None,
@@ -250,7 +242,6 @@ async fn directory(
                     device_list: None,
                     profile: None,
                     bot: false,
-                    closed,
                     log: None,
                 }
             }

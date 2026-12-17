@@ -1,10 +1,6 @@
-//! Changes to rooms' encrypted groups that are due
-//! ([`hermod_proto::due`]). The server holds none of a group's keys and
-//! makes no change itself: it keeps each due and asks one connection at a
-//! time to carry the room's dues out. Another is asked after [`CARRY`]
-//! without a commit, or once the one asked refuses. A due is done once
-//! the server takes a commit that names it; then the room's other
-//! connections are told of those their apps say something about.
+//! Nonterminal room work. Signed removal proposals use the public
+//! group, independent nomination and durable cause tables. A refusal
+//! or expiry in this queue cannot release a group hold.
 
 use std::time::{Duration, Instant};
 
@@ -28,21 +24,6 @@ const LOOK_EVERY: Duration = Duration::from_secs(30);
 
 /// How long a due nobody carried out is kept, in seconds.
 pub(crate) const KEEP_SECONDS: i64 = 7 * 86_400;
-
-/// The account whose end a due is about, as servers compare addresses:
-/// its devices are not asked to carry it.
-pub(crate) fn subject(due: &Due) -> Option<String> {
-    match due {
-        Due::Closed { closure } => Some(hermod_proto::account_key(&closure.account)),
-        _ => None,
-    }
-}
-
-/// Whether the room's apps say something of a due once it is carried
-/// out: who was put out, and why.
-fn told(due: &Due) -> bool {
-    matches!(due, Due::Closed { .. })
-}
 
 /// Keeps `due` for `room` and asks someone to carry it out, unless
 /// someone carries the room's dues already: then they are asked for it
@@ -140,33 +121,15 @@ pub(crate) async fn opened(state: &AppState, room: &str) -> anyhow::Result<()> {
     assign(state, room, Instant::now()).await
 }
 
-/// The server took a commit of `conn`'s in `room` that carries out the
-/// dues `ids`: they are done, the room's other connections are told of
-/// those their apps say something about, and someone is asked for the
-/// rest.
+/// Acknowledge the completed requests, then assign any remaining work.
 pub(crate) async fn carried(
     state: &AppState,
     conn: RoomConnId,
     room: &str,
     ids: &[u64],
 ) -> anyhow::Result<()> {
-    let done = state.db.dues_done(room, ids).await?;
-    {
-        let mut rooms = state.rooms.lock();
-        rooms.carried(room, conn);
-        for (id, due) in done.into_iter().filter(|(_, due)| told(due)) {
-            rooms.broadcast_except(
-                room,
-                conn,
-                &RoomEvent::Due {
-                    room: room.to_string(),
-                    id,
-                    carry: false,
-                    due,
-                },
-            );
-        }
-    }
+    state.db.dues_done(room, ids).await?;
+    state.rooms.lock().carried(room, conn);
     assign(state, room, Instant::now()).await
 }
 
@@ -483,31 +446,6 @@ mod tests {
         );
         assert!(dues(&mut kim_rx).is_empty());
         assert!(dues(&mut bo_rx).is_empty());
-    }
-
-    /// Nobody carries out the end of their own account, and the others
-    /// hear of it once it is carried out.
-    #[tokio::test]
-    async fn nobody_carries_their_own_end() {
-        use hermod_proto::due::{ClosureKind, ServerAccountClosure};
-        let state = state(Db::open_in_memory().await.unwrap()).await;
-        let (_sam, mut sam_rx) = connect(&state, "sam@example.org", "r");
-        let (kim, mut kim_rx) = connect(&state, "kim@example.org", "r");
-        let (_bo, mut bo_rx) = connect(&state, "bo@example.org", "r");
-        let closure = ServerAccountClosure {
-            account: "Sam@example.org".into(),
-            kind: ClosureKind::Deleted,
-            at: 1,
-            key: "k".into(),
-            signature: Vec::new(),
-        };
-        let id = raise(&state, "r", Due::Closed { closure }).await.unwrap();
-        assert!(dues(&mut sam_rx).is_empty());
-        assert_eq!(dues(&mut kim_rx), [(id, true)]);
-        carried(&state, kim, "r", &[id]).await.unwrap();
-        assert_eq!(dues(&mut bo_rx), [(id, false)]);
-        assert_eq!(dues(&mut sam_rx), [(id, false)]);
-        assert!(dues(&mut kim_rx).is_empty());
     }
 
     /// Dues are kept across a restart, and one who opens the room then

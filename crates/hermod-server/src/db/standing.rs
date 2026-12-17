@@ -217,6 +217,43 @@ mod tests {
     use crate::db::{Db, RestrictionBy};
 
     #[tokio::test]
+    async fn reversible_restrictions_create_no_terminal_record_or_removal() -> anyhow::Result<()> {
+        let db = Db::open_in_memory().await?;
+        let sam = db.create_user("Sam", "sam password").await?;
+        let secret = hermod_e2ee::AccountSecret::generate();
+        db.set_identity(sam.id, &secret.identity_info()).await?;
+        db.note_member("den", sam.id).await?;
+        assert!(
+            db.suspend(
+                RestrictionBy::fixture(),
+                "Sam",
+                crate::history::now() + 3600,
+                "a while"
+            )
+            .await?
+        );
+        assert!(
+            db.set_disabled(RestrictionBy::fixture(), "Sam", true)
+                .await?
+        );
+        assert!(db.dues("den").await?.is_empty());
+        assert!(db.is_member("den", sam.id).await?);
+        for sql in [
+            "SELECT count(*) FROM closed_lifetimes",
+            "SELECT count(*) FROM removal_causes",
+            "SELECT count(*) FROM sqlite_master WHERE name='account_closures'",
+        ] {
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>(sql)
+                    .fetch_one(&db.pool)
+                    .await?,
+                0
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_signed_release_names_the_suspension_even_if_a_disable_intervened()
     -> anyhow::Result<()> {
         let db = Db::open_in_memory().await?;

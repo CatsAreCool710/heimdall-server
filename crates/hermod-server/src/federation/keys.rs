@@ -1,5 +1,5 @@
 //! This server's signing keys: made the first time the server starts
-//! (they sign its closures of accounts too, [`crate::closures`]), kept
+//! (they sign account standing too), kept
 //! in the database, replaced every `federation.key_days` days with
 //! `federation.key_overlap_days` days of overlap, and revoked by the
 //! operator when one leaks.

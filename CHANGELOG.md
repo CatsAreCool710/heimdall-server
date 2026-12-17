@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Keep final account standing out of name lookups. Retire closure requests to carriers. A name, suspension or disable cannot authorize removals.
+
 - Apply signed bans to the verified tree at adoption. For an adopted device with no known entry date, require a verified observation at or before a kick.
 
 - Remove the old ban and kick requests to carriers. At first startup close an old channel with a pending kick that lacks its staff and admission history.

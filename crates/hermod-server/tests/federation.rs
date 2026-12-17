@@ -1792,7 +1792,8 @@ async fn an_accounts_server_tells_the_rooms_it_is_in_elsewhere() {
         _ => None,
     })
     .await;
-    assert!(net.db.closure(&sam.address).await.unwrap().is_none());
+    assert!(net.db.find_user("Sam").await.unwrap().unwrap().disabled);
+    let before = org.db.dues(&key.id()).await.unwrap();
     kim.ask(RoomRequest::Directory {
         name: sam.address.clone(),
         fresh: true,
@@ -1801,29 +1802,16 @@ async fn an_accounts_server_tells_the_rooms_it_is_in_elsewhere() {
     .await;
     kim.find(|e| match e {
         RoomEvent::DirectoryEntry {
-            identity,
-            closed,
-            problem,
-            ..
+            identity, problem, ..
         } => {
-            assert!(identity.is_none() && closed.is_none() && problem.is_none());
+            assert!(identity.is_none() && problem.is_none());
             Some(())
         }
-        RoomEvent::Due {
-            due: Due::Closed { .. },
-            ..
-        } => panic!("a reversible disable was sent as final"),
+        RoomEvent::Due { .. } => panic!("unexpected carrier request after disable"),
         _ => None,
     })
     .await;
-    assert!(
-        org.db
-            .dues(&key.id())
-            .await
-            .unwrap()
-            .iter()
-            .all(|(_, d)| !matches!(d, Due::Closed { .. }))
-    );
+    assert_eq!(org.db.dues(&key.id()).await.unwrap(), before);
 }
 
 /// An account signs a new device list while its server has no link up

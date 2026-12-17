@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use hermod_e2ee::RoomKey;
-use hermod_proto::due::{ClosureKind, Due, ServerAccountClosure};
+use hermod_proto::due::Due;
 use hermod_proto::federation::{
     Deliveries, DeliveriesAnswer, Delivery, DeliveryItem, FederationInfo, LinkFrame,
     MAX_DELIVERIES, Ping, Refusal, key_id, refusal,
@@ -892,44 +892,31 @@ async fn accounts_are_looked_up_on_another_server_and_answers_are_kept() {
     );
 }
 
-/// An account its server's staff closed is answered with the closure
-/// they signed, which holds under the keys that server publishes, and
-/// is asked about again rather than kept. A local account's is never
-/// told.
+/// The same directory response for an unknown name and any erased
+/// account. The signed terminal proof is for occupied groups only.
 #[tokio::test]
-async fn a_closed_account_is_answered_with_its_closure() {
+async fn closed_lifetimes_stay_out_of_the_name_directory() {
     let (org, net) = two(|_, _| {}).await;
     let (kim, _) = account(&net, "Kim", 1).await;
     let (bo, _) = account(&net, "Bo", 1).await;
-    let org_fed = org.federation().await;
-    for (id, local) in [(kim, false), (bo, true)] {
-        let mut closed = net.db.account_by_id(id).await.unwrap().unwrap();
-        closed.local = local;
-        crate::closures::close(&net.db, &net.config, &closed, ClosureKind::Deleted)
-            .await
-            .unwrap();
-        assert!(net.db.delete_user(&closed.username).await.unwrap());
+    assert!(net.db.set_local_account(bo, true, true).await.unwrap());
+    for id in [kim, bo] {
+        net.db.operator_closure(id, &net.config).await.unwrap();
+        assert!(net.db.account_by_id(id).await.unwrap().is_none());
     }
-
-    let found = org_fed.lookup("kim", NET, false).await.unwrap();
-    assert_eq!(found.identity, None);
-    let closure = found.closed.expect("no closure");
-    assert_eq!(closure.kind, ClosureKind::Deleted);
-    let keys = org_fed.published_keys(NET).await;
-    assert!(closure.holds(NET, &keys));
-    assert!(!closure.holds(ORG, &keys));
-    // Asked again, not kept as an account that is not there.
-    assert!(
-        org_fed
-            .lookup("Kim", NET, false)
-            .await
-            .unwrap()
-            .closed
-            .is_some()
-    );
-
-    let local = org_fed.lookup("bo", NET, false).await.unwrap();
-    assert_eq!((local.identity, local.closed), (None, None));
+    let org_fed = org.federation().await;
+    for fresh in [true, false] {
+        let mut missing = org_fed.lookup("nobody", NET, fresh).await.unwrap();
+        assert!(missing.identity.is_none());
+        for name in ["kim", "bo"] {
+            let found = org_fed.lookup(name, NET, fresh).await.unwrap();
+            missing.name.clone_from(&found.name);
+            assert_eq!(found, missing);
+            let wire = serde_json::to_value(&found).unwrap();
+            assert!(wire.get("closed").is_none());
+            assert!(wire.get("incarnation").is_none());
+        }
+    }
 }
 
 #[tokio::test]
@@ -1040,7 +1027,6 @@ async fn a_server_that_answers_wrongly_is_not_believed() {
             device_list: Some(device_list(secret, &address, version)),
             profile: None,
             bot: false,
-            closed: None,
             log: None,
         }
     }
@@ -1081,7 +1067,6 @@ async fn a_server_that_answers_wrongly_is_not_believed() {
                         device_list: None,
                         profile: None,
                         bot: false,
-                        closed: None,
                         log: None,
                     }],
                 })
@@ -2192,10 +2177,7 @@ async fn a_follower_is_held_to_its_own_accounts_and_fresh_proofs() {
     assert_eq!(heard(&mut hostile).await, None);
 }
 
-/// A follower's word on its own accounts, a new device list or a
-/// closure, becomes a due in the hub's rooms the account has open,
-/// carried by someone else for a closure. A due about another server's
-/// account, or one only the hub raises, closes the link.
+/// A follower may forward device lists only for its own accounts.
 #[tokio::test]
 async fn a_follower_sends_dues_only_for_its_own_accounts() {
     let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
@@ -2239,30 +2221,7 @@ async fn a_follower_sends_dues_only_for_its_own_accounts() {
         })
         .await;
     }
-    // Kim's server closed Kim: Sam, the longest in the room, carries it.
-    let closure = ServerAccountClosure {
-        account: kim.clone(),
-        kind: ClosureKind::Banned,
-        at: clock(),
-        key: "k".into(),
-        signature: vec![1; 64],
-    };
-    say(
-        &mut follower,
-        &LinkFrame::Due {
-            due: Due::Closed {
-                closure: closure.clone(),
-            },
-        },
-    )
-    .await;
-    let got = event_for(&mut follower, 1, |e| match e {
-        RoomEvent::Due { carry, due, .. } => Some((carry, due)),
-        _ => None,
-    })
-    .await;
-    assert_eq!(got, (true, Due::Closed { closure }));
-    // Sam's new device list goes to the same carrier.
+    // Sam's device list goes to the longest connected member.
     let secret = AccountSecret::generate();
     let list = device_list(&secret, &sam, 2);
     say(
@@ -2290,7 +2249,17 @@ async fn a_follower_sends_dues_only_for_its_own_accounts() {
             }
         )
     );
-    assert_eq!(org.db.dues(&key.id()).await.unwrap().len(), 2);
+    let kept = org.db.dues(&key.id()).await.unwrap();
+    assert_eq!(
+        kept,
+        [(
+            1,
+            Due::Devices {
+                address: sam.clone(),
+                list: list.clone()
+            }
+        )]
+    );
 
     // About an account of the hub's own: the link closes.
     say(

@@ -971,7 +971,7 @@ mod tests {
     async fn only_a_pending_pre_upgrade_deletion_closes_a_compliant_channel_once()
     -> anyhow::Result<()> {
         use ed25519_dalek::{Signer, SigningKey};
-        use hermod_proto::due::{ClosureKind, Due, ServerAccountClosure};
+        use hermod_proto::due::Due;
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("hermod.db");
         let db = before_upgrade(&path).await?;
@@ -982,19 +982,26 @@ mod tests {
         let id = hermod_proto::federation::key_id(&public);
         sqlx::query("INSERT INTO federation_keys(id,secret,public,created_at,expires_at) VALUES(?,?,?,1,500)")
             .bind(&id).bind(signer.to_bytes().to_vec()).bind(public.to_vec()).execute(&db.pool).await?;
-        let signed = |account: &str, kind| Due::Closed {
-            closure: ServerAccountClosure {
-                account: account.into(),
-                kind,
-                at: 100,
-                key: id.clone(),
-                signature: signer
-                    .sign(&ServerAccountClosure::signed_message(account, kind, 100))
-                    .to_bytes()
-                    .to_vec(),
-            },
+        // Reproduce the former signed JSON in the old database only.
+        let signed = |account: &str, kind: &str| {
+            let message = hermod_proto::keys::signed(
+                "account closed",
+                &[account.as_bytes(), kind.as_bytes(), &100u64.to_be_bytes()],
+            );
+            serde_json::json!({"closed":{"closure":{"account":account, "kind":kind,
+                "at":100,"key":id, "signature":hermod_proto::to_b64(&signer.sign(&message).to_bytes())
+            }}}).to_string()
         };
-        let deleted = signed("sam@example.org", ClosureKind::Deleted);
+        let deleted = signed("sam@example.org", "deleted");
+        async fn seed(db: &Db, room: &str, value: &str, now: i64) -> anyhow::Result<()> {
+            sqlx::query("INSERT INTO room_dues(room,id,due,made_at) VALUES(?,2,?,?)")
+                .bind(room)
+                .bind(value)
+                .bind(now)
+                .execute(&db.pool)
+                .await?;
+            Ok(())
+        }
         let roster = |room| {
             ChannelState::start(
                 room,
@@ -1010,14 +1017,17 @@ mod tests {
         }
         db.note_member("pending", sam).await?;
         db.add_due("pending", &Due::Rules, 90).await?;
-        db.add_due("pending", &deleted, 100).await?;
-        let done = db.add_due("done", &deleted, 100).await?;
+        seed(&db, "pending", &deleted, 100).await?;
+        seed(&db, "done", &deleted, 100).await?;
         assert_eq!(
-            db.dues_done("done", &[done]).await?,
-            [(done, deleted.clone())]
+            sqlx::query_scalar::<_, String>(
+                "DELETE FROM room_dues WHERE room='done' AND id=2 RETURNING due"
+            )
+            .fetch_one(&db.pool)
+            .await?,
+            deleted
         );
-        db.add_due("ban", &signed("ana@example.org", ClosureKind::Banned), 100)
-            .await?;
+        seed(&db, "ban", &signed("ana@example.org", "banned"), 100).await?;
         sqlx::query("DELETE FROM users WHERE id=?")
             .bind(sam)
             .execute(&db.pool)
@@ -1046,8 +1056,8 @@ mod tests {
         // A later due, even at the same room address, is outside the
         // frozen decision. A fresh channel gets a fresh creation.
         existing(&db, "pending", &roster("pending"), kim).await?;
-        db.add_due("pending", &deleted, 200).await?;
-        db.add_due("clear", &deleted, 200).await?;
+        seed(&db, "pending", &deleted, 200).await?;
+        seed(&db, "clear", &deleted, 200).await?;
         db.close().await;
         let db = Db::open(&path).await?;
         db.reconcile_authority(HOST).await?;

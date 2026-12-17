@@ -1277,7 +1277,6 @@ async fn serve(
                 // accounts.
                 let account = match &due {
                     Due::Devices { address, .. } => address.as_str(),
-                    Due::Closed { closure } => closure.account.as_str(),
                     _ => break "it sent a due only a room's own server raises",
                 };
                 let Some(account) = hermod_proto::account_of_server(account, &origin) else {

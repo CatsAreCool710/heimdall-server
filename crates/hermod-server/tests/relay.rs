@@ -1758,20 +1758,9 @@ async fn admins_approve_sign_ups_and_disable_accounts() {
     .await;
     assert!(matches!(
         recv_room(&mut kim).await,
-        RoomEvent::DirectoryEntry {
-            identity: None,
-            closed: None,
-            ..
-        }
+        RoomEvent::DirectoryEntry { identity: None, .. }
     ));
-    assert!(
-        server
-            .db
-            .closure("sam@example.org")
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(server.db.find_user("Sam").await.unwrap().unwrap().disabled);
     send(
         &mut kim,
         ClientMessage::Admin(AdminRequest::Enable { name: "Sam".into() }),
@@ -1794,7 +1783,6 @@ async fn admins_approve_sign_ups_and_disable_accounts() {
         recv_room(&mut kim).await,
         RoomEvent::DirectoryEntry {
             identity: Some(_),
-            closed: None,
             ..
         }
     ));

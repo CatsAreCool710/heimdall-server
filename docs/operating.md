@@ -610,6 +610,12 @@ allows sending. It records the first observed epoch of each adopted
 device separately from its unknown arrival date. A kick needs evidence
 that the same device already occupied that place at the action.
 
+Migration 0037 removes the old name-indexed closure table and its
+carrier messages. A name lookup cannot establish that a device
+belongs to a closed account. The service stores the home server's
+signed final standing separately for the exact account lifetime.
+Suspension and disabling an account leave that lifetime intact.
+
 A channel is on this server only, or open to other servers.
 
 - A channel on this server only is written with `&` in front and no

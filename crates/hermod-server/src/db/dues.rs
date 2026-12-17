@@ -1,7 +1,7 @@
 //! Changes to rooms' encrypted groups that are due ([`hermod_proto::due`]),
 //! kept until a commit that carries them out is taken, across restarts.
 
-use hermod_proto::due::{Due, ServerAccountClosure};
+use hermod_proto::due::Due;
 
 use super::Db;
 
@@ -87,61 +87,6 @@ impl Db {
                 .fetch_all(&self.pool)
                 .await?,
         )
-    }
-
-    /// Keeps `closure` for its account's directory entry, to be sent to
-    /// the hubs this server has live links to unless the account was
-    /// `local` to this server.
-    pub async fn set_closure(
-        &self,
-        closure: &ServerAccountClosure,
-        local: bool,
-    ) -> anyhow::Result<()> {
-        sqlx::query(
-            "INSERT INTO account_closures (address, closure, local) VALUES (?, ?, ?)
-             ON CONFLICT (address) DO UPDATE
-                SET closure = excluded.closure, local = excluded.local, sent = 0",
-        )
-        .bind(hermod_proto::account_key(&closure.account))
-        .bind(serde_json::to_string(closure)?)
-        .bind(local)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    /// The closure of the account at `address` as other servers are
-    /// told it: none for an account that was local to this server.
-    pub async fn closure_for_remote(
-        &self,
-        address: &str,
-    ) -> anyhow::Result<Option<ServerAccountClosure>> {
-        let closure: Option<String> = sqlx::query_scalar(
-            "SELECT closure FROM account_closures WHERE address = ? AND local = 0",
-        )
-        .bind(hermod_proto::account_key(address))
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(closure.and_then(|c| serde_json::from_str(&c).ok()))
-    }
-
-    /// The closure of the account at `address`, if its server closed it.
-    pub async fn closure(&self, address: &str) -> anyhow::Result<Option<ServerAccountClosure>> {
-        let closure: Option<String> =
-            sqlx::query_scalar("SELECT closure FROM account_closures WHERE address = ?")
-                .bind(hermod_proto::account_key(address))
-                .fetch_optional(&self.pool)
-                .await?;
-        Ok(closure.and_then(|c| serde_json::from_str(&c).ok()))
-    }
-
-    /// Forgets the closure of the account at `address`: it is back.
-    pub async fn forget_closure(&self, address: &str) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM account_closures WHERE address = ?")
-            .bind(hermod_proto::account_key(address))
-            .execute(&self.pool)
-            .await?;
-        Ok(())
     }
 
     /// The rooms with dues not carried out yet.
