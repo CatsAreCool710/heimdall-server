@@ -19,30 +19,19 @@ impl Db {
     /// Suspends an account until `until` (Unix time), with what the
     /// staff said. False if there is no such account.
     pub async fn suspend(&self, username: &str, until: i64, reason: &str) -> anyhow::Result<bool> {
-        let done = sqlx::query(
-            "UPDATE users SET suspended_until = ?, suspended_reason = ?
-              WHERE name_key = ? AND pending = 0",
+        self.change_freeze(
+            username,
+            super::freezes::Change::Suspend { until, reason },
+            crate::history::now(),
         )
-        .bind(until)
-        .bind(reason)
-        .bind(hermod_proto::user_key(username))
-        .execute(&self.pool)
-        .await?;
-        Ok(done.rows_affected() > 0)
+        .await
     }
 
     /// Ends an account's suspension. False if it was not suspended at
     /// `now`, or there is no such account.
     pub async fn unsuspend(&self, username: &str, now: i64) -> anyhow::Result<bool> {
-        let done = sqlx::query(
-            "UPDATE users SET suspended_until = 0, suspended_reason = ''
-              WHERE name_key = ? AND pending = 0 AND suspended_until > ?",
-        )
-        .bind(hermod_proto::user_key(username))
-        .bind(now)
-        .execute(&self.pool)
-        .await?;
-        Ok(done.rows_affected() > 0)
+        self.change_freeze(username, super::freezes::Change::Resume, now)
+            .await
     }
 
     /// Keeps an account out of public channels, or lets it back in.

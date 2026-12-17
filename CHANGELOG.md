@@ -12,6 +12,9 @@ Start with an empty database and a configuration file that `hermod-server config
 
 ### Accounts and logging in
 
+- Suspending or disabling a channel Owner freezes the channel. Each
+  Owner's restriction and any staff suspension lift independently.
+
 - Public channels can add a local co-owner through a signed offer and
   acceptance without removing anyone else.
 

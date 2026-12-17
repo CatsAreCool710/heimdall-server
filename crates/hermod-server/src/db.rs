@@ -27,6 +27,7 @@ pub(crate) mod authority;
 mod channel_control;
 mod dues;
 mod federation;
+mod freezes;
 mod generations;
 mod guests;
 mod handoffs;
@@ -1090,14 +1091,12 @@ impl Db {
     /// Disables or enables an account. Disabling moves its auth generation
     /// on, which ends its open connections.
     pub async fn set_disabled(&self, username: &str, disabled: bool) -> anyhow::Result<bool> {
-        let done = sqlx::query(
-            "UPDATE users SET disabled = ?1, auth_generation = auth_generation + ?1 WHERE name_key = ?2 AND pending = 0",
+        self.change_freeze(
+            username,
+            freezes::Change::Disable(disabled),
+            crate::history::now(),
         )
-        .bind(disabled as i64)
-        .bind(hermod_proto::user_key(username))
-        .execute(&self.pool)
-        .await?;
-        Ok(done.rows_affected() > 0)
+        .await
     }
 
     /// Deletes an account. Its open reports go with it, and its name
@@ -3653,6 +3652,7 @@ mod tests {
             (11, "3e18b481fd77bb50"),
             (12, "8c5339b17e15d685"),
             (13, "ecb63b435e0012c7"),
+            (14, "0c19945f069f0e8d"),
         ];
         let found = MIGRATOR
             .iter()

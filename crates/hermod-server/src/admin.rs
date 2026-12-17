@@ -330,6 +330,9 @@ async fn run(state: &AppState, actor: &Account, request: AdminRequest) -> Result
             db.set_disabled(&account.username, true)
                 .await
                 .map_err(internal)?;
+            crate::actions::empty_suspended(state)
+                .await
+                .map_err(internal)?;
             db.revoke_all_tokens(account.id).await.map_err(internal)?;
             let rooms = crate::closures::close(
                 db,

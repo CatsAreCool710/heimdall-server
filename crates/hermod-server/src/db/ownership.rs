@@ -840,12 +840,80 @@ mod tests {
         let grown = pair.live().await?;
         assert_eq!(grown.assignment, live.assignment);
         assert_eq!(grown.state.admins(None).unwrap().roster, next);
+        let now = crate::history::now();
+        pair.db.suspend("Kim", now + 3600, "review").await?;
+        pair.db.suspend("Sam", now + 3600, "review").await?;
+        pair.db.unsuspend("Sam", now).await?;
+        assert!(pair.db.channel_suspended(room()).await?);
+        pair.db.unsuspend("Kim", now).await?;
+        assert!(!pair.db.channel_suspended(room()).await?);
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM channel_owners WHERE active")
                 .fetch_one(&pair.db.pool)
                 .await?,
             2
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn suspension_follows_each_owner_and_a_staff_exception_lasts_one_event()
+    -> anyhow::Result<()> {
+        let pair = Pair::setup().await?;
+        let db = &pair.db;
+        let now = crate::history::now();
+        let until = now + 3600;
+        let count = || {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM channel_holds").fetch_one(&db.pool)
+        };
+        assert!(db.suspend("Kim", until, "review").await?);
+        assert!(db.channel_suspended(room()).await?);
+        assert_eq!(count().await?, 1);
+        let first: Vec<u8> = sqlx::query_scalar("SELECT source FROM channel_holds")
+            .fetch_one(&db.pool)
+            .await?;
+        // An authorized lift on the channel does not lift the account.
+        sqlx::query("DELETE FROM channel_holds WHERE source=?")
+            .bind(&first)
+            .execute(&db.pool)
+            .await?;
+        db.reconcile_authority(HOST).await?;
+        assert!(!db.channel_suspended(room()).await?);
+        assert!(
+            db.find_user("Kim")
+                .await?
+                .unwrap()
+                .suspension(now)
+                .is_some()
+        );
+        assert!(db.suspend("Kim", until + 60, "review").await?);
+        let second: Vec<u8> = sqlx::query_scalar("SELECT source FROM channel_holds")
+            .fetch_one(&db.pool)
+            .await?;
+        assert_ne!(first, second);
+        assert!(db.set_disabled("Kim", true).await?);
+        assert_eq!(count().await?, 2);
+        sqlx::query(
+            "INSERT INTO channel_holds(channel,started) SELECT id,unixepoch() FROM channels",
+        )
+        .execute(&db.pool)
+        .await?;
+        assert_eq!(count().await?, 3);
+        db.expire_freezes(until).await?;
+        assert_eq!(count().await?, 3);
+        db.expire_freezes(until + 60).await?;
+        assert_eq!(count().await?, 2);
+        assert!(db.channel_suspended(room()).await?);
+        assert!(db.set_disabled("Kim", false).await?);
+        assert_eq!(count().await?, 1);
+        assert!(db.channel_suspended(room()).await?);
+        sqlx::query("DELETE FROM channel_holds WHERE source IS NULL")
+            .execute(&db.pool)
+            .await?;
+        assert!(!db.channel_suspended(room()).await?);
+        assert_eq!(pair.live().await?.assignment.holding, pair.holding);
+        assert!(db.next_notice(pair.kim, None).await?.is_some());
+        assert!(db.next_notice(pair.sam, None).await?.is_none());
         Ok(())
     }
 

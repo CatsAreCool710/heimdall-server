@@ -736,6 +736,9 @@ async fn put_out_restricted(state: &AppState) -> anyhow::Result<()> {
 /// Puts everyone out of the channels that are suspended, people of
 /// other servers included, telling each whose staff did it.
 pub(crate) async fn empty_suspended(state: &AppState) -> anyhow::Result<()> {
+    if crate::clock::may_delete_by_time() {
+        state.db.expire_freezes(now()).await?;
+    }
     let suspended = state.db.suspended_rooms().await?;
     if suspended.is_empty() {
         return Ok(());

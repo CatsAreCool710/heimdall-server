@@ -952,3 +952,13 @@ co-owner. The member checks the proposed roster and accepts the
 specific offer. The server checks both signatures and the current
 authority together. No other roles, bans or rules change. Private
 channels have a single Owner and use a handoff instead.
+
+## When an Owner is suspended
+
+A suspension freezes each channel that account owns. Disabling the
+account also freezes those channels. Neither action transfers or ends
+ownership. Lifting one restriction leaves every other reason in place,
+including a co-owner's suspension and the channel's own suspension.
+A staff exception for one channel applies only to the selected event.
+A later suspension can freeze that channel again. A timed suspension
+ends automatically when the server checks the deadline.
