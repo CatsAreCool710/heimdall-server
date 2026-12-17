@@ -21,6 +21,8 @@ use hermod_proto::{
 };
 use sqlx::{Row, SqliteConnection};
 
+pub(super) mod renewal;
+
 struct Live {
     id: i64,
     head: Authority,
@@ -2055,6 +2057,68 @@ pub(super) mod tests {
         assert!(db.channel_by_room(room()).await.is_err());
         assert!(db.operator_closure(pair.sam, &config()).await.is_err());
         assert!(db.find_user("Sam").await?.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn identity_loss_reviews_succession_and_preserves_the_login_and_suspension()
+    -> anyhow::Result<()> {
+        use crate::db::{RestrictionBy, identity::tests::prepare};
+        use hermod_proto::identity::Outcome;
+        for suspended in [false, true] {
+            let pair = Pair::setup().await?;
+            pair.designate().await?;
+            let db = &pair.db;
+            let server =
+                crate::AppState::open(std::sync::Arc::new(config()), db.clone(), false).await?;
+            if suspended {
+                assert!(
+                    db.suspend(
+                        RestrictionBy::fixture(),
+                        "Kim",
+                        crate::history::now() + 3600,
+                        "review"
+                    )
+                    .await?
+                );
+            }
+            let new = AccountSecret::generate();
+            let (session, review, change) = prepare(&server, "kim", None, &new).await?;
+            if suspended {
+                assert_eq!(review.holdings[0].outcome, Outcome::Delete);
+            } else {
+                assert!(
+                    matches!(&review.holdings[0].outcome,Outcome::Pass{successor,..} if successor==&pair.candidate)
+                );
+            }
+            Box::pin(server.key_log.change_identity(&session, &change))
+                .await?
+                .deliver(&server);
+            db.reconcile_authority(HOST).await?;
+            let kim = db.find_user("kim").await?.unwrap();
+            assert_eq!(kim.id, pair.kim);
+            assert_eq!(kim.suspended_until > crate::history::now(), suspended);
+            let state = db.channel_by_room(&pair.room).await?;
+            if suspended {
+                assert!(state.is_none());
+                assert!(
+                    db.unsuspend(RestrictionBy::fixture(), "Kim", crate::history::now())
+                        .await?
+                );
+            } else {
+                let owners = state
+                    .unwrap()
+                    .1
+                    .unwrap()
+                    .admins(None)
+                    .unwrap()
+                    .roster
+                    .admins;
+                assert_eq!(owners, vec![admin(&pair.candidate)]);
+            }
+            db.operator_closure(pair.kim, &config()).await?;
+            assert!(db.find_user("Sam").await?.is_some());
+        }
         Ok(())
     }
 

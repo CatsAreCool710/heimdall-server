@@ -218,14 +218,11 @@ impl KeyLog {
         hermod_proto::address_key(name, &self.config.domain)
     }
 
-    /// Publishes an account's keys, as [`Db::replace_identity`], and logs
-    /// them, and the device list that comes with them.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn replace_identity(
+    /// Publish the initial identity and its device list together.
+    pub async fn publish_identity(
         &self,
         user_id: i64,
         name: &str,
-        expected: Option<&str>,
         identity: &IdentityInfo,
         cert: Option<&DeviceCert>,
         list: Option<(u64, &SignedDeviceList)>,
@@ -255,7 +252,7 @@ impl KeyLog {
         let size = inner.log.size();
         let done = self
             .db
-            .replace_identity(user_id, expected, identity, cert, list, size, &entries)
+            .publish_identity(user_id, identity, cert, list, size, &entries)
             .await?;
         if done {
             for entry in entries {
@@ -263,6 +260,23 @@ impl KeyLog {
             }
         }
         Ok(done)
+    }
+
+    pub(crate) async fn change_identity(
+        &self,
+        session: &crate::Session<'_>,
+        change: &hermod_proto::identity::Replace,
+    ) -> anyhow::Result<crate::db::identity::Published> {
+        let mut inner = self.inner.lock().await;
+        let (tag, _) = inner.tagger.tag(&self.address(session.name));
+        let mut applied = self
+            .db
+            .change_identity(session, change, &self.config, &tag, inner.log.size())
+            .await?;
+        for entry in applied.entries.drain(..) {
+            inner.push(entry);
+        }
+        Ok(applied)
     }
 
     /// Keeps an account's signed list of its devices, as

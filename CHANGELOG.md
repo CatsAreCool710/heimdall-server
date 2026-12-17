@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Require a reviewed identity change. Retire old admissions and contacts, preserve a linked Owner only with an exact signed continuation, and settle old holdings on confirmed loss of the secret.
+
 - Keep a key revocation announcement pending until the server publishes the updated discovery document.
 
 - Require both contact signatures before sending. Confirm once and recover the same receipt after a disconnect. Closing either account ends a confirmed local conversation even before the second device joins.

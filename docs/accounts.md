@@ -6,6 +6,18 @@ or anyone else, see someone's contacts or channels, join their
 conversations or listen in: the server does not have that to show. See
 [Privacy for operators](privacy-for-operators.md).
 
+## Changing account keys
+
+Try linking or recovery first. A linked change requires both signatures
+and a continuation of each owned channel with the same staff and rules.
+Without the old secret, sign in again with the password and confirm the
+review. The home applies the same ownership rules as on closure. A last
+Owner can lose a channel. An accepted successor can inherit unless
+the private Owner is suspended. The login, restrictions and account
+lifetime survive. Both paths end old contacts, revoke other logins and
+pause groups with old devices until removal. A new key needs separate
+admission. A disconnected app can request its signed receipt again.
+
 ## Running the commands
 
 Every command on this page works whether the server is running or not.

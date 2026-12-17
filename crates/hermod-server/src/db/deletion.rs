@@ -25,6 +25,10 @@ pub(crate) struct Fresh {
 }
 
 impl Fresh {
+    pub(super) fn challenge_for(&self, generation: i64) -> Option<Id> {
+        (self.generation == generation && self.current()).then_some(self.challenge)
+    }
+
     pub(crate) fn password(generation: i64) -> Self {
         Self {
             authenticated: std::time::Instant::now(),

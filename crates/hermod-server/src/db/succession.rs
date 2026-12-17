@@ -29,7 +29,10 @@ struct Step {
     place: Option<places::Proven>,
 }
 
-fn nominee(consent: &Consent, owner: &Account) -> anyhow::Result<(Account, Authority, Authority)> {
+pub(super) fn nominee(
+    consent: &Consent,
+    owner: &Account,
+) -> anyhow::Result<(Account, Authority, Authority)> {
     let offered = consent.offer.open(&owner.identity).context(UNVERIFIED)?;
     let Change::SuccessorOffer { candidate } = offered.change else {
         anyhow::bail!(UNVERIFIED)
@@ -404,7 +407,6 @@ impl Db {
             operation,
         } = ending;
         let now = crate::history::now();
-        let mut ended = Vec::new();
         let account = sqlx::query(
             "UPDATE account_lifetimes SET fenced=1 WHERE account=?
             AND EXISTS (SELECT 1 FROM users u WHERE u.id=account AND NOT u.pending)
@@ -419,62 +421,9 @@ impl Db {
             .fetch_one(&mut **tx)
             .await?;
         let contacts = groups::terminal::close(tx, id, host, key, signer, &self.permits).await?;
-        let held = sqlx::query(
-            "SELECT o.holding,o.active,o.address,o.identity,c.room_id FROM channel_owners o
-            JOIN channels c ON c.id=o.channel WHERE o.incarnation=? ORDER BY o.channel",
-        )
-        .bind(lifetime.0.as_slice())
-        .fetch_all(&mut **tx)
-        .await?;
-        if !held.is_empty() {
-            let row =
-                sqlx::query("SELECT signed FROM closed_lifetimes WHERE lifetime=? AND signer=?")
-                    .bind(lifetime.0.as_slice())
-                    .bind(key)
-                    .fetch_one(&mut **tx)
-                    .await?;
-            let event: Signed<AccountStanding> = serde_json::from_slice(row.try_get("signed")?)?;
-            let status = event
-                .open(signer.verifying_key().as_bytes())
-                .context(UNVERIFIED)?;
-            ensure!(
-                status.account.incarnation == lifetime && status.standing == Standing::Closed,
-                UNVERIFIED
-            );
-            let previous = if status.sequence > 1 {
-                let r = sqlx::query(
-                    "SELECT signer,signed FROM signed_standing WHERE lifetime=? AND sequence=?",
-                )
-                .bind(lifetime.0.as_slice())
-                .bind(i64::try_from(status.sequence - 1)?)
-                .fetch_one(&mut **tx)
-                .await?;
-                Some((
-                    r.try_get::<String, _>("signer")?,
-                    serde_json::from_slice::<Signed<AccountStanding>>(r.try_get("signed")?)?,
-                ))
-            } else {
-                None
-            };
-            for row in held {
-                let room: &str = row.try_get("room_id")?;
-                ensure!(
-                    row.try_get::<bool, _>("active")?
-                        && row.try_get::<&[u8], _>("identity")? == status.account.identity
-                        && row.try_get::<&str, _>("address")? == status.account.address,
-                    UNVERIFIED
-                );
-                let holding = Id(row.try_get::<&[u8], _>("holding")?.try_into()?);
-                let id = Id::fresh();
-                let closure = Closing {
-                    event: &event,
-                    previous: previous.clone(),
-                    signer,
-                    operation: id,
-                };
-                ended.extend(self.dispose(tx, room, holding, &status, closure).await?);
-            }
-        }
+        let ended = self
+            .settle_holdings(tx, lifetime, key, signer, None)
+            .await?;
         self.erase(tx, id).await?;
         sqlx::query("INSERT INTO admin_actions(at,admin,action,about,detail,operation,request_digest) VALUES(?,?,?,?, '',?,?)")
             .bind(now)
@@ -486,6 +435,79 @@ impl Db {
             .execute(&mut **tx)
             .await?;
         Ok((ended, contacts))
+    }
+    pub(super) async fn settle_holdings(
+        &self,
+        tx: &mut SqliteConnection,
+        lifetime: Id,
+        key: &str,
+        signer: &ed25519_dalek::SigningKey,
+        retirement: Option<&Signed<AccountStanding>>,
+    ) -> anyhow::Result<Vec<String>> {
+        let mut ended = Vec::new();
+        let held = sqlx::query(
+            "SELECT o.holding,o.active,o.address,o.identity,c.room_id FROM channel_owners o
+            JOIN channels c ON c.id=o.channel WHERE o.incarnation=? ORDER BY o.channel",
+        )
+        .bind(lifetime.0.as_slice())
+        .fetch_all(&mut *tx)
+        .await?;
+        if held.is_empty() {
+            return Ok(ended);
+        }
+        let event = if let Some(event) = retirement {
+            event.clone()
+        } else {
+            let row =
+                sqlx::query("SELECT signed FROM closed_lifetimes WHERE lifetime=? AND signer=?")
+                    .bind(lifetime.0.as_slice())
+                    .bind(key)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            serde_json::from_slice(row.try_get("signed")?)?
+        };
+        let status = event
+            .open(signer.verifying_key().as_bytes())
+            .context(UNVERIFIED)?;
+        ensure!(
+            status.account.incarnation == lifetime
+                && status.settles_holdings()
+                && (status.standing == Standing::Closed) == retirement.is_none(),
+            UNVERIFIED
+        );
+        let previous = if status.sequence > 1 {
+            let r = sqlx::query(
+                "SELECT signer,signed FROM signed_standing WHERE lifetime=? AND sequence=?",
+            )
+            .bind(lifetime.0.as_slice())
+            .bind(i64::try_from(status.sequence - 1)?)
+            .fetch_one(&mut *tx)
+            .await?;
+            Some((
+                r.try_get::<String, _>("signer")?,
+                serde_json::from_slice::<Signed<AccountStanding>>(r.try_get("signed")?)?,
+            ))
+        } else {
+            None
+        };
+        for row in held {
+            let room: &str = row.try_get("room_id")?;
+            ensure!(
+                row.try_get::<bool, _>("active")?
+                    && row.try_get::<&[u8], _>("identity")? == status.account.identity
+                    && row.try_get::<&str, _>("address")? == status.account.address,
+                UNVERIFIED
+            );
+            let holding = Id(row.try_get::<&[u8], _>("holding")?.try_into()?);
+            let closure = Closing {
+                event: &event,
+                previous: previous.clone(),
+                signer,
+                operation: Id::fresh(),
+            };
+            ended.extend(self.dispose(tx, room, holding, &status, closure).await?);
+        }
+        Ok(ended)
     }
     async fn dispose(
         &self,
@@ -614,7 +636,7 @@ struct Closing<'a> {
     operation: Id,
 }
 
-async fn designation(
+pub(super) async fn designation(
     conn: &mut SqliteConnection,
     head: &Authority,
     id: i64,

@@ -104,25 +104,32 @@ pub(super) async fn causes(
                 let witness = serde_json::from_slice(row.try_get("witness")?)?;
                 admissions::verified(conn, live, &target, &witness, &evidence.source).await?
             }
-            Cause::Closed { .. } => terminal::verified(conn, live, &target, &evidence).await?,
+            Cause::Closed { .. } | Cause::Retired { .. } => {
+                terminal::verified(conn, live, &target, &evidence).await?
+            }
             Cause::Delisted { list, .. } => {
-                let current = match lists::current(conn, &target).await? {
-                    Some(latest) => &latest == list,
-                    None => {
-                        sqlx::query_scalar::<_, bool>(
-                            "SELECT EXISTS(SELECT 1 FROM closed_lifetimes
+                let current = if let Some(change) = terminal::retired(conn, &target.account).await?
+                {
+                    change.last == Some(Digest(hermod_proto::keylog::device_list_hash(list)))
+                } else {
+                    match lists::current(conn, &target).await? {
+                        Some(latest) => &latest == list,
+                        None => {
+                            sqlx::query_scalar::<_, bool>(
+                                "SELECT EXISTS(SELECT 1 FROM closed_lifetimes
                         WHERE lifetime=? AND identity=? AND address=? AND final_list=?)",
-                        )
-                        .bind(target.account.incarnation.0.as_slice())
-                        .bind(target.account.identity.as_slice())
-                        .bind(&target.account.address)
-                        .bind(
-                            Digest::of("closed account directory", &[&list.list])
-                                .0
-                                .as_slice(),
-                        )
-                        .fetch_one(&mut *conn)
-                        .await?
+                            )
+                            .bind(target.account.incarnation.0.as_slice())
+                            .bind(target.account.identity.as_slice())
+                            .bind(&target.account.address)
+                            .bind(
+                                Digest::of("closed account directory", &[&list.list])
+                                    .0
+                                    .as_slice(),
+                            )
+                            .fetch_one(&mut *conn)
+                            .await?
+                        }
                     }
                 };
                 current && evidence.source.covers_delisting(&target, list)

@@ -448,7 +448,6 @@ async fn apps_may_talk_but_not_change_the_account() {
     let refused = [
         ClientMessage::SetIdentity {
             identity,
-            replace: true,
             device: None,
             device_list: None,
         },
@@ -583,7 +582,6 @@ async fn the_account_scope_trades_once_for_a_full_device_login() {
                 inbox_key: vec![2; 32],
                 signature: vec![3; 64],
             },
-            replace: true,
             device: None,
             device_list: None,
         },

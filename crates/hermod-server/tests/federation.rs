@@ -264,7 +264,6 @@ impl Person {
         let secret = AccountSecret::generate();
         self.send(ClientMessage::SetIdentity {
             identity: secret.identity_info(),
-            replace: false,
             device: None,
             device_list: None,
         })

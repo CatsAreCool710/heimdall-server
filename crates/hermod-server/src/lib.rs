@@ -1395,6 +1395,59 @@ async fn handle_inner(
     }
     match msg {
         ClientMessage::AccountControl { action } => match *action {
+            hermod_proto::wire::AccountRequest::ReviewIdentity { operation, mode } => {
+                match db
+                    .identity_review(session, &state.config.domain, mode, operation)
+                    .await
+                {
+                    Ok(review) => send(ServerMessage::AccountControl {
+                        answer: Box::new(hermod_proto::wire::AccountResult::IdentityReview {
+                            review: Box::new(review),
+                        }),
+                    }),
+                    Err(_) => send(error(
+                        "Log in again and review your channels before changing keys.",
+                    )),
+                }
+            }
+            hermod_proto::wire::AccountRequest::ReplaceIdentity { change } => {
+                let _publishing = state.account_changes.lock().await;
+                match Box::pin(state.key_log.change_identity(session, &change)).await {
+                    Ok(result) => {
+                        state.hub.lock().kick_others(user_id,conn,
+                            "This account's keys were changed on another device. Log in again and link this device.");
+                        let old_connections = state.rooms.lock().retire_identity(user_id);
+                        if let Some(links) = &state.federation {
+                            for id in old_connections {
+                                links.left(id);
+                            }
+                        }
+                        let event = result.deliver(state);
+                        send(ServerMessage::AccountControl {
+                            answer: Box::new(hermod_proto::wire::AccountResult::IdentityRetired {
+                                event,
+                            }),
+                        });
+                        send_devices(state, user_id).await?;
+                    }
+                    Err(_) => send(error(
+                        "Could not change keys. Check the saved result before trying again.",
+                    )),
+                }
+            }
+            hermod_proto::wire::AccountRequest::IdentityReceipt { operation, consent } => {
+                match db
+                    .identity_receipt(user_id, &state.config.domain, operation, consent)
+                    .await
+                {
+                    Ok(event) => send(ServerMessage::AccountControl {
+                        answer: Box::new(hermod_proto::wire::AccountResult::IdentityRetired {
+                            event,
+                        }),
+                    }),
+                    Err(_) => send(error("No matching key change was found.")),
+                }
+            }
             hermod_proto::wire::AccountRequest::CheckRetirement { query } => {
                 match state.retirement(query, false).await {
                     Ok(answer) => send(ServerMessage::AccountControl {
@@ -1641,7 +1694,6 @@ async fn handle_inner(
         }
         ClientMessage::SetIdentity {
             identity,
-            replace,
             device,
             device_list,
         } => {
@@ -1677,31 +1729,9 @@ async fn handle_inner(
                 }
                 None => None,
             };
-            let stored = db.identity_stored(user_id).await?;
-            let old: Option<hermod_proto::IdentityInfo> =
-                stored.as_deref().and_then(|s| serde_json::from_str(s).ok());
-            if let Some(old) = &old
-                && *old != identity
-                && !replace
-            {
-                // Another device set the account up first.
-                return Ok(send(ServerMessage::IdentityChanged {
-                    identity: old.clone(),
-                }));
-            }
-            let starting_over = old.is_some_and(|old| old != identity);
-            // Only if nobody changed them since they were read: two devices
-            // at once must not both think theirs were kept.
             if !state
                 .key_log
-                .replace_identity(
-                    user_id,
-                    name,
-                    stored.as_deref(),
-                    &identity,
-                    device.as_ref(),
-                    list,
-                )
+                .publish_identity(user_id, name, &identity, device.as_ref(), list)
                 .await?
             {
                 if let Some(now) = db.identity(user_id).await? {
@@ -1709,26 +1739,15 @@ async fn handle_inner(
                 }
                 return Ok(());
             }
-            if starting_over {
-                tracing::info!(user = crate::who!(&name), "an account changed its keys");
-                // The other devices no longer have the keys: their logins
-                // go too, so a lost one cannot come back and start over.
-                db.revoke_tokens_except(user_id, device_token).await?;
-                state.hub.lock().kick_others(
-                    user_id,
-                    conn,
-                    "This account's keys were changed on another device. Log in again and link this device.",
-                );
-            } else {
-                state.hub.lock().send_account(
-                    user_id,
-                    Some(conn),
-                    &ServerMessage::IdentityChanged { identity },
-                );
-            }
+            state.hub.lock().send_account(
+                user_id,
+                Some(conn),
+                &ServerMessage::IdentityChanged { identity },
+            );
             send_devices(state, user_id).await?;
         }
         ClientMessage::SetDevice { cert } => {
+            let _publishing = state.account_changes.lock().await;
             let Some(device) = key_device else {
                 return Ok(send(error("Log in on this device first.")));
             };
@@ -1749,6 +1768,7 @@ async fn handle_inner(
             send_devices(state, user_id).await?;
         }
         ClientMessage::SetDeviceList { list } => {
+            let _publishing = state.account_changes.lock().await;
             // Kept as it came: the server only checks that the account's
             // identity key signed it, for this account, and that it is
             // newer than the one it has, so an old list is never put back.

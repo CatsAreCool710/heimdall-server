@@ -301,6 +301,75 @@ async fn an_offline_contact_ends_before_its_first_join_and_only_once() -> anyhow
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn identity_change_ends_only_bound_contacts_and_requires_fresh_consent() -> anyhow::Result<()>
+{
+    for (confirmed, creator) in [(true, false), (true, true), (false, true), (false, false)] {
+        let db = Db::open_in_memory().await?;
+        let server = AppState::open(config(), db.clone(), false).await?;
+        let PendingRoom {
+            kim,
+            bo,
+            channel,
+            at,
+            ..
+        } = prepare(&server, None, "bo").await?;
+        let (pair, grant) = agreement(&kim, &bo, &channel, &at);
+        if confirmed {
+            confirm(&server, &kim, &bo, &channel, &at).await?;
+        }
+        let (actor, peer, name) = if creator {
+            (&kim, &bo, "kim")
+        } else {
+            (&bo, &kim, "bo")
+        };
+        Box::pin(crate::db::identity::tests::replace(
+            &server,
+            name,
+            Some(&actor.secret),
+        ))
+        .await?;
+        let ask = Request::ConfirmContact {
+            agreement: Box::new(grant.clone()),
+        };
+        assert!(server.contact(bo.user, &bo.session, &ask).await?.is_none());
+        assert_eq!(
+            db.room(&at.group.room).await?.is_none(),
+            creator || confirmed
+        );
+        let notice = db.next_notice(peer.user, None).await?;
+        if confirmed {
+            let Some(ServerMessage::AccountControl { answer }) = notice else {
+                panic!("no contact ending")
+            };
+            let AccountResult::Change { notice } = *answer else {
+                panic!("wrong notice")
+            };
+            let ChannelNotice::ContactEnded { proof } = notice.change else {
+                panic!("wrong ending")
+            };
+            let now = crate::history::now();
+            let keys = crate::federation::keys::published(&db, now).await?;
+            let origin = keys[0].origin(HOST);
+            assert!(proof.verified(
+                &ExpectedEnd {
+                    pair: &pair,
+                    invitation: &grant.invitation,
+                    recipient: &peer.session.binding().challenge.account,
+                    hub: &origin,
+                    home: &origin,
+                    notice: notice.id,
+                },
+                now
+            ));
+        } else {
+            assert!(notice.is_none());
+        }
+        db.operator_closure(actor.user, &server.config).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn closure_before_confirmation_never_promotes_a_pending_contact() -> anyhow::Result<()> {
     for creator in [false, true] {
         let db = Db::open_in_memory().await?;

@@ -42,8 +42,11 @@ async fn read(
         .open(&key.key)
         .context("Invalid standing signature")?;
     ensure!(
-        body.account == *who
-            && body.event.0 == r.try_get::<&[u8], _>("event")?
+        (if event.is_some() {
+            body.account.incarnation == who.incarnation && body.account.address == who.address
+        } else {
+            body.following_account().as_ref() == Some(who)
+        }) && body.event.0 == r.try_get::<&[u8], _>("event")?
             && body.sequence == u64::try_from(r.try_get::<i64, _>("sequence")?)?
             && key.origin(domain).issued(&body.issuer, now),
         "Inconsistent account standing"

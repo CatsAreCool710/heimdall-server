@@ -46,6 +46,9 @@ pub(in crate::db) async fn changed(
     for row in rows {
         let place: Admission = serde_json::from_slice(row.try_get("admission")?)?;
         let room = row.try_get::<&str, _>("room")?;
+        if terminal::retired(conn, &place.account).await?.is_some() {
+            continue;
+        }
         let directory = list
             .open(&place.account.identity)
             .context("Unverified account list")?;

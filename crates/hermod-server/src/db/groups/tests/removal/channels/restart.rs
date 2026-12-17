@@ -19,6 +19,7 @@ impl hermod_mls::coverage::Review for Delisted<'_> {
     }
     fn supported(&mut self, p: &Admission, e: &hermod_proto::proposed::Evidence) -> bool {
         e.source.covers_delisting(p, self.0)
+            || e.source.covers_retirement(p, self.1, crate::history::now())
             || e.source.covers_closure(p, self.1, crate::history::now())
     }
 }
@@ -223,6 +224,42 @@ async fn reviews(db: &Db) -> anyhow::Result<i64> {
     Ok(sqlx::query_scalar("SELECT COUNT(*) FROM restart_reviews")
         .fetch_one(&db.pool)
         .await?)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn identity_loss_during_a_wait_cancels_the_restart_and_honors_succession()
+-> anyhow::Result<()> {
+    let s = channel_room("bo", true, true).await?;
+    let mut member = invite(&s, true).await?;
+    let phone = replace(&s.server, &s.kim, &s.at.group).await?;
+    let pending = prepare(&s, &mut member).await?;
+    assert!(matches!(
+        pending.send(&s.server, member.user).await?,
+        Some(Event::WaitingForOwner { .. })
+    ));
+    let db = &s.server.db;
+    let last = db.device_list(phone.user).await?.unwrap();
+    Box::pin(crate::db::identity::tests::replace(&s.server, "kim", None)).await?;
+    assert_eq!(reviews(db).await?, 0);
+    assert!(db.find_user("kim").await?.is_some());
+    let current = crate::db::ownership::tests::continue_after_closure(
+        db,
+        &s.room.id(),
+        &member.session.binding().challenge.account,
+        &member.secret,
+    )
+    .await?;
+    let fresh = with_directory(&s, &mut member, &last).await?;
+    assert_ne!(fresh.signed.digest(), pending.signed.digest());
+    assert!(matches!(
+        fresh.send(&s.server, member.user).await?,
+        Some(Event::WaitingForOwner { .. })
+    ));
+    fresh.approve(&s.server, &current, &member).await?;
+    assert!(
+        matches!(fresh.send(&s.server,member.user).await?,Some(Event::Status{status}) if status.outcome==Outcome::Accepted)
+    );
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]

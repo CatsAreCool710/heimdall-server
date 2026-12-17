@@ -294,7 +294,7 @@ fn admin_commands() {
         let by = format!("kim@{}", file.server.domain);
         let key = hermod_e2ee::AccountSecret::generate();
         assert!(
-            db.replace_identity(kim.id, None, &key.identity_info(), None, None, 0, &[])
+            db.publish_identity(kim.id, &key.identity_info(), None, None, 0, &[])
                 .await
                 .unwrap()
         );

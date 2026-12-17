@@ -34,6 +34,7 @@ mod groups;
 pub(crate) use groups::permits::Permit;
 mod guests;
 mod handoffs;
+pub(crate) mod identity;
 mod keylog;
 mod listings;
 mod messages;
@@ -1833,17 +1834,6 @@ impl Db {
         Ok(json.and_then(|j| serde_json::from_str(&j).ok()))
     }
 
-    /// An account's published keys as stored, for [`Db::replace_identity`].
-    pub async fn identity_stored(&self, user_id: i64) -> anyhow::Result<Option<String>> {
-        Ok(
-            sqlx::query_scalar("SELECT identity FROM users WHERE id = ?")
-                .bind(user_id)
-                .fetch_optional(&self.pool)
-                .await?
-                .flatten(),
-        )
-    }
-
     /// Publishes an account's keys. A new identity makes every device
     /// certificate signed with the old one worthless, so they all go.
     #[cfg(test)]
@@ -1862,21 +1852,11 @@ impl Db {
         Ok(())
     }
 
-    /// Publishes an account's keys only if what is stored is still
-    /// `expected` (as [`Db::identity_stored`] gave it), so two devices
-    /// changing them at once cannot both think they won. False if another
-    /// got there first. Every device's certificate goes; `cert` (this
-    /// device's, under the new keys) and `list` (the device list they
-    /// signed, with its version) are kept in the same transaction, so a
-    /// lookup never finds the new keys without them. The caller has
-    /// checked both.
-    /// `logged` goes into the key log, from its place `log_size`, in the
-    /// same transaction ([`crate::keylog`]).
-    #[allow(clippy::too_many_arguments)]
-    pub async fn replace_identity(
+    /// Only the first setup can write here. Subsequent changes require
+    /// signed retirement even when the proposed device list is empty.
+    pub async fn publish_identity(
         &self,
         user_id: i64,
-        expected: Option<&str>,
         identity: &IdentityInfo,
         cert: Option<&DeviceCert>,
         list: Option<(u64, &SignedDeviceList)>,
@@ -1889,12 +1869,11 @@ impl Db {
         };
         let mut tx = self.pool.begin().await?;
         // A profile signed with the old keys no longer checks out.
-        let done = sqlx::query("UPDATE users SET identity = ?, device_list = ?, device_list_version = ?, profile = NULL WHERE id = ? AND identity IS ?")
+        let done = sqlx::query("UPDATE users SET identity = ?, device_list = ?, device_list_version = ?, profile = NULL WHERE id = ? AND identity IS NULL")
             .bind(serde_json::to_string(identity)?)
             .bind(list.as_ref().map(|(_, json)| json.as_str()))
             .bind(list.as_ref().map_or(0, |(version, _)| *version))
             .bind(user_id)
-            .bind(expected)
             .execute(&mut *tx)
             .await?;
         if done.rows_affected() == 0 {
@@ -1904,13 +1883,6 @@ impl Db {
             .bind(user_id)
             .execute(&mut *tx)
             .await?;
-        if expected.is_some_and(|old| {
-            serde_json::from_str::<IdentityInfo>(old)
-                .ok()
-                .is_none_or(|i| i.identity_key != identity.identity_key)
-        }) {
-            self.lapse_all(&mut tx, user_id).await?;
-        }
         if let Some(cert) = cert {
             sqlx::query("UPDATE devices SET cert = ? WHERE id = ? AND user_id = ?")
                 .bind(serde_json::to_string(cert)?)
@@ -3326,6 +3298,9 @@ impl Db {
             self.retire_unopened(crate::history::now()).await?;
             sqlx::query("DELETE FROM signed_standing WHERE issued<? AND
                 NOT EXISTS(SELECT 1 FROM account_freezes f WHERE f.event=signed_standing.event)
+                AND NOT EXISTS(SELECT 1 FROM identity_retirements r WHERE r.event=signed_standing.event AND (
+                    EXISTS(SELECT 1 FROM group_admissions g WHERE g.lifetime=r.lifetime)
+                    OR (r.historical AND EXISTS(SELECT 1 FROM room_generations WHERE phase='awaiting'))))
                 AND NOT EXISTS(SELECT 1 FROM account_lifetimes a WHERE a.incarnation=signed_standing.lifetime AND a.standing_sequence=signed_standing.sequence)")
                 .bind(crate::history::now()-30*86400).execute(&self.pool).await?;
             sqlx::query("DELETE FROM adoption_lifetimes WHERE NOT EXISTS(SELECT 1 FROM room_generations WHERE phase='awaiting')")
@@ -3610,6 +3585,7 @@ mod tests {
             (36, "2dc2250bec565167"),
             (37, "a3aef1699aa65bf3"),
             (38, "d138130ec14e40d1"),
+            (39, "900dc5ba4123e7a6"),
         ];
         let found = MIGRATOR
             .iter()

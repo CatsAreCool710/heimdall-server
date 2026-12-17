@@ -765,6 +765,30 @@ impl Rooms {
         Some((sub, others))
     }
 
+    /// Keep the initiating login, but make every device re-establish
+    /// room authority under the replacement identity.
+    pub(crate) fn retire_identity(&mut self, user: i64) -> Vec<RoomConnId> {
+        let ids: Vec<_> = self
+            .conns
+            .iter()
+            .filter_map(|(&id, c)| (c.user_id == user).then_some(id))
+            .collect();
+        for &id in &ids {
+            let rooms: Vec<_> = self.conns[&id].rooms.keys().cloned().collect();
+            for room in rooms {
+                self.leave(id, &room);
+            }
+            if let Some(c) = self.conns.get_mut(&id) {
+                c.keys.clear();
+                c.tree = None;
+                c.joining.clear();
+                c.keeps.clear();
+                c.binding = binding::Binding::default();
+            }
+        }
+        ids
+    }
+
     pub fn leave(&mut self, conn: RoomConnId, room: &str) {
         if self
             .conns
@@ -3365,25 +3389,24 @@ async fn handle_inner(
                 });
                 return Ok(());
             }
-            // The key an account's signature for its ticket is checked
-            // against: the one the account publishes. Looked up before
-            // the room is held, since another server may be asked.
-            // Only where it is needed: for a ticket to an invite-only
-            // channel the account is no member of. Asked ahead of the
+            // A ticket or a staff role must match the published key.
+            // Resolve it before taking the room lock, since another
+            // server may be asked. Asked ahead of the
             // check under the lock: if the two differ, the ticket is
             // refused for its terms and the device asks again.
             // Not for an account of another server and a channel that
             // is on this server only: asking its server would take
             // longer than the answer for a room that is not there.
-            let guest_key = match &accept {
-                Some(_)
-                    if matches!(db.channel_by_room(&room).await?, Some((None, _)))
-                        && !(who.remote && db.room_is_local(&room).await?)
-                        && !db.is_member(&room, user_id).await? =>
-                {
-                    published_key(state, conn, user_id).await?
-                }
-                _ => None,
+            let account = state.rooms.lock().account(conn);
+            let candidate = db.channel_by_room(&room).await?;
+            let guest_key = if matches!(&candidate, Some((None, _)))
+                && (accept.is_some() || staff_key(&candidate, &account).is_some())
+                && !(who.remote && db.room_is_local(&room).await?)
+                && !db.is_member(&room, user_id).await?
+            {
+                published_key(state, conn, user_id).await?
+            } else {
+                None
             };
             // Held until the room is open, so new rules cannot slip in
             // between checking them and opening.
@@ -3540,6 +3563,9 @@ async fn handle_inner(
                 // kind. Server staff count as members like anyone, and
                 // so do accounts of other servers.
                 let private = found.as_ref().is_some_and(|(name, _)| name.is_none());
+                let on_staff = guest_key
+                    .as_ref()
+                    .is_some_and(|key| staff_key(&found, &account).as_ref() == Some(key));
                 let most = match db.channel_members_most(&room).await? {
                     Some(own) => own,
                     None => state.settings().channels.members(private),
@@ -3569,7 +3595,7 @@ async fn handle_inner(
                         // whoever holds one of its tickets. Its key
                         // alone gets the answer it gets when there is
                         // room.
-                        if private && !on_staff(&found, &state.rooms.lock().account(conn)) {
+                        if private && !on_staff {
                             let why = match &accept {
                                 None => Some(hermod_proto::TicketRefusal::Needed),
                                 Some(accept) => {
@@ -3601,7 +3627,7 @@ async fn handle_inner(
                 // members already, and its staff.
                 if private && !db.is_member(&room, user_id).await? {
                     let account = state.rooms.lock().account(conn);
-                    if !on_staff(&found, &account) {
+                    if !on_staff {
                         // A ticket is never sent. The account's device
                         // signs for it twice. With the ticket's own
                         // key: it holds the ticket, which knowing the
@@ -6289,17 +6315,22 @@ pub(crate) async fn drop_emptied(state: &AppState, room: &str) -> anyhow::Result
     Ok(())
 }
 
-/// Whether `account` is on the staff of the channel found for a room.
-fn on_staff(found: &Option<(Option<String>, Option<ChannelState>)>, account: &str) -> bool {
+/// The key named by the roster. A later identity at this address has
+/// no right to use it.
+fn staff_key(
+    found: &Option<(Option<String>, Option<ChannelState>)>,
+    account: &str,
+) -> Option<Vec<u8>> {
     found
         .as_ref()
         .and_then(|(_, c)| c.as_ref())
         .and_then(|c| c.admins(None))
-        .is_some_and(|a| {
+        .and_then(|a| {
             a.roster
                 .admins
-                .iter()
-                .any(|a| hermod_proto::same_address(&a.address, account))
+                .into_iter()
+                .find(|a| hermod_proto::same_address(&a.address, account))
+                .map(|a| a.key)
         })
 }
 

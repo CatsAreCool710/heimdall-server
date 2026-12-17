@@ -110,7 +110,7 @@ impl ChannelAdmin {
 
     async fn publish(&self, db: &Db, id: i64) {
         assert!(
-            db.replace_identity(id, None, &self.0.identity_info(), None, None, 0, &[])
+            db.publish_identity(id, &self.0.identity_info(), None, None, 0, &[])
                 .await
                 .unwrap()
         );
@@ -699,6 +699,74 @@ async fn wait_for<T>(ws: &mut Ws, mut pick: impl FnMut(ServerMessage) -> Option<
             return found;
         }
     }
+}
+
+async fn replace_keys(
+    ws: &mut Ws,
+    device: &str,
+    old: Option<&AccountSecret>,
+    new: &AccountSecret,
+    bad_list: bool,
+) -> hermod_proto::identity::Replace {
+    use hermod_proto::{
+        binding::Id,
+        identity::{Mode, Replace},
+        keys::DeviceEntry,
+        wire::{AccountRequest as Ask, AccountResult as Reply},
+    };
+    let operation = Id::fresh();
+    let mode = if old.is_some() {
+        Mode::Linked
+    } else {
+        Mode::StartOver
+    };
+    let control = |action| ClientMessage::AccountControl {
+        action: Box::new(action),
+    };
+    send(ws, control(Ask::ReviewIdentity { operation, mode })).await;
+    let review = wait_for(ws, |m| match m {
+        ServerMessage::AccountControl { answer } => match *answer {
+            Reply::IdentityReview { review } => Some(review),
+            _ => None,
+        },
+        _ => None,
+    })
+    .await;
+    assert_eq!(review.operation, operation);
+    assert!(review.holdings.is_empty());
+    let addr = &review.account.address;
+    let entry = DeviceEntry {
+        device: device.into(),
+        key: vec![2; 32],
+    };
+    let certificate = new.certify(addr, device, &entry.key);
+    let first = new.sign_device_list(addr, review.version + 1, vec![entry.clone()]);
+    let proof = new.confirm_identity(&review, &first, old).unwrap();
+    let request = Replace {
+        proof,
+        certificate,
+        first,
+        identity: new.identity_info(),
+        holdings: vec![],
+    };
+    let submit = |change| {
+        control(Ask::ReplaceIdentity {
+            change: Box::new(change),
+        })
+    };
+    if bad_list {
+        let mut forged = request.clone();
+        forged.first = old
+            .unwrap()
+            .sign_device_list(addr, review.version + 1, vec![entry]);
+        send(ws, submit(forged)).await;
+        assert!(
+            matches!(recv(ws).await,ServerMessage::Error{ message } if message.contains("Could not change keys"))
+        );
+    }
+    send(ws, submit(request.clone())).await;
+    wait_for(ws,|m|matches!(m,ServerMessage::AccountControl{answer} if matches!(*answer,Reply::IdentityRetired{..})).then_some(())).await;
+    request
 }
 
 // --- logging in ---------------------------------------------------------
@@ -1706,7 +1774,6 @@ async fn admins_approve_sign_ups_and_disable_accounts() {
         &mut sam.ws,
         ClientMessage::SetIdentity {
             identity: secret.identity_info(),
-            replace: false,
             device: None,
             device_list: None,
         },
@@ -1822,7 +1889,6 @@ async fn identities_and_signed_devices_are_published() {
         &mut pc,
         ClientMessage::SetIdentity {
             identity: forged,
-            replace: false,
             device: None,
             device_list: None,
         },
@@ -1836,7 +1902,6 @@ async fn identities_and_signed_devices_are_published() {
         &mut pc,
         ClientMessage::SetIdentity {
             identity: secret.identity_info(),
-            replace: false,
             device: None,
             device_list: None,
         },
@@ -1929,7 +1994,6 @@ async fn identities_and_signed_devices_are_published() {
         &mut phone,
         ClientMessage::SetIdentity {
             identity: fresh.identity_info(),
-            replace: false,
             device: None,
             device_list: None,
         },
@@ -1942,18 +2006,8 @@ async fn identities_and_signed_devices_are_published() {
     .await;
     assert_eq!(kept, secret.identity_info());
 
-    // Starting over: new keys, every old certificate is dropped, and the
-    // other devices are logged out, saved logins included.
-    send(
-        &mut phone,
-        ClientMessage::SetIdentity {
-            identity: fresh.identity_info(),
-            replace: true,
-            device: None,
-            device_list: None,
-        },
-    )
-    .await;
+    // A fresh password login can confirm loss of the old secret.
+    let change = replace_keys(&mut phone, "kim-phone-01", None, &fresh, false).await;
     // The PC is told, and logged out.
     loop {
         match tokio::time::timeout(WAIT, pc.inner.next())
@@ -1969,7 +2023,7 @@ async fn identities_and_signed_devices_are_published() {
         _ => None,
     })
     .await;
-    assert!(devices.is_empty());
+    assert_eq!(devices, vec![change.certificate]);
 }
 
 #[tokio::test]
@@ -2005,7 +2059,6 @@ async fn signed_device_lists_are_kept_as_they_come_and_never_go_back() {
         &mut pc,
         ClientMessage::SetIdentity {
             identity: secret.identity_info(),
-            replace: false,
             device: None,
             device_list: None,
         },
@@ -2087,19 +2140,11 @@ async fn signed_device_lists_are_kept_as_they_come_and_never_go_back() {
     assert_eq!(opened.version, 2);
     assert!(opened.has("kim-phone-01", &[2; 32]) && !opened.has("kim-phone-01", &[3; 32]));
 
-    // New keys start the list over: the old one was signed by the old key.
+    // A replacement publishes the new certificate and next list atomically.
     let fresh = AccountSecret::generate();
-    send(
-        &mut phone,
-        ClientMessage::SetIdentity {
-            identity: fresh.identity_info(),
-            replace: true,
-            device: None,
-            device_list: None,
-        },
-    )
-    .await;
-    assert_eq!(wait_for(&mut phone, devices_now).await, None);
+    let changed = replace_keys(&mut phone, "kim-phone-01", Some(&secret), &fresh, false).await;
+    assert_eq!(wait_for(&mut phone, devices_now).await, Some(changed.first));
+    // A stale list is refused even with a signature under the new key.
     send(
         &mut phone,
         ClientMessage::SetDeviceList {
@@ -2107,41 +2152,20 @@ async fn signed_device_lists_are_kept_as_they_come_and_never_go_back() {
         },
     )
     .await;
-    assert!(wait_for(&mut phone, devices_now).await.is_some());
-
-    // Keys that come with this device's certificate and their device list
-    // are kept with them at once: nobody finds the keys without the list.
-    let newer = AccountSecret::generate();
-    let cert = newer.certify("kim@example.org", "kim-phone-01", &[2; 32]);
-    let with_keys = newer.sign_device_list("kim@example.org", 2, vec![entry("kim-phone-01", 2)]);
-    // A list the new keys did not sign is refused, and nothing changes.
-    send(
-        &mut phone,
-        ClientMessage::SetIdentity {
-            identity: newer.identity_info(),
-            replace: true,
-            device: Some(cert.clone()),
-            device_list: Some(fresh.sign_device_list(
-                "kim@example.org",
-                2,
-                vec![entry("kim-phone-01", 2)],
-            )),
-        },
-    )
-    .await;
-    assert!(
-        matches!(recv(&mut phone).await, ServerMessage::Error { message } if message.contains("not signed by these keys"))
+    assert_eq!(
+        wait_for(&mut phone, devices_now)
+            .await
+            .unwrap()
+            .open(&fresh.identity_key())
+            .unwrap()
+            .version,
+        3
     );
-    send(
-        &mut phone,
-        ClientMessage::SetIdentity {
-            identity: newer.identity_info(),
-            replace: true,
-            device: Some(cert.clone()),
-            device_list: Some(with_keys.clone()),
-        },
-    )
-    .await;
+    // A list the new keys did not sign is refused before a valid retry.
+    let newer = AccountSecret::generate();
+    let request = replace_keys(&mut phone, "kim-phone-01", Some(&fresh), &newer, true).await;
+    let cert = request.certificate;
+    let with_keys = request.first;
     let (certs, list) = wait_for(&mut phone, |m| match m {
         ServerMessage::Devices {
             devices,
@@ -2201,7 +2225,6 @@ async fn names_are_the_same_however_they_are_written() {
         &mut emilie,
         ClientMessage::SetIdentity {
             identity: AccountSecret::generate().identity_info(),
-            replace: false,
             device: None,
             device_list: None,
         },
@@ -3243,7 +3266,6 @@ async fn profiles_are_kept_sealed_and_handed_out_with_the_directory() {
         &mut sam.ws,
         ClientMessage::SetIdentity {
             identity: secret.identity_info(),
-            replace: false,
             device: None,
             device_list: None,
         },
@@ -3340,14 +3362,12 @@ async fn profiles_are_kept_sealed_and_handed_out_with_the_directory() {
     assert_eq!(stored.as_deref(), Some(sealed.as_slice()));
 
     // New keys: the old profile, signed with the old ones, goes.
-    send(
+    replace_keys(
         &mut sam.ws,
-        ClientMessage::SetIdentity {
-            identity: AccountSecret::generate().identity_info(),
-            replace: true,
-            device: None,
-            device_list: None,
-        },
+        "sam-device",
+        Some(&secret),
+        &AccountSecret::generate(),
+        false,
     )
     .await;
     wait_for(&mut sam.ws, |m| {
@@ -7224,7 +7244,6 @@ async fn admins_approve_bots_after_reading_what_they_do() {
         &mut sam.ws,
         ClientMessage::SetIdentity {
             identity: secret.identity_info(),
-            replace: false,
             device: None,
             device_list: None,
         },
@@ -10130,7 +10149,6 @@ async fn with_identity(person: &mut Person) -> AccountSecret {
         &mut person.ws,
         ClientMessage::SetIdentity {
             identity: secret.identity_info(),
-            replace: false,
             device: None,
             device_list: None,
         },
@@ -12314,8 +12332,27 @@ async fn an_admin_moves_a_channel_to_a_new_key() {
     let opened = |event: RoomEvent| matches!(event, RoomEvent::Opened { .. });
     assert!(opened(open_with(&mut kim, &key, None).await));
     start_group(&mut kim, &key).await;
-    // Ana, an admin, and Bo, a moderator, are on the staff and need no
-    // ticket.
+    // Sharing a name with a roster entry grants nothing. Only the
+    // published account key can claim a staff place without a ticket.
+    assert!(matches!(
+        open_with(&mut ana, &key, None).await,
+        RoomEvent::TicketRefused {
+            why: hermod_proto::TicketRefusal::Needed,
+            ..
+        }
+    ));
+    ana_key
+        .publish(
+            &server.db,
+            server.db.find_user("Ana").await.unwrap().unwrap().id,
+        )
+        .await;
+    bo_key
+        .publish(
+            &server.db,
+            server.db.find_user("Bo").await.unwrap().unwrap().id,
+        )
+        .await;
     assert!(opened(open_with(&mut ana, &key, None).await));
     assert!(opened(open_with(&mut bo, &key, None).await));
 
@@ -12327,6 +12364,29 @@ async fn an_admin_moves_a_channel_to_a_new_key() {
     )
     .await;
     move_refused(&mut bo.ws, "not signed by one of").await;
+    // Retiring Bo's key ends the membership row as well as the
+    // roster shortcut. The same address now presents a different key.
+    replace_keys(
+        &mut bo.ws,
+        "bo-device",
+        Some(&bo_key.0),
+        &AccountSecret::generate(),
+        false,
+    )
+    .await;
+    wait_for(&mut bo.ws, |m| {
+        matches!(m, ServerMessage::Devices { .. }).then_some(())
+    })
+    .await;
+    let bo_id = server.db.find_user("Bo").await.unwrap().unwrap().id;
+    assert!(!server.db.is_member(&room, bo_id).await.unwrap());
+    assert!(matches!(
+        open_with(&mut bo, &key, None).await,
+        RoomEvent::TicketRefused {
+            why: hermod_proto::TicketRefusal::Needed,
+            ..
+        }
+    ));
     // Her move to a new key is taken.
     send_room(
         &mut ana.ws,
@@ -12423,8 +12483,8 @@ async fn the_rules_of_a_move_ban_nobody_of_the_movers_rank() {
     server.db.create_user("Bo", PASSWORD).await.unwrap();
     let (kim_key, ana_key, bo_key) = (
         ChannelAdmin::named(&server.db, "Kim").await,
-        ChannelAdmin::generate(),
-        ChannelAdmin::generate(),
+        ChannelAdmin::named(&server.db, "Ana").await,
+        ChannelAdmin::named(&server.db, "Bo").await,
     );
     let key = RoomKey::random();
     let room = key.id();
@@ -13538,7 +13598,6 @@ async fn the_key_log_proves_what_the_directory_gives() {
         &mut pc,
         ClientMessage::SetIdentity {
             identity: secret.identity_info(),
-            replace: false,
             device: None,
             device_list: Some(list(1)),
         },

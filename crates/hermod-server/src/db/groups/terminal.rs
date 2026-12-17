@@ -11,9 +11,11 @@ async fn recorded(
     conn: &mut SqliteConnection,
     who: &Account,
     domain: &str,
-) -> anyhow::Result<Option<Evidence>> {
+) -> anyhow::Result<Option<(Evidence, AccountStanding)>> {
     let Some(row) = sqlx::query(
-        "SELECT signed,signer FROM closed_lifetimes WHERE lifetime=? AND address=? AND identity=?",
+        "SELECT signed,signer,0 AS retired FROM closed_lifetimes WHERE lifetime=?1 AND address=?2 AND identity=?3
+        UNION ALL SELECT s.signed,s.signer,1 FROM identity_retirements r JOIN signed_standing s USING(event)
+        WHERE r.lifetime=?1 AND r.address=?2 AND r.identity=?3",
     )
     .bind(who.incarnation.0.as_slice())
     .bind(&who.address)
@@ -28,20 +30,44 @@ async fn recorded(
         .await?
         .context("Unverified closing key")?;
     let last = event.open(&key.key).context("Invalid account signature")?;
+    let retired: bool = row.try_get("retired")?;
     ensure!(
         last.account == *who
             && who.at_home(domain)
             && key
                 .origin(domain)
                 .issued(&last.issuer, crate::history::now())
-            && last.standing == Standing::Closed
+            && (if retired {
+                last.retirement().is_some()
+            } else {
+                last.standing == Standing::Closed
+            })
             && last.sequence != 0,
         "Invalid final standing"
     );
-    Ok(Some(Evidence {
-        id: last.event,
-        source: Cause::Closed { event },
-    }))
+    Ok(Some((
+        Evidence {
+            id: last.event,
+            source: if retired {
+                Cause::Retired { event }
+            } else {
+                Cause::Closed { event }
+            },
+        },
+        last,
+    )))
+}
+
+pub(super) async fn retired(
+    conn: &mut SqliteConnection,
+    account: &Account,
+) -> anyhow::Result<Option<hermod_proto::identity::Change>> {
+    let Some(domain) = hermod_proto::split_address(&account.address).1 else {
+        return Ok(None);
+    };
+    Ok(recorded(conn, account, domain)
+        .await?
+        .and_then(|(_, status)| status.retirement()))
 }
 
 pub(super) async fn verified(
@@ -52,8 +78,7 @@ pub(super) async fn verified(
 ) -> anyhow::Result<bool> {
     Ok(recorded(conn, &place.account, &live.key.domain)
         .await?
-        .as_ref()
-        == Some(e))
+        .is_some_and(|(bound, _)| &bound == e))
 }
 
 pub(super) async fn apply(
@@ -61,7 +86,7 @@ pub(super) async fn apply(
     place: &Admission,
     domain: &str,
 ) -> anyhow::Result<bool> {
-    let Some(e) = recorded(conn, &place.account, domain).await? else {
+    let Some((e, _)) = recorded(conn, &place.account, domain).await? else {
         return Ok(false);
     };
     let source = serde_json::to_vec(place)?;
@@ -89,7 +114,9 @@ pub(in crate::db) async fn at_cutover(
     };
     if let Some(id) = sqlx::query_scalar::<_, Vec<u8>>(
         "SELECT lifetime FROM closed_lifetimes
-            WHERE address=? AND identity=? AND historical",
+            WHERE address=?1 AND identity=?2 AND historical
+            UNION ALL SELECT lifetime FROM identity_retirements
+            WHERE address=?1 AND identity=?2 AND historical",
     )
     .bind(&address)
     .bind(identity.as_slice())
@@ -169,7 +196,19 @@ pub(in crate::db) async fn close(
         .bind(row.try_get::<bool,_>("historical")?).bind(row.try_get::<bool,_>("local")?)
         .bind(final_list)
         .bind(serde_json::to_vec(&event)?).bind(key_id).bind(now).execute(&mut *conn).await?;
-    let ended = contacts::close(conn, &who, &event, &issuer, permits).await?;
+    end_identity(conn, &who, &event, &issuer, permits).await
+}
+
+pub(in crate::db) async fn end_identity(
+    conn: &mut SqliteConnection,
+    who: &Account,
+    event: &Signed<AccountStanding>,
+    issuer: &super::super::standing::Issuer<'_>,
+    permits: &permits::Permits,
+) -> anyhow::Result<Vec<String>> {
+    let domain = issuer.domain;
+    let lifetime = who.incarnation.0.as_slice();
+    let ended = contacts::close(conn, who, event, issuer, permits).await?;
     let rooms = sqlx::query_scalar::<_, String>(
         "SELECT DISTINCT room FROM group_admissions WHERE lifetime=? ORDER BY room",
     )
@@ -182,20 +221,28 @@ pub(in crate::db) async fn close(
             .context("Missing occupied group")?;
         ensure!(live.key.domain == domain, "Foreign group");
         let mut found = false;
+        let mut changed = false;
         for place in live
             .places
             .iter()
             .filter(|p| p.account.incarnation == who.incarnation)
         {
-            ensure!(
-                place.account == who && apply(conn, place, domain).await?,
-                "Unable to verify closing identity"
-            );
             found = true;
+            if &place.account == who {
+                ensure!(apply(conn, place, domain).await?, "Missing terminal proof");
+                changed = true;
+            } else {
+                ensure!(
+                    retired(conn, &place.account).await?.is_some(),
+                    "Unable to verify closing identity"
+                );
+            }
         }
         ensure!(found, "Missing closing admission");
-        permits.pause(&room);
-        live.bump(conn).await?;
+        if changed {
+            permits.pause(&room);
+            live.bump(conn).await?;
+        }
     }
     Ok(ended)
 }

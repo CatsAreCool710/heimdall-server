@@ -1,5 +1,6 @@
 use super::*;
 mod guests;
+mod identity;
 mod restart;
 use hermod_proto::{
     Reach,
