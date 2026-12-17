@@ -6,6 +6,15 @@ or anyone else, see someone's contacts or channels, join their
 conversations or listen in: the server does not have that to show. See
 [Privacy for operators](privacy-for-operators.md).
 
+## Leaving a channel
+
+Only an Owner's current group device can see eligible handover
+names. If the app asks to delete because this is the last account,
+the server checks the tree and membership records again before
+deleting. A change, unresolved admission or disagreement stops
+that operation. A fresh confirmation is needed after one minute.
+Leaving alone never deletes a channel.
+
 ## Room key renewal
 
 Routine room renewals use a separate request. A verified renewal

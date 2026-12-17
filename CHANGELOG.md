@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Recheck the exact member view before last-member deletion. Keep ordinary leave and unconditional Owner deletion separate.
+
 - Keep identity changes within the frame limit. Check paged reviews and individual signed approvals together before taking effect.
 
 - Finish refresh requests only on a verified renewal. Store the last history part and complete that handoff atomically. Remove the ability to clear unrelated requests by listing their numbers in a commit.

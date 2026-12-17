@@ -160,7 +160,10 @@ impl Owner {
                 assignment: self.view.assignment.clone(),
                 actor: account,
                 operation: Id::fresh(),
-                change: Change::DeleteChannel { confirmed },
+                change: Change::DeleteChannel {
+                    confirmed,
+                    scope: hermod_proto::control::leave::Deletion::Everyone,
+                },
             })
             .unwrap();
         RoomRequest::CloseChannel {

@@ -191,6 +191,18 @@ pub(crate) async fn control(
             crate::handoffs::deliver(state, &room).await?;
             Ok(Some(answer))
         }
+        Request::LeaveInfo { position, cursor } => {
+            let session = state
+                .rooms
+                .lock()
+                .conns
+                .get(&conn)
+                .and_then(|c| c.binding.current.clone());
+            let Some(session) = session else {
+                return Ok(None);
+            };
+            state.db.leave_info(user, &session, &position, cursor).await
+        }
         Request::Ownership { candidate, offer } => {
             let session = state
                 .rooms

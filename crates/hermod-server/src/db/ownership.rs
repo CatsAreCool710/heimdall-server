@@ -616,7 +616,13 @@ impl Db {
         if s.actor != ch.account
             || s.assignment.owner != ch.account
             || s.authority.channel.host != *host
-            || !matches!(s.change, Change::DeleteChannel { confirmed: true })
+            || !matches!(
+                s.change,
+                Change::DeleteChannel {
+                    confirmed: true,
+                    ..
+                }
+            )
         {
             return Ok(false);
         }
@@ -639,9 +645,27 @@ impl Db {
         let Some(live) = Live::load(&mut tx, room, host, s.assignment.holding).await? else {
             return Ok(false);
         };
+        let checked = match &s.change {
+            Change::DeleteChannel {
+                scope: hermod_proto::control::leave::Deletion::Last { observed },
+                ..
+            } => {
+                let Some(fresh) =
+                    super::groups::leaving::check_last(&mut tx, session, observed, issued).await?
+                else {
+                    return Ok(false);
+                };
+                Some(fresh)
+            }
+            Change::DeleteChannel {
+                scope: hermod_proto::control::leave::Deletion::Everyone,
+                ..
+            } => None,
+            _ => return Ok(false),
+        };
         if !live
             .state
-            .can_end_channel(room, &live.head, &live.assignment, signed)
+            .can_end_channel(room, &live.head, &live.assignment, signed, checked.as_ref())
             || !verified(&mut tx, room).await?
         {
             return Ok(false);
@@ -1203,12 +1227,18 @@ pub(super) mod tests {
         let pair = accepted_promotion().await?;
         let live = pair.live().await?;
         let end = pair
-            .sign(Change::DeleteChannel { confirmed: true }, true)
+            .sign(
+                Change::DeleteChannel {
+                    confirmed: true,
+                    scope: hermod_proto::control::leave::Deletion::Everyone,
+                },
+                true,
+            )
             .await?;
         assert!(
             !live
                 .state
-                .can_end_channel(&pair.room, &live.head, &live.assignment, &end)
+                .can_end_channel(&pair.room, &live.head, &live.assignment, &end, None)
         );
         let mut later = pair.candidate.clone();
         later.incarnation = Id::fresh();
