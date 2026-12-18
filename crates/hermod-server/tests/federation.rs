@@ -34,6 +34,7 @@ const COM: &str = "example.com.hermod.test";
 const EDU: &str = "example.edu.hermod.test";
 const PASSWORD: &str = "test password";
 const WAIT: Duration = Duration::from_secs(5);
+const NO_ACCESS: &str = "You do not have access to that conversation.";
 
 /// A running server.
 struct Server {
@@ -5465,6 +5466,7 @@ async fn an_account_kept_out_of_public_channels_is_kept_out_across_servers() {
     kim.say(&key, 1, b"one", b"t1").await;
     eve.hears().await;
     kim.say(&talk, 2, b"two", b"t2").await;
+    assert_eq!(kim.hears().await.1, b"two");
     assert_eq!(sam.hears().await.1, b"two");
     // An account of the hub's own with the same name is not meant.
     assert!(
@@ -5529,6 +5531,7 @@ async fn an_account_kept_out_of_public_channels_is_kept_out_across_servers() {
     );
     // His conversation on the other server still opens.
     sam.ask(RoomRequest::Leave { room: talk.id() }).await;
+    sam.rebind(&talk).await;
     assert_eq!(let_in(&mut sam, &talk, Some(ORG)).await, Ok(()));
     let done = staff_asks(&mut net_staff, unrestrict("Sam")).await;
     assert_eq!(done, "Sam can open public channels again.");
@@ -5803,7 +5806,10 @@ async fn a_suspended_channel_opens_for_nobody_on_any_server() {
     );
     assert_eq!(let_in(&mut kim, &key, None).await, Ok(()));
     assert_eq!(let_in(&mut sam, &key, Some(ORG)).await, Ok(()));
+    // Suspension drops the previous proof, even for the owner.
+    kim.rebind(&key).await;
     kim.say(&key, 1, b"three", b"t3").await;
+    assert_eq!(kim.hears().await.1, b"three");
     assert_eq!(sam.hears().await.1, b"three");
 
     assert_eq!(
@@ -8077,25 +8083,28 @@ async fn an_account_local_to_its_server_reaches_no_other_server() {
     assert_eq!(kim.hears().await.1, b"still here");
     kim.say(&den, 1, b"in the den", b"t2").await;
     assert_eq!(kim.history(&den, 1).await.len(), 1);
-    // Until someone of another server comes into a conversation she
-    // is in: from then on that server reaches it, and she is put out
-    // of it, as she would be refused if she asked to open it.
-    let together = shared(org, "Garden").await;
-    ana.open_bare(&together, None).await;
-    ana.start(&together).await;
-
-    kim.open(&together, None).await;
-    sam.open(&together, Some(ORG)).await;
+    // A confirmed pair does not let a third account make a local
+    // conversation reachable. In a room still being prepared, the
+    // first remote open puts the local account out before delivery.
+    assert_eq!(
+        let_in(&mut sam, &home, Some(ORG)).await,
+        Err(NO_ACCESS.into())
+    );
+    assert!(org.db.room_followers(&home.id()).await.unwrap().is_empty());
+    let together = RoomKey::random();
+    let (sub, _, _) = kim.open_bare(&together, None).await;
+    groups::pair_with_departure(&mut ana, &mut sam, &together, Some(sub)).await;
     assert_eq!(
         out_of_reach(&mut kim).await,
         (together.id(), ORG.to_string(), local)
     );
-    ana.say(&together, 1, b"where did she go", b"t3").await;
+    ana.say(&together, 2, b"where did she go", b"t3").await;
     assert_eq!(sam.hears().await.1, b"where did she go");
-    kim.ask_open(&together, None).await;
+    // Once the pair exists even a valid proof for this room key is
+    // insufficient. No information about the confirmed contact leaks.
     assert_eq!(
-        out_of_reach(&mut kim).await,
-        (together.id(), ORG.to_string(), local)
+        let_in(&mut kim, &together, None).await,
+        Err(NO_ACCESS.into())
     );
 
     // Nothing of hers goes to another server: a lookup, a note, a
@@ -8158,6 +8167,7 @@ async fn an_account_local_to_its_server_reaches_no_other_server() {
     ));
     // No room that another server can reach opens for her, on her own
     // server or elsewhere, and she makes no channel that one can reach.
+    kim.rebind(&near).await;
     for (key, hub) in [(&far, Some(NET)), (&near, None), (&lobby, None)] {
         kim.ask_open(key, hub).await;
         assert_eq!(
@@ -8241,7 +8251,8 @@ async fn an_account_local_to_its_server_reaches_no_other_server() {
             _ => None,
         })
         .await;
-    assert_eq!(found, (at("Kim", ORG), None, None));
+    assert_eq!(found.0, at("Kim", ORG));
+    assert!(found.1.is_none() && found.2.is_none());
     let (to_kim, to_nobody) = (
         sam.deliver(&at("Kim", ORG), b"x").await,
         sam.deliver(&at("Bob", ORG), b"x").await,
@@ -8518,7 +8529,6 @@ async fn an_owner_makes_a_pairing_ticket_in_an_app() {
 async fn another_servers_account_cannot_tell_a_local_channel_from_no_channel() {
     use hermod_proto::Reach;
     use hermod_proto::moderation::{Admin, Level, NextRoster};
-    const NO_ACCESS: &str = "You do not have access to that conversation.";
     let all = servers(&[ORG, NET], |_, _| {}).await;
     all[0].db.set_admin("Kim", true).await.unwrap();
     let (mut kim, kim_secret) = Person::member(&all[0], "Kim").await;
@@ -8673,8 +8683,6 @@ async fn a_followers_joiner_gets_its_history_bundle() {
     let key = RoomKey::random();
     let room = key.id();
     let (_, _, mut group) = groups::pair(&mut kim, &mut sam, &key).await;
-    bo.open_bare(&key, None).await;
-    group.admit(&mut bo, &key).await;
 
     let asked = |e: RoomEvent| match e {
         RoomEvent::Due {
@@ -8691,6 +8699,7 @@ async fn a_followers_joiner_gets_its_history_bundle() {
     };
 
     // A key in someone else's name is refused at the hub.
+    group.review(&mut sam, &kim, &key).await;
     let first = sam.handoff(&key);
     let mut forged = first.clone();
     forged.address = at("Kim", ORG);
@@ -8712,7 +8721,7 @@ async fn a_followers_joiner_gets_its_history_bundle() {
     })
     .await;
     let (due, address) = kim.find(asked).await;
-    assert_eq!(address, at("Sam", NET));
+    assert_eq!(address, sam.address);
     kim.ask(RoomRequest::HistoryBundle {
         room: room.clone(),
         due,
@@ -8740,11 +8749,15 @@ async fn a_followers_joiner_gets_its_history_bundle() {
     .await;
     // Kim's device sent the first: with nobody else in the room, the
     // second waits for someone. Kim's phone comes and is asked.
-    bo.rebind(&key).await;
+    bo.bind(ORG, &group.position.group).await;
+    bo.open_bare(&key, None).await;
+    group.join(&mut bo, &key).await;
 
     let (second, _) = bo.find(asked).await;
     assert_ne!(second, due);
     let offline = sam.unplug();
+    bo.find(|e| matches!(e,RoomEvent::Left{room:left,..} if left==room).then_some(()))
+        .await;
     bo.ask(RoomRequest::HistoryBundle {
         room: room.clone(),
         due: second,

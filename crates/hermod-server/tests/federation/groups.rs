@@ -144,7 +144,7 @@ impl Person {
         }
     }
 
-    async fn bind(&mut self, host: &str, scope: &Group) {
+    pub(super) async fn bind(&mut self, host: &str, scope: &Group) {
         let room = &scope.room;
         let Event::Challenge { challenge } = self
             .exchange(host, room, Request::Challenge { room: room.clone() })
@@ -156,7 +156,14 @@ impl Person {
         assert_eq!(challenge.account.address, self.address);
         assert_eq!(challenge.home, self.home());
         let phone = self.phone_mut();
-        let slot = phone.device.enroll(&challenge.account, scope).unwrap();
+        // A new login proves the existing MLS leaf. Enrolling again would
+        // generate a new membership key for a different admission.
+        let slot = if let Some((prior, _)) = phone.slots.remove(room) {
+            assert_eq!(prior.admission(0, Some(0)).unwrap().group, *scope);
+            prior
+        } else {
+            phone.device.enroll(&challenge.account, scope).unwrap()
+        };
         let proof = slot
             .proof(&phone.device, host, &challenge, &phone.list)
             .unwrap();
@@ -321,7 +328,7 @@ impl Active {
         person.bind(&self.channel.host, &self.position.group).await;
         self.join_at(person, key, Some(first)).await;
     }
-    async fn join(&mut self, person: &mut Person, key: &RoomKey) {
+    pub(super) async fn join(&mut self, person: &mut Person, key: &RoomKey) {
         self.join_at(person, key, None).await;
     }
     async fn join_at(&mut self, person: &mut Person, key: &RoomKey, witness: Option<&mut Person>) {
@@ -439,6 +446,15 @@ pub(super) async fn pair(
     second: &mut Person,
     key: &RoomKey,
 ) -> (u32, u32, Active) {
+    pair_with_departure(first, second, key, None).await
+}
+
+pub(super) async fn pair_with_departure(
+    first: &mut Person,
+    second: &mut Person,
+    key: &RoomKey,
+    departing: Option<u32>,
+) -> (u32, u32, Active) {
     use hermod_proto::contact::Pair;
     let (a, _, _) = first.open_bare(key, None).await;
     let mut group = first.start(key).await;
@@ -502,6 +518,15 @@ pub(super) async fn pair(
         .open_bare(key, (host != other).then_some(host.as_str()))
         .await;
     assert_eq!((others, last), (vec![a], 0));
+    if let Some(sub) = departing {
+        assert_eq!(
+            first.event().await,
+            RoomEvent::Left {
+                room: room.clone(),
+                sub
+            }
+        );
+    }
     assert_eq!(
         first.event().await,
         RoomEvent::Joined {
@@ -551,6 +576,56 @@ pub(super) async fn pair(
 }
 
 impl Active {
+    pub(super) async fn review(&self, member: &mut Person, peer: &Person, key: &RoomKey) {
+        use hermod_e2ee::admission::{Gate, Review};
+        let room = key.id();
+        let Event::State { state } = member
+            .exchange(
+                &self.channel.host,
+                &room,
+                Request::State { room: room.clone() },
+            )
+            .await
+        else {
+            panic!("no state for admission")
+        };
+        let head = self
+            .last
+            .head()
+            .open(&self.last.actor().device_key)
+            .unwrap();
+        let base = Base {
+            at: &self.position,
+            previous: Some((self.last.head(), &head)),
+            channel: &self.channel,
+            installed: self.verified.active(),
+            occupied: &self.places,
+        };
+        let own = member.address.clone();
+        let phone = member.phone_mut();
+        phone
+            .device
+            .synchronize(
+                &base,
+                &self.origin.origin(&self.channel.host),
+                &state,
+                |_, _| false,
+            )
+            .unwrap();
+        let gate = phone
+            .device
+            .review(&base, true, |p| {
+                if p.account.address == own {
+                    Review::Authorized(&phone.list)
+                } else {
+                    assert_eq!(p.account.address, peer.address);
+                    Review::Authorized(&peer.phone().list)
+                }
+            })
+            .unwrap();
+        assert_eq!(gate, Gate::Released);
+    }
+
     /// A kick revokes access at once. The old epoch stays blocked until
     /// a member commits the matching externally signed Remove.
     pub(super) async fn carry_kick(

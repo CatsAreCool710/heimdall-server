@@ -78,6 +78,28 @@ pub(in crate::db) async fn remote(
     let Ok(version) = i64::try_from(verified.version) else {
         return Ok(false);
     };
+    // An independent login query cannot undo the higher signed version
+    // another device has already learned through ordinary discovery.
+    if let Some(row) = sqlx::query(
+        "SELECT list_version,entry FROM federation_directory
+        WHERE address=? AND identity_key=? AND list_version>=?",
+    )
+    .bind(&who.address)
+    .bind(who.identity.as_slice())
+    .bind(version)
+    .fetch_optional(&mut *conn)
+    .await?
+    {
+        if row.try_get::<i64, _>("list_version")? > version {
+            return Ok(false);
+        }
+        if let Some(json) = row.try_get::<Option<&str>, _>("entry")? {
+            let old: hermod_proto::federation::RemoteAccount = serde_json::from_str(json)?;
+            if old.device_list.as_ref() != Some(list) {
+                return Ok(false);
+            }
+        }
+    }
     let lifetime = who.incarnation.0.as_slice();
     // A hostile home must never alias a local account or occupy a
     // different account's lifetime, even with a valid device list.

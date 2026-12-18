@@ -151,7 +151,7 @@ impl Issuer<'_> {
                 last.as_ref(),
                 active.as_ref(),
                 self.now
-            ) == Progress::Next(value),
+            ) == Progress::Next(value.clone()),
             "Account status is out of order"
         );
         let written=sqlx::query("UPDATE account_lifetimes SET standing_sequence=? WHERE incarnation=? AND standing_sequence=?")
@@ -160,7 +160,8 @@ impl Issuer<'_> {
         ensure!(written.rows_affected() == 1, "Account status changed");
         sqlx::query("INSERT INTO signed_standing(lifetime,sequence,event,identity,signer,issued,signed) VALUES(?,?,?,?,?,?,?)")
             .bind(who.incarnation.0.as_slice()).bind(i64::try_from(sequence)?).bind(event.0.as_slice())
-            .bind(who.identity.as_slice()).bind(self.id).bind(self.now).bind(serde_json::to_vec(&signed)?).execute(conn).await?;
+            .bind(who.identity.as_slice()).bind(self.id).bind(self.now).bind(serde_json::to_vec(&signed)?).execute(&mut *conn).await?;
+        super::routes::forward(conn, self, &value, &signed).await?;
         Ok(signed)
     }
 

@@ -7,11 +7,26 @@ announcements, channels, federation, limits and what a server needs.
 ### Contact confirmation
 
 The host keeps the starting account with its pending room. The
-invitation stays sealed. On local confirmation the host verifies
+invitation stays sealed. On confirmation the host verifies
 both account signatures, lifetimes, current standing and the exact
 room generation. The signed result survives a lost reply. An
 unconfirmed contact cannot send. A copied invitation grants no
 other account access to the pair.
+
+The host checks the remote login directly with its home. This
+does not populate the directory cache used to answer ordinary
+lookups. A higher signed list version already seen there still
+prevents use of an older list for the login.
+
+For a recipient on another server, migration 0046 lets that home
+remember the host before forwarding acceptance. It records the
+account lifetime, public identity key and destination. A retry or
+a second contact there needs no second route. No room or peer
+appears in that table. The route can survive a lost reply and
+the last device disconnecting. When the identity is replaced or
+the account closes, the same write replaces the route with a
+signed delivery for the host. If that write fails, settlement
+rolls back.
 
 The host keeps a confirmed pair through device absence. Staff see
 no list. When either account closes, the same transaction ends

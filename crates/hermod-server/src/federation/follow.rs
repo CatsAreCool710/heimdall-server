@@ -565,6 +565,30 @@ pub(crate) async fn route(
             if !action.routed(&hub, local, login, session) {
                 return refused();
             }
+            // The recipient may disappear without ever opening this room.
+            // A lost confirmation still needs a durable path for closure.
+            if let hermod_proto::wire::Request::ConfirmContact { agreement } = action.as_ref() {
+                let known = federation
+                    .follow
+                    .state
+                    .lock()
+                    .links
+                    .get(hub.as_str())
+                    .is_some_and(|link| link.told.contains(&conn));
+                if !known
+                    || !agreement
+                        .acceptance
+                        .open(&login.account.identity)
+                        .is_some_and(|a| a.invitation == agreement.invitation.digest())
+                    || !state
+                        .db
+                        .remember_host(user_id, local, &login.account, &hub)
+                        .await
+                        .unwrap_or(false)
+                {
+                    return refused();
+                }
+            }
             if let hermod_proto::wire::Request::Bind { proof } = action.as_ref() {
                 let Ok(Some(list)) = state.db.device_list(user_id).await else {
                     return refused();

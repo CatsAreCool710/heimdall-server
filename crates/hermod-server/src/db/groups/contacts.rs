@@ -201,7 +201,7 @@ impl AppState {
     ) -> anyhow::Result<Option<Event>> {
         let ch = &session.binding().challenge;
         let host = &self.config.domain;
-        if ch.hub != *host || ch.home != *host {
+        if ch.hub != *host || (user < 0) != (ch.home != *host) || !ch.account.at_home(&ch.home) {
             return Ok(None);
         }
         let at = now();
@@ -244,11 +244,12 @@ impl AppState {
             inviter: contact.creator,
             recipient: ch.account.clone(),
         };
-        // A remote route requires durable home authorization in the
-        // federation handler. A local login cannot assert a foreign home.
+        // The authenticated home commits the closure route before forwarding
+        // either signature. directory above checked that same lifetime, login
+        // and signed list under the writer that will record the confirmation.
         if !agreement.matches(&expected)
             || !current(&mut tx, &expected.inviter, host).await?
-            || !current(&mut tx, &expected.recipient, host).await?
+            || (user >= 0 && !current(&mut tx, &expected.recipient, host).await?)
             || live
                 .places
                 .iter()

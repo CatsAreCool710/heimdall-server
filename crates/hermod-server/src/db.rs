@@ -45,6 +45,7 @@ mod places;
 mod reports;
 mod retirements;
 mod rotation;
+mod routes;
 mod security;
 mod staff;
 mod standing;
@@ -3498,6 +3499,7 @@ mod tests {
             (43, "3fb409ebfb1bc026"),
             (44, "33423882dc70e513"),
             (45, "519379eb8f71ff04"),
+            (46, "4f15d32f9891e594"),
         ];
         let found = MIGRATOR
             .iter()

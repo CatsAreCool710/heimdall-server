@@ -277,7 +277,7 @@ impl Federation {
                 }
                 *list = later;
             }
-            let answers = self.ask(&domain, &names, log_size).await;
+            let answers = self.ask(&domain, &names, log_size, true).await;
             for (at, tell) in batch {
                 // Nobody waits any more: their connection went.
                 let _ = tell.send(answers[at].clone());
@@ -285,9 +285,32 @@ impl Federation {
         }
     }
 
+    /// A private session check must never populate the shared lookup
+    /// cache. A subsequent directory request could otherwise disclose
+    /// an account which has since switched to local access.
+    pub(crate) async fn binding_directory(&self, name: &str, domain: &str) -> Asked {
+        if !self.allows(domain)
+            || name.trim().is_empty()
+            || name.len() > MAX_ASKED_NAME
+            || name.contains('@')
+        {
+            return Err(LookupProblem::NotFederating);
+        }
+        self.ask(domain, &[name.to_owned()], None, false)
+            .await
+            .pop()
+            .unwrap_or(Err(LookupProblem::Unreachable))
+    }
+
     /// One request to `domain` about `names`: an answer for each, in
     /// order.
-    async fn ask(&self, domain: &str, names: &[String], log_size: Option<u64>) -> Vec<Asked> {
+    async fn ask(
+        &self,
+        domain: &str,
+        names: &[String],
+        log_size: Option<u64>,
+        cache: bool,
+    ) -> Vec<Asked> {
         let query = DirectoryQuery {
             names: names.to_vec(),
             log_size,
@@ -309,7 +332,11 @@ impl Federation {
         let mut answers = Vec::with_capacity(names.len());
         for (name, entry) in names.iter().zip(answer.entries) {
             answers.push(if fits(name, &entry) {
-                self.remember(domain, name, entry).await
+                if cache {
+                    self.remember(domain, name, entry).await
+                } else {
+                    Ok(entry)
+                }
             } else {
                 tracing::warn!(
                     peer = domain,

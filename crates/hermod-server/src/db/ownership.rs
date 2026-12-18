@@ -583,30 +583,6 @@ impl Db {
         Ok(out)
     }
 
-    /// An open connection may predate closure and reuse of the name.
-    /// Only its own live account can introduce a device to another host.
-    pub(crate) async fn federating_principal(
-        &self,
-        user: i64,
-        address: &str,
-        host: &str,
-    ) -> anyhow::Result<Option<Account>> {
-        let mut tx = self.pool.begin().await?;
-        let Some(who) = principal(&mut tx, address, host).await? else {
-            return Ok(None);
-        };
-        let allowed: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM users u JOIN account_lifetimes a ON a.account=u.id
-            WHERE u.id=? AND a.incarnation=? AND NOT a.fenced AND NOT u.disabled
-            AND u.suspended_until<=unixepoch() AND NOT u.local_only)",
-        )
-        .bind(user)
-        .bind(who.incarnation.0.as_slice())
-        .fetch_one(&mut *tx)
-        .await?;
-        Ok(allowed.then_some(who))
-    }
-
     pub(crate) async fn local_principal(
         &self,
         address: &str,

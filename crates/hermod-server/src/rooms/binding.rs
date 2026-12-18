@@ -155,7 +155,7 @@ async fn remote_list(
 ) -> Option<hermod_proto::SignedDeviceList> {
     let federation = state.federation.as_ref()?;
     let (name, _) = hermod_proto::split_address(&who.address);
-    let entry = federation.lookup(name, home, true).await.ok()?;
+    let entry = federation.binding_directory(name, home).await.ok()?;
     let identity = entry.identity?;
     let list = entry.device_list?;
     if hermod_proto::address_key(&entry.name, home) != who.address
