@@ -150,19 +150,24 @@ impl Peer {
     }
     async fn unsubscribed(mut self, server: &Server, key: &RoomKey) -> anyhow::Result<Person> {
         send_room(&mut self.person.ws, RoomRequest::Leave { room: key.id() }).await;
+        self.refresh_binding(server, key).await?;
+        self.person.secret = None;
+        Ok(self.person)
+    }
+    async fn refresh_binding(&mut self, server: &Server, key: &RoomKey) -> anyhow::Result<()> {
         let user = server.db.find_user(&self.person.name).await?.unwrap();
         let list = server.db.device_list(user.id).await?.unwrap();
         let Event::Challenge { challenge: ch } =
             self.ask(Request::Challenge { room: key.id() }).await
         else {
-            panic!("missing challenge after Leave")
+            panic!("missing renewal challenge")
         };
         let proof = self.slot.proof(&self.device, HOST, &ch, &list)?;
         assert!(
-            matches!(self.ask(Request::Bind{proof:Box::new(proof)}).await,Event::Bound{session,..} if session==ch.session)
+            matches!(self.ask(Request::Bind{proof:Box::new(proof.clone())}).await,Event::Bound{session,expires} if session==ch.session && expires==ch.expires)
         );
-        self.person.secret = None;
-        Ok(self.person)
+        self.proof = proof;
+        Ok(())
     }
     pub(super) async fn open(&mut self, key: &RoomKey) {
         let secret = self.person.secret.take();
@@ -754,6 +759,15 @@ async fn commits_are_rate_limited_per_account() -> anyhow::Result<()> {
     let mut first_reply = None;
     let mut accepted = 0;
     loop {
+        // Publication wakes an expired subscriber with a challenge
+        // before its receipt. Keep this real device authenticated
+        // throughout the run. Renew once even on a fast machine to
+        // prove that a different binding cannot reset the quota.
+        if accepted == 15 || pair.kim.proof.binding.challenge.expires <= now() + 15 {
+            let previous = pair.kim.proof.binding.challenge.session;
+            pair.kim.refresh_binding(&server, &pair.key).await?;
+            assert_ne!(pair.kim.proof.binding.challenge.session, previous);
+        }
         let draft = pair.renewal().await?;
         let mutation = pair.kim.upload(&draft).await;
         let before = std::time::Instant::now();

@@ -2228,11 +2228,16 @@ async fn handle_inner(
             // Preparing a signed batch nests MLS, evidence checks and
             // publication under both the link and room dispatchers.
             // Keep the group future off their worker stack.
+            // A responder periodically asks for work. An empty queue
+            // and a request with no eligible delivery both mean there
+            // is nothing to forward. Neither acknowledges a grant.
+            let poll = matches!(&*action, hermod_proto::wire::Request::NextRestartKey { .. });
             match binding::control(state, conn, user_id, session, *action).await? {
                 Some(answer) => send(RoomEvent::Group {
                     hub: None,
                     answer: Box::new(answer),
                 }),
+                None if poll => {}
                 None => send(RoomEvent::Error {
                     room: None,
                     request: None,

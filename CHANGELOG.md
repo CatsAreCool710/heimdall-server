@@ -4,6 +4,10 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Keep an empty poll for restart requests from producing a false access warning.
+
+- Check the account commit limit across device reauthentication, including slow runs that outlast a binding.
+
 - Check delivery against devices that retain sealed joining evidence through an offline removal. The host keeps the same replay window.
 
 - Answer a bound device when its submission never arrived so it can retry the exact change after a reconnect.

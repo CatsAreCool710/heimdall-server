@@ -388,6 +388,34 @@ pub(super) async fn connected() -> anyhow::Result<Speaking> {
     )?;
     let at = sam.submit(&mut link, &first, &admitted).await?;
     assert_eq!(at.epoch, 2);
+    // Polling an empty queue must not produce a spurious access
+    // failure. The next reply on this connection must be the state
+    // we ask for, even when the two requests arrive back to back.
+    say(
+        &mut link,
+        &LinkFrame::Request {
+            conn: 1,
+            request: RoomRequest::Group {
+                hub: Some(ORG.into()),
+                session: Some(first.binding.challenge.session),
+                action: Box::new(Request::NextRestartKey {
+                    position: at.clone(),
+                    after: None,
+                }),
+            },
+        },
+    )
+    .await;
+    assert!(matches!(
+        exchange(
+            &mut link,
+            1,
+            Some(first.binding.challenge.session),
+            Request::State { room: room.clone() },
+        )
+        .await,
+        Event::State { .. }
+    ));
     let places = [start.actor().clone(), admitted.actor().clone()];
     let start = admitted;
     let prior = start.head().open(&start.actor().device_key).unwrap();
