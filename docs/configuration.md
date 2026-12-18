@@ -358,7 +358,9 @@ itself.
   to 365. Owners can change this from the apps. The server signs an
   observation for each affected device, measured from the last key
   renewal or from adoption if the earlier time is unknown. A device
-  carrying the removal must also have evidence for the full interval.
+  carrying the removal must also have evidence for the full interval
+  ending when the server signed. It can have learned of the renewal
+  later than the server if both records cover all those days.
   A missing observation leaves the conversation paused. An eligible
   device that was taken out can join again when it is used.
 

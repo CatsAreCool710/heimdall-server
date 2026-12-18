@@ -95,6 +95,19 @@ pub(super) async fn exercise(
                 .covers_idle(a, &origin, policy, None, now))
             .is_err()
     );
+    // Replaying the observation later cannot fill a one-second gap
+    // in the member's record at issuance.
+    assert!(
+        kim.device
+            .carry_batch(room, &base, by, true, |a, e| e.source.covers_idle(
+                a,
+                &origin,
+                policy,
+                Some(since + 1),
+                now + 1
+            ))
+            .is_err()
+    );
     let removal = kim.device.carry_batch(room, &base, by, true, |a, e| {
         e.source.covers_idle(a, &origin, policy, Some(since), now)
     })?;
