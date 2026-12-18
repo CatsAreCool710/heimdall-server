@@ -25,6 +25,17 @@ struct Slot {
     checking: Option<(Id, i64)>,
     current: Option<Arc<Session>>,
     watch: Option<Watch>,
+    staged: Option<Box<Staged>>,
+}
+
+// Stored only on the authenticated connection. No open room, follower
+// subscription or permission to send is created by staging.
+struct Staged {
+    previous: Id,
+    destination: Id,
+    scope: hermod_proto::restart::staging::Stage,
+    commit: hermod_proto::objects::Commit,
+    submission: hermod_proto::record::Digest,
 }
 
 impl Slot {
@@ -38,6 +49,7 @@ impl Slot {
     }
 
     fn begin(&mut self, next: Pending) {
+        self.staged = None;
         self.checking = None;
         self.pending = Some(next);
     }
@@ -70,6 +82,7 @@ impl Slot {
                 && old.list_version == b.list_version
         });
         self.current = Some(Arc::new(session));
+        self.staged = None;
         self.watch = None;
         Some(same)
     }
@@ -79,6 +92,34 @@ impl Slot {
 pub(super) struct Binding(HashMap<String, Slot>);
 
 impl Binding {
+    fn staged(&self, session: &Session) -> Option<&Staged> {
+        let challenge = &session.binding().challenge;
+        let slot = self.0.get(&challenge.room)?;
+        let stage = slot.staged.as_deref()?;
+        (stage.destination == challenge.session
+            && self.select(stage.previous).is_some()
+            && self.select(stage.destination).is_some())
+        .then_some(stage)
+    }
+
+    fn store_stage(&mut self, stage: Staged) -> bool {
+        if self.select(stage.previous).is_none() || self.select(stage.destination).is_none() {
+            return false;
+        }
+        let Some(slot) = self.0.get_mut(&stage.commit.attempt.group.room) else {
+            return false;
+        };
+        if slot
+            .staged
+            .as_ref()
+            .is_some_and(|s| s.submission != stage.submission)
+        {
+            return false;
+        }
+        slot.staged = Some(Box::new(stage));
+        true
+    }
+
     fn begin(&mut self, pending: Pending, most: usize) -> bool {
         let room = pending.challenge().room.clone();
         if self.0.len() >= most && !self.0.contains_key(&room) {
@@ -733,15 +774,78 @@ async fn dispatch(
                 .group_status(user, &session, &attempt, submission)
                 .await
         }
+        Request::StageRestart {
+            previous,
+            signed,
+            mutation,
+        } => {
+            let Some(destination) = session else {
+                return Ok(None);
+            };
+            let prior = state
+                .rooms
+                .lock()
+                .conns
+                .get(&conn)
+                .filter(|c| c.user_id == user)
+                .and_then(|c| {
+                    let s = c.binding.select(previous)?;
+                    c.rooms
+                        .contains_key(&s.binding().challenge.room)
+                        .then_some(s)
+                });
+            let Some(prior) = prior else { return Ok(None) };
+            let Some((scope, commit)) =
+                Box::pin(state.stage_restart(user, &prior, &destination, &signed, &mutation))
+                    .await?
+            else {
+                return Ok(None);
+            };
+            let staged = Staged {
+                previous,
+                destination: destination.binding().challenge.session,
+                scope,
+                commit,
+                submission: mutation.digest(),
+            };
+            let accepted = state
+                .rooms
+                .lock()
+                .conns
+                .get_mut(&conn)
+                .filter(|c| c.user_id == user)
+                .is_some_and(|c| c.binding.store_stage(staged));
+            Ok(accepted.then(|| Event::Received {
+                request: signed.digest(),
+            }))
+        }
         Request::Upload { part } => {
             let room = &part.manifest.scope.group.room;
             let _writing = state.room_locks.lock(room).await;
-            if !state.rooms.lock().is_open(conn, room) {
-                return Ok(None);
-            }
             let Some(session) = session else {
                 return Ok(None);
             };
+            {
+                let rooms = state.rooms.lock();
+                let allowed = if part.manifest.scope.operation
+                    == hermod_proto::binding::Operation::StartOver
+                {
+                    rooms
+                        .conns
+                        .get(&conn)
+                        .filter(|c| c.user_id == user)
+                        .and_then(|c| c.binding.staged(&session))
+                        .is_some_and(|s| s.commit.objects.contains(&part.manifest))
+                        || rooms
+                            .pending_key(conn, room)
+                            .is_some_and(|key| hermod_proto::RoomKind::Public.matches(&key, room))
+                } else {
+                    rooms.is_open(conn, room)
+                };
+                if !allowed {
+                    return Ok(None);
+                }
+            }
             state.db.stage_part(user, &session, part).await
         }
         Request::Submit { mutation } => {
@@ -750,7 +854,25 @@ async fn dispatch(
             };
             if mutation.attempt.operation == hermod_proto::binding::Operation::StartOver {
                 let room = &session.binding().challenge.room;
-                let Some(auth) = state.rooms.lock().pending_key(conn, room) else {
+                let auth = {
+                    let rooms = state.rooms.lock();
+                    rooms
+                        .conns
+                        .get(&conn)
+                        .filter(|c| c.user_id == user)
+                        .and_then(|c| c.binding.staged(&session))
+                        .filter(|s| {
+                            s.submission == mutation.digest()
+                                && s.commit.attempt == mutation.attempt
+                        })
+                        .map(|s| s.scope.auth().to_vec())
+                        .or_else(|| {
+                            rooms
+                                .pending_key(conn, room)
+                                .filter(|key| hermod_proto::RoomKind::Public.matches(key, room))
+                        })
+                };
+                let Some(auth) = auth else {
                     return Ok(None);
                 };
                 return state.restart_submit(user, &session, &mutation, &auth).await;

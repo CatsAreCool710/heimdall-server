@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Stage a remote member's private restart on the authenticated connection before the destination exists. Unknown and local-only rooms keep the same response.
+
 - Verify the granting device's exact signed head on private restart delivery and each encrypted replay request.
 
 - Require a verified account place or ownership to start encryption. Visitors to public channels still self-join once the group exists.

@@ -281,6 +281,75 @@ impl Checked {
 }
 
 impl AppState {
+    /// A private attempt may be staged before its destination exists.
+    /// This reads only the source. Never probe the proposed id for
+    /// collisions until activation and never open it as a side effect.
+    pub(crate) async fn stage_restart(
+        &self,
+        user: i64,
+        prior: &Session,
+        destination: &Session,
+        signed: &Signed<hermod_proto::restart::staging::Stage>,
+        mutation: &hermod_proto::wire::Mutation,
+    ) -> anyhow::Result<
+        Option<(
+            hermod_proto::restart::staging::Stage,
+            hermod_proto::objects::Commit,
+        )>,
+    > {
+        let b = prior.binding();
+        if b.challenge.hub != self.config.domain || !self.db.commits.take(user) {
+            return Ok(None);
+        }
+        let (id, signer) = keys::signing_key(&self.db, &self.config.federation, now()).await?;
+        let mut tx = self.db.pool.begin().await?;
+        let Some(list) = directory(&mut tx, user, prior).await? else {
+            return Ok(None);
+        };
+        let Some((scope, request, start)) =
+            signed.staging(prior, destination, &list, mutation, now())
+        else {
+            return Ok(None);
+        };
+        let old = &b.challenge.room;
+        if !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM restart_views WHERE room=? AND frozen=?)",
+        )
+        .bind(old)
+        .bind(start.frozen.0.as_slice())
+        .fetch_one(&mut *tx)
+        .await?
+        {
+            return Ok(None);
+        }
+        let Some(live) = Live::load(&mut tx, old).await? else {
+            return Ok(None);
+        };
+        let Some(key) = signing_key(&mut tx, &id).await? else {
+            return Ok(None);
+        };
+        let starter = device(prior)?;
+        let Some(checked) = Checked::current(&mut tx, &live, &starter, &signer, &key).await? else {
+            return Ok(None);
+        };
+        let state = checked.verified.state();
+        if !state.authority.private
+            || request
+                .checks(
+                    &checked.view.signed,
+                    state,
+                    &key.origin(&b.challenge.hub),
+                    &starter,
+                    &checked.place,
+                    true,
+                )
+                .is_none()
+        {
+            return Ok(None);
+        }
+        Ok(Some((scope, start.create)))
+    }
+
     pub(crate) async fn restart_state(
         &self,
         user: i64,

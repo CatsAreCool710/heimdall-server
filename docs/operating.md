@@ -4,6 +4,19 @@ The day-to-day running of a Hermod server: its commands, logs,
 crashes, stopping and restarting, backups, upgrades, stored history,
 announcements, channels, federation, limits and what a server needs.
 
+### Staging a private channel restart
+
+When all devices in a private channel are due for removal, a
+continuing member may prepare a new group from either server.
+The host checks the member's old and new device bindings on the
+same connection. It accepts only the files named in that signed
+attempt. The destination remains unopened. The Owner must still
+approve the exact new room and unchanged rules before activation.
+
+A disconnect or an expired binding requires a new staging request.
+The ordinary upload size and expiry limits apply. No operator
+action or exception to the rules for opening rooms is needed.
+
 ### Delivering account changes
 
 Migration 0047 replaces the old queue of device-list tasks. It

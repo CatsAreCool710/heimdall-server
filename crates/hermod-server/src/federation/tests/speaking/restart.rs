@@ -594,12 +594,20 @@ struct Activated {
     verified: Arc<hermod_mls::coverage::Verified>,
 }
 
+// Exercise both the direct database fixtures for a disconnected
+// follower and a separate run through the authenticated remote link.
+struct Staging<'a> {
+    link: &'a mut Link,
+    source: Proof,
+}
+
 async fn restart(
     state: &AppState,
-    (holder, removed, other): (
+    (holder, removed, other, path): (
         Option<&Phone>,
         &hermod_proto::SignedDeviceList,
         &hermod_proto::SignedDeviceList,
+        Option<Staging<'_>>,
     ),
     starter: &mut Phone,
     user: i64,
@@ -682,8 +690,50 @@ async fn restart(
     assert_eq!(causes.saw_closure, succession);
     let enrollment = starter.device.retained(draft.actor())?;
     let (fresh, proof) = session(starter, &next, home, &enrollment)?;
+    let mut wire = if let Some(Staging { link, source }) = path {
+        let Event::Challenge { challenge } = exchange(
+            link,
+            starter.conn,
+            None,
+            Request::Challenge { room: next.id() },
+        )
+        .await
+        else {
+            panic!("missing destination challenge")
+        };
+        let proof = enrollment.proof(&starter.device, ORG, &challenge, &starter.list)?;
+        let live = Some(challenge.session);
+        assert!(
+            matches!(exchange(link,starter.conn,None,Request::Bind{proof:Box::new(proof.clone())}).await,
+            Event::Bound{session,..} if Some(session)==live)
+        );
+        let stage = starter.device.stage_restart(&source, &proof, &draft)?;
+        let Request::StageRestart { ref signed, .. } = stage else {
+            unreachable!()
+        };
+        let expected = signed.digest();
+        assert!(
+            matches!(exchange(link,starter.conn,live,stage).await,Event::Received{request} if request==expected)
+        );
+        assert!(db.room_epoch(&next.id()).await?.is_none());
+        assert!(db.room_followers(&next.id()).await?.is_empty());
+        Some((link, proof))
+    } else {
+        None
+    };
     let submission = draft.authorize(&starter.device, &proof).unwrap();
-    let submit = async || -> anyhow::Result<Event> {
+    let mut submit = async || -> anyhow::Result<Event> {
+        if let Some((link, bound)) = &mut wire {
+            let session = Some(bound.binding.challenge.session);
+            for part in draft.parts() {
+                assert!(matches!(
+                    exchange(link, starter.conn, session, Request::Upload { part }).await,
+                    Event::Received { .. }
+                ));
+            }
+            let mutation = draft.authorize(&starter.device, bound).unwrap();
+            return Ok(exchange(link, starter.conn, session, Request::Submit { mutation }).await);
+        }
         for part in draft.parts() {
             assert!(matches!(
                 db.stage_part(user, &fresh, part).await?,
@@ -796,7 +846,14 @@ async fn kim_checks_the_later_grant_sender_through_a_returning_follower() -> any
     Box::pin(offline(Absence::Grant)).await
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_starter_stages_and_submits_before_a_private_destination_exists()
+-> anyhow::Result<()> {
+    Box::pin(offline(Absence::Staging)).await
+}
+
 enum Absence {
+    Staging,
     Grant,
     Both,
     Restart,
@@ -806,7 +863,10 @@ enum Absence {
 
 async fn offline(absence: Absence) -> anyhow::Result<()> {
     let late = matches!(absence, Absence::Grant);
-    let succession = !matches!(absence, Absence::Restart | Absence::Grant);
+    let succession = !matches!(
+        absence,
+        Absence::Restart | Absence::Grant | Absence::Staging
+    );
     let missed = matches!(absence, Absence::Join);
     let both = matches!(absence, Absence::Both);
     let mut checkpoint = None;
@@ -917,12 +977,35 @@ async fn offline(absence: Absence) -> anyhow::Result<()> {
         removed = ana.list.clone();
         (&mut ana, staff, None)
     };
+    if matches!(absence, Absence::Staging) {
+        let _org = serve_db(ORG, here, host, db.clone()).await;
+        let net = serve_db(NET, there, home, local).await;
+        let mut relay = link(&net, ORG).await;
+        let source = kim.open(&mut relay, &room).await?;
+        let stage = Staging {
+            link: &mut relay,
+            source,
+        };
+        let accepted = Box::pin(restart(
+            &state,
+            (Some(owner), &removed, &owner.list, Some(stage)),
+            &mut kim,
+            remote,
+            &room,
+            &staff,
+            &history,
+        ))
+        .await?;
+        assert_eq!(db.room_epoch(&accepted.room.id()).await?, Some(1));
+        assert!(db.room_followers(&accepted.room.id()).await?.is_empty());
+        return Ok(());
+    }
     let anchor = if late {
         let phone = Box::pin(grants::invite(&state, &group, &room, owner)).await?;
         let user = db.find_user("ana").await?.unwrap().id;
         let activated = Box::pin(restart(
             &state,
-            (None, &removed, &kim.list),
+            (None, &removed, &kim.list, None),
             owner,
             user,
             &room,
@@ -939,7 +1022,7 @@ async fn offline(absence: Absence) -> anyhow::Result<()> {
         let user = db.find_user("bo").await?.unwrap().id;
         let mut anchor = Box::pin(restart(
             &state,
-            (None, &removed, &kim.list),
+            (None, &removed, &kim.list, None),
             owner,
             user,
             &room,
@@ -960,7 +1043,7 @@ async fn offline(absence: Absence) -> anyhow::Result<()> {
         Some(
             Box::pin(restart(
                 &state,
-                (Some(owner), &removed, &owner.list),
+                (Some(owner), &removed, &owner.list, None),
                 &mut kim,
                 remote,
                 &room,
