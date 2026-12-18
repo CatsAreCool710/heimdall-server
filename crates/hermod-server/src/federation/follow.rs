@@ -166,6 +166,8 @@ struct Stream {
 
 /// This server's link to one hub.
 struct Uplink {
+    /// Device-selected anchors only, scoped to a connection on this link.
+    reviews: HashMap<RoomConnId, HashMap<hermod_proto::binding::Id, PendingReview>>,
     /// Only the row number waits in memory while dialing.
     control: Option<i64>,
     state: LinkState,
@@ -187,6 +189,19 @@ struct Uplink {
     idle: Arc<tokio::sync::Notify>,
     /// The voice link beside it, where audio for the hub goes.
     voice: Voice,
+}
+
+struct PendingReview {
+    asked: Instant,
+    attempt: hermod_proto::binding::Attempt,
+    anchor: Box<hermod_proto::restart::replay::Anchor>,
+    account: hermod_proto::binding::Account,
+}
+
+impl PendingReview {
+    fn fresh(&self) -> bool {
+        self.asked.elapsed().as_secs() < hermod_proto::binding::CHALLENGE_SECONDS as u64
+    }
 }
 
 enum LinkState {
@@ -607,6 +622,15 @@ pub(crate) async fn route(
                     | hermod_proto::wire::Request::Proposer { .. }
                     | hermod_proto::wire::Request::Leave { .. }
             );
+            let review = match action.as_ref() {
+                Request::RestartProof { attempt, anchor } => Some(PendingReview {
+                    asked: Instant::now(),
+                    attempt: attempt.clone(),
+                    anchor: anchor.clone(),
+                    account: login.account.clone(),
+                }),
+                _ => None,
+            };
             let request = RoomRequest::Group {
                 hub: Some(hub.clone()),
                 session,
@@ -639,6 +663,16 @@ pub(crate) async fn route(
                 return refused();
             }
             let link = uplink(&mut following, state, &federation, &name);
+            if let Some(pending) = review {
+                let reviews = link.reviews.entry(conn).or_default();
+                reviews.retain(|_, r| r.fresh());
+                let id = pending.attempt.attempt;
+                if reviews.len() >= most && !reviews.contains_key(&id) {
+                    drop(following);
+                    return refused();
+                }
+                reviews.insert(id, pending);
+            }
             match &mut link.state {
                 LinkState::Dialing(asks)
                     if asks.iter().filter(|a| a.conn == conn).count() < most =>
@@ -873,6 +907,7 @@ fn uplink<'a>(
     following.links.entry(hub.clone()).or_insert_with(|| {
         tokio::spawn(run_uplink(state.clone(), federation.clone(), hub.clone()));
         Uplink {
+            reviews: HashMap::new(),
             control: None,
             state: LinkState::Dialing(Vec::new()),
             told: HashSet::new(),
@@ -1301,6 +1336,7 @@ impl Federation {
             if let LinkState::Dialing(asks) = &mut link.state {
                 asks.retain(|ask| ask.conn != conn);
             }
+            link.reviews.remove(&conn);
             if link.told.remove(&conn) {
                 link.send(&LinkFrame::Gone { conn });
             }
@@ -1539,6 +1575,7 @@ async fn run_uplink(state: AppState, federation: Arc<Federation>, hub: Arc<str>)
             }
             told.extend(link.opening.drain().map(|(pair, _)| pair));
             let open: Vec<(RoomConnId, String)> = link.open.drain().collect();
+            link.reviews.clear();
             link.told.clear();
             link.streams.clear();
             link.state = LinkState::Down(problem);
@@ -1835,6 +1872,46 @@ async fn pass_event(
             && (challenge.hub != hub.as_ref() || challenge.home != state.config.domain)
         {
             return Ok(());
+        }
+        if let hermod_proto::wire::Event::RestartProof { headers, recipient } = answer.as_ref() {
+            let [conn] = to.as_slice() else { return Ok(()) };
+            let Some(start) = headers.request.open(&headers.starter.key) else {
+                return Ok(());
+            };
+            let pending = follow
+                .state
+                .lock()
+                .links
+                .get_mut(hub)
+                .and_then(|link| link.reviews.get_mut(conn))
+                .and_then(|reviews| reviews.remove(&start.create.attempt.attempt));
+            let Some(review) = pending.filter(PendingReview::fresh) else {
+                return Ok(());
+            };
+            let Ok(keys) = federation.verified_history(hub).await else {
+                return Ok(());
+            };
+            let at = now();
+            let Some(place) = keys
+                .iter()
+                .filter(|k| k.valid_at(at))
+                .find_map(|k| recipient.open(&k.key))
+            else {
+                return Ok(());
+            };
+            if place.account != review.account
+                || !review
+                    .anchor
+                    .verify(hub, &review.attempt, headers, &keys, at)
+                || !keys.iter().any(|k| {
+                    headers
+                        .state
+                        .open(&k.key)
+                        .is_some_and(|s| s.authority == place.authority)
+                })
+            {
+                return Ok(());
+            }
         }
         *source = Some(hub.to_string());
     }
@@ -2350,6 +2427,7 @@ async fn put_out(
                         false
                     });
                 }
+                link.reviews.remove(&conn);
                 if link.told.remove(&conn) {
                     link.send(&LinkFrame::Gone { conn });
                 }

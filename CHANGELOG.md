@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Verify the channel Owner and complete restart decision on the follower before forwarding evidence to the requesting device.
+
 - Let a continuing device verify a private restart through its previous room binding. Keep the prior signed rules, roster chain and approval only for the replay window.
 
 - Explain when a requested rotation conflicts with a pending revocation or the key is no longer available.

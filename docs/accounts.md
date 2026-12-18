@@ -1145,6 +1145,12 @@ If the active key changes again while a private restart awaits
 approval, the old review expires. The starter submits a fresh
 group for the Owner to check. The original backed removals stand.
 
+On reconnect the device brings its previous group head and the
+channel roster it pinned. Its home server checks the returned
+decision against that request before forwarding it. Missing or
+conflicting evidence keeps the room paused. Only the channel Owner
+and the host check the local ownership assignment id.
+
 The last group to upgrade or end erases the old signing pair in
 the same transaction. The server logs the final status before
 answering the next proposer lookup or at startup. Public records

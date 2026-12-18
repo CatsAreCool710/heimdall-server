@@ -1,6 +1,7 @@
 //! A real follower's logged-in devices, driven over the raw link so
 //! the voice tests can send malformed and reordered frames.
 use super::*;
+mod restart;
 use crate::keylog::KeyLog;
 use hermod_e2ee::{
     Device,
@@ -61,7 +62,18 @@ impl Phone {
         conn: u64,
         name: &str,
     ) -> anyhow::Result<Self> {
-        let address = hermod_proto::address_key(name, NET);
+        Self::registered(db, log, group, conn, name, NET).await
+    }
+
+    async fn registered(
+        db: &Db,
+        log: &KeyLog,
+        group: &Group,
+        conn: u64,
+        name: &str,
+        home: &str,
+    ) -> anyhow::Result<Self> {
+        let address = hermod_proto::address_key(name, home);
         let user = db.create_user(name, "test password").await?.id;
         let secret = AccountSecret::generate();
         let mut device = Device::open(None).await?;
@@ -79,7 +91,7 @@ impl Phone {
             log.publish_identity(user, name, &secret.identity_info(), None, Some((1, &list)))
                 .await?
         );
-        let account = db.local_principal(&address, NET).await?.unwrap();
+        let account = db.local_principal(&address, home).await?.unwrap();
         let slot = device.enroll(&account, group)?;
         let login = RemoteLogin {
             account,
