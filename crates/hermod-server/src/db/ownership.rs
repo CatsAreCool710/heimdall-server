@@ -710,6 +710,12 @@ impl Db {
         let Some(action) = mutation.verified(session, &list, crate::history::now()) else {
             return Ok(None);
         };
+        if let wire::Change::CaseRoute { channel, case } = &action {
+            let result =
+                super::groups::cases::issue(&mut tx, session, mutation, channel, *case).await?;
+            tx.commit().await?;
+            return Ok(result);
+        }
         if let wire::Change::Grant { grant } = &action {
             let result = super::groups::grant(&mut tx, session, a, grant).await?;
             tx.commit().await?;

@@ -63,6 +63,17 @@ checks its own copy against the host before erasure. A contact
 ending waits for delivery with proof for the surviving peer.
 Their own history stays on their devices.
 
+### References for private reports
+
+Only a remote member with a current, verified device and an active
+place in the private channel can request a reference. The host checks
+the device's signed request against the current group and returns
+the same value on a retry. The request includes no evidence.
+Unused references expire after 30 days or when a guest pass ends,
+whichever comes first. A changed place, a move or a change of reach
+invalidates the old binding. Limit outstanding requests to 64 per
+place. Members can still file a complaint without a reference.
+
 ### Contact confirmation
 
 The host keeps the starting account with its pending room. The

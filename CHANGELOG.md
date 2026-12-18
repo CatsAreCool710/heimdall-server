@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Issue a private report reference to an admitted device under its own signed request. Migration 0049 scopes references to the verified channel, generation, home and place.
+
 - Stop sending and discard the recording as soon as a voice permit is revoked. If a rule makes the talker a Listener, give that reason even when an audio packet or timer observes revocation first.
 
 - Deliver member changes and contact endings to remote homes in order, including while the recipient is offline. Migration 0048 ties retries to the original notice and deadline.

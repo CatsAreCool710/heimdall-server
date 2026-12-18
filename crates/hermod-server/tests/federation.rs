@@ -4117,6 +4117,7 @@ fn recorded(from: &str, audio: &[u8]) -> hermod_proto::ReportedItem {
 /// A report about the person `about`, with nothing in it yet.
 fn report_about(about: &str) -> hermod_proto::NewReport {
     hermod_proto::NewReport {
+        route: None,
         id: report_id(),
         about: hermod_proto::ReportAbout::Person {
             address: about.into(),
@@ -7093,6 +7094,7 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
     assert!(note.ticket.is_some() && note.accept.is_some());
     sam.bind(ORG, &group.position.group).await;
     group.join_with_note(&mut sam, &key, &note.to_bytes()).await;
+    group.case_route(&mut sam).await;
     // The tickets are the hub's alone: Sam's server keeps none, not
     // even the hash, and counts no use.
     let kept = |server: &Server| {

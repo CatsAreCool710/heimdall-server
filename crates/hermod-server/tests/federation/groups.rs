@@ -702,6 +702,60 @@ impl Active {
         assert_eq!(gate, Gate::Released);
     }
 
+    pub(super) async fn case_route(
+        &self,
+        person: &mut Person,
+    ) -> hermod_proto::control::settlement::CaseRoute {
+        use hermod_proto::{
+            binding::{Attempt, Operation},
+            wire::Change,
+        };
+        let at = &self.position;
+        let room = &at.group.room;
+        let case = Id::fresh();
+        let attempt = Attempt {
+            group: at.group.clone(),
+            base: at.epoch,
+            revision: at.revision,
+            control_revision: at.control_revision,
+            operation: Operation::Control,
+            attempt: case,
+        };
+        let body = serde_json::to_vec(&Change::CaseRoute {
+            channel: self.channel.clone(),
+            case,
+        })
+        .unwrap();
+        let phone = person.phone();
+        let m = phone
+            .device
+            .authorize_change(&phone.slots[room].1, attempt, body)
+            .unwrap();
+        let expected = m.digest();
+        let mut saved = None;
+        for _ in 0..2 {
+            let answer = person
+                .exchange(
+                    &self.channel.host,
+                    room,
+                    Request::Submit {
+                        mutation: m.clone(),
+                    },
+                )
+                .await;
+            let Event::CaseRoute { request, route } = answer else {
+                panic!("missing case reference")
+            };
+            assert_eq!(request, expected);
+            assert_eq!(route.case, case);
+            if let Some(old) = saved {
+                assert_eq!(old, route)
+            }
+            saved = Some(route);
+        }
+        saved.unwrap()
+    }
+
     pub(super) async fn depart(&self, person: &mut Person) {
         let place = self
             .places

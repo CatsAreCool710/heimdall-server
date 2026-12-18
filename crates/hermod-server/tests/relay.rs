@@ -7792,6 +7792,7 @@ async fn a_report_about_one_of_the_staff_is_for_the_staff_above_them() {
             &mut ws,
             ClientMessage::Report {
                 report: hermod_proto::NewReport {
+                    route: None,
                     id: uuid::Uuid::now_v7().as_hyphenated().to_string(),
                     about: hermod_proto::ReportAbout::Person {
                         address: format!("{about}@example.org"),
@@ -7918,6 +7919,7 @@ async fn reports_reach_moderators_and_stay_out_of_logs() {
     };
     let report = |about: &str, note: &str, text: &str| ClientMessage::Report {
         report: hermod_proto::NewReport {
+            route: None,
             id: uuid::Uuid::now_v7().as_hyphenated().to_string(),
             about: hermod_proto::ReportAbout::Person {
                 address: about.into(),
@@ -8761,6 +8763,7 @@ async fn an_invite_only_channel_requires_a_bound_case_and_never_discloses_its_id
     assert!(server_channels(&mut kim.ws).await.is_empty());
     let file = |id: String| ClientMessage::Report {
         report: hermod_proto::NewReport {
+            route: None,
             id,
             about: hermod_proto::ReportAbout::PrivateChannel { room: key.id() },
             category: hermod_proto::ReportCategory::Harassment,

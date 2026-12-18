@@ -21,6 +21,7 @@ use hermod_proto::{
 use sqlx::{Row, SqliteConnection};
 mod admissions;
 mod announcement;
+pub(super) mod cases;
 pub(super) mod channels;
 pub(super) mod contacts;
 pub(super) mod expiry;
