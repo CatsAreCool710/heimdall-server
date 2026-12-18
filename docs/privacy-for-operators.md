@@ -72,7 +72,9 @@ intends, not as a guarantee.
   outstanding removal through restarts and refusals. A member device
   makes the change. The server keeps the accepted change and backing
   for replay for up to 30 days or 64 changes, whichever comes first.
-  Attempt records expire after 30 days. Incomplete uploads expire
+  Attempt records expire after 30 days. For a missing or expired
+  result the server echoes only the device's own request details.
+  It records no new receipt for a lookup. Incomplete uploads expire
   after ten minutes or on restart. A retired group leaves
   a generation number to prevent reuse of its messages.
 - **Missed changes before a restart**. The host seals the remaining

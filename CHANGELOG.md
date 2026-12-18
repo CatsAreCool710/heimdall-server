@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Answer a bound device when its submission never arrived so it can retry the exact change after a reconnect.
+
 - Check ordinary private invitations against the signing member’s occupied device and current permissions, including when no guest pass is involved.
 
 - Verify that rotation and succession clear a cancelled starter's tentative keys before the next review can take effect.

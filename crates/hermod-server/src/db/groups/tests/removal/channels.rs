@@ -298,8 +298,28 @@ async fn the_commit_limit_prunes_the_proof_and_receipt_in_the_accepting_write() 
         .bind(&room)
         .execute(&db.pool)
         .await?;
+    unknown_attempt(db, &kim, &start).await?;
+    Ok(())
+}
+
+async fn unknown_attempt(db: &Db, kim: &Member, draft: &Draft) -> anyhow::Result<()> {
+    let a = draft.attempt();
+    let digest = draft.submission();
+    let mut conn = db.pool.acquire().await?;
+    assert!(outcome(&mut conn, &kim.session, a, digest).await?.is_none());
+    drop(conn);
+    let Some(Event::Status { status }) = db.group_status(kim.user, &kim.session, a, digest).await?
+    else {
+        panic!("no answer for an unknown attempt")
+    };
+    assert_eq!(status.outcome, Outcome::Unknown);
+    assert!(status.answers(a, digest));
+    assert!(status.current.matches(a));
+    assert!(status.winner.is_none());
+    let mut other = a.clone();
+    other.group.room = RoomKey::random().id();
     assert!(
-        db.group_status(kim.user, &kim.session, start.attempt(), start.submission())
+        db.group_status(kim.user, &kim.session, &other, digest)
             .await?
             .is_none()
     );
@@ -352,11 +372,7 @@ async fn a_full_commit_budget_still_returns_the_saved_result() -> anyhow::Result
             .await?
             == prior
     );
-    assert!(
-        db.group_status(kim.user, &kim.session, later.attempt(), later.submission())
-            .await?
-            .is_none()
-    );
+    unknown_attempt(db, &kim, &later).await?;
     assert_eq!(db.room_epoch(&room.id()).await?.unwrap(), at.epoch);
     Ok(())
 }

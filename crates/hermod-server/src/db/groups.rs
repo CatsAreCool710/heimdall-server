@@ -436,7 +436,27 @@ impl Db {
         {
             return Ok(None);
         }
-        outcome(&mut tx, session, a, digest).await
+        if let Some(saved) = outcome(&mut tx, session, a, digest).await? {
+            return Ok(Some(saved));
+        }
+        // A lost submission has no receipt. Echo only the caller's
+        // starting position, never a current head from another group.
+        // Unknown authorizes no local merge. An exact retry still goes
+        // through all of group_submit, including its revision checks.
+        Ok(Some(Event::Status {
+            status: Box::new(Status {
+                attempt: a.clone(),
+                submission: digest,
+                current: Position {
+                    group: a.group.clone(),
+                    epoch: a.base,
+                    revision: a.revision,
+                    control_revision: a.control_revision,
+                },
+                outcome: Outcome::Unknown,
+                winner: None,
+            }),
+        }))
     }
 
     pub(crate) async fn group_submit(
