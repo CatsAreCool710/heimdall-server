@@ -1441,6 +1441,9 @@ conversations your server hosts.
   83 kbit/s at high. In 20 ms packets it is about 42 kbit/s and about
   66 kbit/s. No server keeps frames back: each is passed on as it arrives.
   The audio stays end-to-end encrypted, and no server can hear it.
+  A release can arrive on the WebSocket ahead of the last audio.
+  The host waits for the reported frames to finish processing,
+  up to 250 ms. Missing packets cannot hold the floor indefinitely.
 - **The voice link.** Audio between two servers never goes over the
   WebSocket. It goes over a QUIC connection beside it, to the UDP port
   in the other server's `[quic] bind`, so a lost packet costs the

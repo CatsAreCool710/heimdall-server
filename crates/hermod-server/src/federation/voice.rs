@@ -328,15 +328,18 @@ pub(crate) async fn accept(
         }
         // A talking device's audio: dropped unless its connection holds
         // the floor, and held to the frame rate a device of this
-        // server's own has. Counted first, for the end of its turn.
-        if let Some((conn, frame)) = split_link_audio_up(audio)
-            && let Some((room_conn, user_id)) = federation.host.heard_frame(&origin, conn)
-            && state.throttle.frame(user_id)
-        {
-            state
-                .rooms
-                .lock()
-                .audio(room_conn, frame, std::time::Instant::now());
+        // server's own has. Finish handling it before counting it.
+        if let Some((conn, frame)) = split_link_audio_up(audio) {
+            federation
+                .host
+                .hear_frame(&origin, conn, |room_conn, user_id| {
+                    if state.throttle.frame(user_id) {
+                        state
+                            .rooms
+                            .lock()
+                            .audio(room_conn, frame, std::time::Instant::now());
+                    }
+                });
         }
         true
     };

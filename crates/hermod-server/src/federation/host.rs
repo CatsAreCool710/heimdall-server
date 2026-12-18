@@ -112,33 +112,47 @@ impl Host {
             .clone()
     }
 
-    /// A frame of the device `origin` knows as `conn` came on its voice
-    /// link: counted, for a turn the link is ending ([`Talker::heard`]).
-    /// The room connection and account number of the device.
-    pub(super) fn heard_frame(&self, origin: &str, conn: u64) -> Option<(RoomConnId, i64)> {
-        let links = self.links.lock();
-        let link = links.get(origin)?;
-        let talker = {
-            let mut talkers = link.talkers.lock();
-            let talker = talkers.get_mut(&conn)?;
-            talker.heard = talker.heard.saturating_add(1);
-            (talker.room_conn, talker.user_id)
+    /// Pin this turn before releasing the link locks. Never hold
+    /// either lock while checking limits or entering the room.
+    pub(super) fn hear_frame(&self, origin: &str, conn: u64, relay: impl FnOnce(RoomConnId, i64)) {
+        let (talker, frames) = {
+            let links = self.links.lock();
+            let Some(link) = links.get(origin) else {
+                return;
+            };
+            let Some(talker) = link.talkers.lock().get(&conn).cloned() else {
+                return;
+            };
+            (talker, link.frames.clone())
         };
-        link.frames.notify_one();
-        Some(talker)
+        talker.process(&frames, relay);
     }
 }
 
 /// A device that a follower told of on its live link: whose audio its
 /// voice link may carry.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Talker {
     room_conn: RoomConnId,
     user_id: i64,
-    /// The frames of its turn read off the voice link, since its last
-    /// `talk_start`: a `talk_end` from the follower waits for as many
-    /// as the follower sent.
-    heard: u32,
+    /// Completion belongs to this turn even if the wait expires
+    /// and the same connection starts another one.
+    processed: Arc<AtomicU64>,
+}
+
+impl Talker {
+    fn process(&self, frames: &Notify, relay: impl FnOnce(RoomConnId, i64)) {
+        // Count a frame only after the room has processed it or a
+        // limit discarded it. The live link can end the turn as
+        // soon as it observes the count, even before notification.
+        relay(self.room_conn, self.user_id);
+        self.processed.fetch_add(1, Ordering::Release);
+        frames.notify_one();
+    }
+
+    fn complete(&self, sent: u32) -> bool {
+        self.processed.load(Ordering::Acquire) >= u64::from(sent)
+    }
 }
 
 type Talkers = Arc<Mutex<HashMap<u64, Talker>>>;
@@ -996,7 +1010,7 @@ async fn serve(
                         .iter()
                         .filter(|(conn, (sent, until))| {
                             *until <= now
-                                || talkers.get(conn).is_some_and(|t| t.heard >= *sent)
+                                || talkers.get(conn).is_some_and(|t| t.complete(*sent))
                         })
                         .map(|(conn, _)| *conn)
                         .collect()
@@ -1173,7 +1187,7 @@ async fn serve(
                     Talker {
                         room_conn,
                         user_id,
-                        heard: 0,
+                        processed: Arc::default(),
                     },
                 );
                 conns.insert(
@@ -1216,7 +1230,7 @@ async fn serve(
                 if matches!(request, RoomRequest::TalkStart { .. })
                     && let Some(talker) = talkers.lock().get_mut(&conn)
                 {
-                    talker.heard = 0;
+                    talker.processed = Arc::default();
                 }
                 rooms::handle_remote(
                     &state,
@@ -1236,8 +1250,9 @@ async fn serve(
                 if !conns.contains_key(&conn) {
                     continue;
                 }
-                let heard = talkers.lock().get(&conn).map_or(0, |t| t.heard);
-                if heard >= sent {
+                let complete =
+                    sent == 0 || talkers.lock().get(&conn).is_some_and(|t| t.complete(sent));
+                if complete {
                     end_talk(&state, &conns, conn).await;
                 } else {
                     ending.insert(conn, (sent, tokio::time::Instant::now() + TALK_END_WAIT));
@@ -1332,6 +1347,32 @@ pub(crate) async fn deliver(State(state): State<AppState>, signed: Signed) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_live_end_never_counts_a_frame_still_on_its_way_to_the_room() {
+        let frames = Notify::new();
+        let mut live = Talker {
+            room_conn: 7,
+            user_id: -1,
+            processed: Arc::default(),
+        };
+        let audio = live.clone();
+        for _ in 0..4 {
+            audio.process(&frames, |_, _| {});
+        }
+        audio.process(&frames, |conn, user| {
+            assert_eq!((conn, user), (7, -1));
+            // Simulate the live link reading the end between packet
+            // receipt and the room accepting the final frame.
+            assert!(live.complete(4));
+            assert!(!live.complete(5));
+        });
+        assert!(live.complete(5));
+        // A timeout can start another turn during processing.
+        audio.process(&frames, |_, _| live.processed = Arc::default());
+        assert!(!live.complete(1));
+        assert!(audio.complete(6));
+    }
 
     /// A server with nothing waiting for it has no task. One is started
     /// when something waits, and it ends when it has sent all of it,
