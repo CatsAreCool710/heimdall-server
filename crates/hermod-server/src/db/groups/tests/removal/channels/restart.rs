@@ -4,29 +4,54 @@ mod rotation;
 use hermod_proto::control::succession::replay::{Evidence as SavedPlace, Grant};
 
 // Pin the signed admission before closure independently of every reply.
-async fn saved_place(s: &Started, candidate: &Member) -> anyhow::Result<SavedPlace> {
-    let mut conn = s.server.db.pool.acquire().await?;
-    let member = candidate.session.binding().challenge.account.clone();
-    let (id,since):(i64,i64) = sqlx::query_as("SELECT p.channel,p.revision FROM account_places p JOIN channels c ON c.id=p.channel WHERE c.room_id=? AND p.address=?")
-        .bind(s.room.id()).bind(&member.address).fetch_one(&mut *conn).await?;
-    let place = crate::db::places::succession(&mut conn, id, &member)
+async fn saved_place(
+    s: &Started,
+    pin: &hermod_proto::moderation::RosterPin,
+) -> anyhow::Result<SavedPlace> {
+    let join = s.successor.as_ref().unwrap();
+    let leaf = join.actor();
+    let db = &s.server.db;
+    let live = live::Live::load(&mut *db.pool.acquire().await?, &s.room.id())
         .await?
-        .invitation(&s.channel, &member)?
         .unwrap();
-    Ok(SavedPlace {
-        channel: s.channel.clone(),
-        owner: s.kim.session.binding().challenge.account.clone(),
+    let proof = db
+        .read_join(s.kim.user, &s.kim.session, &live.at, leaf.leaf)
+        .await?;
+    let previous = s.start.head().open(&s.start.actor().device_key).unwrap();
+    assert_eq!(live.head.previous, Some(s.start.head().digest()));
+    assert_eq!(live.head.epoch, previous.epoch + 1);
+    let occupied = [s.start.actor().clone(), leaf.clone()];
+    let base = Base {
+        channel: &s.channel,
+        at: &live.at,
+        occupied: &occupied,
+        previous: Some((&live.signed, &live.head)),
+        installed: Some(&s.key),
+    };
+    let reviewed = s.staff.admins_at(Some(pin), HOST, true).unwrap();
+    let owner = s.start.actor().account.clone();
+    let (member, place) = s
+        .room
+        .invited_member(&base, leaf, &proof, |note| {
+            let signer = reviewed.roster.admin(&owner.identity)?;
+            (signer.level == Level::Owner && signer.address == note.ticket.as_ref()?.by)
+                .then_some(owner.identity)
+        })
+        .unwrap();
+    Ok(SavedPlace::new(
         member,
+        owner,
         place,
-        since: since.try_into()?,
-        standing: None,
-        grant: Grant::Unobserved,
-    })
+        live.head.attempt.control_revision,
+        None,
+        Grant::Unobserved,
+    ))
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_successor_links_a_new_identity_before_continuing_the_roster() -> anyhow::Result<()> {
-    let s = channel_room("bo", true, true).await?;
+    let mut s = channel_room("bo", true, true).await?;
+    let mut member = Box::pin(invite_successor(&mut s)).await?;
     let server = &s.server;
     let db = &server.db;
     let old_pin = s.staff.admins(None).unwrap().pin;
@@ -43,8 +68,7 @@ async fn a_successor_links_a_new_identity_before_continuing_the_roster() -> anyh
         false,
     )
     .await?;
-    let mut member = invite(&s, true).await?;
-    let saved = saved_place(&s, &member).await?;
+    let saved = saved_place(&s, &old_pin).await?;
     let phone = replace(server, &s.kim, &s.at.group).await?;
     let one = prepare(&s, &mut member).await?;
     assert!(matches!(
@@ -95,7 +119,8 @@ async fn a_successor_links_a_new_identity_before_continuing_the_roster() -> anyh
 
 #[tokio::test(flavor = "multi_thread")]
 async fn offline_member_pinned_before_the_succession() -> anyhow::Result<()> {
-    let s = channel_room("bo", true, true).await?;
+    let mut s = channel_room("bo", true, true).await?;
+    let mut member = Box::pin(invite_successor(&mut s)).await?;
     let server = &s.server;
     let db = &server.db;
     let old_pin = s.staff.admins(None).unwrap().pin;
@@ -112,8 +137,7 @@ async fn offline_member_pinned_before_the_succession() -> anyhow::Result<()> {
         false,
     )
     .await?;
-    let mut member = invite(&s, true).await?;
-    let saved = saved_place(&s, &member).await?;
+    let saved = saved_place(&s, &old_pin).await?;
     let phone = replace(server, &s.kim, &s.at.group).await?;
     let last = db.device_list(phone.user).await?.unwrap();
     let one = prepare(&s, &mut member).await?;
@@ -151,7 +175,8 @@ async fn offline_member_pinned_before_the_succession() -> anyhow::Result<()> {
     else {
         panic!("missing receipt for established member")
     };
-    let prior = s.start.head().open(&s.start.actor().device_key).unwrap();
+    let joined = s.successor.as_ref().unwrap();
+    let prior = joined.head().open(&joined.actor().device_key).unwrap();
     let keys = crate::federation::keys::published(db, crate::history::now()).await?;
     let attempt = receipt.open(&keys[0].key).unwrap().attempt;
     let expected = hermod_proto::restart::replay::Anchor {
@@ -215,10 +240,11 @@ async fn offline_member_pinned_before_the_succession() -> anyhow::Result<()> {
         .unwrap();
     assert!(
         revoked
-            .verify(&ana.device, binding, &other, &keys, |_| Some(SavedPlace {
-                grant: Grant::Ended,
-                ..saved.clone()
-            }))
+            .verify(&ana.device, binding, &other, &keys, |_| {
+                let mut conflict = saved.clone();
+                conflict.grant = Grant::Ended;
+                Some(conflict)
+            })
             .is_none()
     );
     let chain = pending
@@ -276,6 +302,7 @@ fn refusal(event: &Option<Event>) -> Option<&Reason> {
 struct Delisted<'a>(
     &'a hermod_proto::keys::SignedDeviceList,
     &'a hermod_proto::control::Origin<'a>,
+    Option<&'a hermod_proto::keys::SignedDeviceList>,
 );
 impl hermod_mls::coverage::Review for Delisted<'_> {
     fn admission_proofs(&mut self, p: &hermod_proto::restart::RestartPage) -> bool {
@@ -283,6 +310,7 @@ impl hermod_mls::coverage::Review for Delisted<'_> {
     }
     fn supported(&mut self, p: &Admission, e: &hermod_proto::proposed::Evidence) -> bool {
         e.source.covers_delisting(p, self.0)
+            || self.2.is_some_and(|l| e.source.covers_delisting(p, l))
             || e.source.covers_retirement(p, self.1, crate::history::now())
             || e.source.covers_closure(p, self.1, crate::history::now())
     }
@@ -405,13 +433,18 @@ async fn with_directory(
     let pages = vec![read(server, starter, &state.evidence[0]).await?];
     let keys = crate::federation::keys::published(&server.db, crate::history::now()).await?;
     let origin = keys[0].origin(HOST);
+    let mut occupied = vec![start.actor().clone()];
+    if let Some(join) = &started.successor {
+        occupied.push(join.actor().clone());
+    }
+    let start = started.successor.as_ref().unwrap_or(start);
     let anchor = start.head().open(&start.actor().device_key).unwrap();
     let logged = rotation::inspect(server, key).await?;
     let base = Base {
         channel,
         at: &state.position,
         installed: Some(logged.status_of(key).unwrap()),
-        occupied: std::slice::from_ref(start.actor()),
+        occupied: &occupied,
         previous: Some((start.head(), &anchor)),
     };
     let frozen = Frozen {
@@ -435,13 +468,16 @@ async fn with_directory(
         issuer: origin.key.key.as_slice().try_into()?,
         current: &list,
     };
-    let verified = recovery.verify(&starter.device, &mut Delisted(changed, &origin))?;
+    let verified = recovery.verify(
+        &starter.device,
+        &mut Delisted(changed, &origin, Some(&list)),
+    )?;
     let (room, draft) = starter.device.start_over(
         &recovery,
         &right,
         logged.active().unwrap(),
         state.authority.private,
-        &mut Delisted(changed, &origin),
+        &mut Delisted(changed, &origin, Some(&list)),
     )?;
     let slot = starter.device.retained(draft.actor())?;
     let time = crate::history::now();
@@ -469,7 +505,40 @@ async fn with_directory(
     })
 }
 
-async fn invite(s: &Started, successor: bool) -> anyhow::Result<Member> {
+async fn invite_successor(s: &mut Started) -> anyhow::Result<Member> {
+    add_place(s, false).await?;
+    let (join, at) = Box::pin(owners::join(&s.server, &s.room, &mut s.bo, &s.key)).await?;
+    let prior = s.start.head().open(&s.start.actor().device_key).unwrap();
+    let before = Base {
+        at: &s.at,
+        channel: &s.channel,
+        previous: Some((s.start.head(), &prior)),
+        installed: Some(&s.key),
+        occupied: std::slice::from_ref(s.start.actor()),
+    };
+    assert_eq!(
+        s.kim.device.receive_change(
+            &s.room,
+            &before,
+            &delivery(&join, &[]),
+            |_, _| unreachable!()
+        )?,
+        Applied::Merged
+    );
+    s.successor = Some(join);
+    s.at = at;
+    add_place(s, true).await?;
+    // The old phone remains an occupied target until the group changes.
+    // Its replacement can start over, but cannot bypass the old tree.
+    replace(&s.server, &s.bo, &s.at.group).await
+}
+
+async fn invite(s: &Started) -> anyhow::Result<Member> {
+    add_place(s, false).await?;
+    another_phone(&s.server.db, &s.bo, &s.at.group).await
+}
+
+async fn add_place(s: &Started, successor: bool) -> anyhow::Result<()> {
     crate::db::ownership::tests::restart_member(
         s.server.db.clone(),
         s.room.id(),
@@ -481,8 +550,7 @@ async fn invite(s: &Started, successor: bool) -> anyhow::Result<Member> {
         ),
         successor,
     )
-    .await?;
-    another_phone(&s.server.db, &s.bo, &s.at.group).await
+    .await
 }
 
 async fn reviews(db: &Db) -> anyhow::Result<i64> {
@@ -494,8 +562,8 @@ async fn reviews(db: &Db) -> anyhow::Result<i64> {
 #[tokio::test(flavor = "multi_thread")]
 async fn identity_loss_during_a_wait_cancels_the_restart_and_honors_succession()
 -> anyhow::Result<()> {
-    let s = channel_room("bo", true, true).await?;
-    let mut member = invite(&s, true).await?;
+    let mut s = channel_room("bo", true, true).await?;
+    let mut member = Box::pin(invite_successor(&mut s)).await?;
     let phone = replace(&s.server, &s.kim, &s.at.group).await?;
     let pending = prepare(&s, &mut member).await?;
     assert!(matches!(
@@ -537,8 +605,12 @@ async fn close_during_review_transfers_only_to_an_accepted_successor_and_cancels
         (true, true, false, false),
         (true, true, true, true),
     ] {
-        let s = channel_room("bo", true, true).await?;
-        let mut member = invite(&s, successor).await?;
+        let mut s = channel_room("bo", true, true).await?;
+        let mut member = if successor {
+            Box::pin(invite_successor(&mut s)).await?
+        } else {
+            invite(&s).await?
+        };
         let phone = replace(&s.server, &s.kim, &s.at.group).await?;
         let one = prepare(&s, &mut member).await?;
         let db = &s.server.db;
@@ -623,7 +695,7 @@ async fn owner_returns_two_starters_compete_and_the_receipt_survives_an_interrup
         let server = &s.server;
         let db = &server.db;
         let mut member = if private {
-            Some(invite(&s, false).await?)
+            Some(invite(&s).await?)
         } else {
             None
         };
@@ -781,7 +853,7 @@ async fn a_returning_owner_reviews_the_old_group_before_obtaining_the_new_room()
     let s = channel_room("bo", true, true).await?;
     let server = &s.server;
     let db = &server.db;
-    let mut member = invite(&s, false).await?;
+    let mut member = invite(&s).await?;
     let mut owner = replace(server, &s.kim, &s.at.group).await?;
     let draft = prepare(&s, &mut member).await?;
     assert!(matches!(
@@ -1018,7 +1090,7 @@ async fn a_returning_owner_reviews_the_old_group_before_obtaining_the_new_room()
         base: &old,
         frozen: &frozen,
     }
-    .verify(&owner.device, &mut Delisted(&list, &origin))?;
+    .verify(&owner.device, &mut Delisted(&list, &origin, None))?;
     let trusted = Transition {
         verified: &checked,
         reviewer: Reviewer::Owner(assignment),

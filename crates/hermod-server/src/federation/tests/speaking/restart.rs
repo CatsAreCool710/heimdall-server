@@ -42,7 +42,7 @@ fn session(
 }
 
 struct Removed<'a> {
-    list: &'a hermod_proto::SignedDeviceList,
+    lists: [&'a hermod_proto::SignedDeviceList; 3],
     closure: Option<&'a hermod_proto::control::Origin<'a>>,
     saw_closure: bool,
 }
@@ -57,7 +57,9 @@ impl Coverage for Removed<'_> {
             self.saw_closure = true;
             return true;
         }
-        e.source.covers_delisting(a, self.list)
+        self.lists
+            .iter()
+            .any(|list| e.source.covers_delisting(a, list))
     }
 }
 
@@ -210,7 +212,7 @@ async fn create(
     Ok((staff, draft))
 }
 
-async fn replace(state: &AppState, group: &Group, ana: &mut Phone) -> anyhow::Result<()> {
+async fn replace(db: &Db, log: &KeyLog, group: &Group, ana: &mut Phone) -> anyhow::Result<()> {
     let mut new = Device::open(None).await?;
     let who = &ana.login.account;
     let secret = ana.device.secret().unwrap().clone();
@@ -224,8 +226,13 @@ async fn replace(state: &AppState, group: &Group, ana: &mut Phone) -> anyhow::Re
             key: new.device_key(),
         }],
     );
-    let user = state.db.find_user("ana").await?.unwrap().id;
-    assert!(state.db.set_device_list(user, 2, &ana.list, 0, &[]).await?);
+    let user = db
+        .find_user(who.address.split('@').next().unwrap())
+        .await?
+        .unwrap()
+        .id;
+    let (name, _) = hermod_proto::split_address(&who.address);
+    assert!(log.set_device_list(user, name, 2, &ana.list).await?);
     ana.slot = new.enroll(who, group)?;
     ana.login.device = new.id().into();
     ana.device = new;
@@ -273,11 +280,116 @@ async fn ownership(
     Ok(())
 }
 
+async fn join(
+    state: &AppState,
+    room: &RoomKey,
+    phone: &mut Phone,
+    user: i64,
+    old: &[Draft],
+) -> anyhow::Result<(Draft, Position)> {
+    let db = &state.db;
+    let (bound, proof) = session(phone, room, if user < 0 { NET } else { ORG }, &phone.slot)?;
+    let key = state.key_log.current_proposer().await?;
+    let keys = keys::published(db, now()).await?;
+    let origin = keys[0].origin(ORG);
+    let Some(Event::State { state: signed }) = state.group_state(user, &bound).await? else {
+        panic!("missing state")
+    };
+    let at = signed.open(&origin.key.key).unwrap().position;
+    let Some(Event::Snapshot { head, tree, .. }) = db
+        .group_snapshot(
+            user,
+            &bound,
+            &Request::Snapshot {
+                position: at.clone(),
+            },
+        )
+        .await?
+    else {
+        panic!("missing tree")
+    };
+    let mut bytes = Vec::new();
+    for index in 0..tree.count {
+        let Some(Event::Part { part }) = db
+            .group_snapshot(
+                user,
+                &bound,
+                &Request::Fetch {
+                    manifest: *tree.clone(),
+                    index,
+                },
+            )
+            .await?
+        else {
+            panic!("missing tree part")
+        };
+        assert_eq!(part.manifest, *tree);
+        bytes.extend(part.bytes);
+    }
+    assert!(tree.matches(&bytes));
+    let last = old.last().unwrap();
+    assert_eq!(&head, last.head());
+    let previous = head.open(&last.actor().device_key).unwrap();
+    let places: Vec<_> = old.iter().map(|d| d.actor().clone()).collect();
+    let base = Base {
+        channel: &previous.channel,
+        at: &at,
+        previous: Some((&head, &previous)),
+        installed: Some(&key),
+        occupied: &places,
+    };
+    let (accept, ticket) = db.join_of(&room.id(), user).await?.unwrap();
+    let note = hermod_proto::JoinNote {
+        ticket,
+        accept: Some(accept),
+    };
+    let draft = phone.device.join_group(
+        room,
+        &base,
+        &phone.slot,
+        Join {
+            snapshot: Snapshot {
+                tree: &bytes,
+                info: last.object(Object::SealedInfo).unwrap(),
+            },
+            note: &note.to_bytes(),
+            origin: &origin,
+            state: &signed,
+        },
+    )?;
+    for part in draft.parts() {
+        assert!(matches!(
+            db.stage_part(user, &bound, part).await?,
+            Some(Event::Received { .. })
+        ));
+    }
+    let mutation = draft.authorize(&phone.device, &proof).unwrap();
+    let Some(Event::Status { status }) = db
+        .group_submit(user, &bound, &mutation, &room.auth_key(), &key)
+        .await?
+    else {
+        panic!("missing admission")
+    };
+    assert_eq!(status.outcome, Outcome::Accepted);
+    assert!(phone.device.settle(&status)?);
+    assert!(db.acknowledge_place(user, &bound).await?.is_some());
+    Ok((draft, status.current))
+}
+
+struct Reviewer<'a> {
+    kim: &'a mut Phone,
+    user: i64,
+    prior: &'a ChannelState,
+    pin: &'a hermod_proto::moderation::RosterPin,
+    history: &'a mut Vec<Draft>,
+}
+
 async fn succeed(
     state: &AppState,
     room: &RoomKey,
     group: &Group,
     ana: &mut Phone,
+    reviewer: Reviewer<'_>,
 ) -> anyhow::Result<(Phone, ChannelState, SavedPlace)> {
     use hermod_proto::{
         control::{
@@ -289,7 +401,7 @@ async fn succeed(
     };
     let db = &state.db;
     let owner_id = db.find_user("ana").await?.unwrap().id;
-    let bo = Phone::registered(db, &state.key_log, group, 3, "bo", ORG).await?;
+    let mut bo = Phone::registered(db, &state.key_log, group, 3, "bo", ORG).await?;
     let local = db.find_user("bo").await?.unwrap().id;
     let candidate = &bo.login.account;
     let ticket = JoinTicket::random();
@@ -309,16 +421,76 @@ async fn succeed(
         incoming.sign_join_accept(&room.id(), &candidate.address, &ticket, 0, false, clock());
     db.join_with_ticket(&room.id(), local, &acceptance, &signed, None, false)
         .await?;
-    let Some(Basis::Invitation { proof }) = Basis::invitation(
-        &room.id(),
-        candidate,
-        &ana.login.account.identity,
-        &signed,
-        &acceptance,
-    ) else {
-        panic!("invalid admission")
+    let (draft, at) = Box::pin(join(state, room, &mut bo, local, reviewer.history)).await?;
+    let key = state.key_log.current_proposer().await?;
+    let last = reviewer.history.last().unwrap();
+    let previous = last.head().open(&last.actor().device_key).unwrap();
+    let old: Vec<_> = reviewer.history.iter().map(|d| d.actor().clone()).collect();
+    let a = draft.attempt();
+    let before = Position {
+        group: group.clone(),
+        epoch: a.base,
+        revision: a.revision,
+        control_revision: a.control_revision,
     };
-    let mut admission = None;
+    let base = Base {
+        channel: &previous.channel,
+        at: &before,
+        previous: Some((last.head(), &previous)),
+        installed: Some(&key),
+        occupied: &old,
+    };
+    let delivery = hermod_e2ee::replay::Delivery {
+        attempt: a,
+        actor: draft.actor(),
+        head: draft.head(),
+        wire: draft.object(Object::Commit).unwrap(),
+        sealed_join: draft.object(Object::SealedJoin),
+        proposals: &[],
+        replacement: None,
+    };
+    assert_eq!(
+        reviewer
+            .kim
+            .device
+            .receive_change(room, &base, &delivery, |_, _| unreachable!())?,
+        hermod_e2ee::Applied::Merged
+    );
+    let (reader, _) = session(reviewer.kim, room, NET, &reviewer.kim.slot)?;
+    let ordinary = db
+        .read_join(reviewer.user, &reader, &at, draft.actor().leaf)
+        .await?;
+    let mut places = old;
+    places.push(draft.actor().clone());
+    let joined = draft.head().open(&draft.actor().device_key).unwrap();
+    let current = Base {
+        at: &at,
+        channel: &previous.channel,
+        previous: Some((draft.head(), &joined)),
+        installed: Some(&key),
+        occupied: &places,
+    };
+    let admins = reviewer
+        .prior
+        .admins_at(Some(reviewer.pin), ORG, true)
+        .unwrap();
+    let (member, proof) = room
+        .invited_member(&current, draft.actor(), &ordinary, |n| {
+            let signer = admins.roster.admin(&ana.login.account.identity)?;
+            (signer.level == Level::Owner && n.ticket.as_ref()?.by == signer.address)
+                .then_some(ana.login.account.identity)
+        })
+        .unwrap();
+    let admission = SavedPlace::new(
+        member,
+        ana.login.account.clone(),
+        proof,
+        a.control_revision,
+        None,
+        Grant::Unobserved,
+    );
+    let candidate = &bo.login.account;
+    let incoming = bo.device.secret().unwrap();
     let mut offered = None;
     Box::pin(ownership(
         state,
@@ -329,15 +501,6 @@ async fn succeed(
         None,
         |v| {
             assert_eq!(v.place, Some(proof));
-            admission = Some(SavedPlace {
-                channel: v.head.channel.clone(),
-                owner: ana.login.account.clone(),
-                member: candidate.clone(),
-                place: proof,
-                since: v.head.revision,
-                standing: None,
-                grant: Grant::Unobserved,
-            });
             let offer = issuer
                 .sign_conditional_change(
                     &OwnerChange {
@@ -349,6 +512,7 @@ async fn succeed(
                             candidate: candidate.clone(),
                         },
                     },
+                    member,
                     v.place.unwrap(),
                     None,
                 )
@@ -376,13 +540,14 @@ async fn succeed(
                         answer: Reply::Accept,
                     },
                 },
+                member,
                 v.place.unwrap(),
                 Some((v.pending.as_ref().unwrap(), v.conditional.as_ref().unwrap())),
             )
             .unwrap()
     }))
     .await?;
-    replace(state, group, ana).await?;
+    replace(db, &state.key_log, group, ana).await?;
     db.operator_closure(owner_id, &state.config).await?;
     let prior = db.channel_by_room(&room.id()).await?.unwrap().1.unwrap();
     let admins = prior.admins(None).unwrap();
@@ -415,7 +580,9 @@ async fn succeed(
     }))
     .await?;
     let current = db.channel_by_room(&room.id()).await?.unwrap().1.unwrap();
-    Ok((bo, current, admission.unwrap()))
+    reviewer.history.push(draft);
+    replace(db, &state.key_log, group, &mut bo).await?;
+    Ok((bo, current, admission))
 }
 
 async fn restart(
@@ -425,7 +592,7 @@ async fn restart(
     user: i64,
     room: &RoomKey,
     staff: &ChannelState,
-    old: &Draft,
+    history: &[Draft],
 ) -> anyhow::Result<Anchor> {
     let db = &state.db;
     let (bound, _) = session(kim, room, NET, &kim.slot)?;
@@ -446,13 +613,15 @@ async fn restart(
         panic!("missing member view")
     };
     let snapshot = frozen.open(&origin.key.key).unwrap();
+    let old = history.last().unwrap();
+    let occupied: Vec<_> = history.iter().map(|d| d.actor().clone()).collect();
     let prior = old.head().open(&old.actor().device_key).unwrap();
     let proposed = state.key_log.current_proposer().await?;
     let base = Base {
         at: &position,
         channel: &prior.channel,
         installed: Some(&proposed),
-        occupied: std::slice::from_ref(old.actor()),
+        occupied: &occupied,
         previous: Some((old.head(), &prior)),
     };
     let tree = read(state, user, &bound, &snapshot.tree).await?;
@@ -481,9 +650,9 @@ async fn restart(
         current: &kim.list,
     };
     assert!(matches!(right.place.basis, Basis::Invitation { .. }));
-    let succession = owner.login.account != old.actor().account;
+    let succession = owner.login.account != history[0].actor().account;
     let mut causes = Removed {
-        list: removed,
+        lists: [removed, &owner.list, &kim.list],
         closure: succession.then_some(&origin),
         saw_closure: false,
     };
@@ -627,14 +796,34 @@ async fn offline(succession: bool) -> anyhow::Result<()> {
     db.join_with_ticket(&room.id(), remote, &accepted, &grant, None, false)
         .await?;
     let saved = staff.admins(None).unwrap().pin;
+    let mut history = vec![draft];
     let bo;
     let (owner, staff, prior_place) = if succession {
+        let (own, _) = Box::pin(join(&state, &room, &mut kim, remote, &history)).await?;
+        history.push(own);
+        let reviewer = Reviewer {
+            kim: &mut kim,
+            user: remote,
+            prior: &staff,
+            history: &mut history,
+            pin: &saved,
+        };
         let (successor, continued, admitted) =
-            Box::pin(succeed(&state, &room, &group, &mut ana)).await?;
+            Box::pin(succeed(&state, &room, &group, &mut ana, reviewer)).await?;
+        replace(&local, &log, &group, &mut kim).await?;
+        assert!(
+            db.record_remote_list(
+                NET,
+                &kim.login.account,
+                &kim.list,
+                Some((remote, &room.id()))
+            )
+            .await?
+        );
         bo = successor;
         (&bo, continued, Some(admitted))
     } else {
-        replace(&state, &group, &mut ana).await?;
+        replace(&db, &state.key_log, &group, &mut ana).await?;
         (&ana, staff, None)
     };
     let anchor = Box::pin(restart(
@@ -644,7 +833,7 @@ async fn offline(succession: bool) -> anyhow::Result<()> {
         remote,
         &room,
         &staff,
-        &draft,
+        &history,
     ))
     .await?;
     let keys = keys::published(&db, now()).await?;
@@ -714,10 +903,9 @@ async fn offline(succession: bool) -> anyhow::Result<()> {
             conflicting
                 .verify(&kim.device, &binding, &before, &keys, |_| {
                     conflict_checked = true;
-                    Some(SavedPlace {
-                        grant: Grant::Ended,
-                        ..known.clone()
-                    })
+                    let mut conflict = known.clone();
+                    conflict.grant = Grant::Ended;
+                    Some(conflict)
                 })
                 .is_none()
         );

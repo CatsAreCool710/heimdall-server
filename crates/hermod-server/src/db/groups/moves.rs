@@ -108,6 +108,7 @@ pub(in crate::db) async fn freeze(
         }
     }
     generations::retire_public(conn, room).await?;
+    crate::db::ownership::lapse_unoccupied(conn, room).await?;
     for sql in [
         "DELETE FROM history_handoffs WHERE room=?",
         "DELETE FROM history_bundles WHERE room=?",

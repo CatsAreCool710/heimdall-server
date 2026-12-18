@@ -41,6 +41,81 @@ pub(super) use restart::grant;
 mod snapshot;
 pub(super) mod terminal;
 
+/// The signed self-join selected from the accepted MLS tree. Keep only
+/// its signed head and scope with a locally executed closure. No sealed
+/// join bytes or admission records go in the private succession reply.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct Joined {
+    at: Position,
+    leaf: Admission,
+    head: Signed<Head>,
+}
+
+impl Joined {
+    pub(super) async fn load(
+        conn: &mut SqliteConnection,
+        room: &str,
+        channel: &Channel,
+        account: &hermod_proto::binding::Account,
+    ) -> anyhow::Result<Option<Self>> {
+        let Some(group) = live::Live::load(conn, room).await? else {
+            return Ok(None);
+        };
+        ensure!(
+            &group.head.channel == channel,
+            "Inconsistent channel creation"
+        );
+        Self::select(conn, &group, account).await
+    }
+
+    async fn select(
+        conn: &mut SqliteConnection,
+        group: &live::Live,
+        account: &hermod_proto::binding::Account,
+    ) -> anyhow::Result<Option<Self>> {
+        let channel = &group.head.channel;
+        for leaf in group.places.iter().filter(|a| &a.account == account) {
+            let Some(proof) = admissions::stored(conn, leaf).await? else {
+                continue;
+            };
+            ensure!(
+                proof.scope(channel, leaf).is_some()
+                    && hermod_proto::control::CurrentMember::from_join(
+                        channel,
+                        &group.at,
+                        &group.places,
+                        leaf,
+                        &proof.head,
+                    )
+                    .is_some(),
+                "Inconsistent channel admission"
+            );
+            return Ok(Some(Self {
+                at: group.at.clone(),
+                leaf: leaf.clone(),
+                head: proof.head,
+            }));
+        }
+        Ok(None)
+    }
+
+    /// The saved subset belongs to the tree at execution. A subsequent
+    /// device loss cannot undo an ownership change that already took effect.
+    pub(super) fn member<'a>(
+        &'a self,
+        channel: &'a Channel,
+    ) -> anyhow::Result<hermod_proto::control::CurrentMember<'a>> {
+        hermod_proto::control::CurrentMember::from_join(
+            channel,
+            &self.at,
+            std::slice::from_ref(&self.leaf),
+            &self.leaf,
+            &self.head,
+        )
+        .context("Missing signed channel admission")
+    }
+}
+
 pub(super) async fn signing_key(
     conn: &mut SqliteConnection,
     id: &str,
@@ -643,7 +718,7 @@ impl Db {
             }
             initial
         };
-        let next = Position {
+        let mut next = Position {
             epoch: a.base.checked_add(1).context("Epoch exhausted")?,
             revision: a.revision.checked_add(1).context("Revision exhausted")?,
             ..at
@@ -696,6 +771,16 @@ impl Db {
         }
         .persist(&mut tx, now)
         .await?;
+        if a.operation == Operation::Remove
+            && super::ownership::lapse_unoccupied(&mut tx, room).await?
+        {
+            next.control_revision = channels::revision(&mut tx, room).await?;
+            sqlx::query("UPDATE public_heads SET position=? WHERE room=?")
+                .bind(serde_json::to_vec(&next)?)
+                .bind(room)
+                .execute(&mut *tx)
+                .await?;
+        }
         if a.operation == Operation::Renew {
             // Only a newly accepted, verified path update fulfills a
             // refresh. A replay answered above cannot clear later work.

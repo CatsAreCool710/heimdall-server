@@ -318,6 +318,7 @@ pub(super) async fn confirm_public(
 /// suspended successor inherits the channel with the suspension intact.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Proven {
+    pub(super) joined: Box<super::groups::Joined>,
     private: bool,
     admission: Vec<u8>,
     evidence: Vec<u8>,
@@ -355,7 +356,13 @@ impl Proven {
         private: bool,
         who: &Account,
     ) -> anyhow::Result<bool> {
-        if self.private != private {
+        if self.private != private
+            || self
+                .joined
+                .member(channel)
+                .ok()
+                .is_none_or(|m| m.account() != who)
+        {
             return Ok(false);
         }
         if private {
@@ -375,10 +382,11 @@ impl Proven {
 pub(super) async fn succession(
     conn: &mut SqliteConnection,
     id: i64,
+    channel: &Channel,
     who: &Account,
 ) -> anyhow::Result<Proven> {
     let r = sqlx::query(
-        "SELECT p.place,p.evidence,c.name IS NULL AS private FROM account_places p JOIN channels c ON c.id=p.channel
+        "SELECT p.place,p.evidence,c.name IS NULL AS private,c.room_id FROM account_places p JOIN channels c ON c.id=p.channel
         JOIN account_lifetimes a ON a.incarnation=p.lifetime
         WHERE p.channel=? AND p.lifetime=? AND p.identity=? AND p.address=?
         AND NOT a.fenced AND p.guest_until IS NULL",
@@ -387,9 +395,13 @@ pub(super) async fn succession(
     .bind(who.incarnation.0.as_slice())
     .bind(who.identity.as_slice())
     .bind(&who.address)
-    .fetch_one(conn)
+    .fetch_one(&mut *conn)
     .await?;
+    let joined = super::groups::Joined::load(conn, r.try_get("room_id")?, channel, who)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Missing occupied channel device"))?;
     Ok(Proven {
+        joined: Box::new(joined),
         private: r.try_get("private")?,
         admission: r.try_get("place")?,
         evidence: r.try_get("evidence")?,

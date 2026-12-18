@@ -644,6 +644,7 @@ async fn renew(
     let old = &live.at.group.room;
     retirements::remember(conn, old, false).await?;
     generations::end(conn, old).await?;
+    crate::db::ownership::lapse_unoccupied(conn, old).await?;
     sqlx::query("DELETE FROM join_tickets WHERE room=?")
         .bind(old)
         .execute(&mut *conn)

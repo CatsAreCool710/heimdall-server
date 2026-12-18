@@ -1,6 +1,6 @@
 use super::*;
 mod channels;
-pub(in crate::db) use channels::{Moving, public_candidate};
+pub(in crate::db) use channels::{Moving, Occupants, occupy, public_candidate};
 mod closure;
 mod contacts;
 mod inactivity;

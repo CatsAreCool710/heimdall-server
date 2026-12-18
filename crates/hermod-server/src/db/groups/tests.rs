@@ -64,7 +64,7 @@ async fn a_remote_directory_is_bound_to_the_home_and_one_lifetime() -> anyhow::R
     Ok(())
 }
 
-pub(in crate::db) use removal::{Moving, public_candidate};
+pub(in crate::db) use removal::{Moving, Occupants, occupy, public_candidate};
 
 pub(in crate::db) async fn public_channel_head(
     conn: &mut SqliteConnection,

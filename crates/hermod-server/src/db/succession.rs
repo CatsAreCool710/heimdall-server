@@ -6,8 +6,8 @@ use anyhow::{Context, ensure};
 use hermod_proto::{
     binding::{Account, Channel, Id},
     control::{
-        AccountStanding, Assignment, Authority, Change, Consent, CurrentMember, Holding,
-        OwnershipDecision, Standing,
+        AccountStanding, Assignment, Authority, Change, Consent, Holding, OwnershipDecision,
+        Standing,
         closure::{Before, ClosureProof, Designation, Resolution},
         settlement::MemberReason,
         succession::Joint,
@@ -91,7 +91,7 @@ impl Step {
                             self.proof.consent.as_ref().context(UNVERIFIED)?,
                             &assignment,
                             accepted,
-                            candidate,
+                            place.joined.member(&expected.channel)?,
                             invitation
                         ),
                         UNVERIFIED
@@ -106,10 +106,7 @@ impl Step {
                     UNVERIFIED
                 );
                 Some(Designation {
-                    member: CurrentMember {
-                        account: candidate,
-                        channel: &expected.channel,
-                    },
+                    member: place.joined.member(&expected.channel)?,
                     offered,
                     accepted,
                 })
@@ -314,7 +311,13 @@ pub(super) async fn continuation(
             return Ok(None);
         };
         if step.suspension.is_some()
-            || !joint.matches(&consent, &assignment, &accepted, &candidate, digest)
+            || !joint.matches(
+                &consent,
+                &assignment,
+                &accepted,
+                place.joined.member(&ask.channel)?,
+                digest,
+            )
             || order.authority.revision != u64::try_from(r.try_get::<i64, _>("revision")?)?
         {
             return Ok(None);
@@ -352,15 +355,14 @@ pub(super) async fn continuation(
             };
         // The private closure transaction checked continuous eligibility
         // against the exact offer. Project no private fields into the reply.
-        checked.push(Evidence {
-            channel: ask.channel.clone(),
-            owner: assignment.owner,
-            member: candidate,
-            since: offered.revision,
-            place: digest,
-            standing: previous.as_ref().map(Signed::digest),
-            grant: Grant::Accepted(consent.digest()),
-        });
+        checked.push(Evidence::new(
+            place.joined.member(&ask.channel)?,
+            assignment.owner,
+            digest,
+            offered.revision,
+            previous.as_ref().map(Signed::digest),
+            Grant::Accepted(consent.digest()),
+        ));
         executed.push(Executed {
             continued,
             joint,
@@ -887,7 +889,7 @@ pub(super) async fn designation(
                 == Some(&candidate),
         UNVERIFIED
     );
-    let place = places::succession(conn, id, &candidate).await?;
+    let place = places::succession(conn, id, &head.channel, &candidate).await?;
     if head.private {
         let since:i64=sqlx::query_scalar("SELECT revision FROM account_places WHERE channel=? AND address=? AND lifetime=? AND identity=?")
             .bind(id).bind(&candidate.address).bind(candidate.incarnation.0.as_slice())

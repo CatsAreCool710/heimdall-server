@@ -1206,6 +1206,15 @@ fresh start. An active account suspension at closure ends the private
 channel even with an accepted successor. Lifting the suspension before
 closure restores the usual succession rules.
 
+An Owner can offer a handover or name a successor only after the
+local member has joined the encrypted group on a device. The server
+checks the occupied tree and signed join at the offer, acceptance
+and transfer. A device can go offline and keep its place. When
+the member's last device leaves the tree, pending offers and the
+accepted designation lapse. The Owner receives a notice. The
+member keeps any separate account right to rejoin. A later join
+requires a fresh offer and acceptance to transfer ownership.
+
 For a private channel the Owner and candidate also sign a
 conditional transfer tied to the exact current place. The server
 checks both signatures against the private designation and its

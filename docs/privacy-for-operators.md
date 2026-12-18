@@ -79,6 +79,10 @@ intends, not as a guarantee.
   size of the sealed response. No private offer or ticket is
   forwarded. Pending signatures expire with the designation.
   The channel retains the authority links needed for verification.
+  The host checks the existing public tree and keeps the signed
+  admission head and its scope with the local closure evidence.
+  A member checks the ordinary sealed join from verified history.
+  No new copy of the invitation goes to reviewers or staff.
   If the successor continued the roster while replacing an identity,
   the sealed link also carries the signed replacement and retirement
   records. The host keeps the reference to the historical signing key

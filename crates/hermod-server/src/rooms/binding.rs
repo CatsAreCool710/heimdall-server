@@ -467,10 +467,12 @@ async fn dispatch(
             let Some(session) = session else {
                 return Ok(None);
             };
-            state
-                .db
-                .owner_view(user, &session, candidate.as_deref(), offer)
-                .await
+            Box::pin(
+                state
+                    .db
+                    .owner_view(user, &session, candidate.as_deref(), offer),
+            )
+            .await
         }
         Request::RestartState { .. }
         | Request::Succession { .. }
@@ -520,7 +522,7 @@ async fn dispatch(
                     | Request::RestartResult { .. }
             ) || matches!(&ask, Request::Fetch{manifest,..} if manifest.scope.operation==hermod_proto::binding::Operation::StartOver && (manifest.scope.base>0 || manifest.object==hermod_proto::objects::Object::RestartEvidence))
             {
-                return state.restart_state(user, &session, &ask).await;
+                return Box::pin(state.restart_state(user, &session, &ask)).await;
             }
             state.db.group_snapshot(user, &session, &ask).await
         }
@@ -651,7 +653,9 @@ async fn dispatch(
                 .lock(&session.binding().challenge.room)
                 .await;
             if mutation.attempt.operation == hermod_proto::binding::Operation::Control {
-                let event = state.db.owner_submit(user, &session, &mutation).await?;
+                // Ownership changes recheck the MLS tree and the closure
+                // chain. Keep their nested reads off the common dispatch stack.
+                let event = Box::pin(state.db.owner_submit(user, &session, &mutation)).await?;
                 if matches!(event, Some(Event::Received { request }) if request==mutation.digest())
                 {
                     state.rooms.lock().stop_paused();

@@ -10,7 +10,7 @@ use super::{
 use hermod_proto::{
     binding::{Account, Channel, Id, Session},
     control::{
-        Accepted, Assignment, Authority, Change, Consent, CurrentMember, OwnerChange, Reply,
+        Accepted, Assignment, Authority, Change, Consent, OwnerChange, Reply,
         settlement::{ChannelNotice, MemberNotice, MemberReason},
         succession::{ConditionalTransfer, Joint, Signature},
         transfer::Current,
@@ -122,6 +122,18 @@ impl Live {
         super::places::eligible(conn, self.id, who).await
     }
 
+    async fn joined(
+        &self,
+        conn: &mut SqliteConnection,
+        room: &str,
+        who: &Account,
+    ) -> anyhow::Result<Option<super::groups::Joined>> {
+        if !self.admits(conn, room, who).await? {
+            return Ok(None);
+        }
+        super::groups::Joined::load(conn, room, &self.head.channel, who).await
+    }
+
     async fn place(
         &self,
         conn: &mut SqliteConnection,
@@ -130,7 +142,7 @@ impl Live {
         if !self.head.private {
             return Ok(None);
         }
-        super::places::succession(conn, self.id, who)
+        super::places::succession(conn, self.id, &self.head.channel, who)
             .await?
             .invitation(&self.head.channel, who)
     }
@@ -328,7 +340,10 @@ async fn apply(
             | Change::PromoteOwner { candidate, .. },
             wire::Change::Owner { .. } | wire::Change::Conditional { .. },
         ) => {
-            if live.suspended || !live.admits(conn, room, candidate).await? {
+            let Some(joined) = live.joined(conn, room, candidate).await? else {
+                return Ok(false);
+            };
+            if live.suspended {
                 return Ok(false);
             }
             let transfer = match action {
@@ -339,7 +354,13 @@ async fn apply(
                     let Some(place) = live.place(conn, candidate).await? else {
                         return Ok(false);
                     };
-                    if !transfer.matches_offer(signed, &live.assignment, &live.head, place) {
+                    if !transfer.matches_offer(
+                        signed,
+                        &live.assignment,
+                        &live.head,
+                        joined.member(&live.head.channel)?,
+                        place,
+                    ) {
                         return Ok(false);
                     }
                     Some(serde_json::to_vec(transfer)?)
@@ -430,17 +451,17 @@ async fn apply(
                 offer: grant,
                 reply: signed.clone(),
             };
+            let Some(joined) = live.joined(conn, room, actor).await? else {
+                return Ok(false);
+            };
+            let member = joined.member(&live.head.channel)?;
             if live.suspended
-                || !live.admits(conn, room, actor).await?
                 || consent.check(
                     &live.assignment,
                     actor,
                     &offered.authority,
                     &live.head,
-                    Some(CurrentMember {
-                        channel: &live.head.channel,
-                        account: actor,
-                    }),
+                    Some(member),
                 ) != Some(Accepted::Successor)
             {
                 return Ok(false);
@@ -460,7 +481,7 @@ async fn apply(
                         transfer: serde_json::from_slice(&raw)?,
                         acceptance: counter.clone(),
                     };
-                    if !joint.matches(&consent, &live.assignment, &live.head, actor, place) {
+                    if !joint.matches(&consent, &live.assignment, &live.head, member, place) {
                         return Ok(false);
                     }
                     Some(serde_json::to_vec(counter)?)
@@ -496,8 +517,11 @@ async fn apply(
             },
             wire::Change::TransferComplete { transfer },
         ) => {
+            let Some(joined) = live.joined(conn, room, actor).await? else {
+                return Ok(false);
+            };
+            let member = joined.member(&live.head.channel)?;
             if live.suspended
-                || !live.admits(conn, room, actor).await?
                 || live.pending(conn, *offer, actor).await?.as_ref()
                     != Some(&transfer.consent.offer)
             {
@@ -520,15 +544,7 @@ async fn apply(
                 effective: &admins.roster.admins,
                 assignment: &live.assignment,
             };
-            if !transfer.valid(
-                &current,
-                &offered.authority,
-                actor,
-                Some(CurrentMember {
-                    channel: &live.head.channel,
-                    account: actor,
-                }),
-            ) {
+            if !transfer.valid(&current, &offered.authority, actor, Some(member)) {
                 return Ok(false);
             }
             // A promotion retains the outgoing holding, so its pending
@@ -578,11 +594,32 @@ pub(super) async fn lapse(
     room: Option<&str>,
 ) -> anyhow::Result<bool> {
     let revoked = super::places::revoke(conn, user, room).await?;
+    let lapsed = end_offers(conn, Some(user), room).await?;
+    Ok(revoked || lapsed)
+}
+
+/// A device leaving is not an account departure. Retain the signed
+/// account place, but never resurrect a grant on a subsequent self-join.
+pub(super) async fn lapse_unoccupied(
+    conn: &mut SqliteConnection,
+    room: &str,
+) -> anyhow::Result<bool> {
+    end_offers(conn, None, Some(room)).await
+}
+
+async fn end_offers(
+    conn: &mut SqliteConnection,
+    user: Option<i64>,
+    room: Option<&str>,
+) -> anyhow::Result<bool> {
     let grants = sqlx::query(
         "SELECT d.offer,d.grant_record,d.channel,o.identity,o.incarnation,o.address,h.creation,h.host,h.origin
         FROM channel_designations d JOIN account_lifetimes a ON a.incarnation=d.candidate
         JOIN channel_owners o ON o.holding=d.holding JOIN authority_heads h ON h.channel=d.channel
-        JOIN channels c ON c.id=d.channel WHERE a.account=?1 AND (?2 IS NULL OR c.room_id=?2)",
+        JOIN channels c ON c.id=d.channel WHERE (?2 IS NULL OR c.room_id=?2)
+        AND (a.account=?1 OR (?1 IS NULL AND NOT EXISTS(
+          SELECT 1 FROM group_admissions g WHERE g.room=c.room_id
+          AND g.lifetime=d.candidate AND g.join_proof IS NOT NULL)))",
     )
     .bind(user)
     .bind(room)
@@ -626,7 +663,7 @@ pub(super) async fn lapse(
             .bind(r.try_get::<&str,_>("address")?).bind(&notice.channel.host).bind(serde_json::to_vec(&notice)?)
             .execute(&mut *conn).await?;
     }
-    Ok(revoked || !grants.is_empty())
+    Ok(!grants.is_empty())
 }
 
 impl Db {
@@ -913,9 +950,6 @@ async fn view(
             let Some(account) = principal(conn, addr, host).await? else {
                 return Ok(None);
             };
-            if !live.admits(conn, room, &account).await? {
-                return Ok(None);
-            }
             Some(account)
         }
         None => None,
@@ -924,7 +958,8 @@ async fn view(
     let mut successor = None;
     let mut conditional: Option<Signed<ConditionalTransfer>> = None;
     let place = match candidate.as_ref().or_else(|| offer.map(|_| actor)) {
-        Some(who) if live.admits(conn, room, who).await? => live.place(conn, who).await?,
+        Some(who) if live.joined(conn, room, who).await?.is_some() => live.place(conn, who).await?,
+        Some(_) => return Ok(None),
         _ => None,
     };
     for r in sqlx::query("SELECT grant_record,acceptance,conditional_transfer FROM channel_designations WHERE holding=? AND (?2 IS NULL OR offer=?2)")
@@ -1050,7 +1085,7 @@ pub(super) mod tests {
     ) -> anyhow::Result<()> {
         let pair = Pair::pair(db, id, owner, member).await?;
         if designate {
-            pair.designate().await?;
+            pair.accept_designation().await?;
         } else {
             pair.join().await?;
         }
@@ -1219,6 +1254,8 @@ pub(super) mod tests {
             let accepted =
                 apply(&mut tx, &self.room, HOST, actor, action, live.head.revision).await?;
             if accepted {
+                crate::db::groups::channels::access_changed(&mut tx, &self.room, &self.db.permits)
+                    .await?;
                 tx.commit().await?
             }
             Ok(accepted)
@@ -1265,8 +1302,8 @@ pub(super) mod tests {
         let mut conn = db.pool.acquire().await?;
         assert!(places::eligible(&mut conn, id, who).await?);
         assert!(!places::eligible(&mut conn, id, &later).await?);
-        let proof = places::succession(&mut conn, id, who).await?;
         let mut channel = super::super::groups::tests::public_channel_head(&mut conn, room).await?;
+        let proof = places::succession(&mut conn, id, &channel, who).await?;
         assert!(proof.valid(&channel, false, who)?);
         assert!(!proof.valid(&channel, true, who)?);
         assert!(!proof.valid(&channel, false, &later)?);
@@ -1551,7 +1588,7 @@ pub(super) mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn private_transfer_requires_membership_locality_and_explicit_consent()
     -> anyhow::Result<()> {
         let pair = Pair::setup().await?;
@@ -1579,6 +1616,9 @@ pub(super) mod tests {
         pair.db.note_member(room(), pair.sam).await?;
         assert!(!pair.run(&ask, true).await?);
         pair.join().await?;
+        // An accepted invitation without a device still cannot receive a handoff.
+        assert!(!pair.run(&ask, true).await?);
+        pair.occupy().await?;
         let foreign = Account {
             address: "sam@hermod.test".into(),
             ..pair.candidate.clone()
@@ -1746,6 +1786,28 @@ pub(super) mod tests {
     }
 
     impl Pair {
+        async fn occupy(&self) -> anyhow::Result<Box<crate::db::groups::tests::Occupants>> {
+            Box::pin(crate::db::groups::tests::occupy(
+                &self.db,
+                &hermod_e2ee::RoomKey::from_bytes([11; 32]),
+                &self.owner,
+                &self.incoming,
+                &self.candidate,
+            ))
+            .await
+        }
+
+        async fn occupied(&self, channel: &Channel) -> anyhow::Result<crate::db::groups::Joined> {
+            Ok(crate::db::groups::Joined::load(
+                &mut *self.db.pool.acquire().await?,
+                &self.room,
+                channel,
+                &self.candidate,
+            )
+            .await?
+            .unwrap())
+        }
+
         async fn conditional_offer(&self) -> anyhow::Result<Action> {
             let live = self.live().await?;
             let grant = self
@@ -1771,6 +1833,9 @@ pub(super) mod tests {
                 .owner
                 .sign_conditional_change(
                     &grant.open(&owner.identity).unwrap(),
+                    self.occupied(&view.head.channel)
+                        .await?
+                        .member(&view.head.channel)?,
                     view.place.unwrap(),
                     None,
                 )
@@ -1779,6 +1844,11 @@ pub(super) mod tests {
 
         async fn designate(&self) -> anyhow::Result<(Digest, Action)> {
             self.join().await?;
+            self.occupy().await?;
+            self.accept_designation().await
+        }
+
+        async fn accept_designation(&self) -> anyhow::Result<(Digest, Action)> {
             let submit = self.conditional_offer().await?;
             let Action::Conditional { request: grant, .. } = &submit else {
                 panic!()
@@ -1829,6 +1899,9 @@ pub(super) mod tests {
                 .incoming
                 .sign_conditional_change(
                     &accept.open(&self.candidate.identity).unwrap(),
+                    self.occupied(&view.head.channel)
+                        .await?
+                        .member(&view.head.channel)?,
                     view.place.unwrap(),
                     Some((grant, view.conditional.as_ref().unwrap())),
                 )
@@ -1838,7 +1911,7 @@ pub(super) mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn settlement_rechecks_every_holding_and_keeps_a_completed_transfer_on_cancel()
     -> anyhow::Result<()> {
         use crate::db::deletion::Fresh;
@@ -1848,6 +1921,7 @@ pub(super) mod tests {
         };
         let pair = Pair::setup().await?;
         pair.join().await?;
+        pair.occupy().await?;
         let db = &pair.db;
         let state = crate::AppState::open(std::sync::Arc::new(config()), db.clone(), false).await?;
         let fresh = Fresh::password(0);
@@ -2022,7 +2096,7 @@ pub(super) mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn staff_confirmation_cannot_follow_a_reused_name_or_login() -> anyhow::Result<()> {
         use crate::admin::{Answer, apply};
         use hermod_proto::{AdminRequest, ServerMessage, ServerRole};
@@ -2135,7 +2209,7 @@ pub(super) mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_suspended_successor_inherits_the_freeze_and_continues_the_unchanged_roster()
     -> anyhow::Result<()> {
         use hermod_proto::control::transfer::ContinueRoster;
@@ -2234,7 +2308,7 @@ pub(super) mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_damaged_grant_blocks_erasure_and_a_missing_link_blocks_authority()
     -> anyhow::Result<()> {
         let pair = Pair::setup().await?;
@@ -2291,7 +2365,7 @@ pub(super) mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn identity_loss_reviews_succession_and_preserves_the_login_and_suspension()
     -> anyhow::Result<()> {
         use crate::db::{RestrictionBy, identity::tests::prepare};
@@ -2354,7 +2428,7 @@ pub(super) mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn only_an_active_suspension_of_the_closing_private_owner_overrides_a_grant()
     -> anyhow::Result<()> {
         use crate::db::{Maker, RestrictionBy};
@@ -2507,7 +2581,7 @@ pub(super) mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_pending_offer_preserves_the_grant_but_cancellation_and_withdrawal_end_it()
     -> anyhow::Result<()> {
         for by_owner in [true, false] {
@@ -2585,7 +2659,7 @@ pub(super) mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn closing_the_successor_without_another_grant_ends_the_channel_once()
     -> anyhow::Result<()> {
         let pair = Pair::setup().await?;
@@ -2605,7 +2679,7 @@ pub(super) mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn leaving_the_channel_or_server_or_a_ban_lapses_an_accepted_successor_and_tells_the_owner()
     -> anyhow::Result<()> {
         enum Departure {
@@ -2772,7 +2846,7 @@ pub(super) mod tests {
             pair.db
                 .owner_view(pair.kim, &session, who, None)
                 .await?
-                .is_some()
+                .is_none()
         );
         // A real group lets us verify the control revision delivered to
         // the next reader, as well as the idempotent control receipt.
@@ -2815,12 +2889,19 @@ pub(super) mod tests {
             panic!("missing start receipt")
         };
         assert!(device.settle(&status)?);
+        let occupied = pair.occupy().await?.position;
+        assert!(
+            pair.db
+                .owner_view(pair.kim, &session, who, None)
+                .await?
+                .is_some()
+        );
         let body = serde_json::to_vec(&pair.conditional_offer().await?)?;
         let mut a = Attempt {
             group,
-            revision: status.current.revision,
+            revision: occupied.revision,
             control_revision: live.head.revision,
-            base: status.current.epoch,
+            base: occupied.epoch,
             attempt: Id::fresh(),
             operation: Operation::Control,
         };
@@ -2845,8 +2926,8 @@ pub(super) mod tests {
                 .fetch_one(&pair.db.pool)
         };
         let latest: hermod_proto::proposed::Position = serde_json::from_slice(&position().await?)?;
-        assert_eq!(latest.epoch, status.current.epoch);
-        assert_eq!(latest.revision, status.current.revision + 1);
+        assert_eq!(latest.epoch, occupied.epoch);
+        assert_eq!(latest.revision, occupied.revision + 1);
         assert_eq!(latest.control_revision, pair.live().await?.head.revision);
         assert!(server.group_state(pair.kim, &session).await?.is_some());
         assert!(
@@ -2883,6 +2964,159 @@ pub(super) mod tests {
                 .stage_part(pair.kim, &session, part)
                 .await?
                 .is_none()
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_last_device_ends_both_choices_even_if_the_account_rejoins() -> anyhow::Result<()> {
+        let pair = Pair::setup().await?;
+        pair.join().await?;
+        let live = pair.live().await?;
+        let candidate = Some(pair.candidate.address.as_str());
+        // A verified invitation alone supplies no eligible nominee.
+        assert!(
+            live.admits(&mut *pair.db.pool.acquire().await?, room(), &pair.candidate)
+                .await?
+        );
+        assert!(
+            view(
+                &mut *pair.db.pool.acquire().await?,
+                room(),
+                HOST,
+                &live.assignment.owner,
+                candidate,
+                None
+            )
+            .await?
+            .is_none()
+        );
+        let devices = pair.occupy().await?;
+        let (successor, accepted) = Box::pin(pair.accept_designation()).await?;
+        let roster = live
+            .state
+            .admins(None)
+            .unwrap()
+            .next()
+            .unwrap()
+            .roster(vec![admin(&pair.candidate)]);
+        let next = Carried {
+            roster: pair.owner.sign_roster(&roster),
+            rules: None,
+        };
+        let offer = pair
+            .sign(
+                Change::HandoverOffer {
+                    candidate: pair.candidate.clone(),
+                    next_roster: next.roster.clone(),
+                },
+                true,
+            )
+            .await?;
+        assert!(
+            pair.run(
+                &Action::Owner {
+                    request: offer.clone()
+                },
+                true
+            )
+            .await?
+        );
+        let handoff = offer.digest();
+        let reply = pair
+            .sign(
+                Change::HandoverReply {
+                    offer: handoff,
+                    answer: Reply::Accept,
+                    carried_rules: None,
+                },
+                false,
+            )
+            .await?;
+        let transfer = Action::TransferComplete {
+            transfer: Box::new(TransferComplete {
+                consent: Consent { offer, reply },
+                next,
+            }),
+        };
+        let before = pair.live().await?.head;
+        Box::pin(devices.depart(&hermod_e2ee::RoomKey::from_bytes([11; 32]))).await?;
+        assert_eq!(pair.live().await?.head.revision, before.revision + 2);
+        assert!(!pair.run(&transfer, false).await?);
+        assert!(pair.db.offers(pair.sam).await?.is_empty());
+        assert!(pair.db.next_notice(pair.sam, None).await?.is_none());
+        let notices = sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT body FROM member_notices WHERE lifetime=? ORDER BY revision",
+        )
+        .bind(live.assignment.owner.incarnation.0.as_slice())
+        .fetch_all(&pair.db.pool)
+        .await?;
+        let changes = notices
+            .iter()
+            .map(|n| serde_json::from_slice::<MemberNotice>(n).unwrap().change)
+            .collect::<Vec<_>>();
+        assert_eq!(changes.len(), 2);
+        assert!(changes.contains(&ChannelNotice::SuccessorLapsed { offer: successor }));
+        assert!(changes.contains(&ChannelNotice::HandoverLapsed { offer: handoff }));
+        assert!(
+            live.admits(&mut *pair.db.pool.acquire().await?, room(), &pair.candidate)
+                .await?
+        );
+        // Same account, same invitation, new device and admission.
+        pair.occupy().await?;
+        assert!(!pair.run(&accepted, false).await?);
+        assert!(!pair.run(&transfer, false).await?);
+        let current = pair.live().await?;
+        let v = view(
+            &mut *pair.db.pool.acquire().await?,
+            room(),
+            HOST,
+            &current.assignment.owner,
+            candidate,
+            None,
+        )
+        .await?
+        .unwrap();
+        assert!(v.successor.is_none() && v.pending.is_none());
+        let (fresh, _) = Box::pin(pair.accept_designation()).await?;
+        assert_ne!(fresh, successor);
+        pair.db.operator_closure(pair.kim, &config()).await?;
+        let state = pair.db.channel_by_room(room()).await?.unwrap().1.unwrap();
+        assert_eq!(
+            state.admins(None).unwrap().roster.admins,
+            [admin(&pair.candidate)]
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lapsed_last_device_cannot_inherit_at_closure() -> anyhow::Result<()> {
+        let pair = Pair::setup().await?;
+        pair.join().await?;
+        let devices = pair.occupy().await?;
+        Box::pin(pair.accept_designation()).await?;
+        Box::pin(devices.depart(&hermod_e2ee::RoomKey::from_bytes([11; 32]))).await?;
+        pair.db.operator_closure(pair.kim, &config()).await?;
+        assert!(pair.db.channel_by_room(room()).await?.is_none());
+        assert!(pair.db.find_user("sam").await?.is_some());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_second_occupied_phone_preserves_the_designation() -> anyhow::Result<()> {
+        let pair = Pair::setup().await?;
+        pair.join().await?;
+        let mut group = pair.occupy().await?;
+        Box::pin(pair.accept_designation()).await?;
+        let key = hermod_e2ee::RoomKey::from_bytes([11; 32]);
+        Box::pin(group.add_sibling(&key)).await?;
+        Box::pin(group.depart(&key)).await?;
+        assert!(pair.db.next_notice(pair.kim, None).await?.is_none());
+        pair.db.operator_closure(pair.kim, &config()).await?;
+        let state = pair.db.channel_by_room(room()).await?.unwrap().1.unwrap();
+        assert_eq!(
+            state.admins(None).unwrap().roster.admins,
+            [admin(&pair.candidate)]
         );
         Ok(())
     }

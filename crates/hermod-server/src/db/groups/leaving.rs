@@ -149,6 +149,7 @@ async fn read(
                 && account.address != viewer.account.address
                 && account.identity != viewer.account.identity
                 && places::eligible(conn, id, account).await?
+                && Joined::select(conn, &live, account).await?.is_some()
                 && !staff
                     .roster
                     .admin(&account.identity)

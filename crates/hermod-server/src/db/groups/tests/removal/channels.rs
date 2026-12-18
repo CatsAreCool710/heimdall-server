@@ -4,6 +4,7 @@ mod history_tests;
 mod identity;
 mod leaving;
 mod moves;
+mod owners;
 mod restart;
 use hermod_proto::{
     Reach,
@@ -12,6 +13,7 @@ use hermod_proto::{
     proposed::{Announcement, Cause, Superseding, matches_authorities},
     wire::Request,
 };
+pub(in crate::db) use owners::{Occupants, occupy};
 
 async fn fetch(
     db: &Db,
@@ -47,6 +49,7 @@ struct Started {
     owner: Admin,
     staff: ChannelState,
     start: Draft,
+    successor: Option<Draft>,
     at: Position,
     key: Proposer,
 }
@@ -447,6 +450,7 @@ async fn channel_in(
         owner,
         staff,
         start,
+        successor: None,
         at,
         key,
     })
@@ -800,6 +804,7 @@ async fn a_lifted_ban_cannot_cancel_a_kick_and_replay_keeps_the_original_staff()
         start,
         at,
         key,
+        ..
     } = start_public().await?;
     let db = server.db.clone();
     let first_roster = staff.rosters[0].clone();
