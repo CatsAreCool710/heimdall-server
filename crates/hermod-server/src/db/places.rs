@@ -189,14 +189,25 @@ pub(super) async fn recover(
         let origin = m
             .try_get::<Option<&[u8]>, _>("guest_origin")?
             .and_then(|bytes| serde_json::from_slice::<super::groups::expiry::Origin>(bytes).ok());
-        let Some(issuer) = admins
+        let staff = admins
             .roster
             .admins
             .iter()
             .find(|a| same_address(&a.address, &ticket.by))
-            .map(|a| a.key.as_slice())
-            .or_else(|| origin.as_ref()?.inviter(room, &ticket))
-        else {
+            .map(|a| a.key.as_slice());
+        // An ordinary member invitation has no guest expiry record.
+        // Check its maker against the occupied group and effective
+        // rules in this write. Never infer an issuer from the directory
+        // or manufacture a missing guest proof on a later refresh.
+        let origin = if staff.is_none() && !accept.is_guest() {
+            // Recovery also runs inside the federation binding handler.
+            // Keep the nested public group load off its worker stack,
+            // including for staff links that never take this branch.
+            Box::pin(super::groups::expiry::origin(conn, room, &ticket)).await?
+        } else {
+            origin
+        };
+        let Some(issuer) = staff.or_else(|| origin.as_ref()?.inviter(room, &ticket)) else {
             continue;
         };
         let (address, key) = if let Some(remote) = m.try_get::<Option<&str>, _>("remote")? {

@@ -153,7 +153,10 @@ intends, not as a guarantee.
   the account's address, the ticket's hash, whether it joined as a
   guest and for how long, whether it joined to listen only, the time,
   and the signature. Both are kept with the membership, and handed to
-  the channel's members so that their apps check them.
+  the channel's members so that their apps check them. For an
+  invitation made by a regular member the host checks the signing
+  key against an occupied device and the channel's invitation rules.
+  An ordinary invitation needs no guest expiry record.
 - **Guest passes**: for a join ticket that is a guest pass, how long it
   makes its holder a member, and the addresses of the accounts that
   joined with it, until the ticket is forgotten. For each guest of an

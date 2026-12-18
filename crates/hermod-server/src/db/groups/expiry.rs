@@ -62,7 +62,7 @@ pub(in crate::db) async fn origin(
     conn: &mut SqliteConnection,
     room: &str,
     ticket: &TicketRecord,
-) -> anyhow::Result<Option<Vec<u8>>> {
+) -> anyhow::Result<Option<Origin>> {
     let Some(row) = sqlx::query("SELECT h.host,h.creation,h.origin FROM authority_heads h
         JOIN channels c ON h.channel=c.id WHERE c.room_id=? AND c.name IS NULL AND h.status='verified'")
         .bind(room).fetch_optional(&mut *conn).await? else {return Ok(None)};
@@ -106,12 +106,12 @@ pub(in crate::db) async fn origin(
         }
         Some(issuer)
     };
-    Ok(Some(serde_json::to_vec(&Origin {
+    Ok(Some(Origin {
         room: room.into(),
         authority: rules.head,
         roster: rules.roster,
         member,
-    })?))
+    }))
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]

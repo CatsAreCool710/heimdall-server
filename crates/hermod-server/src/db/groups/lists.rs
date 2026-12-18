@@ -373,7 +373,10 @@ impl Db {
             {
                 return Ok(false);
             }
-            places::recover(&mut tx, room, Some(user)).await?;
+            // The federation dispatcher also holds its connection and
+            // room handlers. Allocate the entire recovery future here,
+            // before materializing a private admission or its issuer.
+            Box::pin(places::recover(&mut tx, room, Some(user))).await?;
         }
         tx.commit().await?;
         Ok(true)

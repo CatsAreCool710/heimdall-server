@@ -60,7 +60,11 @@ impl Db {
             "A public channel takes no private ticket"
         );
         let origin = if accept.is_guest() {
-            super::groups::expiry::origin(&mut tx, room, ticket).await?
+            Box::pin(super::groups::expiry::origin(&mut tx, room, ticket))
+                .await?
+                .as_ref()
+                .map(serde_json::to_vec)
+                .transpose()?
         } else {
             None
         };
@@ -85,7 +89,7 @@ impl Db {
         .execute(&mut *tx)
         .await?;
         super::places::revoke(&mut tx, user_id, Some(room)).await?;
-        super::places::recover(&mut tx, room, Some(user_id)).await?;
+        Box::pin(super::places::recover(&mut tx, room, Some(user_id))).await?;
         // Capture the actual opening, never a later directory refresh,
         // reconstructed admission, or timestamp supplied by a client.
         sqlx::query(

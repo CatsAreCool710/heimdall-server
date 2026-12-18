@@ -3,6 +3,56 @@ use crate::db::{Guest, groups::channels::Rules};
 use hermod_proto::{JoinNote, JoinTicket, TicketTerms, control::Authority, guest::History};
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_ordinary_invitation_needs_the_members_actual_signing_key() -> anyhow::Result<()> {
+    let Started {
+        server,
+        room,
+        kim,
+        mut bo,
+        key,
+        at,
+        ..
+    } = channel_room("bo", true, true).await?;
+    let db = &server.db;
+    let mut sam = Member::new(db, &at.group, "sam").await?;
+    let id = room.id();
+    let invite = |issuer: &AccountSecret, by: &str, recipient: &AccountSecret, to: &str| {
+        let ticket = JoinTicket::random();
+        let time = crate::history::now() as u64;
+        (
+            issuer.sign_ticket(
+                &id,
+                by,
+                (&ticket.hash(), &ticket.key()),
+                &TicketTerms::default(),
+                time,
+            ),
+            recipient.sign_join_accept(&id, to, &ticket, 0, false, time),
+        )
+    };
+    let (record, accept) = invite(&kim.secret, "kim@example.org", &bo.secret, "bo@example.org");
+    db.join_with_ticket(&id, bo.user, &accept, &record, None, false)
+        .await?;
+    Box::pin(super::owners::join(&server, &room, &mut bo, &key)).await?;
+    let (forged, accept) = invite(
+        &kim.secret,
+        "bo@example.org",
+        &sam.secret,
+        "sam@example.org",
+    );
+    db.join_with_ticket(&id, sam.user, &accept, &forged, None, false)
+        .await?;
+    assert!(server.group_state(sam.user, &sam.session).await?.is_none());
+    let (record, accept) = invite(&bo.secret, "bo@example.org", &sam.secret, "sam@example.org");
+    db.join_with_ticket(&id, sam.user, &accept, &record, None, false)
+        .await?;
+    let (joined, _) = Box::pin(super::owners::join(&server, &room, &mut sam, &key)).await?;
+    assert_eq!(joined.actor().account.address, "sam@example.org");
+    assert!(!db.is_guest(&id, sam.user).await?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn keeping_a_guest_releases_the_time_limit_on_the_signed_place() -> anyhow::Result<()> {
     let mut group = channel_room("bo", true, true).await?;
     let (guest, join) = visit(&mut group).await?;
