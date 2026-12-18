@@ -19,7 +19,7 @@ use hermod_proto::{
     restart::{Basis, RestartPage, approval::Review, replay::Anchor},
 };
 
-fn session(
+pub(super) fn session(
     phone: &Phone,
     room: &RoomKey,
     home: &str,

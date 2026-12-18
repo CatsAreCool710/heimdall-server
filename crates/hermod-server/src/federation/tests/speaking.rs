@@ -211,6 +211,59 @@ pub(super) struct Speaking {
     pub voice: super::super::voice::Dialed,
 }
 
+async fn published_tree(
+    link: &mut Link,
+    conn: u64,
+    proof: &Proof,
+    at: &Position,
+    start: &Draft,
+) -> anyhow::Result<Vec<u8>> {
+    let session = Some(proof.binding.challenge.session);
+    let Event::Snapshot {
+        position,
+        tree,
+        snapshot,
+        sealed_info,
+        head,
+        ..
+    } = exchange(
+        link,
+        conn,
+        session,
+        Request::Snapshot {
+            position: at.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("missing snapshot")
+    };
+    assert_eq!(&position, at);
+    assert_eq!(&head, start.head());
+    let tree = *tree;
+    let mut assembly =
+        hermod_proto::objects::Assembly::new(tree.clone(), snapshot, crate::history::now())?;
+    for index in 0..tree.count {
+        let Event::Part { part } = exchange(
+            link,
+            conn,
+            session,
+            Request::Fetch {
+                manifest: tree.clone(),
+                index,
+            },
+        )
+        .await
+        else {
+            panic!("missing tree part")
+        };
+        assembly.put(snapshot, part, crate::history::now())?;
+    }
+    let tree = assembly.finish(crate::history::now())?;
+    assert!(sealed_info.matches(start.object(Object::SealedInfo).unwrap()));
+    Ok(tree)
+}
+
 pub(super) async fn connected() -> anyhow::Result<Speaking> {
     let (here, there) = (place().await, place().await);
     let mut host = config(ORG, &here.base, &[(NET, &there.base)]);
@@ -229,10 +282,22 @@ pub(super) async fn connected() -> anyhow::Result<Speaking> {
     let org = serve(ORG, here, host).await;
     let host_log = KeyLog::open(&org.db, &Arc::new(org.config.clone())).await?;
     let proposer = host_log.current_proposer().await?;
-    let staff = public::staff("Den", ORG, reach);
+    // Both speakers are visitors on a follower. The local Owner
+    // creates the group and each remote device self-joins it.
+    use hermod_proto::moderation::{Admin, ChannelState, Level, NextRoster};
+    let mut owner = Phone::registered(&org.db, &host_log, &group, 3, "Kim", ORG).await?;
+    let actor = org.db.find_user("Kim").await?.unwrap().id;
+    assert!(org.db.set_admin("Kim", true).await?);
+    let secret = owner.device.secret().unwrap();
+    let roster = NextRoster::first(&room).roster(vec![Admin {
+        address: owner.login.account.address.clone(),
+        key: secret.identity_key(),
+        level: Level::Owner,
+    }]);
+    let staff = ChannelState::start(&room, secret.sign_roster(&roster)).unwrap();
     assert!(
         org.db
-            .create_channel("Den", ORG, &staff, public::operator(&org.db).await, reach)
+            .create_channel("Den", ORG, &staff, actor, reach)
             .await?
             .unwrap()
             .is_some()
@@ -265,17 +330,71 @@ pub(super) async fn connected() -> anyhow::Result<Speaking> {
     let base = Base {
         at: &initial,
         previous: None,
-        occupied: &[sam.slot.admission(0, Some(0))?],
+        occupied: &[owner.slot.admission(0, Some(0))?],
         channel: &channel,
         installed: Some(&proposer),
     };
-    let start = sam.device.start_group(&key, &base, &sam.slot)?;
-    let at = sam.submit(&mut link, &first, &start).await?;
+    let (bound, proof) = restart::session(&owner, &key, ORG, &owner.slot)?;
+    let start = owner.device.start_group(&key, &base, &owner.slot)?;
+    for part in start.parts() {
+        assert!(matches!(
+            org.db.stage_part(actor, &bound, part).await?,
+            Some(Event::Received { .. })
+        ));
+    }
+    let mutation = start.authorize(&owner.device, &proof).unwrap();
+    let Some(Event::Status { status }) =
+        Box::pin(
+            org.db
+                .group_submit(actor, &bound, &mutation, &key.auth_key(), &proposer),
+        )
+        .await?
+    else {
+        panic!("missing creation receipt")
+    };
+    assert_eq!(status.outcome, Outcome::Accepted);
+    assert!(owner.device.settle(&status)?);
+    let keys = keys::published(&org.db, crate::history::now()).await?;
+    let Event::State { state } = exchange(
+        &mut link,
+        1,
+        Some(first.binding.challenge.session),
+        Request::State { room: room.clone() },
+    )
+    .await
+    else {
+        panic!("missing first admission state")
+    };
+    let prior = start.head().open(&start.actor().device_key).unwrap();
+    let tree = published_tree(&mut link, 1, &first, &status.current, &start).await?;
+    let admitted = sam.device.join_group(
+        &key,
+        &Base {
+            at: &status.current,
+            previous: Some((start.head(), &prior)),
+            occupied: std::slice::from_ref(start.actor()),
+            ..base
+        },
+        &sam.slot,
+        Join {
+            snapshot: Snapshot {
+                tree: &tree,
+                info: start.object(Object::SealedInfo).unwrap(),
+            },
+            note: b"",
+            origin: &keys[0].origin(ORG),
+            state: &state,
+        },
+    )?;
+    let at = sam.submit(&mut link, &first, &admitted).await?;
+    assert_eq!(at.epoch, 2);
+    let places = [start.actor().clone(), admitted.actor().clone()];
+    let start = admitted;
     let prior = start.head().open(&start.actor().device_key).unwrap();
     let base = Base {
         at: &at,
         previous: Some((start.head(), &prior)),
-        occupied: std::slice::from_ref(start.actor()),
+        occupied: &places,
         ..base
     };
     let second = ana.open(&mut link, &key).await?;
@@ -289,50 +408,7 @@ pub(super) async fn connected() -> anyhow::Result<Speaking> {
     else {
         panic!("missing signed room state")
     };
-    let session = Some(second.binding.challenge.session);
-    let Event::Snapshot {
-        position,
-        tree,
-        snapshot,
-        sealed_info,
-        head,
-        ..
-    } = exchange(
-        &mut link,
-        2,
-        session,
-        Request::Snapshot {
-            position: at.clone(),
-        },
-    )
-    .await
-    else {
-        panic!("missing snapshot")
-    };
-    assert_eq!(position, at);
-    assert_eq!(&head, start.head());
-    let tree = *tree;
-    let mut assembly =
-        hermod_proto::objects::Assembly::new(tree.clone(), snapshot, crate::history::now())?;
-    for index in 0..tree.count {
-        let Event::Part { part } = exchange(
-            &mut link,
-            2,
-            session,
-            Request::Fetch {
-                manifest: tree.clone(),
-                index,
-            },
-        )
-        .await
-        else {
-            panic!("missing tree part")
-        };
-        assembly.put(snapshot, part, crate::history::now())?;
-    }
-    let tree = assembly.finish(crate::history::now())?;
-    assert!(sealed_info.matches(start.object(Object::SealedInfo).unwrap()));
-    let keys = keys::published(&org.db, crate::history::now()).await?;
+    let tree = published_tree(&mut link, 2, &second, &at, &start).await?;
     let join = ana.device.join_group(
         &key,
         &base,

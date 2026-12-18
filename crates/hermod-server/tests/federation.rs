@@ -1180,18 +1180,32 @@ async fn servers_that_do_not_federate_say_so() {
     }
 }
 
-async fn shared(server: &Server, name: &str) -> RoomKey {
+fn founder(owner: &Person, room: &str) -> hermod_proto::moderation::SignedRoster {
+    use hermod_proto::moderation::{Admin, Level, NextRoster};
+    let identity = owner.secret.as_ref().unwrap();
+    identity.sign_roster(&NextRoster::first(room).roster(vec![Admin {
+        address: owner.address.clone(),
+        key: identity.identity_key(),
+        level: Level::Owner,
+    }]))
+}
+
+async fn shared(server: &Server, name: &str, owner: &Person) -> RoomKey {
     let reach = hermod_proto::Reach::Federated;
     let domain = server.domain;
     let id = public::operator(&server.db).await;
+    let key = RoomKey::for_channel(name, domain, reach);
+    let room = key.id();
+    let state =
+        hermod_proto::moderation::ChannelState::start(&room, founder(owner, &room)).unwrap();
     server
         .db
-        .create_channel(name, domain, &public::staff(name, domain, reach), id, reach)
+        .create_channel(name, domain, &state, id, reach)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
-    RoomKey::for_channel(name, domain, reach)
+    key
 }
 
 /// A message sealed in an epoch the room's group has left is turned
@@ -1568,8 +1582,10 @@ async fn a_device_is_told_when_the_hub_goes_and_comes_back() {
 /// Three servers, a room on the first that Kim there started, and in it
 /// Sam on the second with two devices and Ana on the third. Gives the
 /// people and their numbers in the room: Kim, Sam, Sam's tablet, Ana.
-async fn three_in_a_room(all: &[Server], key: &RoomKey) -> ([Person; 4], [u32; 4]) {
+async fn three_in_a_room(all: &[Server]) -> (RoomKey, [Person; 4], [u32; 4]) {
     let (mut kim, _) = Person::member(&all[0], "Kim").await;
+    let den = shared(&all[0], "Den", &kim).await;
+    let key = &den;
     let [mut sam, mut tablet] = Person::phones(&all[1], "Sam").await;
     let (mut ana, _) = Person::member(&all[2], "Ana").await;
     let (kim_sub, _, _) = kim.open_bare(key, None).await;
@@ -1588,6 +1604,7 @@ async fn three_in_a_room(all: &[Server], key: &RoomKey) -> ([Person; 4], [u32; 4
         person.room.clear();
     }
     (
+        den,
         [kim, sam, tablet, ana],
         [kim_sub, sam_sub, tablet_sub, ana_sub],
     )
@@ -1602,8 +1619,7 @@ async fn a_server_holds_its_own_people_to_what_a_rooms_server_allows() {
     use hermod_proto::moderation::{PacketLength, VoiceQuality};
     use hermod_proto::{AdminRequest, SettingsChange};
     let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
-    let key = shared(&all[0], "Den").await;
-    let ([mut kim, mut sam, mut tablet, mut ana], _) = three_in_a_room(&all, &key).await;
+    let (key, [mut kim, mut sam, mut tablet, mut ana], _) = three_in_a_room(&all).await;
 
     // The Owner of the room's server allows very low quality and no
     // more. Every device in the room is told, on each server.
@@ -1714,7 +1730,7 @@ async fn a_remote_closure_ends_the_contact_and_targets_only_the_public_place() {
     let (mut sam, _) = Person::member(net, "Sam").await;
     let contact = RoomKey::random();
     groups::pair(&mut kim, &mut sam, &contact).await;
-    let channel = shared(org, "Garden").await;
+    let channel = shared(org, "Garden", &kim).await;
     kim.open_bare(&channel, None).await;
     let mut group = kim.start(&channel).await;
     sam.open_bare(&channel, Some(ORG)).await;
@@ -1841,10 +1857,9 @@ async fn a_device_list_signed_while_no_link_is_up_reaches_the_rooms_server_later
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn people_on_three_servers_talk_in_one_room() {
     let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
-    let key = shared(&all[0], "Den").await;
+    let (key, [mut kim, mut sam, mut tablet, mut ana], [kim_sub, sam_sub, _, ana_sub]) =
+        three_in_a_room(&all).await;
     let room = key.id();
-    let ([mut kim, mut sam, mut tablet, mut ana], [kim_sub, sam_sub, _, ana_sub]) =
-        three_in_a_room(&all, &key).await;
 
     // Sam, on the second server, talks. The hub gives him the floor;
     // everyone else hears that he started, each under a stream number
@@ -2011,8 +2026,7 @@ async fn people_on_three_servers_talk_in_one_room() {
 #[tokio::test(flavor = "multi_thread")]
 async fn frames_sent_just_before_letting_go_are_heard() {
     let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
-    let key = shared(&all[0], "Den").await;
-    let ([mut kim, mut sam, mut tablet, mut ana], _) = three_in_a_room(&all, &key).await;
+    let (key, [mut kim, mut sam, mut tablet, mut ana], _) = three_in_a_room(&all).await;
     let mut lost = Vec::new();
     for round in 0..30u32 {
         sam.talk(&key, b"note", b"token").await;
@@ -2121,9 +2135,9 @@ async fn talk_on_another_server_wakes_a_sleeping_device() {
 
     let all = servers(&[ORG, NET], |_, _| {}).await;
     let (org, net) = (&all[0], &all[1]);
-    let key = shared(org, "Den").await;
-    let room = key.id();
     let (mut kim, _) = Person::member(org, "Kim").await;
+    let key = shared(org, "Den", &kim).await;
+    let room = key.id();
     kim.open_bare(&key, None).await;
     kim.start(&key).await;
 
@@ -2266,8 +2280,9 @@ async fn a_hub_that_floods_wakes_wakes_each_device_once() {
 
     let all = servers(&[ORG, NET], |_, _| {}).await;
     let (org, net) = (&all[0], &all[1]);
-    let (one, two) = (shared(org, "Den").await, shared(org, "Garden").await);
     let (mut kim, _) = Person::member(org, "Kim").await;
+    let one = shared(org, "Den", &kim).await;
+    let two = shared(org, "Garden", &kim).await;
     for key in [&one, &two] {
         kim.open_bare(key, None).await;
         kim.start(key).await;
@@ -3171,8 +3186,7 @@ async fn voice_latency_across_servers() {
     const TURNS: usize = 40;
     const FRAMES: u32 = 250;
     let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
-    let key = shared(&all[0], "Den").await;
-    let ([mut kim, mut sam, mut tablet, mut ana], _) = three_in_a_room(&all, &key).await;
+    let (key, [mut kim, mut sam, mut tablet, mut ana], _) = three_in_a_room(&all).await;
     // Someone else on the hub, to hear Kim without any other server.
     let mut near = Person::login(&all[0], "Ana", "near-device").await;
     near.open(&key, None).await;
@@ -6819,13 +6833,10 @@ async fn one_other_server_holds_half_of_a_channels_places() {
     let mut bo = Person::login(&all[1], "Bo", "bo-device").await;
     let key = RoomKey::for_channel("Lobby", ORG, hermod_proto::Reach::Federated);
     let room = key.id();
-    public::operator(&all[0].db).await;
     kim.ask(RoomRequest::ChannelCreate {
         federated: true,
         name: "Lobby".into(),
-        roster: public::staff("Lobby", ORG, hermod_proto::Reach::Federated)
-            .rosters
-            .remove(0),
+        roster: founder(&kim, &room),
         rules: None,
     })
     .await;
@@ -6898,13 +6909,10 @@ async fn the_hosting_server_counts_members_of_every_server() {
     let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
     let key = RoomKey::for_channel("Lobby", ORG, hermod_proto::Reach::Federated);
     let room = key.id();
-    public::operator(&all[0].db).await;
     kim.ask(RoomRequest::ChannelCreate {
         federated: true,
         name: "Lobby".into(),
-        roster: public::staff("Lobby", ORG, hermod_proto::Reach::Federated)
-            .rosters
-            .remove(0),
+        roster: founder(&kim, &room),
         rules: None,
     })
     .await;

@@ -4,6 +4,10 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Require a verified account place or ownership to start encryption. Visitors to public channels still self-join once the group exists.
+
+- Return the exact result of a concurrent group start to the device that needs to discard its tentative group and join the accepted one.
+
 - Deliver signed ownership offers and lapses to connected first-party devices. Keep the same pending decision available at the next login.
 
 - Check that a reconnecting member sends a queued departure to the original host and accepts only its matching receipt.

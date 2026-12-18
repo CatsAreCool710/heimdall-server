@@ -269,7 +269,11 @@ async fn access(
         a.operation,
         Operation::Join | Operation::Create | Operation::Adopt | Operation::StartOver
     );
-    if row.try_get::<bool, _>("private")?
+    // Permission to self-join a public group does not authorize a
+    // visitor to create its first leaf. Creation requires an Owner
+    // or an already established place, including after re-creation.
+    if a.operation == Operation::Create
+        || row.try_get::<bool, _>("private")?
         || rules.is_some_and(|p| p.private)
         || (admission && row.try_get::<bool, _>("locked")?)
     {
@@ -515,7 +519,7 @@ impl Db {
                     && r.try_get::<i64, _>("revision")? == revision
                     && base == 0
             }
-            (Operation::Adopt, Some(r)) => {
+            (Operation::Adopt, Some(r)) if r.try_get::<&str, _>("phase")? == "awaiting" => {
                 let Some(start) = super::generations::awaiting(&mut tx, room).await? else {
                     return Ok(Some(Event::Refused {
                         request: digest,
@@ -527,8 +531,7 @@ impl Db {
                         && open.epoch == a.base
                         && open.group == a.group
                         && open.leaf == signed.actor.leaf
-                }) && r.try_get::<&str, _>("phase")? == "awaiting"
-                    && r.try_get::<Option<i64>, _>("opened")?.is_some()
+                }) && r.try_get::<Option<i64>, _>("opened")?.is_some()
                     && r.try_get::<i64, _>("generation")? == generation
                     && r.try_get::<i64, _>("revision")? == revision
                     && r.try_get::<i64, _>("epoch")? == base
@@ -550,6 +553,34 @@ impl Db {
             })
         };
         if !valid {
+            // A concurrent start already won. A bare refusal cannot
+            // settle the other device's durable draft. Keep its exact
+            // result for authenticated retries, including after restart.
+            if matches!(a.operation, Operation::Create | Operation::Adopt)
+                && let Some(active) = frozen.as_ref()
+                && active.try_get::<&str, _>("phase")? == "active"
+                && active.try_get::<i64, _>("generation")? == generation
+                && active.try_get::<Option<&[u8]>, _>("auth_key")? == Some(auth)
+                && let Some(won) = live::Live::load(&mut tx, room).await?
+                && won.head.channel == signed.channel
+                && (a.operation != Operation::Create || self.commits.take(user))
+                && uploads::consume(&mut tx, session, &commit, now)
+                    .await?
+                    .is_some()
+            {
+                let winner = (won.head.attempt.base == a.base).then_some(won.head.attempt.attempt);
+                return finish(
+                    tx,
+                    session,
+                    m,
+                    won.at,
+                    Outcome::Rejected {
+                        reason: Reason::Stale,
+                    },
+                    winner,
+                )
+                .await;
+            }
             return Ok(refuse(Reason::Stale));
         }
         let Some(bytes) = uploads::consume(&mut tx, session, &commit, now).await? else {

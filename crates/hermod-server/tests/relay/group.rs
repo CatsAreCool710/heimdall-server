@@ -62,6 +62,15 @@ async fn exchange(ws: &mut Ws, session: Option<Id>, action: Request) -> Event {
 }
 
 impl Peer {
+    pub(super) fn founding_roster(&self, room: &str) -> hermod_proto::moderation::SignedRoster {
+        let owner = self.device.secret().unwrap();
+        owner.sign_roster(&NextRoster::first(room).roster(vec![Admin {
+            address: self.proof.binding.challenge.account.address.clone(),
+            key: owner.identity_key(),
+            level: Level::Owner,
+        }]))
+    }
+
     async fn connect(
         server: &Server,
         name: &str,
@@ -841,14 +850,13 @@ impl Peer {
     pub(super) async fn hiking(server: &Server, admin: &ChannelAdmin) -> (Self, RoomKey) {
         let hiking = RoomKey::for_channel("Hiking", HOST, Reach::Local);
         let mut peer = founder(server, "Kim", admin, &hiking).await;
-        let roster =
-            NextRoster::first(&hiking.id()).roster(vec![staff(admin, "kim", Level::Owner)]);
+        let roster = peer.founding_roster(&hiking.id());
         send_room(
             &mut peer.person.ws,
             RoomRequest::ChannelCreate {
                 name: "Hiking".into(),
                 federated: false,
-                roster: admin.0.sign_roster(&roster),
+                roster,
                 rules: None,
             },
         )
@@ -1437,11 +1445,14 @@ async fn prepare(server: &Server) -> anyhow::Result<Prepared> {
         },
         &ana.slot,
     )?;
+    // Ana has no account place yet. Opening the public channel cannot
+    // make her its founder, even when her submission arrives first.
+    ana.rejected_start(&competing).await;
+    assert_eq!(server.db.room_epoch(&key.id()).await?, None);
     let status = kim.commit(&first).await?;
     assert_eq!(status.current.epoch, 1);
-    assert!(
-        matches!(ana.submit(&competing).await,Event::Refused{request, reason:Reason::Stale} if request == competing.submission())
-    );
+    ana.rejected_start(&competing).await;
+    assert_eq!(server.db.room_epoch(&key.id()).await?, Some(1));
     let saved = kim
         .ask(Request::Status {
             attempt: first.attempt().clone(),

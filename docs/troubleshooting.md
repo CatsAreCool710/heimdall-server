@@ -338,3 +338,15 @@ with:
   and at `debug` they name accounts.
 - Any crash file, as it is.
 - Which apps and versions the people affected use, if it is about them.
+
+## Starting a channel together
+
+An Owner or an existing member with a verified place starts the group.
+A visitor to a public channel waits for that step and then self-joins.
+This gives members a signed admission to check before any handover.
+
+When two devices start encryption at once, the host records which
+attempt won and the result of the other submission. The second
+device checks its own receipt, discards its tentative start and
+joins the accepted group. Reconnecting retrieves the same decision within
+the replay window.

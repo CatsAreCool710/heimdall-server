@@ -168,6 +168,26 @@ async fn start_public() -> anyhow::Result<Started> {
     public_room("bo", true).await
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_public_visitor_can_join_but_cannot_create_the_group() -> anyhow::Result<()> {
+    let Started {
+        server,
+        kim,
+        bo,
+        channel,
+        start,
+        ..
+    } = start_public().await?;
+    let mut conn = server.db.pool.acquire().await?;
+    let mut attempt = start.attempt().clone();
+    assert_eq!(attempt.operation, Operation::Create);
+    assert!(access(&mut conn, &kim.session, &channel, &attempt).await?);
+    assert!(!access(&mut conn, &bo.session, &channel, &attempt).await?);
+    attempt.operation = Operation::Join;
+    assert!(access(&mut conn, &bo.session, &channel, &attempt).await?);
+    Ok(())
+}
+
 async fn renewal(server: &AppState, kim: &mut Member, room: &RoomKey) -> anyhow::Result<Draft> {
     let db = &server.db;
     let keys = crate::federation::keys::published(db, crate::history::now()).await?;

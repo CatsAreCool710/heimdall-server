@@ -92,13 +92,22 @@ async fn public_start_requires_all_parts_and_rolls_back_with_its_receipt() -> an
     let mut device = Device::open(None).await?;
     device.bind(address).await?;
     device.set_secret(secret.clone()).await?;
+    let mut sibling = Device::open(None).await?;
+    sibling.bind(address).await?;
+    sibling.set_secret(secret.clone()).await?;
     let list = secret.sign_device_list(
         address,
         1,
-        vec![DeviceEntry {
-            device: device.id().into(),
-            key: device.device_key(),
-        }],
+        vec![
+            DeviceEntry {
+                device: device.id().into(),
+                key: device.device_key(),
+            },
+            DeviceEntry {
+                device: sibling.id().into(),
+                key: sibling.device_key(),
+            },
+        ],
     );
     assert!(db.set_device_list(user, 1, &list, 0, &[]).await?);
     let room = RoomKey::random();
@@ -110,7 +119,7 @@ async fn public_start_requires_all_parts_and_rolls_back_with_its_receipt() -> an
     let pending = Pending::issue(
         HOST.into(),
         HOST.into(),
-        who,
+        who.clone(),
         name.clone(),
         Id::fresh(),
         now,
@@ -139,6 +148,32 @@ async fn public_start_requires_all_parts_and_rolls_back_with_its_receipt() -> an
     };
     let draft = device.start_group(&room, &base, &slot)?;
     let m = draft.authorize(&device, &proof).unwrap();
+    let other = sibling.fresh_group(&room, 1)?;
+    let second = sibling.enroll(&who, &other)?;
+    let challenge = Pending::issue(
+        HOST.into(),
+        HOST.into(),
+        who,
+        name.clone(),
+        Id::fresh(),
+        now,
+    )
+    .unwrap();
+    let other_proof = second.proof(&sibling, HOST, challenge.challenge(), &list)?;
+    let peer = challenge.accept(other_proof.clone(), &list, now).unwrap();
+    let competing = sibling.start_group(
+        &room,
+        &Base {
+            at: &Position {
+                group: other,
+                ..at.clone()
+            },
+            occupied: &[second.admission(0, Some(0))?],
+            ..base
+        },
+        &second,
+    )?;
+    let lost = competing.authorize(&sibling, &other_proof).unwrap();
     let mut parts = draft.parts().collect::<Vec<_>>();
     let last = parts.pop().unwrap();
     for part in parts {
@@ -206,6 +241,26 @@ async fn public_start_requires_all_parts_and_rolls_back_with_its_receipt() -> an
     assert_eq!(status.current.epoch, 1);
     assert_eq!(status.outcome, Outcome::Accepted);
     assert!(device.settle(&status)?);
+    for part in competing.parts() {
+        assert!(matches!(
+            db.stage_part(user, &peer, part).await?,
+            Some(Event::Received { .. })
+        ));
+    }
+    let Some(Event::Status { status: loser }) =
+        db.group_submit(user, &peer, &lost, &auth, &key).await?
+    else {
+        panic!("lost competing start result")
+    };
+    assert!(loser.answers(&lost.attempt, lost.digest()));
+    assert_eq!(loser.current, status.current);
+    assert_eq!(loser.winner, Some(m.attempt.attempt));
+    assert_eq!(
+        loser.outcome,
+        Outcome::Rejected {
+            reason: Reason::Stale
+        }
+    );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM group_parts")
             .fetch_one(&db.pool)
@@ -229,6 +284,17 @@ async fn public_start_requires_all_parts_and_rolls_back_with_its_receipt() -> an
     let db = Db::open(&path).await?;
     let reloaded = KeyLog::open(&db, &config).await?.current_proposer().await?;
     assert_eq!(reloaded, key);
+    let Some(Event::Status {
+        status: after_restart,
+    }) = db
+        .group_status(user, &peer, &lost.attempt, lost.digest())
+        .await?
+    else {
+        panic!("missing competing start receipt after restart")
+    };
+    assert_eq!(after_restart, loser);
+    assert!(sibling.settle(&after_restart)?);
+    assert!(sibling.draft(&name)?.is_none());
     let current = Current {
         at: &status.current,
         occupied: &occupied,

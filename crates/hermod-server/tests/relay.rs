@@ -3324,6 +3324,7 @@ async fn a_quality_cap_refuses_a_higher_quality_at_any_packet_length() {
     server.db.set_owner("Kim", true).await.unwrap();
     let signer = ChannelAdmin::named(&server.db, "Kim").await;
     let (mut founder, key) = group::Peer::hiking(&server, &signer).await;
+    let roster = founder.founding_roster(&channel_room("Foothills"));
     let kim = &mut founder.person;
     send(
         &mut kim.ws,
@@ -3354,13 +3355,12 @@ async fn a_quality_cap_refuses_a_higher_quality_at_any_packet_length() {
     send_room(&mut kim.ws, RoomRequest::TalkEnd).await;
 
     // A channel whose rules allow Low at most.
-    let admin = ChannelAdmin::local(&server.db).await;
     send_room(
         &mut kim.ws,
         RoomRequest::ChannelCreate {
             federated: false,
             name: "Foothills".into(),
-            roster: admin.first(&channel_room("Foothills")),
+            roster,
             rules: None,
         },
     )
@@ -3375,7 +3375,7 @@ async fn a_quality_cap_refuses_a_higher_quality_at_any_packet_length() {
         &mut kim.ws,
         RoomRequest::SetPolicy {
             room: room.clone(),
-            policy: admin.sign_policy(&Policy {
+            policy: signer.sign_policy(&Policy {
                 room: room.clone(),
                 version: 1,
                 quality: Some(QualityRange {
@@ -3852,6 +3852,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
     server.db.set_admin("Sam", true).await.unwrap();
     let pair = group::signed_contact(&server).await.unwrap();
     let (mut founder, mut sam, direct) = (pair.kim, pair.sam.person, pair.key);
+    let roster = founder.founding_roster(&channel_room("Hiking"));
     let kim = &mut founder.person;
     send_room(&mut sam.ws, RoomRequest::Close { room: direct.id() }).await;
     assert_eq!(
@@ -3870,9 +3871,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
         RoomRequest::ChannelCreate {
             federated: false,
             name: "Hiking".into(),
-            roster: ChannelAdmin::local(&server.db)
-                .await
-                .first(&channel_room("Hiking")),
+            roster,
             rules: None,
         },
     )
