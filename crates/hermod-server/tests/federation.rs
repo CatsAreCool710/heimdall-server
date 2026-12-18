@@ -6970,15 +6970,67 @@ async fn the_hosting_server_counts_members_of_every_server() {
     assert_eq!(full(&mut here, &key, None).await, 3);
 }
 
-/// An account of another server joins an invite-only channel with a
-/// join ticket like anyone: the server that hosts the channel checks
-/// it and counts the use, and the account's own server passes it on
-/// and keeps nothing of it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() {
+// What the hub answers a remote `open` that carries `ticket`.
+async fn try_open(
+    person: &mut Person,
+    key: &RoomKey,
+    ticket: Option<&hermod_proto::JoinTicket>,
+    accept: Option<hermod_proto::JoinAccept>,
+) -> Result<(), hermod_proto::TicketRefusal> {
+    open_signed(person, key, ticket, accept).await.map(|_| ())
+}
+
+async fn open_signed(
+    person: &mut Person,
+    key: &RoomKey,
+    ticket: Option<&hermod_proto::JoinTicket>,
+    accept: Option<hermod_proto::JoinAccept>,
+) -> Result<hermod_proto::JoinNote, hermod_proto::TicketRefusal> {
+    // A proof is taken once: each is made for a second of its own.
+    let at = unix_now();
+    while person.challenge.is_empty() {
+        assert!(person.pull(WAIT).await, "no challenge");
+    }
+    person
+        .ask(RoomRequest::Open {
+            room: key.id(),
+            hub: Some(ORG.into()),
+            at: Some(at),
+            auth_key: key.auth_key(),
+            proof: key.prove_remote(&person.challenge, ORG, &person.address, at),
+            watch: None,
+            // Without one from the test, the device signs for a
+            // ticket that is no guest pass and not listen-only, if
+            // the account has keys.
+            accept: accept
+                .or_else(|| ticket.and_then(|ticket| person.accept(key, ticket, 0, false))),
+            keep: None,
+        })
+        .await;
+    person
+        .find(|e| match e {
+            RoomEvent::Opened { ticket, accept, .. } => Some(Ok(hermod_proto::JoinNote {
+                ticket,
+                accept: accept.map(|a| *a),
+            })),
+            RoomEvent::TicketRefused { why, .. } => Some(Err(why)),
+            _ => None,
+        })
+        .await
+}
+
+async fn private_remote_member(
+    all: &[Server],
+) -> (
+    Person,
+    AccountSecret,
+    Person,
+    Person,
+    RoomKey,
+    groups::Active,
+) {
     use hermod_proto::moderation::{Admin, Level, NextRoster};
     use hermod_proto::{JoinTicket, TicketRefusal};
-    let all = servers(&[ORG, NET], |_, _| {}).await;
     let (mut kim, kim_secret) = Person::member(&all[0], "Kim").await;
     let (mut sam, _) = Person::member(&all[1], "Sam").await;
     let mut ana = Person::login(&all[1], "Ana", "ana-device").await;
@@ -7002,55 +7054,6 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
         .await;
     kim.open_bare(&key, None).await;
     let mut group = kim.start(&key).await;
-
-    // What the hub answers a remote `open` that carries `ticket`.
-    async fn try_open(
-        person: &mut Person,
-        key: &RoomKey,
-        ticket: Option<&JoinTicket>,
-        accept: Option<hermod_proto::JoinAccept>,
-    ) -> Result<(), TicketRefusal> {
-        open_signed(person, key, ticket, accept).await.map(|_| ())
-    }
-
-    async fn open_signed(
-        person: &mut Person,
-        key: &RoomKey,
-        ticket: Option<&JoinTicket>,
-        accept: Option<hermod_proto::JoinAccept>,
-    ) -> Result<hermod_proto::JoinNote, TicketRefusal> {
-        // A proof is taken once: each is made for a second of its own.
-        let at = unix_now();
-        while person.challenge.is_empty() {
-            assert!(person.pull(WAIT).await, "no challenge");
-        }
-        person
-            .ask(RoomRequest::Open {
-                room: key.id(),
-                hub: Some(ORG.into()),
-                at: Some(at),
-                auth_key: key.auth_key(),
-                proof: key.prove_remote(&person.challenge, ORG, &person.address, at),
-                watch: None,
-                // Without one from the test, the device signs for a
-                // ticket that is no guest pass and not listen-only, if
-                // the account has keys.
-                accept: accept
-                    .or_else(|| ticket.and_then(|ticket| person.accept(key, ticket, 0, false))),
-                keep: None,
-            })
-            .await;
-        person
-            .find(|e| match e {
-                RoomEvent::Opened { ticket, accept, .. } => Some(Ok(hermod_proto::JoinNote {
-                    ticket,
-                    accept: accept.map(|a| *a),
-                })),
-                RoomEvent::TicketRefused { why, .. } => Some(Err(why)),
-                _ => None,
-            })
-            .await
-    }
 
     // The key alone lets nobody in from another server either.
     assert_eq!(
@@ -7094,6 +7097,101 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
     assert!(note.ticket.is_some() && note.accept.is_some());
     sam.bind(ORG, &group.position.group).await;
     group.join_with_note(&mut sam, &key, &note.to_bytes()).await;
+    (kim, kim_secret, sam, ana, key, group)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_host_can_act_on_a_remote_members_private_case() {
+    use hermod_proto::{
+        AdminRequest, NewReport, ReportAbout, ReportState,
+        report::{ANOTHER_MEMBER, THE_REPORTER},
+    };
+    let all = servers(&[ORG, NET], |_, _| {}).await;
+    let (host, home) = (&all[0], &all[1]);
+    let (_kim, _, mut sam, _ana, key, group) = private_remote_member(&all).await;
+    let room = key.id();
+    home.db.set_moderator("Kim", true).await.unwrap();
+    host.db.set_moderator("Ana", true).await.unwrap();
+    let mut reviewer = Person::login(home, "Kim", "reviewer").await;
+    let mut staff = Person::login(host, "Ana", "host-reviewer").await;
+    let route = group.case_route(&mut sam).await;
+    let report = NewReport {
+        about: ReportAbout::PrivateChannel { room: room.clone() },
+        room: Some(room.clone()),
+        hub: Some(ORG.into()),
+        route: Some(route),
+        items: vec![
+            said(&sam.address, "Selected words"),
+            recorded("kim@example.org", b"OggS selected audio"),
+        ],
+        note: "For the home staff only".into(),
+        forward: true,
+        ..report_about("sam@example.net")
+    };
+    let id = reported(&mut sam, report).await;
+    async fn detail(person: &mut Person, id: &str) -> hermod_proto::report::CaseDetail {
+        person
+            .send(ClientMessage::Admin(AdminRequest::CaseDetail {
+                id: id.into(),
+            }))
+            .await;
+        person
+            .wait(|m| match m {
+                ServerMessage::CaseDetail { detail } => Some(*detail),
+                _ => None,
+            })
+            .await
+    }
+    let here = detail(&mut reviewer, &id).await;
+    assert!(here.revision.is_none());
+    assert_eq!(here.destination.as_deref(), Some(ORG));
+    let passed = staff_asks(
+        &mut reviewer,
+        AdminRequest::ForwardReport { id: id.clone() },
+    )
+    .await;
+    assert_eq!(passed, format!("Passed report {id} on to {ORG}."));
+    settles("no private case", || async {
+        host.db.reports(false).await.unwrap().len() == 1
+    })
+    .await;
+    let copy = host.db.reports(false).await.unwrap().pop().unwrap().report;
+    assert_ne!(copy.id, id);
+    let there = detail(&mut staff, &copy.id).await;
+    assert!(there.revision.is_some());
+    assert!(there.from.is_empty() && there.note.is_empty());
+    assert_eq!(there.items[0].from, THE_REPORTER);
+    assert_eq!(there.items[1].from, ANOTHER_MEMBER);
+    assert!(there.items.iter().all(|i| i.seq.is_none()));
+    for view in [here, there] {
+        let json = serde_json::to_string(&view).unwrap();
+        assert!(!json.contains(&room));
+        assert!(!json.contains(&serde_json::to_string(&route.binding).unwrap()));
+    }
+    sam.send(ClientMessage::ReportWithdraw { id: id.clone() })
+        .await;
+    sam.wait(|m| (m == ServerMessage::ReportWithdrawn { id: id.clone() }).then_some(()))
+        .await;
+    settles("the host kept a withdrawn private case", || async {
+        let kept = host.db.report_with_audio(&copy.id).await.unwrap().unwrap();
+        kept.report.state == ReportState::Withdrawn
+            && !kept.contents
+            && kept.report.items.is_empty()
+    })
+    .await;
+    assert!(detail(&mut staff, &copy.id).await.revision.is_none());
+}
+
+/// An account of another server joins an invite-only channel with a
+/// join ticket like anyone: the server that hosts the channel checks
+/// it and counts the use, and the account's own server passes it on
+/// and keeps nothing of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() {
+    use hermod_proto::{JoinTicket, TicketRefusal};
+    let all = servers(&[ORG, NET], |_, _| {}).await;
+    let (mut kim, kim_secret, mut sam, mut ana, key, group) = private_remote_member(&all).await;
+    let room = key.id();
     group.case_route(&mut sam).await;
     // The tickets are the hub's alone: Sam's server keeps none, not
     // even the hash, and counts no use.

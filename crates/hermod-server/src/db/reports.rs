@@ -448,10 +448,19 @@ impl Db {
     /// oldest past [`MAX_REPORTS`]. False if it is kept already: one
     /// with that id, or one that server passed on under that id.
     pub async fn add_report(&self, report: &NewReportRow<'_>) -> anyhow::Result<bool> {
+        self.file_report(report, None).await
+    }
+
+    pub(crate) async fn file_report(
+        &self,
+        report: &NewReportRow<'_>,
+        route: Option<hermod_proto::control::settlement::CaseRoute>,
+    ) -> anyhow::Result<bool> {
         let mut tx = self.begin_write().await?;
         if !insert(&mut tx, report).await? {
             return Ok(false);
         }
+        super::private_reports::reserve(&mut tx, report, route).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -475,6 +484,7 @@ impl Db {
               WHERE reporter = ? AND about_kind = ? AND about = ? COLLATE NOCASE
                 AND state = 'open' AND contents = 1 AND passed_to IS NULL
                 AND forwarded_by IS NULL AND at >= ?
+                AND NOT EXISTS(SELECT 1 FROM case_forwarding WHERE report=reports.id)
                 AND room IS ? AND hub IS ?
                 AND forward = ? AND forward_with_name = ? AND forward_note = ?
               ORDER BY at DESC, rowid DESC LIMIT 1",
@@ -655,12 +665,27 @@ impl Db {
     /// One report with its recordings put back in its items: to pass it
     /// on, or to save the recordings.
     pub async fn report_with_audio(&self, id: &str) -> anyhow::Result<Option<KeptReport>> {
-        let Some(mut kept) = self.report(id).await? else {
+        let mut tx = self.pool.begin().await?;
+        let kept = Self::with_audio(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(kept)
+    }
+
+    pub(super) async fn with_audio(
+        conn: &mut sqlx::SqliteConnection,
+        id: &str,
+    ) -> anyhow::Result<Option<KeptReport>> {
+        let sql = format!("SELECT {REPORT_COLUMNS} FROM reports WHERE id=?");
+        let row = sqlx::query(&sql)
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?;
+        let Some(mut kept) = row.as_ref().map(report_from) else {
             return Ok(None);
         };
         let rows = sqlx::query("SELECT item, audio FROM report_audio WHERE report = ?")
             .bind(id)
-            .fetch_all(&self.pool)
+            .fetch_all(conn)
             .await?;
         for row in rows {
             let n: i64 = row.get("item");

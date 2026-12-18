@@ -6,8 +6,9 @@ use anyhow::ensure;
 use hermod_proto::{
     ReportAbout,
     binding::{Account, Id},
-    control::settlement::{CaseSubmission, WithdrawCase},
+    control::settlement::{CaseRoute, CaseSubmission, WithdrawCase},
     report::CaseSubject,
+    wire::Forwarded,
 };
 use sqlx::{Row, SqliteConnection};
 
@@ -206,5 +207,175 @@ impl Db {
             .await?;
         tx.commit().await?;
         Ok(Some(id))
+    }
+}
+
+// Keep the forwarding route outside both evidence and staff projections.
+pub(super) async fn reserve(
+    conn: &mut SqliteConnection,
+    report: &NewReportRow<'_>,
+    route: Option<CaseRoute>,
+) -> anyhow::Result<()> {
+    let (ReportAbout::PrivateChannel { room }, Some(host)) = (report.about, report.hub) else {
+        return Ok(());
+    };
+    if !report.forward || report.forwarded_by.is_some() || report.room != Some(room.as_str()) {
+        return Ok(());
+    }
+    let (case, binding) = route.map_or_else(|| (Id::fresh(), None), |r| (r.case, Some(r.binding)));
+    sqlx::query(
+        "INSERT INTO case_forwarding(report,destination,external_case,binding)
+        VALUES(?,?,?,?) ON CONFLICT(destination,external_case) DO NOTHING",
+    )
+    .bind(report.id)
+    .bind(host)
+    .bind(case.0.as_slice())
+    .bind(binding.map(|id| id.0.to_vec()))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+impl Db {
+    // Re-read consent, contents, attribution and reach under the same
+    // writer that freezes the exact bytes and records the staff action.
+    pub(crate) async fn queue_private_report(
+        &self,
+        domain: &str,
+        section: &crate::config::FederationSection,
+        report: &hermod_proto::Report,
+        host: &str,
+        by: &str,
+    ) -> anyhow::Result<Option<i64>> {
+        let now = crate::history::now();
+        let (id, signer) = crate::federation::keys::signing_key(self, section, now).await?;
+        let issuer = super::standing::Issuer {
+            domain,
+            id: &id,
+            signer: &signer,
+            now,
+        };
+        let mut tx = self.begin_write().await?;
+        let Some(kept) = Self::with_audio(&mut tx, &report.id).await? else {
+            return Ok(None);
+        };
+        if !kept.contents || kept.report != *report {
+            return Ok(None);
+        }
+        let Some(row)=sqlx::query("SELECT f.external_case,f.binding FROM case_forwarding f
+            JOIN reports r ON r.id=f.report JOIN users u ON u.id=r.reporter
+            JOIN hub_rooms h ON h.room=r.room AND h.hub=f.destination
+            WHERE f.report=? AND f.destination=? AND f.delivery IS NULL
+            AND r.about_kind='private_channel' AND r.about=r.room AND r.hub=f.destination
+            AND NOT u.local_only AND NOT EXISTS(SELECT 1 FROM channels WHERE room_id=r.room AND local)
+            AND NOT EXISTS(SELECT 1 FROM moved_rooms WHERE room=r.room AND local)")
+            .bind(&report.id).bind(host).fetch_optional(&mut *tx).await? else{return Ok(None)};
+        let case = Id(row.try_get::<&[u8], _>("external_case")?.try_into()?);
+        let binding = row
+            .try_get::<Option<&[u8]>, _>("binding")?
+            .map(<[u8; 16]>::try_from)
+            .transpose()?
+            .map(Id);
+        let Some(submission) = CaseSubmission::reviewed(report, case, domain, host, binding) else {
+            return Ok(None);
+        };
+        if sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM control_outbox WHERE destination=? AND case_report IS NOT NULL",
+        )
+        .bind(host)
+        .fetch_one(&mut *tx)
+        .await?
+            >= i64::from(JOBS_WAITING_OF_SERVER)
+        {
+            return Ok(None);
+        }
+        let seq =
+            super::routes::enqueue(&mut tx, &issuer, host, &Forwarded::Case { submission }).await?;
+        let delivery = sqlx::query_scalar::<_, Vec<u8>>(
+            "UPDATE control_outbox SET case_report=?,expires=? WHERE sequence=? RETURNING delivery",
+        )
+        .bind(&report.id)
+        .bind(now + RETRY)
+        .bind(seq)
+        .fetch_one(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE case_forwarding SET delivery=?,binding=NULL WHERE report=?")
+            .bind(delivery)
+            .bind(&report.id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE reports SET passed_to=? WHERE id=?")
+            .bind(host)
+            .bind(&report.id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO admin_actions(at,admin,action,about,report,detail)
+            VALUES(?,?,?,'Invite-only channel',?,?)",
+        )
+        .bind(now)
+        .bind(by)
+        .bind(crate::reports::did::PASSED_ON)
+        .bind(&report.id)
+        .bind(host)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Some(seq))
+    }
+
+    pub(crate) async fn pending_cases(
+        &self,
+        domain: &str,
+        section: &crate::config::FederationSection,
+    ) -> anyhow::Result<Vec<(i64, String, bool)>> {
+        let now = crate::history::now();
+        let rows=sqlx::query("SELECT destination,external_case,delivery,expires FROM case_cancellations c
+            WHERE sequence IS NULL AND expires>? AND (SELECT count(*) FROM control_outbox WHERE destination=c.destination)<1000
+            ORDER BY expires LIMIT 32").bind(now).fetch_all(&self.pool).await?;
+        if !rows.is_empty() {
+            let (id, signer) = crate::federation::keys::signing_key(self, section, now).await?;
+            let issuer = super::standing::Issuer {
+                domain,
+                id: &id,
+                signer: &signer,
+                now,
+            };
+            for row in rows {
+                let mut tx = self.begin_write().await?;
+                let host = row.try_get::<&str, _>("destination")?;
+                let case = Id(row.try_get::<&[u8], _>("external_case")?.try_into()?);
+                let delivery = Id(row.try_get::<&[u8], _>("delivery")?.try_into()?);
+                if sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM control_outbox WHERE destination=?",
+                )
+                .bind(host)
+                .fetch_one(&mut *tx)
+                .await?
+                    >= 1000
+                {
+                    continue;
+                }
+                let change = Forwarded::Withdrawal {
+                    withdraw: WithdrawCase { case, delivery },
+                };
+                let seq = super::routes::enqueue(&mut tx, &issuer, host, &change).await?;
+                let changed=sqlx::query("UPDATE case_cancellations SET sequence=? WHERE destination=? AND external_case=? AND delivery=? AND sequence IS NULL")
+                    .bind(seq).bind(host).bind(case.0.as_slice()).bind(delivery.0.as_slice()).execute(&mut *tx).await?;
+                if changed.rows_affected() == 1 {
+                    sqlx::query(
+                        "UPDATE control_outbox SET withdrawal=1,expires=? WHERE sequence=?",
+                    )
+                    .bind(row.try_get::<i64, _>("expires")?)
+                    .bind(seq)
+                    .execute(&mut *tx)
+                    .await?;
+                    tx.commit().await?;
+                }
+            }
+        }
+        Ok(sqlx::query_as("SELECT sequence,destination,withdrawal FROM control_outbox WHERE
+            (withdrawal OR case_report IS NOT NULL) AND retry_at<=unixepoch() AND expires>unixepoch()
+            ORDER BY withdrawal DESC,retry_at,sequence LIMIT 32").fetch_all(&self.pool).await?)
     }
 }

@@ -83,6 +83,15 @@ the opaque delivery and cancellation for at least the 30-day retry
 period and while the filed case needs it. Withdrawal leaves an
 existing suspension in place.
 
+The reporter's home sends only the reviewed copy and an optional
+reference to the host. The host can correlate that reference with
+its own membership records even if the reporter withholds their
+name from staff. A local-only account cannot forward a private
+complaint. The home keeps the signed request for up to 30 days,
+retrying until the host signs for that exact delivery. Withdrawal
+stops queued evidence and sends a matching cancellation even if
+the first answer was lost. It cannot recall copies already viewed.
+
 ### Contact confirmation
 
 The host keeps the starting account with its pending room. The

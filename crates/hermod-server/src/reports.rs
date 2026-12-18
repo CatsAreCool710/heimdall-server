@@ -304,24 +304,27 @@ pub(crate) async fn make(
     }
     let added = state
         .db
-        .add_report(&NewReportRow {
-            id: &report.id,
-            reporter: Some(user_id),
-            from: &from,
-            about: &report.about,
-            category: report.category,
-            note: report.note.trim(),
-            items: &items,
-            room: report.room.as_deref(),
-            channel: channel.as_deref(),
-            hub: hub.as_deref(),
-            forward: report.forward,
-            forward_with_name: report.forward && report.forward_with_name,
-            forward_note: report.forward && report.forward_note,
-            forwarded_by: None,
-            origin_id: None,
-            at: now,
-        })
+        .file_report(
+            &NewReportRow {
+                id: &report.id,
+                reporter: Some(user_id),
+                from: &from,
+                about: &report.about,
+                category: report.category,
+                note: report.note.trim(),
+                items: &items,
+                room: report.room.as_deref(),
+                channel: channel.as_deref(),
+                hub: hub.as_deref(),
+                forward: report.forward,
+                forward_with_name: report.forward && report.forward_with_name,
+                forward_note: report.forward && report.forward_note,
+                forwarded_by: None,
+                origin_id: None,
+                at: now,
+            },
+            report.route,
+        )
         .await?;
     if !added {
         // Someone else's got that id in between.

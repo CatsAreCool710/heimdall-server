@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Send only reviewed private evidence to its host. Retry the same signed delivery until receipt and stop queued evidence on withdrawal. Migration 0051 keeps the cancellation across deletion.
+
 - Sign for private reports after durable storage. Check the reference at the host before enabling channel action. Migration 0050 remembers withdrawals even when they arrive first.
 
 - Issue a private report reference to an admitted device under its own signed request. Migration 0049 scopes references to the verified channel, generation, home and place.

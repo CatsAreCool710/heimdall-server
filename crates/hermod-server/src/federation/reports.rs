@@ -19,7 +19,7 @@ use crate::AppState;
 use crate::db::NewReportRow;
 use crate::reports::{MAX_ADDRESS, check_about, check_speakers, with_sane_times};
 use hermod_proto::{
-    control::settlement::{CaseSubmission, Delivery, Purpose},
+    control::settlement::{CaseSubmission, ControlReceipt, Delivery, Purpose},
     record::Signed as Statement,
 };
 
@@ -42,6 +42,9 @@ impl Federation {
         if let Some(reporter) = kept.reporter
             && self.db.is_local_account(reporter).await?
         {
+            if matches!(report.about, ReportAbout::PrivateChannel { .. }) {
+                return Ok(Err("That report stays on this server.".into()));
+            }
             report.forward_with_name = false;
         }
         if let Some(from) = &report.forwarded_by {
@@ -62,6 +65,25 @@ impl Federation {
                 "Report {id} is about nobody and no conversation on another server."
             )));
         };
+        if matches!(report.about, ReportAbout::PrivateChannel { .. }) {
+            if !self.allows(&to) || !report.forward {
+                return Ok(Err("That report stays on this server.".into()));
+            }
+            let Some(seq) = self
+                .db
+                .queue_private_report(&self.domain, &self.section, &report, &to, by)
+                .await?
+            else {
+                return Ok(Err("That report is unavailable for forwarding.".into()));
+            };
+            return Ok(Ok(
+                if self.send_case(seq, &to, false).await.unwrap_or(false) {
+                    format!("Passed report {id} on to {to}.")
+                } else {
+                    format!("Report {id} was queued for {to}.")
+                },
+            ));
+        }
         let Some(mut body) = report.to_forward(&to) else {
             return Ok(Err(format!(
                 "The reporter did not allow report {id} to be passed on to {to}."
@@ -148,11 +170,58 @@ impl Federation {
 const WITHDRAWALS_AT_ONCE: u32 = 100;
 
 impl Federation {
+    async fn send_case(&self, seq: i64, to: &str, withdrawal: bool) -> anyhow::Result<bool> {
+        if !self.allows(to) || !self.db.schedule_control(seq, to).await? {
+            return Ok(false);
+        }
+        let keys = self.verified_history(to).await?;
+        // The read after discovery is the dispatch point. Revocation
+        // removes this row and queues the exact cancellation atomically.
+        let Some((header, body)) = self.db.read_control(seq, to).await? else {
+            return Ok(false);
+        };
+        let route = if withdrawal {
+            "/report/withdraw"
+        } else {
+            "/report"
+        };
+        let request = Envelope {
+            header,
+            body: serde_json::from_slice(&body)?,
+        };
+        let Ok(receipt) = self
+            .post::<_, Statement<ControlReceipt>>(to, route, &request)
+            .await
+        else {
+            return Ok(false);
+        };
+        if !keys.iter().any(|k| {
+            receipt
+                .open(&k.key)
+                .is_some_and(|r| r.request == request.header.digest())
+        }) {
+            return Ok(false);
+        }
+        self.db
+            .confirm_control(&self.domain, to, &keys, &receipt)
+            .await
+    }
+
     /// Tells each server that a report was passed on to, and that its
     /// reporter took back since, to withdraw its copy. One that does
     /// not answer is told the next time: this runs when a report is
     /// withdrawn and every few minutes.
     pub(crate) async fn send_withdrawals(&self) {
+        match self.db.pending_cases(&self.domain, &self.section).await {
+            Ok(batch) => {
+                for (seq, host, withdrawal) in batch {
+                    if self.send_case(seq, &host, withdrawal).await.is_err() {
+                        tracing::warn!("a private case delivery is waiting for a receipt");
+                    }
+                }
+            }
+            Err(_) => tracing::error!("could not read pending case deliveries"),
+        }
         let owed = match self.db.withdrawals_owed(WITHDRAWALS_AT_ONCE).await {
             Ok(owed) => owed,
             Err(e) => return tracing::error!("reading the withdrawals still to be sent: {e:#}"),

@@ -102,7 +102,7 @@ impl Db {
     /// link or a full send queue delays the retry but cannot consume it.
     pub(crate) async fn waiting_controls(&self) -> anyhow::Result<Vec<(i64, String)>> {
         Ok(sqlx::query_as("SELECT min(sequence),destination FROM control_outbox
-            WHERE retry_at<=unixepoch() AND (expires IS NULL OR expires>unixepoch()) GROUP BY destination ORDER BY min(retry_at),min(sequence) LIMIT 32")
+            WHERE case_report IS NULL AND NOT withdrawal AND retry_at<=unixepoch() AND (expires IS NULL OR expires>unixepoch()) GROUP BY destination ORDER BY min(retry_at),min(sequence) LIMIT 32")
             .fetch_all(&self.pool).await?)
     }
 
@@ -127,7 +127,11 @@ impl Db {
     ) -> anyhow::Result<Option<(Signed<Delivery>, Vec<u8>)>> {
         let Some(r) = sqlx::query(
             "SELECT header,body FROM control_outbox WHERE sequence=? AND destination=?
-             AND (expires IS NULL OR expires>unixepoch())",
+             AND (expires IS NULL OR expires>unixepoch())
+             AND (case_report IS NULL OR EXISTS(
+                 SELECT 1 FROM reports r JOIN users u ON u.id=r.reporter
+                 WHERE r.id=case_report AND r.state='open' AND r.forward AND r.contents
+                 AND NOT u.local_only AND r.passed_to=destination))",
         )
         .bind(seq)
         .bind(peer)
@@ -517,6 +521,137 @@ mod tests {
             },
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn a_lost_private_receipt_does_not_resend_withdrawn_evidence() -> anyhow::Result<()> {
+        use hermod_proto::{
+            ReportAbout, ReportCategory, ReportedItem, ReportedKind, binding::Id,
+            control::settlement::CaseRoute,
+        };
+        let dir = tempfile::tempdir()?;
+        let a = dir.path().join("home.db");
+        let b = dir.path().join("host.db");
+        let home = Db::open(&a).await?;
+        let host = Db::open(&b).await?;
+        let c = Config {
+            domain: HOST.into(),
+            ..Config::default()
+        };
+        keys::signing_key(&home, &c.federation, now()).await?;
+        keys::signing_key(&host, &c.federation, now()).await?;
+        let sender = trust(&host, HOME, &home).await?;
+        let receiver = trust(&home, HOST, &host).await?;
+        let kim = home.create_user("Kim", "test password").await?.id;
+        let room = hermod_e2ee::RoomKey::random().id();
+        home.opened_hub_room(&room, HOST, now()).await?;
+        let id = uuid::Uuid::now_v7().to_string();
+        let route = CaseRoute {
+            case: Id::fresh(),
+            binding: Id::fresh(),
+        };
+        let row = crate::db::NewReportRow {
+            id: &id,
+            reporter: Some(kim),
+            from: "kim@example.org",
+            about: &ReportAbout::PrivateChannel { room: room.clone() },
+            category: ReportCategory::Harassment,
+            note: "home staff only",
+            items: &[ReportedItem {
+                seq: Some(42),
+                from: "sam@example.org".into(),
+                at: now(),
+                kind: ReportedKind::Text {
+                    text: "selected words".into(),
+                },
+            }],
+            room: Some(&room),
+            channel: None,
+            hub: Some(HOST),
+            forward: true,
+            forward_with_name: false,
+            forward_note: false,
+            forwarded_by: None,
+            origin_id: None,
+            at: now(),
+        };
+        assert!(home.file_report(&row, Some(route)).await?);
+        let report = home.report_with_audio(&id).await?.unwrap().report;
+        let prepare = async |r: &hermod_proto::Report| {
+            home.queue_private_report(HOME, &c.federation, r, HOST, "ana@example.org")
+                .await
+        };
+        home.set_local_account(kim, true, false).await?;
+        assert!(prepare(&report).await?.is_none());
+        home.set_local_account(kim, false, false).await?;
+        let mut changed = report.clone();
+        changed.forward_note = true;
+        assert!(prepare(&changed).await?.is_none());
+        let seq = prepare(&report).await?.unwrap();
+        assert!(prepare(&report).await?.is_none());
+        assert!(home.waiting_controls().await?.is_empty());
+        let (header, body) = home.read_control(seq, HOST).await?.unwrap();
+        let text = std::str::from_utf8(&body)?;
+        assert!(text.contains("selected words"));
+        for absent in [
+            &room[..],
+            &id,
+            "kim@example.org",
+            "sam@example.org",
+            "home staff only",
+        ] {
+            assert!(!text.contains(absent));
+        }
+        let old = host
+            .accept_delivery(&c, HOME, &sender, &header, &body, Some(Purpose::Case))
+            .await?;
+        home.close().await;
+        host.close().await;
+        let home = Db::open(&a).await?;
+        let host = Db::open(&b).await?;
+        assert_eq!(
+            home.pending_cases(HOME, &c.federation).await?,
+            vec![(seq, HOST.into(), false)]
+        );
+        assert_eq!(
+            home.read_control(seq, HOST).await?,
+            Some((header.clone(), body.clone()))
+        );
+        host.accept_delivery(&c, HOME, &sender, &header, &body, Some(Purpose::Case))
+            .await?;
+        assert_eq!(host.report_jobs(3).await?.len(), 1);
+        home.withdraw_report(&id, kim, now()).await?;
+        assert!(home.read_control(seq, HOST).await?.is_none());
+        assert!(home.withdrawals_owed(10).await?.is_empty());
+        assert!(home.delete_report(&id).await?);
+        home.close().await;
+        let home = Db::open(&a).await?;
+        let pending = home.pending_cases(HOME, &c.federation).await?;
+        assert_eq!(pending.len(), 1);
+        let (withdrawal, peer, withdraw) = &pending[0];
+        assert!(*withdraw && peer == HOST);
+        assert!(
+            !home
+                .confirm_control(HOME, HOST, &receiver, &old.receipt)
+                .await?
+        );
+        let (h, bytes) = home.read_control(*withdrawal, HOST).await?.unwrap();
+        let done = host
+            .accept_delivery(&c, HOME, &sender, &h, &bytes, Some(Purpose::Withdrawal))
+            .await?;
+        assert!(host.report_jobs(3).await?.is_empty());
+        assert!(
+            home.confirm_control(HOME, HOST, &receiver, &done.receipt)
+                .await?
+        );
+        assert!(home.pending_cases(HOME, &c.federation).await?.is_empty());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM case_cancellations")
+                .fetch_one(&home.pool)
+                .await?,
+            0
+        );
+        Ok(())
     }
 
     #[tokio::test]
