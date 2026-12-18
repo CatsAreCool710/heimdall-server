@@ -166,6 +166,10 @@ impl Db {
             .execute(&mut *tx)
             .await?;
         let cutoff = super::groups::replay::cutoff(now);
+        sqlx::query("DELETE FROM retired_handshakes WHERE accepted<=? OR
+            last_epoch-epoch+(SELECT epoch FROM room_generations g WHERE g.room=retired_handshakes.room)>=?")
+            .bind(cutoff).bind(i64::try_from(hermod_proto::objects::REPLAY_COMMITS)?)
+            .execute(&mut *tx).await?;
         sqlx::query("DELETE FROM move_changes WHERE accepted<=?")
             .bind(cutoff)
             .execute(&mut *tx)

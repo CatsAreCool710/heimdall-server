@@ -120,6 +120,9 @@ async fn a_successor_links_a_new_identity_before_continuing_the_roster() -> anyh
 #[tokio::test(flavor = "multi_thread")]
 async fn offline_member_pinned_before_the_succession() -> anyhow::Result<()> {
     let mut s = channel_room("bo", true, true).await?;
+    let before = live::Live::load(&mut *s.server.db.pool.acquire().await?, &s.room.id())
+        .await?
+        .unwrap();
     let mut member = Box::pin(invite_successor(&mut s)).await?;
     let server = &s.server;
     let db = &server.db;
@@ -175,6 +178,7 @@ async fn offline_member_pinned_before_the_succession() -> anyhow::Result<()> {
     else {
         panic!("missing receipt for established member")
     };
+    Box::pin(prior_readers(&s, before, [&member, &ana], &receipt)).await?;
     let joined = s.successor.as_ref().unwrap();
     let prior = joined.head().open(&joined.actor().device_key).unwrap();
     let keys = crate::federation::keys::published(db, crate::history::now()).await?;
@@ -268,15 +272,80 @@ async fn offline_member_pinned_before_the_succession() -> anyhow::Result<()> {
         panic!("missing proof after verified continuation")
     };
     assert!(anchor.verify(HOST, &attempt, &headers, &keys, crate::history::now()));
+    retention_limits(db, &attempt.group.room).await?;
     sqlx::query("DELETE FROM restart_headers")
         .execute(&db.pool)
         .await?;
+    assert_eq!(sqlx::query_as::<_,(i64,i64)>("SELECT (SELECT count(*) FROM retired_handshakes),(SELECT count(*) FROM retired_readers)").fetch_one(&db.pool).await?,(0,0));
     assert!(
         server
             .restart_state(ana.user, &ana.session, &query)
             .await?
             .is_none()
     );
+    Ok(())
+}
+
+// A receipt and the entire earlier public checkpoint still don't make
+// a later entrant, or someone with an invitation only, a prior reader.
+async fn prior_readers(
+    s: &Started,
+    before: live::Live,
+    members: [&Member; 2],
+    receipt: &hermod_proto::record::Signed<hermod_proto::restart::Restarted>,
+) -> anyhow::Result<()> {
+    let db = &s.server.db;
+    let base = Base {
+        at: &before.at,
+        channel: &s.channel,
+        occupied: &before.places,
+        previous: Some((&before.signed, &before.head)),
+        installed: Some(&s.key),
+    };
+    let time = crate::history::now();
+    let keys = crate::federation::keys::published(db, time).await?;
+    let replay = hermod_e2ee::handshake::Replay::begin(
+        &s.room,
+        &base,
+        Snapshot {
+            info: s.start.object(Object::SealedInfo).unwrap(),
+            tree: &before.observer.tree()?,
+        },
+        receipt,
+        &keys,
+        time,
+    )?;
+    assert!(!replay.complete());
+    for member in members {
+        let pending = replay.request(&member.device, member.session.binding())?;
+        assert!(
+            s.server
+                .restart_state(member.user, &member.session, &pending.request())
+                .await?
+                .is_none()
+        );
+    }
+    Ok(())
+}
+
+async fn retention_limits(db: &Db, room: &str) -> anyhow::Result<()> {
+    use hermod_proto::objects::{REPLAY_COMMITS, REPLAY_DAYS};
+    let accepted =
+        sqlx::query_scalar::<_, i64>("SELECT accepted FROM retired_handshakes WHERE room=?")
+            .bind(room)
+            .fetch_one(&db.pool)
+            .await?;
+    let end = accepted + i64::try_from(REPLAY_DAYS)? * 86400;
+    let count = i64::try_from(REPLAY_COMMITS)?;
+    for (epoch, time) in [(1, end), (count, accepted)] {
+        let mut tx = db.pool.begin().await?;
+        for (e, t, wanted) in [(count - 1, end - 1, 1), (epoch, time, 0)] {
+            crate::db::groups::replay::prune(&mut tx, room, e, t).await?;
+            let counts=sqlx::query_as::<_,(i64,i64)>("SELECT (SELECT count(*) FROM retired_handshakes),(SELECT count(*) FROM retired_readers)").fetch_one(&mut *tx).await?;
+            assert_eq!(counts, (wanted, wanted));
+        }
+        tx.rollback().await?;
+    }
     Ok(())
 }
 

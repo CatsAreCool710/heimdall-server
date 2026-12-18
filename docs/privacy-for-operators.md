@@ -66,6 +66,16 @@ intends, not as a guarantee.
   Attempt records expire after 30 days. Incomplete uploads expire
   after ten minutes or on restart. A retired group leaves
   a generation number to prevent reuse of its messages.
+- **Missed changes before a restart**. The host seals the remaining
+  MLS changes and their signed evidence to a key derived by prior
+  members. It keeps their original dates, positions, sizes, and
+  per-receipt account fingerprints with admission positions for access
+  checks. These can be matched to accounts the host already knows.
+  A follower sees the lookup and the size of each encrypted reply.
+  The host drops each change after 30 days or 64 changes across both
+  groups, and all of them when the restart headers expire. Reader
+  fingerprints disappear with the last change. No old tree, room
+  key, conversation or history key is kept for this purpose.
 - **Private restart checks**. A continuing device can use its
   previous room binding to check the signed rules and Owner approval
   after the room closes. They expire with the replay headers. The

@@ -554,9 +554,17 @@ impl AppState {
             approval: approval.as_ref().map(|r| r.decision.digest()),
             attempt: a.clone(),
         };
-        let event = Event::Restarted {
-            receipt: Signed::sign(&receipt, &signer).context("Invalid restart receipt")?,
-        };
+        let receipt = Signed::sign(&receipt, &signer).context("Invalid restart receipt")?;
+        Box::pin(delivery::handshakes::save(
+            &mut tx,
+            &live,
+            &start,
+            state.snapshot,
+            receipt.digest(),
+            time,
+        ))
+        .await?;
+        let event = Event::Restarted { receipt };
         let revision = renew(&mut tx, &live, room, auth, &authority).await?;
         let next = Position {
             epoch: 1,

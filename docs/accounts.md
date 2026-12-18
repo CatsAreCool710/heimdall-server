@@ -1191,6 +1191,18 @@ does not change the room in which the invitation was signed. A device
 that cannot verify the original admission keeps its previous trusted
 roster and waits. A succession receipt alone cannot replace the check.
 
+If the member also missed a restart, the device can replay from its
+saved tree, signed head and sealed group information. The host seals
+the remaining changes before retiring the old group. The device checks
+each change up to the exact head named by the restart receipt. It can
+then check the succession and the new Owner's approval. A missing
+change or a conflicting signature leaves the room paused.
+
+Only a continuing account with a device in the old tree can retrieve
+changes after its admission. The host checks access on every part.
+The original 30 days and 64 changes run across the restart. No
+conversation or history key goes into this replay.
+
 When every occupied device is due for removal, an eligible replacement
 can request a frozen view. The server verifies every signed Remove and
 its backing against the stored tree, including deferred batches. It

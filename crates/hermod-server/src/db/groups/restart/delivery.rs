@@ -2,6 +2,7 @@
 //! possession in the original room. A responder belongs to the new one.
 //! Never use the name of a channel to associate them.
 use super::*;
+pub(super) mod handshakes;
 use hermod_proto::{
     binding::Group,
     control::Authority,

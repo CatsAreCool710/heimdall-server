@@ -21,6 +21,16 @@ pub(super) async fn prune(
     epoch: i64,
     now: i64,
 ) -> anyhow::Result<()> {
+    sqlx::query(
+        "DELETE FROM retired_handshakes WHERE room=? AND
+        (accepted <= ? OR last_epoch - epoch + ? >= ?)",
+    )
+    .bind(room)
+    .bind(cutoff(now))
+    .bind(epoch)
+    .bind(i64::try_from(REPLAY_COMMITS)?)
+    .execute(&mut *conn)
+    .await?;
     sqlx::query("DELETE FROM group_replay WHERE room=? AND (epoch<=? OR accepted<=?)")
         .bind(room)
         .bind(epoch - i64::try_from(REPLAY_COMMITS)?)
