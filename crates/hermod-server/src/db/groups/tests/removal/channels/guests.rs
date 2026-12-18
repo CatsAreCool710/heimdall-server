@@ -291,9 +291,15 @@ async fn guest_expiry_after_an_outage_is_atomic_and_replayable() -> anyhow::Resu
     assert_eq!(pending.proposals.len(), 1);
     assert_eq!(pending.proposals[0].target.place, *join.actor());
     assert_eq!(ann.rosters, staff.rosters);
+    let restored = kim.device.saved_admissions(&room)?;
+    let [(leaf, proof)] = restored.as_slice() else {
+        panic!("missing sealed admission after the outage")
+    };
+    assert_eq!(*leaf, join.actor().leaf);
+    assert_eq!(&proof.head, join.head());
     let history = History {
         place: join.actor(),
-        head: join.head().digest(),
+        head: proof.head.digest(),
         room_at_issue: &name,
         authority: &authority,
         roster: &staff.rosters[0],
@@ -319,6 +325,7 @@ async fn guest_expiry_after_an_outage_is_atomic_and_replayable() -> anyhow::Resu
         a == history.place && room.guest_ended(&e.source, &history, later as u64)
     })?;
     let at = kim.commit(&db, &room, &key, &removal).await?;
+    assert!(kim.device.saved_admissions(&room)?.is_empty());
     assert_eq!(count().fetch_one(&db.pool).await?, 0);
     assert!(
         !kim.state(&server)
