@@ -565,6 +565,60 @@ pub(super) async fn signed_contact(server: &Server) -> anyhow::Result<JoinedPair
     })
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commits_are_rate_limited_per_account() -> anyhow::Result<()> {
+    let server = start().await;
+    let mut pair = signed_contact(&server).await?;
+    let base = pair.position.epoch;
+    // The governor permits 30 at once and replenishes one slot every
+    // two seconds. Signed renewals take time. Bound every acceptance
+    // and the first refusal against the actual interval of submission.
+    let mut start = None;
+    let mut first_reply = None;
+    let mut accepted = 0;
+    loop {
+        let draft = pair.renewal().await?;
+        let mutation = pair.kim.upload(&draft).await;
+        let before = std::time::Instant::now();
+        let earliest = *start.get_or_insert(before);
+        let answer = pair.kim.ask(Request::Submit { mutation }).await;
+        let after = std::time::Instant::now();
+        let latest = *first_reply.get_or_insert(after);
+        match answer {
+            Event::Status { status } => {
+                assert!(status.answers(draft.attempt(), draft.submission()));
+                assert_eq!(status.outcome, Outcome::Accepted);
+                accepted += 1;
+                assert!(accepted <= 30 + after.duration_since(earliest).as_secs() / 2);
+                assert!(accepted <= 64, "no limit");
+                assert_eq!(status.current.epoch, base + accepted);
+                assert!(pair.kim.device.settle(&status)?);
+                pair.position = status.current;
+                pair.last = draft;
+            }
+            Event::Refused { request, reason } => {
+                assert_eq!(reason, Reason::Unavailable);
+                assert_eq!(request, draft.submission());
+                assert!(accepted >= 30 + before.duration_since(latest).as_secs() / 2);
+                break;
+            }
+            _ => panic!("unexpected renewal answer"),
+        }
+    }
+    let Event::Status { status } = pair
+        .kim
+        .ask(Request::Status {
+            attempt: pair.last.attempt().clone(),
+            submission: pair.last.submission(),
+        })
+        .await
+    else {
+        panic!("quota hid the receipt")
+    };
+    assert_eq!(status.current.epoch, base + accepted);
+    Ok(())
+}
+
 pub(super) async fn contact(server: &Server) -> (Person, Person, RoomKey) {
     let pair = signed_contact(server).await.unwrap();
     (pair.kim.person, pair.sam.person, pair.key)

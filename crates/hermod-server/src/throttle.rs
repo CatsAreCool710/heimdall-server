@@ -604,6 +604,7 @@ mod tests {
 
     #[test]
     fn commits_are_limited_per_account() {
+        assert_eq!(COMMITS_PER_MINUTE, 30);
         let t = CommitLimit::default();
         let other_login = t.clone();
         for _ in 0..COMMITS_PER_MINUTE {
