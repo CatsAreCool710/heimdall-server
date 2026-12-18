@@ -1,5 +1,6 @@
 use super::*;
 mod guests;
+mod history_tests;
 mod identity;
 mod leaving;
 mod moves;

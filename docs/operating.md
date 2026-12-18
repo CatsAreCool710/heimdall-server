@@ -496,6 +496,12 @@ were offline, encrypted: it stores the bytes but cannot read or play
 them, and does not store who sent each one. It also keeps Admins'
 announcements for people who were not logged in.
 
+When a member shares history keys with a new device, the server
+queues the encrypted reply for that device. If the connection's
+queue closes before it accepts the whole reply, the reply stays
+available within the same seven-day window. A second device on
+the same account has its own reply.
+
 ### How much is kept
 
 Each conversation's history is limited at four levels. Each level can

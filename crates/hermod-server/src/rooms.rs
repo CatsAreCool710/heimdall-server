@@ -252,13 +252,6 @@ pub struct Rooms {
     relay: Option<Relay>,
 }
 
-fn send_to(tx: &Sink, event: &RoomEvent) {
-    let _ = match tx {
-        Sink::Device(tx) => tx.send(Outbound::Text(wrap(event))),
-        Sink::Link { tx, conn, .. } => tx.send(Outbound::Text(link_events(vec![*conn], event))),
-    };
-}
-
 /// A room event as sent to another server, for its connections `to`.
 fn link_events(to: Vec<u64>, event: &RoomEvent) -> String {
     serde_json::to_string(&LinkFrame::Events {
@@ -521,9 +514,19 @@ impl Rooms {
     }
 
     pub fn send(&self, conn: RoomConnId, event: &RoomEvent) {
-        if let Some(c) = self.conns.get(&conn) {
-            send_to(&c.tx, event);
+        self.try_send(conn, event);
+    }
+
+    /// History must wait for the next connection if this queue closed.
+    pub(crate) fn try_send(&self, conn: RoomConnId, event: &RoomEvent) -> bool {
+        let Some(c) = self.conns.get(&conn) else {
+            return false;
+        };
+        match &c.tx {
+            Sink::Device(tx) => tx.send(Outbound::Text(wrap(event))),
+            Sink::Link { tx, conn, .. } => tx.send(Outbound::Text(link_events(vec![*conn], event))),
         }
+        .is_ok()
     }
 
     /// Sends to the room's connections, but not `except`.
