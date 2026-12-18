@@ -31,12 +31,8 @@ pub(in crate::db) async fn freeze(
 ) -> anyhow::Result<bool> {
     let room = m.room;
     let Some(live) = live::Live::load(conn, room).await? else {
-        return Ok(!sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM room_generations WHERE room=?)",
-        )
-        .bind(room)
-        .fetch_one(conn)
-        .await?);
+        // An unopened or frozen group cannot authenticate a move.
+        return Ok(false);
     };
     let Some((user, session)) = m.actor else {
         return Ok(false);

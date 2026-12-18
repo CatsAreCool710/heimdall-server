@@ -195,7 +195,7 @@ enum LinkState {
     Down(LookupProblem),
 }
 
-/// A device's request to open a room, held until the link is up.
+/// A device's first request, held until the link is up.
 struct Ask {
     conn: RoomConnId,
     intro: LinkFrame,
@@ -354,6 +354,11 @@ impl Uplink {
         }
     }
 
+    fn knows(&self, conn: RoomConnId) -> bool {
+        self.told.contains(&conn)
+            || matches!(&self.state, LinkState::Dialing(asks) if asks.iter().any(|ask| ask.conn == conn))
+    }
+
     /// Whether no device has a room open on the link, or is opening one.
     fn is_idle(&self) -> bool {
         self.open.is_empty() && self.opening.is_empty()
@@ -387,10 +392,6 @@ fn room_of(request: &RoomRequest) -> Option<&str> {
         | R::Leave { room }
         | R::LeaveChannel { room, .. }
         | R::Close { room }
-        | R::Fetch { room, .. }
-        | R::Tree { room, .. }
-        | R::Create { room, .. }
-        | R::Commit { room, .. }
         | R::DueRefused { room, .. }
         | R::Post { room, .. }
         | R::TalkStart { room, .. }
@@ -443,6 +444,11 @@ fn room_of(request: &RoomRequest) -> Option<&str> {
 fn event_room(event: &RoomEvent) -> Result<Option<&str>, ()> {
     use RoomEvent as E;
     Ok(Some(match event {
+        E::Group { hub: None, answer }
+            if !matches!(answer.as_ref(), hermod_proto::wire::Event::Ownership { .. }) =>
+        {
+            return Ok(None);
+        }
         E::Group { .. } => return Err(()),
         E::Opened { room, .. }
         | E::Limits { room, .. }
@@ -467,11 +473,6 @@ fn event_room(event: &RoomEvent) -> Result<Option<&str>, ()> {
         | E::Joined { room, .. }
         | E::Left { room, .. }
         | E::Closed { room }
-        | E::State { room, .. }
-        | E::Tree { room, .. }
-        | E::Accepted { room, .. }
-        | E::Rejected { room, .. }
-        | E::Committed { room, .. }
         | E::Posted { room, .. }
         | E::TalkGranted { room, .. }
         | E::Busy { room, .. }
@@ -505,6 +506,19 @@ fn event_room(event: &RoomEvent) -> Result<Option<&str>, ()> {
     }))
 }
 
+/// Answer locally when a group request cannot reach its selected host.
+/// Never turn a transport failure into an authoritative rejection.
+fn unavailable(hub: &str, digest: Option<hermod_proto::record::Digest>) -> RoomEvent {
+    let mut event = rooms::turned_away(
+        digest,
+        "Check this device and its connection to the hosting server.".into(),
+    );
+    if let RoomEvent::Group { hub: source, .. } = &mut event {
+        *source = Some(hub.to_owned());
+    }
+    event
+}
+
 /// Takes a device's room request if it is about a room another server
 /// hosts, and gives it back if it is this server's to handle.
 pub(crate) async fn route(
@@ -517,6 +531,112 @@ pub(crate) async fn route(
     let send = |event: RoomEvent| state.rooms.lock().send(conn, &event);
     let federation = state.federation.clone();
     match request {
+        RoomRequest::Group {
+            hub: Some(hub),
+            session,
+            action,
+        } if hub != state.config.domain => {
+            let local = &state.config.domain;
+            let digest = if let hermod_proto::wire::Request::Submit { mutation } = action.as_ref() {
+                Some(mutation.digest())
+            } else {
+                None
+            };
+            let refused = || {
+                send(unavailable(&hub, digest));
+                None
+            };
+            let Some(federation) = federation else {
+                return refused();
+            };
+            if state.db.is_local_account(user_id).await.unwrap_or(true) || !federation.allows(&hub)
+            {
+                return refused();
+            }
+            let Some(intro) = introduction(state, conn, user_id, challenge).await else {
+                return refused();
+            };
+            let LinkFrame::Conn {
+                login: Some(login), ..
+            } = &intro
+            else {
+                return refused();
+            };
+            if !action.routed(&hub, local, login, session) {
+                return refused();
+            }
+            if let hermod_proto::wire::Request::Bind { proof } = action.as_ref() {
+                let Ok(Some(list)) = state.db.device_list(user_id).await else {
+                    return refused();
+                };
+                if !proof.binding.current(&list) {
+                    return refused();
+                }
+            }
+            let can_dial = matches!(
+                action.as_ref(),
+                hermod_proto::wire::Request::Challenge { .. }
+                    | hermod_proto::wire::Request::ContactIdentity { .. }
+                    | hermod_proto::wire::Request::Proposer { .. }
+                    | hermod_proto::wire::Request::Leave { .. }
+            );
+            let request = RoomRequest::Group {
+                hub: Some(hub.clone()),
+                session,
+                action,
+            };
+            let name: Arc<str> = hub.as_str().into();
+            let mut following = federation.follow.state.lock();
+            if !can_dial
+                && !following
+                    .links
+                    .get(&name)
+                    .is_some_and(|l| l.told.contains(&conn))
+            {
+                drop(following);
+                return refused();
+            }
+            let most = state.config.limits.rooms_per_connection;
+            if !following
+                .links
+                .get(&name)
+                .is_some_and(|link| link.knows(conn))
+                && following
+                    .links
+                    .values()
+                    .filter(|link| link.knows(conn))
+                    .count()
+                    >= most
+            {
+                drop(following);
+                return refused();
+            }
+            let link = uplink(&mut following, state, &federation, &name);
+            match &mut link.state {
+                LinkState::Dialing(asks)
+                    if asks.iter().filter(|a| a.conn == conn).count() < most =>
+                {
+                    asks.push(Ask {
+                        conn,
+                        intro,
+                        request,
+                    });
+                    return None;
+                }
+                LinkState::Up(tx)
+                    if (link.told.contains(&conn) || tx.send(frame(&intro)).is_ok())
+                        && tx
+                            .send(frame(&LinkFrame::Request { conn, request }))
+                            .is_ok() =>
+                {
+                    link.told.insert(conn);
+                    return None;
+                }
+                _ => {}
+            }
+            drop(following);
+            refused()
+        }
         RoomRequest::Open {
             room,
             hub: Some(hub),
@@ -555,7 +675,15 @@ pub(crate) async fn route(
                 accept,
                 keep,
             };
-            open(state, &federation, conn, challenge, wanted);
+            if let Some(intro) = introduction(state, conn, user_id, challenge).await {
+                open(state, &federation, conn, challenge, wanted, intro);
+            } else {
+                send(RoomEvent::Error {
+                    room: None,
+                    request: None,
+                    message: "Check this device and sign in again.".into(),
+                });
+            }
             None
         }
         RoomRequest::Visibility { hidden } => {
@@ -623,7 +751,7 @@ pub(crate) async fn route(
                 following.drop_open(conn, room, &hub);
                 return Some(request);
             }
-            let change = rooms::changed_room(&request).map(str::to_string);
+            let change = rooms::submission(&request);
             if let Err(e) = for_hub(state, &federation, conn, user_id, &hub, request).await {
                 tracing::error!("a request about a room on another server: {e:#}");
                 send(rooms::turned_away(change, "server error".into()));
@@ -631,6 +759,67 @@ pub(crate) async fn route(
             None
         }
     }
+}
+
+/// Take the device from the login, never from the proof the client
+/// is asking us to forward. The host verifies that proof separately.
+async fn introduction(
+    state: &AppState,
+    conn: RoomConnId,
+    user: i64,
+    challenge: &[u8],
+) -> Option<LinkFrame> {
+    let (account, hidden, device) = {
+        let rooms = state.rooms.lock();
+        (
+            rooms.account(conn),
+            rooms.hidden(conn),
+            rooms.login_device(conn, user),
+        )
+    };
+    let host = &state.config.domain;
+    if hermod_proto::account_of_server(&account, host).as_ref() != Some(&account) {
+        return None;
+    }
+    let login = if let Some(device) = device {
+        state
+            .db
+            .federating_principal(user, &account, host)
+            .await
+            .ok()?
+            .map(|account| Box::new(hermod_proto::binding::RemoteLogin { account, device }))
+    } else {
+        None
+    };
+    Some(LinkFrame::Conn {
+        conn,
+        account,
+        login,
+        challenge: challenge.to_vec(),
+        hidden,
+    })
+}
+
+fn uplink<'a>(
+    following: &'a mut Following,
+    state: &AppState,
+    federation: &Arc<Federation>,
+    hub: &Arc<str>,
+) -> &'a mut Uplink {
+    following.links.entry(hub.clone()).or_insert_with(|| {
+        tokio::spawn(run_uplink(state.clone(), federation.clone(), hub.clone()));
+        Uplink {
+            state: LinkState::Dialing(Vec::new()),
+            told: HashSet::new(),
+            opening: HashSet::new(),
+            open: HashSet::new(),
+            waiting: HashSet::new(),
+            streams: HashMap::new(),
+            early: Vec::new(),
+            idle: Arc::default(),
+            voice: Voice::default(),
+        }
+    })
 }
 
 /// A room a device asks to open at another server.
@@ -658,6 +847,7 @@ fn open(
     conn: RoomConnId,
     challenge: &[u8],
     wanted: Wanted,
+    intro: LinkFrame,
 ) {
     let Wanted {
         room,
@@ -684,10 +874,7 @@ fn open(
         return refuse("That is not a server's domain.");
     };
     // Checked here as the hub will: nothing that fails is passed on.
-    let (account, hidden) = {
-        let rooms = state.rooms.lock();
-        (rooms.account(conn), rooms.hidden(conn))
-    };
+    let account = state.rooms.lock().account(conn);
     let at_now = u64::try_from(now()).unwrap_or(0);
     let proved = at.is_some_and(|at| {
         at.abs_diff(at_now) <= REMOTE_PROOF_SECONDS
@@ -706,7 +893,18 @@ fn open(
     let hub: Arc<str> = hub.into();
     let mut following = federation.follow.state.lock();
     let most = state.config.limits.rooms_per_connection;
-    if following.opens.get(&conn).is_some_and(|o| o.len() >= most) {
+    if following.opens.get(&conn).is_some_and(|o| o.len() >= most)
+        || (!following
+            .links
+            .get(&hub)
+            .is_some_and(|link| link.knows(conn))
+            && following
+                .links
+                .values()
+                .filter(|link| link.knows(conn))
+                .count()
+                >= most)
+    {
         return refuse("Too many conversations open.");
     }
     if let Some(watch) = watch.filter(|w| w.len() <= rooms::MAX_WATCH) {
@@ -726,28 +924,12 @@ fn open(
         accept,
         keep,
     };
-    let intro = LinkFrame::Conn {
-        conn,
-        account,
-        challenge: challenge.to_vec(),
-        hidden,
-    };
-    let link = following.links.entry(hub.clone()).or_insert_with(|| {
-        tokio::spawn(run_uplink(state.clone(), federation.clone(), hub.clone()));
-        Uplink {
-            state: LinkState::Dialing(Vec::new()),
-            told: HashSet::new(),
-            opening: HashSet::new(),
-            open: HashSet::new(),
-            waiting: HashSet::new(),
-            streams: HashMap::new(),
-            early: Vec::new(),
-            idle: Arc::default(),
-            voice: Voice::default(),
-        }
-    });
+    let link = uplink(&mut following, state, federation, &hub);
     let problem = match &mut link.state {
         LinkState::Dialing(asks) => {
+            if asks.iter().filter(|a| a.conn == conn).count() >= most {
+                return refuse("Too many conversations open.");
+            }
             asks.push(Ask {
                 conn,
                 intro,
@@ -793,7 +975,7 @@ async fn for_hub(
     let db = &state.db;
     let send = |event: RoomEvent| state.rooms.lock().send(conn, &event);
     let pass = |request: RoomRequest| {
-        let change = rooms::changed_room(&request).map(str::to_string);
+        let change = rooms::submission(&request);
         let following = federation.follow.state.lock();
         let sent = following
             .links
@@ -1252,6 +1434,7 @@ async fn run_uplink(state: AppState, federation: Arc<Federation>, hub: Arc<str>)
         // Whoever had a room there, or asked for one, is told, and told
         // again when the hub is back.
         let mut told: Vec<(RoomConnId, String)> = Vec::new();
+        let mut failed = Vec::new();
         {
             let mut following = federation.follow.state.lock();
             let Some(link) = following.links.get_mut(&hub) else {
@@ -1261,6 +1444,8 @@ async fn run_uplink(state: AppState, federation: Arc<Federation>, hub: Arc<str>)
                 for ask in asks.drain(..) {
                     if let RoomRequest::Open { room, .. } = ask.request {
                         told.push((ask.conn, room));
+                    } else {
+                        failed.push((ask.conn, unavailable(&hub, rooms::submission(&ask.request))));
                     }
                 }
             }
@@ -1280,6 +1465,9 @@ async fn run_uplink(state: AppState, federation: Arc<Federation>, hub: Arc<str>)
         }
         {
             let rooms = state.rooms.lock();
+            for (conn, event) in failed {
+                rooms.send(conn, &event);
+            }
             for (conn, room) in told {
                 rooms.send(
                     conn,
@@ -1449,13 +1637,9 @@ where
         // for a device that joins it apart, as one near the largest is
         // several megabytes, and not as a room event.
         let bytes = u32::try_from(text.len()).unwrap_or(u32::MAX);
-        let tree = matches!(
-            frame_,
-            LinkFrame::Events {
-                event: RoomEvent::Tree { .. },
-                ..
-            }
-        );
+        let tree = matches!(&frame_,LinkFrame::Events{
+            event:RoomEvent::Group {hub:None, answer},..
+        } if matches!(answer.as_ref(),hermod_proto::wire::Event::Part{part} if part.manifest.object==hermod_proto::objects::Object::PublicTree));
         let limit = if tree {
             &federation.limits.hub_tree_bytes
         } else {
@@ -1548,6 +1732,19 @@ async fn pass_event(
     };
     let room = room.map(str::to_string);
     let follow = &federation.follow;
+    let mut event = event;
+    if let RoomEvent::Group {
+        hub: source,
+        answer,
+    } = &mut event
+    {
+        if let hermod_proto::wire::Event::Challenge { challenge } = answer.as_ref()
+            && (challenge.hub != hub.as_ref() || challenge.home != state.config.domain)
+        {
+            return Ok(());
+        }
+        *source = Some(hub.to_string());
+    }
     match event {
         RoomEvent::Opened {
             room,
@@ -2009,6 +2206,7 @@ async fn put_out(
     let conns = state.rooms.lock().conns_of_users(local);
     let mut unwatch: Vec<(String, String)> = Vec::new();
     let mut told: Vec<(RoomConnId, String, Arc<str>)> = Vec::new();
+    let mut failed = Vec::new();
     {
         let mut following = federation.follow.state.lock();
         for conn in conns {
@@ -2058,6 +2256,8 @@ async fn put_out(
                         }
                         if let RoomRequest::Open { room, .. } = &ask.request {
                             asked.push(room.clone());
+                        } else {
+                            failed.push((conn, unavailable(hub, rooms::submission(&ask.request))));
                         }
                         false
                     });
@@ -2069,6 +2269,9 @@ async fn put_out(
                 told.extend(asked.into_iter().map(|room| (conn, room, hub.clone())));
             }
         }
+    }
+    for (conn, reply) in failed {
+        state.rooms.lock().send(conn, &reply);
     }
     for (conn, room, hub) in told {
         state.rooms.lock().send(conn, &event(room, &hub));

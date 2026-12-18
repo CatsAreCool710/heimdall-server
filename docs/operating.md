@@ -976,8 +976,30 @@ membership ends. For every join with a link your server keeps
 `join_tickets.record`, the link as its maker signed it,
 `channel_members.join_ticket`, the signed link a member joined with,
 and `channel_members.join_accept`, what the member's app signed to
-join. `room_commits.accept` is what a member signed, kept with that
-member's changes to the encrypted group.
+join. The joining device seals the signed ticket and acceptance in
+its join note. Group replay keeps the sealed note with that change.
+Later renewals carry no copy of it.
+
+Migration 0044 drops the old commit journal. It has no evidence for
+verified replay. A room awaiting adoption keeps its last sealed head
+until adoption or retirement. The server reads the room's epoch for
+ordinary checks and serves verified snapshots only to bound devices.
+
+### Devices on other servers
+
+A follower introduces the account and device from the local login.
+The host issues a fresh challenge on that connection. It checks the
+device signature against the signed list and the home server's key
+log before binding a session. The follower identifies the server
+that answered. It keeps no public tree. Reconnecting requires a
+fresh challenge. A device still needs a place in the group to send.
+
+Migration 0045 records the latest verified remote list, account
+lifetime and identity. A conflicting list at the same version or
+an older version cannot replace it. The host sweeps unused entries
+after a day, retaining those needed for occupied leaves, channel
+places or confirmed contacts. Remote accounts have the same daily
+room creation limit as local ones.
 
 ### Listeners
 

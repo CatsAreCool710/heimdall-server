@@ -4,6 +4,10 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Route signed group requests to the selected host. Bind remote sessions to the login device and the account's signed directory. Migration 0045 records verified remote lists and limits daily remote starts.
+
+- Use the signed group transport for all MLS changes. Migration 0044 drops the unsigned commit journal. The sealed head of a group awaiting adoption stays frozen.
+
 - Exercise private key changes, public renames and offline retirement with admitted devices. A changed device list requires a fresh proof before a move.
 
 - Keep a joiner's encrypted history bundle available when the outgoing queue closes. Check delivery separately for each device on the account.

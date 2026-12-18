@@ -26,7 +26,7 @@ pub(super) mod contacts;
 pub(super) mod expiry;
 mod idle;
 pub(super) mod leaving;
-mod lists;
+pub(super) mod lists;
 mod live;
 pub(super) mod moves;
 mod nomination;

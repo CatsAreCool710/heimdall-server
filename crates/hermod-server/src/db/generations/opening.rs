@@ -165,7 +165,7 @@ async fn only_an_existing_member_open_stops_the_cutover_timer() -> anyhow::Resul
         }
         let keep = matches!(case, "stale before" | "current after");
         if case == "deadline before" {
-            assert!(db.room(&room).await?.is_none());
+            assert!(db.room_epoch(&room).await?.is_none());
             assert!(
                 awaiting(&mut *db.pool.acquire().await?, &room)
                     .await?
@@ -179,7 +179,7 @@ async fn only_an_existing_member_open_stops_the_cutover_timer() -> anyhow::Resul
     db.retire_unopened(cutover + hermod_proto::wire::ADOPTION_SECONDS)
         .await?;
     for (room, keep) in rooms_opened {
-        assert_eq!(db.room(&room).await?.is_some(), keep);
+        assert_eq!(db.room_epoch(&room).await?.is_some(), keep);
     }
     Ok(())
 }

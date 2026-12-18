@@ -13,11 +13,10 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use hermod_proto::{
-    AudioDown, AudioUp, ECHO_STREAM, LookupProblem, MAX_GROUP_MESSAGE, MAX_HISTORY_BATCH,
-    MAX_HISTORY_ITEM, MAX_MESSAGE, MAX_MOVE_NOTE, MAX_NOTE, MAX_SEALED_WELCOME, MAX_SEEN_ITEM,
-    MAX_TREE, REMOTE_PROOF_SECONDS, Reach, Retention, RoomEvent, RoomKind, RoomRequest,
-    SEEN_CONTACTS_ONLY, ServerMessage, ServerRole, TREE_PART, valid_room, verify_remote_room_proof,
-    verify_room_proof,
+    AudioDown, AudioUp, ECHO_STREAM, LookupProblem, MAX_HISTORY_BATCH, MAX_HISTORY_ITEM,
+    MAX_MESSAGE, MAX_MOVE_NOTE, MAX_NOTE, MAX_SEALED_WELCOME, MAX_SEEN_ITEM, REMOTE_PROOF_SECONDS,
+    Reach, Retention, RoomEvent, RoomKind, RoomRequest, SEEN_CONTACTS_ONLY, ServerMessage,
+    ServerRole, valid_room, verify_remote_room_proof, verify_room_proof,
 };
 
 use hermod_proto::due::{ACTION_SKEW_SECONDS, ActionKind, Due, SignedChannelAction};
@@ -26,7 +25,7 @@ use hermod_proto::moderation::{Admin, ChannelState, Level};
 use hermod_proto::moderation::{PacketLength, VoiceQuality};
 
 use crate::AppState;
-use crate::db::{MAX_FETCH_COMMITS, Window};
+use crate::db::Window;
 use crate::history::{self, Recording};
 use crate::hub::{OutTx, Outbound};
 
@@ -47,10 +46,6 @@ pub(crate) const MAX_WATCH: usize = 64;
 
 /// Longest push endpoint URL.
 const MAX_ENDPOINT: usize = 1024;
-
-/// Most bytes of commits one Fetch passes on ([`MAX_FETCH_COMMITS`] at
-/// most). Further behind, the device joins afresh from the GroupInfo.
-const MAX_FETCH_BYTES: usize = 1 << 20;
 
 /// After the server cuts a turn for running too long, the same connection
 /// waits this long before it may take the floor again, so others get a go.
@@ -119,7 +114,9 @@ pub(crate) mod binding;
 pub(crate) mod nomination;
 
 struct RoomConn {
-    /// The local login's registered device, never taken from a room request.
+    /// The follower's login is a hint until the challenge succeeds.
+    remote_login: Option<Box<hermod_proto::binding::RemoteLogin>>,
+    /// The login's registered device, never taken from a room request.
     key_device: Option<String>,
     binding: binding::Binding,
     tx: Sink,
@@ -144,32 +141,11 @@ struct RoomConn {
     /// told this one opened or left, nor given its number when they open
     /// the room ([`RoomRequest::Visibility`]).
     hidden: bool,
-    /// The ratchet tree coming for this connection's next `Create` or
-    /// `Commit` ([`RoomRequest::Tree`]). One at a time: a part for
-    /// another room or epoch starts another.
-    tree: Option<StagedTree>,
     /// How long the account keeps history, as its device said when it
     /// opened each room ([`RoomRequest::Open`]): what it is handed when
     /// it joins is no more.
     keeps: HashMap<String, Retention>,
 }
-
-/// A ratchet tree as its parts come in.
-struct StagedTree {
-    room: String,
-    epoch: u64,
-    data: Vec<u8>,
-    /// Its last part came.
-    whole: bool,
-    /// A part was too large, or all of them were: the tree is dropped.
-    /// Its `Create` or `Commit` is still taken, so a group past the cap
-    /// can still take people out, and the room keeps no tree, so no one
-    /// joins until a later commit's tree fits.
-    too_large: bool,
-}
-
-/// Why a `Create` or `Commit` is turned away for its tree.
-const NO_TREE: &str = "Something went wrong (the group's tree did not all come). Try again.";
 
 /// Whether a connection is of an account kept out of public channels:
 /// one of this server's by id, or one of another server's by address.
@@ -412,6 +388,7 @@ impl Rooms {
         self.conns.insert(
             self.next_conn,
             RoomConn {
+                remote_login: None,
                 key_device,
                 binding: binding::Binding::default(),
                 tx,
@@ -424,7 +401,6 @@ impl Rooms {
                 voice_timing: VoiceTiming::default(),
                 cut_at: None,
                 hidden: false,
-                tree: None,
                 keeps: HashMap::new(),
             },
         );
@@ -660,6 +636,24 @@ impl Rooms {
             .unwrap_or_default()
     }
 
+    pub(crate) fn remote_login(
+        &mut self,
+        conn: RoomConnId,
+        login: Option<Box<hermod_proto::binding::RemoteLogin>>,
+    ) {
+        if let Some(c) = self.conns.get_mut(&conn).filter(|c| c.user_id < 0) {
+            c.remote_login = login;
+        }
+    }
+
+    pub(crate) fn login_device(&self, conn: RoomConnId, user: i64) -> Option<String> {
+        self.conns
+            .get(&conn)
+            .filter(|c| c.user_id == user && user > 0)?
+            .key_device
+            .clone()
+    }
+
     /// Puts the accounts the channel's rules do not allow out of its room.
     /// Returns the push watches their connections listened with, to be
     /// deleted: a banned account is not woken about the room.
@@ -767,7 +761,6 @@ impl Rooms {
             }
             if let Some(c) = self.conns.get_mut(&id) {
                 c.keys.clear();
-                c.tree = None;
                 c.keeps.clear();
                 c.binding = binding::Binding::default();
             }
@@ -821,9 +814,6 @@ impl Rooms {
                 c.rooms.remove(room);
                 c.keys.remove(room);
                 c.keeps.remove(room);
-                if c.tree.as_ref().is_some_and(|t| t.room == room) {
-                    c.tree = None;
-                }
                 c.binding.forget(room);
                 if c.talk.as_ref().is_some_and(|(r, _, _)| r == room) {
                     c.talk = None;
@@ -853,82 +843,6 @@ impl Rooms {
     /// The auth key `conn` opened the room with.
     pub fn pending_key(&self, conn: RoomConnId, room: &str) -> Option<Vec<u8>> {
         self.conns.get(&conn)?.keys.get(room).cloned()
-    }
-
-    /// Takes a part of the ratchet tree a connection is sending for
-    /// `room` at `epoch` ([`RoomRequest::Tree`]). A part for another room
-    /// or epoch than the one coming, or after its last, starts another.
-    fn tree_part(&mut self, conn: RoomConnId, room: String, epoch: u64, data: &[u8], more: bool) {
-        let Some(c) = self.conns.get_mut(&conn) else {
-            return;
-        };
-        let same = c
-            .tree
-            .as_ref()
-            .is_some_and(|t| t.room == room && t.epoch == epoch && !t.whole);
-        if !same {
-            c.tree = Some(StagedTree {
-                room,
-                epoch,
-                data: Vec::new(),
-                whole: false,
-                too_large: false,
-            });
-        }
-        let tree = c.tree.as_mut().expect("just set");
-        tree.whole = !more;
-        if tree.too_large {
-            return;
-        }
-        if data.len() > TREE_PART || tree.data.len() + data.len() > MAX_TREE {
-            tree.too_large = true;
-            tree.data = Vec::new();
-            return;
-        }
-        tree.data.extend_from_slice(data);
-    }
-
-    /// The whole ratchet tree a connection sent for `room` at `epoch`,
-    /// taken, or why there is none. One too large to keep is empty.
-    fn take_tree(
-        &mut self,
-        conn: RoomConnId,
-        room: &str,
-        epoch: u64,
-    ) -> Result<Vec<u8>, &'static str> {
-        let Some(c) = self.conns.get_mut(&conn) else {
-            return Err(NO_TREE);
-        };
-        match c.tree.take() {
-            Some(t) if t.room == room && t.epoch == epoch && t.whole => Ok(t.data),
-            other => {
-                // A tree for another room or epoch stays for its own.
-                c.tree = other;
-                Err(NO_TREE)
-            }
-        }
-    }
-
-    /// Passes an accepted commit to the room's other connections, with
-    /// what the sender's account signed to join with a ticket.
-    pub fn committed(
-        &self,
-        conn: RoomConnId,
-        room: &str,
-        epoch: u64,
-        commit: Vec<u8>,
-        accept: Option<hermod_proto::JoinAccept>,
-    ) {
-        self.broadcast(
-            room,
-            Some(conn),
-            &RoomEvent::Committed {
-                room: room.to_string(),
-                epoch,
-                commit,
-                accept,
-            },
-        );
     }
 
     pub fn post(&self, conn: RoomConnId, room: &str, to: Option<u32>, data: Vec<u8>) {
@@ -1893,16 +1807,6 @@ impl RoomLocks {
     }
 }
 
-fn reject(state: &AppState, conn: RoomConnId, room: String, reason: &str) {
-    state.rooms.lock().send(
-        conn,
-        &RoomEvent::Rejected {
-            room,
-            reason: reason.to_string(),
-        },
-    );
-}
-
 /// Handles one request; failures in the database are logged and reported
 /// as a server error.
 /// `user_id` is the connection's account, for its limits.
@@ -1953,7 +1857,7 @@ async fn answer(
     challenge: &[u8],
     request: RoomRequest,
 ) {
-    let change = changed_room(&request).map(str::to_string);
+    let change = submission(&request);
     if let Err(e) = handle_inner(state, conn, who, challenge, request).await {
         tracing::error!("room request: {e:#}");
         state
@@ -1963,24 +1867,29 @@ async fn answer(
     }
 }
 
-/// The room whose group `request` changes, if it is a `Create` or a
-/// `Commit`: the device that sent it waits for `Accepted` or `Rejected`
-/// for that room, and sends nothing else for it until then.
-pub(crate) fn changed_room(request: &RoomRequest) -> Option<&str> {
-    match request {
-        RoomRequest::Create { room, .. } | RoomRequest::Commit { room, .. } => Some(room),
+/// Transport errors never settle a mutation. A sender checks Status
+/// with this submission digest before retrying the same attempt.
+pub(crate) fn submission(request: &RoomRequest) -> Option<hermod_proto::record::Digest> {
+    let RoomRequest::Group { action, .. } = request else {
+        return None;
+    };
+    match action.as_ref() {
+        hermod_proto::wire::Request::Submit { mutation } => Some(mutation.digest()),
         _ => None,
     }
 }
 
-/// What a device hears when its request was not handled: for a change to
-/// a room's group ([`changed_room`]), `Rejected` for that room, so it
-/// stops waiting and tries again; otherwise an error.
-pub(crate) fn turned_away(change: Option<String>, message: String) -> RoomEvent {
+pub(crate) fn turned_away(
+    change: Option<hermod_proto::record::Digest>,
+    message: String,
+) -> RoomEvent {
     match change {
-        Some(room) => RoomEvent::Rejected {
-            room,
-            reason: message,
+        Some(request) => RoomEvent::Group {
+            hub: None,
+            answer: Box::new(hermod_proto::wire::Event::Refused {
+                request,
+                reason: hermod_proto::proposed::Reason::Unavailable,
+            }),
         },
         None => RoomEvent::Error {
             room: None,
@@ -2117,17 +2026,13 @@ pub(crate) fn checked_watch(
 fn not_for_remote(request: &RoomRequest) -> Option<&'static str> {
     use RoomRequest as R;
     match request {
-        R::Group { .. } => Some("A bound room session is required."),
+        R::Group { .. } => None,
         R::CloseChannel { .. } => Some("Only a local Owner can delete the channel."),
         R::Open { .. }
         | R::Leave { .. }
         | R::LeaveChannel { .. }
         | R::Visibility { .. }
         | R::Close { .. }
-        | R::Fetch { .. }
-        | R::Tree { .. }
-        | R::Create { .. }
-        | R::Commit { .. }
         | R::DueRefused { .. }
         | R::Post { .. }
         | R::Message { .. }
@@ -2264,21 +2169,15 @@ async fn handle_inner(
     // those who have it open: anyone else gets what a request for a
     // room that is not open gets, and does not learn from it that the
     // room is one a channel left.
-    if let Some((room, group)) = refused_if_moved(&request)
+    if let Some(room) = refused_if_moved(&request)
         && open(room)
         && state.rooms.lock().is_moved(room)
     {
-        let reason = "The channel moved. Open it again.";
-        if group {
-            reject(state, conn, room.to_string(), reason);
-        } else {
-            send(RoomEvent::Error {
-                room: None,
-                request: None,
-                message: reason.into(),
-            });
-        }
-        return Ok(());
+        return Ok(send(RoomEvent::Error {
+            room: None,
+            request: None,
+            message: "The channel moved. Open it again.".into(),
+        }));
     }
     if who.remote
         && let Some(message) = not_for_remote(&request)
@@ -2290,9 +2189,25 @@ async fn handle_inner(
         }));
     }
     match request {
-        RoomRequest::Group { session, action } => {
+        RoomRequest::Group {
+            hub,
+            session,
+            action,
+        } => {
+            if hub
+                .as_ref()
+                .is_some_and(|host| host != &state.config.domain)
+                || (who.remote && hub.is_none())
+            {
+                return Ok(send(RoomEvent::Error {
+                    room: None,
+                    request: None,
+                    message: "That request belongs on another server.".into(),
+                }));
+            }
             match binding::control(state, conn, user_id, session, *action).await? {
                 Some(answer) => send(RoomEvent::Group {
+                    hub: None,
                     answer: Box::new(answer),
                 }),
                 None => send(RoomEvent::Error {
@@ -3034,7 +2949,7 @@ async fn handle_inner(
                     message: "This channel's rules have no welcome message.".into(),
                 }));
             }
-            if db.room(&room).await?.map(|(_, e, _)| e) != Some(epoch) {
+            if db.room_epoch(&room).await? != Some(epoch) {
                 return Ok(send(RoomEvent::Error {
                     room: Some(room.clone()),
                     request: Some("set_welcome".into()),
@@ -3237,7 +3152,7 @@ async fn handle_inner(
             }
             // The id is a hash of the auth key, so a key that fits the id
             // is the room's own, whether or not the room exists yet.
-            let stored = db.room(&room).await?;
+            let stored = db.room_epoch(&room).await?;
             let proved = if who.remote {
                 remote_proof(
                     state,
@@ -4043,216 +3958,6 @@ async fn handle_inner(
             }
             state.rooms.lock().closed(&room);
         }
-        RoomRequest::Fetch { room, from_epoch } => {
-            if !open(&room) {
-                reject(state, conn, room, "Open the conversation first.");
-                return Ok(());
-            }
-            let Some((epoch, info, tree)) = db.room_group(&room).await? else {
-                send(RoomEvent::State {
-                    room,
-                    epoch: None,
-                    commits: vec![],
-                    group_info: None,
-                });
-                return Ok(());
-            };
-            let mut commits = Vec::new();
-            let mut caught_up = false;
-            if let Some(from) =
-                from_epoch.filter(|f| *f <= epoch && epoch - *f <= MAX_FETCH_COMMITS)
-            {
-                let found = db.room_commits(&room, from).await?;
-                let bytes: usize = found.iter().map(|c| c.commit.len()).sum();
-                // With any gone, or too many to send, the device joins
-                // afresh instead.
-                if found.len() as u64 == epoch - from && bytes <= MAX_FETCH_BYTES {
-                    commits = found;
-                    caught_up = true;
-                }
-            }
-            send(RoomEvent::State {
-                room: room.clone(),
-                epoch: Some(epoch),
-                commits,
-                group_info: (!caught_up).then_some(info),
-            });
-            // A device that joins needs the tree too, in parts.
-            // A room with no tree, as one that grew past the cap, sends
-            // one empty part.
-            if !caught_up {
-                let parts: Vec<&[u8]> = if tree.is_empty() {
-                    vec![&[]]
-                } else {
-                    tree.chunks(TREE_PART).collect()
-                };
-                let last = parts.len() - 1;
-                for (n, part) in parts.into_iter().enumerate() {
-                    send(RoomEvent::Tree {
-                        room: room.clone(),
-                        epoch,
-                        data: part.to_vec(),
-                        more: n < last,
-                    });
-                }
-            }
-        }
-        RoomRequest::Tree {
-            room,
-            epoch,
-            data,
-            more,
-        } => {
-            if !open(&room) {
-                reject(state, conn, room, "Open the conversation first.");
-                return Ok(());
-            }
-            state.rooms.lock().tree_part(conn, room, epoch, &data, more);
-        }
-        RoomRequest::Create {
-            room,
-            group_info,
-            closable,
-        } => {
-            if !open(&room) {
-                reject(state, conn, room, "Open the conversation first.");
-                return Ok(());
-            }
-            if group_info.len() > MAX_GROUP_MESSAGE {
-                reject(
-                    state,
-                    conn,
-                    room,
-                    "Something went wrong (the GroupInfo is too large). Try again.",
-                );
-                return Ok(());
-            }
-            // A channel's room must not be deletable: whoever made it
-            // could otherwise wipe it for everyone.
-            if closable && is_channel_room(db, &room).await? {
-                reject(
-                    state,
-                    conn,
-                    room,
-                    "Something went wrong (a channel's room cannot be closable). Try again.",
-                );
-                return Ok(());
-            }
-            // The auth key it was opened with was checked against the proof.
-            let Some(auth_key) = state.rooms.lock().pending_key(conn, &room) else {
-                reject(state, conn, room, "Open the conversation again.");
-                return Ok(());
-            };
-            let taken = state.rooms.lock().take_tree(conn, &room, 0);
-            let tree = match taken {
-                Ok(tree) => tree,
-                Err(why) => {
-                    reject(state, conn, room, why);
-                    return Ok(());
-                }
-            };
-            // An account elsewhere is held to the same number a day, by
-            // its address.
-            if who.remote {
-                let account = state.rooms.lock().account(conn);
-                if !state
-                    .federation
-                    .as_ref()
-                    .is_some_and(|f| f.may_make_room(&account))
-                {
-                    reject(
-                        state,
-                        conn,
-                        room,
-                        "You have reached today's limit of new conversations. Try again tomorrow.",
-                    );
-                    return Ok(());
-                }
-            }
-            match db
-                .create_room(
-                    &room,
-                    &auth_key,
-                    &group_info,
-                    &tree,
-                    closable,
-                    (!who.remote).then_some(user_id),
-                )
-                .await?
-            {
-                Ok(true) => send(RoomEvent::Accepted { room, epoch: 0 }),
-                Ok(false) => reject(state, conn, room, "Someone else started it first."),
-                Err(message) => reject(state, conn, room, &message),
-            }
-        }
-        RoomRequest::Commit {
-            room,
-            epoch,
-            commit,
-            group_info,
-        } => {
-            if !open(&room) {
-                reject(state, conn, room, "Open the conversation first.");
-                return Ok(());
-            }
-            if commit.len() > MAX_GROUP_MESSAGE || group_info.len() > MAX_GROUP_MESSAGE {
-                reject(
-                    state,
-                    conn,
-                    room,
-                    "Something went wrong (the commit is too large). Try again.",
-                );
-                return Ok(());
-            }
-            let taken = state.rooms.lock().take_tree(conn, &room, epoch + 1);
-            let tree = match taken {
-                Ok(tree) => tree,
-                Err(why) => {
-                    reject(state, conn, room, why);
-                    return Ok(());
-                }
-            };
-            // Each commit goes to everyone in the room and is kept for a
-            // while: one account may not make them faster than devices
-            // joining and tidying ever need to.
-            if !db.commits.take(user_id) {
-                reject(state, conn, room, "Too many member changes. Wait a minute.");
-                return Ok(());
-            }
-            // What this account signed to join with a ticket goes with
-            // its commits, where its ticket is kept too: a device that
-            // comes into the group shows the ticket, and the members'
-            // devices check the two against each other.
-            let accept = db
-                .join_of(&room, user_id)
-                .await?
-                .and_then(|(accept, ticket)| ticket.map(|_| accept));
-            match db
-                .commit_room(&room, epoch, &commit, &group_info, &tree, accept.as_ref())
-                .await?
-            {
-                Some(new_epoch) => {
-                    {
-                        let rooms = state.rooms.lock();
-                        // The sender hears first, so its next commit cannot overtake.
-                        rooms.send(
-                            conn,
-                            &RoomEvent::Accepted {
-                                room: room.clone(),
-                                epoch: new_epoch,
-                            },
-                        );
-                        rooms.committed(conn, &room, epoch, commit, accept);
-                    }
-                }
-                None => reject(
-                    state,
-                    conn,
-                    room,
-                    "This conversation changed while you were sending. Try again.",
-                ),
-            }
-        }
         RoomRequest::Post { room, to, data } => {
             if data.len() > MAX_NOTE {
                 send(RoomEvent::Error {
@@ -4281,6 +3986,13 @@ async fn handle_inner(
             admin,
             owner,
         } => {
+            if !open(&room) {
+                return Ok(send(RoomEvent::Error {
+                    room: Some(room),
+                    request: Some("talk_start".into()),
+                    message: "Open the conversation first.".into(),
+                }));
+            }
             if state.rooms.lock().listens_only(&room, conn) {
                 return Ok(send(RoomEvent::ListenOnly { room }));
             }
@@ -4302,7 +4014,7 @@ async fn handle_inner(
                 .retention(&room)
                 .is_some_and(Retention::keeps_voice);
             let epoch = if keeps_voice {
-                db.room(&room).await?.map(|(_, epoch, _)| epoch)
+                db.room_epoch(&room).await?
             } else {
                 None
             };
@@ -5346,6 +5058,7 @@ async fn handle_inner(
                 return Ok(send(refused()));
             }
             send(RoomEvent::Group {
+                hub: None,
                 answer: Box::new(hermod_proto::wire::Event::Received {
                     request: request.digest(),
                 }),
@@ -5481,13 +5194,10 @@ async fn kept_out_since(
     }))
 }
 
-/// The room of a request refused in a room a channel moved away from, and
-/// whether it changes the group (refused with `Rejected`, which the device
-/// waits for, rather than an error).
-fn refused_if_moved(request: &RoomRequest) -> Option<(&str, bool)> {
+/// Group requests check the exact old position separately for move replay.
+fn refused_if_moved(request: &RoomRequest) -> Option<&str> {
     use RoomRequest as R;
     Some(match request {
-        R::Create { room, .. } | R::Commit { room, .. } => (room, true),
         R::SetWelcome { room, .. }
         | R::Post { room, .. }
         | R::TalkStart { room, .. }
@@ -5502,7 +5212,7 @@ fn refused_if_moved(request: &RoomRequest) -> Option<(&str, bool)> {
         | R::Remove { room, .. }
         | R::Close { room }
         | R::CloseChannel { room, .. }
-        | R::SetRetention { room, .. } => (room, false),
+        | R::SetRetention { room, .. } => room,
         _ => return None,
     })
 }

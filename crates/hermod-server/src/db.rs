@@ -11,7 +11,7 @@ use std::str::FromStr;
 use anyhow::Context;
 use hermod_proto::Reach;
 use hermod_proto::moderation::ChannelState;
-use hermod_proto::{DeviceCert, IdentityInfo, InboxItem, RoomCommit, ServerRole, SignedDeviceList};
+use hermod_proto::{DeviceCert, IdentityInfo, InboxItem, ServerRole, SignedDeviceList};
 use sqlx::Row;
 use sqlx::sqlite::{
     SqliteAutoVacuum, SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions,
@@ -102,10 +102,6 @@ const MAX_WATCHES_PER_ROOM: i64 = 64;
 
 /// Days a push watch lasts unless its device sets it again.
 pub const WATCH_DAYS: i64 = 30;
-
-/// How many of a room's latest commits are kept: as many as one Fetch
-/// passes on. A device further behind joins afresh from the GroupInfo.
-pub const MAX_FETCH_COMMITS: u64 = 64;
 
 /// Channels one account may put in the directory, ever.
 pub const MAX_CHANNELS_PER_ACCOUNT: i64 = 100;
@@ -2645,7 +2641,6 @@ impl Db {
 
     // --- rooms ----------------------------------------------------------
 
-    /// A room's auth key, epoch and latest sealed GroupInfo.
     /// The epoch room `id`'s group is in, if it has one.
     pub async fn room_epoch(&self, id: &str) -> anyhow::Result<Option<u64>> {
         let epoch: Option<i64> = sqlx::query_scalar("SELECT epoch FROM rooms WHERE id = ?")
@@ -2655,64 +2650,10 @@ impl Db {
         Ok(epoch.map(|e| e as u64))
     }
 
-    pub async fn room(&self, id: &str) -> anyhow::Result<Option<(Vec<u8>, u64, Vec<u8>)>> {
-        let row = sqlx::query("SELECT auth_key, epoch, group_info FROM rooms WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await?;
-        Ok(row.map(|r| {
-            (
-                r.get("auth_key"),
-                r.get::<i64, _>("epoch") as u64,
-                r.get("group_info"),
-            )
-        }))
-    }
-
-    /// A room's epoch with its sealed GroupInfo and ratchet tree for that
-    /// epoch, read together so the two always match.
-    pub async fn room_group(&self, id: &str) -> anyhow::Result<Option<(u64, Vec<u8>, Vec<u8>)>> {
-        let row = sqlx::query("SELECT epoch, group_info, tree FROM rooms WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await?;
-        Ok(row.map(|r| {
-            (
-                r.get::<i64, _>("epoch") as u64,
-                r.get("group_info"),
-                r.get("tree"),
-            )
-        }))
-    }
-
-    /// A room's sealed commits from `from` on, oldest first, each with
-    /// what its sender's account signed to join with a ticket, if it
-    /// joined with one.
-    pub async fn room_commits(&self, id: &str, from: u64) -> anyhow::Result<Vec<RoomCommit>> {
-        let rows = sqlx::query(
-            "SELECT epoch, data, accept FROM room_commits
-              WHERE room_id = ? AND epoch >= ? ORDER BY epoch",
-        )
-        .bind(id)
-        .bind(from as i64)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows
-            .into_iter()
-            .map(|r| RoomCommit {
-                epoch: r.get::<i64, _>("epoch") as u64,
-                commit: r.get("data"),
-                accept: r
-                    .get::<Option<String>, _>("accept")
-                    .and_then(|json| serde_json::from_str(&json).ok()),
-            })
-            .collect())
-    }
-
-    /// Starts a room at epoch 0, unless it exists: `Ok(true)` if it is
-    /// new, `Ok(false)` if it was there, `Err` if account `by` has started
-    /// as many today as it may. `by` is None where there is no limit.
-    pub async fn create_room(
+    /// Seed rooms in storage and cutover tests. In production only
+    /// verified MLS mutations can create a room.
+    #[cfg(test)]
+    pub(crate) async fn create_room(
         &self,
         id: &str,
         auth_key: &[u8],
@@ -2760,6 +2701,12 @@ impl Db {
 
 async fn count_room(conn: &mut sqlx::SqliteConnection, user_id: i64) -> anyhow::Result<bool> {
     // A count for today, not which rooms.
+    if user_id < 0 {
+        let counted=sqlx::query("UPDATE remote_members SET rooms_today=CASE WHEN rooms_day=unixepoch()/86400 THEN rooms_today+1 ELSE 1 END,
+            rooms_day=unixepoch()/86400 WHERE id=? AND (rooms_day!=unixepoch()/86400 OR rooms_today<?)")
+            .bind(user_id.checked_neg()).bind(MAX_ROOMS_PER_DAY).execute(conn).await?;
+        return Ok(counted.rows_affected() == 1);
+    }
     let counted = sqlx::query(
                 "UPDATE users SET rooms_today = CASE WHEN rooms_day = unixepoch() / 86400 THEN rooms_today + 1 ELSE 1 END,
                         rooms_day = unixepoch() / 86400
@@ -2773,53 +2720,6 @@ async fn count_room(conn: &mut sqlx::SqliteConnection, user_id: i64) -> anyhow::
 }
 
 impl Db {
-    /// Accepts a commit made in `epoch` if the room is still in it, and
-    /// returns the new epoch. Only the first commit for an epoch gets in.
-    /// `accept` is what the sender's account signed to join the channel
-    /// with a ticket, kept with the commit for those who fetch it later.
-    pub async fn commit_room(
-        &self,
-        id: &str,
-        epoch: u64,
-        commit: &[u8],
-        group_info: &[u8],
-        tree: &[u8],
-        accept: Option<&hermod_proto::JoinAccept>,
-    ) -> anyhow::Result<Option<u64>> {
-        let accept = accept.map(serde_json::to_string).transpose()?;
-        let mut tx = self.pool.begin().await?;
-        let done = sqlx::query(
-            "UPDATE rooms SET epoch = epoch + 1, group_info = ?1, tree = ?2
-              WHERE id = ?3 AND epoch = ?4 AND NOT EXISTS (SELECT 1 FROM moved_rooms WHERE room = ?3)
-              AND NOT EXISTS (SELECT 1 FROM room_generations WHERE room = ?3)",
-        )
-        .bind(group_info)
-        .bind(tree)
-        .bind(id)
-        .bind(epoch as i64)
-        .execute(&mut *tx)
-        .await?;
-        if done.rows_affected() != 1 {
-            return Ok(None);
-        }
-        sqlx::query("INSERT INTO room_commits (room_id, epoch, data, accept) VALUES (?, ?, ?, ?)")
-            .bind(id)
-            .bind(epoch as i64)
-            .bind(commit)
-            .bind(accept)
-            .execute(&mut *tx)
-            .await?;
-        // Older commits than a Fetch passes on are of no use to anyone, and
-        // would otherwise pile up for a month.
-        sqlx::query("DELETE FROM room_commits WHERE room_id = ? AND epoch < ?")
-            .bind(id)
-            .bind((epoch + 1).saturating_sub(MAX_FETCH_COMMITS) as i64)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(Some(epoch + 1))
-    }
-
     // --- welcome messages -----------------------------------------------
 
     /// A channel's stored copies of its welcome message, oldest first:
@@ -3256,14 +3156,14 @@ impl Db {
             .execute(&self.pool)
             .await?;
         for sql in [
+            "DELETE FROM remote_device_lists AS d WHERE checked_at<unixepoch()-86400
+             AND NOT EXISTS(SELECT 1 FROM group_admissions g WHERE g.address=d.address AND g.lifetime=d.lifetime)
+             AND NOT EXISTS(SELECT 1 FROM account_places p WHERE p.address=d.address AND p.lifetime=d.lifetime)
+             AND NOT EXISTS(SELECT 1 FROM contact_rooms r WHERE r.recipient=d.lifetime)",
             "DELETE FROM deletion_results WHERE expires<=unixepoch()",
             "DELETE FROM identity_staging WHERE expires<=unixepoch()",
             "DELETE FROM owner_end_receipts WHERE expires<=unixepoch()",
             "DELETE FROM deletion_plans WHERE touched<=unixepoch()-30*86400",
-            // A moved room's are kept as long as it is: members who were
-            // away need them to read where the channel went.
-            "DELETE FROM room_commits WHERE created_at < unixepoch() - 30 * 86400
-               AND room_id NOT IN (SELECT room FROM moved_rooms)",
             "DELETE FROM devices WHERE token_id IS NULL AND last_seen < unixepoch() - 90 * 86400",
             "DELETE FROM inbox WHERE created_at < unixepoch() - 30 * 86400",
             // Members are counted only while they come. Those of an
@@ -3596,6 +3496,8 @@ mod tests {
             (41, "40a55b4851df2aa2"),
             (42, "8385dbc86fe32d43"),
             (43, "3fb409ebfb1bc026"),
+            (44, "33423882dc70e513"),
+            (45, "519379eb8f71ff04"),
         ];
         let found = MIGRATOR
             .iter()
@@ -4035,7 +3937,7 @@ mod tests {
                     .unwrap()
                     .is_err()
             );
-            assert!(db.room(&room).await.unwrap().is_none());
+            assert!(db.room_epoch(&room).await.unwrap().is_none());
         }
         db.create_channel(
             "Hiking",
@@ -4150,7 +4052,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rooms_take_the_first_commit_of_each_epoch() {
+    async fn closing_a_contact_keeps_the_channel() {
         let db = Db::open_in_memory().await.unwrap();
         let made = db.create_room("r", b"auth", b"info0", &[], true, None);
         assert_eq!(made.await.unwrap(), Ok(true));
@@ -4162,54 +4064,9 @@ mod tests {
             !db.close_conversation("channel", 0, None).await.unwrap(),
             "channels stay"
         );
-        assert_eq!(
-            db.commit_room("r", 0, b"c0", b"info1", &[], None)
-                .await
-                .unwrap(),
-            Some(1)
-        );
-        assert_eq!(
-            db.commit_room("r", 0, b"late", b"x", &[], None)
-                .await
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            db.room("r").await.unwrap(),
-            Some((b"auth".to_vec(), 1, b"info1".to_vec()))
-        );
-        assert_eq!(
-            db.room_commits("r", 0).await.unwrap(),
-            [RoomCommit {
-                epoch: 0,
-                commit: b"c0".to_vec(),
-                accept: None,
-            }]
-        );
         assert!(db.close_conversation("r", 0, None).await.unwrap());
-        assert_eq!(db.room("r").await.unwrap(), None);
-        assert!(db.room_commits("r", 0).await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn rooms_keep_only_the_commits_a_fetch_can_use() {
-        let db = Db::open_in_memory().await.unwrap();
-        db.create_room("r", b"auth", b"info", &[], false, None)
-            .await
-            .unwrap()
-            .unwrap();
-        let total = MAX_FETCH_COMMITS + 10;
-        for epoch in 0..total {
-            let made = db
-                .commit_room("r", epoch, b"c", b"info", &[], None)
-                .await
-                .unwrap();
-            assert_eq!(made, Some(epoch + 1));
-        }
-        let kept = db.room_commits("r", 0).await.unwrap();
-        assert_eq!(kept.len() as u64, MAX_FETCH_COMMITS);
-        assert_eq!(kept[0].epoch, total - MAX_FETCH_COMMITS, "the oldest go");
-        assert_eq!(kept.last().unwrap().epoch, total - 1);
+        assert_eq!(db.room_epoch("r").await.unwrap(), None);
+        assert_eq!(db.room_epoch("channel").await.unwrap(), Some(0));
     }
 
     #[tokio::test]
@@ -4912,7 +4769,7 @@ mod tests {
         }
         let made = db.create_room("one-more", b"a", b"g", &[], true, Some(kim.id));
         assert!(made.await.unwrap().is_err());
-        assert_eq!(db.room("one-more").await.unwrap(), None);
+        assert_eq!(db.room_epoch("one-more").await.unwrap(), None);
     }
 
     #[tokio::test]

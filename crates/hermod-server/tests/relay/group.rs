@@ -38,6 +38,7 @@ async fn exchange(ws: &mut Ws, session: Option<Id>, action: Request) -> Event {
     send_room_as_is(
         ws,
         RoomRequest::Group {
+            hub: None,
             session,
             action: Box::new(action),
         },
@@ -45,7 +46,7 @@ async fn exchange(ws: &mut Ws, session: Option<Id>, action: Request) -> Event {
     .await;
     loop {
         match recv_room(ws).await {
-            RoomEvent::Group { answer } => match *answer {
+            RoomEvent::Group { hub: None, answer } => match *answer {
                 // State also arrives unsolicited after confirmation.
                 Event::State { .. } if !reading => continue,
                 // A confirmed subscriber also gets its own live change before the receipt.
@@ -436,6 +437,7 @@ impl JoinedPair {
         send_room_as_is(
             &mut self.kim.person.ws,
             RoomRequest::Group {
+                hub: None,
                 session,
                 action: Box::new(Request::Submit { mutation: late }),
             },
@@ -446,6 +448,7 @@ impl JoinedPair {
             matches!(self.kim.ask(Request::State {room:self.key.id()}).await,Event::MoveReplay{window:again} if again==window)
         );
         Ok(RoomRequest::Group {
+            hub: None,
             session,
             action: Box::new(request),
         })
@@ -667,9 +670,9 @@ async fn a_device_list_targets_only_the_exact_occupied_places() -> anyhow::Resul
     assert!(server.db.dues(&room).await?.is_empty());
 
     let pushed = wait_room(&mut kim.person.ws,|e| matches!(e,
-        RoomEvent::Group{answer} if matches!(answer.as_ref(),Event::State{state} if state.open(&kim.origin.key).is_some_and(|s| s.held))
+        RoomEvent::Group {hub:None, answer} if matches!(answer.as_ref(),Event::State{state} if state.open(&kim.origin.key).is_some_and(|s| s.held))
     )).await;
-    let RoomEvent::Group { answer } = pushed else {
+    let RoomEvent::Group { hub: None, answer } = pushed else {
         unreachable!()
     };
     let Event::State { state } = *answer else {
@@ -691,7 +694,7 @@ async fn a_device_list_targets_only_the_exact_occupied_places() -> anyhow::Resul
             .source
             .covers_delisting(&target.place, &list)
     );
-    let RoomEvent::Group { answer } = recv_room(&mut kim.person.ws).await else {
+    let RoomEvent::Group { hub: None, answer } = recv_room(&mut kim.person.ws).await else {
         panic!("missing nomination")
     };
     let Event::Nominated { nomination } = *answer else {
@@ -884,6 +887,7 @@ impl Peer {
         send_room_as_is(
             &mut self.person.ws,
             RoomRequest::Group {
+                hub: None,
                 session: Some(self.proof.binding.challenge.session),
                 action: Box::new(Request::State { room: key.id() }),
             },
@@ -907,6 +911,7 @@ impl Peer {
         send_room_as_is(
             &mut self.person.ws,
             RoomRequest::Group {
+                hub: None,
                 session: Some(self.proof.binding.challenge.session),
                 action: Box::new(Request::Submit { mutation }),
             },
@@ -972,7 +977,7 @@ async fn channels_cannot_be_started_as_contacts() -> anyhow::Result<()> {
         };
         let forged = kim.device.start_group(&key, &base, &kim.slot)?;
         kim.rejected_start(&forged).await;
-        assert!(server.db.room(&key.id()).await?.is_none());
+        assert!(server.db.room_epoch(&key.id()).await?.is_none());
         assert!(server.db.channel_by_room(&key.id()).await?.is_some());
     }
     Ok(())
@@ -1016,7 +1021,7 @@ async fn an_admin_without_an_admission_cannot_start_a_private_group() -> anyhow:
         ..
     } = draft_start(peer, key, scope).await?;
     ana.rejected_start(&first).await;
-    assert!(server.db.room(&room).await?.is_none());
+    assert!(server.db.room_epoch(&room).await?.is_none());
     Ok(())
 }
 
@@ -1113,6 +1118,7 @@ async fn the_start_needs_the_whole_tree_for_this_attempt() -> anyhow::Result<()>
     send_room_as_is(
         &mut kim.person.ws,
         RoomRequest::Group {
+            hub: None,
             session: Some(kim.proof.binding.challenge.session),
             action: Box::new(Request::Upload { part: oversize }),
         },
@@ -1502,10 +1508,10 @@ async fn check_join(prepared: Prepared) -> anyhow::Result<JoinedPair> {
     assert_eq!(accepted.current.epoch, 2);
     let notification = wait_room(&mut kim.person.ws, |event| {
         matches!(event,
-        RoomEvent::Group{answer} if matches!(answer.as_ref(), Event::Commit{..}))
+        RoomEvent::Group {hub:None, answer} if matches!(answer.as_ref(), Event::Commit{..}))
     })
     .await;
-    let RoomEvent::Group { answer } = notification else {
+    let RoomEvent::Group { hub: None, answer } = notification else {
         unreachable!()
     };
     let Event::Commit {
@@ -1800,7 +1806,7 @@ async fn a_join_with_a_ticket_carries_what_the_members_devices_check() -> anyhow
 /// Ignore duplicate state announcements but never skip a commit or receipt.
 pub(super) async fn next_change(ws: &mut Ws) -> RoomEvent {
     wait_room(ws, |e| {
-        !matches!(e, RoomEvent::Group { answer }
+        !matches!(e, RoomEvent::Group {hub:None, answer}
         if matches!(answer.as_ref(), Event::State { .. }))
     })
     .await
@@ -1834,6 +1840,7 @@ async fn talk_and_join(limit_first: bool) -> anyhow::Result<()> {
     send_frames(&mut kim.ws, 1, 7).await;
     assert_eq!(recv_audio(&mut sam.ws).await.stream, stream);
     let change = RoomRequest::Group {
+        hub: None,
         session: Some(p.sam.proof.binding.challenge.session),
         action: Box::new(Request::Submit { mutation }),
     };
@@ -1860,7 +1867,7 @@ async fn talk_and_join(limit_first: bool) -> anyhow::Result<()> {
         send_room_as_is(&mut sam.ws, change).await;
     }
     let answer = next_change(&mut sam.ws).await;
-    let RoomEvent::Group { answer } = answer else {
+    let RoomEvent::Group { hub: None, answer } = answer else {
         panic!("expected join receipt, got {answer:?}")
     };
     let Event::Status { status } = *answer else {
@@ -1873,7 +1880,7 @@ async fn talk_and_join(limit_first: bool) -> anyhow::Result<()> {
         assert!(started.elapsed() < limit + Duration::from_secs(1));
     }
     assert!(
-        matches!(next_change(&mut kim.ws).await,RoomEvent::Group{answer}
+        matches!(next_change(&mut kim.ws).await,RoomEvent::Group {hub:None, answer}
         if matches!(answer.as_ref(), Event::Commit{head, ..} if head == p.join.head()))
     );
     // No release from Kim. Later packets on the old turn must not get through.

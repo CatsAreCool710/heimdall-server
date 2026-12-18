@@ -30,6 +30,60 @@ async fn bytes(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_signed_move_cannot_skip_adoption() -> anyhow::Result<()> {
+    let db = Db::open_in_memory().await?;
+    let room = RoomKey::for_channel("den", HOST, Reach::Local);
+    let name = room.id();
+    let group = Device::open(None).await?.fresh_group(&room, 1)?;
+    let member = Member::new(&db, &group, "kim").await?;
+    let roster = NextRoster::first(&name).roster(vec![Admin {
+        address: "kim@example.org".into(),
+        key: member.secret.identity_key(),
+        level: Level::Owner,
+    }]);
+    let state = ChannelState::start(&name, member.secret.sign_roster(&roster)).unwrap();
+    assert!(
+        db.create_channel(
+            "den",
+            HOST,
+            &state,
+            crate::db::public::operator(&db).await,
+            Reach::Local
+        )
+        .await?
+        .unwrap()
+        .is_some()
+    );
+    assert_eq!(
+        db.create_room(
+            &name,
+            &room.auth_key(),
+            b"sealed",
+            b"sealed tree",
+            false,
+            None
+        )
+        .await?,
+        Ok(true)
+    );
+    let source = Moving {
+        db: db.clone(),
+        member,
+        room: name.clone(),
+        epoch: 0,
+    };
+    let dest = RoomKey::for_channel("hall", HOST, Reach::Local).id();
+    assert_eq!(
+        source.to(&dest, Some("hall"), false).await,
+        Err("Check this device and finish updating the channel's keys before moving it.".into())
+    );
+    assert!(db.moved_room(&name).await?.is_none());
+    assert!(db.channel_by_room(&dest).await?.is_none());
+    assert!(db.channel_by_room(&name).await?.is_some());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_pending_departure_blocks_a_move_in_the_same_epoch() -> anyhow::Result<()> {
     let (server, room, kim, bo, place) = joined_public("bo").await?;
     let db = &server.db;

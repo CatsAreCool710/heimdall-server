@@ -3862,7 +3862,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
         recv_room(&mut sam.ws).await,
         RoomEvent::Closed { room: direct.id() }
     );
-    assert_eq!(server.db.room(&direct.id()).await.unwrap(), None);
+    assert_eq!(server.db.room_epoch(&direct.id()).await.unwrap(), None);
 
     // Channels: a name in the directory and a room nobody can close.
     send_room(
@@ -3939,7 +3939,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
     assert!(
         matches!(recv_room(&mut kim.ws).await, RoomEvent::Error { room: None, request: None, message } if message.contains("cannot be closed"))
     );
-    assert!(server.db.room(&channel.id()).await.unwrap().is_some());
+    assert!(server.db.room_epoch(&channel.id()).await.unwrap().is_some());
 
     // The refused close preserves the exact group, epoch and roster.
     founder.check_start(&channel).await;
@@ -3950,7 +3950,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
             .await
             .unwrap()
     );
-    assert!(server.db.room(&channel.id()).await.unwrap().is_none());
+    assert!(server.db.room_epoch(&channel.id()).await.unwrap().is_none());
 }
 
 /// Nobody makes a channel with a reserved name, or one that starts
@@ -5591,7 +5591,7 @@ async fn public_creation_leaves_an_open_private_channel_and_its_history_alone() 
         recv_room(&mut sam.ws).await,
         RoomEvent::Channel { created: true, .. }
     ));
-    assert!(server.db.room(&private.id()).await.unwrap().is_some());
+    assert!(server.db.room_epoch(&private.id()).await.unwrap().is_some());
     assert_eq!(server.db.rooms_with_items().await.unwrap().len(), 1);
     let (name, state) = server
         .db
@@ -6043,6 +6043,7 @@ async fn channels_move_to_a_new_key() {
     send_room_as_is(
         &mut ana.ws,
         RoomRequest::Group {
+            hub: None,
             session: None,
             action: Box::new(hermod_proto::wire::Request::State { room: room.clone() }),
         },
@@ -6093,7 +6094,7 @@ async fn channels_move_to_a_new_key() {
     assert_eq!(server.db.sweep_moved_rooms(now - 86400).await.unwrap(), 0);
     assert_eq!(server.db.sweep_moved_rooms(now + 1).await.unwrap(), 1);
     assert!(server.db.moved_room(&room).await.unwrap().is_none());
-    assert!(server.db.room(&room).await.unwrap().is_none());
+    assert!(server.db.room_epoch(&room).await.unwrap().is_none());
     send_room_as_is(&mut pair.kim.person.ws, replay).await;
     error_saying(&mut pair.kim.person.ws, "current device").await;
 }
@@ -7276,7 +7277,7 @@ async fn nobody_on_a_channels_staff_acts_on_someone_above_them() {
     let request = owner.request(&kim_key.0, true);
     let answer = owner.submit(request.clone()).await;
     assert!(
-        matches!(answer,ServerMessage::Room{event:RoomEvent::Group{ref answer}} if matches!(**answer,hermod_proto::wire::Event::Received{..}))
+        matches!(answer,ServerMessage::Room{event:RoomEvent::Group {hub:None, ref answer}} if matches!(**answer,hermod_proto::wire::Event::Received{..}))
     );
     assert_eq!(owner.submit(request).await, answer);
     for ws in [&mut kim.ws, &mut sam.ws, &mut ana.ws] {
@@ -12964,6 +12965,7 @@ async fn the_key_log_proves_what_the_directory_gives() {
     send_room(
         &mut sam,
         RoomRequest::Group {
+            hub: None,
             session: None,
             action: Box::new(hermod_proto::wire::Request::Proposer {
                 lookup: challenge.request().clone(),
@@ -12971,7 +12973,7 @@ async fn the_key_log_proves_what_the_directory_gives() {
         },
     )
     .await;
-    let RoomEvent::Group { answer } = recv_room(&mut sam).await else {
+    let RoomEvent::Group { hub: None, answer } = recv_room(&mut sam).await else {
         panic!("missing proposer answer")
     };
     let hermod_proto::wire::Event::Proposer { proof: reply } = *answer else {

@@ -25,6 +25,7 @@ fn event(rooms: &Rooms, conn: RoomConnId, answer: Event) {
     rooms.send(
         conn,
         &RoomEvent::Group {
+            hub: None,
             answer: Box::new(answer),
         },
     );

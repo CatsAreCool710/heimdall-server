@@ -386,7 +386,7 @@ pub(crate) async fn report(
     // have. Both are looked up whatever the first says, so the answer
     // takes as long for the one as for the other.
     let hosts = async |room: &str| -> Result<bool, Response> {
-        let kept = state.db.room(room).await.map_err(failed)?.is_some();
+        let kept = state.db.room_epoch(room).await.map_err(failed)?.is_some();
         let local = state.db.room_is_local(room).await.map_err(failed)?;
         Ok(kept && !local)
     };

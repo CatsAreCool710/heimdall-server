@@ -211,7 +211,7 @@ async fn an_offline_contact_ends_before_its_first_join_and_only_once() -> anyhow
     let error = db.erase_settled(bo.user, &config()).await.unwrap_err();
     assert!(format!("{error:#}").contains("interrupt contact"));
     assert!(permit.send(|| ()).is_none());
-    assert!(db.room(name).await?.is_some());
+    assert!(db.room_epoch(name).await?.is_some());
     assert!(db.next_notice(kim.user, None).await?.is_none());
     sqlx::query("DROP TRIGGER fail_contact")
         .execute(&db.pool)
@@ -230,8 +230,8 @@ async fn an_offline_contact_ends_before_its_first_join_and_only_once() -> anyhow
             .await?
             .is_none()
     );
-    assert!(db.room(name).await?.is_none());
-    assert!(db.room(&other.at.group.room).await?.is_some());
+    assert!(db.room_epoch(name).await?.is_none());
+    assert!(db.room_epoch(&other.at.group.room).await?.is_some());
     assert!(
         db.send_permit(
             &other.at.group.room,
@@ -333,7 +333,7 @@ async fn identity_change_ends_only_bound_contacts_and_requires_fresh_consent() -
         };
         assert!(server.contact(bo.user, &bo.session, &ask).await?.is_none());
         assert_eq!(
-            db.room(&at.group.room).await?.is_none(),
+            db.room_epoch(&at.group.room).await?.is_none(),
             creator || confirmed
         );
         let notice = db.next_notice(peer.user, None).await?;
@@ -390,7 +390,7 @@ async fn closure_before_confirmation_never_promotes_a_pending_contact() -> anyho
         assert!(server.contact(bo.user, &bo.session, &ask).await?.is_none());
         db.erase_settled(closing, &config()).await?;
         assert!(server.contact(bo.user, &bo.session, &ask).await?.is_none());
-        assert_eq!(db.room(&at.group.room).await?.is_none(), creator);
+        assert_eq!(db.room_epoch(&at.group.room).await?.is_none(), creator);
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT count(*) FROM member_notices")
                 .fetch_one(&db.pool)

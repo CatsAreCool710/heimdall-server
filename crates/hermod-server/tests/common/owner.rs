@@ -49,6 +49,7 @@ async fn group(ws: &mut Ws, session: Option<Id>, action: Request) -> Event {
         ws,
         ClientMessage::Room {
             request: RoomRequest::Group {
+                hub: None,
                 session,
                 action: Box::new(action),
             },
@@ -57,7 +58,7 @@ async fn group(ws: &mut Ws, session: Option<Id>, action: Request) -> Event {
     .await;
     let m = receive(ws).await;
     let ServerMessage::Room {
-        event: RoomEvent::Group { answer },
+        event: RoomEvent::Group { hub: None, answer },
     } = m
     else {
         panic!("Owner request was refused {m:?}")

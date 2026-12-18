@@ -7,6 +7,63 @@ use std::sync::Arc;
 const HOST: &str = "example.org";
 
 mod removal;
+
+#[tokio::test]
+async fn a_remote_directory_is_bound_to_the_home_and_one_lifetime() -> anyhow::Result<()> {
+    use hermod_proto::binding::Account;
+    let db = Db::open_in_memory().await?;
+    let secret = AccountSecret::generate();
+    let user = db.create_user("Ana", "a password").await?.id;
+    db.set_identity(user, &secret.identity_info()).await?;
+    let local = db.local_principal("ana@example.org", HOST).await?.unwrap();
+    assert_eq!(
+        db.federating_principal(user, &local.address, HOST).await?,
+        Some(local.clone())
+    );
+    assert!(
+        db.federating_principal(user + 1, &local.address, HOST)
+            .await?
+            .is_none()
+    );
+    let home = "hermod.test";
+    let mut sam = Account {
+        address: "sam@hermod.test".into(),
+        identity: local.identity,
+        incarnation: local.incarnation,
+    };
+    let sign = |v, key| {
+        secret.sign_device_list(
+            "sam@hermod.test",
+            v,
+            vec![DeviceEntry {
+                device: "sam-device".into(),
+                key: vec![key; 32],
+            }],
+        )
+    };
+    let first = sign(1, 1);
+    assert!(!db.observe_remote_list(home, &sam, &first).await?);
+    sam.incarnation = Id::fresh();
+    assert!(!db.observe_remote_list(HOST, &sam, &first).await?);
+    assert!(db.observe_remote_list(home, &sam, &first).await?);
+    assert!(db.observe_remote_list(home, &sam, &first).await?);
+    assert!(!db.observe_remote_list(home, &sam, &sign(1, 2)).await?);
+    let latest = sign(2, 2);
+    assert!(db.observe_remote_list(home, &sam, &latest).await?);
+    assert!(!db.observe_remote_list(home, &sam, &first).await?);
+    let mut alias = sam.clone();
+    alias.incarnation = Id::fresh();
+    assert!(!db.observe_remote_list(home, &alias, &latest).await?);
+    alias = sam.clone();
+    alias.identity[0] ^= 1;
+    assert!(!db.observe_remote_list(home, &alias, &latest).await?);
+    assert_eq!(
+        lists::for_account(&mut *db.pool.acquire().await?, &sam).await?,
+        Some(latest)
+    );
+    Ok(())
+}
+
 pub(in crate::db) use removal::{Moving, public_candidate};
 
 pub(in crate::db) async fn public_channel_head(
@@ -193,11 +250,15 @@ async fn public_start_requires_all_parts_and_rolls_back_with_its_receipt() -> an
             .await
             .is_err()
     );
+    // No second journal through which an unsigned change could advance the room.
     assert!(
-        db.commit_room(&name, 1, b"invalid", b"info", b"tree", None)
-            .await?
-            .is_none()
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='room_commits')"
+        )
+        .fetch_one(&db.pool)
+        .await?
     );
+    assert_eq!(db.room_epoch(&name).await?, Some(1));
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM group_replay")
             .fetch_one(&db.pool)

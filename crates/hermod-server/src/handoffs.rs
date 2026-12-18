@@ -190,22 +190,25 @@ pub(crate) async fn deliver(state: &AppState, room: &str) -> anyhow::Result<()> 
             .lock()
             .conns_of_account_in(room, &answer.address);
         for conn in conns {
-            let Some((user, session)) = state.rooms.lock().bound_user(conn, room) else {
+            let Some((user, Some(session))) = state.rooms.lock().bound_user(conn, room) else {
                 continue;
             };
             let Some(permit) = state
                 .db
-                .send_permit(room, user, session.as_deref(), None)
+                .send_permit(room, user, Some(&session), None)
                 .await?
             else {
                 continue;
             };
-            if permit.admission() != answer.admission.as_ref() {
+            if permit.admission() != &answer.admission {
                 continue;
             }
             let given = {
                 let rooms = state.rooms.lock();
                 rooms.is_open(conn, room)
+                    && rooms.bound_user(conn, room).is_some_and(|(_, current)| {
+                        current.is_some_and(|s| std::sync::Arc::ptr_eq(&s, &session))
+                    })
                     && permit
                         .send(|| {
                             answer.parts.iter().all(|p| {

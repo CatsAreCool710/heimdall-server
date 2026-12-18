@@ -335,14 +335,9 @@ struct Limits {
     hub_bytes: Limit<String>,
     /// Stored items it delivers, by domain.
     hub_deliveries: Limit<String>,
-    /// Bytes of ratchet trees one server sends over its link, by domain:
-    /// as a follower ([`hermod_proto::RoomRequest::Tree`]) and as a hub
-    /// ([`hermod_proto::RoomEvent::Tree`]).
+    /// Per-domain byte budgets for uploading and fetching public tree parts.
     link_tree_bytes: Limit<String>,
     hub_tree_bytes: Limit<String>,
-    /// Conversations started here by one account on another server, by
-    /// its address: as many a day as this server's own accounts may.
-    rooms_made: DefaultKeyedRateLimiter<String>,
 }
 
 impl Limits {
@@ -399,15 +394,6 @@ impl Limits {
                 10,
                 100,
             ),
-            rooms_made: {
-                let a_day = u32::try_from(crate::db::MAX_ROOMS_PER_DAY).unwrap_or(u32::MAX);
-                let a_day = NonZeroU32::new(a_day).unwrap_or(NonZeroU32::MIN);
-                RateLimiter::keyed(
-                    Quota::with_period(Duration::from_secs(86_400) / a_day.get())
-                        .expect("a period longer than nothing")
-                        .allow_burst(a_day),
-                )
-            },
         }
     }
 

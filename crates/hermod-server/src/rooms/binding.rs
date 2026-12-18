@@ -145,6 +145,33 @@ impl Binding {
     }
 }
 
+/// An authenticated link supplies the account lifetime. Independently
+/// check the home directory, its signatures and its public log. Do
+/// this outside both the room mutex and the SQLite writer.
+async fn remote_list(
+    state: &AppState,
+    home: &str,
+    who: &hermod_proto::binding::Account,
+) -> Option<hermod_proto::SignedDeviceList> {
+    let federation = state.federation.as_ref()?;
+    let (name, _) = hermod_proto::split_address(&who.address);
+    let entry = federation.lookup(name, home, true).await.ok()?;
+    let identity = entry.identity?;
+    let list = entry.device_list?;
+    if hermod_proto::address_key(&entry.name, home) != who.address
+        || identity.identity_key != who.identity
+        || !identity.verify()
+    {
+        return None;
+    }
+    let keys = federation.published_keys(home).await;
+    entry
+        .log?
+        .check(home, &who.address, &identity, Some(&list), &keys, None)
+        .ok()?;
+    Some(list)
+}
+
 pub(crate) async fn control(
     state: &AppState,
     conn: RoomConnId,
@@ -152,10 +179,51 @@ pub(crate) async fn control(
     selector: Option<Id>,
     ask: Request,
 ) -> anyhow::Result<Option<Event>> {
-    if user <= 0 || ask.needs_session() != selector.is_some() {
+    if user == 0 {
+        return Ok(None);
+    }
+    if ask.needs_session() != selector.is_some() {
+        // A malformed answer also consumes the challenge on that connection.
+        if let Request::Bind { proof } = &ask {
+            let ch = &proof.binding.challenge;
+            if let Some(slot) = state
+                .rooms
+                .lock()
+                .conns
+                .get_mut(&conn)
+                .filter(|c| c.user_id == user)
+                .and_then(|c| c.binding.0.get_mut(&ch.room))
+            {
+                slot.take(ch.session);
+            }
+        }
         return Ok(None);
     }
     let host = &state.config.domain;
+    let remote = if user < 0 {
+        let mut rooms = state.rooms.lock();
+        let Some(c) = rooms.conns.get_mut(&conn).filter(|c| c.user_id == user) else {
+            return Ok(None);
+        };
+        let Some(login) = c.remote_login.as_deref() else {
+            return Ok(None);
+        };
+        let Some(home) = hermod_proto::split_address(&c.account).1 else {
+            return Ok(None);
+        };
+        if !ask.routed(host, home, login, selector) {
+            if let Request::Bind { proof } = &ask {
+                let ch = &proof.binding.challenge;
+                if let Some(slot) = c.binding.0.get_mut(&ch.room) {
+                    slot.take(ch.session);
+                }
+            }
+            return Ok(None);
+        }
+        Some((home.to_owned(), login.account.clone()))
+    } else {
+        None
+    };
     let session = selector.and_then(|id| {
         state
             .rooms
@@ -169,7 +237,21 @@ pub(crate) async fn control(
         return Ok(None);
     }
     match ask {
-        Request::ContactIdentity { address } => state.db.contact_identity(&address, host).await,
+        Request::ContactIdentity { address } => {
+            if user < 0 {
+                let Some(local) = state
+                    .db
+                    .find_user(hermod_proto::split_address(&address).0)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                if state.db.is_local_account(local.id).await? {
+                    return Ok(None);
+                }
+            }
+            state.db.contact_identity(&address, host).await
+        }
         Request::ConfirmContact { .. } | Request::ContactStatus { .. } => {
             let Some(session) = session else {
                 return Ok(None);
@@ -243,12 +325,20 @@ pub(crate) async fn control(
                 };
                 c.account.clone()
             };
-            let Some(account) = state.db.local_principal(&address, host).await? else {
-                return Ok(None);
+            let (home, account) = if let Some((home, account)) = remote {
+                if account.address != address {
+                    return Ok(None);
+                }
+                (home, account)
+            } else {
+                let Some(account) = state.db.local_principal(&address, host).await? else {
+                    return Ok(None);
+                };
+                (host.clone(), account)
             };
             let Some(next) = Pending::issue(
                 host.clone(),
-                host.clone(),
+                home,
                 account,
                 room,
                 Id::fresh(),
@@ -279,13 +369,21 @@ pub(crate) async fn control(
             }) else {
                 return Ok(None);
             };
-            let Some(list) = state.db.device_list(user).await? else {
-                return Ok(None);
+            let list = match &remote {
+                Some((home, who)) => remote_list(state, home, who).await,
+                None => state.db.device_list(user).await?,
             };
+            let Some(list) = list else { return Ok(None) };
             let Some(session) = pending.accept(*proof, &list, history::now()) else {
                 return Ok(None);
             };
             let ch = &session.binding().challenge;
+            if let Some((home, who)) = &remote {
+                if !state.db.observe_remote_list(home, who, &list).await? {
+                    return Ok(None);
+                }
+                state.rooms.lock().stop_paused();
+            }
             let answer = Event::Bound {
                 session: ch.session,
                 expires: ch.expires,
@@ -436,6 +534,7 @@ pub(crate) async fn control(
                         rooms.send(
                             id,
                             &hermod_proto::RoomEvent::Group {
+                                hub: None,
                                 answer: Box::new(event.clone()),
                             },
                         );

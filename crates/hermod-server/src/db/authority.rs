@@ -922,7 +922,7 @@ mod tests {
         db.reconcile_authority(HOST).await?;
         for old in [&local, &remote, &collision] {
             assert!(db.channel_by_room(&old.id()).await?.is_none());
-            assert!(db.room(&old.id()).await?.is_none());
+            assert!(db.room_epoch(&old.id()).await?.is_none());
         }
         let queued = db.waiting_deliveries("hermod.test", 10).await?;
         assert_eq!(queued.len(), 1);
@@ -945,7 +945,7 @@ mod tests {
         for kept in [&current, &private, &later] {
             assert!(db.channel_by_room(&kept.id()).await?.is_some());
         }
-        assert!(db.room(&private.id()).await?.is_some());
+        assert!(db.room_epoch(&private.id()).await?.is_some());
         assert_eq!(db.listed_room("Den", HOST).await?.unwrap().0, private.id());
         assert_eq!(
             db.waiting_deliveries("hermod.test", 10).await?[0].id,

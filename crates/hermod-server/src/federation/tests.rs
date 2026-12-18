@@ -2073,6 +2073,7 @@ async fn a_follower_is_held_to_its_own_accounts_and_fresh_proofs() {
     let challenge = vec![7u8; 32];
     let sam = hermod_proto::address_key("Sam", NET);
     let intro = |conn: u64, account: &str| LinkFrame::Conn {
+        login: None,
         conn,
         account: account.into(),
         challenge: challenge.clone(),
@@ -2215,6 +2216,7 @@ async fn a_follower_sends_dues_only_for_its_own_accounts() {
         say(
             &mut follower,
             &LinkFrame::Conn {
+                login: None,
                 conn,
                 account: account.clone(),
                 challenge: challenge.clone(),
@@ -2317,6 +2319,7 @@ async fn a_follower_is_held_to_its_limits_on_the_link() {
     .await;
     let mut hostile = link(&net, ORG).await;
     let intro = |conn: u64, name: &str| LinkFrame::Conn {
+        login: None,
         conn,
         account: hermod_proto::address_key(name, NET),
         challenge: vec![7u8; 32],
@@ -2377,60 +2380,118 @@ async fn a_follower_is_held_to_its_limits_on_the_link() {
     assert_eq!(unsigned.status(), StatusCode::UNAUTHORIZED);
 }
 
+/// A login without a bound room session. Requests within the link
+/// budgets must reach the host's session check.
+fn unbound_login() -> Option<Box<hermod_proto::binding::RemoteLogin>> {
+    use hermod_proto::binding::{Account, Id, RemoteLogin};
+    Some(Box::new(RemoteLogin {
+        account: Account {
+            address: hermod_proto::address_key("Sam", NET),
+            incarnation: Id::fresh(),
+            identity: [6; 32],
+        },
+        device: "sam-device".into(),
+    }))
+}
+
+/// Only the Hermod envelope is needed here. A hostile link sends no
+/// valid device signature. Refusal before dispatch still has to name
+/// the submitted bytes, including for two requests in the same room.
+fn link_attempt() -> hermod_proto::binding::Attempt {
+    use hermod_proto::binding::{Attempt, Group, Id, Operation};
+    let room = RoomKey::random().id();
+    let group = [room.as_bytes(), b"\0", &Id::fresh().0].concat();
+    Attempt {
+        group: Group {
+            room,
+            group,
+            generation: 1,
+        },
+        operation: Operation::Create,
+        base: 0,
+        revision: 1,
+        control_revision: 1,
+        attempt: Id::fresh(),
+    }
+}
+
 #[tokio::test]
-async fn a_change_to_a_group_turned_away_on_the_link_is_answered_for_its_room() {
-    // A device waits for `Accepted` or `Rejected` for its room before it
-    // sends anything else for it: an error for no room would leave it
-    // waiting.
+async fn a_change_turned_away_on_the_link_identifies_the_exact_submission() {
+    use hermod_proto::{
+        binding::{Authorization, Id},
+        proposed::Reason,
+        wire::{Event, Mutation, Request},
+    };
     let (_org, net) = two(|_, section| {
         section.limits.new_peer_percent = 100;
         section.limits.link_requests_per_second = 1;
     })
     .await;
     let mut hostile = link(&net, ORG).await;
-    let room = RoomKey::random().id();
-    let commit = |conn: u64| LinkFrame::Request {
-        conn,
-        request: RoomRequest::Commit {
-            room: room.clone(),
-            epoch: 3,
-            commit: vec![1],
-            group_info: vec![2],
-        },
+    let scope = link_attempt();
+    let change = |conn, byte| {
+        let mutation = Mutation {
+            attempt: scope.clone(),
+            signature: Authorization([0; 64]),
+            body: vec![byte],
+        };
+        let digest = mutation.digest();
+        (
+            LinkFrame::Request {
+                conn,
+                request: RoomRequest::Group {
+                    hub: Some(ORG.into()),
+                    session: Some(Id::fresh()),
+                    action: Box::new(Request::Submit { mutation }),
+                },
+            },
+            digest,
+        )
     };
-    let rejected = |event: RoomEvent| match event {
-        RoomEvent::Rejected { room, reason } => (room, reason),
-        other => panic!("not rejected for its room: {other:?}"),
+    let refused = |event: RoomEvent, expected| {
+        let RoomEvent::Group { hub: None, answer } = event else {
+            panic!("missing response to submission")
+        };
+        assert!(
+            matches!(*answer,Event::Refused{request,reason:Reason::Unavailable} if request==expected)
+        );
     };
-    // From a device the hub does not know of.
-    say(&mut hostile, &commit(5)).await;
-    assert_eq!(
-        rejected(event(&mut hostile, 5).await),
-        (room.clone(), "Open the conversation again.".to_string())
-    );
-    // Over the link's limit for requests.
+    let (unknown, first) = change(5, 0);
+    say(&mut hostile, &unknown).await;
+    refused(event(&mut hostile, 5).await, first);
     say(
         &mut hostile,
         &LinkFrame::Conn {
+            login: unbound_login(),
             conn: 1,
             account: hermod_proto::address_key("Sam", NET),
-            challenge: vec![7u8; 32],
+            challenge: vec![7; 32],
             hidden: false,
         },
     )
     .await;
-    for _ in 0..10 {
-        say(&mut hostile, &commit(1)).await;
-    }
-    let too_fast = loop {
-        let (to, reason) = rejected(event(&mut hostile, 1).await);
-        assert_eq!(to, room);
-        if reason != "Open the conversation first." {
-            break reason;
+    // Exhaust the burst. An unbound request within budget reaches
+    // the host's session check. The link rejects the excess itself.
+    for n in 1..=16 {
+        let (request, digest) = change(1, n);
+        assert_ne!(digest, first);
+        say(&mut hostile, &request).await;
+        let reply = event(&mut hostile, 1).await;
+        match reply {
+            RoomEvent::Error { message, .. } => {
+                assert_eq!(
+                    message,
+                    "That request needs a current device, channel and account."
+                )
+            }
+            other => {
+                assert!(n > 10);
+                refused(other, digest);
+                return;
+            }
         }
-        say(&mut hostile, &commit(1)).await;
-    };
-    assert_eq!(too_fast, "Your server is sending too fast. Slow down.");
+    }
+    panic!("submission budget was not enforced");
 }
 
 /// A group's ratchet tree on the link, for a device that joins with it,
@@ -2448,6 +2509,7 @@ async fn a_large_tree_on_the_link_counts_apart_from_its_bytes() {
     say(
         &mut hostile,
         &LinkFrame::Conn {
+            login: unbound_login(),
             conn: 1,
             account: hermod_proto::address_key("Sam", NET),
             challenge: vec![7u8; 32],
@@ -2455,28 +2517,39 @@ async fn a_large_tree_on_the_link_counts_apart_from_its_bytes() {
         },
     )
     .await;
-    let room = RoomKey::random().id();
-    for part in 0..3 {
+    use hermod_proto::{
+        TREE_PART,
+        binding::Id,
+        objects::{Manifest, Object, Part, Transfer},
+        wire::Request,
+    };
+    let bytes = vec![23; 3 * TREE_PART];
+    let manifest =
+        Manifest::describe(link_attempt(), Transfer::Submit, Object::PublicTree, &bytes).unwrap();
+    let session = Some(Id::fresh());
+    for index in 0..manifest.count {
+        let part = Part {
+            manifest: manifest.clone(),
+            index,
+            bytes: vec![23; TREE_PART],
+        };
         say(
             &mut hostile,
             &LinkFrame::Request {
                 conn: 1,
-                request: RoomRequest::Tree {
-                    room: room.clone(),
-                    epoch: 1,
-                    data: vec![part; 200 * 1024],
-                    more: part < 2,
+                request: RoomRequest::Group {
+                    hub: Some(ORG.into()),
+                    session,
+                    action: Box::new(Request::Upload { part }),
                 },
             },
         )
         .await;
-        // Taken, and turned away for itself: the room is not open.
-        match event(&mut hostile, 1).await {
-            RoomEvent::Rejected { reason, .. } => {
-                assert_eq!(reason, "Open the conversation first.")
-            }
-            other => panic!("part {part}: {other:?}"),
-        }
+        // The session check, not the general byte budget, refuses it.
+        assert_eq!(
+            error(event(&mut hostile, 1).await),
+            "That request needs a current device, channel and account."
+        );
     }
 }
 
@@ -3156,6 +3229,7 @@ async fn a_server_that_keeps_sending_past_its_limits_loses_its_link() {
     say(
         &mut hostile,
         &LinkFrame::Conn {
+            login: None,
             conn: 1,
             account: hermod_proto::address_key("Sam", NET),
             challenge: vec![7u8; 32],
@@ -3178,9 +3252,10 @@ async fn a_server_that_keeps_sending_past_its_limits_loses_its_link() {
     // limit and their device is told.
     let leave = serde_json::to_string(&LinkFrame::Request {
         conn: 1,
-        request: RoomRequest::Fetch {
+        request: RoomRequest::Nudge {
             room: RoomKey::random().id(),
-            from_epoch: None,
+            admin: None,
+            data: vec![1],
         },
     })
     .unwrap();
@@ -3191,7 +3266,7 @@ async fn a_server_that_keeps_sending_past_its_limits_loses_its_link() {
             .await
             .unwrap();
         match event(&mut hostile, 1).await {
-            RoomEvent::Rejected { .. } => {}
+            RoomEvent::Error { message, .. } if message == "Open the conversation first." => {}
             refused => {
                 assert_eq!(
                     error(refused),
@@ -3248,6 +3323,7 @@ async fn an_account_the_operator_cut_off_leaves_no_notes_and_opens_no_rooms() {
     let sam = hermod_proto::address_key("Sam", NET);
     let ana = hermod_proto::address_key("Ana", NET);
     let intro = |conn: u64, account: &str| LinkFrame::Conn {
+        login: None,
         conn,
         account: account.into(),
         challenge: challenge.clone(),
@@ -3278,13 +3354,17 @@ async fn an_account_the_operator_cut_off_leaves_no_notes_and_opens_no_rooms() {
 
     // Both are in a room this server hosts.
     let mut follower = link(&net, ORG).await;
+    let mut subscriptions = Vec::new();
     for (conn, account) in [(1, &sam), (2, &ana)] {
         say(&mut follower, &intro(conn, account)).await;
         say(&mut follower, &open(conn, account)).await;
-        event_for(&mut follower, conn, |e| {
-            matches!(e, RoomEvent::Opened { .. }).then_some(())
-        })
-        .await;
+        subscriptions.push(
+            event_for(&mut follower, conn, |e| match e {
+                RoomEvent::Opened { sub, .. } => Some(sub),
+                _ => None,
+            })
+            .await,
+        );
     }
     let failed = |e: RoomEvent| match e {
         RoomEvent::Error { message, .. } => Some(message),
@@ -3341,24 +3421,6 @@ async fn an_account_the_operator_cut_off_leaves_no_notes_and_opens_no_rooms() {
         event_for(&mut follower, 1, failed).await,
         "Open the conversation again."
     );
-    say(
-        &mut follower,
-        &LinkFrame::Request {
-            conn: 2,
-            request: RoomRequest::Fetch {
-                room: key.id(),
-                from_epoch: None,
-            },
-        },
-    )
-    .await;
-    let still_in = event_for(&mut follower, 2, |e| match e {
-        RoomEvent::State { .. } => Some(true),
-        RoomEvent::Error { .. } => Some(false),
-        _ => None,
-    })
-    .await;
-    assert!(still_in);
 
     // Let back, it opens the room again.
     org.db
@@ -3370,7 +3432,11 @@ async fn an_account_the_operator_cut_off_leaves_no_notes_and_opens_no_rooms() {
         say(&mut follower, &intro(conn, &sam)).await;
         say(&mut follower, &open(conn, &sam)).await;
         let opened = event_for(&mut follower, conn, |e| match e {
-            RoomEvent::Opened { .. } => Some(true),
+            RoomEvent::Opened { others, .. } => {
+                // Ana remained subscribed under her original number.
+                assert_eq!(others, [subscriptions[1]]);
+                Some(true)
+            }
             RoomEvent::Error { .. } => Some(false),
             _ => None,
         })
@@ -3395,6 +3461,7 @@ async fn blocking_a_server_closes_its_link_and_drops_what_waited_for_it() {
     say(
         &mut follower,
         &LinkFrame::Conn {
+            login: None,
             conn: 1,
             account: sam.clone(),
             challenge: challenge.clone(),
@@ -3483,46 +3550,17 @@ async fn hears<T>(link: &mut Link, mut pick: impl FnMut(LinkFrame) -> Option<T>)
     }
 }
 
-#[tokio::test]
+mod speaking;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_follower_is_held_to_the_floor_and_the_frame_rate() {
-    let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
-    let key = RoomKey::random();
-    started(&org, &key).await;
-    let room = key.id();
-    let challenge = vec![7u8; 32];
-    let sam = hermod_proto::address_key("Sam", NET);
-    let ana = hermod_proto::address_key("Ana", NET);
-    let mut hostile = link(&net, ORG).await;
-    let voice = voice_link(&net, ORG).await;
-    for (conn, account) in [(1, &sam), (2, &ana)] {
-        say(
-            &mut hostile,
-            &LinkFrame::Conn {
-                conn,
-                account: account.clone(),
-                challenge: challenge.clone(),
-                hidden: false,
-            },
-        )
-        .await;
-        let at = clock();
-        let request = RoomRequest::Open {
-            room: room.clone(),
-            hub: Some(ORG.into()),
-            at: Some(at),
-            auth_key: key.auth_key(),
-            proof: key.prove_remote(&challenge, ORG, account, at),
-            watch: None,
-            accept: None,
-            keep: None,
-        };
-        say(&mut hostile, &LinkFrame::Request { conn, request }).await;
-        hears(&mut hostile, |frame| {
-            matches!(frame, LinkFrame::Events { to, event: RoomEvent::Opened { .. } } if to == [conn])
-                .then_some(())
-        })
-        .await;
-    }
+    let speaking::Speaking {
+        link: mut hostile,
+        voice,
+        room,
+        _org,
+        _net,
+    } = speaking::connected().await.unwrap();
 
     // Audio before anyone has the floor goes nowhere.
     say_audio(&voice, 2, 0, 9);
@@ -3646,44 +3684,12 @@ async fn a_follower_is_held_to_the_floor_and_the_frame_rate() {
 /// Two devices of a follower's in a room at the hub, on a link and a
 /// voice link the test holds: the first has the floor, the second
 /// listens.
-async fn one_talking(org: &Server, net: &Server, key: &RoomKey) -> (Link, super::voice::Dialed) {
-    started(org, key).await;
-    let room = key.id();
-    let challenge = vec![7u8; 32];
-    let mut link = link(net, ORG).await;
-    let voice = voice_link(net, ORG).await;
-    for (conn, name) in [(1, "Sam"), (2, "Ana")] {
-        let account = hermod_proto::address_key(name, NET);
-        say(
-            &mut link,
-            &LinkFrame::Conn {
-                conn,
-                account: account.clone(),
-                challenge: challenge.clone(),
-                hidden: false,
-            },
-        )
-        .await;
-        let at = clock();
-        let request = RoomRequest::Open {
-            room: room.clone(),
-            hub: Some(ORG.into()),
-            at: Some(at),
-            auth_key: key.auth_key(),
-            proof: key.prove_remote(&challenge, ORG, &account, at),
-            watch: None,
-            accept: None,
-            keep: None,
-        };
-        say(&mut link, &LinkFrame::Request { conn, request }).await;
-        hears(&mut link, |frame| {
-            matches!(frame, LinkFrame::Events { to, event: RoomEvent::Opened { .. } } if to == [conn])
-                .then_some(())
-        })
-        .await;
-    }
+async fn one_talking() -> speaking::Speaking {
+    let mut peers = speaking::connected().await.unwrap();
+    let room = peers.room.clone();
+    let link = &mut peers.link;
     say(
-        &mut link,
+        link,
         &LinkFrame::Request {
             conn: 1,
             request: RoomRequest::TalkStart {
@@ -3696,7 +3702,7 @@ async fn one_talking(org: &Server, net: &Server, key: &RoomKey) -> (Link, super:
         },
     )
     .await;
-    hears(&mut link, |frame| {
+    hears(link, |frame| {
         matches!(
             frame,
             LinkFrame::Events {
@@ -3707,7 +3713,7 @@ async fn one_talking(org: &Server, net: &Server, key: &RoomKey) -> (Link, super:
         .then_some(())
     })
     .await;
-    (link, voice)
+    peers
 }
 
 /// The frames of the next turn the hub keeps, as its delivery to the
@@ -3734,11 +3740,15 @@ async fn kept_frames(link: &mut Link) -> Vec<Vec<u8>> {
 /// A follower's `talk_end` and the turn's audio come on two
 /// connections, and the end can come first: the hub waits for as many
 /// frames as the follower says it sent.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hub_waits_for_the_frames_a_talk_end_says_were_sent() {
-    let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
-    let key = RoomKey::random();
-    let (mut link, voice) = one_talking(&org, &net, &key).await;
+    let speaking::Speaking {
+        mut link,
+        voice,
+        _org,
+        _net,
+        ..
+    } = one_talking().await;
     say_audio(&voice, 1, 0, 1);
     // Long enough to be kept.
     tokio::time::sleep(Duration::from_millis(600)).await;
@@ -3754,11 +3764,15 @@ async fn a_hub_waits_for_the_frames_a_talk_end_says_were_sent() {
 
 /// A frame lost on the way never comes: the turn ends all the same,
 /// [`TALK_END_WAIT_MS`] after the follower let go.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_talk_end_whose_frames_never_come_ends_the_turn_soon() {
-    let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
-    let key = RoomKey::random();
-    let (mut link, voice) = one_talking(&org, &net, &key).await;
+    let speaking::Speaking {
+        mut link,
+        voice,
+        _org,
+        _net,
+        ..
+    } = one_talking().await;
     say_audio(&voice, 1, 0, 1);
     tokio::time::sleep(Duration::from_millis(100)).await;
     let let_go = std::time::Instant::now();
@@ -3778,11 +3792,15 @@ async fn a_talk_end_whose_frames_never_come_ends_the_turn_soon() {
 
 /// The end of a turn says how many frames it had: a device's own
 /// `talk_end`, passed on as a request, closes the link.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_talk_end_request_on_the_link_closes_it() {
-    let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
-    let key = RoomKey::random();
-    let (mut link, _voice) = one_talking(&org, &net, &key).await;
+    let speaking::Speaking {
+        mut link,
+        voice: _voice,
+        _org,
+        _net,
+        ..
+    } = one_talking().await;
     say(
         &mut link,
         &LinkFrame::Request {
@@ -3891,6 +3909,7 @@ async fn audio_is_not_taken_on_the_live_link() {
     say(
         &mut hostile,
         &LinkFrame::Conn {
+            login: None,
             conn: 1,
             account: hermod_proto::address_key("Sam", NET),
             challenge: vec![7u8; 32],
@@ -4025,6 +4044,7 @@ async fn open_as(link: &mut Link, conn: u64, account: &str, key: &RoomKey) {
     say(
         link,
         &LinkFrame::Conn {
+            login: None,
             conn,
             account: account.into(),
             challenge: challenge.clone(),
@@ -4132,6 +4152,7 @@ async fn a_server_cannot_fill_the_database_with_accounts_it_makes_up() {
     let mut hostile = link(&net, ORG).await;
     let most = org.config.federation.limits.link_connections;
     let intro = |n: u32| LinkFrame::Conn {
+        login: None,
         conn: 1,
         account: hermod_proto::address_key(&format!("made-up-{n}"), NET),
         challenge: vec![7u8; 32],
@@ -4163,9 +4184,10 @@ async fn a_server_cannot_fill_the_database_with_accounts_it_makes_up() {
         &mut hostile,
         &LinkFrame::Request {
             conn: 1,
-            request: RoomRequest::Fetch {
+            request: RoomRequest::Nudge {
                 room: RoomKey::random().id(),
-                from_epoch: None,
+                admin: None,
+                data: vec![1],
             },
         },
     )
@@ -4560,6 +4582,7 @@ async fn a_server_that_floods_the_voice_link_loses_both_its_links() {
     say(
         &mut live,
         &LinkFrame::Conn {
+            login: None,
             conn: 1,
             account: hermod_proto::address_key("Sam", NET),
             challenge: vec![7u8; 32],
@@ -4595,9 +4618,10 @@ async fn a_server_that_floods_the_voice_link_loses_both_its_links() {
     // The live link goes with it, at the next thing it says.
     let leave = serde_json::to_string(&LinkFrame::Request {
         conn: 1,
-        request: RoomRequest::Fetch {
+        request: RoomRequest::Nudge {
             room: RoomKey::random().id(),
-            from_epoch: None,
+            admin: None,
+            data: vec![1],
         },
     })
     .unwrap();

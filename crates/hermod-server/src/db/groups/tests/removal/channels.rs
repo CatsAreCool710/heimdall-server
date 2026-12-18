@@ -216,7 +216,7 @@ async fn the_first_change_after_confirmation_arrives_before_the_first_sweep() ->
         publish(&server, &room.id(), crate::history::now(), false).await?;
     }
     let received = super::nominations::events(&mut inbox);
-    let changes = received.iter().filter(|e| matches!(e, RoomEvent::Group{answer}
+    let changes = received.iter().filter(|e| matches!(e, RoomEvent::Group {hub:None, answer}
         if matches!(answer.as_ref(), Event::Commit{record,head} if record.sequence == at.epoch && head == draft.head()))).count();
     assert_eq!(
         changes, 1,

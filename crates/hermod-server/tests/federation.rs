@@ -2,6 +2,8 @@
 //! with WebSocket clients logged in as the apps are: what people on one
 //! server can do with people on the others.
 
+#[path = "federation/groups.rs"]
+mod groups;
 #[path = "common/owner.rs"]
 mod owner;
 #[path = "common/public.rs"]
@@ -124,6 +126,8 @@ async fn servers(
 /// Someone logged in, keeping what arrived while the test waited for
 /// something else.
 struct Person {
+    phone: Option<Box<groups::Phone>>,
+    origin: Option<hermod_proto::federation::ServerKey>,
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
     account: VecDeque<ServerMessage>,
     room: VecDeque<RoomEvent>,
@@ -221,6 +225,8 @@ impl Person {
             .unwrap();
         let mut person = Person {
             ws,
+            phone: None,
+            origin: None,
             account: VecDeque::new(),
             room: VecDeque::new(),
             audio: VecDeque::new(),
@@ -246,7 +252,12 @@ impl Person {
         person
             .send(ClientMessage::LoginFinish { finalization })
             .await;
-        assert!(matches!(person.next().await, ServerMessage::Welcome { .. }));
+        let ServerMessage::Welcome { server_keys, .. } = person.next().await else {
+            panic!("no welcome")
+        };
+        person.origin = server_keys
+            .into_iter()
+            .find(|k| k.valid_at(hermod_server::history::now()));
         person
     }
 
@@ -319,9 +330,6 @@ impl Person {
             }
             other => other,
         };
-        if let Some(tree) = tree_before(&request) {
-            self.send(ClientMessage::Room { request: tree }).await;
-        }
         self.send(ClientMessage::Room { request }).await;
     }
 
@@ -655,13 +663,13 @@ impl Person {
 
     /// Sends a sealed text message that `token` deletes: `data` goes
     /// out live, and its history item, which servers keep, says so in
-    /// epoch [`KEPT_EPOCH`] ([`Person::history`]).
-    async fn say(&mut self, key: &RoomKey, data: &[u8], token: &[u8]) {
+    /// the given epoch ([`Person::history`]).
+    async fn say(&mut self, key: &RoomKey, epoch: u64, data: &[u8], token: &[u8]) {
         use sha2::Digest;
         self.ask(RoomRequest::Message {
             room: key.id(),
             item: hermod_proto::HistoryItem {
-                epoch: KEPT_EPOCH,
+                epoch,
                 data: [KEPT, data].concat(),
             },
             data: data.to_vec(),
@@ -681,7 +689,7 @@ impl Person {
 
     /// What this person's server keeps of the room, as (number, data):
     /// the history items [`Person::say`] sent, as it said them.
-    async fn history(&mut self, key: &RoomKey) -> Vec<(u64, Vec<u8>)> {
+    async fn history(&mut self, key: &RoomKey, epoch: u64) -> Vec<(u64, Vec<u8>)> {
         self.ask(RoomRequest::History {
             room: key.id(),
             after: 0,
@@ -693,7 +701,7 @@ impl Person {
                 messages
                     .into_iter()
                     .map(|m| {
-                        assert_eq!(m.item.epoch, KEPT_EPOCH, "kept with its epoch");
+                        assert_eq!(m.item.epoch, epoch, "kept with its epoch");
                         let said = m.item.data.strip_prefix(KEPT).expect("the history item");
                         (m.seq, said.to_vec())
                     })
@@ -721,9 +729,6 @@ impl Person {
 /// What marks a history item [`Person::say`] sent, apart from its live
 /// MLS message.
 const KEPT: &[u8] = b"kept: ";
-
-/// The epoch [`Person::say`] seals history items in.
-const KEPT_EPOCH: u64 = 7;
 
 fn at(name: &str, domain: &str) -> String {
     format!("{name}@{domain}")
@@ -1174,44 +1179,34 @@ async fn servers_that_do_not_federate_say_so() {
     }
 }
 
-/// Starts the conversation of `key` on Kim's own server, as whoever
-/// added the other first does.
-async fn start_room(kim: &mut Person, key: &RoomKey) -> u32 {
-    let (sub, _, _) = kim.open(key, None).await;
-    kim.ask(RoomRequest::Create {
-        room: key.id(),
-        group_info: b"info 0".to_vec(),
-        closable: true,
-    })
-    .await;
-    kim.find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
-        .await;
-    sub
+async fn shared(server: &Server, name: &str) -> RoomKey {
+    let reach = hermod_proto::Reach::Federated;
+    let domain = server.domain;
+    let id = public::operator(&server.db).await;
+    server
+        .db
+        .create_channel(name, domain, &public::staff(name, domain, reach), id, reach)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    RoomKey::for_channel(name, domain, reach)
 }
 
 /// A message sealed in an epoch the room's group has left is turned
 /// away, with a refusal for its room that its device knows, and nobody
 /// gets it: whoever the change took out still holds that epoch's keys.
 /// Sealed again in the group's epoch, it goes.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_message_sealed_in_an_epoch_the_group_left_is_turned_away() {
     let both = servers(&[ORG, NET], |_, _| {}).await;
     let (org, net) = (&both[0], &both[1]);
-    let mut kim = Person::login(org, "Kim", "kim-device").await;
-    let mut sam = Person::login(net, "Sam", "sam-device").await;
+    let (mut kim, _) = Person::member(org, "Kim").await;
+    let (mut sam, _) = Person::member(net, "Sam").await;
     let key = RoomKey::random();
     let room = key.id();
-    start_room(&mut kim, &key).await;
-    sam.open(&key, Some(ORG)).await;
-    kim.ask(RoomRequest::Commit {
-        room: room.clone(),
-        epoch: 0,
-        commit: b"commit 1".to_vec(),
-        group_info: b"info 1".to_vec(),
-    })
-    .await;
-    kim.find(|e| matches!(e, RoomEvent::Accepted { epoch: 1, .. }).then_some(()))
-        .await;
+    let (_, _, group) = groups::pair(&mut kim, &mut sam, &key).await;
+
     let write = |epoch: u64, text: &[u8]| RoomRequest::Message {
         room: room.clone(),
         item: hermod_proto::HistoryItem {
@@ -1221,7 +1216,7 @@ async fn a_message_sealed_in_an_epoch_the_group_left_is_turned_away() {
         data: text.to_vec(),
         owner: None,
     };
-    sam.ask(write(0, b"old")).await;
+    sam.ask(write(group.position.epoch - 1, b"old")).await;
     let refused = loop {
         if let RoomEvent::Error {
             room,
@@ -1240,7 +1235,7 @@ async fn a_message_sealed_in_an_epoch_the_group_left_is_turned_away() {
             hermod_proto::MESSAGE_EPOCH_LEFT.to_string()
         )
     );
-    sam.ask(write(1, b"new")).await;
+    sam.ask(write(group.position.epoch, b"new")).await;
     let got = kim
         .find(|e| match e {
             RoomEvent::Message { data, .. } => Some(data),
@@ -1250,73 +1245,15 @@ async fn a_message_sealed_in_an_epoch_the_group_left_is_turned_away() {
     assert_eq!(got, b"new");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_people_on_two_servers_share_a_room() {
     let both = servers(&[ORG, NET], |_, _| {}).await;
     let (org, net) = (&both[0], &both[1]);
-    let mut kim = Person::login(org, "Kim", "kim-device").await;
-    let mut sam = Person::login(net, "Sam", "sam-device").await;
+    let (mut kim, _) = Person::member(org, "Kim").await;
+    let (mut sam, _) = Person::member(net, "Sam").await;
     let key = RoomKey::random();
     let room = key.id();
-    let kim_sub = start_room(&mut kim, &key).await;
-
-    // Sam opens it through his own server. Each hears of the other.
-    let (sam_sub, others, last) = sam.open(&key, Some(ORG)).await;
-    assert_eq!((others, last), (vec![kim_sub], 0));
-    assert_eq!(
-        kim.event().await,
-        RoomEvent::Joined {
-            room: room.clone(),
-            sub: sam_sub
-        }
-    );
-
-    // The group is the hub's: Sam fetches it and commits to it there.
-    sam.ask(RoomRequest::Fetch {
-        room: room.clone(),
-        from_epoch: None,
-    })
-    .await;
-    let epoch = sam
-        .find(|e| match e {
-            RoomEvent::State { epoch, .. } => Some(epoch),
-            _ => None,
-        })
-        .await;
-    assert_eq!(epoch, Some(0));
-    // The group's tree follows from the hub, as Kim's device sent it.
-    assert_eq!(
-        sam.event().await,
-        RoomEvent::Tree {
-            room: room.clone(),
-            epoch: 0,
-            data: b"tree 0".to_vec(),
-            more: false,
-        }
-    );
-    sam.ask(RoomRequest::Commit {
-        room: room.clone(),
-        epoch: 0,
-        commit: b"commit 1".to_vec(),
-        group_info: b"info 1".to_vec(),
-    })
-    .await;
-    assert_eq!(
-        sam.event().await,
-        RoomEvent::Accepted {
-            room: room.clone(),
-            epoch: 1
-        }
-    );
-    assert_eq!(
-        kim.event().await,
-        RoomEvent::Committed {
-            room: room.clone(),
-            epoch: 0,
-            commit: b"commit 1".to_vec(),
-            accept: None,
-        }
-    );
+    let (kim_sub, sam_sub, _) = groups::pair(&mut kim, &mut sam, &key).await;
 
     // Sealed notes go both ways.
     kim.ask(RoomRequest::Post {
@@ -1349,15 +1286,15 @@ async fn two_people_on_two_servers_share_a_room() {
     );
 
     // Messages are kept on both servers, each under its own numbers.
-    kim.say(&key, b"from kim", b"kim token").await;
+    kim.say(&key, 2, b"from kim", b"kim token").await;
     assert_eq!(kim.hears().await, (1, b"from kim".to_vec()));
     assert_eq!(sam.hears().await, (1, b"from kim".to_vec()));
-    sam.say(&key, b"from sam", b"sam token").await;
+    sam.say(&key, 2, b"from sam", b"sam token").await;
     assert_eq!(kim.hears().await, (2, b"from sam".to_vec()));
     assert_eq!(sam.hears().await, (2, b"from sam".to_vec()));
     let both_messages = vec![(1, b"from kim".to_vec()), (2, b"from sam".to_vec())];
-    assert_eq!(sam.history(&key).await, both_messages);
-    assert_eq!(kim.history(&key).await, both_messages);
+    assert_eq!(sam.history(&key, 2).await, both_messages);
+    assert_eq!(kim.history(&key, 2).await, both_messages);
     // Sam's are kept by his own server, under the room's name there.
     assert_eq!(net.db.hub_items(&room, ORG).await.unwrap(), 2);
 
@@ -1383,7 +1320,7 @@ async fn two_people_on_two_servers_share_a_room() {
     };
     assert_eq!(kim.event().await, removed);
     assert_eq!(sam.event().await, removed);
-    assert_eq!(sam.history(&key).await, vec![(1, b"from kim".to_vec())]);
+    assert_eq!(sam.history(&key, 2).await, vec![(1, b"from kim".to_vec())]);
 
     // The history setting is shared: the lower of their choices, on
     // both servers.
@@ -1424,7 +1361,7 @@ async fn two_people_on_two_servers_share_a_room() {
     );
 
     // When Sam's connection closes, Kim hears he left.
-    drop(sam);
+    let offline = sam.unplug();
     assert_eq!(
         kim.event().await,
         RoomEvent::Left {
@@ -1434,8 +1371,9 @@ async fn two_people_on_two_servers_share_a_room() {
     );
 
     // Closing the conversation closes it on both servers.
-    let mut sam = Person::login(net, "Sam", "sam-device").await;
-    let (_, _, last) = sam.open(&key, Some(ORG)).await;
+    let mut sam = Person::resume(net, "Sam", offline).await;
+    sam.rebind(&key).await;
+    let (_, _, last) = sam.open_bare(&key, Some(ORG)).await;
     assert_eq!(last, 2);
     kim.find(|e| matches!(e, RoomEvent::Joined { .. }).then_some(()))
         .await;
@@ -1452,26 +1390,23 @@ async fn two_people_on_two_servers_share_a_room() {
     assert_eq!(net.db.hub_items(&room, ORG).await.unwrap(), 0);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_a_room_keeps_waits_for_a_server_with_nobody_connected() {
     let both = servers(&[ORG, NET], |_, _| {}).await;
     let (org, net) = (&both[0], &both[1]);
-    let mut kim = Person::login(org, "Kim", "kim-device").await;
+    let (mut kim, _) = Person::member(org, "Kim").await;
     let key = RoomKey::random();
-    start_room(&mut kim, &key).await;
-    // Sam opens the room once, so his server follows it, and goes.
-    let mut sam = Person::login(net, "Sam", "sam-device").await;
-    sam.open(&key, Some(ORG)).await;
-    kim.find(|e| matches!(e, RoomEvent::Joined { .. }).then_some(()))
-        .await;
-    drop(sam);
+    let (mut sam, _) = Person::member(net, "Sam").await;
+    groups::pair(&mut kim, &mut sam, &key).await;
+
+    let offline = sam.unplug();
     kim.find(|e| matches!(e, RoomEvent::Left { .. }).then_some(()))
         .await;
 
     // With no link, what Kim sends still reaches Sam's server.
-    kim.say(&key, b"one", b"t1").await;
-    kim.say(&key, b"two", b"t2").await;
-    kim.say(&key, b"three", b"t3").await;
+    kim.say(&key, 2, b"one", b"t1").await;
+    kim.say(&key, 2, b"two", b"t2").await;
+    kim.say(&key, 2, b"three", b"t3").await;
     for _ in 0..3 {
         kim.hears().await;
     }
@@ -1496,11 +1431,12 @@ async fn what_a_room_keeps_waits_for_a_server_with_nobody_connected() {
     .await;
 
     // Sam comes back and finds them, under his server's numbers.
-    let mut sam = Person::login(net, "Sam", "sam-device").await;
-    let (_, _, last) = sam.open(&key, Some(ORG)).await;
+    let mut sam = Person::resume(net, "Sam", offline).await;
+    sam.rebind(&key).await;
+    let (_, _, last) = sam.open_bare(&key, Some(ORG)).await;
     assert_eq!(last, 3);
     assert_eq!(
-        sam.history(&key).await,
+        sam.history(&key, 2).await,
         vec![(1, b"one".to_vec()), (3, b"three".to_vec())]
     );
 }
@@ -1575,18 +1511,15 @@ async fn a_device_is_told_when_the_hub_cannot_be_asked() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_device_is_told_when_the_hub_goes_and_comes_back() {
     let both = servers(&[ORG, NET], |_, _| {}).await;
     let (org, net) = (&both[0], &both[1]);
-    let mut kim = Person::login(org, "Kim", "kim-device").await;
-    let mut sam = Person::login(net, "Sam", "sam-device").await;
+    let (mut kim, _) = Person::member(org, "Kim").await;
+    let (mut sam, _) = Person::member(net, "Sam").await;
     let key = RoomKey::random();
     let room = key.id();
-    start_room(&mut kim, &key).await;
-    sam.open(&key, Some(ORG)).await;
-    kim.find(|e| matches!(e, RoomEvent::Joined { .. }).then_some(()))
-        .await;
+    groups::pair(&mut kim, &mut sam, &key).await;
 
     // Sam's server stops talking to Kim's: the link closes, Sam is told
     // the room is not open any more, and Kim that he left.
@@ -1601,10 +1534,10 @@ async fn a_device_is_told_when_the_hub_goes_and_comes_back() {
     kim.find(|e| matches!(e, RoomEvent::Left { .. }).then_some(()))
         .await;
     // Nothing can be sent there meanwhile.
-    sam.say(&key, b"lost", b"t").await;
+    sam.say(&key, 2, b"lost", b"t").await;
     assert!(matches!(sam.event().await, RoomEvent::Error { .. }));
     // What Kim says meanwhile is refused by Sam's server, and held.
-    kim.say(&key, b"while away", b"t").await;
+    kim.say(&key, 2, b"while away", b"t").await;
     kim.hears().await;
 
     // It talks to Kim's again: Sam is told, opens the room again with a
@@ -1612,16 +1545,20 @@ async fn a_device_is_told_when_the_hub_goes_and_comes_back() {
     net.db.clear_federation_policy(ORG, true).await.unwrap();
     sam.find(|e| matches!(e, RoomEvent::Reachable { .. }).then_some(()))
         .await;
-    sam.open(&key, Some(ORG)).await;
+    sam.rebind(&key).await;
+    sam.open_bare(&key, Some(ORG)).await;
     kim.find(|e| matches!(e, RoomEvent::Joined { .. }).then_some(()))
         .await;
     for _ in 0..100 {
-        if !sam.history(&key).await.is_empty() {
+        if !sam.history(&key, 2).await.is_empty() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert_eq!(sam.history(&key).await, vec![(1, b"while away".to_vec())]);
+    assert_eq!(
+        sam.history(&key, 2).await,
+        vec![(1, b"while away".to_vec())]
+    );
     sam.quiet().await;
 }
 
@@ -1631,15 +1568,19 @@ async fn a_device_is_told_when_the_hub_goes_and_comes_back() {
 /// Sam on the second with two devices and Ana on the third. Gives the
 /// people and their numbers in the room: Kim, Sam, Sam's tablet, Ana.
 async fn three_in_a_room(all: &[Server], key: &RoomKey) -> ([Person; 4], [u32; 4]) {
-    let mut kim = Person::login(&all[0], "Kim", "kim-device").await;
-    let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
-    let mut tablet = Person::login(&all[1], "Sam", "sam-tablet").await;
-    let mut ana = Person::login(&all[2], "Ana", "ana-device").await;
-    let kim_sub = start_room(&mut kim, key).await;
-    let (sam_sub, _, _) = sam.open(key, Some(ORG)).await;
-    let (tablet_sub, _, _) = tablet.open(key, Some(ORG)).await;
-    let (ana_sub, others, _) = ana.open(key, Some(ORG)).await;
+    let (mut kim, _) = Person::member(&all[0], "Kim").await;
+    let [mut sam, mut tablet] = Person::phones(&all[1], "Sam").await;
+    let (mut ana, _) = Person::member(&all[2], "Ana").await;
+    let (kim_sub, _, _) = kim.open_bare(key, None).await;
+    let mut group = kim.start(key).await;
+    let (sam_sub, _, _) = sam.open_bare(key, Some(ORG)).await;
+    group.admit(&mut sam, key).await;
+    let (tablet_sub, _, _) = tablet.open_bare(key, Some(ORG)).await;
+    group.admit(&mut tablet, key).await;
+    let (ana_sub, others, _) = ana.open_bare(key, Some(ORG)).await;
+    group.admit(&mut ana, key).await;
     assert_eq!(others.len(), 3);
+
     // Everyone has heard of everyone before anyone talks.
     for person in [&mut kim, &mut sam, &mut tablet, &mut ana] {
         while person.pull(Duration::from_millis(200)).await {}
@@ -1655,12 +1596,12 @@ async fn three_in_a_room(all: &[Server], key: &RoomKey) -> ([Person; 4], [u32; 4
 /// what it passes on to that. A talker's own server gives its other
 /// devices in the room the sound straight away, without waiting for
 /// the room's server, so it holds its own people to the same limit.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_server_holds_its_own_people_to_what_a_rooms_server_allows() {
     use hermod_proto::moderation::{PacketLength, VoiceQuality};
     use hermod_proto::{AdminRequest, SettingsChange};
     let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
-    let key = RoomKey::random();
+    let key = shared(&all[0], "Den").await;
     let ([mut kim, mut sam, mut tablet, mut ana], _) = three_in_a_room(&all, &key).await;
 
     // The Owner of the room's server allows very low quality and no
@@ -1744,7 +1685,7 @@ async fn a_server_holds_its_own_people_to_what_a_rooms_server_allows() {
 
 /// A home sends a new signed list. A reversible disable never supplies
 /// a closure, even on a fresh remote directory lookup.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_accounts_server_tells_the_rooms_it_is_in_elsewhere() {
     let both = servers(&[ORG, NET], |_, _| {}).await;
     let (org, net) = (&both[0], &both[1]);
@@ -1752,11 +1693,11 @@ async fn an_accounts_server_tells_the_rooms_it_is_in_elsewhere() {
         .set_role("Ana", Some(hermod_proto::ServerRole::Admin))
         .await
         .unwrap();
-    let mut kim = Person::login(org, "Kim", "kim-device").await;
-    let (mut sam, secret) = Person::with_keys(net, "Sam").await;
+    let (mut kim, _) = Person::member(org, "Kim").await;
+    let (mut sam, secret) = Person::member(net, "Sam").await;
     let key = RoomKey::random();
-    start_room(&mut kim, &key).await;
-    sam.open(&key, Some(ORG)).await;
+    groups::pair(&mut kim, &mut sam, &key).await;
+
     let due = |e: RoomEvent| match e {
         RoomEvent::Due { carry, due, .. } => Some((carry, due)),
         _ => None,
@@ -1764,7 +1705,7 @@ async fn an_accounts_server_tells_the_rooms_it_is_in_elsewhere() {
 
     let list = secret.sign_device_list(
         &sam.address,
-        1,
+        2,
         vec![hermod_proto::keys::DeviceEntry {
             device: "sam-device".into(),
             key: vec![7; 32],
@@ -1822,15 +1763,15 @@ async fn an_accounts_server_tells_the_rooms_it_is_in_elsewhere() {
 /// An account signs a new device list while its server has no link up
 /// to a server that hosts a room it is in: the room's server gets it once
 /// a link is up again, instead of never.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_device_list_signed_while_no_link_is_up_reaches_the_rooms_server_later() {
     let both = servers(&[ORG, NET], |_, _| {}).await;
     let (org, net) = (&both[0], &both[1]);
-    let mut kim = Person::login(org, "Kim", "kim-device").await;
-    let (mut sam, secret) = Person::with_keys(net, "Sam").await;
+    let (mut kim, _) = Person::member(org, "Kim").await;
+    let (mut sam, secret) = Person::member(net, "Sam").await;
     let key = RoomKey::random();
-    start_room(&mut kim, &key).await;
-    sam.open(&key, Some(ORG)).await;
+    groups::pair(&mut kim, &mut sam, &key).await;
+
     let due = |e: RoomEvent| match e {
         RoomEvent::Due { carry, due, .. } => Some((carry, due)),
         _ => None,
@@ -1842,7 +1783,7 @@ async fn a_device_list_signed_while_no_link_is_up_reaches_the_rooms_server_later
     tokio::time::sleep(Duration::from_secs(6)).await;
     let list = secret.sign_device_list(
         &sam.address,
-        1,
+        2,
         vec![hermod_proto::keys::DeviceEntry {
             device: "sam-device".into(),
             key: vec![7; 32],
@@ -1866,10 +1807,10 @@ async fn a_device_list_signed_while_no_link_is_up_reaches_the_rooms_server_later
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn people_on_three_servers_talk_in_one_room() {
     let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
-    let key = RoomKey::random();
+    let key = shared(&all[0], "Den").await;
     let room = key.id();
     let ([mut kim, mut sam, mut tablet, mut ana], [kim_sub, sam_sub, _, ana_sub]) =
         three_in_a_room(&all, &key).await;
@@ -2039,7 +1980,7 @@ async fn people_on_three_servers_talk_in_one_room() {
 #[tokio::test(flavor = "multi_thread")]
 async fn frames_sent_just_before_letting_go_are_heard() {
     let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
-    let key = RoomKey::random();
+    let key = shared(&all[0], "Den").await;
     let ([mut kim, mut sam, mut tablet, mut ana], _) = three_in_a_room(&all, &key).await;
     let mut lost = Vec::new();
     for round in 0..30u32 {
@@ -2071,17 +2012,17 @@ async fn frames_sent_just_before_letting_go_are_heard() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_voice_message_waits_for_a_server_with_nobody_connected() {
     let all = servers(&[ORG, NET], |_, _| {}).await;
     let (org, net) = (&all[0], &all[1]);
     let key = RoomKey::random();
-    let mut kim = Person::login(org, "Kim", "kim-device").await;
-    let mut sam = Person::login(net, "Sam", "sam-device").await;
-    start_room(&mut kim, &key).await;
-    sam.open(&key, Some(ORG)).await;
+    let (mut kim, _) = Person::member(org, "Kim").await;
+    let (mut sam, _) = Person::member(net, "Sam").await;
+    groups::pair(&mut kim, &mut sam, &key).await;
+
     // Sam goes: his server has no link to the hub any more.
-    drop(sam);
+    let offline = sam.unplug();
     kim.find(|e| matches!(e, RoomEvent::Left { .. }).then_some(()))
         .await;
 
@@ -2098,8 +2039,9 @@ async fn a_voice_message_waits_for_a_server_with_nobody_connected() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let mut sam = Person::login(net, "Sam", "sam-device").await;
-    sam.open(&key, Some(ORG)).await;
+    let mut sam = Person::resume(net, "Sam", offline).await;
+    sam.rebind(&key).await;
+    sam.open_bare(&key, Some(ORG)).await;
     let turns = sam.missed(&key).await;
     assert_eq!(turns.len(), 1);
     assert_eq!(
@@ -2139,7 +2081,7 @@ async fn push_service() -> (String, Pushed) {
     (url, rx)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn talk_on_another_server_wakes_a_sleeping_device() {
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -2148,10 +2090,11 @@ async fn talk_on_another_server_wakes_a_sleeping_device() {
 
     let all = servers(&[ORG, NET], |_, _| {}).await;
     let (org, net) = (&all[0], &all[1]);
-    let key = RoomKey::random();
+    let key = shared(org, "Den").await;
     let room = key.id();
-    let mut kim = Person::login(org, "Kim", "kim-device").await;
-    start_room(&mut kim, &key).await;
+    let (mut kim, _) = Person::member(org, "Kim").await;
+    kim.open_bare(&key, None).await;
+    kim.start(&key).await;
 
     // Sam's phone opens the room on Kim's server and sets a watch with
     // its own server. The hub never sees the subscription.
@@ -2282,7 +2225,7 @@ async fn push_service_by_name() -> (String, tokio::sync::mpsc::UnboundedReceiver
     (base, rx)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hub_that_floods_wakes_wakes_each_device_once() {
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -2292,10 +2235,12 @@ async fn a_hub_that_floods_wakes_wakes_each_device_once() {
 
     let all = servers(&[ORG, NET], |_, _| {}).await;
     let (org, net) = (&all[0], &all[1]);
-    let (one, two) = (RoomKey::random(), RoomKey::random());
-    let mut kim = Person::login(org, "Kim", "kim-device").await;
-    start_room(&mut kim, &one).await;
-    start_room(&mut kim, &two).await;
+    let (one, two) = (shared(org, "Den").await, shared(org, "Garden").await);
+    let (mut kim, _) = Person::member(org, "Kim").await;
+    for key in [&one, &two] {
+        kim.open_bare(key, None).await;
+        kim.start(key).await;
+    }
 
     // Sam's phone watches both rooms on Kim's server, and Ana's device
     // the first. Each device has its own push address.
@@ -2774,7 +2719,7 @@ async fn a_hub_that_is_not_what_it_should_be_is_not_believed() {
 /// to no other: a grant nobody asked for would take the audio of a
 /// device that is talking in another conversation, and the end of its
 /// talking with it.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hub_gives_the_floor_only_to_a_device_that_asked() {
     let (base, mut links, mut voices) = hostile_hub().await;
     let all = servers(&[NET], |_, federation| {
@@ -2783,12 +2728,12 @@ async fn a_hub_gives_the_floor_only_to_a_device_that_asked() {
     .await;
     let key = RoomKey::random();
     let room = key.id();
-    let mut sam = Person::login(&all[0], "Sam", "sam-device").await;
-    let mut kim = Person::login(&all[0], "Kim", "kim-device").await;
+    let (mut sam, _) = Person::member(&all[0], "Sam").await;
+    let (mut kim, _) = Person::member(&all[0], "Kim").await;
     // A conversation on their own server.
     let local = RoomKey::random();
-    start_room(&mut kim, &local).await;
-    sam.open(&local, None).await;
+    groups::pair(&mut kim, &mut sam, &local).await;
+
     // Sam has a room open at the hub too.
     sam.ask_open(&key, Some(EDU)).await;
     let mut hub = tokio::time::timeout(WAIT, links.recv())
@@ -3111,13 +3056,13 @@ fn spread(times: &mut [Duration]) -> String {
 /// and how long a frame takes from the talker's socket to a listener's.
 /// The network between real servers comes on top. Run it with
 /// `cargo test --release --test federation voice_latency -- --ignored --nocapture`.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "a measurement, not a check"]
 async fn voice_latency_across_servers() {
     const TURNS: usize = 40;
     const FRAMES: u32 = 250;
     let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
-    let key = RoomKey::random();
+    let key = shared(&all[0], "Den").await;
     let ([mut kim, mut sam, mut tablet, mut ana], _) = three_in_a_room(&all, &key).await;
     // Someone else on the hub, to hear Kim without any other server.
     let mut near = Person::login(&all[0], "Ana", "near-device").await;
@@ -3243,8 +3188,20 @@ fn unix_now() -> u64 {
 /// `action`, signed at `at` for the hub `hub`.
 /// A kick of `account` from `room` that `secret` signs at `at`. These
 /// servers keep no encrypted group: any group id does.
-fn kick(secret: &AccountSecret, room: &str, account: &str, at: u64) -> SignedChannelAction {
-    secret.sign_channel_action(room, (b"the group", 0), account, ActionKind::Kick, at)
+fn kick(
+    secret: &AccountSecret,
+    active: &groups::Active,
+    account: &str,
+    at: u64,
+) -> SignedChannelAction {
+    let p = &active.position;
+    secret.sign_channel_action(
+        &p.group.room,
+        (&p.group.group, p.epoch),
+        account,
+        ActionKind::Kick,
+        at,
+    )
 }
 
 fn staff_signs(
@@ -3272,9 +3229,9 @@ async fn a_channels_staff_act_from_another_server() {
     use hermod_proto::moderation::{Admin, Level, NextRoster, Policy};
     let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
     all[0].db.set_admin("Kim", true).await.unwrap();
-    let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
-    let (mut sam, sam_secret) = Person::with_keys(&all[1], "Sam").await;
-    let (mut ana, ana_secret) = Person::with_keys(&all[2], "Ana").await;
+    let (mut kim, kim_secret) = Person::member(&all[0], "Kim").await;
+    let (mut sam, sam_secret) = Person::member(&all[1], "Sam").await;
+    let (mut ana, ana_secret) = Person::member(&all[2], "Ana").await;
     let key = RoomKey::for_channel("Lobby", ORG, hermod_proto::Reach::Federated);
     let room = key.id();
     let staff = |person: &Person, secret: &AccountSecret| Admin {
@@ -3311,23 +3268,20 @@ async fn a_channels_staff_act_from_another_server() {
     kim.ask(RoomRequest::ChannelCreate {
         federated: true,
         name: "Lobby".into(),
-        roster,
+        roster: roster.clone(),
         rules: None,
     })
     .await;
     kim.find(|e| matches!(e, RoomEvent::Channel { created: true, .. }).then_some(()))
         .await;
     kim.open(&key, None).await;
-    kim.ask(RoomRequest::Create {
-        room: room.clone(),
-        group_info: b"info 0".to_vec(),
-        closable: false,
-    })
-    .await;
-    kim.find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
-        .await;
-    sam.open(&key, Some(ORG)).await;
-    ana.open(&key, Some(ORG)).await;
+    let mut active = kim.start(&key).await;
+
+    sam.open_bare(&key, Some(ORG)).await;
+    active.witness(&mut kim, &mut sam, &key).await;
+    ana.open_bare(&key, Some(ORG)).await;
+    active.witness(&mut kim, &mut ana, &key).await;
+
     for person in [&mut kim, &mut sam, &mut ana] {
         while person.pull(Duration::from_millis(200)).await {}
         person.room.clear();
@@ -3350,7 +3304,7 @@ async fn a_channels_staff_act_from_another_server() {
     // So does the welcome message he signs.
     sam.ask(RoomRequest::SetWelcome {
         room: room.clone(),
-        epoch: 0,
+        epoch: active.position.epoch,
         data: b"sealed welcome".to_vec(),
         admin: Some(staff_signs(
             &sam,
@@ -3449,11 +3403,13 @@ async fn a_channels_staff_act_from_another_server() {
 
     // Staff delete what someone else wrote, on every server. What they
     // sign names the item by its hash, as every server keeps it.
-    ana.say(&key, b"rude", b"ana token").await;
+    ana.say(&key, active.position.epoch, b"rude", b"ana token")
+        .await;
     let (kim_seq, _) = kim.hears().await;
     let (sam_seq, _) = sam.hears().await;
     let (ana_seq, _) = ana.hears().await;
-    ana.say(&key, b"kind", b"another token").await;
+    ana.say(&key, active.position.epoch, b"kind", b"another token")
+        .await;
     let (kim_kind, _) = kim.hears().await;
     let (sam_kind, _) = sam.hears().await;
     ana.hears().await;
@@ -3491,7 +3447,7 @@ async fn a_channels_staff_act_from_another_server() {
     ))
     .await;
     refused(&mut sam).await;
-    assert_eq!(kim.history(&key).await.len(), 2);
+    assert_eq!(kim.history(&key, active.position.epoch).await.len(), 2);
     sam.ask(remove(
         sam_seq,
         staff_signs(&sam, &sam_secret, &room, ORG, unix_now(), &removes(b"rude")),
@@ -3507,30 +3463,43 @@ async fn a_channels_staff_act_from_another_server() {
     let left = |history: Vec<(u64, Vec<u8>)>| -> Vec<Vec<u8>> {
         history.into_iter().map(|(_, data)| data).collect()
     };
-    assert_eq!(left(sam.history(&key).await), [b"kind".to_vec()]);
-    assert_eq!(left(ana.history(&key).await), [b"kind".to_vec()]);
-    assert_eq!(kim.history(&key).await, [(kim_kind, b"kind".to_vec())]);
+    assert_eq!(
+        left(sam.history(&key, active.position.epoch).await),
+        [b"kind".to_vec()]
+    );
+    assert_eq!(
+        left(ana.history(&key, active.position.epoch).await),
+        [b"kind".to_vec()]
+    );
+    assert_eq!(
+        kim.history(&key, active.position.epoch).await,
+        [(kim_kind, b"kind".to_vec())]
+    );
 
     // Kicked from another server, she can come back. A kick signed
     // an hour ago is not acted on.
     sam.ask(RoomRequest::Kick {
         room: room.clone(),
-        action: kick(&sam_secret, &room, &ana.address, unix_now() - 3600),
+        action: kick(&sam_secret, &active, &ana.address, unix_now() - 3600),
     })
     .await;
     refused(&mut sam).await;
     sam.ask(RoomRequest::Kick {
         room: room.clone(),
-        action: kick(&sam_secret, &room, &ana.address.clone(), unix_now()),
+        action: kick(&sam_secret, &active, &ana.address.clone(), unix_now()),
     })
     .await;
     ana.find(|e| matches!(e, RoomEvent::Kicked { .. }).then_some(()))
         .await;
-    ana.open(&key, Some(ORG)).await;
+    active
+        .carry_kick(&mut kim, &key, &roster, &ana.address)
+        .await;
+    ana.open_bare(&key, Some(ORG)).await;
 
     // Banned, she is put out once, after the rules that say so, and is
     // not let back in.
-    kim.say(&key, b"kept", b"kim token").await;
+    kim.say(&key, active.position.epoch, b"kept", b"kim token")
+        .await;
     ana.hears().await;
     sam.ask(RoomRequest::SetPolicy {
         room: room.clone(),
@@ -3583,7 +3552,7 @@ async fn a_channels_staff_act_from_another_server() {
             policy: signer.sign_policy(&policy),
             version: 4,
             move_signature: signer.sign_move(&room, &new_room, 4),
-            epoch: 0,
+            epoch: active.position.epoch,
             data: b"sealed move note".to_vec(),
             signature,
         }
@@ -3665,7 +3634,7 @@ async fn a_channels_staff_act_from_another_server() {
             policy: sam_secret.sign_policy(&public),
             version: 5,
             move_signature: sam_secret.sign_move(&new_room, &named.id(), 5),
-            epoch: 0,
+            epoch: active.position.epoch,
             data: b"sealed move note".to_vec(),
             signature: staff_signs(
                 &sam,
@@ -3694,7 +3663,7 @@ async fn a_channels_staff_act_from_another_server() {
     sam.ask(request.clone()).await;
     assert!(refused(&mut sam).await.contains("Owner"));
     assert!(
-        matches!(owner.submit(request).await,ServerMessage::Room{event:RoomEvent::Group{answer}} if matches!(*answer,hermod_proto::wire::Event::Received{..}))
+        matches!(owner.submit(request).await,ServerMessage::Room{event:RoomEvent::Group {hub:None, answer}} if matches!(*answer,hermod_proto::wire::Event::Received{..}))
     );
     for person in [&mut kim, &mut sam] {
         person
@@ -3712,9 +3681,9 @@ async fn staff_on_another_server_do_not_act_on_those_above_them() {
     use hermod_proto::moderation::{Admin, Level, NextRoster, Policy};
     let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
     all[0].db.set_admin("Kim", true).await.unwrap();
-    let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
-    let (mut sam, sam_secret) = Person::with_keys(&all[1], "Sam").await;
-    let (mut ana, ana_secret) = Person::with_keys(&all[2], "Ana").await;
+    let (mut kim, kim_secret) = Person::member(&all[0], "Kim").await;
+    let (mut sam, sam_secret) = Person::member(&all[1], "Sam").await;
+    let (mut ana, ana_secret) = Person::member(&all[2], "Ana").await;
     let key = RoomKey::for_channel("Lobby", ORG, hermod_proto::Reach::Federated);
     let room = key.id();
     let staff = |person: &Person, secret: &AccountSecret, level: Level| Admin {
@@ -3739,14 +3708,8 @@ async fn staff_on_another_server_do_not_act_on_those_above_them() {
     kim.find(|e| matches!(e, RoomEvent::Channel { created: true, .. }).then_some(()))
         .await;
     kim.open(&key, None).await;
-    kim.ask(RoomRequest::Create {
-        room: room.clone(),
-        group_info: b"info 0".to_vec(),
-        closable: false,
-    })
-    .await;
-    kim.find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
-        .await;
+    let active = kim.start(&key).await;
+
     sam.open(&key, Some(ORG)).await;
     ana.open(&key, Some(ORG)).await;
     for person in [&mut kim, &mut sam, &mut ana] {
@@ -3759,7 +3722,7 @@ async fn staff_on_another_server_do_not_act_on_those_above_them() {
     for above in [kim.address.clone(), ana.address.clone()] {
         sam.ask(RoomRequest::Kick {
             room: room.clone(),
-            action: kick(&sam_secret, &room, &above.clone(), unix_now()),
+            action: kick(&sam_secret, &active, &above.clone(), unix_now()),
         })
         .await;
         assert!(refused(&mut sam).await.contains("higher role"));
@@ -3803,7 +3766,7 @@ async fn staff_on_another_server_do_not_act_on_those_above_them() {
     // The admin, on her server, does act on the moderator below her.
     ana.ask(RoomRequest::Kick {
         room: room.clone(),
-        action: kick(&ana_secret, &room, &sam.address.clone(), unix_now()),
+        action: kick(&ana_secret, &active, &sam.address.clone(), unix_now()),
     })
     .await;
     sam.find(|e| matches!(e, RoomEvent::Kicked { .. }).then_some(()))
@@ -4083,7 +4046,7 @@ async fn accounts_are_not_new(server: &Server) {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_report_is_passed_on_only_as_its_reporter_allows() {
     use hermod_proto::report::{ANOTHER_MEMBER, THE_REPORTER};
     use hermod_proto::{AdminRequest, NewReport, ReportAbout, ReportedKind};
@@ -4091,14 +4054,13 @@ async fn a_report_is_passed_on_only_as_its_reporter_allows() {
     let (org, net) = (&all[0], &all[1]);
     accounts_are_not_new(org).await;
     org.db.set_moderator("Sam", true).await.unwrap();
-    let mut kim = Person::login(org, "Kim", "kim-device").await;
+    let (mut kim, _) = Person::member(org, "Kim").await;
     let mut staff = Person::login(org, "Sam", "sam-device").await;
     // A room on the other server, which Kim opened there, and one
     // nobody here ever opened.
-    let mut ana = Person::login(net, "Ana", "ana-device").await;
+    let (mut ana, _) = Person::member(net, "Ana").await;
     let key = RoomKey::random();
-    start_room(&mut ana, &key).await;
-    kim.open(&key, Some(NET)).await;
+    groups::pair(&mut ana, &mut kim, &key).await;
 
     // This server keeps what that room holds under numbers of its own:
     // its third item is the one the other server numbered 41.
@@ -5037,16 +4999,13 @@ fn heard_seqs(person: &mut Person) -> Vec<u32> {
         .collect()
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lost_packet_does_not_hold_up_the_audio_behind_it() {
     let (all, relay) = servers_with_a_relay().await;
     let key = RoomKey::random();
-    let mut kim = Person::login(&all[0], "Kim", "kim-device").await;
-    start_room(&mut kim, &key).await;
-    let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
-    sam.open(&key, Some(ORG)).await;
-    kim.find(|e| matches!(e, RoomEvent::Joined { .. }).then_some(()))
-        .await;
+    let (mut kim, _) = Person::member(&all[0], "Kim").await;
+    let (mut sam, _) = Person::member(&all[1], "Sam").await;
+    groups::pair(&mut kim, &mut sam, &key).await;
 
     // Sam talks from the follower. Each frame is a datagram of its
     // own, and Kim, on the hub, hears each as it comes.
@@ -5107,7 +5066,7 @@ async fn a_lost_packet_does_not_hold_up_the_audio_behind_it() {
     sam.ended().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nobody_talks_across_servers_without_a_voice_link() {
     // The hub takes no QUIC: its discovery document names no port.
     let listeners = [
@@ -5165,14 +5124,11 @@ async fn nobody_talks_across_servers_without_a_voice_link() {
         });
     }
     let key = RoomKey::random();
-    let mut kim = Person::login(&all[0], "Kim", "kim-device").await;
-    start_room(&mut kim, &key).await;
-    let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
-    // The room opens all the same, and text crosses.
-    sam.open(&key, Some(ORG)).await;
-    kim.find(|e| matches!(e, RoomEvent::Joined { .. }).then_some(()))
-        .await;
-    sam.say(&key, b"sealed text", b"token").await;
+    let (mut kim, _) = Person::member(&all[0], "Kim").await;
+    let (mut sam, _) = Person::member(&all[1], "Sam").await;
+    groups::pair(&mut kim, &mut sam, &key).await;
+
+    sam.say(&key, 2, b"sealed text", b"token").await;
     assert_eq!(kim.hears().await.1, b"sealed text");
 
     // Sam is refused the floor, and told why, at once.
@@ -5203,7 +5159,7 @@ async fn nobody_talks_across_servers_without_a_voice_link() {
     while sam.pull(Duration::from_millis(300)).await {}
     assert!(sam.audio.is_empty(), "audio crossed without a voice link");
     // The live link is still up: text crosses as before.
-    kim.say(&key, b"more text", b"token 2").await;
+    kim.say(&key, 2, b"more text", b"token 2").await;
     assert_eq!(sam.hears().await.1, b"more text");
 }
 
@@ -5231,13 +5187,13 @@ async fn gets_in(person: &mut Person, key: &RoomKey) -> Result<(), String> {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_channel_takes_people_only_from_the_servers_on_its_list() {
     use hermod_proto::moderation::{Admin, Level, NextRoster, Policy};
     let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
     all[0].db.set_admin("Kim", true).await.unwrap();
-    let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
-    let (mut sam, sam_secret) = Person::with_keys(&all[1], "Sam").await;
+    let (mut kim, kim_secret) = Person::member(&all[0], "Kim").await;
+    let (mut sam, sam_secret) = Person::member(&all[1], "Sam").await;
     let mut eve = Person::login(&all[2], "Ana", "ana-device").await;
     let key = RoomKey::for_channel("Lobby", ORG, hermod_proto::Reach::Federated);
     let room = key.id();
@@ -5271,17 +5227,11 @@ async fn a_channel_takes_people_only_from_the_servers_on_its_list() {
     kim.find(|e| matches!(e, RoomEvent::Channel { created: true, .. }).then_some(()))
         .await;
     kim.open(&key, None).await;
-    kim.ask(RoomRequest::Create {
-        room: room.clone(),
-        group_info: b"info 0".to_vec(),
-        closable: false,
-    })
-    .await;
-    kim.find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
-        .await;
+    kim.start(&key).await;
+
     sam.open(&key, Some(ORG)).await;
     eve.open(&key, Some(ORG)).await;
-    kim.say(&key, b"one", b"t1").await;
+    kim.say(&key, 1, b"one", b"t1").await;
     for person in [&mut sam, &mut eve] {
         person.hears().await;
     }
@@ -5345,7 +5295,7 @@ async fn a_channel_takes_people_only_from_the_servers_on_its_list() {
     .await;
     // What is said from then on goes to the listed server alone.
     sam.find(changed).await;
-    kim.say(&key, b"two", b"t2").await;
+    kim.say(&key, 1, b"two", b"t2").await;
     assert_eq!(sam.hears().await.1, b"two");
     let at_net = kept(1);
     settles("the listed server did not get the message", || async {
@@ -5403,7 +5353,7 @@ async fn a_channel_takes_people_only_from_the_servers_on_its_list() {
         || async { at_net().await == 0 },
     )
     .await;
-    kim.say(&key, b"three", b"t3").await;
+    kim.say(&key, 1, b"three", b"t3").await;
     assert_eq!(eve.hears().await.1, b"three");
     assert_eq!(all[0].db.deliveries_waiting(NET).await.unwrap().0, 0);
 
@@ -5438,14 +5388,14 @@ async fn let_in(person: &mut Person, key: &RoomKey, hub: Option<&str>) -> Result
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_account_kept_out_of_public_channels_is_kept_out_across_servers() {
     use hermod_proto::AdminRequest;
     use hermod_proto::moderation::{Admin, Level, NextRoster};
     let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
     all[0].db.set_admin("Kim", true).await.unwrap();
-    let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
-    let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
+    let (mut kim, kim_secret) = Person::member(&all[0], "Kim").await;
+    let (mut sam, _) = Person::member(&all[1], "Sam").await;
     let mut eve = Person::login(&all[2], "Ana", "ana-device").await;
     // Staff on the server that hosts the channel, and on Sam's own.
     all[0].db.set_moderator("Ana", true).await.unwrap();
@@ -5470,20 +5420,13 @@ async fn an_account_kept_out_of_public_channels_is_kept_out_across_servers() {
     kim.find(|e| matches!(e, RoomEvent::Channel { created: true, .. }).then_some(()))
         .await;
     kim.open(&key, None).await;
-    kim.ask(RoomRequest::Create {
-        room: room.clone(),
-        group_info: b"info 0".to_vec(),
-        closable: false,
-    })
-    .await;
-    kim.find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
-        .await;
+    kim.start(&key).await;
+
     sam.open(&key, Some(ORG)).await;
     eve.open(&key, Some(ORG)).await;
     // A conversation the same server hosts, which is not a channel.
     let talk = RoomKey::random();
-    start_room(&mut kim, &talk).await;
-    sam.open(&talk, Some(ORG)).await;
+    groups::pair(&mut kim, &mut sam, &talk).await;
 
     // The staff of the server that hosts the channel keep Sam, of
     // another server, out of its public channels. He is put out, and
@@ -5519,9 +5462,9 @@ async fn an_account_kept_out_of_public_channels_is_kept_out_across_servers() {
     );
     // Nobody else is: the channel goes on for the third server, and
     // Sam's conversation there is untouched.
-    kim.say(&key, b"one", b"t1").await;
+    kim.say(&key, 1, b"one", b"t1").await;
     eve.hears().await;
-    kim.say(&talk, b"two", b"t2").await;
+    kim.say(&talk, 2, b"two", b"t2").await;
     assert_eq!(sam.hears().await.1, b"two");
     // An account of the hub's own with the same name is not meant.
     assert!(
@@ -5735,14 +5678,14 @@ async fn told_suspended(person: &mut Person, room: &str, server: &str) {
     assert_eq!(out, (room.to_string(), server.to_string()));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_suspended_channel_opens_for_nobody_on_any_server() {
     use hermod_proto::AdminRequest;
     use hermod_proto::moderation::{Admin, Level, NextRoster};
     let all = servers(&[ORG, NET], |_, _| {}).await;
-    let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
-    let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
-    sam.publish_keys().await;
+    let (mut kim, kim_secret) = Person::member(&all[0], "Kim").await;
+    let (mut sam, _) = Person::member(&all[1], "Sam").await;
+
     all[0].db.set_moderator("Ana", true).await.unwrap();
     let mut staff = Person::login(&all[0], "Ana", "staff-device").await;
 
@@ -5766,19 +5709,12 @@ async fn a_suspended_channel_opens_for_nobody_on_any_server() {
         .await;
     kim.open(&key, None).await;
     kim.make_ticket_as(&key, &kim_secret).await;
-    kim.ask(RoomRequest::Create {
-        room: room.clone(),
-        group_info: b"info 0".to_vec(),
-        closable: false,
-    })
-    .await;
-    kim.find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
-        .await;
+    kim.start(&key).await;
+
     sam.open(&key, Some(ORG)).await;
     // A conversation the same server hosts, which is not a channel.
     let talk = RoomKey::random();
-    start_room(&mut kim, &talk).await;
-    sam.open(&talk, Some(ORG)).await;
+    groups::pair(&mut kim, &mut sam, &talk).await;
 
     // Only the host can use the case, bound to Kim's signed roster.
     let case = reported(
@@ -5857,7 +5793,7 @@ async fn a_suspended_channel_opens_for_nobody_on_any_server() {
     );
     assert_eq!(let_in(&mut sam, &key, Some(ORG)).await, suspended);
     // The conversation the same server hosts goes on.
-    kim.say(&talk, b"two", b"t2").await;
+    kim.say(&talk, 2, b"two", b"t2").await;
     assert_eq!(sam.hears().await.1, b"two");
 
     // Lifted: it opens again on both servers, and goes on as it was.
@@ -5867,7 +5803,7 @@ async fn a_suspended_channel_opens_for_nobody_on_any_server() {
     );
     assert_eq!(let_in(&mut kim, &key, None).await, Ok(()));
     assert_eq!(let_in(&mut sam, &key, Some(ORG)).await, Ok(()));
-    kim.say(&key, b"three", b"t3").await;
+    kim.say(&key, 1, b"three", b"t3").await;
     assert_eq!(sam.hears().await.1, b"three");
 
     assert_eq!(
@@ -5905,11 +5841,11 @@ fn staff_cannot_target_a_remote_member_of_a_hosted_channel() {
 /// them is banned, blocked from the channel or cut off, it has nobody
 /// to follow the channel for: it is sent nothing more of it, what
 /// waited for it is dropped, and it deletes what it kept.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_server_with_nobody_left_in_a_channel_follows_it_no_more() {
     use hermod_proto::moderation::{Admin, Level, NextRoster, Policy};
     let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
-    let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
+    let (mut kim, kim_secret) = Person::member(&all[0], "Kim").await;
     let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
     sam.publish_keys().await;
     let mut ana = Person::login(&all[1], "Ana", "ana-device").await;
@@ -5937,18 +5873,12 @@ async fn a_server_with_nobody_left_in_a_channel_follows_it_no_more() {
         .await;
     kim.open(&key, None).await;
     kim.make_ticket_as(&key, &kim_secret).await;
-    kim.ask(RoomRequest::Create {
-        room: room.clone(),
-        group_info: b"info 0".to_vec(),
-        closable: false,
-    })
-    .await;
-    kim.find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
-        .await;
+    kim.start(&key).await;
+
     sam.open(&key, Some(ORG)).await;
     ana.open(&key, Some(ORG)).await;
     eve.open(&key, Some(ORG)).await;
-    kim.say(&key, b"one", b"t1").await;
+    kim.say(&key, 1, b"one", b"t1").await;
     for person in [&mut sam, &mut ana, &mut eve] {
         assert_eq!(person.hears().await.1, b"one");
     }
@@ -5989,7 +5919,7 @@ async fn a_server_with_nobody_left_in_a_channel_follows_it_no_more() {
     })
     .await;
     sam.find(banned).await;
-    kim.say(&key, b"two", b"t2").await;
+    kim.say(&key, 1, b"two", b"t2").await;
     assert_eq!(ana.hears().await.1, b"two");
     assert_eq!(eve.hears().await.1, b"two");
     assert_eq!(followers().await, both);
@@ -6015,7 +5945,7 @@ async fn a_server_with_nobody_left_in_a_channel_follows_it_no_more() {
     // What is said from then on goes to the other server alone:
     // nothing waits for the first, and nothing reaches it.
     let edu_had = at_edu().await;
-    kim.say(&key, b"three", b"t3").await;
+    kim.say(&key, 1, b"three", b"t3").await;
     assert_eq!(eve.hears().await.1, b"three");
     settles("the other server did not get the message", || async {
         at_edu().await > edu_had
@@ -6078,7 +6008,7 @@ async fn a_server_with_nobody_left_in_a_channel_follows_it_no_more() {
     ana.find(|e| matches!(e, RoomEvent::Opened { .. }).then_some(()))
         .await;
     assert_eq!(followers().await, both);
-    kim.say(&key, b"four", b"t4").await;
+    kim.say(&key, 1, b"four", b"t4").await;
     assert_eq!(ana.hears().await.1, b"four");
     assert_eq!(eve.hears().await.1, b"four");
     settles("the server that follows again got nothing", || async {
@@ -6114,7 +6044,7 @@ async fn a_server_with_nobody_left_in_a_channel_follows_it_no_more() {
     .await;
     // Nothing of the channel goes anywhere but to its own server's
     // people now.
-    kim.say(&key, b"five", b"t5").await;
+    kim.say(&key, 1, b"five", b"t5").await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     for domain in [NET, EDU] {
         assert_eq!(all[0].db.deliveries_waiting(domain).await.unwrap().0, 0);
@@ -6124,12 +6054,12 @@ async fn a_server_with_nobody_left_in_a_channel_follows_it_no_more() {
 
 /// A server whose people the staff keep out of public channels follows
 /// a public channel no more, and one with someone else in it does.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_server_whose_people_are_kept_out_of_public_channels_follows_none() {
     use hermod_proto::moderation::{Admin, Level, NextRoster};
     let all = servers(&[ORG, NET], |_, _| {}).await;
     all[0].db.set_admin("Kim", true).await.unwrap();
-    let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
+    let (mut kim, kim_secret) = Person::member(&all[0], "Kim").await;
     let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
     let mut ana = Person::login(&all[1], "Ana", "ana-device").await;
     let key = RoomKey::for_channel("Lobby", ORG, hermod_proto::Reach::Federated);
@@ -6149,14 +6079,8 @@ async fn a_server_whose_people_are_kept_out_of_public_channels_follows_none() {
     kim.find(|e| matches!(e, RoomEvent::Channel { created: true, .. }).then_some(()))
         .await;
     kim.open(&key, None).await;
-    kim.ask(RoomRequest::Create {
-        room: room.clone(),
-        group_info: b"info 0".to_vec(),
-        closable: false,
-    })
-    .await;
-    kim.find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
-        .await;
+    kim.start(&key).await;
+
     sam.open(&key, Some(ORG)).await;
     ana.open(&key, Some(ORG)).await;
     let followers = || async { all[0].db.room_followers(&room).await.unwrap() };
@@ -6178,7 +6102,7 @@ async fn a_server_whose_people_are_kept_out_of_public_channels_follows_none() {
     restrict("sam").await;
     sam.find(|e| matches!(e, RoomEvent::Restricted { .. }).then_some(()))
         .await;
-    kim.say(&key, b"one", b"t1").await;
+    kim.say(&key, 1, b"one", b"t1").await;
     assert_eq!(ana.hears().await.1, b"one");
     assert_eq!(followers().await, vec![NET.to_string()]);
     // Both are: their server has nobody left in the channel.
@@ -6198,14 +6122,14 @@ async fn a_server_whose_people_are_kept_out_of_public_channels_follows_none() {
 
 /// Across servers as on one: a channel's staff put out and ban only
 /// those below them, not someone of their own rank.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn staff_on_another_server_do_not_act_on_those_of_their_own_rank() {
     use hermod_proto::moderation::{Admin, Level, NextRoster, Policy};
     let all = servers(&[ORG, NET, EDU], |_, _| {}).await;
     all[0].db.set_admin("Kim", true).await.unwrap();
-    let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
-    let (mut sam, sam_secret) = Person::with_keys(&all[1], "Sam").await;
-    let (mut ana, ana_secret) = Person::with_keys(&all[2], "Ana").await;
+    let (mut kim, kim_secret) = Person::member(&all[0], "Kim").await;
+    let (mut sam, sam_secret) = Person::member(&all[1], "Sam").await;
+    let (mut ana, ana_secret) = Person::member(&all[2], "Ana").await;
     let key = RoomKey::for_channel("Lobby", ORG, hermod_proto::Reach::Federated);
     let room = key.id();
     let staff = |person: &Person, secret: &AccountSecret, level: Level| Admin {
@@ -6230,14 +6154,8 @@ async fn staff_on_another_server_do_not_act_on_those_of_their_own_rank() {
     kim.find(|e| matches!(e, RoomEvent::Channel { created: true, .. }).then_some(()))
         .await;
     kim.open(&key, None).await;
-    kim.ask(RoomRequest::Create {
-        room: room.clone(),
-        group_info: b"info 0".to_vec(),
-        closable: false,
-    })
-    .await;
-    kim.find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
-        .await;
+    let active = kim.start(&key).await;
+
     sam.open(&key, Some(ORG)).await;
     ana.open(&key, Some(ORG)).await;
     for person in [&mut kim, &mut sam, &mut ana] {
@@ -6256,7 +6174,7 @@ async fn staff_on_another_server_do_not_act_on_those_of_their_own_rank() {
     // refused: the other admin is not below him.
     sam.ask(RoomRequest::Kick {
         room: room.clone(),
-        action: kick(&sam_secret, &room, &ana.address.clone(), unix_now()),
+        action: kick(&sam_secret, &active, &ana.address.clone(), unix_now()),
     })
     .await;
     assert_eq!(
@@ -6616,7 +6534,7 @@ async fn a_report_taken_back_while_it_is_passed_on_is_withdrawn_at_the_other_ser
 /// An account's pool of invite-only channels is its own server's: one
 /// from another server makes none here, joining a channel uses no slot,
 /// and a channel on another server is not one of its own on this one.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_account_of_another_server_uses_none_of_this_servers_channels() {
     use hermod_proto::moderation::{Admin, Level, NextRoster};
     use hermod_proto::{AdminRequest, ChannelPool, SettingsChange};
@@ -6635,8 +6553,8 @@ async fn an_account_of_another_server_uses_none_of_this_servers_channels() {
     owner
         .wait(|m| matches!(m, ServerMessage::AdminState { .. }).then_some(()))
         .await;
-    let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
-    let (mut sam, sam_secret) = Person::with_keys(&all[1], "Sam").await;
+    let (mut kim, kim_secret) = Person::member(&all[0], "Kim").await;
+    let (mut sam, sam_secret) = Person::member(&all[1], "Sam").await;
     async fn limits(person: &mut Person) -> ChannelPool {
         person.send(ClientMessage::ChannelLimits).await;
         person
@@ -6674,16 +6592,7 @@ async fn an_account_of_another_server_uses_none_of_this_servers_channels() {
             .await;
         person.open(key, None).await;
         person.make_ticket_as(key, secret).await;
-        person
-            .ask(RoomRequest::Create {
-                room,
-                group_info: b"info 0".to_vec(),
-                closable: false,
-            })
-            .await;
-        person
-            .find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
-            .await;
+        person.start(key).await;
     }
     // Sam's channel on his own server, which Kim joins from hers.
     let theirs = RoomKey::random();
@@ -6755,7 +6664,7 @@ async fn an_account_of_another_server_uses_none_of_this_servers_channels() {
 /// places, so no one server fills a channel with accounts it made up.
 /// A place is free again when its holder leaves the channel for good,
 /// which reaches the hosting server through the account's own.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_other_server_holds_half_of_a_channels_places() {
     use hermod_proto::{AdminRequest, SettingsChange};
     let all = servers(&[ORG, NET], |_, _| {}).await;
@@ -6774,7 +6683,7 @@ async fn one_other_server_holds_half_of_a_channels_places() {
         .wait(|m| matches!(m, ServerMessage::AdminState { .. }).then_some(()))
         .await;
     all[1].db.create_user("Bo", PASSWORD).await.unwrap();
-    let mut kim = Person::login(&all[0], "Kim", "kim-device").await;
+    let (mut kim, _) = Person::member(&all[0], "Kim").await;
     let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
     let mut ana = Person::login(&all[1], "Ana", "ana-device").await;
     let mut bo = Person::login(&all[1], "Bo", "bo-device").await;
@@ -6793,14 +6702,8 @@ async fn one_other_server_holds_half_of_a_channels_places() {
     kim.find(|e| matches!(e, RoomEvent::Channel { created: true, .. }).then_some(()))
         .await;
     kim.open(&key, None).await;
-    kim.ask(RoomRequest::Create {
-        room: room.clone(),
-        group_info: b"info 0".to_vec(),
-        closable: false,
-    })
-    .await;
-    kim.find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
-        .await;
+    kim.start(&key).await;
+
     // Two of example.net's accounts come in: half of the four places.
     sam.open(&key, Some(ORG)).await;
     ana.open(&key, Some(ORG)).await;
@@ -6839,7 +6742,7 @@ async fn one_other_server_holds_half_of_a_channels_places() {
     assert_eq!(all[0].db.members_of_server(&room, NET).await.unwrap(), 2);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_hosting_server_counts_members_of_every_server() {
     use hermod_proto::{AdminRequest, SettingsChange};
     let all = servers(&[ORG, NET], |_, _| {}).await;
@@ -6861,7 +6764,7 @@ async fn the_hosting_server_counts_members_of_every_server() {
             .wait(|m| matches!(m, ServerMessage::AdminState { .. }).then_some(()))
             .await;
     }
-    let mut kim = Person::login(&all[0], "Kim", "kim-device").await;
+    let (mut kim, _) = Person::member(&all[0], "Kim").await;
     let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
     let key = RoomKey::for_channel("Lobby", ORG, hermod_proto::Reach::Federated);
     let room = key.id();
@@ -6878,14 +6781,8 @@ async fn the_hosting_server_counts_members_of_every_server() {
     kim.find(|e| matches!(e, RoomEvent::Channel { created: true, .. }).then_some(()))
         .await;
     kim.open(&key, None).await;
-    kim.ask(RoomRequest::Create {
-        room: room.clone(),
-        group_info: b"info 0".to_vec(),
-        closable: false,
-    })
-    .await;
-    kim.find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
-        .await;
+    kim.start(&key).await;
+
     // Sam comes in from example.net, whose own number of one does not
     // count here, and is the second member.
     sam.open(&key, Some(ORG)).await;
@@ -7598,14 +7495,14 @@ async fn the_public_list_and_requests_to_join_cross_servers() {
 /// other servers. Until then another server is told nothing of it: a
 /// lookup, the public list and a request to join answer as for a name
 /// nobody has, and its accounts do not get into its room.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_channel_on_one_server_only_is_not_there_for_another_server() {
     use hermod_proto::moderation::{Admin, Level, NextRoster, Policy};
     use hermod_proto::{AskResult, ListedChannel, Reach};
     let all = servers(&[ORG, NET], |_, _| {}).await;
     all[0].db.set_admin("Kim", true).await.unwrap();
-    let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
-    let (mut ana, ana_secret) = Person::with_keys(&all[0], "Ana").await;
+    let (mut kim, kim_secret) = Person::member(&all[0], "Kim").await;
+    let (mut ana, ana_secret) = Person::member(&all[0], "Ana").await;
     let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
     let (kims, anas) = (kim.address.clone(), ana.address.clone());
     let staff = |room: &str| {
@@ -7677,14 +7574,8 @@ async fn a_channel_on_one_server_only_is_not_there_for_another_server() {
     .await;
     assert_eq!(made(&mut kim).await, (Some("Den".into()), true, true));
     kim.open(&key, None).await;
-    kim.ask(RoomRequest::Create {
-        room: room.clone(),
-        group_info: b"info 0".to_vec(),
-        closable: false,
-    })
-    .await;
-    kim.find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
-        .await;
+    kim.start(&key).await;
+
     assert!(all[0].db.channel_is_local(&room).await.unwrap());
 
     // The sign in front of a name says which is meant, and wins over
@@ -7954,7 +7845,7 @@ async fn a_channel_on_one_server_only_is_not_there_for_another_server() {
             policy: by.sign_policy(&rules(&new_room, 2, local_to)),
             version: 2,
             move_signature: by.sign_move(&room, &new_room, 2),
-            epoch: 0,
+            epoch: 1,
             data: b"sealed move note".to_vec(),
             signature: by.sign_admin_action(challenge, &room, &format!("move {new_room}")),
             open,
@@ -7992,14 +7883,8 @@ async fn a_channel_on_one_server_only_is_not_there_for_another_server() {
     kim.open(&open_den, None).await;
     kim.find(|e| matches!(e, RoomEvent::ChannelOpen { .. }).then_some(()))
         .await;
-    kim.ask(RoomRequest::Create {
-        room: new_room.clone(),
-        group_info: b"info 0".to_vec(),
-        closable: false,
-    })
-    .await;
-    kim.find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
-        .await;
+    kim.start(&open_den).await;
+
     // Opened, it is not opened again, and stays open when it moves.
     let again = RoomKey::random();
     let mut policy = rules(&again.id(), 3, None);
@@ -8012,7 +7897,7 @@ async fn a_channel_on_one_server_only_is_not_there_for_another_server() {
         policy: kim_secret.sign_policy(&policy),
         version: 3,
         move_signature: kim_secret.sign_move(&new_room, &again.id(), 3),
-        epoch: 0,
+        epoch: 1,
         data: b"sealed move note".to_vec(),
         signature: kim_secret.sign_admin_action(
             &kim.challenge,
@@ -8123,16 +8008,16 @@ async fn out_of_reach(person: &mut Person) -> (String, String, LookupProblem) {
         .await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_account_local_to_its_server_reaches_no_other_server() {
     use hermod_proto::moderation::{Admin, Level, NextRoster};
     use hermod_proto::{AdminRequest, Reach};
     let both = servers(&[ORG, NET], |_, _| {}).await;
     let (org, net) = (&both[0], &both[1]);
     org.db.set_admin("Kim", true).await.unwrap();
-    let (mut kim, kim_secret) = Person::with_keys(org, "Kim").await;
-    let mut ana = Person::login(org, "Ana", "ana-device").await;
-    let mut sam = Person::login(net, "Sam", "sam-device").await;
+    let (mut kim, kim_secret) = Person::member(org, "Kim").await;
+    let (mut ana, _) = Person::member(org, "Ana").await;
+    let (mut sam, _) = Person::member(net, "Sam").await;
     let mut phone = Person::login(org, "Kim", "kim-phone").await;
     let local = LookupProblem::LocalAccount;
     let owner = |room: &str| {
@@ -8146,12 +8031,10 @@ async fn an_account_local_to_its_server_reaches_no_other_server() {
     // A conversation on Sam's server, one on Kim's that Sam's server
     // follows, and one on Kim's with nobody from elsewhere.
     let (far, near, home) = (RoomKey::random(), RoomKey::random(), RoomKey::random());
-    start_room(&mut sam, &far).await;
-    kim.open(&far, Some(NET)).await;
-    start_room(&mut kim, &near).await;
-    sam.open(&near, Some(ORG)).await;
-    start_room(&mut kim, &home).await;
-    ana.open(&home, None).await;
+    groups::pair(&mut sam, &mut kim, &far).await;
+    groups::pair(&mut kim, &mut sam, &near).await;
+    groups::pair(&mut kim, &mut ana, &home).await;
+
     // A public channel other servers can reach, and one on this server
     // only.
     let lobby = RoomKey::for_channel("Lobby", ORG, Reach::Federated);
@@ -8167,14 +8050,7 @@ async fn an_account_local_to_its_server_reaches_no_other_server() {
         kim.find(|e| matches!(e, RoomEvent::Channel { created: true, .. }).then_some(()))
             .await;
         kim.open(key, None).await;
-        kim.ask(RoomRequest::Create {
-            room: key.id(),
-            group_info: b"info 0".to_vec(),
-            closable: false,
-        })
-        .await;
-        kim.find(|e| matches!(e, RoomEvent::Accepted { .. }).then_some(()))
-            .await;
+        kim.start(key).await;
     }
 
     // Kim makes the account local. Every device of hers is told, and
@@ -8197,22 +8073,24 @@ async fn an_account_local_to_its_server_reaches_no_other_server() {
     assert_eq!(closed, expected);
     // What stays on her server goes on: the conversation with Ana, and
     // the channel on this server only.
-    ana.say(&home, b"still here", b"t1").await;
+    ana.say(&home, 2, b"still here", b"t1").await;
     assert_eq!(kim.hears().await.1, b"still here");
-    kim.say(&den, b"in the den", b"t2").await;
-    assert_eq!(kim.history(&den).await.len(), 1);
+    kim.say(&den, 1, b"in the den", b"t2").await;
+    assert_eq!(kim.history(&den, 1).await.len(), 1);
     // Until someone of another server comes into a conversation she
     // is in: from then on that server reaches it, and she is put out
     // of it, as she would be refused if she asked to open it.
-    let together = RoomKey::random();
-    start_room(&mut ana, &together).await;
+    let together = shared(org, "Garden").await;
+    ana.open_bare(&together, None).await;
+    ana.start(&together).await;
+
     kim.open(&together, None).await;
     sam.open(&together, Some(ORG)).await;
     assert_eq!(
         out_of_reach(&mut kim).await,
         (together.id(), ORG.to_string(), local)
     );
-    ana.say(&together, b"where did she go", b"t3").await;
+    ana.say(&together, 1, b"where did she go", b"t3").await;
     assert_eq!(sam.hears().await.1, b"where did she go");
     kim.ask_open(&together, None).await;
     assert_eq!(
@@ -8397,7 +8275,8 @@ async fn an_account_local_to_its_server_reaches_no_other_server() {
         kim.event().await,
         RoomEvent::DirectoryEntry { problem: None, .. }
     ));
-    kim.open(&far, Some(NET)).await;
+    kim.rebind(&far).await;
+    kim.open_bare(&far, Some(NET)).await;
     kim.open(&lobby, None).await;
 
     // Only admins and owners set it for someone else, not for
@@ -8635,14 +8514,14 @@ async fn an_owner_makes_a_pairing_ticket_in_an_app() {
 /// server starts no room for another server's account. Nor does that
 /// account's server follow the room, before the channel is made or
 /// after.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn another_servers_account_cannot_tell_a_local_channel_from_no_channel() {
     use hermod_proto::Reach;
     use hermod_proto::moderation::{Admin, Level, NextRoster};
     const NO_ACCESS: &str = "You do not have access to that conversation.";
     let all = servers(&[ORG, NET], |_, _| {}).await;
     all[0].db.set_admin("Kim", true).await.unwrap();
-    let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
+    let (mut kim, kim_secret) = Person::member(&all[0], "Kim").await;
     let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
     let key = RoomKey::for_channel("Crew", ORG, Reach::Local);
     let room = key.id();
@@ -8656,7 +8535,7 @@ async fn another_servers_account_cannot_tell_a_local_channel_from_no_channel() {
             Err(NO_ACCESS.into())
         );
         assert!(followers(&key.id()).await.is_empty());
-        assert!(all[0].db.room(&key.id()).await.unwrap().is_none());
+        assert!(all[0].db.room_epoch(&key.id()).await.unwrap().is_none());
     }
 
     // Kim makes &Crew, and talks in it.
@@ -8674,8 +8553,9 @@ async fn another_servers_account_cannot_tell_a_local_channel_from_no_channel() {
     .await;
     kim.find(|e| matches!(e, RoomEvent::Channel { created: true, .. }).then_some(()))
         .await;
-    kim.open(&key, None).await;
-    kim.say(&key, b"sealed", b"token").await;
+    kim.open_bare(&key, None).await;
+    kim.start(&key).await;
+    kim.say(&key, 1, b"sealed", b"token").await;
     kim.find(|e| matches!(e, RoomEvent::Message { .. }).then_some(()))
         .await;
 
@@ -8780,47 +8660,22 @@ async fn a_guests_server_follows_the_channel_no_more_when_the_pass_ends() {
     .await;
 }
 
-/// The ratchet tree a device sends just before a `create` or `commit`
-/// for the epoch it makes ([`RoomRequest::Tree`]): one part, of bytes
-/// the server keeps as they come.
-fn tree_before(request: &RoomRequest) -> Option<RoomRequest> {
-    let (room, epoch) = match request {
-        RoomRequest::Create { room, .. } => (room, 0),
-        RoomRequest::Commit { room, epoch, .. } => (room, epoch + 1),
-        _ => return None,
-    };
-    Some(RoomRequest::Tree {
-        room: room.clone(),
-        epoch,
-        data: format!("tree {epoch}").into_bytes(),
-        more: false,
-    })
-}
-
 /// A device that joins a room on another server sends its hand-off key
 /// through its own server; a member's device at the hub is asked to
 /// hand it history and does; the bundle comes back the same way, and
 /// waits at the hub for the joiner if it is away.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_followers_joiner_gets_its_history_bundle() {
     let both = servers(&[ORG, NET], |_, _| {}).await;
     let (org, net) = (&both[0], &both[1]);
-    let mut kim = Person::login(org, "Kim", "kim-device").await;
-    let mut sam = Person::login(net, "Sam", "sam-device").await;
+    let [mut kim, mut bo] = Person::phones(org, "Kim").await;
+    let (mut sam, _) = Person::member(net, "Sam").await;
     let key = RoomKey::random();
     let room = key.id();
-    start_room(&mut kim, &key).await;
-    sam.open(&key, Some(ORG)).await;
-    let handoff = |n: u8| hermod_proto::handoff::SignedHandoffKey {
-        room: room.clone(),
-        group: vec![1; 16],
-        epoch: 1,
-        address: at("Sam", NET),
-        device: "0123456789abcdef".into(),
-        key: vec![n; 32],
-        at: 1,
-        signature: vec![0; 64],
-    };
+    let (_, _, mut group) = groups::pair(&mut kim, &mut sam, &key).await;
+    bo.open_bare(&key, None).await;
+    group.admit(&mut bo, &key).await;
+
     let asked = |e: RoomEvent| match e {
         RoomEvent::Due {
             id,
@@ -8836,7 +8691,8 @@ async fn a_followers_joiner_gets_its_history_bundle() {
     };
 
     // A key in someone else's name is refused at the hub.
-    let mut forged = handoff(1);
+    let first = sam.handoff(&key);
+    let mut forged = first.clone();
     forged.address = at("Kim", ORG);
     sam.ask(RoomRequest::HistoryKey {
         room: room.clone(),
@@ -8852,7 +8708,7 @@ async fn a_followers_joiner_gets_its_history_bundle() {
 
     sam.ask(RoomRequest::HistoryKey {
         room: room.clone(),
-        key: handoff(1),
+        key: first,
     })
     .await;
     let (due, address) = kim.find(asked).await;
@@ -8876,18 +8732,19 @@ async fn a_followers_joiner_gets_its_history_bundle() {
         due,
     })
     .await;
+    let retry = sam.handoff(&key);
     sam.ask(RoomRequest::HistoryKey {
         room: room.clone(),
-        key: handoff(2),
+        key: retry,
     })
     .await;
     // Kim's device sent the first: with nobody else in the room, the
     // second waits for someone. Kim's phone comes and is asked.
-    let mut bo = Person::login(org, "Kim", "kim-phone").await;
-    bo.open(&key, None).await;
+    bo.rebind(&key).await;
+
     let (second, _) = bo.find(asked).await;
     assert_ne!(second, due);
-    drop(sam);
+    let offline = sam.unplug();
     bo.ask(RoomRequest::HistoryBundle {
         room: room.clone(),
         due: second,
@@ -8897,8 +8754,9 @@ async fn a_followers_joiner_gets_its_history_bundle() {
         data: b"again".to_vec(),
     })
     .await;
-    let mut sam = Person::login(net, "Sam", "sam-device").await;
-    sam.open(&key, Some(ORG)).await;
+    let mut sam = Person::resume(net, "Sam", offline).await;
+    sam.rebind(&key).await;
+    sam.open_bare(&key, Some(ORG)).await;
     assert_eq!(sam.find(bundle).await, (second, b"again".to_vec()));
 }
 

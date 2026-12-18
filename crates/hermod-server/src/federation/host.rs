@@ -419,15 +419,6 @@ impl Federation {
         proofs.insert(seen, forget_at).is_none()
     }
 
-    /// Counts a conversation that `account`, on another server, starts
-    /// here. False once it has started as many as an account may a day.
-    pub(crate) fn may_make_room(&self, account: &str) -> bool {
-        self.limits
-            .rooms_made
-            .check_key(&account.to_string())
-            .is_ok()
-    }
-
     /// Keeps `origin` from opening a link for a while: it kept sending
     /// past its limits, on its live link or its voice link. How many
     /// seconds that is.
@@ -544,7 +535,6 @@ impl Federation {
         if !hourly {
             return;
         }
-        self.limits.rooms_made.retain_recent();
         let before = now() - hermod_proto::federation::FOLLOWER_SECONDS;
         let tidied = async {
             self.db.tidy_followers(before).await?;
@@ -1077,13 +1067,10 @@ async fn serve(
         };
         // A group's ratchet tree, for a device that joins it, counts
         // apart: one near the largest is several megabytes.
-        let over = if matches!(
-            frame,
-            LinkFrame::Request {
-                request: RoomRequest::Tree { .. },
-                ..
-            }
-        ) {
+        let over = if matches!(&frame,LinkFrame::Request{
+            request:RoomRequest::Group{action,..},..
+        } if matches!(action.as_ref(),hermod_proto::wire::Request::Upload{part} if part.manifest.object==hermod_proto::objects::Object::PublicTree))
+        {
             let bytes = u32::try_from(text.len()).unwrap_or(u32::MAX);
             federation
                 .limits
@@ -1104,6 +1091,7 @@ async fn serve(
         match frame {
             LinkFrame::Conn {
                 conn,
+                login,
                 account,
                 challenge,
                 hidden,
@@ -1111,7 +1099,12 @@ async fn serve(
                 // Only its own accounts, named as addresses are compared.
                 let own = hermod_proto::account_of_server(&account, &origin)
                     .is_some_and(|key| key == account);
-                if !own || challenge.len() != 32 {
+                if !own
+                    || challenge.len() != 32
+                    || login
+                        .as_ref()
+                        .is_some_and(|l| !l.belongs_to(&origin, &account))
+                {
                     break "it named an account that is not its own";
                 }
                 if let Some(old) = conns.remove(&conn) {
@@ -1169,8 +1162,9 @@ async fn serve(
                         },
                         account,
                         user_id,
-                        None,
+                        login.as_ref().map(|l| l.device.clone()),
                     );
+                    rooms.remote_login(room_conn, login);
                     rooms.set_hidden(room_conn, hidden);
                     room_conn
                 };
@@ -1197,10 +1191,9 @@ async fn serve(
                 if matches!(request, RoomRequest::TalkEnd) {
                     break "it ended a turn without saying how many frames it sent";
                 }
-                // A change to a group that is turned away is answered
-                // for its room, or its device waits on it.
+                // Identify a retry by its exact submission digest.
                 let refuse = |message: &str| {
-                    let change = rooms::changed_room(&request).map(str::to_string);
+                    let change = rooms::submission(&request);
                     link_event(&tx, conn, rooms::turned_away(change, message.into()));
                 };
                 let Some(remote) = conns.get(&conn) else {

@@ -23,9 +23,20 @@ pub(super) async fn for_account(
         WHERE l.incarnation=? AND u.device_list IS NOT NULL",
     )
     .bind(account.incarnation.0.as_slice())
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(json) = json {
+        return Ok(Some(serde_json::from_str(&json)?));
+    }
+    let data = sqlx::query_scalar::<_, Vec<u8>>(
+        "SELECT signed FROM remote_device_lists WHERE lifetime=? AND address=? AND identity=?",
+    )
+    .bind(account.incarnation.0.as_slice())
+    .bind(&account.address)
+    .bind(account.identity.as_slice())
     .fetch_optional(conn)
     .await?;
-    Ok(json.map(|s| serde_json::from_str(&s)).transpose()?)
+    Ok(data.map(|s| serde_json::from_slice(&s)).transpose()?)
 }
 
 pub(in crate::db) async fn changed(
@@ -42,6 +53,121 @@ pub(in crate::db) async fn changed(
     .bind(user)
     .fetch_all(&mut *conn)
     .await?;
+    reflect(conn, rows, version, list, permits).await
+}
+
+/// Bind the home-supplied lifetime to the independently verified
+/// directory. This is the same writer that blocks sending and queues
+/// every affected leaf, even in a room with no connected devices.
+pub(in crate::db) async fn remote(
+    conn: &mut SqliteConnection,
+    home: &str,
+    who: &hermod_proto::binding::Account,
+    list: &SignedDeviceList,
+    permits: &permits::Permits,
+) -> anyhow::Result<bool> {
+    if !who.at_home(home) || list.list.len() > hermod_proto::keys::MAX_DEVICE_LIST {
+        return Ok(false);
+    }
+    let Some(verified) = list
+        .open(&who.identity)
+        .filter(|l| l.address == who.address && l.version > 0)
+    else {
+        return Ok(false);
+    };
+    let Ok(version) = i64::try_from(verified.version) else {
+        return Ok(false);
+    };
+    let lifetime = who.incarnation.0.as_slice();
+    // A hostile home must never alias a local account or occupy a
+    // different account's lifetime, even with a valid device list.
+    if sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM account_lifetimes WHERE incarnation=?1)
+        OR EXISTS(SELECT 1 FROM closed_lifetimes WHERE lifetime=?1)
+        OR EXISTS(SELECT 1 FROM remote_device_lists WHERE address=?2 AND lifetime<>?1)",
+    )
+    .bind(lifetime)
+    .bind(&who.address)
+    .fetch_one(&mut *conn)
+    .await?
+    {
+        return Ok(false);
+    }
+    if let Some(old) = sqlx::query(
+        "SELECT address,identity,version,signed FROM remote_device_lists WHERE lifetime=?",
+    )
+    .bind(lifetime)
+    .fetch_optional(&mut *conn)
+    .await?
+    {
+        let before: i64 = old.try_get("version")?;
+        if old.try_get::<&str, _>("address")? != who.address
+            || old.try_get::<&[u8], _>("identity")? != who.identity
+            || before > version
+        {
+            return Ok(false);
+        }
+        if before == version {
+            let prior: SignedDeviceList = serde_json::from_slice(old.try_get("signed")?)?;
+            if &prior != list {
+                return Ok(false);
+            }
+            sqlx::query("UPDATE remote_device_lists SET checked_at=unixepoch() WHERE lifetime=?")
+                .bind(lifetime)
+                .execute(conn)
+                .await?;
+            return Ok(true);
+        }
+    }
+    sqlx::query(
+        "INSERT INTO remote_device_lists(lifetime,address,identity,version,signed,checked_at)
+        VALUES(?,?,?,?,?,unixepoch()) ON CONFLICT(lifetime) DO UPDATE SET version=excluded.version,
+        signed=excluded.signed,checked_at=excluded.checked_at",
+    )
+    .bind(lifetime)
+    .bind(&who.address)
+    .bind(who.identity.as_slice())
+    .bind(version)
+    .bind(serde_json::to_vec(list)?)
+    .execute(&mut *conn)
+    .await?;
+    let rows=sqlx::query("SELECT room,admission FROM group_admissions WHERE address=? AND lifetime=? ORDER BY room,leaf")
+        .bind(&who.address).bind(lifetime).fetch_all(&mut *conn).await?;
+    reflect(conn, rows, version, list, permits).await?;
+    Ok(true)
+}
+
+/// A remote connection number is valid only for the same canonical account.
+/// Read the pinned list under the caller's transaction on every use.
+pub(in crate::db) async fn remote_directory(
+    conn: &mut SqliteConnection,
+    user: i64,
+    session: &Session,
+) -> anyhow::Result<Option<SignedDeviceList>> {
+    let b = session.binding();
+    let c = &b.challenge;
+    let a = &c.account;
+    if user >= 0 || c.home == c.hub || !a.at_home(&c.home) || c.expires <= crate::history::now() {
+        return Ok(None);
+    }
+    let row=sqlx::query_scalar::<_,Vec<u8>>("SELECT l.signed FROM remote_device_lists l
+        JOIN remote_members r ON r.address=l.address WHERE r.id=? AND l.address=? AND l.lifetime=? AND l.identity=?
+        AND NOT EXISTS (SELECT 1 FROM channels WHERE room_id=? AND local)")
+        .bind(user.checked_neg()).bind(&a.address).bind(a.incarnation.0.as_slice()).bind(a.identity.as_slice())
+        .bind(&c.room).fetch_optional(conn).await?;
+    Ok(row
+        .map(|data| serde_json::from_slice(&data))
+        .transpose()?
+        .filter(|list| b.current(list)))
+}
+
+async fn reflect(
+    conn: &mut SqliteConnection,
+    rows: Vec<sqlx::sqlite::SqliteRow>,
+    version: i64,
+    list: &SignedDeviceList,
+    permits: &permits::Permits,
+) -> anyhow::Result<()> {
     let mut changed = std::collections::BTreeSet::new();
     for row in rows {
         let place: Admission = serde_json::from_slice(row.try_get("admission")?)?;
@@ -58,12 +184,12 @@ pub(in crate::db) async fn changed(
                 && room == place.group.room,
             "Inconsistent account list"
         );
+        permits.pause(room);
         if apply(conn, &place, list).await? {
             changed.insert(room.to_owned());
         }
     }
     for room in changed {
-        permits.pause(&room);
         let mut live = Live::load(conn, &room)
             .await?
             .context("Unverified room membership")?;
@@ -166,6 +292,20 @@ pub(super) async fn withdraw(
     Ok(())
 }
 impl Db {
+    pub(crate) async fn observe_remote_list(
+        &self,
+        home: &str,
+        who: &hermod_proto::binding::Account,
+        list: &SignedDeviceList,
+    ) -> anyhow::Result<bool> {
+        let mut tx = self.begin_write().await?;
+        if !remote(&mut tx, home, who, list, &self.permits).await? {
+            return Ok(false);
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
     pub(crate) async fn observes(&self, room: &str) -> anyhow::Result<bool> {
         Ok(
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public_heads WHERE room=?)")

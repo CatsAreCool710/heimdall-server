@@ -368,9 +368,9 @@ mod tests {
         );
         tx.commit().await?;
         db.retire_unopened(end + 2).await?;
-        assert!(db.room("opened").await?.is_some());
+        assert!(db.room_epoch("opened").await?.is_some());
         for r in ["unused", "late"] {
-            assert!(db.room(r).await?.is_none());
+            assert!(db.room_epoch(r).await?.is_none());
             assert!(db.channel_by_room(r).await?.is_some());
             assert_eq!(
                 sqlx::query_scalar::<_, i64>(

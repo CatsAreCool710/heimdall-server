@@ -212,7 +212,7 @@ pub(crate) fn start_recorder(state: &AppState) -> tokio::task::JoinHandle<()> {
 
 async fn store_recording(state: &AppState, r: Recording) -> anyhow::Result<()> {
     // The room may have been closed while the turn went on.
-    if state.db.room(&r.room).await?.is_none() {
+    if state.db.room_epoch(&r.room).await?.is_none() {
         return Ok(());
     }
     // Over the talker's limit: it was live only.

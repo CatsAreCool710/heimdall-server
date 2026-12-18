@@ -9,7 +9,7 @@ use sqlx::Row;
 pub(crate) struct Waiting {
     pub address: String,
     pub due: u64,
-    pub admission: Option<Admission>,
+    pub admission: Admission,
     pub parts: Vec<BundlePart>,
 }
 
@@ -20,7 +20,7 @@ async fn unavailable(conn: &mut sqlx::SqliteConnection, room: &str) -> anyhow::R
             .fetch_optional(&mut *conn)
             .await?
     else {
-        return Ok(false);
+        return Ok(true);
     };
     super::groups::permits::blocked(conn, room, u64::try_from(epoch)?).await
 }
@@ -94,34 +94,33 @@ impl Db {
         if permit.send(|| ()).is_none() {
             return Ok(None);
         }
-        let admission = permit.admission().map(serde_json::to_vec).transpose()?;
-        if let Some(place) = permit.admission() {
-            if place.group.room != room
-                || place.admitted != Some(*epoch)
-                || key.epoch != *epoch
-                || key.room != room
-                || key.group != place.group.group
-                || *device != place.device
-                || key.device != *device
-                || hermod_proto::account_key(&key.address) != address
-                || hermod_proto::account_key(&place.account.address) != address
-                || !key.verify(&place.device_key)
-            {
-                return Ok(None);
-            }
-            let within_window = sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM group_admissions
+        let place = permit.admission();
+        let admission = serde_json::to_vec(place)?;
+        if place.group.room != room
+            || place.admitted != Some(*epoch)
+            || key.epoch != *epoch
+            || key.room != room
+            || key.group != place.group.group
+            || *device != place.device
+            || key.device != *device
+            || hermod_proto::account_key(&key.address) != address
+            || hermod_proto::account_key(&place.account.address) != address
+            || !key.verify(&place.device_key)
+        {
+            return Ok(None);
+        }
+        let within_window = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM group_admissions
                     WHERE room=? AND leaf=? AND admission=? AND history_until>?)",
-            )
-            .bind(room)
-            .bind(place.leaf)
-            .bind(&admission)
-            .bind(now)
-            .fetch_one(&mut *tx)
-            .await?;
-            if !within_window {
-                return Ok(None);
-            }
+        )
+        .bind(room)
+        .bind(place.leaf)
+        .bind(&admission)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !within_window {
+            return Ok(None);
         }
         if unavailable(&mut tx, room).await? {
             return Ok(None);
@@ -130,7 +129,7 @@ impl Db {
             .bind(room).bind(&address).bind(device).fetch_optional(&mut *tx).await?;
         if let Some(row) = old {
             let count: i64 = row.try_get("count")?;
-            if row.try_get::<Option<Vec<u8>>, _>("admission")? != admission
+            if row.try_get::<Option<&[u8]>, _>("admission")? != Some(&admission)
                 || count > 0 && (count >= 2 || !row.try_get::<bool, _>("bad")?)
             {
                 return Ok(None);
@@ -190,8 +189,8 @@ impl Db {
             || !sqlx::query_scalar::<_, bool>(
                 "SELECT EXISTS(SELECT 1 FROM history_handoffs h JOIN room_dues d
             ON h.room=d.room AND h.due=d.id WHERE h.room=? AND h.due=? AND h.address=?
-            AND h.first_at>? AND (h.admission IS NULL OR EXISTS(SELECT 1 FROM group_admissions g
-            WHERE g.room=h.room AND g.admission=h.admission AND g.history_until>?)))",
+            AND h.first_at>? AND EXISTS(SELECT 1 FROM group_admissions g
+            WHERE g.room=h.room AND g.admission=h.admission AND g.history_until>?))",
             )
             .bind(room)
             .bind(due)
@@ -291,8 +290,8 @@ impl Db {
             "SELECT b.address,b.due,b.part,b.parts,b.data,h.admission FROM history_bundles b
             JOIN history_handoffs h ON h.room=b.room AND h.address=b.address AND h.handed=b.due
             WHERE b.room=? AND b.complete=1 AND h.first_at>unixepoch()-?
-            AND (h.admission IS NULL OR EXISTS(SELECT 1 FROM group_admissions g
-                WHERE g.room=h.room AND g.admission=h.admission AND g.history_until>unixepoch()))
+            AND EXISTS(SELECT 1 FROM group_admissions g
+                WHERE g.room=h.room AND g.admission=h.admission AND g.history_until>unixepoch())
             ORDER BY b.due,b.part",
         )
         .bind(room)
@@ -306,10 +305,7 @@ impl Db {
                 out.push(Waiting {
                     address: row.try_get("address")?,
                     due,
-                    admission: row
-                        .try_get::<Option<&[u8]>, _>("admission")?
-                        .map(serde_json::from_slice)
-                        .transpose()?,
+                    admission: serde_json::from_slice(row.try_get("admission")?)?,
                     parts: vec![],
                 });
             }
@@ -351,7 +347,7 @@ impl Db {
         .bind(room)
         .bind(address)
         .bind(i64::try_from(due)?)
-        .bind(permit.admission().map(serde_json::to_vec).transpose()?)
+        .bind(serde_json::to_vec(permit.admission())?)
         .execute(&self.pool)
         .await?;
         Ok(changed.rows_affected() > 0)
@@ -365,9 +361,9 @@ impl Db {
             .await?;
         sqlx::query(
             "DELETE FROM history_handoffs WHERE first_at < ?
-            OR (admission IS NOT NULL AND NOT EXISTS(SELECT 1 FROM group_admissions g
+            OR admission IS NULL OR NOT EXISTS(SELECT 1 FROM group_admissions g
                 WHERE g.room=history_handoffs.room AND g.admission=history_handoffs.admission
-                  AND g.history_until>unixepoch()))",
+                  AND g.history_until>unixepoch())",
         )
         .bind(before)
         .execute(&self.pool)

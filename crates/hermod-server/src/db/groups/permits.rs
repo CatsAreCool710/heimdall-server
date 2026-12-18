@@ -15,17 +15,16 @@ pub(crate) struct Permits(Arc<Mutex<ActiveRooms>>);
 #[derive(Clone)]
 pub(crate) struct Permit {
     live: Arc<RwLock<bool>>,
-    member: Option<Arc<Admission>>,
-    expires: Option<i64>,
+    member: Arc<Admission>,
+    expires: i64,
 }
 
 impl Permit {
-    pub(crate) fn admission(&self) -> Option<&Admission> {
-        self.member.as_deref()
+    pub(crate) fn admission(&self) -> &Admission {
+        &self.member
     }
     pub(crate) fn continues(&self, old: &Self) -> bool {
         Arc::ptr_eq(&self.live, &old.live)
-            && self.member.is_some()
             && self.member == old.member
             && old.send(|| ()).is_some()
             && self.send(|| ()).is_some()
@@ -34,7 +33,7 @@ impl Permit {
         self.send_at(crate::history::now(), send)
     }
     pub(crate) fn expired(&self, now: i64) -> bool {
-        self.expires.is_some_and(|deadline| now >= deadline)
+        now >= self.expires
     }
     pub(crate) fn send_at<R>(&self, now: i64, send: impl FnOnce() -> R) -> Option<R> {
         let allowed = self.live.read();
@@ -45,7 +44,7 @@ impl Permit {
     }
 }
 impl Permits {
-    fn issue(&self, room: &str, member: Option<Arc<Admission>>, expires: Option<i64>) -> Permit {
+    fn issue(&self, room: &str, member: Arc<Admission>, expires: i64) -> Permit {
         let mut rooms = self.0.lock();
         if let Some(active) = rooms.get(room).and_then(Weak::upgrade) {
             return Permit {
@@ -83,42 +82,33 @@ impl Db {
         session: Option<&Session>,
         epoch: Option<u64>,
     ) -> anyhow::Result<Option<Permit>> {
+        let Some(s) = session.filter(|s| s.binding().challenge.room == room) else {
+            return Ok(None);
+        };
         let mut tx = self.begin_write().await?;
-        let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM room_generations WHERE room=?)")
-                .bind(room)
-                .fetch_one(&mut *tx)
-                .await?;
-        let mut member = None;
-        if exists {
-            let Some(s) = session.filter(|s| s.binding().challenge.room == room) else {
-                return Ok(None);
-            };
-            if directory(&mut tx, user, s).await?.is_none() {
-                return Ok(None);
-            }
-            let Some(live) = live::Live::load(&mut tx, room).await? else {
-                return Ok(None);
-            };
-            let mut check = live.head.attempt.clone();
-            check.operation = Operation::Renew;
-            check.control_revision = live.at.control_revision;
-            let Some(place) = live.member(s) else {
-                return Ok(None);
-            };
-            if epoch.is_some_and(|e| e != live.at.epoch)
-                || contacts::pending(&mut tx, room).await?
-                || live.held(&mut tx).await?
-                || !super::super::rotation::current(&mut tx, &live.key).await?
-                || !access(&mut tx, s, &live.head.channel, &check).await?
-            {
-                return Ok(None);
-            }
-            member = Some(Arc::new(place.clone()));
+        if directory(&mut tx, user, s).await?.is_none() {
+            return Ok(None);
+        }
+        let Some(live) = live::Live::load(&mut tx, room).await? else {
+            return Ok(None);
+        };
+        let mut check = live.head.attempt.clone();
+        check.operation = Operation::Renew;
+        check.control_revision = live.at.control_revision;
+        let Some(place) = live.member(s) else {
+            return Ok(None);
+        };
+        if epoch.is_some_and(|e| e != live.at.epoch)
+            || contacts::pending(&mut tx, room).await?
+            || live.held(&mut tx).await?
+            || !super::super::rotation::current(&mut tx, &live.key).await?
+            || !access(&mut tx, s, &live.head.channel, &check).await?
+        {
+            return Ok(None);
         }
         let permit =
             self.permits
-                .issue(room, member, session.map(|s| s.binding().challenge.expires));
+                .issue(room, Arc::new(place.clone()), s.binding().challenge.expires);
         tx.commit().await?;
         Ok(Some(permit))
     }

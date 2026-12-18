@@ -49,7 +49,7 @@ fn nominations(rx: &mut OutRx) -> Vec<Nominated> {
     let mut out = Vec::new();
     while let Some(Outbound::Text(json)) = rx.try_next() {
         if let Ok(ServerMessage::Room {
-            event: RoomEvent::Group { answer },
+            event: RoomEvent::Group { hub: None, answer },
         }) = ServerMessage::from_json(&json)
             && let Event::Nominated { nomination } = *answer
         {
@@ -107,7 +107,7 @@ pub(super) async fn renewal(server: &AppState, room: &RoomKey, kim: &Member) -> 
         publish(server, &name, at, false).await?;
     }
     let wake = events(&mut inbox);
-    let [RoomEvent::Group { answer }] = wake.as_slice() else {
+    let [RoomEvent::Group { hub: None, answer }] = wake.as_slice() else {
         panic!("expected one private challenge")
     };
     let Event::Challenge { challenge } = answer.as_ref() else {
