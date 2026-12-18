@@ -22,7 +22,7 @@ mod pair;
 mod peers;
 mod policy;
 mod remote;
-mod reports;
+pub(crate) mod reports;
 mod routes;
 mod sign;
 #[cfg(test)]

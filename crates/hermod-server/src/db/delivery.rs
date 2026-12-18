@@ -6,7 +6,7 @@ use hermod_proto::{
     binding::Account,
     control::{
         AccountStanding, Issuance, Standing,
-        settlement::{ControlReceipt, Delivery, Receipt},
+        settlement::{ControlReceipt, Delivery, Purpose, Receipt},
     },
     federation::{FederationInfo, ServerKey, key_id},
     record::Signed,
@@ -228,6 +228,21 @@ impl Db {
         header: &Signed<Delivery>,
         body: &[u8],
     ) -> anyhow::Result<Stored> {
+        self.accept_delivery(config, peer, keys, header, body, None)
+            .await
+    }
+
+    // Report requests use only the authenticated HTTP endpoints, where
+    // origin, byte and report limits have already been applied.
+    pub(crate) async fn accept_delivery(
+        &self,
+        config: &crate::Config,
+        peer: &str,
+        keys: &[ServerKey],
+        header: &Signed<Delivery>,
+        body: &[u8],
+        endpoint: Option<Purpose>,
+    ) -> anyhow::Result<Stored> {
         let now = crate::history::now();
         let host = &config.domain;
         let (origin, (d, change)) = keys
@@ -237,6 +252,13 @@ impl Db {
             })
             .context("Unverified delivery")?;
         ensure!(peer != host, "Looped delivery");
+        match d.purpose {
+            Purpose::Case | Purpose::Withdrawal => ensure!(
+                endpoint == Some(d.purpose) && d.issuer.at > now - super::private_reports::RETRY,
+                "Wrong or expired report delivery"
+            ),
+            _ => ensure!(endpoint.is_none(), "Wrong delivery endpoint"),
+        }
         let (id, signer) =
             crate::federation::keys::signing_key(self, &config.federation, now).await?;
         let issuer = Issuer {
@@ -329,6 +351,14 @@ impl Db {
                     messages =
                         super::notices::receive(&mut tx, &account, &notice, expires, &issuer, keys)
                             .await?;
+                    None
+                }
+                Forwarded::Case { submission } => {
+                    super::private_reports::receive(&mut tx, peer, d.id, submission, now).await?;
+                    None
+                }
+                Forwarded::Withdrawal { withdraw } => {
+                    super::private_reports::cancel(&mut tx, peer, &withdraw, now).await?;
                     None
                 }
                 _ => anyhow::bail!("Unsupported delivery"),
@@ -487,6 +517,139 @@ mod tests {
             },
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn a_private_case_and_its_withdrawal_are_durable_in_either_order() -> anyhow::Result<()> {
+        use hermod_proto::{
+            ReportState,
+            binding::Id,
+            control::settlement::{CaseSubmission, ReviewedCopy, WithdrawCase},
+            report::CaseSubject,
+        };
+        let home = Db::open_in_memory().await?;
+        let host = Db::open_in_memory().await?;
+        let c = Config {
+            domain: HOST.into(),
+            ..Config::default()
+        };
+        let (key, signer) = keys::signing_key(&home, &c.federation, now() - 100).await?;
+        let keys = trust(&host, HOME, &home).await?;
+        let issuer = Issuer {
+            domain: HOME,
+            id: &key,
+            signer: &signer,
+            now: now() - 10,
+        };
+        let prepare = async |f: Forwarded| -> anyhow::Result<_> {
+            let mut tx = home.begin_write().await?;
+            let seq = crate::db::routes::enqueue(&mut tx, &issuer, HOST, &f).await?;
+            tx.commit().await?;
+            Ok(home.read_control(seq, HOST).await?.unwrap())
+        };
+        let accept = async |(h, b): &(Signed<Delivery>, Vec<u8>), p| {
+            host.accept_delivery(&c, HOME, &keys, h, b, Some(p)).await
+        };
+        for order in 0..3 {
+            let case = Id::fresh();
+            let submission = CaseSubmission {
+                case,
+                binding: Some(Id::fresh()),
+                with_name: false,
+                with_note: true,
+                evidence: ReviewedCopy {
+                    subject: CaseSubject::PrivateChannel {},
+                    from: None,
+                    note: Some("Only this note".into()),
+                    category: Default::default(),
+                    at: now(),
+                    items: vec![],
+                },
+            };
+            let send = prepare(Forwarded::Case {
+                submission: submission.clone(),
+            })
+            .await?;
+            let delivery = send.0.open(&signer.verifying_key().to_bytes()).unwrap().id;
+            let cancel = prepare(Forwarded::Withdrawal {
+                withdraw: WithdrawCase { case, delivery },
+            })
+            .await?;
+            assert!(
+                host.store_control(&c, HOME, &keys, &send.0, &send.1)
+                    .await
+                    .is_err()
+            );
+            assert!(accept(&send, Purpose::Withdrawal).await.is_err());
+            if order == 0 {
+                accept(&cancel, Purpose::Withdrawal).await?;
+            }
+            accept(&send, Purpose::Case).await?;
+            accept(&send, Purpose::Case).await?;
+            let jobs = host.report_jobs(5).await?;
+            if order == 0 {
+                assert!(jobs.is_empty());
+                continue;
+            }
+            assert_eq!(jobs.len(), 1);
+            let job = jobs[0].0;
+            let other = prepare(Forwarded::Withdrawal {
+                withdraw: WithdrawCase {
+                    case,
+                    delivery: Id::fresh(),
+                },
+            })
+            .await?;
+            accept(&other, Purpose::Withdrawal).await?;
+            assert_eq!(host.report_jobs(5).await?, jobs);
+            if order == 1 {
+                accept(&cancel, Purpose::Withdrawal).await?;
+                assert!(
+                    host.keep_private_case(job, HOME, submission)
+                        .await?
+                        .is_none()
+                );
+            } else {
+                sqlx::query("CREATE TRIGGER interrupt_case BEFORE INSERT ON reports BEGIN SELECT RAISE(ABORT,'interrupted'); END").execute(&host.pool).await?;
+                assert!(
+                    host.keep_private_case(job, HOME, submission.clone())
+                        .await
+                        .is_err()
+                );
+                assert_eq!(host.report_jobs(5).await?, jobs);
+                sqlx::query("DROP TRIGGER interrupt_case")
+                    .execute(&host.pool)
+                    .await?;
+                let id = host
+                    .keep_private_case(job, HOME, submission.clone())
+                    .await?
+                    .unwrap();
+                assert!(
+                    host.keep_private_case(job, HOME, submission)
+                        .await?
+                        .is_none()
+                );
+                assert_eq!(
+                    host.report(&id).await?.unwrap().report.note,
+                    "Only this note"
+                );
+                assert_eq!(
+                    sqlx::query_scalar::<_, i64>("SELECT count(*) FROM private_cases")
+                        .fetch_one(&host.pool)
+                        .await?,
+                    0
+                );
+                accept(&cancel, Purpose::Withdrawal).await?;
+                let kept = host.report(&id).await?.unwrap().report;
+                assert_eq!(kept.state, ReportState::Withdrawn);
+                assert!(kept.note.is_empty());
+            }
+            accept(&cancel, Purpose::Withdrawal).await?;
+            accept(&send, Purpose::Case).await?;
+            assert!(host.report_jobs(5).await?.is_empty());
+            assert!(host.reports(false).await?.is_empty());
+        }
+        Ok(())
     }
 
     #[tokio::test]

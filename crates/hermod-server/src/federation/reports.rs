@@ -18,6 +18,10 @@ use super::routes::{Signed, bad_request, failed};
 use crate::AppState;
 use crate::db::NewReportRow;
 use crate::reports::{MAX_ADDRESS, check_about, check_speakers, with_sane_times};
+use hermod_proto::{
+    control::settlement::{CaseSubmission, Delivery, Purpose},
+    record::Signed as Statement,
+};
 
 impl Federation {
     /// Passes report `id` on to the staff of the other server it
@@ -178,6 +182,10 @@ impl Federation {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(tag = "job", rename_all = "snake_case")]
 pub(crate) enum Job {
+    Private {
+        origin: String,
+        submission: Box<CaseSubmission>,
+    },
     Keep {
         origin: String,
         report: Box<ForwardedReport>,
@@ -237,6 +245,30 @@ pub(crate) async fn work(state: AppState, federation: std::sync::Arc<Federation>
         }
         for (id, job) in jobs {
             let done = match serde_json::from_str::<Job>(&job) {
+                Ok(Job::Private { origin, submission }) => {
+                    match state.db.keep_private_case(id, &origin, *submission).await {
+                        Ok(Some(report)) => {
+                            crate::admin::tell_staff_of_report(
+                                &state,
+                                &report,
+                                format!("A new report is waiting, passed on by {origin}."),
+                            )
+                            .await;
+                            crate::admin::broadcast_state(&state).await;
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            // A signed receipt promises storage. Leave this job
+                            // for recovery if the write rolled back.
+                            tracing::error!("could not store a private report");
+                            tokio::select! {
+                                _=tokio::time::sleep(std::time::Duration::from_secs(1))=>{},
+                                _=stopping.cancelled()=>return,
+                            }
+                        }
+                    }
+                    continue;
+                }
                 Ok(Job::Keep {
                     origin,
                     report,
@@ -265,7 +297,9 @@ pub(crate) async fn work(state: AppState, federation: std::sync::Arc<Federation>
 /// says why it is not taken: the line is full, or full for that server.
 async fn queue(state: &AppState, federation: &Federation, job: Job) -> Result<(), Response> {
     let origin = match &job {
-        Job::Keep { origin, .. } | Job::Withdraw { origin, .. } => origin.clone(),
+        Job::Private { origin, .. } | Job::Keep { origin, .. } | Job::Withdraw { origin, .. } => {
+            origin.clone()
+        }
     };
     let text = serde_json::to_string(&job)
         .map_err(|e| failed("a report from another server", &e.into()))?;
@@ -281,6 +315,52 @@ async fn queue(state: &AppState, federation: &Federation, job: Job) -> Result<()
     Ok(())
 }
 
+// Preserve the signed JSON bytes, including whitespace, across HTTP.
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope {
+    header: Statement<Delivery>,
+    body: Box<serde_json::value::RawValue>,
+}
+
+async fn receive_private(
+    state: &AppState,
+    federation: &Federation,
+    signed: &Signed,
+    request: Envelope,
+    purpose: Purpose,
+) -> Result<axum::Json<serde_json::Value>, Response> {
+    let body = request.body.get().as_bytes();
+    if purpose == Purpose::Case && body.len() > state.config.reports.max_bytes {
+        return Err(bad_request("the report is too large"));
+    }
+    let unavailable = || http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    let keys = federation
+        .verified_history(&signed.origin)
+        .await
+        .map_err(|_| unavailable())?;
+    let stored = state
+        .db
+        .accept_delivery(
+            &state.config,
+            &signed.origin,
+            &keys,
+            &request.header,
+            body,
+            Some(purpose),
+        )
+        .await
+        .map_err(|_| unavailable())?;
+    if purpose == Purpose::Case {
+        federation.report_jobs.notify_one();
+    } else {
+        crate::admin::broadcast_state(state).await;
+    }
+    Ok(axum::Json(
+        serde_json::to_value(stored.receipt).map_err(|_| unavailable())?,
+    ))
+}
+
 /// `POST /s2s/1/report/withdraw`: the reporter took back a report that
 /// the sending server's staff passed on to this server's. What this
 /// server's copy held is deleted, if the copy is still open. The answer
@@ -290,10 +370,16 @@ pub(crate) async fn withdraw(
     State(state): State<AppState>,
     signed: Signed,
 ) -> Result<axum::Json<serde_json::Value>, Response> {
-    let body: WithdrawnReport = signed.json()?;
     let Some(federation) = &state.federation else {
         return Err(http::StatusCode::NOT_FOUND.into_response());
     };
+    if let Ok(request) = serde_json::from_slice::<Envelope>(&signed.body) {
+        federation
+            .may_report(&signed.origin, signed.new)
+            .map_err(IntoResponse::into_response)?;
+        return receive_private(&state, federation, &signed, request, Purpose::Withdrawal).await;
+    }
+    let body: WithdrawnReport = signed.json()?;
     if !hermod_proto::report::valid_report_id(&body.id) {
         return Err(bad_request("the report has no valid id"));
     }
@@ -330,13 +416,19 @@ pub(crate) async fn report(
     State(state): State<AppState>,
     signed: Signed,
 ) -> Result<axum::Json<serde_json::Value>, Response> {
-    let report: ForwardedReport = signed.json()?;
     let Some(federation) = &state.federation else {
         return Err(http::StatusCode::NOT_FOUND.into_response());
     };
     federation
         .may_report(&signed.origin, signed.new)
         .map_err(IntoResponse::into_response)?;
+    if let Ok(request) = serde_json::from_slice::<Envelope>(&signed.body) {
+        return receive_private(&state, federation, &signed, request, Purpose::Case).await;
+    }
+    let report: ForwardedReport = signed.json()?;
+    if matches!(report.about, ReportAbout::PrivateChannel { .. }) {
+        return Err(bad_request(refusal::NOT_ABOUT_HERE));
+    }
     if !hermod_proto::report::valid_report_id(&report.id) {
         return Err(bad_request("the report has no valid id"));
     }
@@ -407,7 +499,6 @@ pub(crate) async fn report(
     };
     let about_here = match &report.about {
         ReportAbout::Person { address } | ReportAbout::Channel { address } if ours(address) => true,
-        ReportAbout::PrivateChannel { room } => hosts(room).await?,
         _ => hosted,
     };
     if !about_here {

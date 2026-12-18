@@ -44,6 +44,7 @@ mod notices;
 pub(crate) use notices::deliver as deliver_notices;
 mod ownership;
 mod places;
+mod private_reports;
 mod reports;
 mod retirements;
 mod rotation;
@@ -3166,6 +3167,7 @@ impl Db {
              AND NOT EXISTS(SELECT 1 FROM contact_rooms r WHERE r.recipient=d.lifetime)",
             "DELETE FROM control_receipts WHERE recorded<unixepoch()-30*86400",
             "DELETE FROM case_routes WHERE expires<=unixepoch()",
+            "DELETE FROM case_inbox WHERE expires<=unixepoch() AND job IS NULL AND report IS NULL",
             "DELETE FROM remote_endings AS e WHERE recorded<unixepoch()-30*86400
              AND NOT EXISTS(SELECT 1 FROM group_admissions g WHERE g.lifetime=e.lifetime)
              AND NOT EXISTS(SELECT 1 FROM account_places p WHERE p.lifetime=e.lifetime)
@@ -3512,6 +3514,7 @@ mod tests {
             (47, "40c9ca0340cf6ecc"),
             (48, "194b114e3c4c6b03"),
             (49, "311c421b1b77a99b"),
+            (50, "ba31bad519880e58"),
         ];
         let found = MIGRATOR
             .iter()

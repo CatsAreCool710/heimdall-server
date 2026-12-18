@@ -74,6 +74,15 @@ whichever comes first. A changed place, a move or a change of reach
 invalidates the old binding. Limit outstanding requests to 64 per
 place. Members can still file a complaint without a reference.
 
+The host signs for a queued report before looking up its target.
+It checks the reference against the current admission when filing
+the case. An absent, expired or mismatched reference still lets
+staff review the selected evidence. It grants no channel action.
+Withdrawing an open report erases the queued or filed copy. Keep
+the opaque delivery and cancellation for at least the 30-day retry
+period and while the filed case needs it. Withdrawal leaves an
+existing suspension in place.
+
 ### Contact confirmation
 
 The host keeps the starting account with its pending room. The

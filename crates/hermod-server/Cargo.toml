@@ -30,7 +30,7 @@ totp-rs = { version = "6.0.0", default-features = false, features = ["std", "otp
 toml = "1.2.3"
 serde = { version = "1.0.230", features = ["derive"] }
 tracing-appender = "0.2.5"
-serde_json = "1.0.157"
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 # Random secrets and codes: the thread generator, a CSPRNG seeded by the
 # system.
 rand = "0.10.5"

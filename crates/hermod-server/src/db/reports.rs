@@ -279,105 +279,179 @@ fn standing_from(rows: &[sqlx::sqlite::SqliteRow]) -> Standing {
 
 const DAY: i64 = 86_400;
 
-impl Db {
-    /// Keeps a report, with its recordings beside it, dropping the
-    /// oldest past [`MAX_REPORTS`]. False if it is kept already: one
-    /// with that id, or one that server passed on under that id.
-    pub async fn add_report(&self, report: &NewReportRow<'_>) -> anyhow::Result<bool> {
-        let (kind, about) = about_parts(report.about);
-        let items: Vec<ReportedItem> = report.items.iter().map(without_audio).collect();
-        let mut tx = self.begin_write().await?;
-        if sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM channel_controls WHERE suspension_case=?)",
-        )
-        .bind(report.id)
-        .fetch_one(&mut *tx)
-        .await?
-        {
-            return Ok(false);
-        }
-        let added = sqlx::query(
-            "INSERT OR IGNORE INTO reports
+pub(super) async fn insert(
+    conn: &mut sqlx::SqliteConnection,
+    report: &NewReportRow<'_>,
+) -> anyhow::Result<bool> {
+    let (kind, about) = about_parts(report.about);
+    let items: Vec<ReportedItem> = report.items.iter().map(without_audio).collect();
+    if sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM channel_controls WHERE suspension_case=?)",
+    )
+    .bind(report.id)
+    .fetch_one(&mut *conn)
+    .await?
+    {
+        return Ok(false);
+    }
+    let added = sqlx::query(
+        "INSERT OR IGNORE INTO reports
                  (id, reporter, from_address, about_kind, about, category, note, items, room,
                   channel, hub, at, forward, forward_with_name, forward_note, forwarded_by,
                   origin_id)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(report.id)
-        .bind(report.reporter)
-        .bind(report.from)
-        .bind(kind)
-        .bind(about)
-        .bind(report.category.name())
-        .bind(report.note)
-        .bind(serde_json::to_string(&items)?)
-        .bind(report.room)
-        .bind(report.channel)
-        .bind(report.hub)
-        .bind(report.at)
-        .bind(report.forward)
-        .bind(report.forward_with_name)
-        .bind(report.forward_note)
-        .bind(report.forwarded_by)
-        .bind(report.origin_id)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
-            > 0;
-        if !added {
-            return Ok(false);
+    )
+    .bind(report.id)
+    .bind(report.reporter)
+    .bind(report.from)
+    .bind(kind)
+    .bind(about)
+    .bind(report.category.name())
+    .bind(report.note)
+    .bind(serde_json::to_string(&items)?)
+    .bind(report.room)
+    .bind(report.channel)
+    .bind(report.hub)
+    .bind(report.at)
+    .bind(report.forward)
+    .bind(report.forward_with_name)
+    .bind(report.forward_note)
+    .bind(report.forwarded_by)
+    .bind(report.origin_id)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected()
+        > 0;
+    if !added {
+        return Ok(false);
+    }
+    super::channel_control::bind_case(conn, report).await?;
+    for (n, item) in report.items.iter().enumerate() {
+        if let ReportedKind::Voice {
+            audio: Some(audio), ..
+        } = &item.kind
+        {
+            sqlx::query("INSERT INTO report_audio (report, item, audio) VALUES (?, ?, ?)")
+                .bind(report.id)
+                .bind(n as i64)
+                .bind(audio.as_slice())
+                .execute(&mut *conn)
+                .await?;
         }
-        super::channel_control::bind_case(&mut tx, report).await?;
-        for (n, item) in report.items.iter().enumerate() {
-            if let ReportedKind::Voice {
-                audio: Some(audio), ..
-            } = &item.kind
-            {
-                sqlx::query("INSERT INTO report_audio (report, item, audio) VALUES (?, ?, ?)")
-                    .bind(report.id)
-                    .bind(n as i64)
-                    .bind(audio.as_slice())
-                    .execute(&mut *tx)
-                    .await?;
-            }
-        }
-        if let Some(server) = report.forwarded_by {
-            sqlx::query(
-                "DELETE FROM reports WHERE contents = 1 AND forwarded_by = ?1 AND id NOT IN
+    }
+    if let Some(server) = report.forwarded_by {
+        sqlx::query(
+            "DELETE FROM reports WHERE contents = 1 AND forwarded_by = ?1 AND id NOT IN
                      (SELECT id FROM reports WHERE contents = 1 AND forwarded_by = ?1
                        ORDER BY rowid DESC LIMIT ?2)",
-            )
-            .bind(server)
-            .bind(MAX_REPORTS_PASSED_ON)
-            .execute(&mut *tx)
-            .await?;
-        }
-        // Those the staff are done with before any they have not seen.
-        sqlx::query(
-            "DELETE FROM reports WHERE id IN
+        )
+        .bind(server)
+        .bind(MAX_REPORTS_PASSED_ON)
+        .execute(&mut *conn)
+        .await?;
+    }
+    // Those the staff are done with before any they have not seen.
+    sqlx::query(
+        "DELETE FROM reports WHERE id IN
                  (SELECT id FROM reports WHERE contents = 1 AND state != 'open' ORDER BY rowid
                    LIMIT MAX(0, (SELECT COUNT(*) FROM reports WHERE contents = 1) - ?))",
-        )
-        .bind(MAX_REPORTS)
-        .execute(&mut *tx)
-        .await?;
-        // Then open ones: what other servers passed on before what
-        // this server's own people reported, and of those the oldest
-        // of the server that has the most kept here. Many servers
-        // together fill the whole, and by age alone each new report
-        // would put out one of whichever server sent the least lately.
-        sqlx::query(
-            "DELETE FROM reports WHERE id IN
+    )
+    .bind(MAX_REPORTS)
+    .execute(&mut *conn)
+    .await?;
+    // Then open ones: what other servers passed on before what
+    // this server's own people reported, and of those the oldest
+    // of the server that has the most kept here. Many servers
+    // together fill the whole, and by age alone each new report
+    // would put out one of whichever server sent the least lately.
+    sqlx::query(
+        "DELETE FROM reports WHERE id IN
                  (SELECT id FROM reports AS r WHERE contents = 1
                    ORDER BY forwarded_by IS NULL,
                             (SELECT COUNT(*) FROM reports AS o
                               WHERE o.contents = 1 AND o.forwarded_by = r.forwarded_by) DESC,
                             rowid
                    LIMIT MAX(0, (SELECT COUNT(*) FROM reports WHERE contents = 1) - ?))",
-        )
-        .bind(MAX_REPORTS)
-        .execute(&mut *tx)
+    )
+    .bind(MAX_REPORTS)
+    .execute(&mut *conn)
+    .await?;
+
+    Ok(true)
+}
+
+pub(super) async fn queue(
+    conn: &mut sqlx::SqliteConnection,
+    origin: &str,
+    job: &str,
+    most: u32,
+    of_origin: u32,
+) -> anyhow::Result<Option<i64>> {
+    let done = sqlx::query(
+        "INSERT INTO federation_report_jobs (origin, job)
+             SELECT ?1, ?2
+              WHERE (SELECT COUNT(*) FROM federation_report_jobs) < ?3
+                AND (SELECT COUNT(*) FROM federation_report_jobs WHERE origin = ?1) < ?4",
+    )
+    .bind(origin)
+    .bind(job)
+    .bind(i64::from(most))
+    .bind(i64::from(of_origin))
+    .execute(conn)
+    .await?;
+
+    Ok((done.rows_affected() == 1).then(|| done.last_insert_rowid()))
+}
+
+pub(super) async fn withdraw_copy(
+    conn: &mut sqlx::SqliteConnection,
+    origin: &str,
+    id: &str,
+    now: i64,
+) -> anyhow::Result<()> {
+    let done = sqlx::query(
+        "UPDATE reports SET state = 'withdrawn', resolved_at = ?, contents = 0, note = '',
+                                items = '[]', told = 1
+             WHERE id = ? AND state = 'open' AND forwarded_by = ?",
+    )
+    .bind(now)
+    .bind(id)
+    .bind(origin)
+    .execute(&mut *conn)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Ok(());
+    }
+    sqlx::query("DELETE FROM report_audio WHERE report = ?")
+        .bind(id)
+        .execute(&mut *conn)
         .await?;
+    // What is left of a report is kept for a year, and a server
+    // that passes reports on and takes them back makes one such
+    // row each time: of those too, only so many of one server's
+    // are kept.
+    sqlx::query(
+        "DELETE FROM reports WHERE contents = 0 AND forwarded_by = ?1 AND id NOT IN
+                 (SELECT id FROM reports WHERE contents = 0 AND forwarded_by = ?1
+                   ORDER BY rowid DESC LIMIT ?2)",
+    )
+    .bind(origin)
+    .bind(MAX_REPORTS_PASSED_ON)
+    .execute(&mut *conn)
+    .await?;
+
+    Ok(())
+}
+
+impl Db {
+    /// Keeps a report, with its recordings beside it, dropping the
+    /// oldest past [`MAX_REPORTS`]. False if it is kept already: one
+    /// with that id, or one that server passed on under that id.
+    pub async fn add_report(&self, report: &NewReportRow<'_>) -> anyhow::Result<bool> {
+        let mut tx = self.begin_write().await?;
+        if !insert(&mut tx, report).await? {
+            return Ok(false);
+        }
         tx.commit().await?;
         Ok(true)
     }
@@ -518,19 +592,10 @@ impl Db {
         most: u32,
         of_origin: u32,
     ) -> anyhow::Result<bool> {
-        let done = sqlx::query(
-            "INSERT INTO federation_report_jobs (origin, job)
-             SELECT ?1, ?2
-              WHERE (SELECT COUNT(*) FROM federation_report_jobs) < ?3
-                AND (SELECT COUNT(*) FROM federation_report_jobs WHERE origin = ?1) < ?4",
-        )
-        .bind(origin)
-        .bind(job)
-        .bind(i64::from(most))
-        .bind(i64::from(of_origin))
-        .execute(&self.pool)
-        .await?;
-        Ok(done.rows_affected() == 1)
+        let mut conn = self.pool.acquire().await?;
+        Ok(queue(&mut conn, origin, job, most, of_origin)
+            .await?
+            .is_some())
     }
 
     /// The first `limit` reports and withdrawals from other servers that
@@ -723,32 +788,7 @@ impl Db {
         let Some(id) = id else {
             return Ok(false);
         };
-        sqlx::query(
-            "UPDATE reports SET state = 'withdrawn', resolved_at = ?, contents = 0, note = '',
-                                items = '[]', told = 1
-             WHERE id = ?",
-        )
-        .bind(now)
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query("DELETE FROM report_audio WHERE report = ?")
-            .bind(&id)
-            .execute(&mut *tx)
-            .await?;
-        // What is left of a report is kept for a year, and a server
-        // that passes reports on and takes them back makes one such
-        // row each time: of those too, only so many of one server's
-        // are kept.
-        sqlx::query(
-            "DELETE FROM reports WHERE contents = 0 AND forwarded_by = ?1 AND id NOT IN
-                 (SELECT id FROM reports WHERE contents = 0 AND forwarded_by = ?1
-                   ORDER BY rowid DESC LIMIT ?2)",
-        )
-        .bind(origin)
-        .bind(MAX_REPORTS_PASSED_ON)
-        .execute(&mut *tx)
-        .await?;
+        withdraw_copy(&mut tx, origin, &id, now).await?;
         tx.commit().await?;
         Ok(true)
     }
