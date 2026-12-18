@@ -43,6 +43,11 @@ lifetime and identity against the remote login and directory. The
 device signature must match the exact place still in the group.
 The device keeps the departure until its matching receipt arrives.
 
+If a rules change makes someone a Listener while they are speaking,
+the server cuts off the audio immediately and discards the recording.
+The end of the turn explains the new role once the rules are applied.
+If publication fails, the ordinary pause explanation still applies.
+
 ### Member notices
 
 The host records changes for remote members with the channel

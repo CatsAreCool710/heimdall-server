@@ -160,6 +160,9 @@ fn restricted(conn: &RoomConn, local: &[i64], remote: &[String]) -> bool {
 #[derive(Default)]
 struct LiveRoom {
     delivery: nomination::Delivery,
+    /// A signed policy is between validation and publication. Frames
+    /// still stop on revocation. Let the committed rules explain why.
+    publishing_rules: Weak<()>,
     /// Held only while the current talk turn may still be relayed.
     permit: Option<crate::db::Permit>,
     next_sub: u32,
@@ -945,6 +948,16 @@ impl Rooms {
         }
     }
 
+    /// The writer holds the room lock. Dropping the handle on error
+    /// or cancellation lets the next sweep give the ordinary reason.
+    pub(crate) fn publishing_rules(&mut self, room: &str) -> Arc<()> {
+        let guard = Arc::new(());
+        if let Some(live) = self.rooms.get_mut(room) {
+            live.publishing_rules = Arc::downgrade(&guard);
+        }
+        guard
+    }
+
     /// A channel's Listeners, as its rules list them: a mark of each
     /// address ([`hermod_proto::moderation::listener_mark`]).
     pub fn set_listeners(&mut self, room: &str, listeners: Vec<String>) {
@@ -1597,7 +1610,7 @@ impl Rooms {
             // A release may arrive between expiry and the next timer tick.
             let permit = live.permit.take();
             if let Some(recording) = live.recording.take().filter(Recording::worth_keeping)
-                && permit.is_some_and(|p| !p.expired(history::now()))
+                && permit.is_some_and(|p| p.recordable(history::now()))
                 && let Some(recorder) = &self.recorder
             {
                 crate::history::queue_recording(recorder, recording);
@@ -1633,7 +1646,10 @@ impl Rooms {
             if let Some((room, _, _)) = self.conns.get(&conn).and_then(|c| c.talk.as_ref())
                 && let Some(live) = self.rooms.get_mut(room)
             {
-                live.recording = None
+                live.recording = None;
+                if live.publishing_rules.strong_count() > 0 && !permit.expired(history::now()) {
+                    return;
+                }
             }
             self.talk_end(conn, Some(PAUSED));
         }
@@ -1751,10 +1767,14 @@ impl Rooms {
             .values_mut()
             .filter_map(|live| {
                 let conn = live.talker.as_ref()?.0;
-                if live.permit.as_ref()?.send_at(now, || ()).is_some() {
+                let permit = live.permit.as_ref()?;
+                if permit.send_at(now, || ()).is_some() {
                     return None;
                 }
                 live.recording = None;
+                if live.publishing_rules.strong_count() > 0 && !permit.expired(now) {
+                    return None;
+                }
                 Some(conn)
             })
             .collect();
@@ -4247,14 +4267,15 @@ async fn handle_inner(
                 return Ok(());
             }
             current.policy = Some(policy);
+            let publishing = state.rooms.lock().publishing_rules(&room);
             db.set_channel_state(&state.config.domain, &room, &current)
                 .await?;
-            // The admins took the welcome message away.
             if rules.welcome.is_none() {
                 db.delete_welcome(&room).await?;
             }
             let ruled = current.clone();
             channel_changed(state, &room, current);
+            drop(publishing);
             // Due before any later due is acted on: each device fetches
             // the rules and staff list that hold now.
             crate::dues::raise(state, &room, Due::Rules).await?;
@@ -4355,6 +4376,7 @@ async fn handle_inner(
             }
             current.policy = Some(policy);
             current.trim();
+            let publishing = state.rooms.lock().publishing_rules(&room);
             db.set_channel_state(&state.config.domain, &room, &current)
                 .await?;
             if rules.welcome.is_none() {
@@ -4362,6 +4384,7 @@ async fn handle_inner(
             }
             let ruled = current.clone();
             channel_changed(state, &room, current);
+            drop(publishing);
             // Due before any later due is acted on: each device fetches
             // the rules and staff list that hold now.
             crate::dues::raise(state, &room, Due::Rules).await?;

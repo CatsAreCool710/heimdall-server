@@ -35,6 +35,11 @@ impl Permit {
     pub(crate) fn expired(&self, now: i64) -> bool {
         now >= self.expires
     }
+    pub(crate) fn recordable(&self, now: i64) -> bool {
+        // A staff interruption can end a turn while already holding
+        // this same room's read lock for the incoming talker.
+        !self.expired(now) && *self.live.read_recursive()
+    }
     pub(crate) fn send_at<R>(&self, now: i64, send: impl FnOnce() -> R) -> Option<R> {
         let allowed = self.live.read();
         if !*allowed || self.expired(now) {

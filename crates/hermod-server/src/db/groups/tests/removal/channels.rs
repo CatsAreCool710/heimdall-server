@@ -596,6 +596,67 @@ async fn final_closure_targets_the_occupied_lifetime_and_rolls_back_with_erasure
     super::closure::exercise(&server, &room, &mut kim, &bo, &place).await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revoked_turn_drops_audio_while_the_listener_rule_is_published() -> anyhow::Result<()> {
+    use super::nominations::{connect, events};
+    use hermod_proto::{
+        RoomEvent,
+        moderation::{PacketLength, VoiceQuality, listener_mark},
+    };
+    let (state, room, _, bo, place) = joined_public("bo").await?;
+    let name = room.id();
+    let (conn, _, mut rx) = connect(&state, &bo, &room).await?;
+    for publish in [false, true] {
+        let permit = state
+            .db
+            .send_permit(&name, bo.user, Some(&bo.session), None)
+            .await?
+            .unwrap();
+        let mut rooms = state.rooms.lock();
+        assert!(
+            rooms
+                .talk_start(
+                    conn,
+                    &name,
+                    &permit,
+                    vec![],
+                    None,
+                    None,
+                    None,
+                    VoiceQuality::Standard,
+                    (VoiceQuality::High, PacketLength::default())
+                )
+                .is_some()
+        );
+        assert!(matches!(
+            events(&mut rx).as_slice(),
+            [RoomEvent::TalkGranted { .. }]
+        ));
+        // Force both potential observers into the gap between the
+        // writer's revocation and applying the new live settings.
+        let guard = rooms.publishing_rules(&name);
+        state.db.permits.pause(&name);
+        assert!(permit.send(|| ()).is_none());
+        assert!(!permit.recordable(crate::history::now()));
+        rooms.expire_talks(std::time::Duration::from_secs(3600));
+        rooms.audio(conn, &[], std::time::Instant::now());
+        assert!(events(&mut rx).is_empty());
+        if publish {
+            rooms.set_listeners(&name, vec![listener_mark(&place.account.address)]);
+        }
+        drop(guard);
+        rooms.stop_paused();
+        let expected = if publish {
+            "you are a Listener in this channel now"
+        } else {
+            "Sending is paused until the room's devices finish updating its keys."
+        };
+        assert!(matches!(events(&mut rx).as_slice(),
+            [RoomEvent::TalkEnded{reason:Some(reason),..}] if reason==expected));
+    }
+    Ok(())
+}
+
 async fn joined_public(
     name: &str,
 ) -> anyhow::Result<(AppState, RoomKey, Member, Member, Admission)> {
