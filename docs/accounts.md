@@ -24,6 +24,11 @@ signed device list and key log or the signed account ending. If a
 home is offline or the evidence conflicts, adoption waits. Opening
 a new account with the same name and key cannot claim an old place.
 
+The device keeps the original host beside a pending signed departure
+in its encrypted store. Reconnecting can finish delivery even if the
+channel is already gone from the account's list. Only a receipt for
+that exact signature from the same host clears the queue entry.
+
 Each open channel has its own device proof. Leaving it clears that
 proof without disturbing the device's other channels. On disconnect
 the device must authenticate again for every room.

@@ -764,9 +764,13 @@ impl Active {
             .unwrap();
         let departure = person.phone_mut().device.queue_departure(place).unwrap();
         let request = departure.digest();
+        let queued = person.phone_mut().device.departures().unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].host, self.channel.host);
+        assert_eq!(queued[0].signed, departure);
         let answer = person
             .exchange(
-                &self.channel.host,
+                &queued[0].host,
                 &place.group.room,
                 Request::Leave {
                     place: Box::new(place.clone()),
@@ -779,7 +783,7 @@ impl Active {
             person
                 .phone_mut()
                 .device
-                .departure_delivered(request)
+                .departure_delivered(&self.channel.host, request)
                 .unwrap()
         );
     }
