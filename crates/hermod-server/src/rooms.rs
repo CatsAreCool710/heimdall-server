@@ -2205,7 +2205,10 @@ async fn handle_inner(
                     message: "That request belongs on another server.".into(),
                 }));
             }
-            match binding::control(state, conn, user_id, session, *action).await? {
+            // Preparing a signed batch nests MLS, evidence checks and
+            // publication under both the link and room dispatchers.
+            // Keep the group future off their worker stack.
+            match Box::pin(binding::control(state, conn, user_id, session, *action)).await? {
                 Some(answer) => send(RoomEvent::Group {
                     hub: None,
                     answer: Box::new(answer),

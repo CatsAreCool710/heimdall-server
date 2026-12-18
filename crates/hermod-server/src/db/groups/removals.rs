@@ -22,16 +22,38 @@ impl Db {
         }
         let room = &place.group.room;
         let mut tx = self.begin_write().await?;
-        let local = authority::principal(&mut tx, &place.account.address, domain).await?;
-        if local.as_ref() != Some(&place.account)
-            || !sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM account_lifetimes WHERE account=? AND incarnation=?)",
-            )
-            .bind(user)
-            .bind(place.account.incarnation.0.as_slice())
-            .fetch_one(&mut *tx)
-            .await?
-        {
+        let who = &place.account;
+        let authorized = if user < 0 {
+            // The link checked this account's home and incarnation.
+            // A departure survives loss of a live session. The signed
+            // device key and occupied admission must still match.
+            !who.at_home(domain)
+                && sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM remote_members m JOIN remote_device_lists d
+                    ON m.address=d.address WHERE m.id=? AND d.address=?
+                    AND d.lifetime=? AND d.identity=?)",
+                )
+                .bind(user.checked_neg())
+                .bind(&who.address)
+                .bind(who.incarnation.0.as_slice())
+                .bind(who.identity.as_slice())
+                .fetch_one(&mut *tx)
+                .await?
+        } else {
+            authority::principal(&mut tx, &who.address, domain)
+                .await?
+                .as_ref()
+                == Some(who)
+                && sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM account_lifetimes
+                    WHERE account=? AND incarnation=?)",
+                )
+                .bind(user)
+                .bind(who.incarnation.0.as_slice())
+                .fetch_one(&mut *tx)
+                .await?
+        };
+        if !authorized {
             return Ok(None);
         }
         let Some(mut live) = Live::load(&mut tx, room).await? else {

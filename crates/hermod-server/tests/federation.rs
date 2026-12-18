@@ -1685,6 +1685,28 @@ async fn a_server_holds_its_own_people_to_what_a_rooms_server_allows() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_remote_departure_matches_the_occupied_device_after_reconnect() {
+    let servers = servers(&[ORG, NET], |_, _| {}).await;
+    let (org, net) = (&servers[0], &servers[1]);
+    let (mut kim, _) = Person::member(org, "Kim").await;
+    let (mut sam, _) = Person::member(net, "Sam").await;
+    let key = RoomKey::random();
+    let (_, _, mut group) = groups::pair(&mut kim, &mut sam, &key).await;
+    let offline = sam.unplug();
+    let mut sam = Person::resume(net, "Sam", offline).await;
+    group.depart(&mut sam).await;
+    group
+        .carry_account_change(&mut kim, &key, &sam.address, |place, cause| {
+            cause.covers_departure(place)
+        })
+        .await;
+    assert_eq!(
+        org.db.room_epoch(&key.id()).await.unwrap(),
+        Some(group.position.epoch)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_remote_closure_ends_the_contact_and_targets_only_the_public_place() {
     let both = servers(&[ORG, NET], |_, _| {}).await;
     let (org, net) = (&both[0], &both[1]);

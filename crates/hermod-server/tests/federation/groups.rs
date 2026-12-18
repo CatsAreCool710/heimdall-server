@@ -649,6 +649,34 @@ impl Active {
         assert_eq!(gate, Gate::Released);
     }
 
+    pub(super) async fn depart(&self, person: &mut Person) {
+        let place = self
+            .places
+            .iter()
+            .find(|p| p.account.address == person.address)
+            .unwrap();
+        let departure = person.phone_mut().device.queue_departure(place).unwrap();
+        let request = departure.digest();
+        let answer = person
+            .exchange(
+                &self.channel.host,
+                &place.group.room,
+                Request::Leave {
+                    place: Box::new(place.clone()),
+                    departure,
+                },
+            )
+            .await;
+        assert!(matches!(answer,Event::Received{request:r} if r==request));
+        assert!(
+            person
+                .phone_mut()
+                .device
+                .departure_delivered(request)
+                .unwrap()
+        );
+    }
+
     pub(super) async fn carry_delisting(
         &mut self,
         member: &mut Person,

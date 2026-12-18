@@ -37,6 +37,12 @@ The follower derives the kind from the room authentication key.
 A public open carries no private ticket or acceptance. The follower
 also discards either field in a public reply.
 
+A remote device may deliver a signed departure on its next login
+without opening the room again. The host checks the home, account
+lifetime and identity against the remote login and directory. The
+device signature must match the exact place still in the group.
+The device keeps the departure until its matching receipt arrives.
+
 ### Contact confirmation
 
 The host keeps the starting account with its pending room. The

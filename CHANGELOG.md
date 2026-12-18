@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Accept a queued signed departure from a reconnected remote device only for its exact occupied place. Keep group processing off the nested link and room dispatchers' stack.
+
 - Use the proved room kind on both sides of a remote open. Drop ticket material in either direction for a public channel, even if the host omits its channel record.
 
 - Check private invitations against the remote member's signed list and lifetime on binding. Count verified remote members in the leave view while keeping every ownership offer local.
