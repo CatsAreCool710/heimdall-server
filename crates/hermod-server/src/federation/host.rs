@@ -1285,7 +1285,8 @@ async fn serve(
                 // An account never seen here is in no room here.
                 match state.db.remote_member_id(&account).await {
                     Ok(Some(id)) => {
-                        if let Err(e) = crate::dues::in_rooms_of(&state, -id, &account, due).await {
+                        if let Err(e) = crate::dues::remote_devices(&state, id, &account, due).await
+                        {
                             tracing::error!("a due from another server: {e:#}");
                         }
                     }

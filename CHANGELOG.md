@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Use the signed admissions in hosted groups to identify delisted devices, including offline ones. Opening a room alone gives it no device list.
+
 - Exercise the per-account commit limit with signed renewals and check that saved receipts remain available after the limit is reached.
 
 - Verify the welcome message with two member devices and a real renewal. Refuse copies from accounts that opened the room but have no device in the group.

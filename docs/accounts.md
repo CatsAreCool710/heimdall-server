@@ -1251,7 +1251,10 @@ outside the target set can commit. The host saves the original
 proposal with the commit for returning devices.
 
 A signed device list takes effect in all the account's hosted groups
-at once, including rooms nobody has open. The server compares both
-the device identifier and its key. A newer signed list that restores
+at once, including rooms nobody has open. Only a place in the
+group's tree counts. Opening a room or appearing on its channel
+member list does not give the room a copy of the device list.
+The server compares both the device identifier and its key.
+A newer signed list that restores
 both cancels only that reason for removal. The server retains the
 signed correction for devices that missed it during the same epoch.

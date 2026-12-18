@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use hermod_e2ee::{AccountSecret, Link, RoomKey};
-use hermod_proto::due::{ActionKind, Due, SignedChannelAction};
+use hermod_proto::due::{ActionKind, SignedChannelAction};
 use hermod_proto::{
     AdminRequest, AudioDown, AudioUp, ClientMessage, PROTOCOL_VERSION, PushEvent, RoomEvent,
     RoomRequest, ServerMessage, ServerRole, SettingsChange, SignupMode,
@@ -12940,16 +12940,6 @@ async fn a_listener_is_refused_the_floor_and_messages() {
     wait_room(&mut bo.ws, granted).await;
 }
 
-/// The next due a connection was told of, waiting for it.
-async fn next_due(ws: &mut Ws) -> RoomEvent {
-    loop {
-        if let Some(due) = ws.dues.pop_front() {
-            return due;
-        }
-        assert!(ws.pull(Duration::from_secs(15)).await, "no due came");
-    }
-}
-
 /// Leaving a channel frees the account's place. There is no removal
 /// request until a signed departure for an occupied leaf arrives.
 #[tokio::test]
@@ -12971,69 +12961,6 @@ async fn leaving_a_channel_alone_does_not_request_a_removal() {
     }
     assert!(!server.db.is_member(&club.id(), sam_id).await.unwrap());
     assert!(server.db.dues(&club.id()).await.unwrap().is_empty());
-}
-
-/// An account signs a new list of its devices: the device longest in
-/// each room the account is in is asked to take out the devices not on
-/// it. The same list again asks nothing.
-#[tokio::test]
-async fn a_new_device_list_is_due_in_the_accounts_rooms() {
-    use hermod_proto::keys::DeviceEntry;
-    let server = start().await;
-    server.db.set_admin("Kim", true).await.unwrap();
-    let mut kim = connect(&server.url, "Kim").await;
-    let mut sam = connect(&server.url, "Sam").await;
-    let admin = ChannelAdmin::local(&server.db).await;
-    send_room(
-        &mut kim.ws,
-        RoomRequest::ChannelCreate {
-            federated: false,
-            name: "Hiking".into(),
-            roster: admin.first(&channel_room("Hiking")),
-            rules: None,
-        },
-    )
-    .await;
-    recv_room(&mut kim.ws).await;
-    let channel = RoomKey::for_channel("Hiking", "example.org", hermod_proto::Reach::Local);
-    kim.open(&channel).await;
-    sam.open(&channel).await;
-    let secret = with_identity(&mut sam).await;
-    let list = secret.sign_device_list(
-        "sam@example.org",
-        1,
-        vec![DeviceEntry {
-            device: "sam-device".into(),
-            key: vec![1; 32],
-        }],
-    );
-    for _ in 0..2 {
-        send(
-            &mut sam.ws,
-            ClientMessage::SetDeviceList { list: list.clone() },
-        )
-        .await;
-        wait_for(&mut sam.ws, |m| {
-            matches!(m, ServerMessage::Devices { .. }).then_some(())
-        })
-        .await;
-    }
-    let RoomEvent::Due {
-        room,
-        carry: true,
-        due: Due::Devices { address, list: due },
-        ..
-    } = next_due(&mut kim.ws).await
-    else {
-        panic!("not a due of Sam's devices");
-    };
-    assert_eq!(room, channel.id());
-    assert_eq!(address, "sam@example.org");
-    assert_eq!(due, list);
-    // Once only, and Sam's own device is not asked.
-    while kim.ws.pull(Duration::from_millis(300)).await {}
-    assert!(kim.ws.dues.is_empty(), "{:?}", kim.ws.dues);
-    assert!(sam.ws.dues.is_empty(), "{:?}", sam.ws.dues);
 }
 
 /// What the directory gives of an account is in the server's key log, and

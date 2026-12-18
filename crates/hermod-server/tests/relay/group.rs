@@ -565,6 +565,138 @@ pub(super) async fn signed_contact(server: &Server) -> anyhow::Result<JoinedPair
     })
 }
 
+/// An authenticated directory write can reach an offline device's
+/// place. Room subscriptions and account membership alone cannot
+/// identify a device to remove.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_list_targets_only_the_exact_occupied_places() -> anyhow::Result<()> {
+    use hermod_proto::keys::DeviceEntry;
+    let server = start().await;
+    let mut pair = signed_contact(&server).await?;
+    // Confirm Kim's subscription. Sam is no longer connected to this
+    // group when the account signs a replacement list.
+    assert_eq!(pair.renew().await?, 3);
+    let JoinedPair {
+        mut kim,
+        sam,
+        key,
+        installed,
+        channel,
+        position,
+        places,
+        last,
+    } = pair;
+    let room = key.id();
+    let secret = sam.person.secret.clone().unwrap();
+    let old_device = sam.device.id().to_owned();
+    drop(sam);
+    wait_room(
+        &mut kim.person.ws,
+        |e| matches!(e, RoomEvent::Left{room:r,..} if r==&room),
+    )
+    .await;
+
+    let mut phone = Device::open(None).await?;
+    phone.bind("sam@example.org").await?;
+    phone.set_secret(secret.clone()).await?;
+    assert_ne!(phone.id(), old_device);
+    let (mut ws, _) = login_as(&server.url, "Sam", phone.id()).await;
+    let mut replacement = Person {
+        challenge: challenge(&mut ws).await,
+        ws,
+        name: "Sam".into(),
+        secret: None,
+    };
+    // The replacement has the public room open but has never joined
+    // its MLS group. In particular, nobody in that room needs this list.
+    server.db.set_admin("Sam", true).await?;
+    let public = plain_channel(&server.db, &mut replacement, "Hiking").await;
+    let list = secret.sign_device_list(
+        "sam@example.org",
+        2,
+        vec![DeviceEntry {
+            device: phone.id().into(),
+            key: phone.device_key(),
+        }],
+    );
+    for _ in 0..2 {
+        send(
+            &mut replacement.ws,
+            ClientMessage::SetDeviceList { list: list.clone() },
+        )
+        .await;
+        wait_for(&mut replacement.ws, |m| {
+            matches!(m, ServerMessage::Devices { .. }).then_some(())
+        })
+        .await;
+    }
+    assert!(server.db.dues(&public.id()).await?.is_empty());
+    assert!(server.db.dues(&room).await?.is_empty());
+
+    let pushed = wait_room(&mut kim.person.ws,|e| matches!(e,
+        RoomEvent::Group{answer} if matches!(answer.as_ref(),Event::State{state} if state.open(&kim.origin.key).is_some_and(|s| s.held))
+    )).await;
+    let RoomEvent::Group { answer } = pushed else {
+        unreachable!()
+    };
+    let Event::State { state } = *answer else {
+        unreachable!()
+    };
+    let held = state.open(&kim.origin.key).unwrap();
+    assert_eq!(held.position.group, position.group);
+    assert_eq!(held.position.epoch, position.epoch);
+    assert_eq!(held.position.revision, position.revision + 1);
+    assert_eq!(held.proposals.len(), 1);
+    let target = &held.proposals[0].target;
+    assert_eq!(target.place, places[1]);
+    assert_eq!(target.place.device, old_device);
+    assert!(target.overlaps.is_empty());
+    assert_eq!(held.available.len(), 1);
+    assert_eq!(held.available[0].id, target.cause);
+    assert!(
+        held.available[0]
+            .source
+            .covers_delisting(&target.place, &list)
+    );
+    let RoomEvent::Group { answer } = recv_room(&mut kim.person.ws).await else {
+        panic!("missing nomination")
+    };
+    let Event::Nominated { nomination } = *answer else {
+        panic!("expected nomination after signed state")
+    };
+    assert!(nomination.for_device(&kim.proof.binding, &places[0], now()));
+    assert_eq!(nomination.batch, held.batch);
+    assert_eq!(nomination.position, held.position);
+    let previous = last.head().open(&last.actor().device_key).unwrap();
+    let base = Base {
+        channel: &channel,
+        at: &held.position,
+        installed: installed.active(),
+        occupied: &places,
+        previous: Some((last.head(), &previous)),
+    };
+    kim.device
+        .synchronize(&base, &kim.origin.origin(HOST), &state, |_, _| false)?;
+    assert!(kim.device.renew_group(&key, &base, &places[0]).is_err());
+    let draft = kim
+        .device
+        .carry_batch(&key, &base, &places[0], true, |p, e| {
+            p == &places[1] && e.source.covers_delisting(p, &list)
+        })?;
+    let done = kim.commit(&draft).await?;
+    assert_eq!(done.current.epoch, position.epoch + 1);
+    let Event::State { state } = kim.ask(Request::State { room }).await else {
+        panic!("no settled state")
+    };
+    let settled = state.open(&kim.origin.key).unwrap();
+    assert_eq!(settled.position, done.current);
+    assert!(!settled.held && settled.proposals.is_empty());
+    assert!(settled.matches_roster(&places[..1]));
+    assert!(kim.person.ws.dues.is_empty());
+    assert!(replacement.ws.dues.is_empty());
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn commits_are_rate_limited_per_account() -> anyhow::Result<()> {
     let server = start().await;

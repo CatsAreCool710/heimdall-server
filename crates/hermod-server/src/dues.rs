@@ -57,23 +57,14 @@ pub(crate) async fn assign(state: &AppState, room: &str, now: Instant) -> anyhow
     Ok(())
 }
 
-/// The account `user_id`, at `address`, signed a new list of its
-/// devices: the rooms it is known to be in (the invite-only channels it
-/// is a member of, and those its connections have open) are due taking
-/// out the devices that are not on it. The account's own devices carry
-/// the list into every other room they are in.
+/// The directory writer has already compared every occupied local
+/// place with the signed list. Only other hosts need a notification.
 pub(crate) async fn devices_changed(
     state: &AppState,
     user_id: i64,
     address: &str,
     list: &SignedDeviceList,
 ) -> anyhow::Result<()> {
-    let due = Due::Devices {
-        address: address.to_string(),
-        list: list.clone(),
-    };
-    // The hubs of the rooms this server's devices have open elsewhere,
-    // unless the account keeps to this server.
     if let Some(federation) = &state.federation
         && !state
             .db
@@ -81,35 +72,28 @@ pub(crate) async fn devices_changed(
             .await?
             .is_some_and(|account| account.local)
     {
+        let due = Due::Devices {
+            address: address.to_string(),
+            list: list.clone(),
+        };
         federation.tell_hubs(&state.db, &due).await?;
     }
-    in_rooms_of(state, user_id, address, due).await
+    Ok(())
 }
 
-/// Raises `due`, about the account at `address`, numbered `user_id`
-/// here (below zero for another server's), in each room this server
-/// hosts that the account is a member of or has open.
-pub(crate) async fn in_rooms_of(
+/// Directory notifications received from a follower for its own accounts.
+pub(crate) async fn remote_devices(
     state: &AppState,
     user_id: i64,
     address: &str,
     due: Due,
 ) -> anyhow::Result<()> {
-    let mut rooms = state.db.member_rooms(user_id).await?;
-    let open = if user_id > 0 {
-        state.rooms.lock().open_rooms_of(&[user_id], &[])
-    } else {
-        let remote = [hermod_proto::account_key(address)];
-        state.rooms.lock().open_rooms_of(&[], &remote)
-    };
-    rooms.extend(open);
+    let mut rooms = state.db.member_rooms(-user_id).await?;
+    let remote = [hermod_proto::account_key(address)];
+    rooms.extend(state.rooms.lock().open_rooms_of(&[], &remote));
     rooms.sort_unstable();
     rooms.dedup();
     for room in rooms {
-        if user_id > 0 && matches!(due, Due::Devices { .. }) && state.db.observes(&room).await? {
-            // The directory transaction covered all hosted admissions.
-            continue;
-        }
         raise(state, &room, due.clone()).await?;
     }
     Ok(())
