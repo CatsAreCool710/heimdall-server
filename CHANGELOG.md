@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Check a remote member's old room credential with its home before adopting a group. Never transfer an earlier admission to a new account with the same name and key.
+
 - Let an entitled prior member replay missed MLS changes across a restart. Seal the changes before retiring the group and count both groups against the same replay limits.
 
 - Check a missed successor admission through ordinary MLS replay over a fresh federation link. Use the original room for invitation signatures across key changes.

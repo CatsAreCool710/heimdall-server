@@ -173,6 +173,73 @@ async fn remote_list(
     Some(list)
 }
 
+// Use the home named by the verified room credential. Only a server
+// already following that room receives the query, outside both locks.
+pub(crate) async fn resolve_prior(
+    state: &AppState,
+    member: &hermod_proto::binding::CutoverMember,
+    binding: Option<(
+        &hermod_proto::binding::Account,
+        &hermod_proto::SignedDeviceList,
+    )>,
+) -> anyhow::Result<Option<hermod_proto::binding::Account>> {
+    let Some(home) = member.home() else {
+        return Ok(None);
+    };
+    if home == state.config.domain {
+        return state.db.local_adoption(home, member).await;
+    }
+    let Some(fed) = state.federation.as_ref() else {
+        return Ok(None);
+    };
+    if !state
+        .db
+        .room_followers(&member.room)
+        .await?
+        .iter()
+        .any(|d| d == home)
+    {
+        return Ok(None);
+    }
+    let Ok(Some(answer)) = fed
+        .post::<_, Option<hermod_proto::federation::CutoverAccount>>(
+            home,
+            "/cutover-member",
+            member,
+        )
+        .await
+    else {
+        return Ok(None);
+    };
+    if answer.request != member.reference() || !member.matches(&answer.account) {
+        return Ok(None);
+    }
+    let accepted = if let Some((who, list)) = binding {
+        if &answer.account != who || answer.ending.is_some() {
+            return Ok(None);
+        }
+        state
+            .db
+            .bind_prior(member, &answer, Some(list), &[])
+            .await?
+    } else if answer.ending.is_some() {
+        let Ok(trusted) = fed.verified_history(home).await else {
+            return Ok(None);
+        };
+        state.db.bind_prior(member, &answer, None, &trusted).await?
+    } else {
+        let current = remote_list(state, home, &answer.account).await;
+        state
+            .db
+            .bind_prior(member, &answer, current.as_ref(), &[])
+            .await?
+    };
+    if accepted {
+        state.rooms.lock().stop_paused();
+    }
+    Ok(accepted.then_some(answer.account))
+}
+
 /// A refusal can republish a room and read the key log before the
 /// request returns. Keep the large dispatch future out of every
 /// caller's enclosing state machine, including nested nominations.
@@ -393,6 +460,20 @@ async fn dispatch(
             };
             let ch = &session.binding().challenge;
             if let Some((home, who)) = &remote {
+                let b = session.binding();
+                if b.opening.is_some() {
+                    let member = hermod_proto::binding::CutoverMember {
+                        room: ch.room.clone(),
+                        membership: b.membership.clone(),
+                        membership_key: b.membership_key,
+                    };
+                    if Box::pin(resolve_prior(state, &member, Some((who, &list))))
+                        .await?
+                        .is_none()
+                    {
+                        return Ok(None);
+                    }
+                }
                 if !state
                     .db
                     .record_remote_list(home, who, &list, Some((user, &ch.room)))
@@ -584,6 +665,29 @@ async fn dispatch(
                 &[&serde_json::to_vec(&ask)?],
             );
             Ok(Some(Event::Received { request }))
+        }
+        Request::CutoverMember { member } => {
+            let Some(session) = session else {
+                return Ok(None);
+            };
+            if !state.rooms.lock().is_open(conn, &member.room)
+                || !Box::pin(state.db.resolving(user, &session, &member)).await?
+            {
+                return Ok(None);
+            }
+            let Some(account) = Box::pin(resolve_prior(state, &member, None)).await? else {
+                return Ok(None);
+            };
+            // A directory request can outlast the login or the frozen group.
+            if !state.rooms.lock().is_open(conn, &member.room)
+                || !Box::pin(state.db.resolving(user, &session, &member)).await?
+            {
+                return Ok(None);
+            }
+            Ok(Some(Event::CutoverAccount {
+                request: member.reference(),
+                account,
+            }))
         }
         Request::State { room } => {
             let _writing = state.room_locks.lock(&room).await;

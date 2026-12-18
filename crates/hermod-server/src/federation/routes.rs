@@ -29,6 +29,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/s2s/1/pair", post(super::pair::pair))
         .route("/s2s/1/keys-changed", post(keys_changed))
         .route("/s2s/1/directory", post(directory))
+        .route("/s2s/1/cutover-member", post(cutover_member))
         .route("/s2s/1/key-log", post(key_log))
         .route("/s2s/1/channel", post(channel))
         .route("/s2s/1/channels", post(channels))
@@ -58,6 +59,25 @@ impl IntoResponse for Refused {
             None => (self.status, body).into_response(),
         }
     }
+}
+
+async fn cutover_member(
+    State(state): State<AppState>,
+    signed: Signed,
+) -> Result<axum::Json<Option<hermod_proto::federation::CutoverAccount>>, Response> {
+    let member: hermod_proto::binding::CutoverMember = signed.json()?;
+    let Some(federation) = &state.federation else {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    };
+    federation
+        .may_look_up(&signed.origin, signed.new, 1)
+        .map_err(IntoResponse::into_response)?;
+    state
+        .db
+        .prior_member(&state.config.domain, &signed.origin, &member)
+        .await
+        .map(axum::Json)
+        .map_err(|e| failed("checking an earlier account", &e))
 }
 
 /// A request from another server whose signature checked out.

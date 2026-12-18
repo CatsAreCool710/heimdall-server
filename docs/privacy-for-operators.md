@@ -47,6 +47,15 @@ intends, not as a guarantee.
   snapshot includes a joining key. The group advances before anyone
   joins or speaks. Subsequent joining information stays sealed. Public
   state gives staff no key to text, voice or history.
+- **Accounts at upgrade**. For a room the home already followed,
+  it can receive an existing signed device credential with the room
+  and membership key. The hosting server learns the account lifetime
+  and any signed ending. These answers stay out of the public
+  directory. The host drops the temporary lookup records on
+  adoption or retirement. Forgetting the follow, seeing the new
+  snapshot, or learning of the accepted adoption or a fresh creation
+  ends the home's permission to answer. Account records survive
+  while an old hosted or followed room can still need them.
 - **Signing keys**. Public verification keys, their generations,
   validity periods and revocations survive deletion of the corresponding
   signing secrets. Devices check these values independently of the

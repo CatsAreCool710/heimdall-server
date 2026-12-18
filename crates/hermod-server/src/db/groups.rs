@@ -24,6 +24,7 @@ mod announcement;
 pub(super) mod cases;
 pub(super) mod channels;
 pub(super) mod contacts;
+mod cutover;
 pub(super) mod expiry;
 mod idle;
 pub(super) mod leaving;
@@ -289,9 +290,15 @@ pub(super) async fn existing_open(
     let Some(open) = b.opening.as_ref().filter(|o| o.matches(frozen)) else {
         return Ok(false);
     };
-    if terminal::at_cutover(conn, &ch.account.address, ch.account.identity, &ch.hub)
-        .await?
-        .as_ref()
+    if cutover::resolve(
+        conn,
+        &ch.room,
+        &ch.account.address,
+        ch.account.identity,
+        &ch.hub,
+    )
+    .await?
+    .as_ref()
         != Some(&ch.account)
     {
         return Ok(false);
@@ -668,12 +675,13 @@ impl Db {
                     return Ok(refuse(Reason::Invalid));
                 };
                 // The resolver runs synchronously over authenticated members,
-                // using this transaction's view of the local directory.
+                // using this transaction's view of the home bindings.
                 let places = tokio::task::block_in_place(|| {
                     old.admissions(|address, identity| {
                         tokio::runtime::Handle::current()
-                            .block_on(terminal::at_cutover(
+                            .block_on(cutover::resolve(
                                 &mut tx,
+                                room,
                                 address,
                                 identity.try_into().ok()?,
                                 &key.domain,
@@ -809,15 +817,13 @@ impl Db {
         if adopting {
             channels::adopted(&mut tx, room, &signed.channel, &occupied, base).await?;
             for place in &occupied {
-                if place.account.at_home(&key.domain) {
-                    if terminal::apply(&mut tx, place, &key.domain).await? {
-                        continue;
-                    }
-                    let Some(list) = lists::current(&mut tx, place).await? else {
-                        return Ok(refuse(Reason::MissingProof));
-                    };
-                    lists::apply(&mut tx, place, &list).await?;
+                if terminal::apply(&mut tx, place, &key.domain).await? {
+                    continue;
                 }
+                let Some(list) = lists::current(&mut tx, place).await? else {
+                    return Ok(refuse(Reason::MissingProof));
+                };
+                lists::apply(&mut tx, place, &list).await?;
             }
         }
         self.permits.pause(room);

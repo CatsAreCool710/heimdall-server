@@ -1913,6 +1913,31 @@ async fn pass_event(
                 return Ok(());
             }
         }
+        // An active public snapshot or a new creation ends this
+        // authenticated host's right to ask about the old generation.
+        match answer.as_ref() {
+            hermod_proto::wire::Event::Snapshot { position, .. } if position.group.valid() => {
+                db.finish_prior_follow(&position.group.room, hub).await?;
+            }
+            hermod_proto::wire::Event::Preparation {
+                room, frozen: None, ..
+            } => {
+                db.finish_prior_follow(room, hub).await?;
+            }
+            hermod_proto::wire::Event::Status { status }
+                if status.attempt.operation == hermod_proto::binding::Operation::Adopt
+                    && matches!(
+                        status.outcome,
+                        hermod_proto::proposed::Outcome::Committed
+                            | hermod_proto::proposed::Outcome::Accepted
+                    )
+                    && status.answers(&status.attempt, status.submission) =>
+            {
+                db.finish_prior_follow(&status.current.group.room, hub)
+                    .await?;
+            }
+            _ => {}
+        }
         *source = Some(hub.to_string());
     }
     match event {

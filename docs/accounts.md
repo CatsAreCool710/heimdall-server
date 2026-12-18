@@ -16,6 +16,14 @@ the room, but only the current epoch can be adopted. A normal
 login, a new enrollment and an unused invitation leave the
 30-day retirement deadline in place.
 
+An existing member at the frozen epoch can resolve the credentials
+from its saved group. The host asks each remote member's home for
+the account that existed at upgrade. The home checks the original
+room credential and the prior follow. The host checks the current
+signed device list and key log or the signed account ending. If a
+home is offline or the evidence conflicts, adoption waits. Opening
+a new account with the same name and key cannot claim an old place.
+
 Each open channel has its own device proof. Leaving it clears that
 proof without disturbing the device's other channels. On disconnect
 the device must authenticate again for every room.

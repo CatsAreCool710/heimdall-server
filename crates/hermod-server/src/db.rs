@@ -3213,16 +3213,16 @@ impl Db {
                 NOT EXISTS(SELECT 1 FROM account_freezes f WHERE f.event=signed_standing.event)
                 AND NOT EXISTS(SELECT 1 FROM identity_retirements r WHERE r.event=signed_standing.event AND (
                     EXISTS(SELECT 1 FROM group_admissions g WHERE g.lifetime=r.lifetime)
-                    OR (r.historical AND EXISTS(SELECT 1 FROM room_generations WHERE phase='awaiting'))))
+                    OR (r.historical AND (EXISTS(SELECT 1 FROM room_generations WHERE phase='awaiting') OR EXISTS(SELECT 1 FROM adoption_follows)))))
                 AND NOT EXISTS(SELECT 1 FROM account_lifetimes a WHERE a.incarnation=signed_standing.lifetime AND a.standing_sequence=signed_standing.sequence)")
                 .bind(crate::history::now()-30*86400).execute(&self.pool).await?;
-            sqlx::query("DELETE FROM adoption_lifetimes WHERE NOT EXISTS(SELECT 1 FROM room_generations WHERE phase='awaiting')")
+            sqlx::query("DELETE FROM adoption_lifetimes WHERE NOT EXISTS(SELECT 1 FROM room_generations WHERE phase='awaiting') AND NOT EXISTS(SELECT 1 FROM adoption_follows)")
                 .execute(&self.pool).await?;
             // A verified open can hold an old group beyond the ordinary
             // replay window. Keep only the evidence it may still need.
             sqlx::query("DELETE FROM closed_lifetimes WHERE issued<? AND
                 NOT EXISTS(SELECT 1 FROM group_admissions g WHERE g.lifetime=closed_lifetimes.lifetime)
-                AND (NOT historical OR NOT EXISTS(SELECT 1 FROM room_generations WHERE phase='awaiting'))")
+                AND (NOT historical OR (NOT EXISTS(SELECT 1 FROM room_generations WHERE phase='awaiting') AND NOT EXISTS(SELECT 1 FROM adoption_follows)))")
                 .bind(crate::history::now()-30*86400).execute(&self.pool).await?;
             sqlx::query("DELETE FROM account_places WHERE guest_until<=?")
                 .bind(crate::history::now())
@@ -3523,6 +3523,7 @@ mod tests {
             (54, "8b6aa63b9fd6e409"),
             (55, "0e25590853094138"),
             (56, "36a4745251cf0ff1"),
+            (57, "e16a616e3b7c82b3"),
         ];
         let found = MIGRATOR
             .iter()

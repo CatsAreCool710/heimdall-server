@@ -409,3 +409,115 @@ async fn a_remote_answer_is_single_use_on_the_connection_that_asked() -> anyhow:
     assert_eq!(error(event(&mut link, 1).await), refused);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn adoption_uses_the_followed_home_and_cannot_reassign_a_closed_leaf() -> anyhow::Result<()> {
+    use crate::{AppState, history::now, rooms::binding::resolve_prior};
+    use hermod_proto::binding::{CutoverMember, Pending};
+    // Publish through the home log before serving. The running server
+    // holds an in-memory index of the entries it opened.
+    let (here, there) = (place().await, place().await);
+    let mut host_config = config(ORG, &here.base, &[(NET, &there.base)]);
+    let mut home_config = config(NET, &there.base, &[(ORG, &here.base)]);
+    host_config.federation.limits.new_peer_percent = 100;
+    home_config.federation.limits.new_peer_percent = 100;
+    let db = Db::open_in_memory().await?;
+    let log = KeyLog::open(&db, &Arc::new(home_config.clone())).await?;
+    let room = RoomKey::random();
+    let group = Device::open(None).await?.fresh_group(&room, 1)?;
+    let kim = Phone::new(&db, &log, &group, 2, "kim").await?;
+    drop(log);
+    let net = serve_db(NET, there, home_config, db).await;
+    let org = serve(ORG, here, host_config).await;
+    let state = AppState::open(Arc::new(org.config.clone()), org.db.clone(), false).await?;
+    let home = &net.db;
+    let who = &kim.login.account;
+    let pending = Pending::issue(
+        ORG.into(),
+        NET.into(),
+        who.clone(),
+        room.id(),
+        Id::fresh(),
+        now(),
+    )
+    .unwrap();
+    let binding = kim
+        .slot
+        .proof(&kim.device, ORG, pending.challenge(), &kim.list)?
+        .binding;
+    let q = CutoverMember {
+        room: room.id(),
+        membership: binding.membership,
+        membership_key: binding.membership_key,
+    };
+    org.db.frozen_at_upgrade(&room.id()).await?;
+    org.db.follow_room(&room.id(), NET, now()).await?;
+    home.opened_hub_room(&room.id(), ORG, now()).await?;
+    assert!(Box::pin(resolve_prior(&state, &q, None)).await?.is_none());
+    home.followed_at_upgrade(&room.id(), ORG, who).await?;
+    home.sweep().await?;
+    assert!(home.prior_member(NET, "example.com", &q).await?.is_none());
+    let mut forged = q.clone();
+    forged.membership_key[0] ^= 1;
+    assert!(
+        Box::pin(resolve_prior(&state, &forged, None))
+            .await?
+            .is_none()
+    );
+    assert_eq!(
+        home.prior_member(NET, ORG, &q).await?.unwrap().account,
+        *who
+    );
+    let resolved = Box::pin(resolve_prior(&state, &q, None)).await?;
+    assert_eq!(resolved.as_ref(), Some(who));
+    assert!(org.db.resolved_at_upgrade(&room.id(), ORG, who).await?);
+    let alternate = RoomKey::random().id();
+    assert!(!org.db.resolved_at_upgrade(&alternate, ORG, who).await?);
+    let user = home.find_user("kim").await?.unwrap().id;
+    home.operator_closure(user, &net.config).await?;
+    let id = home.create_user("kim", "test password").await?.id;
+    home.set_identity(id, &kim.device.secret().unwrap().identity_info())
+        .await?;
+    let replacement = home.local_principal(&who.address, NET).await?.unwrap();
+    assert_ne!(replacement.incarnation, who.incarnation);
+    assert!(
+        !org.db
+            .resolved_at_upgrade(&room.id(), ORG, &replacement)
+            .await?
+    );
+    let old = home.prior_member(NET, ORG, &q).await?.unwrap();
+    assert_eq!(&old.account, who);
+    assert!(old.ending.is_some());
+    // Another waiting observer may first learn the account after it
+    // closed. The home signature and a known verification key are
+    // required even with a matching address, identity and credential.
+    let late = Db::open_in_memory().await?;
+    late.frozen_at_upgrade(&room.id()).await?;
+    late.follow_room(&room.id(), NET, now()).await?;
+    let observer = AppState::open(Arc::new(org.config.clone()), late.clone(), false).await?;
+    assert!(!late.bind_prior(&q, &old, None, &[]).await?);
+    let keys = observer
+        .federation
+        .as_ref()
+        .unwrap()
+        .verified_history(NET)
+        .await?;
+    let mut changed = old.clone();
+    changed.account = replacement.clone();
+    assert!(!late.bind_prior(&q, &changed, None, &keys).await?);
+    assert!(late.bind_prior(&q, &old, None, &keys).await?);
+    assert!(late.bind_prior(&q, &old, None, &keys).await?);
+    assert!(late.resolved_at_upgrade(&room.id(), ORG, who).await?);
+    assert!(
+        Box::pin(resolve_prior(&state, &q, Some((&replacement, &kim.list))))
+            .await?
+            .is_none()
+    );
+    home.finish_prior_follow(&room.id(), "example.com").await?;
+    assert!(home.prior_member(NET, ORG, &q).await?.is_some());
+    home.finish_prior_follow(&room.id(), ORG).await?;
+    assert!(home.prior_member(NET, ORG, &q).await?.is_none());
+    home.forget_hub_room(&room.id(), ORG).await?;
+    assert!(home.prior_member(NET, ORG, &q).await?.is_none());
+    Ok(())
+}

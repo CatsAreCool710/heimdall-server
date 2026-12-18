@@ -7,7 +7,7 @@ use hermod_proto::{
     proposed::{Cause, Evidence},
 };
 
-async fn recorded(
+pub(super) async fn recorded(
     conn: &mut SqliteConnection,
     who: &Account,
     host: Option<&str>,

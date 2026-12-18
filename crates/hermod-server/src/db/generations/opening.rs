@@ -138,6 +138,12 @@ async fn only_an_existing_member_open_stops_the_cutover_timer() -> anyhow::Resul
                 frozen_epoch: 7,
             }),
         };
+        let query = hermod_proto::binding::CutoverMember {
+            room: room.clone(),
+            membership: b.membership.clone(),
+            membership_key: b.membership_key,
+        };
+        let session = b.challenge.session;
         let proof = b
             .prove(&device, member.sign(&b.possession()).to_bytes())
             .unwrap();
@@ -174,6 +180,23 @@ async fn only_an_existing_member_open_stops_the_cutover_timer() -> anyhow::Resul
             continue;
         }
         assert_eq!(opened().await?, keep, "{case}");
+        let answer = control(
+            &state,
+            conn,
+            user,
+            Some(session),
+            Request::CutoverMember {
+                member: Box::new(query.clone()),
+            },
+        )
+        .await?;
+        if case == "current after" {
+            assert!(
+                matches!(answer, Some(Event::CutoverAccount{request,account:found}) if request==query.reference() && found==account)
+            );
+        } else {
+            assert!(answer.is_none(), "{case}");
+        }
         rooms_opened.push((room, keep));
     }
     db.retire_unopened(cutover + hermod_proto::wire::ADOPTION_SECONDS)
