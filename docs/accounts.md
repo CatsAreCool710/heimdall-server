@@ -1141,6 +1141,10 @@ replacement checks the same signed Removes against the old tree
 and starts the fresh group with the active key. An upgraded group
 rejects its old key even if another group still uses it.
 
+If the active key changes again while a private restart awaits
+approval, the old review expires. The starter submits a fresh
+group for the Owner to check. The original backed removals stand.
+
 The last group to upgrade or end erases the old signing pair in
 the same transaction. The server logs the final status before
 answering the next proposer lookup or at startup. Public records

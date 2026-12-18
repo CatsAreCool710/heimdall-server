@@ -206,6 +206,9 @@ fn fits(state: &State) -> bool {
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Queue {
     pub status: Option<Proposer>,
+    // A second rotation changes the key for a fresh start without
+    // changing the signer still installed in this group.
+    pub active_generation: u64,
     pub items: Vec<Proposed>,
     pub canceled: Vec<hermod_proto::proposed::Cancellation>,
 }
@@ -234,6 +237,7 @@ pub(super) async fn batch(
     let all = causes(conn, live).await?;
     let mut saved = Queue {
         status: Some(live.status.clone()),
+        active_generation: active.generation,
         items: vec![],
         canceled: prior.canceled,
     };

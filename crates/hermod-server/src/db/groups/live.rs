@@ -216,6 +216,7 @@ impl AppState {
             let state: Signed<State> = serde_json::from_slice(row.try_get("state")?)?;
             prior = serde_json::from_slice(row.try_get("backing")?)?;
             if prior.status.as_ref() == Some(&live.status)
+                && prior.active_generation == active.generation
                 && state.open(&key.key).is_some_and(|s| {
                     s.position == live.at
                         && s.generation == live.key.generation
@@ -227,7 +228,8 @@ impl AppState {
                 return Ok(Some(announcement::event(&mut tx, &live, state).await?));
             }
             // Reuse same-epoch references. Source changes already
-            // advanced the revision, an issuer change alone must too.
+            // advanced the revision. A change of issuer or active
+            // generation must also invalidate any old Owner review.
             if row.try_get::<i64, _>("revision")? == i64::try_from(live.at.revision)? {
                 live.bump(&mut tx).await?;
             }

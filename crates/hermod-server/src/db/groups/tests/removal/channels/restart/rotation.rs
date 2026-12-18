@@ -155,6 +155,76 @@ async fn the_last_old_group_releases_the_key_even_after_two_rotations_and_a_cras
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn another_rotation_during_owner_review_keeps_the_remove_and_replaces_the_review()
+-> anyhow::Result<()> {
+    let s = channel_room("bo", true, true).await?;
+    let server = &s.server;
+    let middle = rotate(&s).await?;
+    let mut phone = replace(server, &s.kim, &s.at.group).await?;
+    let one = prepare(&s, &mut phone).await?;
+    assert!(matches!(
+        one.send(server, phone.user).await?,
+        Some(Event::WaitingForOwner { .. })
+    ));
+    assert_eq!(reviews(&server.db).await?, 1);
+    let keys = crate::federation::keys::published(&server.db, crate::history::now()).await?;
+    let before = phone.state(server).await?.open(&keys[0].key).unwrap();
+    assert!(
+        server
+            .db
+            .request_proposer_rotation(middle.generation, false)
+            .await?
+    );
+    let active = server.key_log.current_proposer().await?;
+    assert_eq!(active.generation, middle.generation + 1);
+    // The previous Owner request must already be unusable before
+    // the first device asks for an updated removal announcement.
+    let stale = Request::RestartReview {
+        position: one.state.position.clone(),
+    };
+    assert!(
+        server
+            .restart_state(phone.user, &phone.session, &stale)
+            .await?
+            .is_none()
+    );
+    let after = phone.state(server).await?.open(&keys[0].key).unwrap();
+    assert_eq!(before.proposals, after.proposals);
+    assert!(after.position.revision > before.position.revision);
+    assert_eq!(reviews(&server.db).await?, 0);
+    assert!(
+        server
+            .restart_state(
+                phone.user,
+                &phone.session,
+                &Request::RestartReview {
+                    position: one.state.position.clone()
+                }
+            )
+            .await?
+            .is_none()
+    );
+    let replacement = prepare(&s, &mut phone).await?;
+    assert_ne!(one.signed.digest(), replacement.signed.digest());
+    assert!(matches!(
+        replacement.send(server, phone.user).await?,
+        Some(Event::WaitingForOwner { .. })
+    ));
+    replacement.approve(server, &s.staff, &phone).await?;
+    assert!(
+        matches!(replacement.send(server,phone.user).await?,Some(Event::Status{status}) if status.outcome == Outcome::Accepted)
+    );
+    let live = live::Live::load(
+        &mut *server.db.pool.acquire().await?,
+        &replacement.room.id(),
+    )
+    .await?
+    .unwrap();
+    assert_eq!(live.key, active);
+    Ok(())
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Timing {
     Unchanged,

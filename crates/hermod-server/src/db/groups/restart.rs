@@ -105,8 +105,9 @@ impl View {
     ) -> anyhow::Result<Option<Self>> {
         let room = &live.at.group.room;
         let Some(row) = sqlx::query(
-            "SELECT b.state,b.backing,p.snapshot,p.sealed_info FROM public_heads p
-            JOIN group_batches b USING(room) WHERE p.room=? AND b.revision=?",
+            "SELECT b.state,b.backing,p.snapshot,p.sealed_info,g.generation AS active_generation
+            FROM public_heads p JOIN group_batches b USING(room)
+            JOIN proposer_generations g ON g.active=1 WHERE p.room=? AND b.revision=?",
         )
         .bind(room)
         .bind(i64::try_from(live.at.revision)?)
@@ -124,6 +125,8 @@ impl View {
             || !selection.held
             || !selection.matches_roster(&live.places)
             || queue.status.as_ref() != Some(&live.status)
+            || i64::try_from(queue.active_generation)?
+                != row.try_get::<i64, _>("active_generation")?
             || queue.items.len() != live.places.len()
             || !selection
                 .excluded()
