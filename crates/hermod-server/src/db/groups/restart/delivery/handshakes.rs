@@ -139,6 +139,12 @@ pub(in crate::db::groups::restart) async fn read(
     let Some((_, snapshot)) = access.retained(conn).await? else {
         return Ok(None);
     };
+    if q.grant.is_some() {
+        let Some(data) = successor(conn, &access, &who, &q).await? else {
+            return Ok(None);
+        };
+        return part(request, binding, time, &data, q.index, signer);
+    }
     let Some(row)=sqlx::query("SELECT h.sealed,h.accepted,h.epoch,h.last_epoch FROM retired_handshakes h
         JOIN retired_readers r USING(room,snapshot)
         WHERE h.room=? AND h.snapshot=? AND h.previous=? AND r.fingerprint=? AND r.admitted<h.epoch")
@@ -156,6 +162,20 @@ pub(in crate::db::groups::restart) async fn read(
     {
         return Ok(None);
     }
+    part(request, binding, time, data, q.index, signer)
+}
+
+fn part(
+    request: &Signed<Lookup>,
+    binding: &hermod_proto::binding::Binding,
+    time: i64,
+    data: &[u8],
+    index: u8,
+    signer: &SigningKey,
+) -> anyhow::Result<Option<Event>> {
+    if usize::from(index) * hermod_proto::TREE_PART >= data.len() {
+        return Ok(None);
+    }
     let ciphertext = hermod_mls::handshake::deliver(request, binding, time, data)?;
     let delivery = Signed::sign(&Delivery::new(request, &ciphertext), signer)
         .context("invalid handshake delivery")?;
@@ -163,4 +183,75 @@ pub(in crate::db::groups::restart) async fn read(
         delivery,
         ciphertext,
     }))
+}
+
+/// Reuse live handshake rows. Only the holder of this exact room
+/// grant may request a part on the predecessor binding. The private
+/// joining export and all application bytes stay out of the reply.
+async fn successor(
+    conn: &mut SqliteConnection,
+    access: &Access,
+    who: &Device,
+    q: &Lookup,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    let cursor = q.grant.context("missing grant cursor")?;
+    if cursor.after >= access.live.at.epoch || !access.authority.private {
+        return Ok(None);
+    }
+    let Some(row) = sqlx::query(
+        "SELECT request,grant_record FROM restart_requests
+        WHERE room=? AND recipient=? AND expires>? AND grant_record IS NOT NULL",
+    )
+    .bind(access.room())
+    .bind(serde_json::to_vec(who)?)
+    .bind(now())
+    .fetch_optional(&mut *conn)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let request: Signed<RestartKeyRequest> = serde_json::from_slice(row.try_get("request")?)?;
+    let grant: Signed<RestartKeyGrant> = serde_json::from_slice(row.try_get("grant_record")?)?;
+    let Some(recipient) = access.request(&request, who) else {
+        return Ok(None);
+    };
+    if grant.digest() != cursor.grant
+        || recipient.purpose != Purpose::Room
+        || !access
+            .current_grant(conn, &request, &recipient, &grant)
+            .await?
+    {
+        return Ok(None);
+    }
+    let next = cursor.after + 1;
+    let Some(row) = sqlx::query(
+        "SELECT change,evidence FROM group_replay WHERE room=? AND epoch=? AND accepted>?",
+    )
+    .bind(access.room())
+    .bind(i64::try_from(next)?)
+    .bind(crate::db::groups::replay::cutoff(now()))
+    .fetch_optional(conn)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let record: crate::db::groups::replay::Saved =
+        serde_json::from_slice(row.try_get("evidence")?)?;
+    let item = Handshake {
+        head: record.head,
+        evidence: record.evidence,
+        commit: row.try_get("change")?,
+        sealed_join: record
+            .sealed_join
+            .as_deref()
+            .map(|s| hermod_proto::from_b64(s).context("invalid sealed join"))
+            .transpose()?,
+    };
+    let Some(h) = item.check(&q.channel, &access.live.at.group, q.previous) else {
+        return Ok(None);
+    };
+    if h.epoch != next || h.attempt != record.commit.attempt {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::to_vec(&item)?))
 }

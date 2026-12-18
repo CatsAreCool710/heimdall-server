@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Verify the granting device's exact signed head on private restart delivery and each encrypted replay request.
+
 - Require a verified account place or ownership to start encryption. Visitors to public channels still self-join once the group exists.
 
 - Return the exact result of a concurrent group start to the device that needs to discard its tentative group and join the accepted one.

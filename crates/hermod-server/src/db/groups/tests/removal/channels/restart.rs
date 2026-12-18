@@ -905,6 +905,16 @@ async fn owner_returns_two_starters_compete_and_the_receipt_survives_an_interrup
 #[tokio::test(flavor = "multi_thread")]
 async fn a_returning_owner_reviews_the_old_group_before_obtaining_the_new_room()
 -> anyhow::Result<()> {
+    Box::pin(deliver_restart(false)).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_responder_can_finish_a_private_restart_with_the_starter_offline()
+-> anyhow::Result<()> {
+    Box::pin(deliver_restart(true)).await
+}
+
+async fn deliver_restart(later: bool) -> anyhow::Result<()> {
     use hermod_e2ee::{
         admission::{Gate, Review as AdmissionReview},
         grant::{Checkpoint, Transition},
@@ -1138,21 +1148,24 @@ async fn a_returning_owner_reviews_the_old_group_before_obtaining_the_new_room()
             sealed.push(read(server, &owner, &manifest).await?);
         }
     }
+    use hermod_e2ee::grant::Responder;
+    let evidence_signer =
+        Responder::listed(&answer.grant_locator().unwrap(), &starter_list).unwrap();
     let opened = owner.device.open_restart_evidence(
         &checkpoint,
         &right,
         &request,
-        draft.draft.actor(),
+        &evidence_signer,
         &answer,
         sealed.iter().map(Vec::as_slice),
     )?;
     let frozen = Frozen {
         anchor: &prior,
         origin: &origin,
-        signed: &opened.state,
-        tree: &opened.tree,
-        sealed_info: &opened.info,
-        pages: &opened.pages,
+        signed: &opened.proof.state,
+        tree: &opened.proof.tree,
+        sealed_info: &opened.proof.info,
+        pages: &opened.proof.pages,
     };
     let checked = Recovery {
         old_room: &s.room,
@@ -1208,17 +1221,125 @@ async fn a_returning_owner_reviews_the_old_group_before_obtaining_the_new_room()
     assert!(
         matches!(db.owner_submit(member.user,&draft.session,&change).await?,Some(Event::Received{request:d}) if d==room_grant.digest())
     );
+    let (expected_grant, delivery_head, senders) = if later {
+        // Another verified device of Bo joins before the reply is
+        // delivered. The original grant is now stale. The starter
+        // makes no more requests and does not sign its replacement.
+        let mut responder = another_phone(db, &member, &status.current.group).await?;
+        let (joined, position) = owners::join(server, &draft.room, &mut responder, &s.key).await?;
+        assert_eq!(position.epoch, 2);
+        assert!(
+            matches!(server.restart_state(owner.user,&owner.session,&key).await?,
+            Some(Event::Received{request}) if request==next.digest())
+        );
+        let poll = Request::NextRestartKey {
+            position: position.clone(),
+            after: None,
+        };
+        assert!(
+            matches!(server.restart_state(responder.user,&responder.session,&poll).await?,
+            Some(Event::RestartKeyRequested{request,..}) if request==next)
+        );
+        let after = joined.head().open(&joined.actor().device_key).unwrap();
+        let current = Base {
+            at: &position,
+            channel: &s.channel,
+            installed: Some(&s.key),
+            occupied: &[draft.draft.actor().clone(), joined.actor().clone()],
+            previous: Some((joined.head(), &after)),
+        };
+        let lists = db.device_list(responder.user).await?.unwrap();
+        let state = responder.state(server).await?;
+        responder
+            .device
+            .synchronize(&current, &origin, &state, |_, _| false)?;
+        assert_eq!(
+            responder
+                .device
+                .review(&current, true, |_| AdmissionReview::Authorized(&lists))?,
+            Gate::Released
+        );
+        let replacement = responder.device.grant_restart_key(
+            &transition,
+            &current,
+            &draft.room,
+            &next,
+            &who,
+            &right,
+        )?;
+        let update = responder
+            .device
+            .authorize_change(
+                &responder.proof,
+                current.attempt(Operation::Control),
+                serde_json::to_vec(&Change::Grant {
+                    grant: replacement.clone(),
+                })?,
+            )
+            .unwrap();
+        assert!(
+            matches!(db.owner_submit(responder.user,&responder.session,&update).await?,
+            Some(Event::Received{request}) if request==replacement.digest())
+        );
+        (replacement, joined.head().digest(), lists)
+    } else {
+        (room_grant, headers.head.digest(), starter_list)
+    };
     let Some(Event::RestartKeyGranted { grant: received }) = server
         .restart_state(owner.user, &owner.session, &key)
         .await?
     else {
         panic!("missing room grant")
     };
-    assert_eq!(received, room_grant);
+    assert_eq!(received, expected_grant);
+    let by = received.grant_locator().unwrap();
+    let sender = Responder::listed(&by, &senders).unwrap();
+    let mut isolated = owner
+        .device
+        .open_restart_key(&trusted, &right, &next, &sender, &received)?
+        .from_inspection(&trusted, &opened)?;
+    assert_eq!(isolated.complete(), !later);
+    let mut read_page = None;
+    while !isolated.complete() {
+        let pending = isolated.request(&owner.device, owner.session.binding())?;
+        let ask = pending.request();
+        assert!(
+            server
+                .restart_state(s.kim.user, &s.kim.session, &ask)
+                .await?
+                .is_none()
+        );
+        let part = server
+            .restart_state(owner.user, &owner.session, &ask)
+            .await?
+            .context("missing new handshake")?;
+        isolated = isolated.receive(
+            &owner.device,
+            owner.session.binding(),
+            &keys,
+            pending,
+            &part,
+            |_, side, note| {
+                if side.actor != by {
+                    return false;
+                }
+                let Some(data) = note else { return false };
+                let Ok(n) = serde_json::from_slice::<hermod_proto::JoinNote>(data) else {
+                    return false;
+                };
+                n.accept
+                    .is_some_and(|a| a.holds(&s.room.id(), &by.account.identity))
+                    && n.ticket
+                        .is_some_and(|t| t.holds(&s.room.id(), &s.kim.secret.identity_key()))
+            },
+        )?;
+        read_page = Some(ask);
+    }
+    assert!(isolated.complete());
     assert_eq!(
-        owner
-            .device
-            .open_restart_key(&trusted, &right, &next, draft.draft.actor(), &received)?,
+        isolated.accept(&owner.device, &trusted, &right, delivery_head, |_| Some(
+            senders.clone()
+        ))?,
         draft.room
     );
     assert!(!owner.device.is_ready(&draft.room.id()));
@@ -1228,6 +1349,14 @@ async fn a_returning_owner_reviews_the_old_group_before_obtaining_the_new_room()
         .execute(&db.pool)
         .await?;
     db.retire_unopened(time).await?;
+    if let Some(query) = read_page {
+        assert!(
+            server
+                .restart_state(owner.user, &owner.session, &query)
+                .await?
+                .is_none()
+        );
+    }
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM restart_headers")
             .fetch_one(&db.pool)

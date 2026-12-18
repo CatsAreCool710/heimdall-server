@@ -341,6 +341,13 @@ with:
 
 ## Starting a channel together
 
+If the member who restarted a private channel goes offline, a
+verified device in the new group can answer. A returning device
+checks both replies and the intervening changes before it can
+join. A membership change during delivery can invalidate an
+answer. Missing or expired evidence keeps the channel paused.
+The server cannot replace a missing member's verification.
+
 An Owner or an existing member with a verified place starts the group.
 A visitor to a public channel waits for that step and then self-joins.
 This gives members a signed admission to check before any handover.

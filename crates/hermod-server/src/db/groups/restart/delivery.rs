@@ -145,6 +145,15 @@ impl Access {
         &self.accepted.group.room
     }
 
+    async fn listed(conn: &mut SqliteConnection, who: &Device) -> anyhow::Result<bool> {
+        let Some(list) = lists::for_account(conn, &who.account).await? else {
+            return Ok(false);
+        };
+        Ok(list
+            .open(&who.account.identity)
+            .is_some_and(|l| l.address == who.account.address && l.has(&who.id, &who.key)))
+    }
+
     /// The signed proof describes a place at the frozen authority, while
     /// permission to deliver always depends on current access as well.
     async fn recipient(
@@ -160,13 +169,7 @@ impl Access {
         else {
             return Ok(None);
         };
-        let Some(list) = lists::for_account(conn, &who.account).await? else {
-            return Ok(None);
-        };
-        if !list
-            .open(&who.account.identity)
-            .is_some_and(|l| l.address == who.account.address && l.has(&who.id, &who.key))
-        {
+        if !Self::listed(conn, who).await? {
             return Ok(None);
         }
         // Joining again after this start does not grant review access to
@@ -280,6 +283,7 @@ impl Access {
         };
         if self.live.held(conn).await?
             || !self.authority.private
+            || !Self::listed(conn, &device(session)?).await?
             || !activate::entitled(conn, &self.live, &device(session)?).await?
         {
             return Ok(None);
@@ -298,6 +302,30 @@ impl Access {
             self.receipt,
             now(),
         )
+    }
+
+    // The device signature names an exact head. A stale grant cannot
+    // authorize any page, even for a sender still present in the tree.
+    async fn current_grant(
+        &self,
+        conn: &mut SqliteConnection,
+        request: &Signed<RestartKeyRequest>,
+        recipient: &RestartKeyRequest,
+        grant: &Signed<RestartKeyGrant>,
+    ) -> anyhow::Result<bool> {
+        let Some(sender) = grant.grant_locator() else {
+            return Ok(false);
+        };
+        if !self.live.places.contains(&sender)
+            || !Self::listed(conn, &Device::from(&sender)).await?
+            || grant
+                .grant(&sender, request, recipient, now())
+                .is_none_or(|g| g.head != self.live.signed.digest())
+            || self.live.held(conn).await?
+        {
+            return Ok(false);
+        }
+        activate::entitled(conn, &self.live, &Device::from(&sender)).await
     }
 
     async fn issue(
@@ -331,13 +359,7 @@ impl Access {
                 if self.live.held(conn).await? {
                     return Ok(None);
                 }
-                if let Some(by) = self
-                    .live
-                    .places
-                    .iter()
-                    .find(|p| grant.grant(p, r, &req, now()).is_some())
-                    && activate::entitled(conn, &self.live, &Device::from(by)).await?
-                {
+                if self.current_grant(conn, r, &req, &grant).await? {
                     return Ok(Some(Event::RestartKeyGranted { grant }));
                 }
             } else {
@@ -519,7 +541,7 @@ pub(super) async fn answer(
         return Ok(None);
     };
     if let Request::NextRestartKey { position, after } = ask {
-        if *position != access.live.at {
+        if *position != access.live.at || access.retained(conn).await?.is_none() {
             return Ok(None);
         }
         return access.next(conn, session, signer, *after).await;
@@ -563,7 +585,9 @@ pub(super) async fn answer(
             )
         }
         Request::Fetch { manifest, index } => access.part(conn, manifest, *index).await,
-        Request::RestartKey { request } => access.issue(conn, &who, request).await,
+        Request::RestartKey { request } if access.retained(conn).await?.is_some() => {
+            access.issue(conn, &who, request).await
+        }
         _ => Ok(None),
     }
 }
@@ -578,7 +602,10 @@ pub(in crate::db) async fn grant(
     let Some(access) = Access::load(conn, session, room).await? else {
         return Ok(None);
     };
-    if attempt.operation != Operation::Control || !access.live.at.matches(attempt) {
+    if attempt.operation != Operation::Control
+        || !access.live.at.matches(attempt)
+        || access.retained(conn).await?.is_none()
+    {
         return Ok(None);
     }
     let Some(by) = access.responder(conn, session).await? else {
@@ -594,7 +621,9 @@ pub(in crate::db) async fn grant(
     let Some(r) = access.request(&request, &who) else {
         return Ok(None);
     };
-    if grant.grant(by, &request, &r, now()).is_none()
+    if grant
+        .grant(by, &request, &r, now())
+        .is_none_or(|g| g.head != access.live.signed.digest())
         || access.recipient(conn, &who).await?.is_none()
     {
         return Ok(None);
