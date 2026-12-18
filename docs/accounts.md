@@ -1227,6 +1227,18 @@ retired room also needs the matching restart receipt and unexpired
 replay evidence. Only after verifying the change can the device
 use the successor’s roster to check a fresh restart.
 
+Closure and withdrawal compete for the same write. Withdrawal
+first ends the grant. A withdrawal that arrives after execution
+cannot undo the succession. A replacement offer has no effect
+until accepted. Check that the candidate's non-guest place still
+matches the signed transfer and began no later than the offer.
+Leaving and returning requires a new designation.
+
+The host's signed disposition settles only which private grant
+was active. A returning device must still check both signatures,
+membership, account standing and the signed channel history. It
+keeps the old pin on a conflicting receipt or missing evidence.
+
 An eligible device returning to the old room can find the signed
 outcome using the original channel creation and group. The server
 checks its current device list and continuing place. It refuses the

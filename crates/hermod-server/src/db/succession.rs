@@ -230,7 +230,7 @@ pub(super) async fn continuation(
     ceiling: u64,
 ) -> anyhow::Result<Option<hermod_proto::control::succession::replay::Continuation>> {
     use hermod_proto::control::{
-        succession::replay::{Continuation, Executed, Link, Review},
+        succession::replay::{Continuation, Evidence, Executed, Grant, Link, Review},
         transfer::ContinueRoster,
     };
     let Ok(index) = i64::try_from(ask.pin.index) else {
@@ -282,6 +282,7 @@ pub(super) async fn continuation(
         return Ok(None);
     }
     let mut executed = Vec::new();
+    let mut checked = Vec::new();
     let records=sqlx::query("SELECT revision,signer,proof FROM conditional_roles WHERE channel=? AND continued_at=? ORDER BY revision LIMIT ?")
         .bind(row.try_get::<i64,_>("channel")?).bind(revision)
         .bind(i64::try_from(hermod_proto::moderation::MAX_ROSTERS+1)?).fetch_all(&mut *conn).await?;
@@ -312,7 +313,8 @@ pub(super) async fn continuation(
         let Some(digest) = place.invitation(&ask.channel, &candidate)? else {
             return Ok(None);
         };
-        if !joint.matches(&consent, &assignment, &accepted, &candidate, digest)
+        if step.suspension.is_some()
+            || !joint.matches(&consent, &assignment, &accepted, &candidate, digest)
             || order.authority.revision != u64::try_from(r.try_get::<i64, _>("revision")?)?
         {
             return Ok(None);
@@ -348,6 +350,17 @@ pub(super) async fn continuation(
             } else {
                 None
             };
+        // The private closure transaction checked continuous eligibility
+        // against the exact offer. Project no private fields into the reply.
+        checked.push(Evidence {
+            channel: ask.channel.clone(),
+            owner: assignment.owner,
+            member: candidate,
+            since: offered.revision,
+            place: digest,
+            standing: previous.as_ref().map(Signed::digest),
+            grant: Grant::Accepted(consent.digest()),
+        });
         executed.push(Executed {
             continued,
             joint,
@@ -373,8 +386,14 @@ pub(super) async fn continuation(
     };
     // The grant and place captured in the serialized closure transaction
     // were independently rechecked above. Limit replay to this exact link.
+    let mut checked = checked.into_iter();
     if page
-        .verify(&review, |c| c.decision.authority.revision < revision as u64)
+        .verify(&review, |c| {
+            if c.decision.authority.revision >= revision as u64 {
+                return None;
+            }
+            checked.next()
+        })
         .is_none()
     {
         return Ok(None);
@@ -858,7 +877,7 @@ pub(super) async fn designation(
         offer: serde_json::from_slice(row.try_get("grant_record")?)?,
         reply: serde_json::from_slice(row.try_get("acceptance")?)?,
     };
-    let (candidate, _, _) = nominee(&grant, owner)?;
+    let (candidate, offered, _) = nominee(&grant, owner)?;
     ensure!(
         grant.offer.digest().0 == row.try_get::<&[u8], _>("offer")?
             && candidate.incarnation.0 == row.try_get::<&[u8], _>("candidate")?
@@ -869,5 +888,11 @@ pub(super) async fn designation(
         UNVERIFIED
     );
     let place = places::succession(conn, id, &candidate).await?;
+    if head.private {
+        let since:i64=sqlx::query_scalar("SELECT revision FROM account_places WHERE channel=? AND address=? AND lifetime=? AND identity=?")
+            .bind(id).bind(&candidate.address).bind(candidate.incarnation.0.as_slice())
+            .bind(candidate.identity.as_slice()).fetch_one(&mut *conn).await?;
+        ensure!(u64::try_from(since)? <= offered.revision, UNVERIFIED);
+    }
     Ok((Some(grant), Some(place)))
 }

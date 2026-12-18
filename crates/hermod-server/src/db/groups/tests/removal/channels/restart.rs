@@ -1,6 +1,29 @@
 use super::*;
 mod rotation;
 
+use hermod_proto::control::succession::replay::{Evidence as SavedPlace, Grant};
+
+// Pin the signed admission before closure independently of every reply.
+async fn saved_place(s: &Started, candidate: &Member) -> anyhow::Result<SavedPlace> {
+    let mut conn = s.server.db.pool.acquire().await?;
+    let member = candidate.session.binding().challenge.account.clone();
+    let (id,since):(i64,i64) = sqlx::query_as("SELECT p.channel,p.revision FROM account_places p JOIN channels c ON c.id=p.channel WHERE c.room_id=? AND p.address=?")
+        .bind(s.room.id()).bind(&member.address).fetch_one(&mut *conn).await?;
+    let place = crate::db::places::succession(&mut conn, id, &member)
+        .await?
+        .invitation(&s.channel, &member)?
+        .unwrap();
+    Ok(SavedPlace {
+        channel: s.channel.clone(),
+        owner: s.kim.session.binding().challenge.account.clone(),
+        member,
+        place,
+        since: since.try_into()?,
+        standing: None,
+        grant: Grant::Unobserved,
+    })
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_successor_links_a_new_identity_before_continuing_the_roster() -> anyhow::Result<()> {
     let s = channel_room("bo", true, true).await?;
@@ -21,6 +44,7 @@ async fn a_successor_links_a_new_identity_before_continuing_the_roster() -> anyh
     )
     .await?;
     let mut member = invite(&s, true).await?;
+    let saved = saved_place(&s, &member).await?;
     let phone = replace(server, &s.kim, &s.at.group).await?;
     let one = prepare(&s, &mut member).await?;
     assert!(matches!(
@@ -61,8 +85,8 @@ async fn a_successor_links_a_new_identity_before_continuing_the_roster() -> anyh
     };
     let keys = crate::federation::keys::published(db, crate::history::now()).await?;
     let verified = pending
-        .verify(&ana.device, binding, &response, &keys, |c| {
-            c.transfer.to == member.session.binding().challenge.account
+        .verify(&ana.device, binding, &response, &keys, |_| {
+            Some(saved.clone())
         })
         .unwrap();
     assert_eq!(verified, current);
@@ -89,6 +113,7 @@ async fn offline_member_pinned_before_the_succession() -> anyhow::Result<()> {
     )
     .await?;
     let mut member = invite(&s, true).await?;
+    let saved = saved_place(&s, &member).await?;
     let phone = replace(server, &s.kim, &s.at.group).await?;
     let last = db.device_list(phone.user).await?.unwrap();
     let one = prepare(&s, &mut member).await?;
@@ -178,7 +203,9 @@ async fn offline_member_pinned_before_the_succession() -> anyhow::Result<()> {
     let retry = recover(Some(receipt.digest()))?;
     assert!(
         retry
-            .verify(&ana.device, binding, &answer, &keys, |_| true)
+            .verify(&ana.device, binding, &answer, &keys, |_| Some(
+                saved.clone()
+            ))
             .is_none()
     );
     let revoked = recover(Some(receipt.digest()))?;
@@ -188,13 +215,15 @@ async fn offline_member_pinned_before_the_succession() -> anyhow::Result<()> {
         .unwrap();
     assert!(
         revoked
-            .verify(&ana.device, binding, &other, &keys, |_| false)
+            .verify(&ana.device, binding, &other, &keys, |_| Some(SavedPlace {
+                grant: Grant::Ended,
+                ..saved.clone()
+            }))
             .is_none()
     );
     let chain = pending
-        .verify(&ana.device, binding, &answer, &keys, |claim| {
-            claim.transfer.to == member.session.binding().challenge.account
-                && claim.closure.account == s.kim.session.binding().challenge.account
+        .verify(&ana.device, binding, &answer, &keys, |_| {
+            Some(saved.clone())
         })
         .expect("verified succession");
     let pin = chain.admins(None).unwrap().pin;

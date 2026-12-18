@@ -12,6 +12,7 @@ use hermod_mls::coverage::{Frozen, Review as Coverage};
 use hermod_proto::{
     JoinTicket, ServerMessage, TicketTerms,
     binding::{Admission, Pending, Session},
+    control::succession::replay::{Evidence as SavedPlace, Grant},
     moderation::{Admin, ChannelState, Level, NextRoster, Policy},
     objects::Manifest,
     proposed::Evidence,
@@ -277,7 +278,7 @@ async fn succeed(
     room: &RoomKey,
     group: &Group,
     ana: &mut Phone,
-) -> anyhow::Result<(Phone, ChannelState)> {
+) -> anyhow::Result<(Phone, ChannelState, SavedPlace)> {
     use hermod_proto::{
         control::{
             Change, OwnerChange, Reply, rules_hash,
@@ -308,6 +309,16 @@ async fn succeed(
         incoming.sign_join_accept(&room.id(), &candidate.address, &ticket, 0, false, clock());
     db.join_with_ticket(&room.id(), local, &acceptance, &signed, None, false)
         .await?;
+    let Some(Basis::Invitation { proof }) = Basis::invitation(
+        &room.id(),
+        candidate,
+        &ana.login.account.identity,
+        &signed,
+        &acceptance,
+    ) else {
+        panic!("invalid admission")
+    };
+    let mut admission = None;
     let mut offered = None;
     Box::pin(ownership(
         state,
@@ -317,6 +328,16 @@ async fn succeed(
         Some(&candidate.address),
         None,
         |v| {
+            assert_eq!(v.place, Some(proof));
+            admission = Some(SavedPlace {
+                channel: v.head.channel.clone(),
+                owner: ana.login.account.clone(),
+                member: candidate.clone(),
+                place: proof,
+                since: v.head.revision,
+                standing: None,
+                grant: Grant::Unobserved,
+            });
             let offer = issuer
                 .sign_conditional_change(
                     &OwnerChange {
@@ -342,6 +363,7 @@ async fn succeed(
     .await?;
     let offer = offered.unwrap();
     Box::pin(ownership(state, room, &bo, local, None, Some(offer), |v| {
+        assert_eq!(v.place, Some(proof));
         incoming
             .sign_conditional_change(
                 &OwnerChange {
@@ -393,7 +415,7 @@ async fn succeed(
     }))
     .await?;
     let current = db.channel_by_room(&room.id()).await?.unwrap().1.unwrap();
-    Ok((bo, current))
+    Ok((bo, current, admission.unwrap()))
 }
 
 async fn restart(
@@ -606,13 +628,14 @@ async fn offline(succession: bool) -> anyhow::Result<()> {
         .await?;
     let saved = staff.admins(None).unwrap().pin;
     let bo;
-    let (owner, staff) = if succession {
-        let (successor, continued) = Box::pin(succeed(&state, &room, &group, &mut ana)).await?;
+    let (owner, staff, prior_place) = if succession {
+        let (successor, continued, admitted) =
+            Box::pin(succeed(&state, &room, &group, &mut ana)).await?;
         bo = successor;
-        (&bo, continued)
+        (&bo, continued, Some(admitted))
     } else {
         replace(&state, &group, &mut ana).await?;
-        (&ana, staff)
+        (&ana, staff, None)
     };
     let anchor = Box::pin(restart(
         &state,
@@ -676,7 +699,29 @@ async fn offline(succession: bool) -> anyhow::Result<()> {
         panic!("missing remote receipt")
     };
     assert_eq!(receipt, anchor.receipt);
-    let pin = if succession {
+    let pin = if let Some(known) = prior_place {
+        let conflicting = kim.device.request_succession(
+            &binding,
+            accepted.channel.clone(),
+            group.clone(),
+            saved.clone(),
+            Some(receipt.digest()),
+        )?;
+        let before = exchange_home(&app, &kim, &mut rx, session, conflicting.request()).await?;
+        assert!(matches!(before, Event::Succession { .. }));
+        let mut conflict_checked = false;
+        assert!(
+            conflicting
+                .verify(&kim.device, &binding, &before, &keys, |_| {
+                    conflict_checked = true;
+                    Some(SavedPlace {
+                        grant: Grant::Ended,
+                        ..known.clone()
+                    })
+                })
+                .is_none()
+        );
+        assert!(conflict_checked);
         let pending = kim.device.request_succession(
             &binding,
             accepted.channel.clone(),
@@ -687,9 +732,8 @@ async fn offline(succession: bool) -> anyhow::Result<()> {
         let answer = exchange_home(&app, &kim, &mut rx, session, pending.request()).await?;
         assert!(matches!(answer, Event::Succession { .. }));
         let recovered = pending
-            .verify(&kim.device, &binding, &answer, &keys, |claim| {
-                claim.closure.account == ana.login.account
-                    && claim.transfer.to == owner.login.account
+            .verify(&kim.device, &binding, &answer, &keys, |_| {
+                Some(known.clone())
             })
             .expect("signed continuation after succession");
         assert_eq!(recovered, staff);

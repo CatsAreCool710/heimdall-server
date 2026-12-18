@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Check a private successor's continuing place at closure and the actual accepted grant on replay. Keep the outcome of a competing withdrawal across restart.
+
 - Preserve both account signatures when a successor links a replacement identity on the first roster. Check an earlier designation against the signed continuation of the same term.
 
 - Verify both signatures on private succession and seal each executed roster link for a continuing device. Keep designation and invitation records out of restart replies.

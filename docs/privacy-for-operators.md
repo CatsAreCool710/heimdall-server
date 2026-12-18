@@ -83,6 +83,10 @@ intends, not as a guarantee.
   the sealed link also carries the signed replacement and retirement
   records. The host keeps the reference to the historical signing key
   with that continuation until the channel ends.
+  Other private grant changes stay with the parties. A returning
+  member may have no record of a cancellation. If the former
+  nominee signs a continuation, a dishonest host could conceal
+  that cancellation. A known conflict stops verification.
 - **History handed to someone who joins**: when a device joins a
   conversation, it sends a key it made for the purpose, and the server
   asks one member's device to hand it the keys of the history the

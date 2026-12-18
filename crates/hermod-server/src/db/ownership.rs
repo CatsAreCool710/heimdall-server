@@ -1106,8 +1106,10 @@ pub(super) mod tests {
     }
     impl Pair {
         async fn setup() -> anyhow::Result<Self> {
+            Self::in_db(Db::open_in_memory().await?).await
+        }
+        async fn in_db(db: Db) -> anyhow::Result<Self> {
             let id = room().to_owned();
-            let db = Db::open_in_memory().await?;
             let (kim, owner, account) = local(&db, "Kim").await?;
             let (sam, incoming, candidate) = local(&db, "Sam").await?;
             let roster = NextRoster::first(&id).roster(vec![admin(&account)]);
@@ -2420,6 +2422,87 @@ pub(super) mod tests {
                     0
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn withdrawal_and_closure_choose_one_outcome_even_after_reopening() -> anyhow::Result<()>
+    {
+        async fn withdraw(
+            db: &Db,
+            actor: &Account,
+            action: &Action,
+            revision: u64,
+        ) -> anyhow::Result<bool> {
+            let mut tx = db.begin_write().await?;
+            let accepted = apply(&mut tx, room(), HOST, actor, action, revision).await?;
+            if accepted {
+                tx.commit().await?;
+            }
+            Ok(accepted)
+        }
+        for order in 0..3 {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("control.db");
+            let pair = Pair::in_db(Db::open(&path).await?).await?;
+            let (offer, _) = pair.designate().await?;
+            let revision = pair.live().await?.head.revision;
+            let action = Action::Owner {
+                request: pair
+                    .sign(
+                        Change::SuccessorReply {
+                            offer,
+                            answer: Reply::Withdraw,
+                        },
+                        false,
+                    )
+                    .await?,
+            };
+            let db = &pair.db;
+            let cfg = config();
+            let cancel = withdraw(db, &pair.candidate, &action, revision);
+            let close = Box::pin(db.operator_closure(pair.kim, &cfg));
+            let won = match order {
+                0 => {
+                    assert!(cancel.await?);
+                    close.await?;
+                    true
+                }
+                1 => {
+                    close.await?;
+                    assert!(!cancel.await?);
+                    false
+                }
+                _ => {
+                    let (withdrew, ()) = tokio::try_join!(cancel, close)?;
+                    withdrew
+                }
+            };
+            let before = db.channel_by_room(room()).await?.and_then(|(_, s)| s);
+            assert_eq!(before.is_none(), won);
+            if let Some(state) = &before {
+                assert_eq!(
+                    state.admins(None).unwrap().roster.admins,
+                    [admin(&pair.candidate)]
+                );
+            }
+            db.close().await;
+            let reopened = Db::open(&path).await?;
+            reopened.reconcile_authority(HOST).await?;
+            assert!(!withdraw(&reopened, &pair.candidate, &action, revision).await?);
+            assert!(reopened.operator_closure(pair.kim, &cfg).await.is_err());
+            assert_eq!(
+                reopened.channel_by_room(room()).await?.and_then(|(_, s)| s),
+                before
+            );
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM conditional_roles")
+                    .fetch_one(&reopened.pool)
+                    .await?,
+                i64::from(!won)
+            );
+            reopened.close().await;
         }
         Ok(())
     }
