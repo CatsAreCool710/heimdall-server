@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Wait for database shutdown when a federation command finishes, including a refused command. Give the command tests a deadline.
+
 - Keep an empty poll for restart requests from producing a false access warning.
 
 - Check the account commit limit across device reauthentication, including slow runs that outlast a binding.

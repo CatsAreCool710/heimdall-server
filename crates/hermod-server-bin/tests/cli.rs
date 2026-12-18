@@ -3,33 +3,48 @@
 #[path = "../../hermod-server/tests/common/public.rs"]
 mod public;
 use hermod_server::db::Db;
-use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 fn run(config: &Path, args: &[&str], stdin: Option<&str>) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_hermod-server"))
-        // CI and containers often run as root.
-        .env("HERMOD_ALLOW_ROOT", "1")
-        .arg("--config")
-        .arg(config)
-        .args(args)
-        .env_remove("RUST_LOG")
-        .env_remove("HERMOD_CONFIG")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    if let Some(input) = stdin {
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input.as_bytes())
+    use tokio::io::AsyncWriteExt;
+    use tokio::time::{Duration, timeout};
+
+    let run = async {
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_hermod-server"))
+            .kill_on_drop(true)
+            // CI and containers often run as root.
+            .env("HERMOD_ALLOW_ROOT", "1")
+            .arg("--config")
+            .arg(config)
+            .args(args)
+            .env_remove("RUST_LOG")
+            .env_remove("HERMOD_CONFIG")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .unwrap();
-    }
-    child.wait_with_output().unwrap()
+        if let Some(input) = stdin {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .await
+                .unwrap();
+        }
+        child.wait_with_output().await.unwrap()
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            timeout(Duration::from_secs(60), run)
+                .await
+                .unwrap_or_else(|_| panic!("{} command did not exit within a minute", args[0]))
+        })
 }
 
 fn ok(config: &Path, args: &[&str], stdin: Option<&str>) -> String {
@@ -1194,7 +1209,7 @@ fn discovery(port: u16) -> Option<String> {
 
 #[test]
 fn a_listener_answering_one_byte_is_not_a_ready_server() {
-    use std::io::Read;
+    use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let unrelated = std::thread::spawn(move || {

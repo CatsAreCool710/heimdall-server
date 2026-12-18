@@ -35,6 +35,7 @@ secrecy = "0.10.3"
 zeroize = "1.8.1"
 
 [dev-dependencies]
+tokio = { version = "1.54.1", features = ["io-util", "process", "time"] }
 hermod-e2ee = { path = "../../protocol/crates/hermod-e2ee" }
 tempfile = "3.27.0"
 

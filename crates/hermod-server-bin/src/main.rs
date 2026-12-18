@@ -479,7 +479,11 @@ async fn main() -> anyhow::Result<()> {
             logging::init_for_commands();
             let config = FileConfig::load(&args.config)?;
             let db = open_db(&args.config).await?;
-            federation::command(cmd, &db, &config, &args.config).await
+            // Finish the SQLite workers before process teardown, including
+            // when a peer or a second use of a ticket is refused.
+            let result = federation::command(cmd, &db, &config, &args.config).await;
+            db.close().await;
+            result
         }
         Command::Audit(cmd) => {
             logging::init_for_commands();
