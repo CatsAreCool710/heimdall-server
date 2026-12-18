@@ -1205,10 +1205,11 @@ async fn serve(
                 if matches!(request, RoomRequest::TalkEnd) {
                     break "it ended a turn without saying how many frames it sent";
                 }
-                // Identify a retry by its exact submission digest.
+                // Keep the reply tied to the original request even
+                // when it never reaches the room.
                 let refuse = |message: &str| {
-                    let change = rooms::submission(&request);
-                    link_event(&tx, conn, rooms::turned_away(change, message.into()));
+                    let reply = rooms::reply_to(&request);
+                    link_event(&tx, conn, rooms::turned_away(reply, message.into()));
                 };
                 let Some(remote) = conns.get(&conn) else {
                     refuse("Open the conversation again.");

@@ -1877,41 +1877,55 @@ async fn answer(
     challenge: &[u8],
     request: RoomRequest,
 ) {
-    let change = submission(&request);
+    let reply = reply_to(&request);
     if let Err(e) = handle_inner(state, conn, who, challenge, request).await {
         tracing::error!("room request: {e:#}");
         state
             .rooms
             .lock()
-            .send(conn, &turned_away(change, "server error".into()));
+            .send(conn, &turned_away(reply, "server error".into()));
     }
 }
 
-/// Transport errors never settle a mutation. A sender checks Status
-/// with this submission digest before retrying the same attempt.
-pub(crate) fn submission(request: &RoomRequest) -> Option<hermod_proto::record::Digest> {
-    let RoomRequest::Group { action, .. } = request else {
-        return None;
-    };
-    match action.as_ref() {
-        hermod_proto::wire::Request::Submit { mutation } => Some(mutation.digest()),
-        _ => None,
+/// Keep only the information needed if dispatch fails. A rejected
+/// request for the floor answers a wait in one room. A transport
+/// error for a mutation prompts a Status check for that submission.
+pub(crate) enum ReplyTo {
+    Talk(String),
+    Change(hermod_proto::record::Digest),
+    Other,
+}
+
+pub(crate) fn reply_to(request: &RoomRequest) -> ReplyTo {
+    match request {
+        RoomRequest::TalkStart { room, .. } => ReplyTo::Talk(room.clone()),
+        RoomRequest::Group { action, .. } => group_reply(action),
+        _ => ReplyTo::Other,
     }
 }
 
-pub(crate) fn turned_away(
-    change: Option<hermod_proto::record::Digest>,
-    message: String,
-) -> RoomEvent {
-    match change {
-        Some(request) => RoomEvent::Group {
+pub(crate) fn group_reply(action: &hermod_proto::wire::Request) -> ReplyTo {
+    match action {
+        hermod_proto::wire::Request::Submit { mutation } => ReplyTo::Change(mutation.digest()),
+        _ => ReplyTo::Other,
+    }
+}
+
+pub(crate) fn turned_away(reply: ReplyTo, message: String) -> RoomEvent {
+    match reply {
+        ReplyTo::Talk(room) => RoomEvent::Error {
+            room: Some(room),
+            request: Some("talk_start".into()),
+            message,
+        },
+        ReplyTo::Change(request) => RoomEvent::Group {
             hub: None,
             answer: Box::new(hermod_proto::wire::Event::Refused {
                 request,
                 reason: hermod_proto::proposed::Reason::Unavailable,
             }),
         },
-        None => RoomEvent::Error {
+        ReplyTo::Other => RoomEvent::Error {
             room: None,
             request: None,
             message,

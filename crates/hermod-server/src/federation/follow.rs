@@ -512,9 +512,9 @@ fn event_room(event: &RoomEvent) -> Result<Option<&str>, ()> {
 
 /// Answer locally when a group request cannot reach its selected host.
 /// Never turn a transport failure into an authoritative rejection.
-fn unavailable(hub: &str, digest: Option<hermod_proto::record::Digest>) -> RoomEvent {
+fn unavailable(hub: &str, reply: rooms::ReplyTo) -> RoomEvent {
     let mut event = rooms::turned_away(
-        digest,
+        reply,
         "Check this device and its connection to the hosting server.".into(),
     );
     if let RoomEvent::Group { hub: source, .. } = &mut event {
@@ -541,13 +541,9 @@ pub(crate) async fn route(
             action,
         } if hub != state.config.domain => {
             let local = &state.config.domain;
-            let digest = if let hermod_proto::wire::Request::Submit { mutation } = action.as_ref() {
-                Some(mutation.digest())
-            } else {
-                None
-            };
+            let reply = rooms::group_reply(&action);
             let refused = || {
-                send(unavailable(&hub, digest));
+                send(unavailable(&hub, reply));
                 None
             };
             let Some(federation) = federation else {
@@ -812,10 +808,10 @@ pub(crate) async fn route(
                 following.drop_open(conn, room, &hub);
                 return Some(request);
             }
-            let change = rooms::submission(&request);
+            let reply = rooms::reply_to(&request);
             if let Err(e) = for_hub(state, &federation, conn, user_id, &hub, request).await {
                 tracing::error!("a request about a room on another server: {e:#}");
-                send(rooms::turned_away(change, "server error".into()));
+                send(rooms::turned_away(reply, "server error".into()));
             }
             None
         }
@@ -1098,16 +1094,19 @@ async fn for_hub(
     let db = &state.db;
     let send = |event: RoomEvent| state.rooms.lock().send(conn, &event);
     let pass = |request: RoomRequest| {
-        let change = rooms::submission(&request);
-        let following = federation.follow.state.lock();
+        let reply = rooms::reply_to(&request);
+        let mut following = federation.follow.state.lock();
         let sent = following
             .links
             .get(hub)
             .is_some_and(|link| link.send(&LinkFrame::Request { conn, request }));
+        if !sent && matches!(&reply, rooms::ReplyTo::Talk(_)) {
+            following.asked.remove(&conn);
+        }
         drop(following);
         if !sent {
             send(rooms::turned_away(
-                change,
+                reply,
                 format!("Could not reach {hub}. Try again later."),
             ));
         }
@@ -1569,7 +1568,7 @@ async fn run_uplink(state: AppState, federation: Arc<Federation>, hub: Arc<str>)
                     if let RoomRequest::Open { room, .. } = ask.request {
                         told.push((ask.conn, room));
                     } else {
-                        failed.push((ask.conn, unavailable(&hub, rooms::submission(&ask.request))));
+                        failed.push((ask.conn, unavailable(&hub, rooms::reply_to(&ask.request))));
                     }
                 }
             }
@@ -2455,7 +2454,7 @@ async fn put_out(
                         if let RoomRequest::Open { room, .. } = &ask.request {
                             asked.push(room.clone());
                         } else {
-                            failed.push((conn, unavailable(hub, rooms::submission(&ask.request))));
+                            failed.push((conn, unavailable(hub, rooms::reply_to(&ask.request))));
                         }
                         false
                     });

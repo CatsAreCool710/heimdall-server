@@ -2426,6 +2426,40 @@ fn link_attempt() -> hermod_proto::binding::Attempt {
 }
 
 #[tokio::test]
+async fn a_talk_request_refused_before_dispatch_identifies_the_room() {
+    let (_org, net) = two(|_, _| {}).await;
+    let mut peer = link(&net, ORG).await;
+    let room = hermod_proto::room_id(&[7; 32]);
+    // The connection has not yet opened at the host.
+    say(
+        &mut peer,
+        &LinkFrame::Request {
+            conn: 5,
+            request: RoomRequest::TalkStart {
+                room: room.clone(),
+                note: Vec::new(),
+                quality: hermod_proto::moderation::VoiceQuality::High,
+                admin: None,
+                owner: None,
+            },
+        },
+    )
+    .await;
+    let denial = event(&mut peer, 5).await;
+    let RoomEvent::Error {
+        room: Some(id),
+        request: Some(request),
+        message,
+    } = denial
+    else {
+        panic!("missing answer to the request to talk")
+    };
+    assert_eq!(id, room);
+    assert_eq!(request, "talk_start");
+    assert_eq!(message, "Open the conversation again.");
+}
+
+#[tokio::test]
 async fn a_change_turned_away_on_the_link_identifies_the_exact_submission() {
     use hermod_proto::{
         binding::{Authorization, Id},

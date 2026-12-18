@@ -281,7 +281,8 @@ does, the same port the apps use. It carries the audio of every
 conversation the two share, each frame in a packet of its own.
 
 The live link carries the request to talk and the answer. The follower
-matches a grant or refusal to the room and the connection that asked.
+matches a grant or refusal to the room and the connection that asked,
+even when the hub refuses a request at the link's rate limit.
 Checking for a contact acceptance in the background leaves the request
 to talk alone.
 
