@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Explain when a requested rotation conflicts with a pending revocation or the key is no longer available.
+
 - Bound stack use for every caller of the group dispatcher when declining a nomination republishes the room state.
 
 - Require a new Owner review if another rotation changes the key for a pending private restart. Keep valid signed Removes for the original group.

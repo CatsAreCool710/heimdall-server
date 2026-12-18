@@ -528,7 +528,10 @@ async fn server_command(cmd: ServerCommand, config_path: &Path) -> anyhow::Resul
             let db = open_db(config_path).await?;
             if let Some(generation) = rotate {
                 if !db.request_proposer_rotation(generation, revoke).await? {
-                    bail!("That generation is unavailable for this change.")
+                    if revoke {
+                        bail!("That generation is no longer active or retained.")
+                    }
+                    bail!("That generation is no longer active or already marked for revocation.")
                 }
                 let change = if revoke { "Revocation" } else { "Replacement" };
                 say!(
