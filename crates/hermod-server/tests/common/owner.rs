@@ -82,16 +82,25 @@ impl Owner {
         let address = format!("kim@{host}");
         device.bind(&address).await.unwrap();
         device.set_secret(secret.clone()).await.unwrap();
-        let list = secret.sign_device_list(
-            &address,
-            1,
-            vec![DeviceEntry {
-                device: device.id().into(),
-                key: device.device_key(),
-            }],
-        );
         let kim = db.find_user("Kim").await.unwrap().unwrap().id;
-        assert!(db.set_device_list(kim, 1, &list, 0, &[]).await.unwrap());
+        let (version, mut devices) = match db.device_list(kim).await.unwrap() {
+            Some(list) => {
+                let current = list.open(&secret.identity_key()).unwrap();
+                assert_eq!(current.address, address);
+                (current.version + 1, current.devices)
+            }
+            None => (1, Vec::new()),
+        };
+        devices.push(DeviceEntry {
+            device: device.id().into(),
+            key: device.device_key(),
+        });
+        let list = secret.sign_device_list(&address, version, devices);
+        assert!(
+            db.set_device_list(kim, version, &list, 0, &[])
+                .await
+                .unwrap()
+        );
         let (mut ws, _) = connect_async(url).await.unwrap();
         let (login, request) = hermod_opaque::login_start(super::PASSWORD).unwrap();
         send(

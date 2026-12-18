@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Check listen-only tickets, speaking rights, staff rank and bans in signed groups. An Owner using a second device keeps the first on the signed list.
+
 - Exercise posts, voice quality, turn limits, presence and shutdown from verified MLS devices. Two devices on the same account share the speech limit.
 
 - Test channel starts with signed commits and the real tree transport. Reject attempts to start a public or private channel as a closable contact conversation.

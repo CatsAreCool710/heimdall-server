@@ -1208,6 +1208,138 @@ async fn the_start_needs_the_whole_tree_for_this_attempt() -> anyhow::Result<()>
     Ok(())
 }
 
+/// Public state accumulated from successful changes. Keep each device's
+/// account and session separate from this shared test fixture.
+pub(super) struct Active {
+    channel: Channel,
+    verified: VerifiedProposer,
+    last: Draft,
+    places: Vec<hermod_proto::binding::Admission>,
+    position: Position,
+}
+
+impl Active {
+    async fn create(start: FirstChange) -> anyhow::Result<(Self, Peer)> {
+        let FirstChange {
+            mut kim,
+            channel,
+            verified,
+            first,
+            ..
+        } = start;
+        let position = kim.commit(&first).await?.current;
+        let places = vec![first.actor().clone()];
+        Ok((
+            Self {
+                channel,
+                verified,
+                last: first,
+                places,
+                position,
+            },
+            kim,
+        ))
+    }
+
+    pub(super) async fn begin(peer: Peer, key: &RoomKey) -> anyhow::Result<(Self, Person)> {
+        let scope = peer.slot.admission(0, Some(0))?.group;
+        let start = draft_start(peer, key.clone(), scope).await?;
+        let (group, peer) = Self::create(start).await?;
+        Ok((group, peer.person))
+    }
+
+    async fn admit(&mut self, peer: &mut Peer, key: &RoomKey, note: &[u8]) -> anyhow::Result<()> {
+        let Event::State { state } = peer.ask(Request::State { room: key.id() }).await else {
+            panic!("missing state before joining")
+        };
+        let current = state.open(&peer.origin.key).unwrap();
+        assert!(!current.held && current.matches_roster(&self.places));
+        assert_eq!(current.position.group, self.position.group);
+        assert_eq!(current.position.epoch, self.position.epoch);
+        let previous = self
+            .last
+            .head()
+            .open(&self.last.actor().device_key)
+            .unwrap();
+        let base = Base {
+            channel: &self.channel,
+            at: &current.position,
+            installed: self.verified.active(),
+            occupied: &self.places,
+            previous: Some((self.last.head(), &previous)),
+        };
+        let join = peer.join(key, &base, &self.last, note).await?;
+        let status = peer.commit(&join).await?;
+        assert_eq!(status.current.epoch, self.position.epoch + 1);
+        self.position = status.current;
+        self.places.push(join.actor().clone());
+        self.last = join;
+        Ok(())
+    }
+
+    pub(super) async fn public(
+        &mut self,
+        server: &Server,
+        key: &RoomKey,
+        name: &str,
+        actor: &ChannelAdmin,
+    ) -> anyhow::Result<Person> {
+        let mut peer =
+            Peer::connect(server, name, actor.0.clone(), &self.position.group, key).await?;
+        self.admit(&mut peer, key, b"").await?;
+        Ok(peer.person)
+    }
+
+    pub(super) async fn invited(
+        &mut self,
+        server: &Server,
+        key: &RoomKey,
+        name: &str,
+        ticket: &hermod_proto::JoinTicket,
+        listener: bool,
+    ) -> anyhow::Result<Person> {
+        let secret = identity(server, name).await?;
+        let mut peer = Peer::bound(server, name, secret, &self.position.group, key, None).await?;
+        let accept = peer.person.accept(key, ticket, 0, listener).unwrap();
+        let RoomEvent::Opened {
+            ticket: Some(record),
+            ..
+        } = open_signed(&mut peer.person, key, Some(accept.clone())).await
+        else {
+            panic!("missing ticket")
+        };
+        assert!(record.fits(&accept));
+        if listener {
+            let event = recv_room(&mut peer.person.ws).await;
+            assert!(
+                matches!(event, RoomEvent::Passes{listeners,..} if listeners==[accept.clone()])
+            );
+        }
+        let note = hermod_proto::JoinNote {
+            ticket: Some(record),
+            accept: Some(accept),
+        };
+        self.admit(&mut peer, key, &note.to_bytes()).await?;
+        Ok(peer.person)
+    }
+
+    pub(super) fn action(
+        &self,
+        by: &ChannelAdmin,
+        who: &str,
+        kind: ActionKind,
+    ) -> SignedChannelAction {
+        let at = &self.position;
+        by.0.sign_channel_action(
+            &at.group.room,
+            (&at.group.group, at.epoch),
+            who,
+            kind,
+            now() as u64,
+        )
+    }
+}
+
 /// Give each connection a real place before testing subscription,
 /// fan-out or speech. Leave the subscription and bind again with the
 /// same credential so the test still exercises Open and presence.
@@ -1216,18 +1348,10 @@ pub(super) async fn speakers<const N: usize>(
     names: [&str; N],
 ) -> anyhow::Result<([Person; N], RoomKey)> {
     assert_eq!(names.first(), Some(&"Kim"));
-    let FirstChange {
-        mut kim,
-        key,
-        channel,
-        verified,
-        first,
-        ..
-    } = first_change(server).await?;
-    let mut position = kim.commit(&first).await?.current;
+    let start = first_change(server).await?;
+    let key = start.key.clone();
+    let (mut group, kim) = Active::create(start).await?;
     let mut people = vec![kim.unsubscribed(server, &key).await?];
-    let mut places = vec![first.actor().clone()];
-    let mut last = first;
     let mut planned = Vec::new();
     for name in names.into_iter().skip(1) {
         let mut device = Device::open(None).await?;
@@ -1264,28 +1388,15 @@ pub(super) async fn speakers<const N: usize>(
             server,
             name,
             secret.clone(),
-            &position.group,
+            &group.position.group,
             device,
             list,
             None,
         )
         .await?;
         peer.open(&key).await;
-        let previous = last.head().open(&last.actor().device_key).unwrap();
-        let base = Base {
-            channel: &channel,
-            at: &position,
-            installed: verified.active(),
-            occupied: &places,
-            previous: Some((last.head(), &previous)),
-        };
-        let join = peer.join(&key, &base, &last, b"").await?;
-        let status = peer.commit(&join).await?;
-        assert_eq!(status.current.epoch, position.epoch + 1);
-        position = status.current;
-        places.push(join.actor().clone());
+        group.admit(&mut peer, &key, b"").await?;
         people.push(peer.unsubscribed(server, &key).await?);
-        last = join;
     }
     Ok((people.try_into().unwrap_or_else(|_| unreachable!()), key))
 }
