@@ -211,6 +211,17 @@ impl Db {
     }
 }
 
+/// A delivery can arrive before any binding. Never populate a room or
+/// directory from that fact alone. Fence only the matching late lookup.
+/// Closing a lifetime also ends its other keys. Retirement ends one key.
+pub(super) fn lookup_binding(who: &Account, closed: bool) -> hermod_proto::record::Digest {
+    let identity: &[u8] = if closed { &[] } else { &who.identity };
+    hermod_proto::record::Digest::of(
+        "remote directory receipt",
+        &[who.address.as_bytes(), &who.incarnation.0, identity],
+    )
+}
+
 async fn known(conn: &mut SqliteConnection, who: &Account) -> anyhow::Result<bool> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM remote_device_lists
@@ -288,6 +299,9 @@ impl Db {
         let mut ended = Vec::new();
         let mut affected = Vec::new();
         let mut messages = Vec::new();
+        let mut binding = None;
+        let mut version = None;
+        let mut digest = None;
         if let Some(previous) = previous {
             ensure!(previous == request.0, "Reused delivery id");
         } else {
@@ -302,6 +316,9 @@ impl Db {
                         .open(&account.identity)
                         .filter(|l| l.address == account.address && l.version > 0)
                         .context("Invalid device list")?;
+                    binding = Some(lookup_binding(&account, false));
+                    version = Some(i64::try_from(verified.version)?);
+                    digest = Some(hermod_proto::keylog::device_list_hash(&list));
                     if known(&mut tx, &account).await? {
                         let current: i64 = sqlx::query_scalar(
                             "SELECT version FROM remote_device_lists WHERE lifetime=?",
@@ -344,6 +361,7 @@ impl Db {
                             }),
                         "Invalid terminal authority"
                     );
+                    binding = Some(lookup_binding(&value.account, closing));
                     ended = self.apply_ending(&mut tx, &issuer, &value, &event).await?;
                     Some(value.account)
                 }
@@ -402,8 +420,8 @@ impl Db {
         )
         .context("Cannot sign receipt")?;
         sqlx::query(
-            "INSERT INTO control_receipts(direction,peer,delivery,request,receipt,recorded)
-            VALUES('received',?,?,?,?,?) ON CONFLICT(direction,peer,delivery)
+            "INSERT INTO control_receipts(direction,peer,delivery,request,receipt,recorded,binding,list_version,list_digest)
+            VALUES('received',?,?,?,?,?,?,?,?) ON CONFLICT(direction,peer,delivery)
             DO UPDATE SET receipt=excluded.receipt,recorded=excluded.recorded",
         )
         .bind(peer)
@@ -411,6 +429,9 @@ impl Db {
         .bind(request.0.as_slice())
         .bind(serde_json::to_vec(&receipt)?)
         .bind(now)
+        .bind(binding.as_ref().map(|v|v.0.as_slice()))
+        .bind(version)
+        .bind(digest.as_ref().map(|v|v.as_slice()))
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -988,6 +1009,99 @@ mod tests {
                 .await?
                 .is_none()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_receipt_before_the_first_login_rejects_a_delayed_directory_answer()
+    -> anyhow::Result<()> {
+        use hermod_proto::binding::Id;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("host.db");
+        let home = Db::open_in_memory().await?;
+        let host = Db::open(&path).await?;
+        let origin = Config {
+            domain: HOME.into(),
+            ..Config::default()
+        };
+        let config = Config {
+            domain: HOST.into(),
+            ..Config::default()
+        };
+        keys::signing_key(&home, &origin.federation, now()).await?;
+        let sender = trust(&host, HOME, &home).await?;
+        let id = home.create_user("Kim", "test password").await?.id;
+        let secret = hermod_e2ee::AccountSecret::generate();
+        home.set_identity(id, &secret.identity_info()).await?;
+        let who = home
+            .local_principal("kim@example.org", HOME)
+            .await?
+            .unwrap();
+        let list = |n| secret.sign_device_list(&who.address, n, vec![]);
+        let before = list(1);
+        let after = list(2);
+        assert!(home.set_device_list(id, 1, &before, 0, &[]).await?);
+        // A ticket has reached the host. The independent directory
+        // response is already on the wire when the home updates the list.
+        assert!(home.remember_host(id, HOME, &who, HOST).await?);
+        assert!(home.set_device_list(id, 2, &after, 0, &[]).await?);
+        let [(seq, _)]: [(i64, String); 1] = home.waiting_controls().await?.try_into().unwrap();
+        let (header, body) = home.read_control(seq, HOST).await?.unwrap();
+        let receipt = host
+            .store_control(&config, HOME, &sender, &header, &body)
+            .await?
+            .receipt;
+        let receiver = trust(&home, HOST, &host).await?;
+        assert!(
+            home.confirm_control(HOME, HOST, &receiver, &receipt)
+                .await?
+        );
+        host.close().await;
+        let host = Db::open(&path).await?;
+        assert!(
+            !host.observe_remote_list(HOME, &who, &before).await?,
+            "accepted a list older than the signed receipt"
+        );
+        let fork = secret.sign_device_list(
+            &who.address,
+            2,
+            vec![hermod_proto::keys::DeviceEntry {
+                device: "kim-device".into(),
+                key: vec![1; 32],
+            }],
+        );
+        assert!(!host.observe_remote_list(HOME, &who, &fork).await?);
+        assert!(host.observe_remote_list(HOME, &who, &after).await?);
+        // The host has no room for this account yet. Age out the
+        // unused login cache before a terminal event overtakes the next lookup.
+        sqlx::query("UPDATE remote_device_lists SET checked_at=unixepoch()-2*86400")
+            .execute(&host.pool)
+            .await?;
+        host.sweep().await?;
+        assert!(!known(&mut *host.pool.acquire().await?, &who).await?);
+        home.begin_settlement(id, HOME).await?;
+        home.erase_settled(id, &origin).await?;
+        let [(seq, _)]: [(i64, String); 1] = home.waiting_controls().await?.try_into().unwrap();
+        let (header, body) = home.read_control(seq, HOST).await?.unwrap();
+        let receipt = host
+            .store_control(&config, HOME, &sender, &header, &body)
+            .await?
+            .receipt;
+        assert!(
+            home.confirm_control(HOME, HOST, &receiver, &receipt)
+                .await?
+        );
+        host.close().await;
+        let host = Db::open(&path).await?;
+        assert!(
+            !host.observe_remote_list(HOME, &who, &after).await?,
+            "a closed lifetime was revived"
+        );
+        let replacement = Account {
+            incarnation: Id::fresh(),
+            ..who.clone()
+        };
+        assert!(host.observe_remote_list(HOME, &replacement, &after).await?);
         Ok(())
     }
 

@@ -78,6 +78,26 @@ pub(in crate::db) async fn remote(
     let Ok(version) = i64::try_from(verified.version) else {
         return Ok(false);
     };
+    // A route may already exist while the first query is in flight.
+    // A receipt never grants admission, but a later writer cannot go
+    // behind an acknowledged closure, key retirement or signed list.
+    let identity = super::super::delivery::lookup_binding(who, false);
+    let lifetime = super::super::delivery::lookup_binding(who, true);
+    if sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM control_receipts
+        WHERE direction='received' AND peer=?1 AND binding IN (?2,?3)
+        AND (list_version IS NULL OR list_version>?4 OR (list_version=?4 AND list_digest<>?5)))",
+    )
+    .bind(home)
+    .bind(identity.0.as_slice())
+    .bind(lifetime.0.as_slice())
+    .bind(version)
+    .bind(hermod_proto::keylog::device_list_hash(list).as_slice())
+    .fetch_one(&mut *conn)
+    .await?
+    {
+        return Ok(false);
+    }
     // An independent login query cannot undo the higher signed version
     // another device has already learned through ordinary discovery.
     if let Some(row) = sqlx::query(

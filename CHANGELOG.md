@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Reject delayed directory answers after acknowledging a newer remote list, identity retirement or account closure, even on the first login. Migration 0052 ties the check to the receipt.
+
 - Finish relaying the last voice frame before its count can release the floor across servers. A delayed completion cannot count toward the next turn.
 
 - Send only reviewed private evidence to its host. Retry the same signed delivery until receipt and stop queued evidence on withdrawal. Migration 0051 keeps the cancellation across deletion.

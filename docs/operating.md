@@ -28,6 +28,14 @@ The host keeps receipt records for 30 days, and terminal evidence
 for at least that long while an affected place remains. Historical
 public signing keys let the host check an event after rotation.
 
+A delivery can arrive while the first independent directory lookup
+is still in flight. Each account receipt includes a digest scoped to
+the home and lifetime. A list receipt also keeps the version and
+digest of the signed list. The delayed answer cannot reinstate an
+older list or a retired identity. These checks confer no membership
+and expire with the receipt. A new account with the same name has
+a different lifetime.
+
 For a remote private-channel member, the host checks the ticket
 and acceptance against the identity proven at login. Opening and
 proving the device can occur in either order. Confirmed remote
