@@ -212,7 +212,7 @@ async fn create(
     Ok((staff, draft))
 }
 
-async fn replace(db: &Db, log: &KeyLog, group: &Group, ana: &mut Phone) -> anyhow::Result<()> {
+async fn replace(db: &Db, log: &KeyLog, group: &Group, ana: &mut Phone) -> anyhow::Result<Device> {
     let mut new = Device::open(None).await?;
     let who = &ana.login.account;
     let secret = ana.device.secret().unwrap().clone();
@@ -235,8 +235,7 @@ async fn replace(db: &Db, log: &KeyLog, group: &Group, ana: &mut Phone) -> anyho
     assert!(log.set_device_list(user, name, 2, &ana.list).await?);
     ana.slot = new.enroll(who, group)?;
     ana.login.device = new.id().into();
-    ana.device = new;
-    Ok(())
+    Ok(std::mem::replace(&mut ana.device, new))
 }
 
 // Use the same signed control mutations and live device bindings as
@@ -841,8 +840,9 @@ async fn offline(absence: Absence) -> anyhow::Result<()> {
     let (owner, staff, mut prior_place) = if succession {
         let (own, at) = Box::pin(join(&state, &room, &mut kim, remote, &history)).await?;
         if both {
-            checkpoint =
-                Some(Box::pin(Checkpoint::capture(&db, &room, &kim, remote, at, &own)).await?);
+            let pin = kim.device.checkpoint(&room.id())?.unwrap();
+            assert_eq!(pin.base().at, &at);
+            assert_eq!(pin.base().previous.unwrap().0, own.head());
         }
         history.push(own);
         let reviewer = Reviewer {
@@ -857,7 +857,12 @@ async fn offline(absence: Absence) -> anyhow::Result<()> {
         if missed {
             history.pop();
         } else {
-            replace(&local, &log, &group, &mut kim).await?;
+            let prior_device = replace(&local, &log, &group, &mut kim).await?;
+            if both {
+                // Only this prior store has the pre-outage MLS checkpoint.
+                // Only the replacement is authorized for fresh requests.
+                checkpoint = Some(Box::new(prior_device));
+            }
             assert!(
                 db.record_remote_list(
                     NET,
@@ -1299,68 +1304,12 @@ impl Returning<'_> {
     }
 }
 
-struct Checkpoint {
-    at: Position,
-    tree: Vec<u8>,
-    info: Vec<u8>,
-}
-
-impl Checkpoint {
-    async fn capture(
-        db: &Db,
-        room: &RoomKey,
-        kim: &Phone,
-        user: i64,
-        at: Position,
-        own: &Draft,
-    ) -> anyhow::Result<Self> {
-        let (bound, _) = session(kim, room, NET, &kim.slot)?;
-        let Some(Event::Snapshot { head, tree, .. }) = db
-            .group_snapshot(
-                user,
-                &bound,
-                &Request::Snapshot {
-                    position: at.clone(),
-                },
-            )
-            .await?
-        else {
-            panic!("missing saved snapshot")
-        };
-        assert_eq!(&head, own.head());
-        let mut data = Vec::new();
-        for index in 0..tree.count {
-            let Some(Event::Part { part }) = db
-                .group_snapshot(
-                    user,
-                    &bound,
-                    &Request::Fetch {
-                        manifest: *tree.clone(),
-                        index,
-                    },
-                )
-                .await?
-            else {
-                panic!("missing saved tree part")
-            };
-            assert_eq!(part.manifest, *tree);
-            data.extend(part.bytes);
-        }
-        assert!(tree.matches(&data));
-        Ok(Self {
-            at,
-            tree: data,
-            info: own.object(Object::SealedInfo).unwrap().to_vec(),
-        })
-    }
-}
-
 struct Saved<'a> {
     room: &'a RoomKey,
     history: &'a [Draft],
     staff: &'a ChannelState,
     installed: &'a hermod_proto::keylog::Proposer,
-    checkpoint: Checkpoint,
+    checkpoint: Box<Device>,
 }
 
 impl Returning<'_> {
@@ -1370,33 +1319,25 @@ impl Returning<'_> {
         keys: &[hermod_proto::federation::ServerKey],
         receipt: &hermod_proto::record::Signed<hermod_proto::restart::Restarted>,
     ) -> anyhow::Result<(hermod_proto::restart::Head, SavedPlace)> {
-        use hermod_e2ee::handshake::{Connection, Replay};
+        use hermod_e2ee::handshake::Connection;
         let Saved {
             room,
             history,
             staff,
             installed,
-            checkpoint,
+            mut checkpoint,
         } = prior;
         assert_eq!(history.len(), 2);
         let last = history.last().unwrap();
         let known = last.head().open(&last.actor().device_key).unwrap();
-        let occupied: Vec<_> = history.iter().map(|d| d.actor().clone()).collect();
-        let base = Base {
-            channel: &known.channel,
-            at: &checkpoint.at,
-            occupied: &occupied,
-            installed: Some(installed),
-            previous: Some((last.head(), &known)),
-        };
-        let snapshot = Snapshot {
-            tree: &checkpoint.tree,
-            info: &checkpoint.info,
-        };
         let pin = staff.admins(None).unwrap().pin;
         let admins = staff.admins_at(Some(&pin), ORG, true).unwrap();
         let owner = &history[0].actor().account;
-        let mut replay = Replay::begin(room, &base, snapshot, receipt, keys, now())?;
+        assert_ne!(checkpoint.id(), self.kim.device.id());
+        let mut replay = checkpoint.replay_retired(room, receipt, keys)?;
+        assert_eq!(replay.base().previous.unwrap().0, last.head());
+        assert_eq!(replay.base().installed, Some(installed));
+        assert!(!checkpoint.is_ready(&room.id()));
         assert!(!replay.complete());
         let mut proof = None;
         while !replay.complete() {

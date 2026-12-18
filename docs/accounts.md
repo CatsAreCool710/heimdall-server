@@ -1200,7 +1200,10 @@ that cannot verify the original admission keeps its previous trusted
 roster and waits. A succession receipt alone cannot replace the check.
 
 If the member also missed a restart, the device can replay from its
-saved tree, signed head and sealed group information. The host seals
+last verified group. The member reconstructs the tree and sealed
+group information locally and checks the saved admissions and
+signed head. A replacement phone can authenticate a request, but
+its login alone cannot recover a lost group. The host seals
 the remaining changes before retiring the old group. The device checks
 each change up to the exact head named by the restart receipt. It can
 then check the succession and the new Owner's approval. A missing
