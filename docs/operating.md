@@ -28,6 +28,15 @@ The host keeps receipt records for 30 days, and terminal evidence
 for at least that long while an affected place remains. Historical
 public signing keys let the host check an event after rotation.
 
+For a remote private-channel member, the host checks the ticket
+and acceptance against the identity proven at login. Opening and
+proving the device can occur in either order. Confirmed remote
+members count in the leave view. Only a local member can receive
+ownership. Closing or replacing a remote identity clears its place.
+The follower derives the kind from the room authentication key.
+A public open carries no private ticket or acceptance. The follower
+also discards either field in a public reply.
+
 ### Contact confirmation
 
 The host keeps the starting account with its pending room. The

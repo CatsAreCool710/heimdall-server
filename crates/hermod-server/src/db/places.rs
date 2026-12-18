@@ -65,8 +65,11 @@ pub(super) async fn retain_guest(
 ) -> anyhow::Result<()> {
     let Some(row) = sqlx::query(
         "SELECT p.channel,p.evidence,p.lifetime FROM account_places p
-        JOIN account_lifetimes a ON p.lifetime=a.incarnation JOIN channels c ON p.channel=c.id
-        WHERE c.room_id=? AND a.account=? AND p.guest_until IS NOT NULL",
+        JOIN channels c ON p.channel=c.id
+        WHERE c.room_id=?1 AND p.guest_until IS NOT NULL AND
+        (EXISTS(SELECT 1 FROM account_lifetimes a WHERE a.account=?2 AND p.lifetime=a.incarnation)
+        OR EXISTS(SELECT 1 FROM remote_members m JOIN remote_device_lists d ON d.address=m.address
+            WHERE -m.id=?2 AND p.address=d.address AND p.lifetime=d.lifetime AND p.identity=d.identity))",
     )
     .bind(&kept.room)
     .bind(user)
@@ -164,16 +167,22 @@ pub(super) async fn recover(
         return Ok(());
     };
     let rules = state.rules_for(room, None);
-    let members=sqlx::query("SELECT m.join_accept,m.join_ticket,m.listener,m.guest_until,m.guest_origin,a.incarnation,u.identity,u.name_key
+    let members=sqlx::query("SELECT m.join_accept,m.join_ticket,m.listener,m.guest_until,m.guest_origin,
+            a.incarnation,u.identity,u.name_key,NULL AS remote,NULL AS remote_key
         FROM channel_members m JOIN users u ON m.user_id=u.id JOIN account_lifetimes a ON a.account=u.id
         WHERE m.room=?1 AND (?2 IS NULL OR m.user_id=?2) AND m.join_accept IS NOT NULL AND m.join_ticket IS NOT NULL
-        AND u.identity IS NOT NULL AND NOT u.pending AND NOT a.fenced")
+        AND u.identity IS NOT NULL AND NOT u.pending AND NOT a.fenced
+        UNION ALL
+        SELECT m.join_accept,m.join_ticket,m.listener,m.guest_until,m.guest_origin,
+            d.lifetime,NULL,NULL,d.address,d.identity
+        FROM channel_members m JOIN remote_members r ON m.user_id=-r.id
+        JOIN remote_device_lists d ON d.address=r.address
+        WHERE m.room=?1 AND m.user_id=?2 AND m.join_accept IS NOT NULL AND m.join_ticket IS NOT NULL")
         .bind(room).bind(user).fetch_all(&mut *conn).await?;
     for m in members {
-        let (Ok(accept), Ok(ticket), Ok(identity)) = (
+        let (Ok(accept), Ok(ticket)) = (
             serde_json::from_str::<JoinAccept>(m.try_get("join_accept")?),
             serde_json::from_str::<TicketRecord>(m.try_get("join_ticket")?),
-            serde_json::from_str::<IdentityInfo>(m.try_get("identity")?),
         ) else {
             continue;
         };
@@ -190,11 +199,25 @@ pub(super) async fn recover(
         else {
             continue;
         };
-        let Ok(key) = identity.identity_key.try_into() else {
-            continue;
+        let (address, key) = if let Some(remote) = m.try_get::<Option<&str>, _>("remote")? {
+            if hermod_proto::account_of_server(remote, host).is_some() {
+                continue;
+            }
+            (
+                remote.to_owned(),
+                m.try_get::<&[u8], _>("remote_key")?.try_into()?,
+            )
+        } else {
+            let Ok(identity) = serde_json::from_str::<IdentityInfo>(m.try_get("identity")?) else {
+                continue;
+            };
+            let Ok(key) = identity.identity_key.try_into() else {
+                continue;
+            };
+            (format!("{}@{host}", m.try_get::<&str, _>("name_key")?), key)
         };
         let who = Account {
-            address: format!("{}@{host}", m.try_get::<&str, _>("name_key")?),
+            address,
             identity: key,
             incarnation: Id(m.try_get::<&[u8], _>("incarnation")?.try_into()?),
         };
@@ -355,6 +378,15 @@ pub(super) async fn eligible(
     channel: i64,
     who: &Account,
 ) -> anyhow::Result<bool> {
+    let host = sqlx::query_scalar::<_, String>(
+        "SELECT host FROM authority_heads WHERE channel=? AND status='verified'",
+    )
+    .bind(channel)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if !host.is_some_and(|h| who.at_home(&h)) {
+        return Ok(false);
+    }
     admitted(conn, channel, who, false).await
 }
 
@@ -366,12 +398,20 @@ pub(super) async fn admitted(
     allow_guest: bool,
 ) -> anyhow::Result<bool> {
     let Some(row)=sqlx::query("SELECT h.creation,h.host,h.origin,c.name IS NULL AS private,p.place,p.evidence,p.guest_until,
-        EXISTS(SELECT 1 FROM channel_owners o WHERE o.channel=h.channel AND o.active AND o.incarnation=a.incarnation AND o.identity=?3) AS owner
-        FROM account_lifetimes a JOIN users u ON u.id=a.account JOIN authority_heads h ON h.channel=?1 JOIN channels c ON c.id=h.channel
-        LEFT JOIN account_places p ON p.channel=h.channel AND p.lifetime=a.incarnation AND p.identity=?3
-        WHERE a.incarnation=?2 AND NOT a.fenced AND NOT u.disabled AND u.suspended_until<=?4 AND h.status='verified'")
-        .bind(channel).bind(who.incarnation.0.as_slice()).bind(who.identity.as_slice()).bind(crate::history::now())
+        a.account IS NOT NULL AS local,
+        EXISTS(SELECT 1 FROM channel_owners o WHERE o.channel=h.channel AND o.active AND o.incarnation=a.incarnation AND o.identity=?3 AND o.address=?5) AS owner
+        FROM authority_heads h JOIN channels c ON c.id=h.channel
+        LEFT JOIN account_lifetimes a ON a.incarnation=?2 LEFT JOIN users u ON u.id=a.account
+        LEFT JOIN account_places p ON p.channel=h.channel AND p.lifetime=?2 AND p.identity=?3 AND p.address=?5
+        WHERE h.channel=?1 AND h.status='verified' AND (
+          (NOT a.fenced AND NOT u.disabled AND u.suspended_until<=?4) OR
+          (a.account IS NULL AND NOT c.local AND EXISTS(SELECT 1 FROM remote_device_lists d
+             WHERE d.lifetime=?2 AND d.identity=?3 AND d.address=?5)))")
+        .bind(channel).bind(who.incarnation.0.as_slice()).bind(who.identity.as_slice()).bind(crate::history::now()).bind(&who.address)
         .fetch_optional(conn).await? else {return Ok(false)};
+    if who.at_home(row.try_get("host")?) != row.try_get::<bool, _>("local")? {
+        return Ok(false);
+    }
     if row.try_get::<bool, _>("owner")? {
         return Ok(true);
     }
@@ -514,7 +554,10 @@ pub(super) async fn revoke(
     user: i64,
     room: Option<&str>,
 ) -> anyhow::Result<bool> {
-    Ok(sqlx::query("DELETE FROM account_places WHERE lifetime=(SELECT incarnation FROM account_lifetimes WHERE account=?1)
+    Ok(sqlx::query("DELETE FROM account_places WHERE (lifetime=(SELECT incarnation FROM account_lifetimes WHERE account=?1)
+        OR EXISTS(SELECT 1 FROM remote_members m JOIN remote_device_lists d ON d.address=m.address
+          WHERE -m.id=?1 AND d.address=account_places.address AND d.lifetime=account_places.lifetime
+          AND d.identity=account_places.identity))
         AND (?2 IS NULL OR channel=(SELECT id FROM channels WHERE room_id=?2))")
         .bind(user).bind(room).execute(conn).await?.rows_affected()>0)
 }

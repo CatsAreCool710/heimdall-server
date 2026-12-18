@@ -2464,6 +2464,84 @@ async fn hub_hears(link: &mut HubLink) -> Option<LinkFrame> {
 }
 
 #[tokio::test]
+async fn a_public_open_drops_ticket_material_in_both_directions() {
+    let (base, mut links, _voices) = hostile_hub().await;
+    let all = servers(&[NET], |_, f| {
+        f.test_peers.insert(EDU.into(), base.clone());
+    })
+    .await;
+    let (mut sam, secret) = Person::with_keys(&all[0], "Sam").await;
+    let key = RoomKey::for_channel("Garden", EDU, hermod_proto::Reach::Federated);
+    let room = key.id();
+    let pass = test_ticket(&key);
+    let accept = sam.accept(&key, &pass, 0, false).unwrap();
+    let ticket = secret.sign_ticket(
+        &room,
+        &sam.address,
+        (&pass.hash(), &pass.key()),
+        &hermod_proto::TicketTerms {
+            label: Some("private label".into()),
+            ..Default::default()
+        },
+        unix_now(),
+    );
+    sam.ask_open_with(&key, Some(EDU), &pass).await;
+    let mut hub = tokio::time::timeout(WAIT, links.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let Some(LinkFrame::Conn { conn, .. }) = hub_hears(&mut hub).await else {
+        panic!("no login")
+    };
+    assert!(matches!(
+        hub_hears(&mut hub).await,
+        Some(LinkFrame::Request {
+            request: RoomRequest::Open { accept: None, .. },
+            ..
+        })
+    ));
+    // Even a host that omits the channel and sends a signed ticket
+    // cannot turn the public id into a private room.
+    hub_says(
+        &mut hub,
+        &LinkFrame::Events {
+            to: vec![conn],
+            event: RoomEvent::Opened {
+                room: room.clone(),
+                sub: 1,
+                exists: true,
+                others: vec![],
+                talk_limit: 60,
+                quality: hermod_proto::moderation::VoiceQuality::High,
+                packet_ms: hermod_proto::moderation::PacketLength::Ms10,
+                channel: None,
+                retention: hermod_proto::Retention::ANY,
+                last: 0,
+                ticket: Some(ticket),
+                accept: Some(Box::new(accept)),
+            },
+        },
+    )
+    .await;
+    sam.find(|e| {
+        if let RoomEvent::Opened {
+            room: received,
+            ticket,
+            accept,
+            ..
+        } = e
+        {
+            assert_eq!(received, room);
+            assert!(ticket.is_none() && accept.is_none());
+            Some(())
+        } else {
+            None
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_hub_that_is_not_what_it_should_be_is_not_believed() {
     let (base, mut links, mut voices) = hostile_hub().await;
     let all = servers(&[NET], |_, federation| {
@@ -5660,7 +5738,7 @@ async fn a_hub_does_not_speak_for_another_servers_staff() {
 
     // A hub that lets him into a public channel is not followed: his
     // own server leaves it for him, and says it was its own staff.
-    let public = RoomKey::random();
+    let public = RoomKey::for_channel("Lobby", EDU, hermod_proto::Reach::Federated);
     sam.ask_open(&public, Some(EDU)).await;
     asked_to_open(hub_hears(&mut hub).await);
     hub_says(
@@ -5676,6 +5754,20 @@ async fn a_hub_does_not_speak_for_another_servers_staff() {
         }) => assert_eq!((left_conn, left), (conn, public.id())),
         other => panic!("unexpected {other:?}"),
     }
+    // Even a valid policy claiming this is private cannot change
+    // the derivation that Sam's device proved on the open.
+    let garden = RoomKey::for_channel("Garden", EDU, hermod_proto::Reach::Federated);
+    sam.ask_open(&garden, Some(EDU)).await;
+    asked_to_open(hub_hears(&mut hub).await);
+    hub_says(
+        &mut hub,
+        &opened(conn, &garden.id(), channel(&garden.id(), true)),
+    )
+    .await;
+    assert_eq!(sam.find(kept_out).await, (garden.id(), NET.to_string()));
+    assert!(matches!(hub_hears(&mut hub).await,Some(LinkFrame::Request{
+        conn:left,request:RoomRequest::Leave{room}
+    }) if conn==left && room==garden.id()));
 }
 
 /// Waits to be told the channel in `room` is suspended by `server`'s
@@ -6859,14 +6951,13 @@ async fn the_hosting_server_counts_members_of_every_server() {
 /// join ticket like anyone: the server that hosts the channel checks
 /// it and counts the use, and the account's own server passes it on
 /// and keeps nothing of it.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() {
     use hermod_proto::moderation::{Admin, Level, NextRoster};
     use hermod_proto::{JoinTicket, TicketRefusal};
     let all = servers(&[ORG, NET], |_, _| {}).await;
-    let (mut kim, kim_secret) = Person::with_keys(&all[0], "Kim").await;
-    let mut sam = Person::login(&all[1], "Sam", "sam-device").await;
-    sam.publish_keys().await;
+    let (mut kim, kim_secret) = Person::member(&all[0], "Kim").await;
+    let (mut sam, _) = Person::member(&all[1], "Sam").await;
     let mut ana = Person::login(&all[1], "Ana", "ana-device").await;
     ana.publish_keys().await;
     let key = RoomKey::random();
@@ -6886,7 +6977,8 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
     .await;
     kim.find(|e| matches!(e, RoomEvent::PrivateChannel { .. }).then_some(()))
         .await;
-    kim.open(&key, None).await;
+    kim.open_bare(&key, None).await;
+    let mut group = kim.start(&key).await;
 
     // What the hub answers a remote `open` that carries `ticket`.
     async fn try_open(
@@ -6895,6 +6987,15 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
         ticket: Option<&JoinTicket>,
         accept: Option<hermod_proto::JoinAccept>,
     ) -> Result<(), TicketRefusal> {
+        open_signed(person, key, ticket, accept).await.map(|_| ())
+    }
+
+    async fn open_signed(
+        person: &mut Person,
+        key: &RoomKey,
+        ticket: Option<&JoinTicket>,
+        accept: Option<hermod_proto::JoinAccept>,
+    ) -> Result<hermod_proto::JoinNote, TicketRefusal> {
         // A proof is taken once: each is made for a second of its own.
         let at = unix_now();
         while person.challenge.is_empty() {
@@ -6918,7 +7019,10 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
             .await;
         person
             .find(|e| match e {
-                RoomEvent::Opened { .. } => Some(Ok(())),
+                RoomEvent::Opened { ticket, accept, .. } => Some(Ok(hermod_proto::JoinNote {
+                    ticket,
+                    accept: accept.map(|a| *a),
+                })),
                 RoomEvent::TicketRefused { why, .. } => Some(Err(why)),
                 _ => None,
             })
@@ -6963,7 +7067,10 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
     );
     // Sam is a member where the channel is, and comes back without one.
     sam.ask(RoomRequest::Leave { room: room.clone() }).await;
-    assert_eq!(try_open(&mut sam, &key, None, None).await, Ok(()));
+    let note = open_signed(&mut sam, &key, None, None).await.unwrap();
+    assert!(note.ticket.is_some() && note.accept.is_some());
+    sam.bind(ORG, &group.position.group).await;
+    group.join_with_note(&mut sam, &key, &note.to_bytes()).await;
     // The tickets are the hub's alone: Sam's server keeps none, not
     // even the hash, and counts no use.
     let kept = |server: &Server| {
@@ -7139,7 +7246,7 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
     let write = || RoomRequest::Message {
         room: room.clone(),
         item: hermod_proto::HistoryItem {
-            epoch: 0,
+            epoch: group.position.epoch,
             data: b"text".to_vec(),
         },
         data: b"text".to_vec(),

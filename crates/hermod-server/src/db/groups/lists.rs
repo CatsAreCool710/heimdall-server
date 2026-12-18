@@ -317,15 +317,43 @@ pub(super) async fn withdraw(
     Ok(())
 }
 impl Db {
+    #[cfg(test)]
     pub(crate) async fn observe_remote_list(
         &self,
         home: &str,
         who: &hermod_proto::binding::Account,
         list: &SignedDeviceList,
     ) -> anyhow::Result<bool> {
+        self.record_remote_list(home, who, list, None).await
+    }
+
+    pub(crate) async fn record_remote_list(
+        &self,
+        home: &str,
+        who: &hermod_proto::binding::Account,
+        list: &SignedDeviceList,
+        binding: Option<(i64, &str)>,
+    ) -> anyhow::Result<bool> {
         let mut tx = self.begin_write().await?;
         if !remote(&mut tx, home, who, list, &self.permits).await? {
             return Ok(false);
+        }
+        // An open with a ticket can precede the first device proof.
+        // Recheck its two signatures now that the home, lifetime and
+        // identity are known. A capacity row alone confers no rights.
+        if let Some((user, room)) = binding {
+            if user >= 0
+                || !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM remote_members WHERE id=? AND address=?)",
+                )
+                .bind(user.checked_neg())
+                .bind(&who.address)
+                .fetch_one(&mut *tx)
+                .await?
+            {
+                return Ok(false);
+            }
+            places::recover(&mut tx, room, Some(user)).await?;
         }
         tx.commit().await?;
         Ok(true)

@@ -340,12 +340,21 @@ impl Active {
 
     pub(super) async fn witness(&mut self, first: &mut Person, person: &mut Person, key: &RoomKey) {
         person.bind(&self.channel.host, &self.position.group).await;
-        self.join_at(person, key, Some(first)).await;
+        self.join_at(person, key, Some(first), b"").await;
     }
     pub(super) async fn join(&mut self, person: &mut Person, key: &RoomKey) {
-        self.join_at(person, key, None).await;
+        self.join_at(person, key, None, b"").await;
     }
-    async fn join_at(&mut self, person: &mut Person, key: &RoomKey, witness: Option<&mut Person>) {
+    pub(super) async fn join_with_note(&mut self, person: &mut Person, key: &RoomKey, note: &[u8]) {
+        self.join_at(person, key, None, note).await;
+    }
+    async fn join_at(
+        &mut self,
+        person: &mut Person,
+        key: &RoomKey,
+        witness: Option<&mut Person>,
+        note: &[u8],
+    ) {
         let room = &key.id();
         let host = &self.channel.host;
         let Event::State { state } = person
@@ -403,7 +412,7 @@ impl Active {
                         tree: &tree,
                         info: &info,
                     },
-                    note: b"",
+                    note,
                     origin: &self.origin.origin(host),
                     state: &state,
                 },
@@ -554,7 +563,7 @@ pub(super) async fn pair_with_departure(
     assert!(
         matches!(current,Event::State{state} if state.open(&group.origin.key).is_some_and(|s|s.position==group.position))
     );
-    group.join_at(second, key, Some(first)).await;
+    group.join_at(second, key, Some(first), b"").await;
     let (record, signed) = first
         .find(|event| match event {
             RoomEvent::Group { hub: None, answer } => match *answer {

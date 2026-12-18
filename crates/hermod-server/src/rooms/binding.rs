@@ -380,7 +380,11 @@ pub(crate) async fn control(
             };
             let ch = &session.binding().challenge;
             if let Some((home, who)) = &remote {
-                if !state.db.observe_remote_list(home, who, &list).await? {
+                if !state
+                    .db
+                    .record_remote_list(home, who, &list, Some((user, &ch.room)))
+                    .await?
+                {
                     return Ok(None);
                 }
                 state.rooms.lock().stop_paused();

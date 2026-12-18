@@ -132,11 +132,11 @@ async fn read(
     } else {
         let policy = rules.state.rules_for(room, None);
         for account in accounts {
-            if !account.at_home(host)
-                || authority::principal(conn, &account.address, host)
+            if (account.at_home(host)
+                && authority::principal(conn, &account.address, host)
                     .await?
                     .as_ref()
-                    != Some(account)
+                    != Some(account))
                 || policy.as_ref().is_some_and(|p| !p.allows(&account.address))
                 || !places::admitted(conn, id, account, true).await?
             {
@@ -145,6 +145,7 @@ async fn read(
                 break;
             }
             if owner
+                && account.at_home(host)
                 && account.address != viewer.account.address
                 && account.identity != viewer.account.identity
                 && places::eligible(conn, id, account).await?
@@ -186,8 +187,10 @@ async fn rows_agree(
     let extra: bool = sqlx::query_scalar(
         "SELECT EXISTS(
         SELECT 1 FROM channel_members m LEFT JOIN account_lifetimes a ON m.user_id=a.account
+        LEFT JOIN remote_members r ON m.user_id=-r.id
+        LEFT JOIN remote_device_lists d ON r.address=d.address
         WHERE m.room=? AND NOT EXISTS(
-          SELECT 1 FROM group_admissions g WHERE g.room=m.room AND g.lifetime=a.incarnation))",
+          SELECT 1 FROM group_admissions g WHERE g.room=m.room AND g.lifetime=coalesce(a.incarnation,d.lifetime)))",
     )
     .bind(room)
     .fetch_one(&mut *conn)

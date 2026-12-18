@@ -404,6 +404,21 @@ impl Db {
             .bind(bytes).bind(value.standing==Standing::Closed).bind(issuer.now).bind(digest.0.as_slice())
             .execute(&mut *conn).await?;
         let ended = groups::terminal::end_identity(conn, who, event, issuer, &self.permits).await?;
+        // Release the old place together with the directory binding.
+        // Reusing a name must never revive its ticket or guest status.
+        sqlx::query(
+            "DELETE FROM channel_members WHERE user_id=(
+            SELECT -id FROM remote_members WHERE address=?)",
+        )
+        .bind(&who.address)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query("DELETE FROM account_places WHERE lifetime=? AND identity=? AND address=?")
+            .bind(lifetime)
+            .bind(who.identity.as_slice())
+            .bind(&who.address)
+            .execute(&mut *conn)
+            .await?;
         sqlx::query("DELETE FROM remote_device_lists WHERE lifetime=? AND identity=?")
             .bind(lifetime)
             .bind(who.identity.as_slice())

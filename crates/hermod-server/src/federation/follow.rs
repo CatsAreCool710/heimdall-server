@@ -24,6 +24,7 @@ use hermod_proto::federation::{
     Delivery, DeliveryItem, FOLLOWER_SECONDS, LinkFrame, MAX_DELIVERIES, Wake, federation_domain,
     link_audio_up,
 };
+use hermod_proto::keys::RoomKind;
 use hermod_proto::moderation::{PacketLength, VoiceQuality};
 use hermod_proto::{
     AudioDown, AudioUp, LookupProblem, MAX_FRAME, MAX_HISTORY_BATCH, MAX_HISTORY_ITEM, MAX_MESSAGE,
@@ -171,7 +172,7 @@ struct Uplink {
     /// The connections the hub has been told of.
     told: HashSet<RoomConnId>,
     /// Rooms asked for and not yet answered, as (connection, room).
-    opening: HashSet<(RoomConnId, String)>,
+    opening: HashMap<(RoomConnId, String), RoomKind>,
     /// Rooms that are open.
     open: HashSet<(RoomConnId, String)>,
     /// Rooms devices want that could not be opened: they are told when
@@ -702,7 +703,7 @@ pub(crate) async fn route(
                 keep,
             };
             if let Some(intro) = introduction(state, conn, user_id, challenge).await {
-                open(state, &federation, conn, challenge, wanted, intro);
+                open(state, &federation, conn, user_id, challenge, wanted, intro).await;
             } else {
                 send(RoomEvent::Error {
                     room: None,
@@ -872,7 +873,7 @@ fn uplink<'a>(
             control: None,
             state: LinkState::Dialing(Vec::new()),
             told: HashSet::new(),
-            opening: HashSet::new(),
+            opening: HashMap::new(),
             open: HashSet::new(),
             waiting: HashSet::new(),
             streams: HashMap::new(),
@@ -894,18 +895,19 @@ struct Wanted {
     /// never learns of it.
     watch: Option<String>,
     /// What the device signed to join with a join ticket, for the hub
-    /// to check and keep: passed on as it came. The ticket itself is
-    /// sent to no server.
+    /// to check and keep for a private room only. The ticket secret
+    /// is sent to no server.
     accept: Option<hermod_proto::JoinAccept>,
     /// The most history the device keeps, passed on as it came.
     keep: Option<hermod_proto::Retention>,
 }
 
 /// Opens a room at another server for `conn`, or says why not.
-fn open(
+async fn open(
     state: &AppState,
     federation: &Arc<Federation>,
     conn: RoomConnId,
+    user: i64,
     challenge: &[u8],
     wanted: Wanted,
     intro: LinkFrame,
@@ -944,12 +946,34 @@ fn open(
     if !proved {
         return refuse("You do not have access to that conversation.");
     }
+    let Some(kind) = RoomKind::identify(&auth_key, &room) else {
+        return refuse("You do not have access to that conversation.");
+    };
+    let accept = accept.filter(|_| kind == RoomKind::Private);
     if !federation.allows(&hub) {
         return send(RoomEvent::Unreachable {
             room,
             hub,
             problem: LookupProblem::NotFederating,
         });
+    }
+    // An accepted ticket can establish a place before the device
+    // submits its MLS join. Record the route before forwarding it.
+    if let (
+        Some(pass),
+        LinkFrame::Conn {
+            login: Some(login), ..
+        },
+    ) = (&accept, &intro)
+        && hermod_proto::same_address(&pass.address, &login.account.address)
+        && pass.holds(&room, &login.account.identity)
+        && !state
+            .db
+            .remember_host(user, &state.config.domain, &login.account, &hub)
+            .await
+            .unwrap_or(false)
+    {
+        return refuse("Could not confirm this account.");
     }
     let hub: Arc<str> = hub.into();
     let mut following = federation.follow.state.lock();
@@ -1006,7 +1030,7 @@ fn open(
                     .is_ok()
             {
                 link.told.insert(conn);
-                link.opening.insert((conn, room));
+                link.opening.insert((conn, room), kind);
                 return;
             }
             // It is closing: the device is told when it is back.
@@ -1269,7 +1293,7 @@ impl Federation {
         }
         for link in following.links.values_mut() {
             link.open.retain(|(c, _)| *c != conn);
-            link.opening.retain(|(c, _)| *c != conn);
+            link.opening.retain(|(c, _), _| *c != conn);
             link.waiting.retain(|(c, _)| *c != conn);
             if let LinkState::Dialing(asks) = &mut link.state {
                 asks.retain(|ask| ask.conn != conn);
@@ -1510,7 +1534,7 @@ async fn run_uplink(state: AppState, federation: Arc<Federation>, hub: Arc<str>)
                     }
                 }
             }
-            told.extend(link.opening.drain());
+            told.extend(link.opening.drain().map(|(pair, _)| pair));
             let open: Vec<(RoomConnId, String)> = link.open.drain().collect();
             link.told.clear();
             link.streams.clear();
@@ -1613,8 +1637,11 @@ where
             if link.told.insert(ask.conn) {
                 let _ = tx.send(frame(&ask.intro));
             }
-            if let RoomRequest::Open { room, .. } = &ask.request {
-                link.opening.insert((ask.conn, room.clone()));
+            if let RoomRequest::Open { room, auth_key, .. } = &ask.request {
+                let Some(kind) = RoomKind::identify(auth_key, room) else {
+                    continue;
+                };
+                link.opening.insert((ask.conn, room.clone()), kind);
             }
             let _ = tx.send(frame(&LinkFrame::Request {
                 conn: ask.conn,
@@ -1838,15 +1865,16 @@ async fn pass_event(
             }
             for conn in to {
                 // Only what was asked for.
-                let asked = follow
+                let Some(kind) = follow
                     .state
                     .lock()
                     .links
                     .get_mut(hub)
-                    .is_some_and(|link| link.opening.remove(&(conn, room.clone())));
-                if !asked {
+                    .and_then(|link| link.opening.remove(&(conn, room.clone())))
+                else {
                     continue;
-                }
+                };
+                let public = kind == RoomKind::Public;
                 // This server holds its own people to a channel's rules
                 // too: the hub is not taken at its word that someone the
                 // signed rules ban may come in.
@@ -1874,14 +1902,8 @@ async fn pass_event(
                     );
                     continue;
                 }
-                // A public channel, for an account this server's staff
-                // keep out of public channels: it is not let in, here
-                // or anywhere. A channel whose rules say it is
-                // invite-only is not public; one without staff cannot
-                // be told from a conversation, and is let through.
-                let public = channel
-                    .as_ref()
-                    .is_some_and(|c| !rooms::server_rules(c, &room).is_some_and(|r| r.private));
+                // The device's proof determines the kind. Withholding
+                // the channel or changing its policy cannot change it.
                 let user_id = state.rooms.lock().user_of(conn);
                 if public && user_id.is_some_and(|id| id > 0) && {
                     let id = user_id.unwrap_or_default();
@@ -1946,8 +1968,8 @@ async fn pass_event(
                             channel: channel.clone(),
                             retention: kept,
                             last,
-                            ticket: ticket.clone(),
-                            accept: accept.clone(),
+                            ticket: ticket.clone().filter(|_| !public),
+                            accept: accept.clone().filter(|_| !public),
                         },
                     );
                     for (from, to) in gaps {
@@ -2119,7 +2141,7 @@ async fn pass_event(
                         link.told.contains(&conn)
                             && room.as_ref().is_none_or(|room| {
                                 let pair = (conn, room.clone());
-                                link.open.contains(&pair) || link.opening.contains(&pair)
+                                link.open.contains(&pair) || link.opening.contains_key(&pair)
                             })
                     });
                     if !known {
@@ -2305,12 +2327,12 @@ async fn put_out(
             for (hub, link) in &mut following.links {
                 let mut asked: Vec<String> = link
                     .opening
-                    .iter()
+                    .keys()
                     .chain(&link.waiting)
                     .filter(|(c, _)| *c == conn)
                     .map(|(_, room)| room.clone())
                     .collect();
-                link.opening.retain(|(c, _)| *c != conn);
+                link.opening.retain(|(c, _), _| *c != conn);
                 link.waiting.retain(|(c, _)| *c != conn);
                 if let LinkState::Dialing(asks) = &mut link.state {
                     asks.retain(|ask| {
@@ -2549,7 +2571,7 @@ async fn take(
                     || following
                         .links
                         .get(hub)
-                        .is_some_and(|link| link.opening.iter().any(|(_, r)| *r == room))
+                        .is_some_and(|link| link.opening.keys().any(|(_, r)| *r == room))
             };
             if wanted {
                 db.forget_hub_items(&room, hub).await?;

@@ -4,6 +4,10 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Use the proved room kind on both sides of a remote open. Drop ticket material in either direction for a public channel, even if the host omits its channel record.
+
+- Check private invitations against the remote member's signed list and lifetime on binding. Count verified remote members in the leave view while keeping every ownership offer local.
+
 - Deliver account changes to the relevant hosts through a durable, signed queue. Migration 0047 replaces device-list dues. Delisting checks now reach occupied devices in disconnected conversations.
 
 - Keep checks of remote logins out of the shared directory cache. Reject a signed device list older than one already seen.
