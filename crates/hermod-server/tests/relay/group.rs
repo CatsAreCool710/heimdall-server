@@ -799,13 +799,150 @@ pub(super) async fn founder(
 impl Peer {
     /// Commit the starting epoch and keep using the same connection.
     pub(super) async fn begin(self, key: &RoomKey) -> Person {
+        self.activated(key).await.person
+    }
+
+    pub(super) async fn hiking(server: &Server, admin: &ChannelAdmin) -> (Self, RoomKey) {
+        let hiking = RoomKey::for_channel("Hiking", HOST, Reach::Local);
+        let mut peer = founder(server, "Kim", admin, &hiking).await;
+        let roster =
+            NextRoster::first(&hiking.id()).roster(vec![staff(admin, "kim", Level::Owner)]);
+        send_room(
+            &mut peer.person.ws,
+            RoomRequest::ChannelCreate {
+                name: "Hiking".into(),
+                federated: false,
+                roster: admin.0.sign_roster(&roster),
+                rules: None,
+            },
+        )
+        .await;
+        assert!(matches!(
+            recv_room(&mut peer.person.ws).await,
+            RoomEvent::Channel { created: true, .. }
+        ));
+        peer.open(&hiking).await;
+        (peer.activated(&hiking).await, hiking)
+    }
+
+    pub(super) async fn activated(self, key: &RoomKey) -> Self {
         let scope = self.slot.admission(0, Some(0)).unwrap().group;
         let FirstChange { mut kim, first, .. } =
             draft_start(self, key.clone(), scope).await.unwrap();
         let saved = kim.commit(&first).await.unwrap();
         assert_eq!(saved.current.epoch, 1);
-        kim.person
+        kim
     }
+
+    pub(super) async fn bind_new(&mut self, server: &Server, key: &RoomKey) -> anyhow::Result<()> {
+        let scope = self.device.fresh_group(key, 1)?;
+        self.bind_again(server, &scope).await
+    }
+
+    async fn bind_again(&mut self, server: &Server, scope: &Group) -> anyhow::Result<()> {
+        let user = server.db.find_user(&self.person.name).await?.unwrap();
+        let list = server.db.device_list(user.id).await?.unwrap();
+        (self.slot, self.proof) =
+            bind_slot(&mut self.person.ws, &mut self.device, scope, &list).await?;
+        Ok(())
+    }
+
+    pub(super) async fn state_denied(&mut self, key: &RoomKey) {
+        send_room_as_is(
+            &mut self.person.ws,
+            RoomRequest::Group {
+                session: Some(self.proof.binding.challenge.session),
+                action: Box::new(Request::State { room: key.id() }),
+            },
+        )
+        .await;
+        error_saying(&mut self.person.ws, "current device, channel and account").await;
+    }
+
+    pub(super) async fn check_start(&mut self, key: &RoomKey) {
+        let Event::State { state } = self.ask(Request::State { room: key.id() }).await else {
+            panic!("lost group")
+        };
+        let signed = state.open(&self.origin.key).unwrap();
+        assert_eq!(signed.position.epoch, 1);
+        let actor = self.slot.admission(0, Some(0)).unwrap();
+        assert_eq!(signed.position.group, actor.group);
+        assert!(signed.matches_roster(&[actor]));
+    }
+    async fn rejected_start(&mut self, first: &Draft) {
+        let mutation = self.upload(first).await;
+        send_room_as_is(
+            &mut self.person.ws,
+            RoomRequest::Group {
+                session: Some(self.proof.binding.challenge.session),
+                action: Box::new(Request::Submit { mutation }),
+            },
+        )
+        .await;
+        error_saying(&mut self.person.ws, "current device, channel and account").await;
+    }
+}
+
+/// The host derives closability from channel authority. Even a
+/// correctly signed contact start cannot replace a channel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn channels_cannot_be_started_as_contacts() -> anyhow::Result<()> {
+    use hermod_proto::moderation::first_link;
+    for private in [false, true] {
+        let server = start().await;
+        server.db.set_admin("Kim", true).await?;
+        let admin = ChannelAdmin::named(&server.db, "Kim").await;
+        let key = if private {
+            RoomKey::random()
+        } else {
+            RoomKey::for_channel("Hiking", HOST, Reach::Local)
+        };
+        let mut kim = founder(&server, "Kim", &admin, &key).await;
+        if private {
+            kims_channel(&mut kim.person, &key).await;
+        } else {
+            let roster =
+                NextRoster::first(&key.id()).roster(vec![staff(&admin, "kim", Level::Owner)]);
+            send_room(
+                &mut kim.person.ws,
+                RoomRequest::ChannelCreate {
+                    name: "Hiking".into(),
+                    federated: false,
+                    roster: admin.0.sign_roster(&roster),
+                    rules: None,
+                },
+            )
+            .await;
+            assert!(matches!(
+                recv_room(&mut kim.person.ws).await,
+                RoomEvent::Channel { created: true, .. }
+            ));
+            kim.open(&key).await;
+        }
+        let verified = kim.discover().await;
+        let occupied = [kim.slot.admission(0, Some(0))?];
+        let base = Base {
+            channel: &Channel {
+                host: HOST.into(),
+                creation: Id::fresh(),
+                origin_hash: first_link(&key.id()),
+            },
+            at: &Position {
+                group: occupied[0].group.clone(),
+                epoch: 0,
+                revision: 1,
+                control_revision: 0,
+            },
+            installed: verified.active(),
+            occupied: &occupied,
+            previous: None,
+        };
+        let forged = kim.device.start_group(&key, &base, &kim.slot)?;
+        kim.rejected_start(&forged).await;
+        assert!(server.db.room(&key.id()).await?.is_none());
+        assert!(server.db.channel_by_room(&key.id()).await?.is_some());
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -845,16 +982,7 @@ async fn an_admin_without_an_admission_cannot_start_a_private_group() -> anyhow:
         first,
         ..
     } = draft_start(peer, key, scope).await?;
-    let mutation = ana.upload(&first).await;
-    send_room_as_is(
-        &mut ana.person.ws,
-        RoomRequest::Group {
-            session: Some(ana.proof.binding.challenge.session),
-            action: Box::new(Request::Submit { mutation }),
-        },
-    )
-    .await;
-    error_saying(&mut ana.person.ws, "current device, channel and account").await;
+    ana.rejected_start(&first).await;
     assert!(server.db.room(&room).await?.is_none());
     Ok(())
 }
@@ -1262,12 +1390,8 @@ pub(super) async fn private_pair(
     let owner = kim.person.secret.clone().unwrap();
     let peer = sam.person.secret.clone().unwrap();
     let scope = kim.device.fresh_group(&key, 1)?;
-    for member in [&mut kim, &mut sam] {
-        let user = server.db.find_user(&member.person.name).await?.unwrap();
-        let list = server.db.device_list(user.id).await?.unwrap();
-        (member.slot, member.proof) =
-            bind_slot(&mut member.person.ws, &mut member.device, &scope, &list).await?;
-    }
+    kim.bind_again(server, &scope).await?;
+    sam.bind_again(server, &scope).await?;
     let roster = NextRoster::first(&room).roster(vec![Admin {
         address: kim.person.address(),
         key: owner.identity_key(),

@@ -263,9 +263,6 @@ async fn send(ws: &mut Ws, msg: ClientMessage) {
 }
 
 async fn send_room(ws: &mut Ws, request: RoomRequest) {
-    if let Some(tree) = tree_before(&request) {
-        send(ws, ClientMessage::Room { request: tree }).await;
-    }
     send(
         ws,
         ClientMessage::Room {
@@ -276,27 +273,9 @@ async fn send_room(ws: &mut Ws, request: RoomRequest) {
 }
 
 /// As [`send_room`], with the request as it is: a `create_ticket`
-/// that nobody signed stays unsigned, and a `create` or `commit` goes
-/// with no tree before it.
+/// that nobody signed stays unsigned.
 async fn send_room_as_is(ws: &mut Ws, request: RoomRequest) {
     send(ws, ClientMessage::Room { request }).await;
-}
-
-/// The ratchet tree a device sends just before a `create` or `commit`
-/// for the epoch it makes ([`RoomRequest::Tree`]): one part, of bytes
-/// the server keeps as they come.
-fn tree_before(request: &RoomRequest) -> Option<RoomRequest> {
-    let (room, epoch) = match request {
-        RoomRequest::Create { room, .. } => (room, 0),
-        RoomRequest::Commit { room, epoch, .. } => (room, epoch + 1),
-        _ => return None,
-    };
-    Some(RoomRequest::Tree {
-        room: room.clone(),
-        epoch,
-        data: format!("tree {epoch}").into_bytes(),
-        more: false,
-    })
 }
 
 /// `request` as a member's device sends it: a `create_ticket` that the
@@ -2730,12 +2709,14 @@ async fn notes_wait_in_the_inbox_and_reach_every_device() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rooms_open_only_with_their_key() {
     let server = start().await;
-    let mut kim = connect(&server.url, "Kim").await;
     let mut sam = connect(&server.url, "Sam").await;
     let key = RoomKey::random();
+    let owner = ChannelAdmin::named(&server.db, "Kim").await;
+    let mut founder = group::founder(&server, "Kim", &owner, &key).await;
+    let kim = &mut founder.person;
 
     // Signing someone else's challenge, or claiming an id with a key of
     // one's own, gets nowhere.
@@ -2763,20 +2744,12 @@ async fn rooms_open_only_with_their_key() {
         recv_room(&mut kim.ws).await,
         RoomEvent::Error { .. }
     ));
-    send_room(
-        &mut kim.ws,
-        RoomRequest::Fetch {
-            room: key.id(),
-            from_epoch: None,
-        },
-    )
-    .await;
-    assert!(
-        matches!(recv_room(&mut kim.ws).await, RoomEvent::Rejected { .. }),
-        "not open"
-    );
+    // Even an authenticated binding cannot read state after a failed Open.
+    founder.state_denied(&key).await;
 
     // With the key: in, and the room's others are told only a number.
+    let mut kim = founder.person;
+    kim.secret = None;
     let kim_sub = kim.open(&key).await;
     let open = sam.open_request(&key, None);
     send_room(&mut sam.ws, open).await;
@@ -3884,7 +3857,9 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
     let server = start().await;
     server.db.set_admin("Kim", true).await.unwrap();
     server.db.set_admin("Sam", true).await.unwrap();
-    let (mut kim, mut sam, direct) = two_in_a_room(&server).await;
+    let pair = group::signed_contact(&server).await.unwrap();
+    let (mut founder, mut sam, direct) = (pair.kim, pair.sam.person, pair.key);
+    let kim = &mut founder.person;
     send_room(&mut sam.ws, RoomRequest::Close { room: direct.id() }).await;
     assert_eq!(
         recv_room(&mut kim.ws).await,
@@ -3963,50 +3938,18 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
         }
     );
     let channel = RoomKey::for_channel("Hiking", "example.org", hermod_proto::Reach::Local);
-    kim.open(&channel).await;
-    // Made closable, a channel's room could be wiped by whoever made it.
-    send_room(
-        &mut kim.ws,
-        RoomRequest::Create {
-            room: channel.id(),
-            group_info: vec![1],
-            closable: true,
-        },
-    )
-    .await;
-    assert!(
-        matches!(recv_room(&mut kim.ws).await, RoomEvent::Rejected { reason, .. } if reason.contains("cannot be closable"))
-    );
-    kim.open(&channel).await;
-    send_room(
-        &mut kim.ws,
-        RoomRequest::Create {
-            room: channel.id(),
-            group_info: vec![1],
-            closable: false,
-        },
-    )
-    .await;
-    recv_room(&mut kim.ws).await;
+    founder.bind_new(&server, &channel).await.unwrap();
+    founder.open(&channel).await;
+    let mut founder = founder.activated(&channel).await;
+    let kim = &mut founder.person;
     send_room(&mut kim.ws, RoomRequest::Close { room: channel.id() }).await;
     assert!(
         matches!(recv_room(&mut kim.ws).await, RoomEvent::Error { room: None, request: None, message } if message.contains("cannot be closed"))
     );
     assert!(server.db.room(&channel.id()).await.unwrap().is_some());
 
-    // The refused close has not authorized any reset.
-    send_room(
-        &mut kim.ws,
-        RoomRequest::Fetch {
-            room: channel.id(),
-            from_epoch: None,
-        },
-    )
-    .await;
-    assert!(matches!(
-        recv_room(&mut kim.ws).await,
-        RoomEvent::State { epoch: Some(0), .. }
-    ));
+    // The refused close preserves the exact group, epoch and roster.
+    founder.check_start(&channel).await;
     assert!(
         server
             .db
@@ -5382,23 +5325,6 @@ async fn private_channel(kim: &mut Person, key: &RoomKey, admin: &ChannelAdmin) 
     );
 }
 
-/// Starts the group of a channel's room `key`, which `person` has open.
-async fn start_group(person: &mut Person, key: &RoomKey) {
-    send_room(
-        &mut person.ws,
-        RoomRequest::Create {
-            room: key.id(),
-            group_info: b"group info".to_vec(),
-            closable: false,
-        },
-    )
-    .await;
-    assert!(matches!(
-        recv_room(&mut person.ws).await,
-        RoomEvent::Accepted { epoch: 0, .. }
-    ));
-}
-
 /// The next room event, which must be an error saying `says`.
 async fn error_saying(ws: &mut Ws, says: &str) {
     match recv_room(ws).await {
@@ -5427,7 +5353,9 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
     use hermod_proto::moderation::Policy;
     let server = start().await;
     server.db.set_admin("Kim", true).await.unwrap();
-    let (mut kim, mut sam, contact) = two_in_a_room(&server).await;
+    let pair = group::signed_contact(&server).await.unwrap();
+    let (mut founder, mut sam, contact) = (pair.kim, pair.sam.person, pair.key);
+    let kim = &mut founder.person;
     let admin = ChannelAdmin::local(&server.db).await;
 
     // A room already in use, by a conversation or a channel, cannot be
@@ -5475,7 +5403,9 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
     }
     let channel = RoomKey::random();
     let room = channel.id();
-    private_channel(&mut kim, &channel, &admin).await;
+    founder.bind_new(&server, &channel).await.unwrap();
+    let kim = &mut founder.person;
+    let admin = ChannelAdmin(kims_channel(kim, &channel).await);
     send_room(
         &mut sam.ws,
         RoomRequest::PrivateChannelCreate {
@@ -5508,23 +5438,9 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
         RoomEvent::Channel { name: None, .. }
     ));
 
-    // Opened like a contact conversation, but nobody can close it.
-    kim.open(&channel).await;
-    send_room(
-        &mut kim.ws,
-        RoomRequest::Create {
-            room: room.clone(),
-            group_info: vec![1],
-            closable: true,
-        },
-    )
-    .await;
-    assert!(
-        matches!(recv_room(&mut kim.ws).await, RoomEvent::Rejected { reason, .. } if reason.contains("cannot be closable"))
-    );
-    kim.open(&channel).await;
-    start_group(&mut kim, &channel).await;
-    let_in(&mut kim, &channel).await;
+    // Only the contact can be closed by another participant.
+    let mut kim = founder.begin(&channel).await;
+    let_in_as(&mut kim, &channel, &admin.0).await;
     let mut ana = connect(&server.url, "Ana").await;
     ana.open(&channel).await;
     recv_room(&mut kim.ws).await; // Ana joined
@@ -5602,7 +5518,10 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
     .await;
     wait_room(&mut kim.ws, |e| matches!(e, RoomEvent::Channel { .. })).await;
     let hiking = RoomKey::for_channel("Hiking", "example.org", hermod_proto::Reach::Local);
-    kim.open(&hiking).await;
+    assert!(matches!(
+        open_with(&mut kim, &hiking, None).await,
+        RoomEvent::Opened { .. }
+    ));
     send_room(
         &mut kim.ws,
         RoomRequest::SetPolicy {
@@ -5646,30 +5565,30 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
     assert_eq!(server.db.count_private_channels().await.unwrap(), 1);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_creation_leaves_an_open_private_channel_and_its_history_alone() {
     let server = start().await;
-    server.db.set_admin("Kim", true).await.unwrap();
-    let mut kim = connect(&server.url, "Kim").await;
+    server.db.set_admin("Sam", true).await.unwrap();
     let mut sam = connect(&server.url, "Sam").await;
     let lobby = RoomKey::for_channel("Lobby", "example.org", hermod_proto::Reach::Local);
     let private = RoomKey::from_bytes(lobby.to_bytes());
-    let early = sam.open_request(&lobby, None);
-    send_room(&mut sam.ws, early).await;
-    error_saying(&mut sam.ws, "do not have access").await;
-    let owner = ChannelAdmin::local(&server.db).await;
-    private_channel(&mut sam, &private, &owner).await;
-    sam.open(&private).await;
-    let_in(&mut sam, &private).await;
-    start_group(&mut sam, &private).await;
+    let owner = ChannelAdmin::named(&server.db, "Kim").await;
+    let mut founder = group::founder(&server, "Kim", &owner, &private).await;
+    let kim = &mut founder.person;
+    assert!(
+        matches!(open_with(kim,&lobby,None).await,RoomEvent::Error{message,..} if message.contains("do not have access"))
+    );
+    kims_channel(kim, &private).await;
+    let_in_as(kim, &private, &owner.0).await;
+    let mut founder = founder.activated(&private).await;
     server
         .db
-        .store_text(&private.id(), None, 1, 0, b"sealed")
+        .store_text(&private.id(), None, 1, 1, b"sealed")
         .await
         .unwrap();
     let admin = ChannelAdmin::local(&server.db).await;
     send_room(
-        &mut kim.ws,
+        &mut sam.ws,
         RoomRequest::ChannelCreate {
             federated: false,
             name: "Lobby".into(),
@@ -5679,7 +5598,7 @@ async fn public_creation_leaves_an_open_private_channel_and_its_history_alone() 
     )
     .await;
     assert!(matches!(
-        recv_room(&mut kim.ws).await,
+        recv_room(&mut sam.ws).await,
         RoomEvent::Channel { created: true, .. }
     ));
     assert!(server.db.room(&private.id()).await.unwrap().is_some());
@@ -5692,7 +5611,10 @@ async fn public_creation_leaves_an_open_private_channel_and_its_history_alone() 
         .unwrap();
     assert_eq!(name, None);
     assert_eq!(admins_of(&state.unwrap()), [owner.public()]);
-    let state = open_channel(&mut sam, &lobby).await;
+    founder.check_start(&private).await;
+    let mut kim = founder.person;
+    kim.secret = None;
+    let state = open_channel(&mut kim, &lobby).await;
     assert_eq!(admins_of(&state), [admin.public()]);
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6186,26 +6108,13 @@ async fn channels_move_to_a_new_key() {
     error_saying(&mut pair.kim.person.ws, "current device").await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn even_an_owner_cannot_change_channel_kind() {
     let server = start().await;
     server.db.set_admin("Kim", true).await.unwrap();
-    let mut kim = connect(&server.url, "Kim").await;
-    let admin = ChannelAdmin::local(&server.db).await;
-    let create = |name: &str, admin: &ChannelAdmin| RoomRequest::ChannelCreate {
-        federated: false,
-        name: name.into(),
-        roster: admin.first(&channel_room(name)),
-        rules: None,
-    };
-    send_room(&mut kim.ws, create("Hiking", &admin)).await;
-    assert!(matches!(
-        recv_room(&mut kim.ws).await,
-        RoomEvent::Channel { created: true, .. }
-    ));
-    let hiking = RoomKey::for_channel("Hiking", "example.org", hermod_proto::Reach::Local);
-    kim.open(&hiking).await;
-    start_group(&mut kim, &hiking).await;
+    let admin = ChannelAdmin::named(&server.db, "Kim").await;
+    let (mut founder, hiking) = group::Peer::hiking(&server, &admin).await;
+    let kim = &mut founder.person;
 
     let private = RoomKey::random();
     send_room(
@@ -6217,16 +6126,16 @@ async fn even_an_owner_cannot_change_channel_kind() {
             &private,
             None,
             1,
-            0,
+            1,
             b"note",
         ),
     )
     .await;
     move_refused(&mut kim.ws, "cannot change kind").await;
     assert!(server.db.moved_room(&hiking.id()).await.unwrap().is_none());
-    private_channel(&mut kim, &private, &admin).await;
-    kim.open(&private).await;
-    start_group(&mut kim, &private).await;
+    founder.bind_new(&server, &private).await.unwrap();
+    kims_channel(&mut founder.person, &private).await;
+    let mut kim = founder.begin(&private).await;
     let other = RoomKey::for_channel("Other", "example.org", hermod_proto::Reach::Local);
     send_room(
         &mut kim.ws,
@@ -6237,7 +6146,7 @@ async fn even_an_owner_cannot_change_channel_kind() {
             &other,
             Some("Other"),
             1,
-            0,
+            1,
             b"note",
         ),
     )
@@ -12206,12 +12115,10 @@ async fn the_rules_of_a_move_ban_nobody_of_the_movers_rank() {
 /// the account is put out of a channel while the device is away. The
 /// device names it when it comes back to open the room: turned away,
 /// it is not woken about the room any more.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_device_that_is_turned_away_is_woken_no_more() {
-    use hermod_proto::moderation::Level;
     let server = start().await;
     server.db.set_admin("Kim", true).await.unwrap();
-    let mut kim = connect(&server.url, "Kim").await;
     let mut ana = connect(&server.url, "Ana").await;
     let watch_request = |room: &str, watch: &str| {
         use base64::Engine;
@@ -12241,12 +12148,26 @@ async fn a_device_that_is_turned_away_is_woken_no_more() {
     };
 
     // Server staff restrict Ana from public channels while she is offline.
-    let hiking = plain_channel(&server.db, &mut kim, "Hiking").await;
-    start_group(&mut kim, &hiking).await;
-    ana.open(&hiking).await;
+    let owner = ChannelAdmin::named(&server.db, "Kim").await;
+    let (mut founder, hiking) = group::Peer::hiking(&server, &owner).await;
+    let sub = ana.open(&hiking).await;
+    assert_eq!(
+        recv_room(&mut founder.person.ws).await,
+        RoomEvent::Joined {
+            room: hiking.id(),
+            sub
+        }
+    );
     send_room(&mut ana.ws, watch_request(&hiking.id(), "ana-watch")).await;
     assert!(watches(&hiking.id(), 1).await, "the watch was not kept");
     drop(ana);
+    assert_eq!(
+        recv_room(&mut founder.person.ws).await,
+        RoomEvent::Left {
+            room: hiking.id(),
+            sub
+        }
+    );
     assert!(server.db.set_restricted("Ana", true).await.unwrap());
     assert_eq!(server.db.watches(&hiking.id()).await.unwrap().len(), 1);
     let mut ana = connect(&server.url, "Ana").await;
@@ -12262,35 +12183,11 @@ async fn a_device_that_is_turned_away_is_woken_no_more() {
 
     // Ana is put out of an invite-only channel: without a ticket she
     // is not let in again.
-    let mut sam = connect(&server.url, "Sam").await;
-    let owner = ChannelAdmin::named(&server.db, "Kim").await;
     let key = RoomKey::random();
     let room = key.id();
-    let roster = hermod_proto::moderation::NextRoster::first(&room).roster(vec![staff(
-        &owner,
-        "kim",
-        Level::Owner,
-    )]);
-    send_room(
-        &mut sam.ws,
-        RoomRequest::PrivateChannelCreate {
-            auth_key: key.auth_key(),
-            federated: false,
-            room: room.clone(),
-            roster: owner.0.sign_roster(&roster),
-            rules: None,
-        },
-    )
-    .await;
-    assert_eq!(
-        recv_room(&mut sam.ws).await,
-        RoomEvent::PrivateChannel { room: room.clone() }
-    );
-    assert!(matches!(
-        open_with(&mut sam, &key, None).await,
-        RoomEvent::Opened { .. }
-    ));
-    start_group(&mut sam, &key).await;
+    founder.bind_new(&server, &key).await.unwrap();
+    kims_channel(&mut founder.person, &key).await;
+    let _owner = founder.begin(&key).await;
     let ana_id = server.db.find_user("Ana").await.unwrap().unwrap().id;
     server.db.note_member(&room, ana_id).await.unwrap();
     assert!(matches!(

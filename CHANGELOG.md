@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Test channel starts with signed commits and the real tree transport. Reject attempts to start a public or private channel as a closable contact conversation.
+
 - Verify moves from signed groups. An Admin needs a verified place in the private channel to start the group, even when their account appears on the staff list.
 
 - Use the signed admissions in hosted groups to identify delisted devices, including offline ones. Opening a room alone gives it no device list.
