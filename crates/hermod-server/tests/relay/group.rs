@@ -126,7 +126,7 @@ impl Peer {
             proof,
         })
     }
-    async fn open(&mut self, key: &RoomKey) {
+    pub(super) async fn open(&mut self, key: &RoomKey) {
         let secret = self.person.secret.take();
         self.person.open(key).await;
         self.person.secret = secret;
@@ -776,6 +776,87 @@ struct FirstChange {
     verified: VerifiedProposer,
     at: Position,
     first: Draft,
+}
+
+/// Bind a real device before opening the channel. A move needs the
+/// policy signer's own place in the group, even for a channel Admin.
+pub(super) async fn founder(
+    server: &Server,
+    name: &str,
+    actor: &ChannelAdmin,
+    key: &RoomKey,
+) -> Peer {
+    let scope = Device::open(None)
+        .await
+        .unwrap()
+        .fresh_group(key, 1)
+        .unwrap();
+    Peer::bound(server, name, actor.0.clone(), &scope, key, None)
+        .await
+        .unwrap()
+}
+
+impl Peer {
+    /// Commit the starting epoch and keep using the same connection.
+    pub(super) async fn begin(self, key: &RoomKey) -> Person {
+        let scope = self.slot.admission(0, Some(0)).unwrap().group;
+        let FirstChange { mut kim, first, .. } =
+            draft_start(self, key.clone(), scope).await.unwrap();
+        let saved = kim.commit(&first).await.unwrap();
+        assert_eq!(saved.current.epoch, 1);
+        kim.person
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_admin_without_an_admission_cannot_start_a_private_group() -> anyhow::Result<()> {
+    let server = start().await;
+    let owner = ChannelAdmin::named(&server.db, "Kim").await;
+    let actor = ChannelAdmin::named(&server.db, "Ana").await;
+    let mut kim = connect(&server.url, "Kim").await;
+    let key = RoomKey::random();
+    let room = key.id();
+    let roster = NextRoster::first(&room).roster(vec![
+        staff(&owner, "kim", Level::Owner),
+        staff(&actor, "ana", Level::Admin),
+    ]);
+    send_room(
+        &mut kim.ws,
+        RoomRequest::PrivateChannelCreate {
+            auth_key: key.auth_key(),
+            federated: false,
+            room: room.clone(),
+            roster: owner.0.sign_roster(&roster),
+            rules: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_room(&mut kim.ws).await,
+        RoomEvent::PrivateChannel { .. }
+    ));
+    let mut peer = founder(&server, "Ana", &actor, &key).await;
+    peer.open(&key).await;
+    let id = server.db.find_user("Ana").await?.unwrap().id;
+    assert!(server.db.is_member(&room, id).await?);
+    let scope = peer.slot.admission(0, Some(0))?.group;
+    let FirstChange {
+        kim: mut ana,
+        first,
+        ..
+    } = draft_start(peer, key, scope).await?;
+    let mutation = ana.upload(&first).await;
+    send_room_as_is(
+        &mut ana.person.ws,
+        RoomRequest::Group {
+            session: Some(ana.proof.binding.challenge.session),
+            action: Box::new(Request::Submit { mutation }),
+        },
+    )
+    .await;
+    error_saying(&mut ana.person.ws, "current device, channel and account").await;
+    assert!(server.db.room(&room).await?.is_none());
+    Ok(())
 }
 
 async fn first_change(server: &Server) -> anyhow::Result<FirstChange> {

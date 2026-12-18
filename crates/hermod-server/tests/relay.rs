@@ -11456,30 +11456,28 @@ async fn asking_to_join_is_rate_limited() {
     quiet(&mut kim.ws).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_listing_and_its_requests_follow_a_private_channel_to_a_new_key() {
     use hermod_proto::AskResult;
     let server = start().await;
-    let mut kim = connect(&server.url, "Kim").await;
     let mut sam = connect(&server.url, "Sam").await;
     let mut ana = connect(&server.url, "Ana").await;
     let key = RoomKey::random();
     let room = key.id();
-    let secret = kims_channel(&mut kim, &key).await;
-    let admin = ChannelAdmin(secret.clone());
-    list_as(&mut kim, &secret, &key, "General", Some("All of it")).await;
-    assert!(matches!(
-        answer(&mut kim).await,
-        RoomEvent::ChannelListed { .. }
-    ));
+    let admin = ChannelAdmin::named(&server.db, "Kim").await;
+    let mut founder = group::founder(&server, "Kim", &admin, &key).await;
+    let kim = &mut founder.person;
+    let secret = kims_channel(kim, &key).await;
+    list_as(kim, &secret, &key, "General", Some("All of it")).await;
+    assert!(matches!(answer(kim).await, RoomEvent::ChannelListed { .. }));
     assert_eq!(ask_to_join(&mut ana, "General").await, AskResult::Sent);
-    assert_eq!(requests_told(&mut kim, &room).await, ["Ana@example.org"]);
+    assert_eq!(requests_told(kim, &room).await, ["Ana@example.org"]);
 
     // The channel moves to a new key and stays invite only: it is still
     // on the list, and whoever waited still waits.
-    start_group(&mut kim, &key).await;
+    let mut kim = founder.begin(&key).await;
     let new = RoomKey::random();
-    let request = move_request(&kim.challenge, &admin, &room, &new, None, 1, 0, b"note");
+    let request = move_request(&kim.challenge, &admin, &room, &new, None, 1, 1, b"note");
     send_room(&mut kim.ws, request).await;
     moved(&mut kim).await;
     // The room it left only says that the channel moved, and only to
@@ -11489,7 +11487,7 @@ async fn a_listing_and_its_requests_follow_a_private_channel_to_a_new_key() {
     let to_the_old_room = || RoomRequest::Message {
         room: room.clone(),
         item: hermod_proto::HistoryItem {
-            epoch: 0,
+            epoch: 1,
             data: b"anyone here".to_vec(),
         },
         data: b"anyone here".to_vec(),
@@ -11888,15 +11886,85 @@ async fn wait_room_long(ws: &mut Ws, pick: impl Fn(&RoomEvent) -> bool) -> RoomE
     }
 }
 
-/// A move to a new key is an admin's or an owner's. The server takes
-/// one from an admin. It does not take one from her that makes the
-/// channel public, nor a move from a moderator.
-#[tokio::test]
+/// The Admin earned her place by accepting an invitation. The
+/// appointment on its own cannot authorize the first MLS commit.
+async fn promote_ana(
+    server: &Server,
+    kim: &mut Person,
+    owner: &ChannelAdmin,
+    actor: &ChannelAdmin,
+    key: &RoomKey,
+) -> Person {
+    let mut founder = group::founder(server, "Ana", actor, key).await;
+    let_in_as(kim, key, &owner.0).await;
+    assert!(matches!(
+        open_with(&mut founder.person, key, Some(&test_ticket(key))).await,
+        RoomEvent::Opened { .. }
+    ));
+    let room = key.id();
+    let (_, state) = server.db.channel_by_room(&room).await.unwrap().unwrap();
+    let state = state.unwrap();
+    let current = state.admins(None).unwrap();
+    let mut team = current.roster.admins.clone();
+    team.push(staff(actor, "ana", hermod_proto::moderation::Level::Admin));
+    send_room(
+        &mut kim.ws,
+        RoomRequest::SetAdmins {
+            room: room.clone(),
+            roster: owner.0.sign_roster(&current.next().unwrap().roster(team)),
+            policy: owner.sign_policy_under(
+                &hermod_proto::moderation::Policy {
+                    room,
+                    version: 1,
+                    private: true,
+                    ..Default::default()
+                },
+                2,
+            ),
+        },
+    )
+    .await;
+    assert!(matches!(
+        answer(kim).await,
+        RoomEvent::ChannelChanged { .. }
+    ));
+    assert!(matches!(
+        answer(&mut founder.person).await,
+        RoomEvent::ChannelChanged { .. }
+    ));
+    founder.begin(key).await
+}
+
+/// A move under the second roster, after the promotion.
+fn after_promotion(
+    challenge: &[u8],
+    actor: &ChannelAdmin,
+    room: &str,
+    to: &RoomKey,
+    banned: Option<&str>,
+) -> RoomRequest {
+    let mut request = move_request(challenge, actor, room, to, None, 2, 1, b"note");
+    if let RoomRequest::MoveChannel { policy, .. } = &mut request {
+        *policy = actor.sign_policy_under(
+            &hermod_proto::moderation::Policy {
+                room: to.id(),
+                version: 2,
+                private: true,
+                banned: banned.into_iter().map(String::from).collect(),
+                ..Default::default()
+            },
+            2,
+        );
+    }
+    request
+}
+
+/// An Admin may rotate a private channel's key. A moderator may not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_admin_moves_a_channel_to_a_new_key() {
     use hermod_proto::moderation::Level;
     let server = start().await;
     let mut kim = connect(&server.url, "Kim").await;
-    let mut ana = connect(&server.url, "Ana").await;
     server.db.create_user("Bo", PASSWORD).await.unwrap();
     let mut bo = connect(&server.url, "Bo").await;
     let (kim_key, ana_key, bo_key) = (
@@ -11908,7 +11976,6 @@ async fn an_admin_moves_a_channel_to_a_new_key() {
     let room = key.id();
     let roster = hermod_proto::moderation::NextRoster::first(&room).roster(vec![
         staff(&kim_key, "kim", Level::Owner),
-        staff(&ana_key, "ana", Level::Admin),
         staff(&bo_key, "bo", Level::Moderator),
     ]);
     send_room(
@@ -11928,11 +11995,10 @@ async fn an_admin_moves_a_channel_to_a_new_key() {
     );
     let opened = |event: RoomEvent| matches!(event, RoomEvent::Opened { .. });
     assert!(opened(open_with(&mut kim, &key, None).await));
-    start_group(&mut kim, &key).await;
     // Sharing a name with a roster entry grants nothing. Only the
     // published account key can claim a staff place without a ticket.
     assert!(matches!(
-        open_with(&mut ana, &key, None).await,
+        open_with(&mut bo, &key, None).await,
         RoomEvent::TicketRefused {
             why: hermod_proto::TicketRefusal::Needed,
             ..
@@ -11950,14 +12016,14 @@ async fn an_admin_moves_a_channel_to_a_new_key() {
             server.db.find_user("Bo").await.unwrap().unwrap().id,
         )
         .await;
-    assert!(opened(open_with(&mut ana, &key, None).await));
+    let mut ana = promote_ana(&server, &mut kim, &kim_key, &ana_key, &key).await;
     assert!(opened(open_with(&mut bo, &key, None).await));
 
     // A moderator cannot rotate the private key.
     let new = RoomKey::random();
     send_room(
         &mut bo.ws,
-        move_request(&bo.challenge, &bo_key, &room, &new, None, 1, 0, b"x"),
+        after_promotion(&bo.challenge, &bo_key, &room, &new, None),
     )
     .await;
     move_refused(&mut bo.ws, "not signed by one of").await;
@@ -11987,7 +12053,7 @@ async fn an_admin_moves_a_channel_to_a_new_key() {
     // Her move to a new key is taken.
     send_room(
         &mut ana.ws,
-        move_request(&ana.challenge, &ana_key, &room, &new, None, 1, 0, b"note"),
+        after_promotion(&ana.challenge, &ana_key, &room, &new, None),
     )
     .await;
     let moved = wait_room(&mut ana.ws, |e| matches!(e, RoomEvent::Moved { .. })).await;
@@ -11996,9 +12062,9 @@ async fn an_admin_moves_a_channel_to_a_new_key() {
         RoomEvent::Moved {
             room: room.clone(),
             new_room: new.id(),
-            version: 1,
-            signature: ana_key.sign_move(&room, &new.id(), 1),
-            epoch: 0,
+            version: 2,
+            signature: ana_key.sign_move(&room, &new.id(), 2),
+            epoch: 1,
             data: b"note".to_vec(),
         }
     );
@@ -12018,12 +12084,11 @@ async fn an_admin_moves_a_channel_to_a_new_key() {
 /// had for whoever makes a channel next. That is an owner's alone: an
 /// admin's move is for a new key, which only an invite-only channel
 /// has.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_an_owner_gives_a_public_channel_another_name() {
     use hermod_proto::moderation::Level;
     let server = start().await;
     server.db.set_admin("Kim", true).await.unwrap();
-    let mut kim = connect(&server.url, "Kim").await;
     let mut ana = connect(&server.url, "Ana").await;
     let (kim_key, ana_key) = (
         ChannelAdmin::named(&server.db, "Kim").await,
@@ -12031,6 +12096,8 @@ async fn only_an_owner_gives_a_public_channel_another_name() {
     );
     let lobby = RoomKey::for_channel("Lobby", "example.org", hermod_proto::Reach::Local);
     let room = lobby.id();
+    let mut founder = group::founder(&server, "Kim", &kim_key, &lobby).await;
+    let kim = &mut founder.person;
     let roster = hermod_proto::moderation::NextRoster::first(&room).roster(vec![
         staff(&kim_key, "kim", Level::Owner),
         staff(&ana_key, "ana", Level::Admin),
@@ -12049,13 +12116,13 @@ async fn only_an_owner_gives_a_public_channel_another_name() {
         recv_room(&mut kim.ws).await,
         RoomEvent::Channel { created: true, .. }
     ));
-    kim.open(&lobby).await;
-    start_group(&mut kim, &lobby).await;
+    founder.open(&lobby).await;
+    let mut kim = founder.begin(&lobby).await;
     ana.open(&lobby).await;
 
     let foyer = RoomKey::for_channel("Foyer", "example.org", hermod_proto::Reach::Local);
     let rename = |challenge: &[u8], by: &ChannelAdmin| {
-        move_request(challenge, by, &room, &foyer, Some("Foyer"), 1, 0, b"x")
+        move_request(challenge, by, &room, &foyer, Some("Foyer"), 1, 1, b"x")
     };
     send_room(&mut ana.ws, rename(&ana.challenge, &ana_key)).await;
     move_refused(&mut ana.ws, "Only a channel Owner can do that.").await;
@@ -12070,12 +12137,11 @@ async fn only_an_owner_gives_a_public_channel_another_name() {
 /// set in place are held to: nobody keeps out one of the staff of
 /// their own rank or above, and whoever the new rules keep out is no
 /// member of the new room.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_rules_of_a_move_ban_nobody_of_the_movers_rank() {
-    use hermod_proto::moderation::{Level, Policy};
+    use hermod_proto::moderation::Level;
     let server = start().await;
     let mut kim = connect(&server.url, "Kim").await;
-    let mut ana = connect(&server.url, "Ana").await;
     let mut sam = connect(&server.url, "Sam").await;
     server.db.create_user("Bo", PASSWORD).await.unwrap();
     let (kim_key, ana_key, bo_key) = (
@@ -12087,7 +12153,6 @@ async fn the_rules_of_a_move_ban_nobody_of_the_movers_rank() {
     let room = key.id();
     let roster = hermod_proto::moderation::NextRoster::first(&room).roster(vec![
         staff(&kim_key, "kim", Level::Owner),
-        staff(&ana_key, "ana", Level::Admin),
         staff(&bo_key, "bo", Level::Admin),
     ]);
     send_room(
@@ -12107,24 +12172,13 @@ async fn the_rules_of_a_move_ban_nobody_of_the_movers_rank() {
     );
     let opened = |event: RoomEvent| matches!(event, RoomEvent::Opened { .. });
     assert!(opened(open_with(&mut kim, &key, None).await));
-    start_group(&mut kim, &key).await;
-    assert!(opened(open_with(&mut ana, &key, None).await));
+    let mut ana = promote_ana(&server, &mut kim, &kim_key, &ana_key, &key).await;
     // Sam is a member, and not on the staff.
     let sam_id = server.db.find_user("Sam").await.unwrap().unwrap().id;
     server.db.note_member(&room, sam_id).await.unwrap();
 
     let moving = |challenge: &[u8], to: &RoomKey, banned: &str| {
-        let mut request = move_request(challenge, &ana_key, &room, to, None, 1, 0, b"x");
-        if let RoomRequest::MoveChannel { policy, .. } = &mut request {
-            *policy = ana_key.sign_policy(&Policy {
-                room: to.id(),
-                version: 1,
-                private: true,
-                banned: vec![banned.into()],
-                ..Policy::default()
-            });
-        }
-        request
+        after_promotion(challenge, &ana_key, &room, to, Some(banned))
     };
     // Ana and Bo are both admins: her move does not keep him out. Nor
     // does it keep out their whole server, and with it the owner.
