@@ -207,6 +207,17 @@ async fn another_rotation_during_owner_review_keeps_the_remove_and_replaces_the_
     );
     let replacement = prepare(&s, &mut phone).await?;
     assert_ne!(one.signed.digest(), replacement.signed.digest());
+    assert!(phone.device.restart_room(one.draft.attempt()).is_err());
+    assert!(phone.device.draft(&one.room.id())?.is_none());
+    assert!(phone.device.retained(one.draft.actor()).is_err());
+    assert_eq!(
+        phone
+            .device
+            .saved_start(&one.state.authority.channel, &one.state.position.group)?
+            .unwrap()
+            .attempt,
+        *replacement.draft.attempt()
+    );
     assert!(matches!(
         replacement.send(server, phone.user).await?,
         Some(Event::WaitingForOwner { .. })

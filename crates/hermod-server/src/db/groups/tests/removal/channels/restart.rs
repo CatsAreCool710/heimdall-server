@@ -727,6 +727,13 @@ async fn close_during_review_transfers_only_to_an_accepted_successor_and_cancels
             let fresh = with_directory(&s, &mut member, &last).await?;
             assert_ne!(fresh.signed.digest(), one.signed.digest());
             assert_ne!(fresh.room.id(), one.room.id());
+            assert!(member.device.draft(&one.room.id())?.is_none());
+            assert!(member.device.restart_room(one.draft.attempt()).is_err());
+            assert!(member.device.retained(one.draft.actor()).is_err());
+            assert_eq!(
+                member.device.restart_room(fresh.draft.attempt())?,
+                fresh.room
+            );
             let reply = fresh.send(&s.server, member.user).await?;
             assert!(
                 matches!(reply,Some(Event::WaitingForOwner{owner,..}) if owner==member.session.binding().challenge.account)

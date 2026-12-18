@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Verify that rotation and succession clear a cancelled starter's tentative keys before the next review can take effect.
+
 - Restrict sealed restart invitation checks to continuing members present at ticket acceptance, for the exact pending review or accepted start.
 
 - Stage a remote member's private restart on the authenticated connection before the destination exists. Unknown and local-only rooms keep the same response.
