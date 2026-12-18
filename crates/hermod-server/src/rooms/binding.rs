@@ -490,7 +490,19 @@ async fn dispatch(
             };
             let room = &session.binding().challenge.room;
             let _writing = state.room_locks.lock(room).await;
-            if !state.rooms.lock().is_open(conn, room) {
+            // The old private room is gone on reconnect. These requests
+            // require a current binding and delivery rechecks the exact
+            // predecessor, continuing place, directory and exclusions.
+            let recovering = matches!(
+                &ask,
+                Request::RestartFollow { .. }
+                    | Request::RestartProof { .. }
+                    | Request::RestartKey { .. }
+            ) || matches!(&ask, Request::Fetch {manifest, ..}
+                    if manifest.object == hermod_proto::objects::Object::RestartEvidence
+                        && manifest.scope.operation == hermod_proto::binding::Operation::StartOver
+                        && manifest.scope.base == 0);
+            if !recovering && !state.rooms.lock().is_open(conn, room) {
                 return Ok(None);
             }
             if matches!(

@@ -442,7 +442,7 @@ pub(super) async fn answer(
             };
             room
         }
-        Request::RestartProof { attempt } => attempt.group.room.clone(),
+        Request::RestartProof { attempt, .. } => attempt.group.room.clone(),
         Request::RestartKey { request } => {
             let Some(r) = request.open(&who.key) else {
                 return Ok(None);
@@ -471,14 +471,34 @@ pub(super) async fn answer(
         {
             Ok(Some(access.result))
         }
-        Request::RestartProof { attempt } if *attempt == access.accepted => {
-            let Some((headers, _)) = access.retained(conn).await? else {
+        Request::RestartProof { attempt, anchor }
+            if *attempt == access.accepted
+                && anchor.matches(&bound.hub, attempt)
+                && anchor.receipt.digest() == access.receipt
+                && anchor.previous.channel == access.authority.channel
+                && anchor.previous.attempt.group == access.previous =>
+        {
+            let Some((mut headers, _)) = access.retained(conn).await? else {
                 return Ok(None);
             };
-            Ok(Some(Event::RestartProof {
+            match (headers.control.as_deref_mut(), &anchor.pin) {
+                (Some(control), Some(pin)) if access.authority.private => {
+                    if control.from_pin(pin).is_none() {
+                        return Ok(None);
+                    }
+                }
+                (None, None) if !access.authority.private => {}
+                _ => return Ok(None),
+            }
+            let event = Event::RestartProof {
                 headers: Box::new(headers),
                 recipient: Signed::sign(&place, signer).context("Invalid proof place")?,
-            }))
+            };
+            // Leave room for both the device and single-recipient link envelopes.
+            Ok(
+                (serde_json::to_vec(&event)?.len() <= hermod_proto::MAX_FRAME - 1024)
+                    .then_some(event),
+            )
         }
         Request::Fetch { manifest, index } => access.part(conn, manifest, *index).await,
         Request::RestartKey { request } => access.issue(conn, &who, request).await,

@@ -418,15 +418,42 @@ async fn owner_returns_two_starters_compete_and_the_receipt_survives_an_interrup
         let ask = Request::RestartResult {
             attempt: one.mutation.attempt.clone(),
         };
-        let Some(Event::Restarted {
-            receipt,
-            approval: applied,
-        }) = server.restart_state(user, &one.session, &ask).await?
+        let Some(Event::Restarted { receipt }) =
+            server.restart_state(user, &one.session, &ask).await?
         else {
             panic!("missing receipt");
         };
-        assert_eq!(applied, approval);
         let keys = crate::federation::keys::published(db, crate::history::now()).await?;
+        assert_eq!(
+            receipt.open(&keys[0].key).unwrap().approval,
+            approval.as_ref().map(|a| a.decision.digest())
+        );
+        let prior = s.start.head().open(&s.start.actor().device_key).unwrap();
+        let anchor = hermod_proto::restart::replay::Anchor {
+            previous: prior,
+            receipt: receipt.clone(),
+            pin: private.then(|| s.staff.admins(None).unwrap().pin),
+        };
+        let inspect = Request::RestartProof {
+            attempt: one.mutation.attempt.clone(),
+            anchor: Box::new(anchor.clone()),
+        };
+        let Some(Event::RestartProof { headers, .. }) =
+            server.restart_state(user, &one.session, &inspect).await?
+        else {
+            panic!("missing winning proof");
+        };
+        assert!(anchor.verify(
+            HOST,
+            &one.mutation.attempt,
+            &headers,
+            &keys,
+            crate::history::now()
+        ));
+        assert_eq!(
+            headers.control.as_ref().map(|c| &c.approval),
+            approval.as_ref()
+        );
         assert_eq!(
             receipt.open(&keys[0].key).unwrap().next,
             one.draft.head().digest()
@@ -434,8 +461,23 @@ async fn owner_returns_two_starters_compete_and_the_receipt_survives_an_interrup
         assert_eq!(reviews(db).await?, 0);
         if let Some(loser) = other {
             assert!(
-                matches!(loser.send(server,phone.user).await?,Some(Event::Restarted{receipt:winner,approval:other}) if winner==receipt && other==approval)
+                matches!(loser.send(server,phone.user).await?,Some(Event::Restarted{receipt:winner}) if winner==receipt)
             );
+            // The losing destination never became a room. Use the
+            // continuing device's authenticated predecessor binding.
+            assert!(
+                server
+                    .restart_state(phone.user, &loser.session, &inspect)
+                    .await?
+                    .is_none()
+            );
+            let Some(Event::RestartProof { headers: other, .. }) = server
+                .restart_state(phone.user, &phone.session, &inspect)
+                .await?
+            else {
+                panic!("missing proof for competing starter");
+            };
+            assert_eq!(other, headers);
             assert_eq!(
                 sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM group_uploads")
                     .fetch_one(&db.pool)
@@ -467,7 +509,11 @@ async fn a_returning_owner_reviews_the_old_group_before_obtaining_the_new_room()
     use hermod_mls::coverage::Frozen;
     use hermod_proto::{
         objects::Transfer,
-        restart::{Basis, approval::Review},
+        restart::{
+            Basis,
+            approval::{Review, Reviewer},
+            replay::Anchor,
+        },
     };
     let s = channel_room("bo", true, true).await?;
     let server = &s.server;
@@ -505,15 +551,22 @@ async fn a_returning_owner_reviews_the_old_group_before_obtaining_the_new_room()
             .await?
             .is_none()
     );
-    let Some(Event::Restarted { receipt, approval }) = server
+    let Some(Event::Restarted { receipt }) = server
         .restart_state(owner.user, &owner.session, &lookup)
         .await?
     else {
         panic!("no winning receipt on prior binding")
     };
-    assert_eq!(approval.as_ref(), Some(&approved));
+    let prior = s.start.head().open(&s.start.actor().device_key).unwrap();
+    let pin = s.staff.admins(None).unwrap().pin;
+    let expected = Anchor {
+        previous: prior.clone(),
+        pin: Some(pin.clone()),
+        receipt: receipt.clone(),
+    };
     let ask = Request::RestartProof {
         attempt: status.attempt.clone(),
+        anchor: Box::new(expected.clone()),
     };
     let Some(Event::RestartProof { headers, recipient }) = server
         .restart_state(owner.user, &owner.session, &ask)
@@ -525,7 +578,17 @@ async fn a_returning_owner_reviews_the_old_group_before_obtaining_the_new_room()
     let origin = keys[0].origin(HOST);
     assert_eq!(headers.state, draft.signed);
     assert_eq!(&headers.head, draft.draft.head());
-    let prior = s.start.head().open(&s.start.actor().device_key).unwrap();
+    assert!(expected.verify(
+        HOST,
+        &status.attempt,
+        &headers,
+        &keys,
+        crate::history::now()
+    ));
+    let control = headers.control.as_ref().unwrap();
+    assert_eq!(control.approval, approved);
+    assert_eq!(control.previous, s.staff);
+    let approved = &control.approval;
     let old = Base {
         at: &draft.state.position,
         channel: &s.channel,
@@ -546,8 +609,8 @@ async fn a_returning_owner_reviews_the_old_group_before_obtaining_the_new_room()
     };
     let review = Review {
         state: &draft.state,
-        channel: &s.staff,
-        assignment,
+        channel: &control.previous,
+        assignment: Reviewer::Owner(assignment),
         frozen: headers.state.digest(),
         request: &headers.request,
         next: &headers.head,
@@ -558,7 +621,7 @@ async fn a_returning_owner_reviews_the_old_group_before_obtaining_the_new_room()
         anchor: &prior,
         state: &headers.state,
         issuer: &origin,
-        approval: &approved,
+        approval: approved,
         receipt: &receipt,
         origin: &origin,
     };
@@ -588,9 +651,9 @@ async fn a_returning_owner_reviews_the_old_group_before_obtaining_the_new_room()
     assert_eq!(pending, request);
     assert_eq!(confirmed, recipient);
     let transition = Transition {
-        channel: &s.staff,
-        assignment,
-        approval: &approved,
+        channel: &control.previous,
+        reviewer: Reviewer::Member(&pin),
+        approval: approved,
         verified: &draft.verified,
         origin: &origin,
         receipt: &receipt,
@@ -695,6 +758,7 @@ async fn a_returning_owner_reviews_the_old_group_before_obtaining_the_new_room()
     .verify(&owner.device, &mut Delisted(&list, &origin))?;
     let trusted = Transition {
         verified: &checked,
+        reviewer: Reviewer::Owner(assignment),
         ..transition
     };
     let next = owner.device.request_restart_key(&trusted, &right)?;
@@ -760,6 +824,12 @@ async fn a_returning_owner_reviews_the_old_group_before_obtaining_the_new_room()
         .execute(&db.pool)
         .await?;
     db.retire_unopened(time).await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM restart_headers")
+            .fetch_one(&db.pool)
+            .await?,
+        0
+    );
     assert!(
         server
             .restart_state(owner.user, &owner.session, &ask)

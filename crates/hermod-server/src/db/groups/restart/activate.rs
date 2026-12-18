@@ -556,7 +556,6 @@ impl AppState {
         };
         let event = Event::Restarted {
             receipt: Signed::sign(&receipt, &signer).context("Invalid restart receipt")?,
-            approval,
         };
         let revision = renew(&mut tx, &live, room, auth, &authority).await?;
         let next = Position {
@@ -594,6 +593,12 @@ impl AppState {
             room,
             &checked,
             hermod_proto::restart::RestartHeaders {
+                control: approval.map(|approval| {
+                    Box::new(hermod_proto::restart::replay::Control {
+                        previous: checked.rules.state.clone(),
+                        approval,
+                    })
+                }),
                 state: checked.view.signed.clone(),
                 request,
                 head,

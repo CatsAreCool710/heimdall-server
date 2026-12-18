@@ -66,6 +66,12 @@ intends, not as a guarantee.
   Attempt records expire after 30 days. Incomplete uploads expire
   after ten minutes or on restart. A retired group leaves
   a generation number to prevent reuse of its messages.
+- **Private restart checks**. A continuing device can use its
+  previous room binding to check the signed rules and Owner approval
+  after the room closes. They expire with the replay headers. The
+  lasting receipt names the approval by digest. A follower verifies
+  the signed material in transit and discards it. This check reveals
+  no successor choices, invitation labels or room keys.
 - **History handed to someone who joins**: when a device joins a
   conversation, it sends a key it made for the purpose, and the server
   asks one member's device to hand it the keys of the history the
