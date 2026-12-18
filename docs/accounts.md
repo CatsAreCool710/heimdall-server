@@ -1185,6 +1185,12 @@ second copy sealed with the room key for members to check. A device
 returning to an occupied place must retain the same membership signer.
 Waiting removals hold new joins and renewals.
 
+An existing member who missed the successor's join can retrieve it
+through ordinary replay while it is available. A change of room key
+does not change the room in which the invitation was signed. A device
+that cannot verify the original admission keeps its previous trusted
+roster and waits. A succession receipt alone cannot replace the check.
+
 When every occupied device is due for removal, an eligible replacement
 can request a frozen view. The server verifies every signed Remove and
 its backing against the stored tree, including deferred batches. It

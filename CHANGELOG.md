@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Check a missed successor admission through ordinary MLS replay over a fresh federation link. Use the original room for invitation signatures across key changes.
+
 - Check the recipient's occupied MLS device for succession and handover. Notify the Owner when the last such device leaves and the offer lapses.
 
 - Check a private successor's continuing place at closure and the actual accepted grant on replay. Keep the outcome of a competing withdrawal across restart.

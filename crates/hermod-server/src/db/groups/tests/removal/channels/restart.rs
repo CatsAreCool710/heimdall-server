@@ -35,7 +35,7 @@ async fn saved_place(
         .invited_member(&base, leaf, &proof, |note| {
             let signer = reviewed.roster.admin(&owner.identity)?;
             (signer.level == Level::Owner && signer.address == note.ticket.as_ref()?.by)
-                .then_some(owner.identity)
+                .then_some((s.start.attempt().group.room.as_str(), owner.identity))
         })
         .unwrap();
     Ok(SavedPlace::new(

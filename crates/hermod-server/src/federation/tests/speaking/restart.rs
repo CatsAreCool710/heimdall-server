@@ -377,7 +377,7 @@ async fn join(
 }
 
 struct Reviewer<'a> {
-    kim: &'a mut Phone,
+    kim: Option<&'a mut Phone>,
     user: i64,
     prior: &'a ChannelState,
     pin: &'a hermod_proto::moderation::RosterPin,
@@ -449,17 +449,17 @@ async fn succeed(
         proposals: &[],
         replacement: None,
     };
-    assert_eq!(
-        reviewer
-            .kim
-            .device
-            .receive_change(room, &base, &delivery, |_, _| unreachable!())?,
-        hermod_e2ee::Applied::Merged
-    );
-    let (reader, _) = session(reviewer.kim, room, NET, &reviewer.kim.slot)?;
-    let ordinary = db
-        .read_join(reviewer.user, &reader, &at, draft.actor().leaf)
-        .await?;
+    let (reader, user) = if let Some(kim) = reviewer.kim {
+        assert_eq!(
+            kim.device
+                .receive_change(room, &base, &delivery, |_, _| unreachable!())?,
+            hermod_e2ee::Applied::Merged
+        );
+        (session(kim, room, NET, &kim.slot)?.0, reviewer.user)
+    } else {
+        (session(ana, room, ORG, &ana.slot)?.0, owner_id)
+    };
+    let ordinary = db.read_join(user, &reader, &at, draft.actor().leaf).await?;
     let mut places = old;
     places.push(draft.actor().clone());
     let joined = draft.head().open(&draft.actor().device_key).unwrap();
@@ -477,8 +477,10 @@ async fn succeed(
     let (member, proof) = room
         .invited_member(&current, draft.actor(), &ordinary, |n| {
             let signer = admins.roster.admin(&ana.login.account.identity)?;
-            (signer.level == Level::Owner && n.ticket.as_ref()?.by == signer.address)
-                .then_some(ana.login.account.identity)
+            (signer.level == Level::Owner && n.ticket.as_ref()?.by == signer.address).then_some((
+                reviewer.history[0].attempt().group.room.as_str(),
+                ana.login.account.identity,
+            ))
         })
         .unwrap();
     let admission = SavedPlace::new(
@@ -745,15 +747,30 @@ async fn restart(
 #[tokio::test(flavor = "multi_thread")]
 async fn kim_checks_anas_private_restart_across_two_servers_after_missing_activation()
 -> anyhow::Result<()> {
-    Box::pin(offline(false)).await
+    Box::pin(offline(Absence::Restart)).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn kim_checks_a_private_succession_missed_by_the_offline_follower() -> anyhow::Result<()> {
-    Box::pin(offline(true)).await
+    Box::pin(offline(Absence::Succession)).await
 }
 
-async fn offline(succession: bool) -> anyhow::Result<()> {
+#[tokio::test(flavor = "multi_thread")]
+async fn kim_misses_the_join_and_checks_it_by_ordinary_replay_on_a_fresh_link() -> anyhow::Result<()>
+{
+    Box::pin(offline(Absence::Join)).await
+}
+
+enum Absence {
+    Restart,
+    Succession,
+    Join,
+}
+
+async fn offline(absence: Absence) -> anyhow::Result<()> {
+    let succession = !matches!(absence, Absence::Restart);
+    let missed = matches!(absence, Absence::Join);
+
     let (here, there) = (place().await, place().await);
     let mut host = config(ORG, &here.base, &[(NET, &there.base)]);
     let mut home = config(NET, &there.base, &[(ORG, &here.base)]);
@@ -797,12 +814,14 @@ async fn offline(succession: bool) -> anyhow::Result<()> {
         .await?;
     let saved = staff.admins(None).unwrap().pin;
     let mut history = vec![draft];
+    let prior = staff.clone();
+    let installed = state.key_log.current_proposer().await?;
     let bo;
     let (owner, staff, prior_place) = if succession {
         let (own, _) = Box::pin(join(&state, &room, &mut kim, remote, &history)).await?;
         history.push(own);
         let reviewer = Reviewer {
-            kim: &mut kim,
+            kim: (!missed).then_some(&mut kim),
             user: remote,
             prior: &staff,
             history: &mut history,
@@ -810,34 +829,43 @@ async fn offline(succession: bool) -> anyhow::Result<()> {
         };
         let (successor, continued, admitted) =
             Box::pin(succeed(&state, &room, &group, &mut ana, reviewer)).await?;
-        replace(&local, &log, &group, &mut kim).await?;
-        assert!(
-            db.record_remote_list(
-                NET,
-                &kim.login.account,
-                &kim.list,
-                Some((remote, &room.id()))
-            )
-            .await?
-        );
+        if missed {
+            history.pop();
+        } else {
+            replace(&local, &log, &group, &mut kim).await?;
+            assert!(
+                db.record_remote_list(
+                    NET,
+                    &kim.login.account,
+                    &kim.list,
+                    Some((remote, &room.id()))
+                )
+                .await?
+            );
+        }
         bo = successor;
-        (&bo, continued, Some(admitted))
+        (&bo, continued, (!missed).then_some(admitted))
     } else {
         replace(&db, &state.key_log, &group, &mut ana).await?;
         (&ana, staff, None)
     };
-    let anchor = Box::pin(restart(
-        &state,
-        (owner, &ana.list),
-        &mut kim,
-        remote,
-        &room,
-        &staff,
-        &history,
-    ))
-    .await?;
+    let anchor = if missed {
+        None
+    } else {
+        Some(
+            Box::pin(restart(
+                &state,
+                (owner, &ana.list),
+                &mut kim,
+                remote,
+                &room,
+                &staff,
+                &history,
+            ))
+            .await?,
+        )
+    };
     let keys = keys::published(&db, now()).await?;
-    let accepted = anchor.receipt.open(&keys[0].key).unwrap();
     drop(state);
     drop(log);
     // No follower cache or open room survives. Use a new device binding
@@ -877,6 +905,21 @@ async fn offline(succession: bool) -> anyhow::Result<()> {
     )
     .await?;
     assert!(matches!(bound,Event::Bound{session,..} if session==challenge.session));
+    let Some(anchor) = anchor else {
+        let returning = Returning {
+            home: &app,
+            kim: &mut kim,
+            rx: &mut rx,
+            binding: &binding,
+        };
+        let verified =
+            Box::pin(returning.missed(&room, &history, &prior, &keys, &installed)).await?;
+        assert_eq!(verified, staff);
+        app.federation.as_ref().unwrap().left(kim.conn);
+        app.rooms.lock().disconnect(kim.conn);
+        return Ok(());
+    };
+    let accepted = anchor.receipt.open(&keys[0].key).unwrap();
     let lookup = Request::RestartFollow {
         channel: accepted.channel.clone(),
         previous: group.clone(),
@@ -965,4 +1008,222 @@ async fn offline(succession: bool) -> anyhow::Result<()> {
     app.federation.as_ref().unwrap().left(kim.conn);
     app.rooms.lock().disconnect(kim.conn);
     Ok(())
+}
+
+/// Kim has only the two heads that predate Bo's admission and her own
+/// pinned roster. Fetch the commit and the ordinary room-sealed copies
+/// over the link that missed the join, offer, acceptance and closure.
+struct Returning<'a> {
+    home: &'a AppState,
+    kim: &'a mut Phone,
+    rx: &'a mut OutRx,
+    binding: &'a hermod_proto::binding::Binding,
+}
+
+impl Returning<'_> {
+    async fn ask(&mut self, request: Request) -> anyhow::Result<Event> {
+        exchange_home(
+            self.home,
+            self.kim,
+            self.rx,
+            Some(self.binding.challenge.session),
+            request,
+        )
+        .await
+    }
+
+    async fn read(&mut self, manifest: Manifest) -> anyhow::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        for index in 0..manifest.count {
+            let Event::Part { part } = self
+                .ask(Request::Fetch {
+                    manifest: manifest.clone(),
+                    index,
+                })
+                .await?
+            else {
+                panic!("missing replay part")
+            };
+            assert_eq!(manifest, part.manifest);
+            assert_eq!(part.index, index);
+            bytes.extend(part.bytes);
+        }
+        assert!(manifest.matches(&bytes));
+        Ok(bytes)
+    }
+
+    async fn missed(
+        mut self,
+        room: &RoomKey,
+        old: &[Draft],
+        prior: &ChannelState,
+        keys: &[hermod_proto::federation::ServerKey],
+        installed: &hermod_proto::keylog::Proposer,
+    ) -> anyhow::Result<ChannelState> {
+        use hermod_proto::proposed::ReplayEvidence;
+        let pin = prior.admins(None).unwrap().pin;
+        let last = old.last().unwrap();
+        let previous = last.head().open(&last.actor().device_key).unwrap();
+        let channel = &previous.channel;
+        let binding = self.binding;
+        let attempt = |phone: &Phone| {
+            phone.device.request_succession(
+                binding,
+                channel.clone(),
+                previous.attempt.group.clone(),
+                pin.clone(),
+                None,
+            )
+        };
+        let pending = attempt(self.kim)?;
+        let reply = self.ask(pending.request()).await?;
+        assert!(matches!(reply, Event::Succession { .. }));
+        let mut asked = false;
+        assert!(
+            pending
+                .verify(&self.kim.device, self.binding, &reply, keys, |_| {
+                    asked = true;
+                    None
+                })
+                .is_none()
+        );
+        assert!(asked);
+        // A succession lookup is also allowed after retirement. Ordinary
+        // group replay requires opening the still-live room with its key.
+        let user = self.home.db.find_user("kim").await?.unwrap().id;
+        let at = clock();
+        let open = RoomRequest::Open {
+            room: room.id(),
+            hub: Some(ORG.into()),
+            at: Some(at),
+            auth_key: room.auth_key(),
+            proof: room.prove_remote(&[7; 32], ORG, &self.kim.login.account.address, at),
+            watch: None,
+            accept: None,
+            keep: None,
+        };
+        assert!(
+            crate::federation::follow::route(self.home, self.kim.conn, user, &[7; 32], open)
+                .await
+                .is_none()
+        );
+        let Some(Outbound::Text(bytes)) =
+            tokio::time::timeout(Duration::from_secs(25), self.rx.recv()).await?
+        else {
+            panic!("missing open reply")
+        };
+        assert!(
+            matches!(serde_json::from_str::<ServerMessage>(&bytes)?,ServerMessage::Room{event:RoomEvent::Opened{room:id,..}} if id==room.id())
+        );
+        let Event::State { state } = self.ask(Request::State { room: room.id() }).await? else {
+            panic!("missing state")
+        };
+        let at = state.open(&keys[0].key).unwrap().position;
+        let Event::Snapshot {
+            snapshot,
+            head: current,
+            ..
+        } = self
+            .ask(Request::Snapshot {
+                position: at.clone(),
+            })
+            .await?
+        else {
+            panic!("missing snapshot")
+        };
+        let Event::Commit { record, head } = self
+            .ask(Request::Replay {
+                position: at.clone(),
+                snapshot,
+                after: previous.epoch,
+            })
+            .await?
+        else {
+            panic!("missing ordinary replay")
+        };
+        assert_eq!(current, head);
+        let side: ReplayEvidence = serde_json::from_slice(
+            &self
+                .read(record.fetch(Object::ReplayEvidence).unwrap())
+                .await?,
+        )?;
+        let commit = self.read(record.fetch(Object::Commit).unwrap()).await?;
+        let copy = self.read(record.fetch(Object::SealedJoin).unwrap()).await?;
+        let a = &record.commit.attempt;
+        assert_eq!(a.group, previous.attempt.group);
+        assert_eq!(a.base, previous.epoch);
+        let before = Position {
+            group: a.group.clone(),
+            epoch: a.base,
+            revision: a.revision,
+            control_revision: a.control_revision,
+        };
+        let mut occupied: Vec<_> = old.iter().map(|d| d.actor().clone()).collect();
+        let base = Base {
+            channel,
+            at: &before,
+            previous: Some((last.head(), &previous)),
+            installed: Some(installed),
+            occupied: &occupied,
+        };
+        let change = hermod_e2ee::replay::Delivery {
+            attempt: a,
+            actor: &side.actor,
+            head: &head,
+            wire: &commit,
+            sealed_join: Some(&copy),
+            proposals: &side.proposals,
+            replacement: side.successor.as_ref(),
+        };
+        assert_eq!(
+            self.kim
+                .device
+                .receive_change(room, &base, &change, |_, _| unreachable!())?,
+            hermod_e2ee::Applied::Merged
+        );
+        let Event::Evidence { manifest } = self
+            .ask(Request::AdmissionProof {
+                position: at.clone(),
+                snapshot,
+                leaf: side.actor.leaf,
+            })
+            .await?
+        else {
+            panic!("missing ordinary admission")
+        };
+        let proof = serde_json::from_slice(&self.read(manifest).await?)?;
+        occupied.push(side.actor.clone());
+        let joined = head.open(&side.actor.device_key).unwrap();
+        let base = Base {
+            channel,
+            at: &at,
+            previous: Some((&head, &joined)),
+            installed: Some(installed),
+            occupied: &occupied,
+        };
+        let issuer = &old[0].actor().account;
+        let admins = prior.admins_at(Some(&pin), ORG, true).unwrap();
+        let (member, digest) = room
+            .invited_member(&base, &side.actor, &proof, |n| {
+                let owner = admins.roster.admin(&issuer.identity)?;
+                (owner.level == Level::Owner && n.ticket.as_ref()?.by == owner.address)
+                    .then_some((old[0].attempt().group.room.as_str(), issuer.identity))
+            })
+            .unwrap();
+        let evidence = SavedPlace::new(
+            member,
+            issuer.clone(),
+            digest,
+            a.control_revision,
+            None,
+            Grant::Unobserved,
+        );
+        let lookup = attempt(self.kim)?;
+        let answer = self.ask(lookup.request()).await?;
+        Ok(lookup
+            .verify(&self.kim.device, self.binding, &answer, keys, |_| {
+                Some(evidence.clone())
+            })
+            .expect("continuation from replayed join"))
+    }
 }
