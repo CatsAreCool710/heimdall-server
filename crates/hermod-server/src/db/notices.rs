@@ -384,12 +384,34 @@ pub(super) async fn ready(
     conn: &mut SqliteConnection,
     after: i64,
 ) -> anyhow::Result<Vec<(i64, ServerMessage)>> {
+    waiting(conn, after, None).await
+}
+
+impl Db {
+    /// A group change can lapse several grants. Wake each affected local
+    /// account at its oldest unacknowledged notice, in delivery order.
+    pub(crate) async fn room_notices(
+        &self,
+        room: &str,
+    ) -> anyhow::Result<Vec<(i64, ServerMessage)>> {
+        waiting(&mut *self.pool.acquire().await?, 0, Some(room)).await
+    }
+}
+
+async fn waiting(
+    conn: &mut SqliteConnection,
+    after: i64,
+    room: Option<&str>,
+) -> anyhow::Result<Vec<(i64, ServerMessage)>> {
     let rows=sqlx::query("SELECT a.account,u.identity,n.identity AS expected,n.body FROM member_notices n
         JOIN account_lifetimes a ON a.incarnation=n.lifetime JOIN users u ON u.id=a.account
         WHERE n.local AND n.sequence>?1 AND NOT u.disabled AND u.identity IS NOT NULL
+        AND (n.expires IS NULL OR n.expires>?2)
+        AND (?3 IS NULL OR n.creation=(SELECT h.creation FROM authority_heads h JOIN channels c
+            ON h.channel=c.id WHERE c.room_id=?3))
         AND NOT EXISTS(SELECT 1 FROM member_notices b WHERE b.local AND b.lifetime=n.lifetime
             AND b.identity=n.identity AND b.sequence<n.sequence AND (b.expires IS NULL OR b.expires>?2))")
-        .bind(after).bind(now()).fetch_all(conn).await?;
+        .bind(after).bind(now()).bind(room).fetch_all(conn).await?;
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
         let Ok(info) = serde_json::from_str::<IdentityInfo>(r.try_get("identity")?) else {

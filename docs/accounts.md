@@ -8,6 +8,13 @@ conversations or listen in: the server does not have that to show. See
 
 ## Staying connected
 
+When the Owner offers a handoff or names a successor, the server sends
+the signed offer to the candidate's connected first-party devices. It
+checks the current account lifetime and identity for live delivery and
+again at login. A former candidate cannot use an old offer after their
+last admitted device leaves. The Owner receives the lapse in the same
+ordered notice queue used for other channel changes.
+
 For an old group awaiting adoption, an existing device signs a
 separate opening claim using its saved membership key. The server
 checks the frozen position, account lifetime and current permission

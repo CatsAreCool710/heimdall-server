@@ -693,11 +693,33 @@ impl Db {
         &self,
         user: i64,
     ) -> anyhow::Result<Vec<hermod_proto::ServerMessage>> {
-        let rows=sqlx::query("SELECT d.grant_record,o.identity,u.identity AS recipient,a.incarnation
+        Ok(self
+            .pending_offers(Some(user), None)
+            .await?
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect())
+    }
+
+    /// Login selects one account. Live delivery selects only the exact
+    /// grant that was just committed, never an address supplied on wire.
+    async fn pending_offers(
+        &self,
+        user: Option<i64>,
+        offer: Option<Digest>,
+    ) -> anyhow::Result<Vec<(i64, hermod_proto::ServerMessage)>> {
+        let rows = sqlx::query(
+            "SELECT d.grant_record,o.identity,u.identity AS recipient,a.incarnation,a.account
             FROM channel_designations d JOIN channel_owners o ON d.holding=o.holding
             JOIN account_lifetimes a ON a.incarnation=d.candidate JOIN users u ON u.id=a.account
-            WHERE a.account=? AND d.acceptance IS NULL AND o.active AND NOT u.disabled AND u.identity IS NOT NULL
-            ORDER BY d.rowid LIMIT 32").bind(user).fetch_all(&self.pool).await?;
+            WHERE (a.account=? OR d.offer=?) AND d.acceptance IS NULL AND o.active
+            AND NOT u.disabled AND NOT u.pending AND u.identity IS NOT NULL
+            ORDER BY d.rowid LIMIT 32",
+        )
+        .bind(user)
+        .bind(offer.map(|o| o.0.to_vec()))
+        .fetch_all(&self.pool)
+        .await?;
         let mut out = Vec::new();
         for row in rows {
             let change: Signed<OwnerChange> = serde_json::from_slice(row.try_get("grant_record")?)?;
@@ -714,12 +736,29 @@ impl Db {
             if recipient.identity_key == candidate.identity
                 && candidate.incarnation.0 == row.try_get::<&[u8], _>("incarnation")?
             {
-                out.push(hermod_proto::ServerMessage::AccountControl {
-                    answer: Box::new(wire::AccountResult::Offer { change }),
-                });
+                out.push((
+                    row.try_get("account")?,
+                    hermod_proto::ServerMessage::AccountControl {
+                        answer: Box::new(wire::AccountResult::Offer { change }),
+                    },
+                ));
             }
         }
         Ok(out)
+    }
+
+    /// Called only after the matching success receipt. Duplicate delivery
+    /// is harmless. A withdrawn, lapsed or replaced offer is no longer live.
+    pub(crate) async fn new_offer(
+        &self,
+        mutation: &Mutation,
+    ) -> anyhow::Result<Vec<(i64, hermod_proto::ServerMessage)>> {
+        match serde_json::from_slice::<wire::Change>(&mutation.body)? {
+            wire::Change::Owner { request } | wire::Change::Conditional { request, .. } => {
+                self.pending_offers(None, Some(request.digest())).await
+            }
+            _ => Ok(Vec::new()),
+        }
     }
 
     pub(crate) async fn local_principal(
@@ -2918,6 +2957,11 @@ pub(super) mod tests {
             assert!(
                 matches!(pair.db.owner_submit(pair.kim,&session,&request).await?,Some(wire::Event::Received{request:d}) if d==request.digest())
             );
+            let live = pair.db.new_offer(&request).await?;
+            assert_eq!(live.len(), 1);
+            assert_eq!(live[0].0, pair.sam);
+            let saved = pair.db.offers(pair.sam).await?;
+            assert_eq!(live[0].1.to_json(), saved[0].to_json());
         }
         a.attempt = Id::fresh();
         let stale = device.authorize_change(&proof, a, body).unwrap();
@@ -3058,6 +3102,23 @@ pub(super) mod tests {
         assert_eq!(changes.len(), 2);
         assert!(changes.contains(&ChannelNotice::SuccessorLapsed { offer: successor }));
         assert!(changes.contains(&ChannelNotice::HandoverLapsed { offer: handoff }));
+        assert!(
+            pair.db
+                .pending_offers(None, Some(handoff))
+                .await?
+                .is_empty()
+        );
+        let live_notices = pair.db.room_notices(room()).await?;
+        assert_eq!(live_notices.len(), 1);
+        assert_eq!(live_notices[0].0, pair.kim);
+        assert_eq!(
+            live_notices[0].1.to_json(),
+            pair.db
+                .next_notice(pair.kim, None)
+                .await?
+                .unwrap()
+                .to_json()
+        );
         assert!(
             live.admits(&mut *pair.db.pool.acquire().await?, room(), &pair.candidate)
                 .await?

@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Deliver signed ownership offers and lapses to connected first-party devices. Keep the same pending decision available at the next login.
+
 - Check that a reconnecting member sends a queued departure to the original host and accepts only its matching receipt.
 
 - Verify recovery across two servers from a prior member's own saved group when only their replacement device can authenticate.

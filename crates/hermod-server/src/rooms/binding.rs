@@ -767,6 +767,8 @@ async fn dispatch(
                 {
                     state.rooms.lock().stop_paused();
                     let room = &session.binding().challenge.room;
+                    crate::db::deliver_notices(state, state.db.new_offer(&mutation).await?);
+                    crate::db::deliver_notices(state, state.db.room_notices(room).await?);
                     if let Some((_, Some(current))) = state.db.channel_by_room(room).await? {
                         super::channel_changed(state, room, current);
                     }
@@ -787,6 +789,9 @@ async fn dispatch(
             {
                 if mutation.attempt.operation == hermod_proto::binding::Operation::Renew {
                     crate::dues::assign(state, room, std::time::Instant::now()).await?;
+                }
+                if mutation.attempt.operation == hermod_proto::binding::Operation::Remove {
+                    crate::db::deliver_notices(state, state.db.room_notices(room).await?);
                 }
                 super::nomination::publish(state, room, history::now(), false).await?;
             }
