@@ -94,6 +94,19 @@ impl Peer {
                 key: device.device_key(),
             }],
         );
+        assert!(server.db.set_device_list(user, 1, &list, 0, &[]).await?);
+        Self::registered(server, name, secret, scope, device, &list, remember).await
+    }
+
+    async fn registered(
+        server: &Server,
+        name: &str,
+        secret: AccountSecret,
+        scope: &Group,
+        mut device: Device,
+        list: &hermod_proto::SignedDeviceList,
+        remember: Option<&str>,
+    ) -> anyhow::Result<Self> {
         let (mut ws, welcome) = first_reply(
             &server.url,
             password_login(name, remember, Some(device.id())),
@@ -108,9 +121,8 @@ impl Peer {
             unreachable!()
         };
         let origin = server_keys.into_iter().find(|k| k.valid_at(now())).unwrap();
-        assert!(server.db.set_device_list(user, 1, &list, 0, &[]).await?);
         let login = challenge(&mut ws).await;
-        let (slot, proof) = bind_slot(&mut ws, &mut device, scope, &list).await?;
+        let (slot, proof) = bind_slot(&mut ws, &mut device, scope, list).await?;
         let person = Person {
             ws,
             name: name.to_string(),
@@ -125,6 +137,22 @@ impl Peer {
             slot,
             proof,
         })
+    }
+    async fn unsubscribed(mut self, server: &Server, key: &RoomKey) -> anyhow::Result<Person> {
+        send_room(&mut self.person.ws, RoomRequest::Leave { room: key.id() }).await;
+        let user = server.db.find_user(&self.person.name).await?.unwrap();
+        let list = server.db.device_list(user.id).await?.unwrap();
+        let Event::Challenge { challenge: ch } =
+            self.ask(Request::Challenge { room: key.id() }).await
+        else {
+            panic!("missing challenge after Leave")
+        };
+        let proof = self.slot.proof(&self.device, HOST, &ch, &list)?;
+        assert!(
+            matches!(self.ask(Request::Bind{proof:Box::new(proof)}).await,Event::Bound{session,..} if session==ch.session)
+        );
+        self.person.secret = None;
+        Ok(self.person)
     }
     pub(super) async fn open(&mut self, key: &RoomKey) {
         let secret = self.person.secret.take();
@@ -171,7 +199,7 @@ impl Peer {
             panic!("missing tree")
         };
         assert_eq!(&position, base.at);
-        assert_eq!(signer_leaf, 0);
+        assert_eq!(signer_leaf, first.actor().leaf);
         assert_eq!(head, *first.head());
         let info = self.fetch(snapshot, &sealed_info).await?;
         assert_eq!(info, first.object(Object::SealedInfo).unwrap());
@@ -282,8 +310,11 @@ async fn den(server: &Server, owner: &AccountSecret) -> anyhow::Result<RoomKey> 
         level: Level::Owner,
     }]);
     let staff = ChannelState::start(&key.id(), owner.sign_roster(&roster)).unwrap();
-    let kim = server.db.find_user("Kim").await?.unwrap().id;
-    assert!(server.db.set_admin("Kim", true).await?);
+    let account = server.db.find_user("Kim").await?.unwrap();
+    let kim = account.id;
+    if account.role.is_none() {
+        assert!(server.db.set_admin("Kim", true).await?);
+    }
     assert!(
         server
             .db
@@ -292,7 +323,9 @@ async fn den(server: &Server, owner: &AccountSecret) -> anyhow::Result<RoomKey> 
             .unwrap()
             .is_some()
     );
-    assert!(server.db.set_admin("Kim", false).await?);
+    if account.role.is_none() {
+        assert!(server.db.set_admin("Kim", false).await?);
+    }
     Ok(key)
 }
 
@@ -1173,6 +1206,88 @@ async fn the_start_needs_the_whole_tree_for_this_attempt() -> anyhow::Result<()>
     let encoded = kim.fetch(snapshot, &tree).await?;
     assert!(!encoded.is_empty());
     Ok(())
+}
+
+/// Give each connection a real place before testing subscription,
+/// fan-out or speech. Leave the subscription and bind again with the
+/// same credential so the test still exercises Open and presence.
+pub(super) async fn speakers<const N: usize>(
+    server: &Server,
+    names: [&str; N],
+) -> anyhow::Result<([Person; N], RoomKey)> {
+    assert_eq!(names.first(), Some(&"Kim"));
+    let FirstChange {
+        mut kim,
+        key,
+        channel,
+        verified,
+        first,
+        ..
+    } = first_change(server).await?;
+    let mut position = kim.commit(&first).await?.current;
+    let mut people = vec![kim.unsubscribed(server, &key).await?];
+    let mut places = vec![first.actor().clone()];
+    let mut last = first;
+    let mut planned = Vec::new();
+    for name in names.into_iter().skip(1) {
+        let mut device = Device::open(None).await?;
+        device
+            .bind(&format!("{}@{HOST}", name.to_lowercase()))
+            .await?;
+        planned.push((name, device));
+    }
+    // The tablet and phone use the same account and different device
+    // and membership keys. Publish both in one signed directory write.
+    let mut accounts = std::collections::HashMap::new();
+    for (name, _) in &planned {
+        if let std::collections::hash_map::Entry::Vacant(place) = accounts.entry(*name) {
+            let secret = identity(server, name).await?;
+            let entries = planned
+                .iter()
+                .filter(|(n, _)| n == name)
+                .map(|(_, d)| DeviceEntry {
+                    device: d.id().to_string(),
+                    key: d.device_key(),
+                })
+                .collect();
+            let list =
+                secret.sign_device_list(&format!("{}@{HOST}", name.to_lowercase()), 1, entries);
+            let user = server.db.find_user(name).await?.unwrap();
+            assert!(server.db.set_device_list(user.id, 1, &list, 0, &[]).await?);
+            place.insert((secret, list));
+        }
+    }
+    for (name, mut device) in planned {
+        let (secret, list) = &accounts[name];
+        device.set_secret(secret.clone()).await?;
+        let mut peer = Peer::registered(
+            server,
+            name,
+            secret.clone(),
+            &position.group,
+            device,
+            list,
+            None,
+        )
+        .await?;
+        peer.open(&key).await;
+        let previous = last.head().open(&last.actor().device_key).unwrap();
+        let base = Base {
+            channel: &channel,
+            at: &position,
+            installed: verified.active(),
+            occupied: &places,
+            previous: Some((last.head(), &previous)),
+        };
+        let join = peer.join(&key, &base, &last, b"").await?;
+        let status = peer.commit(&join).await?;
+        assert_eq!(status.current.epoch, position.epoch + 1);
+        position = status.current;
+        places.push(join.actor().clone());
+        people.push(peer.unsubscribed(server, &key).await?);
+        last = join;
+    }
+    Ok((people.try_into().unwrap_or_else(|_| unreachable!()), key))
 }
 
 async fn prepare(server: &Server) -> anyhow::Result<Prepared> {

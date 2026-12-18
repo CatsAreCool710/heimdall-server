@@ -2782,13 +2782,12 @@ async fn rooms_open_only_with_their_key() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn posts_reach_the_room_or_one_connection() {
     let server = start().await;
-    let mut kim = connect(&server.url, "Kim").await;
-    let mut sam = connect(&server.url, "Sam").await;
-    let mut ana = connect(&server.url, "Ana").await;
-    let key = RoomKey::random();
+    let ([mut kim, mut sam, mut ana], key) = group::speakers(&server, ["Kim", "Sam", "Ana"])
+        .await
+        .unwrap();
     let kim_sub = kim.open(&key).await;
     let sam_sub = sam.open(&key).await;
     recv_room(&mut kim.ws).await;
@@ -2836,13 +2835,12 @@ async fn posts_reach_the_room_or_one_connection() {
     quiet(&mut kim.ws).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invisible_connections_are_not_shown_but_still_hear() {
     let server = start().await;
-    let mut kim = connect(&server.url, "Kim").await;
-    let mut sam = connect(&server.url, "Sam").await;
-    let mut ana = connect(&server.url, "Ana").await;
-    let key = RoomKey::random();
+    let ([mut kim, mut sam, mut ana], key) = group::speakers(&server, ["Kim", "Sam", "Ana"])
+        .await
+        .unwrap();
     let kim_sub = kim.open(&key).await;
 
     // Sam is invisible: opening the room tells nobody, though Sam is
@@ -3089,13 +3087,11 @@ async fn profiles_are_kept_sealed_and_handed_out_with_the_directory() {
 
 // --- talk -------------------------------------------------------------------
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn talk_reaches_the_room_one_at_a_time() {
     let server = start().await;
-    let mut kim = connect(&server.url, "Kim").await;
-    let mut sam = connect(&server.url, "Sam").await;
     let mut ana = connect(&server.url, "Ana").await;
-    let key = RoomKey::random();
+    let ([mut kim, mut sam], key) = group::speakers(&server, ["Kim", "Sam"]).await.unwrap();
     let kim_sub = kim.open(&key).await;
     sam.open(&key).await;
     recv_room(&mut kim.ws).await;
@@ -3179,14 +3175,14 @@ async fn talk_reaches_the_room_one_at_a_time() {
 /// a room is told at once, a room opened later says it, and a talk is
 /// held to what that quality sends: the server cannot hear the sound,
 /// only count it.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_talk_is_held_to_the_servers_highest_voice_quality() {
     use hermod_proto::moderation::{PacketLength, VoiceQuality};
     let server = start().await;
     server.db.set_owner("Kim", true).await.unwrap();
-    let mut kim = connect(&server.url, "Kim").await;
-    let mut sam = connect(&server.url, "Sam").await;
-    let key = RoomKey::random();
+    let ([mut kim, mut sam, mut ana], key) = group::speakers(&server, ["Kim", "Sam", "Ana"])
+        .await
+        .unwrap();
     let open = kim.open_request(&key, None);
     send_room(&mut kim.ws, open).await;
     let RoomEvent::Opened {
@@ -3202,7 +3198,6 @@ async fn a_talk_is_held_to_the_servers_highest_voice_quality() {
     recv_room(&mut kim.ws).await;
     // Each talks once: an account is also held to so many packets a
     // second, whatever is in them.
-    let mut ana = connect(&server.url, "Ana").await;
     ana.open(&key).await;
     recv_room(&mut kim.ws).await;
     recv_room(&mut sam.ws).await;
@@ -3319,7 +3314,7 @@ async fn a_talk_is_held_to_the_servers_highest_voice_quality() {
 /// where Medium is the highest, a talk that says Standard is refused,
 /// whatever its packets, though Standard in 40 ms packets is less data
 /// than Medium. A channel's rules set a lower highest the same way.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_quality_cap_refuses_a_higher_quality_at_any_packet_length() {
     use hermod_proto::moderation::{Policy, QualityRange, VoiceQuality};
     assert!(
@@ -3327,9 +3322,9 @@ async fn a_quality_cap_refuses_a_higher_quality_at_any_packet_length() {
     );
     let server = start().await;
     server.db.set_owner("Kim", true).await.unwrap();
-    let mut kim = connect(&server.url, "Kim").await;
-    let key = RoomKey::random();
-    kim.open(&key).await;
+    let signer = ChannelAdmin::named(&server.db, "Kim").await;
+    let (mut founder, key) = group::Peer::hiking(&server, &signer).await;
+    let kim = &mut founder.person;
     send(
         &mut kim.ws,
         ClientMessage::Admin(AdminRequest::SetSettings {
@@ -3364,16 +3359,18 @@ async fn a_quality_cap_refuses_a_higher_quality_at_any_packet_length() {
         &mut kim.ws,
         RoomRequest::ChannelCreate {
             federated: false,
-            name: "Hiking".into(),
-            roster: admin.first(&channel_room("Hiking")),
+            name: "Foothills".into(),
+            roster: admin.first(&channel_room("Foothills")),
             rules: None,
         },
     )
     .await;
     recv_room(&mut kim.ws).await;
-    let channel = RoomKey::for_channel("Hiking", "example.org", hermod_proto::Reach::Local);
+    let channel = RoomKey::for_channel("Foothills", "example.org", hermod_proto::Reach::Local);
     let room = channel.id();
-    kim.open(&channel).await;
+    founder.bind_new(&server, &channel).await.unwrap();
+    founder.open(&channel).await;
+    let mut kim = founder.begin(&channel).await;
     send_room(
         &mut kim.ws,
         RoomRequest::SetPolicy {
@@ -3403,15 +3400,14 @@ async fn a_quality_cap_refuses_a_higher_quality_at_any_packet_length() {
 /// for all its connections. A talk that ends and starts again at once,
 /// or goes on from another device, does not get two more seconds'
 /// worth through each time.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_talk_that_starts_again_does_not_start_its_limit_again() {
     use hermod_proto::moderation::VoiceQuality;
     let server = start().await;
     server.db.set_owner("Kim", true).await.unwrap();
-    let mut kim = connect(&server.url, "Kim").await;
-    let mut sam = connect(&server.url, "Sam").await;
-    let mut tablet = connect(&server.url, "Sam").await;
-    let key = RoomKey::random();
+    let ([mut kim, mut sam, mut tablet], key) = group::speakers(&server, ["Kim", "Sam", "Sam"])
+        .await
+        .unwrap();
     kim.open(&key).await;
     sam.open(&key).await;
     recv_room(&mut kim.ws).await;
@@ -3468,14 +3464,14 @@ async fn a_talk_that_starts_again_does_not_start_its_limit_again() {
 /// room opened later says it, and a talk in shorter packets loses what
 /// is past the count, however little is in each: the server cannot see
 /// a packet's length, only count packets.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_talk_is_held_to_the_servers_shortest_voice_packets() {
     use hermod_proto::moderation::{PacketLength, VoiceQuality};
     let server = start().await;
     server.db.set_owner("Kim", true).await.unwrap();
-    let mut kim = connect(&server.url, "Kim").await;
-    let mut sam = connect(&server.url, "Sam").await;
-    let key = RoomKey::random();
+    let ([mut kim, mut sam, mut ana], key) = group::speakers(&server, ["Kim", "Sam", "Ana"])
+        .await
+        .unwrap();
     let open = kim.open_request(&key, None);
     send_room(&mut kim.ws, open).await;
     let RoomEvent::Opened { packet_ms, .. } = recv_room(&mut kim.ws).await else {
@@ -3484,7 +3480,6 @@ async fn a_talk_is_held_to_the_servers_shortest_voice_packets() {
     assert_eq!(packet_ms, PacketLength::Ms10);
     sam.open(&key).await;
     recv_room(&mut kim.ws).await;
-    let mut ana = connect(&server.url, "Ana").await;
     ana.open(&key).await;
     recv_room(&mut kim.ws).await;
     recv_room(&mut sam.ws).await;
@@ -3571,7 +3566,7 @@ async fn a_talk_is_held_to_the_servers_shortest_voice_packets() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn long_turns_are_cut_off() {
     let server = start_with(Config {
         domain: "example.org".into(),
@@ -3579,9 +3574,7 @@ async fn long_turns_are_cut_off() {
         ..Config::default()
     })
     .await;
-    let mut kim = connect(&server.url, "Kim").await;
-    let mut sam = connect(&server.url, "Sam").await;
-    let key = RoomKey::random();
+    let ([mut kim, mut sam], key) = group::speakers(&server, ["Kim", "Sam"]).await.unwrap();
     kim.open(&key).await;
     sam.open(&key).await;
     recv_room(&mut kim.ws).await;
@@ -3598,12 +3591,10 @@ async fn long_turns_are_cut_off() {
     assert_eq!(recv_room(&mut sam.ws).await, ended);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn talker_disconnect_frees_the_floor() {
     let server = start().await;
-    let mut kim = connect(&server.url, "Kim").await;
-    let mut sam = connect(&server.url, "Sam").await;
-    let key = RoomKey::random();
+    let ([mut kim, mut sam], key) = group::speakers(&server, ["Kim", "Sam"]).await.unwrap();
     let kim_sub = kim.open(&key).await;
     sam.open(&key).await;
     recv_room(&mut kim.ws).await;
@@ -3643,7 +3634,7 @@ async fn closed_with(ws: &mut Ws) -> Option<u16> {
     code
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stopping_tells_everyone_ends_turns_and_closes_as_going_away() {
     let db = Db::open_in_memory().await.unwrap();
     for name in ["Kim", "Sam"] {
@@ -3668,9 +3659,11 @@ async fn stopping_tells_everyone_ends_turns_and_closes_as_going_away() {
         },
     ));
 
-    let mut kim = connect(&url, "Kim").await;
-    let mut sam = connect(&url, "Sam").await;
-    let key = RoomKey::random();
+    let server = Server {
+        url: url.clone(),
+        db: db.clone(),
+    };
+    let ([mut kim, mut sam], key) = group::speakers(&server, ["Kim", "Sam"]).await.unwrap();
     kim.open(&key).await;
     sam.open(&key).await;
     recv_room(&mut kim.ws).await;
