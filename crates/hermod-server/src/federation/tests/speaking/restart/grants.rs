@@ -119,6 +119,34 @@ impl Later {
         };
         assert_eq!(&pending, request);
         assert_eq!(&place, right.signed);
+        // Bo has an active request and a confirmed new leaf, but was
+        // absent from the prior tree when Kim accepted her invitation.
+        // The transition supplied by this fixture gives him no right
+        // to recover a label from either grant request.
+        let Basis::Invitation { proof: digest } = right.place.basis else {
+            unreachable!()
+        };
+        let scope = hermod_proto::restart::invitation::Scope {
+            channel: right.place.authority.channel.clone(),
+            previous: transition.verified.state().position.group.clone(),
+            frozen: transition.verified.frozen(),
+            attempt: self.active.first.attempt().clone(),
+            place: digest,
+            review: hermod_proto::restart::invitation::Review::Recipient {
+                receipt: transition.receipt.digest(),
+                request: pending.digest(),
+            },
+        };
+        let lookup = self
+            .bo
+            .device
+            .request_restart_invitation(bound.binding(), scope)?;
+        assert!(
+            state
+                .restart_state(self.user, &bound, &lookup.request())
+                .await?
+                .is_none()
+        );
         let Some(Event::State { state: signed }) = state.group_state(self.user, &bound).await?
         else {
             panic!("missing live state")

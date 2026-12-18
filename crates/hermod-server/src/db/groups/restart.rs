@@ -378,6 +378,19 @@ impl AppState {
             ))
             .await;
         }
+        if let Request::RestartInvitation { request } = ask
+            && !request.lookup(session.binding(), now()).is_some_and(|q| {
+                matches!(
+                    q.scope.review,
+                    hermod_proto::restart::invitation::Review::Approval { .. }
+                )
+            })
+        {
+            return Box::pin(delivery::invitations::read(
+                &mut tx, session, request, &signer, None,
+            ))
+            .await;
+        }
         if delivery::handles(ask) {
             let event = delivery::answer(&mut tx, session, ask, &signer).await?;
             tx.commit().await?;
@@ -425,6 +438,16 @@ impl AppState {
                 })
             }
             Request::Fetch { manifest, index } => checked.view.part(state, manifest, *index),
+            Request::RestartInvitation { request } => {
+                Box::pin(delivery::invitations::read(
+                    &mut tx,
+                    session,
+                    request,
+                    &signer,
+                    Some((&live, &checked)),
+                ))
+                .await?
+            }
             Request::RestartReview { position }
                 if position == &live.at && state.authority.private =>
             {

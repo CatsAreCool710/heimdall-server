@@ -599,6 +599,7 @@ async fn dispatch(
         Request::RestartState { .. }
         | Request::Succession { .. }
         | Request::RetiredHandshake { .. }
+        | Request::RestartInvitation { .. }
         | Request::RestartFollow { .. }
         | Request::RestartProof { .. }
         | Request::RestartKey { .. }
@@ -624,6 +625,7 @@ async fn dispatch(
                 Request::RestartFollow { .. }
                     | Request::Succession { .. }
                     | Request::RetiredHandshake { .. }
+                    | Request::RestartInvitation { .. }
                     | Request::RestartProof { .. }
                     | Request::RestartKey { .. }
             ) || matches!(&ask, Request::Fetch {manifest, ..}
@@ -638,6 +640,7 @@ async fn dispatch(
                 Request::RestartState { .. }
                     | Request::Succession { .. }
                     | Request::RetiredHandshake { .. }
+                    | Request::RestartInvitation { .. }
                     | Request::RestartFollow { .. }
                     | Request::RestartProof { .. }
                     | Request::RestartKey { .. }

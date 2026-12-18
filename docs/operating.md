@@ -17,6 +17,24 @@ A disconnect or an expired binding requires a new staging request.
 The ordinary upload size and expiry limits apply. No operator
 action or exception to the rules for opening rooms is needed.
 
+If the starter or a returning member no longer has a device in
+the old group, a reviewer may need the original signed invitation
+and acceptance. Migration 0058 records the epoch of a successful
+private ticket opening. It adds no copy of the ticket or label.
+The host checks the original audience and current access together.
+It seals the answer to one request on an authenticated connection.
+A later join, including a later appointment as Owner, gives no
+right to an earlier label.
+
+An acceptance at epoch n can be reviewed by someone present in n.
+Replaying the handshake into n requires an earlier admission.
+Separate reader records enforce those limits and expire separately.
+
+Replacing or losing the place deletes its entry. Replay expiry,
+the end of the channel and another restart also end delivery.
+The 30-day and 64-commit limits span the restart. Missing proof
+leaves the review waiting. Staff cannot override it.
+
 ### Delivering account changes
 
 Migration 0047 replaces the old queue of device-list tasks. It

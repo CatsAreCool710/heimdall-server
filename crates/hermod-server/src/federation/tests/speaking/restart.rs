@@ -778,6 +778,67 @@ async fn restart(
         next: &head,
         starter: &starter,
     };
+    // Kim's opening precedes her MLS commit. Ana can verify it even
+    // from a replacement phone. Bo joined later, so becoming Owner
+    // must not give him the old label.
+    use hermod_proto::restart::invitation::{Review as Action, Scope as Inquiry};
+    let inquiry = |action| {
+        let Basis::Invitation { proof } = right.place.basis else {
+            unreachable!()
+        };
+        Inquiry {
+            previous: snapshot.position.group.clone(),
+            channel: prior.channel.clone(),
+            attempt: draft.attempt().clone(),
+            frozen: frozen.digest(),
+            place: proof,
+            review: action,
+        }
+    };
+    let check_invitation = async |scope: Inquiry| -> anyhow::Result<()> {
+        let ask = owner
+            .device
+            .request_restart_invitation(holder.binding(), scope.clone())?;
+        let answer = state.restart_state(local, &holder, &ask.request()).await?;
+        if succession {
+            assert!(answer.is_none(), "a later Owner learned a prior invitation");
+        } else {
+            let event = answer.expect("original member can check Kim");
+            assert!(!serde_json::to_string(&event)?.contains("Evening group"));
+            let facts = ask.receive(&owner.device, holder.binding(), &scope, &keys, &event)?;
+            assert_eq!(
+                facts.note.ticket.as_ref().unwrap().label.as_deref(),
+                Some("Evening group")
+            );
+            assert!(facts.matches(
+                &scope,
+                right.place,
+                &room.id(),
+                &owner.login.account.identity,
+                now(),
+                |_| false
+            ));
+        }
+        Ok(())
+    };
+    let invited = matches!(right.place.basis, Basis::Invitation { .. });
+    if invited {
+        let scope = inquiry(Action::Approval {
+            start: request.digest(),
+        });
+        let mut wrong = scope.clone();
+        wrong.place.0[0] ^= 1;
+        let bad = owner
+            .device
+            .request_restart_invitation(holder.binding(), wrong)?;
+        assert!(
+            state
+                .restart_state(local, &holder, &bad.request())
+                .await?
+                .is_none()
+        );
+        Box::pin(check_invitation(scope)).await?;
+    }
     let approval = owner
         .device
         .secret()
@@ -806,6 +867,24 @@ async fn restart(
     else {
         panic!("missing receipt")
     };
+    if invited {
+        Box::pin(check_invitation(inquiry(Action::Starter {
+            receipt: receipt.digest(),
+        })))
+        .await?;
+        let stale = owner.device.request_restart_invitation(
+            holder.binding(),
+            inquiry(Action::Approval {
+                start: request.digest(),
+            }),
+        )?;
+        assert!(
+            state
+                .restart_state(local, &holder, &stale.request())
+                .await?
+                .is_none()
+        );
+    }
     Ok(Activated {
         room: next,
         first: draft,
@@ -899,7 +978,10 @@ async fn offline(absence: Absence) -> anyhow::Result<()> {
         &room.id(),
         &ana.login.account.address,
         (&ticket.hash(), &ticket.key()),
-        &TicketTerms::default(),
+        &TicketTerms {
+            label: Some("Evening group".into()),
+            ..Default::default()
+        },
         clock(),
     );
     let accepted = kim.device.secret().unwrap().sign_join_accept(

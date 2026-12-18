@@ -6,7 +6,7 @@ use hermod_proto::objects::REPLAY_COMMITS;
 use hermod_proto::restart::StartOver;
 use hermod_proto::restart::handshake::{self, Delivery, Handshake, Lookup};
 
-fn reader(receipt: Digest, who: &Account) -> Digest {
+pub(super) fn reader(receipt: Digest, who: &Account) -> Digest {
     Digest::of(
         "prior handshake reader",
         &[

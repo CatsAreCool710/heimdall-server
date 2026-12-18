@@ -3,6 +3,7 @@
 //! Never use the name of a channel to associate them.
 use super::*;
 pub(super) mod handshakes;
+pub(super) mod invitations;
 use hermod_proto::{
     binding::Group,
     control::Authority,

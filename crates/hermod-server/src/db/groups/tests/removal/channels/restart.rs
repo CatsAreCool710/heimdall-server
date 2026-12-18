@@ -914,6 +914,44 @@ async fn a_later_responder_can_finish_a_private_restart_with_the_starter_offline
     Box::pin(deliver_restart(true)).await
 }
 
+// An acceptance without an MLS join still has a disclosure cutoff.
+// A restart cannot refresh it or let a replacement place inherit it.
+async fn invitation_limits(db: &Db, room: &str) -> anyhow::Result<()> {
+    use hermod_proto::objects::{REPLAY_COMMITS, REPLAY_DAYS};
+    let (time, elapsed): (i64, i64) =
+        sqlx::query_as("SELECT accepted,last_epoch-epoch FROM invitation_windows WHERE room=?")
+            .bind(room)
+            .fetch_one(&db.pool)
+            .await?;
+    let end = time + i64::try_from(REPLAY_DAYS)? * 86400;
+    let last = i64::try_from(REPLAY_COMMITS)? - elapsed;
+    let count = "SELECT (SELECT count(*) FROM invitation_windows),(SELECT count(*) FROM invitation_readers)";
+    for (epoch, at) in [(1, end), (last, time)] {
+        let mut tx = db.pool.begin().await?;
+        for (e, t, want) in [(last - 1, end - 1, 1), (epoch, at, 0)] {
+            crate::db::groups::replay::prune(&mut tx, room, e, t).await?;
+            let counts: (i64, i64) = sqlx::query_as(count).fetch_one(&mut *tx).await?;
+            assert_eq!(counts, (want, want));
+        }
+        tx.rollback().await?;
+    }
+    let mut tx = db.pool.begin().await?;
+    sqlx::query(
+        "DELETE FROM account_places WHERE channel=(SELECT id FROM channels WHERE room_id=?)",
+    )
+    .bind(room)
+    .execute(&mut *tx)
+    .await?;
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64)>(count)
+            .fetch_one(&mut *tx)
+            .await?,
+        (0, 0)
+    );
+    tx.rollback().await?;
+    Ok(())
+}
+
 async fn deliver_restart(later: bool) -> anyhow::Result<()> {
     use hermod_e2ee::{
         admission::{Gate, Review as AdmissionReview},
@@ -971,6 +1009,7 @@ async fn deliver_restart(later: bool) -> anyhow::Result<()> {
     else {
         panic!("no winning receipt on prior binding")
     };
+    invitation_limits(db, &status.attempt.group.room).await?;
     let prior = s.start.head().open(&s.start.actor().device_key).unwrap();
     let pin = s.staff.admins(None).unwrap().pin;
     let expected = Anchor {

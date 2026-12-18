@@ -31,6 +31,15 @@ pub(super) async fn prune(
     .bind(i64::try_from(REPLAY_COMMITS)?)
     .execute(&mut *conn)
     .await?;
+    sqlx::query(
+        "DELETE FROM invitation_windows WHERE room=? AND (accepted<=? OR last_epoch-epoch+?>=?)",
+    )
+    .bind(room)
+    .bind(cutoff(now))
+    .bind(epoch)
+    .bind(i64::try_from(REPLAY_COMMITS)?)
+    .execute(&mut *conn)
+    .await?;
     sqlx::query("DELETE FROM group_replay WHERE room=? AND (epoch<=? OR accepted<=?)")
         .bind(room)
         .bind(epoch - i64::try_from(REPLAY_COMMITS)?)

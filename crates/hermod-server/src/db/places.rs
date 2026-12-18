@@ -586,6 +586,56 @@ pub(super) async fn continuing(
     }
 }
 
+/// Recover only the originally signed facts of the *same* continuing
+/// invitation. The caller also checks the audience in this transaction.
+pub(super) async fn invitation(
+    conn: &mut SqliteConnection,
+    room: &str,
+    scope: &hermod_proto::restart::invitation::Scope,
+    current: &hermod_proto::restart::Place,
+) -> anyhow::Result<Option<hermod_proto::restart::invitation::Invitation>> {
+    let who = &current.account;
+    let Some(row) = sqlx::query(
+        "SELECT p.place,p.evidence FROM account_places p JOIN channels c ON c.id=p.channel
+        WHERE c.name IS NULL AND c.room_id=? AND p.address=? AND p.lifetime=? AND p.identity=?",
+    )
+    .bind(room)
+    .bind(&who.address)
+    .bind(who.incarnation.0.as_slice())
+    .bind(who.identity.as_slice())
+    .fetch_optional(conn)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let origin: Admission = serde_json::from_slice(row.try_get("place")?)?;
+    let proof: Evidence = serde_json::from_slice(row.try_get("evidence")?)?;
+    if !proof.valid(&origin, who)
+        || origin.creation != scope.channel.creation
+        || current.listener != origin.listener
+    {
+        return Ok(None);
+    }
+    let answer = hermod_proto::restart::invitation::Invitation {
+        room: origin.room.clone(),
+        note: hermod_proto::JoinNote {
+            ticket: Some(proof.ticket),
+            accept: Some(proof.accept),
+        },
+        keep: proof.kept.as_ref().and_then(|k| k.action.clone()),
+    };
+    Ok(answer
+        .matches(
+            scope,
+            current,
+            &origin.room,
+            &origin.issuer,
+            crate::history::now(),
+            |_| proof.kept.is_some(),
+        )
+        .then_some(answer))
+}
+
 pub(super) async fn revoke(
     conn: &mut SqliteConnection,
     user: i64,

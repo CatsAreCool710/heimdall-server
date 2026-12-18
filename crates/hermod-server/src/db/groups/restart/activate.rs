@@ -564,6 +564,15 @@ impl AppState {
             time,
         ))
         .await?;
+        Box::pin(delivery::invitations::save(
+            &mut tx,
+            &live,
+            room,
+            state.snapshot,
+            receipt.digest(),
+            time,
+        ))
+        .await?;
         let event = Event::Restarted { receipt };
         let revision = renew(&mut tx, &live, room, auth, &authority).await?;
         let next = Position {

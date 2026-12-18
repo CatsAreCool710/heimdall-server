@@ -86,6 +86,22 @@ impl Db {
         .await?;
         super::places::revoke(&mut tx, user_id, Some(room)).await?;
         super::places::recover(&mut tx, room, Some(user_id)).await?;
+        // Capture the actual opening, never a later directory refresh,
+        // reconstructed admission, or timestamp supplied by a client.
+        sqlx::query(
+            "INSERT INTO invitation_windows(channel,address,room,anchor,epoch,accepted)
+            SELECT p.channel,p.address,g.room,g.epoch,g.epoch,? FROM account_places p
+            JOIN channels c ON c.id=p.channel JOIN room_generations g ON g.room=c.room_id
+            JOIN group_replay r ON r.room=g.room AND r.epoch=g.epoch
+            WHERE c.name IS NULL AND g.room=? AND g.phase='active' AND p.address=?
+            AND r.accepted>? ON CONFLICT(channel,address) DO NOTHING",
+        )
+        .bind(crate::history::now())
+        .bind(room)
+        .bind(&accept.address)
+        .bind(super::groups::replay::cutoff(crate::history::now()))
+        .execute(&mut *tx)
+        .await?;
         super::groups::expiry::replaced(
             &mut tx,
             room,
