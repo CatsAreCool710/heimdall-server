@@ -40,13 +40,23 @@ fn session(
     ))
 }
 
-struct Removed<'a>(&'a hermod_proto::SignedDeviceList);
+struct Removed<'a> {
+    list: &'a hermod_proto::SignedDeviceList,
+    closure: Option<&'a hermod_proto::control::Origin<'a>>,
+    saw_closure: bool,
+}
 impl Coverage for Removed<'_> {
     fn admission_proofs(&mut self, p: &RestartPage) -> bool {
         p.supporting.is_empty() && p.admissions.is_empty()
     }
     fn supported(&mut self, a: &Admission, e: &Evidence) -> bool {
-        e.source.covers_delisting(a, self.0)
+        if let Some(home) = self.closure
+            && e.source.covers_closure(a, home, now())
+        {
+            self.saw_closure = true;
+            return true;
+        }
+        e.source.covers_delisting(a, self.list)
     }
 }
 
@@ -221,9 +231,174 @@ async fn replace(state: &AppState, group: &Group, ana: &mut Phone) -> anyhow::Re
     Ok(())
 }
 
+// Use the same signed control mutations and live device bindings as
+// the two parties. Kim's home remains offline for the entire change.
+async fn ownership(
+    state: &AppState,
+    room: &RoomKey,
+    phone: &Phone,
+    user: i64,
+    select: Option<&str>,
+    offer: Option<hermod_proto::record::Digest>,
+    action: impl FnOnce(hermod_proto::wire::OwnershipView) -> hermod_proto::wire::Change,
+) -> anyhow::Result<()> {
+    use hermod_proto::binding::{Attempt, Operation};
+    let (bound, proof) = session(phone, room, ORG, &phone.slot)?;
+    let Some(Event::Ownership { view }) = state.db.owner_view(user, &bound, select, offer).await?
+    else {
+        panic!("missing ownership view")
+    };
+    let Some(Event::State { state: signed }) = state.group_state(user, &bound).await? else {
+        panic!("missing control position")
+    };
+    let keys = keys::published(&state.db, now()).await?;
+    let at = signed.open(&keys[0].key).unwrap().position;
+    let attempt = Attempt {
+        group: at.group,
+        revision: at.revision,
+        base: at.epoch,
+        control_revision: view.head.revision,
+        attempt: Id::fresh(),
+        operation: Operation::Control,
+    };
+    let mutation = phone
+        .device
+        .authorize_change(&proof, attempt, serde_json::to_vec(&action(*view))?)
+        .unwrap();
+    assert!(matches!(
+        state.db.owner_submit(user, &bound, &mutation).await?,
+        Some(Event::Received { .. })
+    ));
+    Ok(())
+}
+
+async fn succeed(
+    state: &AppState,
+    room: &RoomKey,
+    group: &Group,
+    ana: &mut Phone,
+) -> anyhow::Result<(Phone, ChannelState)> {
+    use hermod_proto::{
+        control::{
+            Change, OwnerChange, Reply, rules_hash,
+            transfer::{Carried, ContinueRoster},
+        },
+        record::Digest,
+        wire::Change as Action,
+    };
+    let db = &state.db;
+    let owner_id = db.find_user("ana").await?.unwrap().id;
+    let bo = Phone::registered(db, &state.key_log, group, 3, "bo", ORG).await?;
+    let local = db.find_user("bo").await?.unwrap().id;
+    let candidate = &bo.login.account;
+    let ticket = JoinTicket::random();
+    let issuer = ana.device.secret().unwrap();
+    let signed = issuer.sign_ticket(
+        &room.id(),
+        &ana.login.account.address,
+        (&ticket.hash(), &ticket.key()),
+        &TicketTerms {
+            label: Some("Bo's invitation".into()),
+            ..Default::default()
+        },
+        clock(),
+    );
+    let incoming = bo.device.secret().unwrap();
+    let acceptance =
+        incoming.sign_join_accept(&room.id(), &candidate.address, &ticket, 0, false, clock());
+    db.join_with_ticket(&room.id(), local, &acceptance, &signed, None, false)
+        .await?;
+    let mut offered = None;
+    Box::pin(ownership(
+        state,
+        room,
+        ana,
+        owner_id,
+        Some(&candidate.address),
+        None,
+        |v| {
+            let offer = issuer
+                .sign_conditional_change(
+                    &OwnerChange {
+                        assignment: v.assignment,
+                        actor: ana.login.account.clone(),
+                        authority: v.head,
+                        operation: Id::fresh(),
+                        change: Change::SuccessorOffer {
+                            candidate: candidate.clone(),
+                        },
+                    },
+                    v.place.unwrap(),
+                    None,
+                )
+                .unwrap();
+            let Action::Conditional { request, .. } = &offer else {
+                panic!()
+            };
+            offered = Some(request.digest());
+            offer
+        },
+    ))
+    .await?;
+    let offer = offered.unwrap();
+    Box::pin(ownership(state, room, &bo, local, None, Some(offer), |v| {
+        incoming
+            .sign_conditional_change(
+                &OwnerChange {
+                    assignment: v.assignment,
+                    actor: candidate.clone(),
+                    authority: v.head,
+                    operation: Id::fresh(),
+                    change: Change::SuccessorReply {
+                        offer,
+                        answer: Reply::Accept,
+                    },
+                },
+                v.place.unwrap(),
+                Some((v.pending.as_ref().unwrap(), v.conditional.as_ref().unwrap())),
+            )
+            .unwrap()
+    }))
+    .await?;
+    replace(state, group, ana).await?;
+    db.operator_closure(owner_id, &state.config).await?;
+    let prior = db.channel_by_room(&room.id()).await?.unwrap().1.unwrap();
+    let admins = prior.admins(None).unwrap();
+    let next = admins.next().unwrap().roster(admins.roster.admins);
+    let mut rules = prior.rules_for(&room.id(), None).unwrap();
+    rules.roster = next.index;
+    let carried = Carried {
+        roster: incoming.sign_roster(&next),
+        rules: Some(incoming.sign_policy(&rules)),
+    };
+    Box::pin(ownership(state, room, &bo, local, None, None, |v| {
+        let authority = incoming
+            .sign_owner_change(&OwnerChange {
+                assignment: v.assignment,
+                actor: candidate.clone(),
+                authority: v.head,
+                operation: Id::fresh(),
+                change: Change::ContinueRoster {
+                    next_roster: Digest(carried.roster.hash()),
+                    carried_rules: carried.rules.as_ref().map(rules_hash),
+                },
+            })
+            .unwrap();
+        Action::ContinueRoster {
+            link: Box::new(ContinueRoster {
+                authority,
+                next: carried,
+            }),
+        }
+    }))
+    .await?;
+    let current = db.channel_by_room(&room.id()).await?.unwrap().1.unwrap();
+    Ok((bo, current))
+}
+
 async fn restart(
     state: &AppState,
-    ana: &Phone,
+    (owner, removed): (&Phone, &hermod_proto::SignedDeviceList),
     kim: &mut Phone,
     user: i64,
     room: &RoomKey,
@@ -284,9 +459,16 @@ async fn restart(
         current: &kim.list,
     };
     assert!(matches!(right.place.basis, Basis::Invitation { .. }));
-    let (next, draft) =
-        kim.device
-            .start_over(&recovery, &right, &proposed, true, &mut Removed(&ana.list))?;
+    let succession = owner.login.account != old.actor().account;
+    let mut causes = Removed {
+        list: removed,
+        closure: succession.then_some(&origin),
+        saw_closure: false,
+    };
+    let (next, draft) = kim
+        .device
+        .start_over(&recovery, &right, &proposed, true, &mut causes)?;
+    assert_eq!(causes.saw_closure, succession);
     let enrollment = kim.device.retained(draft.actor())?;
     let (fresh, proof) = session(kim, &next, NET, &enrollment)?;
     let submission = draft.authorize(&kim.device, &proof).unwrap();
@@ -303,8 +485,9 @@ async fn restart(
             .unwrap())
     };
     assert!(matches!(submit().await?, Event::WaitingForOwner { .. }));
-    let (holder, _) = session(ana, room, ORG, &ana.slot)?;
-    let local = db.find_user("ana").await?.unwrap().id;
+    let (holder, _) = session(owner, room, ORG, &owner.slot)?;
+    let (name, _) = hermod_proto::split_address(&owner.login.account.address);
+    let local = db.find_user(name).await?.unwrap().id;
     let Some(Event::RestartState { place: own, .. }) =
         state.restart_state(local, &holder, &ask).await?
     else {
@@ -333,7 +516,7 @@ async fn restart(
         next: &head,
         starter: &starter,
     };
-    let approval = ana
+    let approval = owner
         .device
         .secret()
         .unwrap()
@@ -371,6 +554,15 @@ async fn restart(
 #[tokio::test(flavor = "multi_thread")]
 async fn kim_checks_anas_private_restart_across_two_servers_after_missing_activation()
 -> anyhow::Result<()> {
+    Box::pin(offline(false)).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kim_checks_a_private_succession_missed_by_the_offline_follower() -> anyhow::Result<()> {
+    Box::pin(offline(true)).await
+}
+
+async fn offline(succession: bool) -> anyhow::Result<()> {
     let (here, there) = (place().await, place().await);
     let mut host = config(ORG, &here.base, &[(NET, &there.base)]);
     let mut home = config(NET, &there.base, &[(ORG, &here.base)]);
@@ -412,9 +604,24 @@ async fn kim_checks_anas_private_restart_across_two_servers_after_missing_activa
     );
     db.join_with_ticket(&room.id(), remote, &accepted, &grant, None, false)
         .await?;
-    replace(&state, &group, &mut ana).await?;
+    let saved = staff.admins(None).unwrap().pin;
+    let bo;
+    let (owner, staff) = if succession {
+        let (successor, continued) = Box::pin(succeed(&state, &room, &group, &mut ana)).await?;
+        bo = successor;
+        (&bo, continued)
+    } else {
+        replace(&state, &group, &mut ana).await?;
+        (&ana, staff)
+    };
     let anchor = Box::pin(restart(
-        &state, &ana, &mut kim, remote, &room, &staff, &draft,
+        &state,
+        (owner, &ana.list),
+        &mut kim,
+        remote,
+        &room,
+        &staff,
+        &draft,
     ))
     .await?;
     let keys = keys::published(&db, now()).await?;
@@ -446,6 +653,7 @@ async fn kim_checks_anas_private_restart_across_two_servers_after_missing_activa
         panic!("missing challenge")
     };
     let proof = kim.slot.proof(&kim.device, ORG, &challenge, &kim.list)?;
+    let binding = proof.binding.clone();
     let bound = exchange_home(
         &app,
         &kim,
@@ -458,8 +666,8 @@ async fn kim_checks_anas_private_restart_across_two_servers_after_missing_activa
     .await?;
     assert!(matches!(bound,Event::Bound{session,..} if session==challenge.session));
     let lookup = Request::RestartFollow {
-        channel: accepted.channel,
-        previous: group,
+        channel: accepted.channel.clone(),
+        previous: group.clone(),
     };
     let session = Some(challenge.session);
     let Event::Restarted { receipt } =
@@ -468,6 +676,31 @@ async fn kim_checks_anas_private_restart_across_two_servers_after_missing_activa
         panic!("missing remote receipt")
     };
     assert_eq!(receipt, anchor.receipt);
+    let pin = if succession {
+        let pending = kim.device.request_succession(
+            &binding,
+            accepted.channel.clone(),
+            group,
+            saved,
+            Some(receipt.digest()),
+        )?;
+        let answer = exchange_home(&app, &kim, &mut rx, session, pending.request()).await?;
+        assert!(matches!(answer, Event::Succession { .. }));
+        let recovered = pending
+            .verify(&kim.device, &binding, &answer, &keys, |claim| {
+                claim.closure.account == ana.login.account
+                    && claim.transfer.to == owner.login.account
+            })
+            .expect("signed continuation after succession");
+        assert_eq!(recovered, staff);
+        recovered.admins(None).unwrap().pin
+    } else {
+        saved
+    };
+    let anchor = Anchor {
+        pin: Some(pin),
+        ..anchor
+    };
     // A different trusted head of the same creation, generation and
     // room still locates the same genuine host proof. The follower
     // must drop it. The next ordered receipt is the delivery barrier.
