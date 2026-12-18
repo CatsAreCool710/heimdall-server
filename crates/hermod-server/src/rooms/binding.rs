@@ -173,7 +173,20 @@ async fn remote_list(
     Some(list)
 }
 
-pub(crate) async fn control(
+/// A refusal can republish a room and read the key log before the
+/// request returns. Keep the large dispatch future out of every
+/// caller's enclosing state machine, including nested nominations.
+pub(crate) fn control(
+    state: &AppState,
+    conn: RoomConnId,
+    user: i64,
+    selector: Option<Id>,
+    ask: Request,
+) -> impl Future<Output = anyhow::Result<Option<Event>>> + Send + '_ {
+    Box::pin(dispatch(state, conn, user, selector, ask))
+}
+
+async fn dispatch(
     state: &AppState,
     conn: RoomConnId,
     user: i64,

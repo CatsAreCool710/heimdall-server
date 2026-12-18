@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Bound stack use for every caller of the group dispatcher when declining a nomination republishes the room state.
+
 - Require a new Owner review if another rotation changes the key for a pending private restart. Keep valid signed Removes for the original group.
 
 - Keep a retiring Remove key for groups that still name it. Migration 0053 tracks final retirement and emergency revocation. A replacement device can start a fresh group through routine rotation using the usual signed evidence.
