@@ -280,6 +280,11 @@ conversation opens a QUIC connection to the UDP port of the server that
 does, the same port the apps use. It carries the audio of every
 conversation the two share, each frame in a packet of its own.
 
+The live link carries the request to talk and the answer. The follower
+matches a grant or refusal to the room and the connection that asked.
+Checking for a contact acceptance in the background leaves the request
+to talk alone.
+
 - It does not go through nginx, and needs no nginx location. The ticket
   that opens it is a request under `/s2s/`, which the location above
   already passes.

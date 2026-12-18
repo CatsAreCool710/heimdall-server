@@ -388,6 +388,21 @@ pub(super) async fn connected() -> anyhow::Result<Speaking> {
     )?;
     let at = sam.submit(&mut link, &first, &admitted).await?;
     assert_eq!(at.epoch, 2);
+    // An outstanding invitation also has no confirmation to forward.
+    say(
+        &mut link,
+        &LinkFrame::Request {
+            conn: 1,
+            request: RoomRequest::Group {
+                hub: Some(ORG.into()),
+                session: Some(first.binding.challenge.session),
+                action: Box::new(Request::ContactStatus {
+                    invitation: admitted.head().digest(),
+                }),
+            },
+        },
+    )
+    .await;
     // Polling an empty queue must not produce a spurious access
     // failure. The next reply on this connection must be the state
     // we ask for, even when the two requests arrive back to back.
@@ -491,7 +506,9 @@ async fn a_remote_answer_is_single_use_on_the_connection_that_asked() -> anyhow:
     let refused = "That request needs a current device, channel and account.";
     let proof = sam.answer(&mut link, &key).await?;
     say(&mut link, &request(2, None, proof.clone())).await;
-    assert_eq!(error(event(&mut link, 2).await), refused);
+    let denial = event(&mut link, 2).await;
+    assert!(matches!(&denial,RoomEvent::Error{room:None,request:Some(what),..} if what=="group"));
+    assert_eq!(error(denial), refused);
     let correct = request(1, None, proof.clone());
     say(&mut link, &correct).await;
     assert!(

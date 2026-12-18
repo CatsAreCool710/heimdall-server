@@ -1298,8 +1298,8 @@ async fn for_hub(
                 pass(request);
             } else {
                 send(RoomEvent::Error {
-                    room: None,
-                    request: None,
+                    room: Some(room.clone()),
+                    request: Some("talk_start".into()),
                     message: format!("Cannot talk: the voice link to {hub} is not open."),
                 });
             }
@@ -2252,9 +2252,17 @@ async fn pass_event(
                     if !known {
                         continue;
                     }
-                    // The hub's answer that someone else has the floor:
-                    // the connection waits for it no more.
-                    if let RoomEvent::Busy { room, .. } = &event {
+                    // Only a refusal for the requested floor settles it.
+                    let refused = match &event {
+                        RoomEvent::Busy { room, .. } | RoomEvent::ListenOnly { room } => Some(room),
+                        RoomEvent::Error {
+                            room: Some(room),
+                            request: Some(action),
+                            ..
+                        } if action == "talk_start" => Some(room),
+                        _ => None,
+                    };
+                    if let Some(room) = refused {
                         let key = hub_key(room, hub);
                         if following
                             .asked

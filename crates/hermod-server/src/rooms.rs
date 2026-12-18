@@ -1468,8 +1468,8 @@ impl Rooms {
             self.send(
                 conn,
                 &RoomEvent::Error {
-                    room: None,
-                    request: None,
+                    room: Some(room.into()),
+                    request: Some("talk_start".into()),
                     message: "Open the conversation first.".into(),
                 },
             );
@@ -1507,8 +1507,8 @@ impl Rooms {
                 self.send(
                     conn,
                     &RoomEvent::Error {
-                        room: None,
-                        request: None,
+                        room: Some(room.into()),
+                        request: Some("talk_start".into()),
                         message: "You are already talking in another conversation.".into(),
                     },
                 );
@@ -1519,8 +1519,8 @@ impl Rooms {
             self.send(
                 conn,
                 &RoomEvent::Error {
-                    room: None,
-                    request: None,
+                    room: Some(room.into()),
+                    request: Some("talk_start".into()),
                     message: "You reached the talk time limit. Wait a moment before talking again."
                         .into(),
                 },
@@ -2228,10 +2228,14 @@ async fn handle_inner(
             // Preparing a signed batch nests MLS, evidence checks and
             // publication under both the link and room dispatchers.
             // Keep the group future off their worker stack.
-            // A responder periodically asks for work. An empty queue
-            // and a request with no eligible delivery both mean there
-            // is nothing to forward. Neither acknowledges a grant.
-            let poll = matches!(&*action, hermod_proto::wire::Request::NextRestartKey { .. });
+            // Neither an unanswered invitation nor an empty restart
+            // queue acknowledges anything. Both are polled in the
+            // background, including while another room asks to talk.
+            let poll = matches!(
+                &*action,
+                hermod_proto::wire::Request::NextRestartKey { .. }
+                    | hermod_proto::wire::Request::ContactStatus { .. }
+            );
             match binding::control(state, conn, user_id, session, *action).await? {
                 Some(answer) => send(RoomEvent::Group {
                     hub: None,
@@ -2240,7 +2244,7 @@ async fn handle_inner(
                 None if poll => {}
                 None => send(RoomEvent::Error {
                     room: None,
-                    request: None,
+                    request: Some("group".into()),
                     message: "That request needs a current device, channel and account.".into(),
                 }),
             }
@@ -4028,8 +4032,8 @@ async fn handle_inner(
             let takeover = admin.and_then(|sig| signer_level(state, by, &room, "talk", &sig));
             if note.len() > MAX_NOTE {
                 send(RoomEvent::Error {
-                    room: None,
-                    request: None,
+                    room: Some(room),
+                    request: Some("talk_start".into()),
                     message: "That request is too large.".into(),
                 });
                 return Ok(());
