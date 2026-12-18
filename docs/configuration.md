@@ -361,7 +361,8 @@ itself.
   carrying the removal must also have evidence for the full interval
   ending when the server signed. It can have learned of the renewal
   later than the server if both records cover all those days.
-  A missing observation leaves the conversation paused. An eligible
+  Seeing the initial group when joining starts a device's own clock.
+  Without an eligible witness the conversation stays paused. An eligible
   device that was taken out can join again when it is used.
 
 ## `[channels]`

@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Verify that a newcomer starts its own idle record when joining an existing group.
+
 - Check that a member with even one second missing from the signed idle period cannot carry the removal on replay.
 
 - Check that a member who received both a kick and a ban still carries out the kick after the ban is lifted.

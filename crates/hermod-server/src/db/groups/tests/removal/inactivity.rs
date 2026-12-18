@@ -10,6 +10,13 @@ pub(super) async fn exercise(
 ) -> anyhow::Result<()> {
     let db = &server.db;
     let name = room.id();
+    // Bo joined Kim. Only Kim witnessed the other member arrive.
+    let earlier = bo.device.observation(&name, 0).unwrap();
+    assert_eq!(earlier.admitted, None);
+    assert!(!earlier.saw_change);
+    let later = kim.device.observation(&name, place.leaf).unwrap();
+    assert_eq!(later.admitted, place.admitted);
+    assert!(later.saw_change);
     let keys = crate::federation::keys::published(db, crate::history::now()).await?;
     let origin = keys[0].origin(HOST);
     let original = kim.state(server).await?;
