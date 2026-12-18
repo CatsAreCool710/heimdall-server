@@ -10,6 +10,7 @@ use hermod_proto::{
         OwnershipDecision, Standing,
         closure::{Before, ClosureProof, Designation, Resolution},
         settlement::MemberReason,
+        succession::Joint,
     },
     moderation::{ChannelState, Level},
     record::{Digest, Signed},
@@ -27,6 +28,7 @@ struct Step {
     proof: ClosureProof,
     previous: Option<(String, Signed<AccountStanding>)>,
     place: Option<places::Proven>,
+    joint: Option<Joint>,
 }
 
 pub(super) fn nominee(
@@ -80,6 +82,21 @@ impl Step {
             .transpose()?;
         let successor = match (&facts, &self.place) {
             (Some((candidate, offered, accepted)), Some(place)) => {
+                if let Some(joint) = &self.joint {
+                    let invitation = place
+                        .invitation(&expected.channel, candidate)?
+                        .context(UNVERIFIED)?;
+                    ensure!(
+                        joint.matches(
+                            self.proof.consent.as_ref().context(UNVERIFIED)?,
+                            &assignment,
+                            accepted,
+                            candidate,
+                            invitation
+                        ),
+                        UNVERIFIED
+                    );
+                }
                 ensure!(
                     place.valid(&expected.channel, expected.private, candidate)?
                         && (state.policy.is_none()
@@ -97,7 +114,7 @@ impl Step {
                     accepted,
                 })
             }
-            (None, None) => None,
+            (None, None) if self.joint.is_none() => None,
             _ => anyhow::bail!(UNVERIFIED),
         };
         let admins = state
@@ -200,6 +217,133 @@ pub(super) async fn restore(
     }
     ensure!(head.transition == Some(tip), UNVERIFIED);
     Ok(state)
+}
+
+/// Only an existing continuing place can read a past continuation.
+/// Recheck the private records locally before projecting the two
+/// separately signed statements. No DB proof object crosses the link.
+pub(super) async fn continuation(
+    conn: &mut SqliteConnection,
+    room: &str,
+    account: &Account,
+    ask: &hermod_proto::control::succession::delivery::Lookup,
+    ceiling: u64,
+) -> anyhow::Result<Option<hermod_proto::control::succession::replay::Continuation>> {
+    use hermod_proto::control::{
+        succession::replay::{Continuation, Executed, Review},
+        transfer::ContinueRoster,
+    };
+    let Ok(index) = i64::try_from(ask.pin.index) else {
+        return Ok(None);
+    };
+    let Some(row) = sqlx::query(
+        "SELECT x.channel,x.room,x.revision,y.proof,p.revision AS placed
+        FROM private_continuations x JOIN ownership_changes y USING(channel,revision)
+        JOIN channels c ON c.id=x.channel JOIN account_places p ON p.channel=c.id
+        WHERE c.room_id=? AND c.name IS NULL AND p.lifetime=? AND p.identity=? AND p.address=?
+        AND ? BETWEEN x.first_index AND x.last_index AND x.revision<=? ORDER BY x.revision LIMIT 1",
+    )
+    .bind(room)
+    .bind(account.incarnation.0.as_slice())
+    .bind(account.identity.as_slice())
+    .bind(&account.address)
+    .bind(index)
+    .bind(i64::try_from(ceiling)?)
+    .fetch_optional(&mut *conn)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let revision: i64 = row.try_get("revision")?;
+    let (mut prior, link): (ChannelState, ContinueRoster) =
+        serde_json::from_slice(row.try_get("proof")?)?;
+    let Some(inherited) = prior.inheritance.take() else {
+        return Ok(None);
+    };
+    if prior
+        .admins_at(Some(&ask.pin), &ask.channel.host, true)
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let mut executed = Vec::new();
+    let mut keys = Vec::new();
+    let records=sqlx::query("SELECT revision,signer,proof FROM conditional_roles WHERE channel=? AND continued_at=? ORDER BY revision LIMIT ?")
+        .bind(row.try_get::<i64,_>("channel")?).bind(revision)
+        .bind(i64::try_from(hermod_proto::moderation::MAX_ROSTERS+1)?).fetch_all(&mut *conn).await?;
+    for r in records {
+        if row.try_get::<i64, _>("placed")? > r.try_get::<i64, _>("revision")? {
+            return Ok(None);
+        }
+        let step: Step = serde_json::from_slice(r.try_get("proof")?)?;
+        let (Some(joint), Some(consent), Some(place)) =
+            (step.joint, step.proof.consent, step.place)
+        else {
+            return Ok(None);
+        };
+        let Some(key) = groups::signing_key(conn, r.try_get("signer")?).await? else {
+            return Ok(None);
+        };
+        let Some(end) = step.proof.event.open(&key.key) else {
+            return Ok(None);
+        };
+        let Some(order) = step.proof.decision.open(&key.key) else {
+            return Ok(None);
+        };
+        let (candidate, _, accepted) = nominee(&consent, &end.account)?;
+        let assignment = Assignment {
+            owner: end.account,
+            holding: order.holding,
+        };
+        let Some(digest) = place.invitation(&ask.channel, &candidate)? else {
+            return Ok(None);
+        };
+        if !joint.matches(&consent, &assignment, &accepted, &candidate, digest)
+            || order.authority.revision != u64::try_from(r.try_get::<i64, _>("revision")?)?
+        {
+            return Ok(None);
+        }
+        keys.push(key);
+        let previous = if let Some((signer, previous)) = step.previous {
+            let Some(k) = groups::signing_key(conn, &signer).await? else {
+                return Ok(None);
+            };
+            keys.push(k);
+            Some(previous)
+        } else {
+            None
+        };
+        executed.push(Executed {
+            joint,
+            previous,
+            event: step.proof.event,
+            decision: step.proof.decision,
+        });
+    }
+    if executed.last().map(|s| s.decision.digest()) != Some(inherited.digest()) {
+        return Ok(None);
+    }
+    let page = Continuation {
+        room: row.try_get("room")?,
+        prior,
+        executed,
+        link,
+    };
+    let review = Review {
+        channel: &ask.channel,
+        pin: &ask.pin,
+        keys: &keys,
+        now: crate::history::now(),
+    };
+    // The grant and place captured in the serialized closure transaction
+    // were independently rechecked above. Limit replay to this exact link.
+    if page
+        .verify(&review, |c| c.decision.authority.revision < revision as u64)
+        .is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some(page))
 }
 
 fn authority_at(row: &sqlx::sqlite::SqliteRow) -> anyhow::Result<Authority> {
@@ -566,6 +710,25 @@ impl Db {
         } else {
             (None, None)
         };
+        let joint = if head.private && consent.is_some() {
+            let row=sqlx::query("SELECT conditional_transfer,countersignature FROM channel_designations WHERE channel=? AND holding=? AND acceptance IS NOT NULL")
+                .bind(id).bind(holding.0.as_slice()).fetch_one(&mut *conn).await?;
+            match (
+                row.try_get::<Option<&[u8]>, _>("conditional_transfer")?,
+                row.try_get::<Option<&[u8]>, _>("countersignature")?,
+            ) {
+                (Some(signed), Some(counter)) => Some(Joint {
+                    transfer: serde_json::from_slice(signed)?,
+                    acceptance: serde_json::from_slice(counter)?,
+                }),
+                // A pre-existing designation can still settle locally.
+                // It cannot supply evidence to a reviewer with an older pin.
+                (None, None) => None,
+                _ => anyhow::bail!(UNVERIFIED),
+            }
+        } else {
+            None
+        };
         let order = OwnershipDecision {
             suspension: suspension.as_ref().map(|s| s.event),
             authority: head.clone(),
@@ -582,6 +745,7 @@ impl Db {
         };
         let step = Step {
             suspension,
+            joint,
             proof,
             previous: closing.previous,
             place,

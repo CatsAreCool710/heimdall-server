@@ -72,6 +72,13 @@ intends, not as a guarantee.
   lasting receipt names the approval by digest. A follower verifies
   the signed material in transit and discards it. This check reveals
   no successor choices, invitation labels or room keys.
+- **Executed succession**. A continuing member can verify the two
+  signatures on a transfer, the signed closure and its preceding
+  event, and the new roster. The host seals one continuation to
+  the requesting device. A follower sees the request and the
+  size of the sealed response. No private offer or ticket is
+  forwarded. Pending signatures expire with the designation.
+  The channel retains the authority links needed for verification.
 - **History handed to someone who joins**: when a device joins a
   conversation, it sends a key it made for the purpose, and the server
   asks one member's device to hand it the keys of the history the

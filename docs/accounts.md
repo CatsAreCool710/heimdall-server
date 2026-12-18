@@ -1206,6 +1206,21 @@ fresh start. An active account suspension at closure ends the private
 channel even with an accepted successor. Lifting the suspension before
 closure restores the usual succession rules.
 
+For a private channel the Owner and candidate also sign a
+conditional transfer tied to the exact current place. The server
+checks both signatures against the private designation and its
+acceptance before it can take effect. Leaving, withdrawal or a
+change of Owner invalidates the grant. An older designation without
+the separate signatures needs fresh agreement to support member
+replay. The server cannot recreate a missing signature.
+
+A member who missed succession requests the executed link from
+their saved roster. The host checks the signed device request,
+current access and membership at the change. Recovery through a
+retired room also needs the matching restart receipt and unexpired
+replay evidence. Only after verifying the change can the device
+use the successor’s roster to check a fresh restart.
+
 An eligible device returning to the old room can find the signed
 outcome using the original channel creation and group. The server
 checks its current device list and continuing place. It refuses the

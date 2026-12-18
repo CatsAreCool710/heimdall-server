@@ -324,6 +324,31 @@ pub(super) struct Proven {
 }
 
 impl Proven {
+    pub(super) fn invitation(
+        &self,
+        channel: &Channel,
+        who: &Account,
+    ) -> anyhow::Result<Option<hermod_proto::record::Digest>> {
+        use hermod_proto::restart::Basis;
+        if !self.valid(channel, true, who)? {
+            return Ok(None);
+        }
+        let admission: Admission = serde_json::from_slice(&self.admission)?;
+        let evidence: Evidence = serde_json::from_slice(&self.evidence)?;
+        Ok(
+            match Basis::invitation(
+                &admission.room,
+                who,
+                &admission.issuer,
+                &evidence.ticket,
+                &evidence.accept,
+            ) {
+                Some(Basis::Invitation { proof }) => Some(proof),
+                _ => None,
+            },
+        )
+    }
+
     pub(super) fn valid(
         &self,
         channel: &Channel,

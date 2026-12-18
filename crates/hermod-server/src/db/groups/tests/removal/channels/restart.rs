@@ -1,5 +1,171 @@
 use super::*;
 mod rotation;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn offline_member_pinned_before_the_succession() -> anyhow::Result<()> {
+    let s = channel_room("bo", true, true).await?;
+    let server = &s.server;
+    let db = &server.db;
+    let old_pin = s.staff.admins(None).unwrap().pin;
+    let ana = Member::new(db, &s.at.group, "ana").await?;
+    crate::db::ownership::tests::restart_member(
+        db.clone(),
+        s.room.id(),
+        (s.kim.user, s.kim.secret.clone()),
+        (
+            ana.user,
+            ana.secret.clone(),
+            ana.session.binding().challenge.account.clone(),
+        ),
+        false,
+    )
+    .await?;
+    let mut member = invite(&s, true).await?;
+    let phone = replace(server, &s.kim, &s.at.group).await?;
+    let last = db.device_list(phone.user).await?.unwrap();
+    let one = prepare(&s, &mut member).await?;
+    assert!(matches!(
+        one.send(server, member.user).await?,
+        Some(Event::WaitingForOwner { .. })
+    ));
+    db.operator_closure(phone.user, &server.config).await?;
+    let current = crate::db::ownership::tests::continue_after_closure(
+        db,
+        &s.room.id(),
+        &member.session.binding().challenge.account,
+        &member.secret,
+    )
+    .await?;
+    let new_pin = current.admins(None).unwrap().pin;
+    assert!(current.admins(Some(&old_pin)).is_none());
+    let mut concatenated = s.staff.clone();
+    assert!(!concatenated.extend(current.rosters[0].clone()));
+    let fresh = with_directory(&s, &mut member, &last).await?;
+    assert!(matches!(
+        fresh.send(server, member.user).await?,
+        Some(Event::WaitingForOwner { .. })
+    ));
+    fresh.approve(server, &current, &member).await?;
+    assert!(
+        matches!(fresh.send(server,member.user).await?,Some(Event::Status{status}) if status.outcome==Outcome::Accepted)
+    );
+    let ask = Request::RestartFollow {
+        channel: s.channel.clone(),
+        previous: s.at.group.clone(),
+    };
+    let Some(Event::Restarted { receipt }) =
+        server.restart_state(ana.user, &ana.session, &ask).await?
+    else {
+        panic!("missing receipt for established member")
+    };
+    let prior = s.start.head().open(&s.start.actor().device_key).unwrap();
+    let keys = crate::federation::keys::published(db, crate::history::now()).await?;
+    let attempt = receipt.open(&keys[0].key).unwrap().attempt;
+    let expected = hermod_proto::restart::replay::Anchor {
+        previous: prior,
+        receipt: receipt.clone(),
+        pin: Some(old_pin.clone()),
+    };
+    let first = Request::RestartProof {
+        attempt: attempt.clone(),
+        anchor: Box::new(expected.clone()),
+    };
+    assert!(
+        server
+            .restart_state(ana.user, &ana.session, &first)
+            .await?
+            .is_none()
+    );
+    let binding = ana.session.binding();
+    let recover = |proof| {
+        ana.device.request_succession(
+            binding,
+            s.channel.clone(),
+            s.at.group.clone(),
+            old_pin.clone(),
+            proof,
+        )
+    };
+    let wrong = recover(Some(one.signed.digest()))?;
+    assert!(
+        server
+            .restart_state(ana.user, &ana.session, &wrong.request())
+            .await?
+            .is_none()
+    );
+    let pending = recover(Some(receipt.digest()))?;
+    let query = pending.request();
+    assert!(
+        server
+            .restart_state(member.user, &member.session, &query)
+            .await?
+            .is_none()
+    );
+    let Some(answer) = server.restart_state(ana.user, &ana.session, &query).await? else {
+        panic!("missing succession link")
+    };
+    assert!(matches!(answer, Event::Succession { .. }));
+    // A lost answer can be requested again, with no new authority.
+    assert!(referred_to_only_by_ciphertext(&answer)?);
+    let retry = recover(Some(receipt.digest()))?;
+    assert!(
+        retry
+            .verify(&ana.device, binding, &answer, &keys, |_| true)
+            .is_none()
+    );
+    let revoked = recover(Some(receipt.digest()))?;
+    let other = server
+        .restart_state(ana.user, &ana.session, &revoked.request())
+        .await?
+        .unwrap();
+    assert!(
+        revoked
+            .verify(&ana.device, binding, &other, &keys, |_| false)
+            .is_none()
+    );
+    let chain = pending
+        .verify(&ana.device, binding, &answer, &keys, |claim| {
+            claim.transfer.to == member.session.binding().challenge.account
+                && claim.closure.account == s.kim.session.binding().challenge.account
+        })
+        .expect("verified succession");
+    let pin = chain.admins(None).unwrap().pin;
+    assert_eq!(pin, new_pin);
+    let anchor = hermod_proto::restart::replay::Anchor {
+        pin: Some(pin),
+        ..expected
+    };
+    let ask = Request::RestartProof {
+        attempt: attempt.clone(),
+        anchor: Box::new(anchor.clone()),
+    };
+    let Some(Event::RestartProof { headers, .. }) =
+        server.restart_state(ana.user, &ana.session, &ask).await?
+    else {
+        panic!("missing proof after verified continuation")
+    };
+    assert!(anchor.verify(HOST, &attempt, &headers, &keys, crate::history::now()));
+    sqlx::query("DELETE FROM restart_headers")
+        .execute(&db.pool)
+        .await?;
+    assert!(
+        server
+            .restart_state(ana.user, &ana.session, &query)
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
+
+fn referred_to_only_by_ciphertext(answer: &Event) -> anyhow::Result<bool> {
+    let json = serde_json::to_value(answer)?;
+    Ok(json.as_object().is_some_and(|obj| {
+        obj.len() == 3
+            && obj.contains_key("event")
+            && obj.contains_key("ciphertext")
+            && obj.contains_key("delivery")
+    }))
+}
 use hermod_proto::{objects::Manifest, restart::RestartState};
 
 fn refusal(event: &Option<Event>) -> Option<&Reason> {

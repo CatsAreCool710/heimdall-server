@@ -12,6 +12,7 @@ use hermod_proto::{
     control::{
         Accepted, Assignment, Authority, Change, Consent, CurrentMember, OwnerChange, Reply,
         settlement::{ChannelNotice, MemberNotice, MemberReason},
+        succession::{ConditionalTransfer, Joint, Signature},
         transfer::Current,
     },
     keys::SignedDeviceList,
@@ -121,6 +122,19 @@ impl Live {
         super::places::eligible(conn, self.id, who).await
     }
 
+    async fn place(
+        &self,
+        conn: &mut SqliteConnection,
+        who: &Account,
+    ) -> anyhow::Result<Option<Digest>> {
+        if !self.head.private {
+            return Ok(None);
+        }
+        super::places::succession(conn, self.id, who)
+            .await?
+            .invitation(&self.head.channel, who)
+    }
+
     async fn pending(
         &self,
         conn: &mut SqliteConnection,
@@ -152,7 +166,7 @@ async fn apply(
     revision: u64,
 ) -> anyhow::Result<bool> {
     let signed = match action {
-        wire::Change::Owner { request } => request,
+        wire::Change::Owner { request } | wire::Change::Conditional { request, .. } => request,
         wire::Change::TransferComplete { transfer } => &transfer.consent.reply,
         wire::Change::ContinueRoster { link } => &link.authority,
         _ => return Ok(false),
@@ -172,6 +186,21 @@ async fn apply(
         return Ok(false);
     }
     let holding = live.assignment.holding.0;
+    // Both private signatures are mandatory, in their own action.
+    // Public succession, handoff and withdrawals use the original
+    // operation and cannot attach an unrelated signature.
+    let conditional = live.head.private
+        && matches!(
+            &request.change,
+            Change::SuccessorOffer { .. }
+                | Change::SuccessorReply {
+                    answer: Reply::Accept,
+                    ..
+                }
+        );
+    if conditional != matches!(action, wire::Change::Conditional { .. }) {
+        return Ok(false);
+    }
     let mut changed = false;
     match (&request.change, action) {
         (Change::LeaveWithOwners { .. }, wire::Change::Owner { .. }) if !live.suspended => {
@@ -247,6 +276,18 @@ async fn apply(
                 .bind(serde_json::to_vec(&(&live.state, link))?)
                 .execute(&mut *conn)
                 .await?;
+            if live.head.private {
+                // admins checks each signed link and its consecutive index.
+                let Some(verified) = live.state.admins_at(None, host, true) else {
+                    return Ok(false);
+                };
+                let last = i64::try_from(verified.pin.index)?;
+                let first = last - i64::try_from(live.state.rosters.len())? + 1;
+                sqlx::query("INSERT INTO private_continuations(channel,revision,room,first_index,last_index) VALUES(?,?,?,?,?)")
+                    .bind(live.id).bind(i64::try_from(revision)?).bind(room)
+                    .bind(first).bind(last)
+                    .execute(&mut *conn).await?;
+            }
             sqlx::query("UPDATE channels SET state=? WHERE id=?")
                 .bind(serde_json::to_string(&next)?)
                 .bind(live.id)
@@ -267,24 +308,41 @@ async fn apply(
             Change::SuccessorOffer { candidate }
             | Change::HandoverOffer { candidate, .. }
             | Change::PromoteOwner { candidate, .. },
-            wire::Change::Owner { .. },
+            wire::Change::Owner { .. } | wire::Change::Conditional { .. },
         ) => {
             if live.suspended || !live.admits(conn, room, candidate).await? {
                 return Ok(false);
             }
+            let transfer = match action {
+                wire::Change::Conditional {
+                    signature: Signature::Offer { signed: transfer },
+                    ..
+                } => {
+                    let Some(place) = live.place(conn, candidate).await? else {
+                        return Ok(false);
+                    };
+                    if !transfer.matches_offer(signed, &live.assignment, &live.head, place) {
+                        return Ok(false);
+                    }
+                    Some(serde_json::to_vec(transfer)?)
+                }
+                wire::Change::Owner { .. } => None,
+                _ => return Ok(false),
+            };
             sqlx::query("DELETE FROM channel_designations WHERE holding=? AND acceptance IS NULL")
                 .bind(holding.as_slice())
                 .execute(&mut *conn)
                 .await?;
             sqlx::query(
-                "INSERT INTO channel_designations(channel,holding,offer,candidate,grant_record)
-                VALUES(?,?,?,?,?)",
+                "INSERT INTO channel_designations(channel,holding,offer,candidate,grant_record,conditional_transfer)
+                VALUES(?,?,?,?,?,?)",
             )
             .bind(live.id)
             .bind(holding.as_slice())
             .bind(signed.digest().0.as_slice())
             .bind(candidate.incarnation.0.as_slice())
             .bind(serde_json::to_vec(signed)?)
+            .bind(transfer)
             .execute(&mut *conn)
             .await?;
         }
@@ -342,7 +400,7 @@ async fn apply(
                 offer,
                 answer: Reply::Accept,
             },
-            wire::Change::Owner { .. },
+            wire::Change::Owner { .. } | wire::Change::Conditional { .. },
         ) => {
             let Some(grant) = live.pending(conn, *offer, actor).await? else {
                 return Ok(false);
@@ -369,17 +427,43 @@ async fn apply(
             {
                 return Ok(false);
             }
+            let counter = match action {
+                wire::Change::Conditional {
+                    signature: Signature::Acceptance { signed: counter },
+                    ..
+                } => {
+                    let Some(place) = live.place(conn, actor).await? else {
+                        return Ok(false);
+                    };
+                    let Some(raw)=sqlx::query_scalar::<_,Option<Vec<u8>>>("SELECT conditional_transfer FROM channel_designations WHERE holding=? AND offer=? AND acceptance IS NULL")
+                        .bind(holding.as_slice()).bind(offer.0.as_slice()).fetch_one(&mut *conn).await?
+                    else{return Ok(false)};
+                    let joint = Joint {
+                        transfer: serde_json::from_slice(&raw)?,
+                        acceptance: counter.clone(),
+                    };
+                    if !joint.matches(&consent, &live.assignment, &live.head, actor, place) {
+                        return Ok(false);
+                    }
+                    Some(serde_json::to_vec(counter)?)
+                }
+                wire::Change::Owner { .. } => None,
+                _ => return Ok(false),
+            };
             sqlx::query(
                 "DELETE FROM channel_designations WHERE holding=? AND acceptance IS NOT NULL",
             )
             .bind(holding.as_slice())
             .execute(&mut *conn)
             .await?;
-            sqlx::query("UPDATE channel_designations SET acceptance=? WHERE offer=?")
-                .bind(serde_json::to_vec(signed)?)
-                .bind(offer.0.as_slice())
-                .execute(&mut *conn)
-                .await?;
+            sqlx::query(
+                "UPDATE channel_designations SET acceptance=?,countersignature=? WHERE offer=?",
+            )
+            .bind(serde_json::to_vec(signed)?)
+            .bind(counter)
+            .bind(offer.0.as_slice())
+            .execute(&mut *conn)
+            .await?;
         }
         (
             Change::HandoverReply {
@@ -820,17 +904,27 @@ async fn view(
     };
     let mut pending = None;
     let mut successor = None;
-    for r in sqlx::query("SELECT grant_record,acceptance FROM channel_designations WHERE holding=? AND (?2 IS NULL OR offer=?2)")
+    let mut conditional: Option<Signed<ConditionalTransfer>> = None;
+    let place = match candidate.as_ref().or_else(|| offer.map(|_| actor)) {
+        Some(who) if live.admits(conn, room, who).await? => live.place(conn, who).await?,
+        _ => None,
+    };
+    for r in sqlx::query("SELECT grant_record,acceptance,conditional_transfer FROM channel_designations WHERE holding=? AND (?2 IS NULL OR offer=?2)")
         .bind(holding).bind(offer.map(|d|d.0.to_vec())).fetch_all(conn).await? {
         let grant:Signed<OwnerChange>=serde_json::from_slice(r.try_get("grant_record")?)?;
         if let Some(reply)=r.try_get::<Option<&[u8]>,_>("acceptance")? {
             successor=Some(Consent{offer:grant,reply:serde_json::from_slice(reply)?});
-        }else{pending=Some(grant)}
+        }else{
+            conditional=r.try_get::<Option<&[u8]>,_>("conditional_transfer")?.map(serde_json::from_slice).transpose()?;
+            pending=Some(grant)
+        }
     }
     Ok(Some(wire::OwnershipView {
         head: live.head,
         assignment: live.assignment,
         candidate,
+        place,
+        conditional,
         pending,
         successor,
     }))
@@ -1632,8 +1726,8 @@ pub(super) mod tests {
     }
 
     impl Pair {
-        async fn designate(&self) -> anyhow::Result<(Digest, Action)> {
-            self.join().await?;
+        async fn conditional_offer(&self) -> anyhow::Result<Action> {
+            let live = self.live().await?;
             let grant = self
                 .sign(
                     Change::SuccessorOffer {
@@ -1642,8 +1736,56 @@ pub(super) mod tests {
                     true,
                 )
                 .await?;
+            let owner = &live.assignment.owner;
+            let view = view(
+                &mut *self.db.pool.acquire().await?,
+                &self.room,
+                HOST,
+                owner,
+                Some(&self.candidate.address),
+                None,
+            )
+            .await?
+            .unwrap();
+            Ok(self
+                .owner
+                .sign_conditional_change(
+                    &grant.open(&owner.identity).unwrap(),
+                    view.place.unwrap(),
+                    None,
+                )
+                .unwrap())
+        }
+
+        async fn designate(&self) -> anyhow::Result<(Digest, Action)> {
+            self.join().await?;
+            let submit = self.conditional_offer().await?;
+            let Action::Conditional { request: grant, .. } = &submit else {
+                panic!()
+            };
             let offer = grant.digest();
-            assert!(self.run(&Action::Owner { request: grant }, true).await?);
+            assert!(
+                !self
+                    .run(
+                        &Action::Owner {
+                            request: grant.clone()
+                        },
+                        true
+                    )
+                    .await?
+            );
+            assert!(self.run(&submit, true).await?);
+            let view = view(
+                &mut *self.db.pool.acquire().await?,
+                &self.room,
+                HOST,
+                &self.candidate,
+                None,
+                Some(offer),
+            )
+            .await?
+            .unwrap();
+            assert_eq!(view.pending.as_ref(), Some(grant));
             let accept = self
                 .sign(
                     Change::SuccessorReply {
@@ -1653,7 +1795,24 @@ pub(super) mod tests {
                     false,
                 )
                 .await?;
-            let action = Action::Owner { request: accept };
+            assert!(
+                !self
+                    .run(
+                        &Action::Owner {
+                            request: accept.clone()
+                        },
+                        false
+                    )
+                    .await?
+            );
+            let action = self
+                .incoming
+                .sign_conditional_change(
+                    &accept.open(&self.candidate.identity).unwrap(),
+                    view.place.unwrap(),
+                    Some((grant, view.conditional.as_ref().unwrap())),
+                )
+                .unwrap();
             assert!(self.run(&action, false).await?);
             Ok((offer, action))
         }
@@ -2083,6 +2242,25 @@ pub(super) mod tests {
             .bind(saved)
             .execute(&db.pool)
             .await?;
+        let counter: Vec<u8> =
+            sqlx::query_scalar("SELECT countersignature FROM channel_designations")
+                .fetch_one(&db.pool)
+                .await?;
+        sqlx::query("UPDATE channel_designations SET countersignature=NULL")
+            .execute(&db.pool)
+            .await?;
+        assert!(db.operator_closure(pair.kim, &config()).await.is_err());
+        assert!(db.find_user("kim").await?.is_some());
+        // Both signatures are genuine, but this one belongs to the other purpose.
+        sqlx::query("UPDATE channel_designations SET countersignature=conditional_transfer")
+            .execute(&db.pool)
+            .await?;
+        assert!(db.operator_closure(pair.kim, &config()).await.is_err());
+        assert!(db.find_user("kim").await?.is_some());
+        sqlx::query("UPDATE channel_designations SET countersignature=?")
+            .bind(counter)
+            .execute(&db.pool)
+            .await?;
         db.operator_closure(pair.kim, &config()).await?;
         sqlx::query("DELETE FROM conditional_roles")
             .execute(&db.pool)
@@ -2458,15 +2636,7 @@ pub(super) mod tests {
             panic!("missing start receipt")
         };
         assert!(device.settle(&status)?);
-        let grant = pair
-            .sign(
-                Change::SuccessorOffer {
-                    candidate: pair.candidate.clone(),
-                },
-                true,
-            )
-            .await?;
-        let body = serde_json::to_vec(&Action::Owner { request: grant })?;
+        let body = serde_json::to_vec(&pair.conditional_offer().await?)?;
         let mut a = Attempt {
             group,
             revision: status.current.revision,

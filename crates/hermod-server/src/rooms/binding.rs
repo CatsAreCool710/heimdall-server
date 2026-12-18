@@ -473,6 +473,7 @@ async fn dispatch(
                 .await
         }
         Request::RestartState { .. }
+        | Request::Succession { .. }
         | Request::RestartFollow { .. }
         | Request::RestartProof { .. }
         | Request::RestartKey { .. }
@@ -496,6 +497,7 @@ async fn dispatch(
             let recovering = matches!(
                 &ask,
                 Request::RestartFollow { .. }
+                    | Request::Succession { .. }
                     | Request::RestartProof { .. }
                     | Request::RestartKey { .. }
             ) || matches!(&ask, Request::Fetch {manifest, ..}
@@ -508,6 +510,7 @@ async fn dispatch(
             if matches!(
                 &ask,
                 Request::RestartState { .. }
+                    | Request::Succession { .. }
                     | Request::RestartFollow { .. }
                     | Request::RestartProof { .. }
                     | Request::RestartKey { .. }

@@ -297,6 +297,12 @@ impl AppState {
         if directory(&mut tx, user, session).await?.is_none() {
             return Ok(None);
         }
+        // Keep the two recovery paths siblings. Nesting succession
+        // inside the full grant dispatcher leaves both sets of live
+        // group checks on the federation worker's stack.
+        if let Request::Succession { request } = ask {
+            return Box::pin(delivery::succession(&mut tx, session, request, &signer)).await;
+        }
         if delivery::handles(ask) {
             let event = delivery::answer(&mut tx, session, ask, &signer).await?;
             tx.commit().await?;

@@ -410,6 +410,67 @@ impl Access {
     }
 }
 
+pub(super) async fn succession(
+    conn: &mut SqliteConnection,
+    session: &Session,
+    request: &Signed<hermod_proto::control::succession::delivery::Lookup>,
+    signer: &SigningKey,
+) -> anyhow::Result<Option<Event>> {
+    use hermod_proto::control::succession::delivery::Delivery;
+    let binding = session.binding();
+    let Some(q) = request.lookup(binding, now()) else {
+        return Ok(None);
+    };
+    let who = device(session)?;
+    let (room, ceiling) = if let Some(receipt) = q.receipt {
+        let Some(room) =
+            sqlx::query_scalar::<_, String>("SELECT room FROM restart_access WHERE previous=?")
+                .bind(serde_json::to_vec(&q.group)?)
+                .fetch_optional(&mut *conn)
+                .await?
+        else {
+            return Ok(None);
+        };
+        let Some(access) = Access::load(conn, session, &room).await? else {
+            return Ok(None);
+        };
+        if !access.authority.private
+            || access.previous != q.group
+            || access.authority.channel != q.channel
+            || access.receipt != receipt
+            || access.recipient(conn, &who).await?.is_none()
+            || access.retained(conn).await?.is_none()
+        {
+            return Ok(None);
+        }
+        (room, access.authority.revision)
+    } else {
+        let Some(live) = Live::load(conn, &q.group.room).await? else {
+            return Ok(None);
+        };
+        if live.at.group != q.group
+            || live.head.channel != q.channel
+            || !activate::entitled(conn, &live, &who).await?
+        {
+            return Ok(None);
+        }
+        (q.group.room.clone(), live.at.control_revision)
+    };
+    let Some(page) =
+        crate::db::succession::continuation(conn, &room, &who.account, &q, ceiling).await?
+    else {
+        return Ok(None);
+    };
+    let ciphertext = hermod_mls::succession::seal_continuation(request, binding, now(), &page)?;
+    let delivery = Signed::sign(&Delivery::new(request, &ciphertext), signer)
+        .context("Invalid succession reply")?;
+    let event = Event::Succession {
+        delivery,
+        ciphertext,
+    };
+    Ok((serde_json::to_vec(&event)?.len() <= hermod_proto::MAX_FRAME - 1024).then_some(event))
+}
+
 pub(super) fn handles(ask: &Request) -> bool {
     matches!(
         ask,
