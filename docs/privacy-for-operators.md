@@ -79,6 +79,10 @@ intends, not as a guarantee.
   size of the sealed response. No private offer or ticket is
   forwarded. Pending signatures expire with the designation.
   The channel retains the authority links needed for verification.
+  If the successor continued the roster while replacing an identity,
+  the sealed link also carries the signed replacement and retirement
+  records. The host keeps the reference to the historical signing key
+  with that continuation until the channel ends.
 - **History handed to someone who joins**: when a device joins a
   conversation, it sends a key it made for the purpose, and the server
   asks one member's device to hand it the keys of the history the

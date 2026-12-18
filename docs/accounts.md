@@ -1214,6 +1214,12 @@ change of Owner invalidates the grant. An older designation without
 the separate signatures needs fresh agreement to support member
 replay. The server cannot recreate a missing signature.
 
+The successor can link a replacement identity while signing the
+first roster. A device checking that link needs both account
+signatures and the home server's signed retirement of the old
+identity. A successor who arranged another succession before
+signing the first roster must also prove which term it belonged to.
+
 A member who missed succession requests the executed link from
 their saved roster. The host checks the signed device request,
 current access and membership at the change. Recovery through a

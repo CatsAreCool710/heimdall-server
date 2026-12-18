@@ -241,6 +241,7 @@ impl Checked {
         self,
         conn: &mut SqliteConnection,
         event: &Signed<AccountStanding>,
+        signer: &str,
         next: &[u8; 32],
         permits: &groups::permits::Permits,
     ) -> anyhow::Result<()> {
@@ -260,6 +261,10 @@ impl Checked {
             .await?;
         let roster = &continuation.next.roster;
         if state.inheritance.is_some() {
+            if live.head.private {
+                super::index_continuation(conn, live.id, revision, &room, &state, Some(signer))
+                    .await?;
+            }
             sqlx::query("UPDATE conditional_roles SET continued_at=? WHERE channel=? AND continued_at IS NULL")
                 .bind(revision).bind(live.id).execute(&mut *conn).await?;
             sqlx::query("UPDATE owner_departures SET continued_at=? WHERE channel=? AND continued_at IS NULL")

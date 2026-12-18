@@ -263,7 +263,7 @@ impl Db {
             .bind(i64::try_from(version)?).bind(user).execute(&mut *tx).await?;
         for holding in checked {
             holding
-                .install(&mut tx, &event, &proposed.next, &self.permits)
+                .install(&mut tx, &event, issuer.id, &proposed.next, &self.permits)
                 .await?;
         }
         sqlx::query("DELETE FROM recovery WHERE user_id=?")

@@ -230,14 +230,14 @@ pub(super) async fn continuation(
     ceiling: u64,
 ) -> anyhow::Result<Option<hermod_proto::control::succession::replay::Continuation>> {
     use hermod_proto::control::{
-        succession::replay::{Continuation, Executed, Review},
+        succession::replay::{Continuation, Executed, Link, Review},
         transfer::ContinueRoster,
     };
     let Ok(index) = i64::try_from(ask.pin.index) else {
         return Ok(None);
     };
     let Some(row) = sqlx::query(
-        "SELECT x.channel,x.room,x.revision,y.proof,p.revision AS placed
+        "SELECT x.channel,x.room,x.revision,x.renewal_signer,y.proof,p.revision AS placed
         FROM private_continuations x JOIN ownership_changes y USING(channel,revision)
         JOIN channels c ON c.id=x.channel JOIN account_places p ON p.channel=c.id
         WHERE c.room_id=? AND c.name IS NULL AND p.lifetime=? AND p.identity=? AND p.address=?
@@ -255,8 +255,23 @@ pub(super) async fn continuation(
         return Ok(None);
     };
     let revision: i64 = row.try_get("revision")?;
-    let (mut prior, link): (ChannelState, ContinueRoster) =
-        serde_json::from_slice(row.try_get("proof")?)?;
+    let mut keys = Vec::new();
+    let (mut prior, link) = if let Some(id) = row.try_get::<Option<&str>, _>("renewal_signer")? {
+        let Some(key) = groups::signing_key(conn, id).await? else {
+            return Ok(None);
+        };
+        let (prior, event, renewal): (
+            ChannelState,
+            Signed<AccountStanding>,
+            hermod_proto::identity::Continuation,
+        ) = serde_json::from_slice(row.try_get("proof")?)?;
+        keys.push(key);
+        (prior, Link::Linked { event, renewal })
+    } else {
+        let (prior, link): (ChannelState, ContinueRoster) =
+            serde_json::from_slice(row.try_get("proof")?)?;
+        (prior, Link::Owner { link })
+    };
     let Some(inherited) = prior.inheritance.take() else {
         return Ok(None);
     };
@@ -267,7 +282,6 @@ pub(super) async fn continuation(
         return Ok(None);
     }
     let mut executed = Vec::new();
-    let mut keys = Vec::new();
     let records=sqlx::query("SELECT revision,signer,proof FROM conditional_roles WHERE channel=? AND continued_at=? ORDER BY revision LIMIT ?")
         .bind(row.try_get::<i64,_>("channel")?).bind(revision)
         .bind(i64::try_from(hermod_proto::moderation::MAX_ROSTERS+1)?).fetch_all(&mut *conn).await?;
@@ -290,7 +304,7 @@ pub(super) async fn continuation(
         let Some(order) = step.proof.decision.open(&key.key) else {
             return Ok(None);
         };
-        let (candidate, _, accepted) = nominee(&consent, &end.account)?;
+        let (candidate, offered, accepted) = nominee(&consent, &end.account)?;
         let assignment = Assignment {
             owner: end.account,
             holding: order.holding,
@@ -313,7 +327,29 @@ pub(super) async fn continuation(
         } else {
             None
         };
+        let continued =
+            if let (Some(transition), None) = (offered.transition, order.authority.transition) {
+                let Some(raw) = sqlx::query_scalar::<_, Vec<u8>>(
+                    "SELECT y.proof FROM conditional_roles r
+                JOIN private_continuations x ON x.channel=r.channel AND x.revision=r.continued_at
+                JOIN ownership_changes y ON y.channel=x.channel AND y.revision=x.revision
+                WHERE r.channel=? AND r.decision=? AND x.revision<? AND x.renewal_signer IS NULL",
+                )
+                .bind(row.try_get::<i64, _>("channel")?)
+                .bind(transition.0.as_slice())
+                .bind(revision)
+                .fetch_optional(&mut *conn)
+                .await?
+                else {
+                    return Ok(None);
+                };
+                let (_, link): (ChannelState, ContinueRoster) = serde_json::from_slice(&raw)?;
+                Some(link.authority)
+            } else {
+                None
+            };
         executed.push(Executed {
+            continued,
             joint,
             previous,
             event: step.proof.event,

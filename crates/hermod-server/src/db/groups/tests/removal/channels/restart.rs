@@ -2,6 +2,74 @@ use super::*;
 mod rotation;
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_successor_links_a_new_identity_before_continuing_the_roster() -> anyhow::Result<()> {
+    let s = channel_room("bo", true, true).await?;
+    let server = &s.server;
+    let db = &server.db;
+    let old_pin = s.staff.admins(None).unwrap().pin;
+    let ana = Member::new(db, &s.at.group, "ana").await?;
+    crate::db::ownership::tests::restart_member(
+        db.clone(),
+        s.room.id(),
+        (s.kim.user, s.kim.secret.clone()),
+        (
+            ana.user,
+            ana.secret.clone(),
+            ana.session.binding().challenge.account.clone(),
+        ),
+        false,
+    )
+    .await?;
+    let mut member = invite(&s, true).await?;
+    let phone = replace(server, &s.kim, &s.at.group).await?;
+    let one = prepare(&s, &mut member).await?;
+    assert!(matches!(
+        one.send(server, member.user).await?,
+        Some(Event::WaitingForOwner { .. })
+    ));
+    db.operator_closure(phone.user, &server.config).await?;
+    let next = Box::pin(crate::db::identity::tests::replace(
+        server,
+        "bo",
+        Some(&member.secret),
+    ))
+    .await?;
+    let current = db.channel_by_room(&s.room.id()).await?.unwrap().1.unwrap();
+    assert!(current.inheritance.is_none());
+    let owner = current
+        .admins(None)
+        .unwrap()
+        .roster
+        .admins
+        .into_iter()
+        .find(|a| a.level == hermod_proto::moderation::Level::Owner)
+        .unwrap();
+    assert_eq!(owner.key, next.identity_key());
+    let binding = ana.session.binding();
+    let pending = ana.device.request_succession(
+        binding,
+        s.channel.clone(),
+        s.at.group.clone(),
+        old_pin,
+        None,
+    )?;
+    let Some(response) = server
+        .restart_state(ana.user, &ana.session, &pending.request())
+        .await?
+    else {
+        panic!("missing linked continuation")
+    };
+    let keys = crate::federation::keys::published(db, crate::history::now()).await?;
+    let verified = pending
+        .verify(&ana.device, binding, &response, &keys, |c| {
+            c.transfer.to == member.session.binding().challenge.account
+        })
+        .unwrap();
+    assert_eq!(verified, current);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn offline_member_pinned_before_the_succession() -> anyhow::Result<()> {
     let s = channel_room("bo", true, true).await?;
     let server = &s.server;

@@ -3521,6 +3521,7 @@ mod tests {
             (52, "655cbed5031224a8"),
             (53, "39d2617d33dc0db4"),
             (54, "8b6aa63b9fd6e409"),
+            (55, "0e25590853094138"),
         ];
         let found = MIGRATOR
             .iter()

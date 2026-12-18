@@ -155,6 +155,25 @@ impl Live {
     }
 }
 
+/// Only the channel's signed chain determines the covered range.
+/// A linked identity change also needs the home event's signing key.
+async fn index_continuation(
+    conn: &mut SqliteConnection,
+    id: i64,
+    revision: i64,
+    room: &str,
+    state: &ChannelState,
+    signer: Option<&str>,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let verified = state.admins(None).context("Invalid prior roster")?;
+    let last = i64::try_from(verified.pin.index)?;
+    let first = last - i64::try_from(state.rosters.len())? + 1;
+    sqlx::query("INSERT INTO private_continuations(channel,revision,room,first_index,last_index,renewal_signer) VALUES(?,?,?,?,?,?)")
+        .bind(id).bind(revision).bind(room).bind(first).bind(last).bind(signer).execute(conn).await?;
+    Ok(())
+}
+
 /// All failures return without committing. Newly staged offers do not
 /// displace an accepted successor until a verified acceptance arrives.
 async fn apply(
@@ -277,16 +296,15 @@ async fn apply(
                 .execute(&mut *conn)
                 .await?;
             if live.head.private {
-                // admins checks each signed link and its consecutive index.
-                let Some(verified) = live.state.admins_at(None, host, true) else {
-                    return Ok(false);
-                };
-                let last = i64::try_from(verified.pin.index)?;
-                let first = last - i64::try_from(live.state.rosters.len())? + 1;
-                sqlx::query("INSERT INTO private_continuations(channel,revision,room,first_index,last_index) VALUES(?,?,?,?,?)")
-                    .bind(live.id).bind(i64::try_from(revision)?).bind(room)
-                    .bind(first).bind(last)
-                    .execute(&mut *conn).await?;
+                index_continuation(
+                    conn,
+                    live.id,
+                    i64::try_from(revision)?,
+                    room,
+                    &live.state,
+                    None,
+                )
+                .await?;
             }
             sqlx::query("UPDATE channels SET state=? WHERE id=?")
                 .bind(serde_json::to_string(&next)?)
@@ -2402,6 +2420,84 @@ pub(super) mod tests {
                     0
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_pending_offer_preserves_the_grant_but_cancellation_and_withdrawal_end_it()
+    -> anyhow::Result<()> {
+        for by_owner in [true, false] {
+            let pair = Pair::setup().await?;
+            let (offer, accepted) = pair.designate().await?;
+            let before = pair.live().await?;
+            let owner = &before.assignment.owner;
+            let pending = pair.conditional_offer().await?;
+            // Take both paths from the same signed grant. A pending
+            // replacement does not revoke the accepted designation.
+            let staged = {
+                let mut tx = pair.db.begin_write().await?;
+                assert!(
+                    apply(
+                        &mut tx,
+                        &pair.room,
+                        HOST,
+                        owner,
+                        &pending,
+                        before.head.revision
+                    )
+                    .await?
+                );
+                let v = view(
+                    &mut tx,
+                    &pair.room,
+                    HOST,
+                    owner,
+                    Some(&pair.candidate.address),
+                    None,
+                )
+                .await?
+                .unwrap();
+                assert!(v.pending.is_some());
+                assert_eq!(v.successor.as_ref().unwrap().offer.digest(), offer);
+                tx.rollback().await?;
+                v
+            };
+            let change = if by_owner {
+                Change::SuccessorClear { offer }
+            } else {
+                Change::SuccessorReply {
+                    offer,
+                    answer: Reply::Withdraw,
+                }
+            };
+            let cancel = Action::Owner {
+                request: pair.sign(change, by_owner).await?,
+            };
+            assert!(pair.run(&cancel, by_owner).await?);
+            let cancelled = view(
+                &mut *pair.db.pool.acquire().await?,
+                &pair.room,
+                HOST,
+                owner,
+                Some(&pair.candidate.address),
+                None,
+            )
+            .await?
+            .unwrap();
+            assert_eq!(cancelled.head.revision, before.head.revision + 1);
+            assert_eq!(cancelled.head, staged.head);
+            assert_eq!(cancelled.assignment, staged.assignment);
+            assert_eq!(cancelled.place, staged.place);
+            assert!(cancelled.successor.is_none() && cancelled.pending.is_none());
+            assert_eq!(before.state, pair.live().await?.state);
+            // Neither a competing offer nor the original acceptance
+            // can restore the cancelled grant on the next revision.
+            assert!(!pair.run(&pending, true).await?);
+            assert!(!pair.run(&accepted, false).await?);
+            pair.db.operator_closure(pair.kim, &config()).await?;
+            assert!(pair.db.channel_by_room(room()).await?.is_none());
+            assert!(pair.db.find_user("Sam").await?.is_some());
         }
         Ok(())
     }
