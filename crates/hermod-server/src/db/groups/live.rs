@@ -200,7 +200,9 @@ impl AppState {
         if !access(&mut tx, session, &live.head.channel, &access_check).await? {
             return Ok(None);
         }
-        if !super::super::rotation::current(&mut tx, &active).await? {
+        if !super::super::rotation::current(&mut tx, &active).await?
+            || !super::super::rotation::ready(&mut tx, &live.status).await?
+        {
             return Ok(None);
         }
         let held = live.held(&mut tx).await?;

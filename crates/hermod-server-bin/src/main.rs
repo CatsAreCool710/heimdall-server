@@ -108,7 +108,7 @@ enum ServerCommand {
         /// Replace this generation. The server logs the change before its next use.
         #[arg(long)]
         rotate: Option<u64>,
-        /// Revoke the old key immediately instead of finishing its signed work.
+        /// Revoke this active or retiring generation, canceling its signed work.
         #[arg(long, requires = "rotate")]
         revoke: bool,
     },
@@ -528,10 +528,11 @@ async fn server_command(cmd: ServerCommand, config_path: &Path) -> anyhow::Resul
             let db = open_db(config_path).await?;
             if let Some(generation) = rotate {
                 if !db.request_proposer_rotation(generation, revoke).await? {
-                    bail!("That generation is no longer active or already marked for revocation.")
+                    bail!("That generation is unavailable for this change.")
                 }
+                let change = if revoke { "Revocation" } else { "Replacement" };
                 say!(
-                    "Replacement requested for Remove key generation {generation}. The server applies it before the next proposer use."
+                    "{change} requested for Remove key generation {generation}. The server applies it before the next proposer use."
                 );
             } else if let Some(generation) = db.proposer_generation().await? {
                 say!("Remove key generation {generation}.");

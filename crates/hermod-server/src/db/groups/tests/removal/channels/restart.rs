@@ -1,4 +1,5 @@
 use super::*;
+mod rotation;
 use hermod_proto::{objects::Manifest, restart::RestartState};
 
 fn refusal(event: &Option<Event>) -> Option<&Reason> {
@@ -142,10 +143,11 @@ async fn with_directory(
     let keys = crate::federation::keys::published(&server.db, crate::history::now()).await?;
     let origin = keys[0].origin(HOST);
     let anchor = start.head().open(&start.actor().device_key).unwrap();
+    let logged = rotation::inspect(server, key).await?;
     let base = Base {
         channel,
         at: &state.position,
-        installed: Some(key),
+        installed: Some(logged.status_of(key).unwrap()),
         occupied: std::slice::from_ref(start.actor()),
         previous: Some((start.head(), &anchor)),
     };
@@ -174,7 +176,7 @@ async fn with_directory(
     let (room, draft) = starter.device.start_over(
         &recovery,
         &right,
-        key,
+        logged.active().unwrap(),
         state.authority.private,
         &mut Delisted(changed, &origin),
     )?;

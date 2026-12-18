@@ -186,7 +186,7 @@ impl View {
         let current = Current {
             at: &live.at,
             occupied: &live.places,
-            installed: Some(&live.key),
+            installed: Some(&live.status),
         };
         let checked = live
             .observer
@@ -231,7 +231,8 @@ impl Checked {
         key: &ServerKey,
     ) -> anyhow::Result<Option<Self>> {
         let room = &live.at.group.room;
-        if live.status.status != KeyStatus::Active
+        if !live.status.allows_removes()
+            || !crate::db::rotation::ready(conn, &live.status).await?
             || live.places.is_empty()
             || !live.held(conn).await?
         {
@@ -285,6 +286,7 @@ impl AppState {
     ) -> anyhow::Result<Option<Event>> {
         let room = &session.binding().challenge.room;
         let (id, signer) = keys::signing_key(&self.db, &self.config.federation, now()).await?;
+        let active = self.key_log.current_proposer().await?;
         let mut tx = self.db.begin_write().await?;
         let Some(key) = signing_key(&mut tx, &id).await? else {
             return Ok(None);
@@ -303,7 +305,10 @@ impl AppState {
         let Some(live) = Live::load(&mut tx, room).await? else {
             return Ok(None);
         };
-        if live.head.channel.host != session.binding().challenge.hub {
+        if live.head.channel.host != session.binding().challenge.hub
+            || !crate::db::rotation::current(&mut tx, &active).await?
+            || !live.status.can_restart_with(&active)
+        {
             return Ok(None);
         }
         let Some(checked) =

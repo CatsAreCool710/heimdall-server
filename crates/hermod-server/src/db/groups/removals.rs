@@ -269,23 +269,22 @@ pub(super) async fn batch(
     let current = Current {
         at: &live.at,
         occupied: &live.places,
-        installed: Some(&live.key),
+        installed: Some(&live.status),
     };
-    let signer = (&live.key == active)
-        .then(|| Signer::load(&Storage::new(conn), &live.key.key))
-        .transpose()?;
+    // Live::load checked this exact key against the accepted MLS
+    // context. The log may now name a newer key for new groups.
+    ensure!(
+        live.status.can_restart_with(active),
+        "Unexpected installed Remove signer"
+    );
+    let signer = Signer::load(&Storage::new(conn), &live.status.key)?;
     let crypto = Default::default();
     let mut full = false;
     for chunk in all.chunk_by(|a, b| a.0.leaf == b.0.leaf) {
         let (place, e) = &chunk[0];
         let proposal = match prior.items.iter().find(|item| item.target.place == *place) {
             Some(item) => item.proposal.clone(),
-            None => {
-                // A retiring key drains only already signed work. Keep
-                // every later source held for the successor epoch.
-                let Some(signer) = &signer else { continue };
-                signer.remove(live.observer.target(&current, place)?)?
-            }
+            None => signer.remove(live.observer.target(&current, place)?)?,
         };
         let result =
             live.observer
@@ -338,7 +337,7 @@ pub(super) async fn authorized(
     actor: &Admission,
 ) -> anyhow::Result<Option<State>> {
     let room = &live.at.group.room;
-    if !live.places.contains(actor) || live.status.status == KeyStatus::Revoked {
+    if !live.places.contains(actor) || !live.status.allows_removes() {
         return Ok(None);
     }
     let Some(row) =
@@ -383,12 +382,11 @@ pub(super) async fn authorized(
         }
         let all = causes(conn, live).await?;
         if all.iter().any(|(a, _)| a == actor)
-            || (live.status.status != KeyStatus::Retiring
-                && !all.iter().all(|(a, e)| {
-                    state
-                        .excluded()
-                        .any(|t| t.place == *a && (t.cause == e.id || t.overlaps.contains(&e.id)))
-                }))
+            || !all.iter().all(|(a, e)| {
+                state
+                    .excluded()
+                    .any(|t| t.place == *a && (t.cause == e.id || t.overlaps.contains(&e.id)))
+            })
             || !state.proposals.iter().all(|p| {
                 all.iter().any(|(a, e)| {
                     p.target.place == *a && p.target.cause == e.id && state.available.contains(e)

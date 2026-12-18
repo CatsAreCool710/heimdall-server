@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Keep a retiring Remove key for groups that still name it. Migration 0053 tracks final retirement and emergency revocation. A replacement device can start a fresh group through routine rotation using the usual signed evidence.
+
 - Reject delayed directory answers after acknowledging a newer remote list, identity retirement or account closure, even on the first login. Migration 0052 ties the check to the receipt.
 
 - Finish relaying the last voice frame before its count can release the floor across servers. A delayed completion cannot count toward the next turn.

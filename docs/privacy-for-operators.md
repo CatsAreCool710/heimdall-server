@@ -56,6 +56,9 @@ intends, not as a guarantee.
   generation, public key, status and publication time. There is no
   channel or member id in it. A device checks a fresh server signature
   together with inclusion and consistency proofs.
+  A retiring key can issue only Removes in groups still using it.
+  Its final public status can reveal when the last such group stopped
+  using it. The server keeps no additional membership list for this.
 - **Removal work**. The host retains the signed reason for an
   outstanding removal through restarts and refusals. A member device
   makes the change. The server keeps the accepted change and backing

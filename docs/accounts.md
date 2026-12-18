@@ -1134,11 +1134,24 @@ a compromised key. The server applies the request before using the
 proposer again or at startup. The request names one generation so
 repeating it cannot replace its successor.
 
-On ordinary rotation a room finishes removals already signed.
-Revocation invalidates those proposals immediately. The reasons
-remain pending. A current member updates the group's sender, then
-the host signs outstanding removals under the new key. The old
-signing material is deleted. Its public record stays in the log.
+On ordinary rotation a group keeps its installed key for Removes,
+including new causes. A surviving member can install the active
+successor after pending removals. If every device is due, the
+replacement checks the same signed Removes against the old tree
+and starts the fresh group with the active key. An upgraded group
+rejects its old key even if another group still uses it.
+
+The last group to upgrade or end erases the old signing pair in
+the same transaction. The server logs the final status before
+answering the next proposer lookup or at startup. Public records
+remain available for replay.
+
+Use `--rotate 3 --revoke` even if generation 3 is already retiring.
+This stops its use and invalidates pending proposals under it.
+Revoking a retiring key leaves the active successor unchanged. The
+reasons remain pending. A surviving member can install the active
+key so the server can reissue the proposals. Without one the group
+stays paused.
 
 ### Creating and repairing the group
 

@@ -64,7 +64,15 @@ impl Inner {
             Some(Entry::Proposer { proposer }) => {
                 self.generations
                     .insert(proposer.generation, (index, proposer.clone()));
-                self.proposer = Some((index, proposer));
+                // A retained generation's final status can be appended
+                // long after the active successor, including on reload.
+                if self
+                    .proposer
+                    .as_ref()
+                    .is_none_or(|(_, p)| p.generation <= proposer.generation)
+                {
+                    self.proposer = Some((index, proposer));
+                }
             }
             _ => {}
         }
@@ -443,7 +451,8 @@ mod tests {
         });
         let mut log = KeyLog::open(&db, &config).await?;
         let mut old = log.current_proposer().await?;
-        for (n, status) in [(1, KeyStatus::Retiring), (2, KeyStatus::Revoked)] {
+        // No group installed generation one.
+        for (n, status) in [(1, KeyStatus::Retired), (2, KeyStatus::Revoked)] {
             assert_eq!(db.proposer_generation().await?, Some(n as i64));
             assert!(
                 db.request_proposer_rotation(n, status == KeyStatus::Revoked)

@@ -41,7 +41,7 @@ async fn retire(conn: &mut SqliteConnection, start: &Adoption, now: i64) -> anyh
 /// Retire through the library so queued external proposals go before
 /// their group. Never delete the adapter's rows by a guessed SQL layout.
 pub(super) async fn retire_public(conn: &mut SqliteConnection, room: &str) -> anyhow::Result<()> {
-    let public = sqlx::query("SELECT generation,mls_group FROM public_heads WHERE room=?")
+    let public = sqlx::query("SELECT generation,mls_group,proposer FROM public_heads WHERE room=?")
         .bind(room)
         .fetch_optional(&mut *conn)
         .await?;
@@ -56,6 +56,7 @@ pub(super) async fn retire_public(conn: &mut SqliteConnection, room: &str) -> an
             .bind(room)
             .execute(&mut *conn)
             .await?;
+        super::rotation::release(conn, row.try_get("proposer")?).await?;
     }
     Ok(())
 }

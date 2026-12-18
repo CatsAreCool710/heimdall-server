@@ -406,7 +406,7 @@ impl AppState {
         let state = checked.verified.state();
         let private = state.authority.private;
         if state.authority.channel != first.channel
-            || live.key != active
+            || !live.status.can_restart_with(&active)
             || active.domain != *domain
             || request
                 .checks(

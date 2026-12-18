@@ -158,7 +158,8 @@ async fn signed_departure_is_durable_exact_and_carried_by_another_member() -> an
     Ok(())
 }
 #[tokio::test(flavor = "multi_thread")]
-async fn ordinary_rotation_drains_only_previously_signed_removes() -> anyhow::Result<()> {
+async fn ordinary_rotation_preserves_previously_signed_removes_until_the_settings_commit()
+-> anyhow::Result<()> {
     assert!(exercise(Scenario::Rotate).await?.is_none());
     Ok(())
 }
@@ -608,6 +609,15 @@ async fn exercise(scenario: Scenario) -> anyhow::Result<Option<Departed>> {
         assert_eq!(after.key, *next);
         assert_eq!(after.at.epoch, 4);
         assert_eq!(after.places, first);
+        let mut conn = db.pool.acquire().await?;
+        assert!(hermod_proposer::Proposer::load(&Storage::new(&mut conn), &key.key).is_err());
+        let wrong = Current {
+            at: &after.at,
+            occupied: &after.places,
+            installed: Some(&key),
+        };
+        assert!(after.observer.target(&wrong, &first[0]).is_err());
+        drop(conn);
         assert!(
             !kim.state(&server)
                 .await?

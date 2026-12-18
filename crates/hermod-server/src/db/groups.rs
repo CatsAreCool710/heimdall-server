@@ -292,6 +292,11 @@ impl Accepted<'_> {
             sealed_info=excluded.sealed_info")
             .bind(room).bind(generation).bind(&at.group.group).bind(serde_json::to_vec(at)?)
             .bind(&signed).bind(&key).bind(Id::fresh().0.as_slice()).bind(self.info).execute(&mut *conn).await?;
+        if self.evidence.successor.is_some()
+            && let Some(old) = &self.evidence.installed
+        {
+            super::rotation::release(conn, &serde_json::to_vec(old)?).await?;
+        }
         for p in self.occupied {
             if !self.starting && p != self.signer {
                 continue;
@@ -487,15 +492,16 @@ impl Db {
                 return Ok(refuse(Reason::Stale));
             };
             let rotating = a.operation == Operation::Rotate;
-            let draining =
+            let retained =
                 a.operation == Operation::Remove && previous.status.status == KeyStatus::Retiring;
-            if draining {
+            if retained {
                 resulting = previous.key.clone();
             }
             installed = Some(previous.key.clone());
             if previous.at != at
                 || previous.head.channel != signed.channel
-                || (previous.key != *key) != (rotating || draining)
+                || (previous.key != *key) != (rotating || retained)
+                || !super::rotation::ready(&mut tx, &previous.status).await?
                 || (!rotating && a.operation != Operation::Remove && previous.held(&mut tx).await?)
             {
                 let prior = &previous.head.attempt;
