@@ -5001,39 +5001,22 @@ mod tests {
     }
 
     /// Moves the channel in `from` to `to`, with `name` for a public one.
-    async fn try_move(
-        db: &Db,
-        from: &str,
-        to: &str,
-        name: Option<&str>,
-        state: &ChannelState,
-    ) -> Result<bool, String> {
-        db.move_channel(&ChannelMove {
-            actor: None,
-            domain: "example.org",
-            open: false,
-            room: from,
-            new_room: to,
-            name,
-            state,
-            epoch: 0,
-            data: b"note",
-            version: 1,
-            signature: b"signature",
-        })
-        .await
-        .unwrap()
+    async fn moving(db: &Db, key: &hermod_e2ee::RoomKey) -> groups::tests::Moving {
+        groups::tests::Moving::start(db, key, &hermod_e2ee::AccountSecret::from_bytes([1; 32]))
+            .await
+            .unwrap()
     }
 
     /// A move gives a channel new keys: the room it leaves is due no
     /// fresh ones, and the new room counts as given them at the move.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_move_counts_as_fresh_keys() {
         let db = Db::open_in_memory().await.unwrap();
         let kim = db.create_user("Kim", "kim password").await.unwrap();
         local_owner(&db).await;
-        let state = new_channel_state(1);
+
         let key = hermod_e2ee::RoomKey::random();
+        let state = signed_channel(&key.id());
         db.create_private_channel(
             "example.org",
             &key.auth_key(),
@@ -5045,53 +5028,35 @@ mod tests {
         .unwrap()
         .unwrap();
         let room = key.id();
+        let source = moving(&db, &key).await;
+        let said = crate::history::now();
+        db.note_said(&room, said).await.unwrap();
         assert_eq!(
-            db.create_room(&room, &[1], &[1], &[], false, None)
-                .await
-                .unwrap(),
-            Ok(true)
-        );
-        db.note_said(&room, 1_000).await.unwrap();
-        assert_eq!(
-            db.refreshes_due(1_000, 0).await.unwrap(),
+            db.refreshes_due(said, 0).await.unwrap(),
             std::slice::from_ref(&room)
         );
         // The move takes its own time: a second may tick over while it
         // runs, so it is somewhere between these two.
         let before = crate::history::now();
-        let moved = db
-            .move_channel(&ChannelMove {
-                actor: None,
-                domain: "example.org",
-                open: false,
-                room: &room,
-                new_room: "private-a",
-                name: None,
-                state: &state,
-                epoch: 0,
-                data: b"note",
-                version: 1,
-                signature: b"signature",
-            })
-            .await
-            .unwrap();
+        let destination = hermod_e2ee::RoomKey::random().id();
+        let moved = source.to(&destination, None, false).await;
         assert_eq!(moved, Ok(false));
         let after = crate::history::now();
         assert!(db.refreshes_due(after + 1, 0).await.unwrap().is_empty());
         // Something said in the new room is due fresh keys a full
         // period after the move, not before.
-        db.note_said("private-a", after + 10).await.unwrap();
+        db.note_said(&destination, after + 10).await.unwrap();
         assert!(db.refreshes_due(before + 99, 100).await.unwrap().is_empty());
         assert_eq!(
             db.refreshes_due(after + 100, 100).await.unwrap(),
-            ["private-a"]
+            [destination]
         );
     }
 
     /// A server has one public channel of a name, whatever its reach,
     /// and none whose name looks like one it has: another script's
     /// letters, or a capital I for a small l.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_name_that_looks_like_another_is_refused() {
         use hermod_proto::Reach::{Federated, Local};
         const ORG: &str = "example.org";
@@ -5181,64 +5146,35 @@ mod tests {
         // A public rename must also respect confusable and taken names.
         assert_eq!(make("Workshop", Local).await, Ok(true));
         let room = |name: &str, reach| hermod_proto::channel_room_id(name, ORG, reach);
-        let go = |from: String, to: String, name: &'static str, open| {
-            let (db, state) = (db.clone(), signed_channel(&from));
-            async move {
-                db.move_channel(&ChannelMove {
-                    actor: None,
-                    domain: ORG,
-                    open,
-                    room: &from,
-                    new_room: &to,
-                    name: Some(name),
-                    state: &state,
-                    epoch: 0,
-                    data: b"note",
-                    version: 1,
-                    signature: b"signature",
-                })
-                .await
-                .unwrap()
-            }
-        };
+        let workshop = moving(
+            &db,
+            &hermod_e2ee::RoomKey::for_channel("Workshop", ORG, Local),
+        )
+        .await;
         assert_eq!(
-            go(room("Workshop", Local), room("HeIp", Local), "HeIp", false).await,
+            workshop.to(&room("HeIp", Local), Some("HeIp"), false).await,
             like("Help")
         );
         // The room its name gives a channel on this server only is the
         // one Helper is in. The room it gives one that other servers
         // can reach is free, and the name is still taken.
         assert_eq!(
-            go(
-                room("Workshop", Local),
-                room("helper", Local),
-                "helper",
-                false
-            )
-            .await,
+            workshop
+                .to(&room("helper", Local), Some("helper"), false)
+                .await,
             Err("That conversation already exists.".into())
         );
         assert_eq!(
-            go(
-                room("Workshop", Local),
-                room("helper", Federated),
-                "helper",
-                true
-            )
-            .await,
+            workshop
+                .to(&room("helper", Federated), Some("helper"), true)
+                .await,
             Err("A channel with that name already exists.".into())
         );
         // A channel opened to other servers keeps its own name: neither
         // it nor its skeleton counts against it.
-        let help = room("Help", Local);
+        let help = moving(&db, &hermod_e2ee::RoomKey::for_channel("Help", ORG, Local)).await;
         assert_eq!(
-            db.create_room(&help, &[1], &[1], &[], false, None)
-                .await
-                .unwrap(),
-            Ok(true)
-        );
-        assert_eq!(
-            go(help, room("Help", Federated), "Help", true).await,
+            help.to(&room("Help", Federated), Some("Help"), true).await,
             Ok(false)
         );
         assert_eq!(
@@ -5250,7 +5186,7 @@ mod tests {
         assert_eq!(make("Gard\u{435}n", Local).await, like("G\u{430}rden"));
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn only_public_renames_are_counted_and_neither_kind_can_convert() {
         let db = Db::open_in_memory().await.unwrap();
         local_owner(&db).await;
@@ -5262,17 +5198,8 @@ mod tests {
         let room = |name: &str| {
             hermod_proto::channel_room_id(name, "example.org", hermod_proto::Reach::Local)
         };
-        let group = |id: String| {
-            let db = db.clone();
-            async move {
-                assert_eq!(
-                    db.create_room(&id, &[1], &[1], &[], false, None)
-                        .await
-                        .unwrap(),
-                    Ok(true)
-                );
-            }
-        };
+        let public_key =
+            |name: &str| hermod_e2ee::RoomKey::for_channel(name, "example.org", Reach::Local);
         let made = db
             .create_channel(
                 "A",
@@ -5286,12 +5213,12 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!made.took_over);
-        group(room("A")).await;
+        let first = moving(&db, &public_key("A")).await;
 
         // Renamed: the old name is free for anyone at once, and taking it
         // forgets the note there.
         let (a, b) = (room("A"), room("B"));
-        assert_eq!(try_move(&db, &a, &b, Some("B"), &state).await, Ok(false));
+        assert_eq!(first.to(&b, Some("B"), false).await, Ok(false));
         // A message on its way as the channel moved is not kept there.
         assert_eq!(db.store_text(&a, None, 1, 0, b"late").await.unwrap(), None);
         assert!(db.rooms_with_items().await.unwrap().is_empty());
@@ -5309,16 +5236,15 @@ mod tests {
             .unwrap();
         assert!(made.took_over, "the old room was in use");
         assert_eq!(db.moved_room(&a).await.unwrap(), None);
-        assert_eq!(db.room(&a).await.unwrap(), None, "its group is gone");
+        assert_eq!(db.room_epoch(&a).await.unwrap(), None, "its group is gone");
 
-        group(b.clone()).await;
         let private = hermod_e2ee::RoomKey::random();
         let kim = db.find_user("Kim").await.unwrap().unwrap();
         assert_eq!(
             db.create_private_channel(
                 "example.org",
                 &private.auth_key(),
-                &state,
+                &signed_channel(&private.id()),
                 maker(kim.id),
                 Reach::Local
             )
@@ -5326,10 +5252,13 @@ mod tests {
             .unwrap(),
             Ok(true)
         );
-        group(private.id()).await;
+        let second = moving(&db, &public_key("B")).await;
+        let initial = moving(&db, &private).await;
         for result in [
-            try_move(&db, &b, &hermod_e2ee::RoomKey::random().id(), None, &state).await,
-            try_move(&db, &private.id(), &room("C"), Some("C"), &state).await,
+            second
+                .to(&hermod_e2ee::RoomKey::random().id(), None, false)
+                .await,
+            initial.to(&room("C"), Some("C"), false).await,
         ] {
             assert_eq!(result, Err("A channel cannot change kind.".into()));
         }
@@ -5349,27 +5278,34 @@ mod tests {
         );
         assert!(db.moved_room(&b).await.unwrap().is_none());
         assert!(db.moved_room(&private.id()).await.unwrap().is_none());
-        assert_eq!(
-            try_move(&db, &private.id(), "p0", None, &state).await,
-            Ok(false)
-        );
-        // Moves between invite-only rooms (as when banning) are never
-        // counted.
+        let mut key = hermod_e2ee::RoomKey::random();
+        assert_eq!(initial.to(&key.id(), None, false).await, Ok(false));
+        // Private key changes never count against the public rename limit.
         for i in 0..2 * MAX_NAME_MOVES {
-            group(format!("p{i}")).await;
-            let (from, to) = (format!("p{i}"), format!("p{}", i + 1));
-            let moved = try_move(&db, &from, &to, None, &state).await;
-            assert_eq!(moved, Ok(false), "move {i}");
+            let from = moving(&db, &key).await;
+            key = hermod_e2ee::RoomKey::random();
+            assert_eq!(from.to(&key.id(), None, false).await, Ok(false), "move {i}");
         }
         // One rename already succeeded. Only the public room is counted.
         let mut at = b;
+        let mut source = second;
+        // The private moves enrolled other devices on Kim's account.
+        // The public room still needs a proof over the latest list.
+        assert_eq!(
+            source.to(&room("Renamed1"), Some("Renamed1"), false).await,
+            Err(
+                "Check this device and finish updating the channel's keys before moving it.".into()
+            )
+        );
+        assert!(db.moved_room(&at).await.unwrap().is_none());
+        source.rebind().await.unwrap();
         for i in 1..=MAX_NAME_MOVES {
             let name = format!("Renamed{i}");
             let to = room(&name);
-            let moved = try_move(&db, &at, &to, Some(&name), &state).await;
+            let moved = source.to(&to, Some(&name), false).await;
             if i < MAX_NAME_MOVES {
                 assert_eq!(moved, Ok(false));
-                group(to.clone()).await;
+                source = moving(&db, &public_key(&name)).await;
                 at = to;
             } else {
                 assert!(
@@ -5386,23 +5322,19 @@ mod tests {
             .execute(&db.pool)
             .await
             .unwrap();
-        let moved = try_move(&db, &at, &room("New"), Some("New"), &state).await;
+        let moved = source.to(&room("New"), Some("New"), false).await;
         assert_eq!(moved, Ok(false));
     }
 
     /// What is not there for the accounts of other servers: a channel
     /// on this server only, the room one moved away from, and a room
     /// the server has nothing of.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rooms_hidden_from_other_servers() {
         use hermod_proto::Reach;
         let db = Db::open_in_memory().await.unwrap();
         local_owner(&db).await;
-        let state = signed_channel(&hermod_proto::channel_room_id(
-            "Shed",
-            "example.org",
-            Reach::Local,
-        ));
+
         let room = |name: &str, reach| hermod_proto::channel_room_id(name, "example.org", reach);
         for (name, reach) in [
             ("Den", Reach::Local),
@@ -5420,10 +5352,12 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
-            db.create_room(&room(name, reach), &[1], &[1], &[], false, None)
-                .await
-                .unwrap()
-                .unwrap();
+            if name != "Shed" {
+                db.create_room(&room(name, reach), &[1], &[1], &[], false, None)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
         }
         db.create_room("plain", &[1], &[1], &[], true, None)
             .await
@@ -5431,13 +5365,12 @@ mod tests {
             .unwrap();
         // A local rename keeps both the redirect and destination local.
         assert_eq!(
-            try_move(
+            moving(
                 &db,
-                &room("Shed", Reach::Local),
-                &room("Yard", Reach::Local),
-                Some("Yard"),
-                &state
+                &hermod_e2ee::RoomKey::for_channel("Shed", "example.org", Reach::Local)
             )
+            .await
+            .to(&room("Yard", Reach::Local), Some("Yard"), false)
             .await,
             Ok(false)
         );
@@ -5458,7 +5391,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn public_creation_and_moves_preserve_private_rooms_even_with_the_same_key() {
         use hermod_e2ee::RoomKey;
         use hermod_proto::Reach;
@@ -5518,21 +5451,8 @@ mod tests {
                     .unwrap()
                     .unwrap()
                     .unwrap();
-                    db.create_room(&source.id(), &[1], &[1], &[], false, None)
-                        .await
-                        .unwrap()
-                        .unwrap();
-                    assert_eq!(
-                        try_move(
-                            &db,
-                            &source.id(),
-                            &public.id(),
-                            Some(name),
-                            &signed_channel(&source.id())
-                        )
-                        .await,
-                        Ok(false)
-                    );
+                    let from = moving(&db, &source).await;
+                    assert_eq!(from.to(&public.id(), Some(name), false).await, Ok(false));
                 }
                 assert_eq!(
                     db.channel_by_room(&public.id())
@@ -5547,30 +5467,25 @@ mod tests {
                     db.channel_by_room(&room).await.unwrap(),
                     Some((None, Some(state.clone())))
                 );
-                assert!(db.room(&room).await.unwrap().is_some());
+                assert!(db.room_epoch(&room).await.unwrap().is_some());
                 assert_eq!(db.welcomes(&room).await.unwrap().len(), 1);
             }
             assert_eq!(db.rooms_with_items().await.unwrap().len(), 2);
             assert_eq!(db.count_private_channels().await.unwrap(), 2);
             let club = RoomKey::for_channel("Club", HOST, reach);
+            let from = moving(&db, &club).await;
             let occupied = RoomKey::for_channel("Other", HOST, reach);
             db.create_room(&occupied.id(), &[1], &[1], &[], true, None)
                 .await
                 .unwrap()
                 .unwrap();
+            assert!(from.to(&occupied.id(), Some("Other"), false).await.is_err());
+            assert!(db.room_epoch(&occupied.id()).await.unwrap().is_some());
             assert!(
-                try_move(&db, &club.id(), &occupied.id(), Some("Other"), &state)
-                    .await
-                    .is_err()
-            );
-            assert!(db.room(&occupied.id()).await.unwrap().is_some());
-            assert!(
-                try_move(
-                    &db,
-                    &club.id(),
+                from.to(
                     &RoomKey::for_channel("Crew", HOST, reach).id(),
                     Some("Crew"),
-                    &state
+                    false
                 )
                 .await
                 .is_err()

@@ -157,42 +157,8 @@ async fn a_join_lock_changes_the_position_without_evicting_an_existing_account()
 }
 
 pub(super) async fn another_phone(db: &Db, kim: &Member, group: &Group) -> anyhow::Result<Member> {
-    let actor = kim.session.binding().challenge.account.clone();
-    let mut device = Device::open(None).await?;
-    device.bind(&actor.address).await?;
-    device.set_secret(kim.secret.clone()).await?;
-    let list = kim.secret.sign_device_list(
-        &actor.address,
-        2,
-        [&kim.device, &device]
-            .map(|d| DeviceEntry {
-                device: d.id().into(),
-                key: d.device_key(),
-            })
-            .to_vec(),
-    );
-    assert!(db.set_device_list(kim.user, 2, &list, 0, &[]).await?);
-    let slot = device.enroll(&actor, group)?;
-    let now = crate::history::now();
-    let pending = Pending::issue(
-        HOST.into(),
-        HOST.into(),
-        actor,
-        group.room.clone(),
-        Id::fresh(),
-        now,
-    )
-    .unwrap();
-    let proof = slot.proof(&device, HOST, pending.challenge(), &list)?;
-    let session = pending.accept(proof.clone(), &list, now).unwrap();
-    Ok(Member {
-        secret: kim.secret.clone(),
-        user: kim.user,
-        device,
-        slot,
-        proof,
-        session,
-    })
+    let actor = &kim.session.binding().challenge.account;
+    Member::enroll_device(db, group, kim.user, kim.secret.clone(), &actor.address).await
 }
 
 async fn start_public() -> anyhow::Result<Started> {
@@ -368,7 +334,7 @@ async fn a_full_commit_budget_still_returns_the_saved_result() -> anyhow::Result
             .await?
             .is_none()
     );
-    assert_eq!(db.room(&room.id()).await?.unwrap().1, at.epoch);
+    assert_eq!(db.room_epoch(&room.id()).await?.unwrap(), at.epoch);
     Ok(())
 }
 
@@ -471,6 +437,28 @@ async fn channel_in(
             .is_some()
         );
     }
+    let (channel, start, at) = start_for(&server, &room, &mut kim, group, &key).await?;
+    Ok(Started {
+        server,
+        room,
+        channel,
+        kim,
+        bo,
+        owner,
+        staff,
+        start,
+        at,
+        key,
+    })
+}
+
+async fn start_for(
+    server: &AppState,
+    room: &RoomKey,
+    kim: &mut Member,
+    group: Group,
+    key: &Proposer,
+) -> anyhow::Result<(Channel, Draft, Position)> {
     let Some(Event::Preparation {
         channel: Some(channel),
         control_revision,
@@ -491,23 +479,107 @@ async fn channel_in(
         at: &at,
         occupied: &first,
         channel: &channel,
-        installed: Some(&key),
+        installed: Some(key),
         previous: None,
     };
-    let start = kim.device.start_group(&room, &base, &kim.slot)?;
-    let at = kim.commit(&db, &room, &key, &start).await?;
-    Ok(Started {
-        server,
-        room,
-        channel,
-        kim,
-        bo,
-        owner,
-        staff,
-        start,
-        at,
-        key,
-    })
+    let start = kim.device.start_group(room, &base, &kim.slot)?;
+    let at = kim.commit(&server.db, room, key, &start).await?;
+    Ok((channel, start, at))
+}
+
+/// Exercise a directory move from a real, observed source. Each
+/// fixture signs for the existing Owner and the destination room.
+pub(in crate::db) struct Moving {
+    db: Db,
+    member: Member,
+    room: String,
+    epoch: u64,
+}
+impl Moving {
+    pub(in crate::db) async fn start(
+        db: &Db,
+        room: &RoomKey,
+        owner: &AccountSecret,
+    ) -> anyhow::Result<Self> {
+        let server = AppState::open(
+            Arc::new(Config {
+                domain: HOST.into(),
+                ..Default::default()
+            }),
+            db.clone(),
+            false,
+        )
+        .await?;
+        let key = server.key_log.current_proposer().await?;
+        let user = db.find_user("Kim").await?.unwrap().id;
+        let group = Device::open(None).await?.fresh_group(room, 1)?;
+        let mut member =
+            Member::enroll_device(db, &group, user, owner.clone(), "kim@example.org").await?;
+        let (_, _, at) = start_for(&server, room, &mut member, group, &key).await?;
+        Ok(Self {
+            db: db.clone(),
+            member,
+            room: room.id(),
+            epoch: at.epoch,
+        })
+    }
+
+    pub(in crate::db) async fn rebind(&mut self) -> anyhow::Result<()> {
+        let current = self.db.device_list(self.member.user).await?.unwrap();
+        let who = self.member.session.binding().challenge.account.clone();
+        (self.member.proof, self.member.session) = Member::bind(
+            &self.member.slot,
+            &self.member.device,
+            who,
+            &self.room,
+            &current,
+        )?;
+        Ok(())
+    }
+
+    pub(in crate::db) async fn to(
+        &self,
+        new_room: &str,
+        name: Option<&str>,
+        open: bool,
+    ) -> Result<bool, String> {
+        let mut state = self
+            .db
+            .channel_by_room(&self.room)
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .unwrap();
+        let secret = &self.member.secret;
+        let version = state
+            .rules_for(&self.room, None)
+            .map_or(1, |p| p.version + 1);
+        let roster = state.admins(None).unwrap().roster.index;
+        state.policy = Some(secret.sign_policy(&Policy {
+            room: new_room.into(),
+            version,
+            roster,
+            private: name.is_none(),
+            ..Default::default()
+        }));
+        self.db
+            .move_channel(&crate::db::ChannelMove {
+                actor: Some((self.member.user, &self.member.session)),
+                domain: HOST,
+                open,
+                room: &self.room,
+                new_room,
+                name,
+                state: &state,
+                epoch: self.epoch,
+                data: b"sealed note",
+                version,
+                signature: &secret.sign_move(&self.room, new_room, version),
+            })
+            .await
+            .unwrap()
+    }
 }
 
 /// A committed self-join, before the new device returns for its state.

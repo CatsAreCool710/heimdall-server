@@ -1,6 +1,6 @@
 use super::*;
 mod channels;
-pub(in crate::db) use channels::public_candidate;
+pub(in crate::db) use channels::{Moving, public_candidate};
 mod closure;
 mod contacts;
 mod inactivity;
@@ -33,32 +33,35 @@ impl Member {
         let secret = AccountSecret::generate();
         let user = db.create_user(name, "a password").await?.id;
         db.set_identity(user, &secret.identity_info()).await?;
-        let who = db.local_principal(&address, HOST).await?.unwrap();
+        Self::enroll_device(db, group, user, secret, &address).await
+    }
+
+    async fn enroll_device(
+        db: &Db,
+        group: &Group,
+        user: i64,
+        secret: AccountSecret,
+        address: &str,
+    ) -> anyhow::Result<Self> {
+        let who = db.local_principal(address, HOST).await?.unwrap();
         let mut device = Device::open(None).await?;
-        device.bind(&address).await?;
+        device.bind(address).await?;
         device.set_secret(secret.clone()).await?;
-        let list = secret.sign_device_list(
-            &address,
-            1,
-            vec![DeviceEntry {
-                device: device.id().into(),
-                key: device.device_key(),
-            }],
-        );
-        assert!(db.set_device_list(user, 1, &list, 0, &[]).await?);
+        let (version, mut devices) = match db.device_list(user).await? {
+            Some(list) => {
+                let old = list.open(&secret.identity_key()).unwrap();
+                (old.version + 1, old.devices)
+            }
+            None => (1, vec![]),
+        };
+        devices.push(DeviceEntry {
+            device: device.id().into(),
+            key: device.device_key(),
+        });
+        let list = secret.sign_device_list(address, version, devices);
+        assert!(db.set_device_list(user, version, &list, 0, &[]).await?);
         let slot = device.enroll(&who, group)?;
-        let now = crate::history::now();
-        let pending = Pending::issue(
-            HOST.into(),
-            HOST.into(),
-            who,
-            group.room.clone(),
-            Id::fresh(),
-            now,
-        )
-        .unwrap();
-        let proof = slot.proof(&device, HOST, pending.challenge(), &list)?;
-        let session = pending.accept(proof.clone(), &list, now).unwrap();
+        let (proof, session) = Self::bind(&slot, &device, who, &group.room, &list)?;
         Ok(Self {
             secret,
             user,
@@ -67,6 +70,21 @@ impl Member {
             proof,
             session,
         })
+    }
+
+    fn bind(
+        slot: &Enrollment,
+        device: &Device,
+        who: hermod_proto::binding::Account,
+        room: &str,
+        list: &hermod_proto::keys::SignedDeviceList,
+    ) -> anyhow::Result<(Proof, Session)> {
+        let now = crate::history::now();
+        let pending =
+            Pending::issue(HOST.into(), HOST.into(), who, room.into(), Id::fresh(), now).unwrap();
+        let proof = slot.proof(device, HOST, pending.challenge(), list)?;
+        let session = pending.accept(proof.clone(), list, now).unwrap();
+        Ok((proof, session))
     }
 
     async fn commit(
@@ -127,7 +145,7 @@ async fn signed_departure_is_durable_exact_and_carried_by_another_member() -> an
         .await?;
     db.begin_settlement(left.bo, HOST).await?;
     db.erase_settled(left.bo, &left.server.config).await?;
-    assert!(db.room(&left.room).await?.is_none());
+    assert!(db.room_epoch(&left.room).await?.is_none());
     assert!(db.next_notice(left.kim, None).await?.is_some());
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM room_items WHERE room=?")

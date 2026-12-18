@@ -125,7 +125,7 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{ChannelMove, Maker};
+    use crate::db::{Maker, groups::tests::Moving};
     use hermod_e2ee::{AccountSecret, RoomKey};
     use hermod_proto::{
         Reach,
@@ -133,7 +133,7 @@ mod tests {
         retirement::CopyState,
     };
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn retirement_of_a_moved_private_channel_outlasts_the_move_and_notice()
     -> anyhow::Result<()> {
         let host = "example.org";
@@ -164,31 +164,11 @@ mod tests {
                 .await?
                 .unwrap()
         );
-        assert!(
-            db.create_room(&room, &key.auth_key(), b"sealed", b"tree", false, None)
-                .await?
-                .unwrap()
-        );
+        let source = Moving::start(&db, &key, &secret).await?;
         let query = key
             .retirement(&CopyState::new(None).check(host, &room))
             .unwrap();
-        assert_eq!(
-            db.move_channel(&ChannelMove {
-                actor: None,
-                domain: host,
-                open: false,
-                room: &room,
-                new_room: &to,
-                name: None,
-                state: &state,
-                epoch: 0,
-                data: b"note",
-                version: 1,
-                signature: b"signature"
-            })
-            .await?,
-            Ok(false)
-        );
+        assert_eq!(source.to(&to, None, false).await, Ok(false));
         assert_eq!(db.sweep_moved_rooms(now() + 1).await?, 1);
         assert!(db.retirement(&query, false).await?.is_none());
         assert!(db.close_channel(&to).await?.is_some());

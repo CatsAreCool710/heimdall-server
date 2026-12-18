@@ -7,7 +7,7 @@ use std::sync::Arc;
 const HOST: &str = "example.org";
 
 mod removal;
-pub(in crate::db) use removal::public_candidate;
+pub(in crate::db) use removal::{Moving, public_candidate};
 
 pub(in crate::db) async fn public_channel_head(
     conn: &mut SqliteConnection,

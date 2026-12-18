@@ -1540,36 +1540,19 @@ pub(super) mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn verified_membership_follows_the_channel_across_a_move() -> anyhow::Result<()> {
         let pair = Pair::setup().await?;
         pair.join().await?;
         let live = pair.live().await?;
         let new_room = hermod_e2ee::RoomKey::random().id();
-        assert!(
-            pair.db
-                .create_room(room(), b"auth", b"sealed", b"tree", false, None)
-                .await?
-                .unwrap()
-        );
-        assert_eq!(
-            pair.db
-                .move_channel(&super::super::ChannelMove {
-                    actor: None,
-                    domain: HOST,
-                    open: false,
-                    room: room(),
-                    new_room: &new_room,
-                    name: None,
-                    state: &live.state,
-                    epoch: 0,
-                    data: b"sealed note",
-                    version: 1,
-                    signature: b"signature",
-                })
-                .await?,
-            Ok(false)
-        );
+        let source = crate::db::groups::tests::Moving::start(
+            &pair.db,
+            &hermod_e2ee::RoomKey::from_bytes([11; 32]),
+            &pair.owner,
+        )
+        .await?;
+        assert_eq!(source.to(&new_room, None, false).await, Ok(false));
         pair.db.sweep_moved_rooms(crate::history::now() + 1).await?;
         {
             let mut conn = pair.db.pool.acquire().await?;

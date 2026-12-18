@@ -676,6 +676,11 @@ domain in the configuration cannot move a channel.
 A local channel Owner can rename one. A foreign moderator gets the same
 refusal for every proposed name. Public and private channels always
 keep their kind.
+
+The moving device must belong to the current group. If the
+account's signed device list changed while the channel was open,
+the device must prove its place again. A refused move leaves the
+old room in place and does not spend a rename.
 There is no command for opening a channel on the server, and nothing
 makes an open channel local again.
 
