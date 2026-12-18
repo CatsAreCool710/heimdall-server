@@ -1,6 +1,7 @@
 //! A home offline throughout activation receives the minimum signed
 //! control evidence over a fresh link, without opening the former room.
 use super::*;
+mod grants;
 use crate::{
     AppState,
     history::now,
@@ -586,6 +587,13 @@ async fn succeed(
     Ok((bo, current, admission))
 }
 
+struct Activated {
+    anchor: Anchor,
+    room: RoomKey,
+    first: Draft,
+    verified: Arc<hermod_mls::coverage::Verified>,
+}
+
 async fn restart(
     state: &AppState,
     (holder, removed, other): (
@@ -598,7 +606,7 @@ async fn restart(
     room: &RoomKey,
     staff: &ChannelState,
     history: &[Draft],
-) -> anyhow::Result<Anchor> {
+) -> anyhow::Result<Activated> {
     let db = &state.db;
     let home = if holder.is_some() { NET } else { ORG };
     let (bound, _) = session(starter, room, home, &starter.slot)?;
@@ -666,6 +674,7 @@ async fn restart(
         closure: succession.then_some(&origin),
         saw_closure: false,
     };
+    let verified = Arc::new(recovery.verify(&starter.device, &mut causes)?);
     let (next, draft) =
         starter
             .device
@@ -747,10 +756,15 @@ async fn restart(
     else {
         panic!("missing receipt")
     };
-    Ok(Anchor {
-        previous: prior,
-        receipt,
-        pin: Some(staff.admins(None).unwrap().pin),
+    Ok(Activated {
+        room: next,
+        first: draft,
+        verified,
+        anchor: Anchor {
+            previous: prior,
+            receipt,
+            pin: Some(staff.admins(None).unwrap().pin),
+        },
     })
 }
 
@@ -777,7 +791,13 @@ async fn kim_misses_both_bos_join_and_the_restart_and_verifies_from_the_saved_he
     Box::pin(offline(Absence::Both)).await
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn kim_checks_the_later_grant_sender_through_a_returning_follower() -> anyhow::Result<()> {
+    Box::pin(offline(Absence::Grant)).await
+}
+
 enum Absence {
+    Grant,
     Both,
     Restart,
     Succession,
@@ -785,7 +805,8 @@ enum Absence {
 }
 
 async fn offline(absence: Absence) -> anyhow::Result<()> {
-    let succession = !matches!(absence, Absence::Restart);
+    let late = matches!(absence, Absence::Grant);
+    let succession = !matches!(absence, Absence::Restart | Absence::Grant);
     let missed = matches!(absence, Absence::Join);
     let both = matches!(absence, Absence::Both);
     let mut checkpoint = None;
@@ -837,6 +858,7 @@ async fn offline(absence: Absence) -> anyhow::Result<()> {
     let installed = state.key_log.current_proposer().await?;
     let mut bo;
     let removed;
+    let mut delivery = None;
     let (owner, staff, mut prior_place) = if succession {
         let (own, at) = Box::pin(join(&state, &room, &mut kim, remote, &history)).await?;
         if both {
@@ -877,11 +899,41 @@ async fn offline(absence: Absence) -> anyhow::Result<()> {
         removed = ana.list.clone();
         (&mut bo, continued, (!missed && !both).then_some(admitted))
     } else {
+        if late {
+            let (own, _) = Box::pin(join(&state, &room, &mut kim, remote, &history)).await?;
+            history.push(own);
+            replace(&local, &log, &group, &mut kim).await?;
+            assert!(
+                db.record_remote_list(
+                    NET,
+                    &kim.login.account,
+                    &kim.list,
+                    Some((remote, &room.id()))
+                )
+                .await?
+            );
+        }
         replace(&db, &state.key_log, &group, &mut ana).await?;
         removed = ana.list.clone();
         (&mut ana, staff, None)
     };
-    let anchor = if missed {
+    let anchor = if late {
+        let phone = Box::pin(grants::invite(&state, &group, &room, owner)).await?;
+        let user = db.find_user("ana").await?.unwrap().id;
+        let activated = Box::pin(restart(
+            &state,
+            (None, &removed, &kim.list),
+            owner,
+            user,
+            &room,
+            &staff,
+            &history,
+        ))
+        .await?;
+        let anchor = activated.anchor.clone();
+        delivery = Some(Box::pin(grants::later(&state, phone, activated)).await?);
+        Some(anchor)
+    } else if missed {
         None
     } else if both {
         let user = db.find_user("bo").await?.unwrap().id;
@@ -894,7 +946,8 @@ async fn offline(absence: Absence) -> anyhow::Result<()> {
             &staff,
             &history,
         ))
-        .await?;
+        .await?
+        .anchor;
         // Discard every post-outage head and grant learned by the fixture.
         history.pop();
         anchor.previous = history[1]
@@ -914,11 +967,12 @@ async fn offline(absence: Absence) -> anyhow::Result<()> {
                 &staff,
                 &history,
             ))
-            .await?,
+            .await?
+            .anchor,
         )
     };
     let keys = keys::published(&db, now()).await?;
-    drop(state);
+    let answering = late.then_some(state);
     drop(log);
     // No follower cache or open room survives. Use a new device binding
     // and real federation discovery, request routing and event filtering.
@@ -1080,7 +1134,31 @@ async fn offline(absence: Absence) -> anyhow::Result<()> {
         kim.login.account
     );
     assert!(anchor.verify(ORG, &accepted.attempt, &headers, &keys, now()));
-    assert_eq!(headers.control.unwrap().previous, staff);
+    assert_eq!(headers.control.as_ref().unwrap().previous, staff);
+    if let Some(delivery) = delivery {
+        let returning = Returning {
+            home: &app,
+            kim: &mut kim,
+            rx: &mut rx,
+            binding: &binding,
+        };
+        let prior = grants::Prior {
+            room: &room,
+            history: &history,
+            installed: &installed,
+            removed: &removed,
+            keys: &keys,
+            anchor: &anchor,
+        };
+        Box::pin(delivery.verify(
+            answering.as_ref().unwrap(),
+            returning,
+            prior,
+            &headers,
+            &recipient,
+        ))
+        .await?;
+    }
     app.federation.as_ref().unwrap().left(kim.conn);
     app.rooms.lock().disconnect(kim.conn);
     Ok(())
