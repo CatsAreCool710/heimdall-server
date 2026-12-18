@@ -99,6 +99,7 @@ impl Incoming {
                 rooms.detach(&room);
             }
         }
+        crate::db::deliver_notices(state, stored.messages);
         let frame = LinkFrame::ControlReceipt {
             receipt: stored.receipt,
         };

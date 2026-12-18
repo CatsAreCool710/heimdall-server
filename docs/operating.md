@@ -43,6 +43,21 @@ lifetime and identity against the remote login and directory. The
 device signature must match the exact place still in the group.
 The device keeps the departure until its matching receipt arrives.
 
+### Member notices
+
+The host records changes for remote members with the channel
+decision. It sends one notice at a time to each home, including
+while the member is offline. The home writes the notice and the
+receipt together. Only the exact account lifetime, identity and
+previously recorded route can receive it. A reused name gets
+nothing. A lost reply delays later notices for that home.
+
+The signed channel closure deadline stays fixed through retries.
+An account acknowledgment clears its delivery. Every device still
+checks its own copy against the host before erasure. A contact
+ending waits for delivery with proof for the surviving peer.
+Their own history stays on their devices.
+
 ### Contact confirmation
 
 The host keeps the starting account with its pending room. The

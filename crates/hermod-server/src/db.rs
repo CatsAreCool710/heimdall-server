@@ -41,6 +41,7 @@ mod listings;
 mod messages;
 mod name_controls;
 mod notices;
+pub(crate) use notices::deliver as deliver_notices;
 mod ownership;
 mod places;
 mod reports;
@@ -3508,6 +3509,7 @@ mod tests {
             (45, "519379eb8f71ff04"),
             (46, "4f15d32f9891e594"),
             (47, "40c9ca0340cf6ecc"),
+            (48, "194b114e3c4c6b03"),
         ];
         let found = MIGRATOR
             .iter()

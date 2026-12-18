@@ -18,6 +18,7 @@ pub(crate) struct Stored {
     pub(crate) receipt: Signed<ControlReceipt>,
     pub(crate) ended: Vec<String>,
     pub(crate) affected: Vec<String>,
+    pub(crate) messages: Vec<(i64, hermod_proto::ServerMessage)>,
 }
 
 fn public(row: &sqlx::sqlite::SqliteRow) -> anyhow::Result<ServerKey> {
@@ -101,7 +102,7 @@ impl Db {
     /// link or a full send queue delays the retry but cannot consume it.
     pub(crate) async fn waiting_controls(&self) -> anyhow::Result<Vec<(i64, String)>> {
         Ok(sqlx::query_as("SELECT min(sequence),destination FROM control_outbox
-            WHERE retry_at<=unixepoch() GROUP BY destination ORDER BY min(retry_at),min(sequence) LIMIT 32")
+            WHERE retry_at<=unixepoch() AND (expires IS NULL OR expires>unixepoch()) GROUP BY destination ORDER BY min(retry_at),min(sequence) LIMIT 32")
             .fetch_all(&self.pool).await?)
     }
 
@@ -125,7 +126,8 @@ impl Db {
         peer: &str,
     ) -> anyhow::Result<Option<(Signed<Delivery>, Vec<u8>)>> {
         let Some(r) = sqlx::query(
-            "SELECT header,body FROM control_outbox WHERE sequence=? AND destination=?",
+            "SELECT header,body FROM control_outbox WHERE sequence=? AND destination=?
+             AND (expires IS NULL OR expires>unixepoch())",
         )
         .bind(seq)
         .bind(peer)
@@ -188,11 +190,16 @@ impl Db {
             {
                 return Ok(false);
             }
-            sqlx::query("DELETE FROM control_outbox WHERE destination=? AND request=?")
-                .bind(peer)
-                .bind(sent.digest().0.as_slice())
-                .execute(&mut *tx)
-                .await?;
+            let notice = sqlx::query_scalar::<_,Option<i64>>(
+                "DELETE FROM control_outbox WHERE destination=? AND request=? RETURNING notice_sequence"
+            ).bind(peer).bind(sent.digest().0.as_slice()).fetch_one(&mut *tx).await?;
+            if let Some(seq) = notice {
+                sqlx::query("DELETE FROM member_notices WHERE sequence=? AND NOT local AND home=?")
+                    .bind(seq)
+                    .bind(peer)
+                    .execute(&mut *tx)
+                    .await?;
+            }
             tx.commit().await?;
             return Ok(true);
         }
@@ -254,6 +261,7 @@ impl Db {
         .await?;
         let mut ended = Vec::new();
         let mut affected = Vec::new();
+        let mut messages = Vec::new();
         if let Some(previous) = previous {
             ensure!(previous == request.0, "Reused delivery id");
         } else {
@@ -294,7 +302,7 @@ impl Db {
                             "Unknown account binding"
                         );
                     }
-                    account
+                    Some(account)
                 }
                 Forwarded::Standing { event } | Forwarded::Closure { event } => {
                     let value = event.open(&origin.key).context("Invalid terminal event")?;
@@ -311,18 +319,30 @@ impl Db {
                         "Invalid terminal authority"
                     );
                     ended = self.apply_ending(&mut tx, &issuer, &value, &event).await?;
-                    value.account
+                    Some(value.account)
+                }
+                Forwarded::Notice {
+                    account,
+                    notice,
+                    expires,
+                } => {
+                    messages =
+                        super::notices::receive(&mut tx, &account, &notice, expires, &issuer, keys)
+                            .await?;
+                    None
                 }
                 _ => anyhow::bail!("Unsupported delivery"),
             };
-            affected = sqlx::query_scalar(
-                "SELECT DISTINCT room FROM group_admissions
+            if let Some(account) = account {
+                affected = sqlx::query_scalar(
+                    "SELECT DISTINCT room FROM group_admissions
                 WHERE lifetime=? AND address=? ORDER BY room",
-            )
-            .bind(account.incarnation.0.as_slice())
-            .bind(&account.address)
-            .fetch_all(&mut *tx)
-            .await?;
+                )
+                .bind(account.incarnation.0.as_slice())
+                .bind(&account.address)
+                .fetch_all(&mut *tx)
+                .await?;
+            }
         }
         let key = groups::signing_key(&mut tx, &id)
             .await?
@@ -364,6 +384,7 @@ impl Db {
             ended,
             receipt,
             affected,
+            messages,
         })
     }
 
@@ -466,6 +487,210 @@ mod tests {
             },
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn a_signed_notice_never_follows_a_name_to_another_account() -> anyhow::Result<()> {
+        use hermod_proto::{
+            binding::{Channel, Id},
+            control::settlement::{ChannelNotice, MemberNotice},
+        };
+        let home = Db::open_in_memory().await?;
+        let host = Db::open_in_memory().await?;
+        let c = Config {
+            domain: HOME.into(),
+            ..Config::default()
+        };
+        let (key, signer) = keys::signing_key(&host, &c.federation, now() - 100).await?;
+        let sender = trust(&home, HOST, &host).await?;
+        let id = home.create_user("Kim", "test password").await?.id;
+        home.set_identity(id, &hermod_e2ee::AccountSecret::generate().identity_info())
+            .await?;
+        let who = home
+            .local_principal("kim@example.org", HOME)
+            .await?
+            .unwrap();
+        let issuer = Issuer {
+            domain: HOST,
+            id: &key,
+            signer: &signer,
+            now: now() - 10,
+        };
+        for attempt in 0..4 {
+            let mut account = who.clone();
+            let mut expires = issuer.now + 86400;
+            match attempt {
+                0 => (), // No relationship with this host.
+                1 => {
+                    assert!(home.remember_host(id, HOME, &who, HOST).await?);
+                    account.incarnation = Id::fresh();
+                }
+                2 => account.identity = [3; 32],
+                _ => expires = issuer.now + 5,
+            }
+            let notice = MemberNotice {
+                id: Id::fresh(),
+                channel: Channel {
+                    host: HOST.into(),
+                    creation: Id::fresh(),
+                    origin_hash: [3; 32],
+                },
+                revision: 1,
+                change: ChannelNotice::ChannelEnded { generation: 1 },
+            };
+            let change = Forwarded::Notice {
+                account,
+                notice: Box::new(notice),
+                expires: Some(expires),
+            };
+            let seq = super::super::routes::enqueue(
+                &mut *host.pool.acquire().await?,
+                &issuer,
+                HOME,
+                &change,
+            )
+            .await?;
+            let (header, body) = host.read_control(seq, HOME).await?.unwrap();
+            let result = home
+                .store_control(&c, HOST, &sender, &header, &body)
+                .await?;
+            assert!(result.messages.is_empty());
+            assert!(home.next_notice(id, None).await?.is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn notices_wait_for_the_exact_receipt_and_keep_the_original_deadline()
+    -> anyhow::Result<()> {
+        use hermod_proto::{
+            ServerMessage,
+            binding::{Channel, Id},
+            control::settlement::{ChannelNotice, MemberNotice, MemberReason},
+            wire::AccountResult,
+        };
+        let home = Db::open_in_memory().await?;
+        let host = Db::open_in_memory().await?;
+        let c = Config {
+            domain: HOME.into(),
+            ..Config::default()
+        };
+        let remote = Config {
+            domain: HOST.into(),
+            ..Config::default()
+        };
+        keys::signing_key(&home, &c.federation, now()).await?;
+        keys::signing_key(&host, &remote.federation, now()).await?;
+        let sender = trust(&home, HOST, &host).await?;
+        let receiver = trust(&host, HOME, &home).await?;
+        let id = home.create_user("Kim", "test password").await?.id;
+        home.set_identity(id, &hermod_e2ee::AccountSecret::generate().identity_info())
+            .await?;
+        let who = home
+            .local_principal("kim@example.org", HOME)
+            .await?
+            .unwrap();
+        assert!(home.remember_host(id, HOME, &who, HOST).await?);
+        let initial = MemberNotice {
+            id: Id::fresh(),
+            channel: Channel {
+                host: HOST.into(),
+                creation: Id::fresh(),
+                origin_hash: [5; 32],
+            },
+            revision: 1,
+            change: ChannelNotice::ChannelChanged {
+                listed: false,
+                joins_locked: true,
+                suspended: false,
+                until: None,
+                reason: MemberReason::JoinLimit,
+            },
+        };
+        let last = MemberNotice {
+            id: Id::fresh(),
+            revision: 2,
+            change: ChannelNotice::ChannelEnded { generation: 3 },
+            ..initial.clone()
+        };
+        let until = now() + 86400;
+        for notice in [&initial, &last] {
+            sqlx::query("INSERT INTO member_notices(notice,creation,revision,lifetime,identity,address,home,local,body,expires)
+                VALUES(?,?,?,?,?,?,?,0,?,?)")
+                .bind(notice.id.0.as_slice()).bind(notice.channel.creation.0.as_slice())
+                .bind(i64::try_from(notice.revision)?).bind(who.incarnation.0.as_slice()).bind(who.identity.as_slice())
+                .bind(&who.address).bind(HOME).bind(serde_json::to_vec(notice)?).bind(until)
+                .execute(&host.pool).await?;
+        }
+        host.queue_notices(&remote).await?;
+        let [(seq, _)]: [(i64, String); 1] = host.waiting_controls().await?.try_into().unwrap();
+        let (header, body) = host.read_control(seq, HOME).await?.unwrap();
+        let result = home
+            .store_control(&c, HOST, &sender, &header, &body)
+            .await?;
+        assert_eq!(result.messages.len(), 1);
+        assert_eq!(result.messages[0].0, id);
+        assert!(host.schedule_control(seq, HOME).await?);
+        host.queue_notices(&remote).await?;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM control_outbox")
+                .fetch_one(&host.pool)
+                .await?,
+            1
+        );
+        let retry = home
+            .store_control(&c, HOST, &sender, &header, &body)
+            .await?;
+        assert!(retry.messages.is_empty());
+        assert!(
+            host.confirm_control(HOST, HOME, &receiver, &retry.receipt)
+                .await?
+        );
+        host.queue_notices(&remote).await?;
+        let [(seq, _)]: [(i64, String); 1] = host.waiting_controls().await?.try_into().unwrap();
+        assert!(
+            !host
+                .confirm_control(HOST, HOME, &receiver, &result.receipt)
+                .await?
+        );
+        let (h, b) = host.read_control(seq, HOME).await?.unwrap();
+        let done = home.store_control(&c, HOST, &sender, &h, &b).await?;
+        assert!(done.messages.is_empty());
+        assert!(
+            host.confirm_control(HOST, HOME, &receiver, &done.receipt)
+                .await?
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM member_notices")
+                .fetch_one(&host.pool)
+                .await?,
+            0
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM member_notices WHERE expires=?")
+                .bind(until)
+                .fetch_one(&home.pool)
+                .await?,
+            2
+        );
+        let msg = |notice| ServerMessage::AccountControl {
+            answer: Box::new(AccountResult::Change { notice }),
+        };
+        assert_eq!(
+            home.next_notice(id, None).await?,
+            Some(msg(initial.clone()))
+        );
+        assert_eq!(
+            home.next_notice(id, Some((initial.id, initial.revision)))
+                .await?,
+            Some(msg(last.clone()))
+        );
+        assert!(
+            home.next_notice(id, Some((last.id, last.revision)))
+                .await?
+                .is_none()
+        );
+        Ok(())
     }
 
     #[tokio::test]

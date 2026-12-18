@@ -833,6 +833,9 @@ pub(super) async fn deliver_controls(
     state: &AppState,
     federation: &Arc<Federation>,
 ) -> anyhow::Result<()> {
+    if state.db.queue_notices(&state.config).await.is_err() {
+        tracing::warn!("Could not prepare member notices.");
+    }
     for (seq, hub) in state.db.waiting_controls().await? {
         if !federation.allows(&hub) {
             state.db.defer_control(seq).await?;

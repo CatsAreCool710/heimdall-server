@@ -469,7 +469,8 @@ pub(super) async fn pair(
     second: &mut Person,
     key: &RoomKey,
 ) -> (u32, u32, Active) {
-    pair_with_departure(first, second, key, None).await
+    let (a, b, group, _) = pair_with_departure(first, second, key, None).await;
+    (a, b, group)
 }
 
 pub(super) async fn pair_with_departure(
@@ -477,7 +478,12 @@ pub(super) async fn pair_with_departure(
     second: &mut Person,
     key: &RoomKey,
     departing: Option<u32>,
-) -> (u32, u32, Active) {
+) -> (
+    u32,
+    u32,
+    Active,
+    hermod_proto::record::Signed<hermod_proto::contact::Pair>,
+) {
     use hermod_proto::contact::Pair;
     let (a, _, _) = first.open_bare(key, None).await;
     let mut group = first.start(key).await;
@@ -595,7 +601,54 @@ pub(super) async fn pair_with_departure(
     assert!(
         matches!(*answer,Event::State{state} if state.open(&group.origin.key).is_some_and(|s|s.position==group.position && s.matches_roster(&group.places)))
     );
-    (a, b, group)
+    (a, b, group, invitation)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_offline_remote_peer_checks_the_inviter_ending_after_login() {
+    use hermod_proto::{
+        contact::ExpectedEnd, control::settlement::ChannelNotice, wire::AccountResult,
+    };
+    let both = servers(&[ORG, NET], |_, _| {}).await;
+    let (org, net) = (&both[0], &both[1]);
+    let (mut kim, secret) = Person::member(org, "Kim").await;
+    let (mut sam, _) = Person::member(net, "Sam").await;
+    let key = RoomKey::random();
+    let (_, _, group, invitation) = pair_with_departure(&mut kim, &mut sam, &key, None).await;
+    let pair = invitation.open(&secret.identity_key()).unwrap();
+    let offline = sam.unplug();
+    drop(kim);
+    let id = org.db.find_user("Kim").await.unwrap().unwrap().id;
+    org.db.begin_settlement(id, ORG).await.unwrap();
+    org.db.erase_settled(id, &org.config).await.unwrap();
+    assert!(org.db.room_epoch(&key.id()).await.unwrap().is_none());
+    let mut sam = Person::resume(net, "Sam", offline).await;
+    let notice = sam
+        .wait(|event| match event {
+            ServerMessage::AccountControl { answer } => match *answer {
+                AccountResult::Change { notice } => Some(notice),
+                _ => None,
+            },
+            _ => None,
+        })
+        .await;
+    assert_eq!(notice.channel, pair.channel);
+    assert_eq!(notice.revision, pair.generation);
+    let ChannelNotice::ContactEnded { proof } = notice.change else {
+        panic!("Expected the contact ending");
+    };
+    let origin = group.origin.origin(ORG);
+    assert!(proof.verified(
+        &ExpectedEnd {
+            pair: &pair,
+            invitation: &invitation,
+            recipient: &pair.recipient,
+            hub: &origin,
+            home: &origin,
+            notice: notice.id,
+        },
+        now()
+    ));
 }
 
 impl Active {

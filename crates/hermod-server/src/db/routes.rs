@@ -165,12 +165,12 @@ pub(super) async fn devices(
     Ok(())
 }
 
-async fn enqueue(
+pub(super) async fn enqueue(
     conn: &mut SqliteConnection,
     issuer: &Issuer<'_>,
     host: &str,
     change: &Forwarded,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<i64> {
     let key = super::groups::signing_key(conn, issuer.id)
         .await?
         .context("Unknown delivery key")?;
@@ -212,7 +212,7 @@ async fn enqueue(
         .bind(list.map(|a|a.incarnation.0.as_slice())).bind(list.map(|a|a.identity.as_slice()))
         .execute(conn).await?;
     ensure!(done.rows_affected() == 1, "Delivery queue full");
-    Ok(())
+    Ok(done.last_insert_rowid())
 }
 
 #[cfg(test)]

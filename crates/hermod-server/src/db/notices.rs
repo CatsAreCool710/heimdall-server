@@ -11,9 +11,174 @@ use hermod_proto::{
     control::settlement::{ChannelNotice, MemberNotice, MemberReason},
     moderation::{ChannelState, Level},
     same_address, split_address,
-    wire::AccountResult,
+    wire::{AccountResult, Forwarded},
 };
 use sqlx::{Row, SqliteConnection};
+
+// Keep a single in-flight notice per home so a later revision cannot
+// pass a lost receipt. Other work, including terminal account events,
+// can still use the link. Never fill a saturated peer's queue here.
+const UNCLAIMED: &str = "SELECT n.* FROM member_notices n
+    WHERE NOT n.local AND (n.expires IS NULL OR n.expires>unixepoch())
+    AND NOT EXISTS(SELECT 1 FROM control_outbox o
+        WHERE o.destination=n.home AND o.notice_sequence IS NOT NULL
+        AND (o.expires IS NULL OR o.expires>unixepoch()))
+    AND (SELECT count(*) FROM control_outbox o WHERE o.destination=n.home)<1000
+    AND n.sequence=(SELECT min(m.sequence) FROM member_notices m
+        WHERE NOT m.local AND m.home=n.home AND (m.expires IS NULL OR m.expires>unixepoch()))
+    ORDER BY n.sequence LIMIT 32";
+
+impl Db {
+    pub(crate) async fn queue_notices(&self, config: &crate::Config) -> anyhow::Result<()> {
+        if sqlx::query(UNCLAIMED)
+            .fetch_optional(&self.pool)
+            .await?
+            .is_none()
+        {
+            return Ok(());
+        }
+        let at = now();
+        let (id, signer) =
+            crate::federation::keys::signing_key(self, &config.federation, at).await?;
+        let issuer = super::standing::Issuer {
+            domain: &config.domain,
+            id: &id,
+            signer: &signer,
+            now: at,
+        };
+        let mut tx = self.begin_write().await?;
+        for row in sqlx::query(UNCLAIMED).fetch_all(&mut *tx).await? {
+            let home: &str = row.try_get("home")?;
+            let account = Account {
+                address: row.try_get("address")?,
+                incarnation: Id(row.try_get::<&[u8], _>("lifetime")?.try_into()?),
+                identity: row.try_get::<&[u8], _>("identity")?.try_into()?,
+            };
+            let notice: MemberNotice = serde_json::from_slice(row.try_get("body")?)?;
+            anyhow::ensure!(
+                notice.channel.host == config.domain
+                    && account.at_home(home)
+                    && home != config.domain,
+                "Invalid notice route"
+            );
+            let expires: Option<i64> = row.try_get("expires")?;
+            let change = Forwarded::Notice {
+                account,
+                notice: Box::new(notice),
+                expires,
+            };
+            let seq = super::routes::enqueue(&mut tx, &issuer, home, &change).await?;
+            sqlx::query("UPDATE control_outbox SET notice_sequence=?,expires=? WHERE sequence=?")
+                .bind(row.try_get::<i64, _>("sequence")?)
+                .bind(expires)
+                .bind(seq)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+// A forwarded notice is a prompt to check a channel, never authority
+// to erase a copy. A remote contact can end here only when its inviter
+// at the host has closed or replaced their identity. The device still
+// checks both signatures against its own invitation and expected pair.
+pub(super) async fn receive(
+    conn: &mut SqliteConnection,
+    recipient: &Account,
+    notice: &MemberNotice,
+    expires: Option<i64>,
+    issuer: &super::standing::Issuer<'_>,
+    keys: &[hermod_proto::federation::ServerKey],
+) -> anyhow::Result<Vec<(i64, ServerMessage)>> {
+    use anyhow::{Context, ensure};
+    use hermod_proto::{control::Standing, record::Digest};
+    let peer = &notice.channel.host;
+    let home = issuer.domain;
+    let now = issuer.now;
+    let lifetime = recipient.incarnation.0.as_slice();
+    let identity = recipient.identity.as_slice();
+    let mut scope = Digest::of(
+        "incoming channel notices",
+        &[
+            peer.as_bytes(),
+            &notice.channel.creation.0,
+            &notice.channel.origin_hash,
+        ],
+    );
+    if let ChannelNotice::ContactEnded { proof } = &notice.change {
+        let (key, end) = keys
+            .iter()
+            .find_map(|k| proof.ending.open(&k.key).map(|e| (k, e)))
+            .context("Unknown contact signer")?;
+        ensure!(
+            super::delivery::history(conn, peer, key.generation.try_into()?).await? == *key
+                && key.origin(peer).issued(&end.issuer, now)
+                && end.notice == notice.id
+                && end.closure == proof.closure.digest(),
+            "Invalid contact ending"
+        );
+        let (key, event) = keys
+            .iter()
+            .find_map(|k| proof.closure.open(&k.key).map(|e| (k, e)))
+            .context("Unknown account signer")?;
+        ensure!(
+            super::delivery::history(conn, peer, key.generation.try_into()?).await? == *key
+                && key.origin(peer).issued(&event.issuer, now)
+                && event.account.at_home(peer)
+                && event.sequence > 0
+                && (event.standing == Standing::Closed || event.retirement().is_some()),
+            "Invalid contact closure"
+        );
+        scope = Digest::of(
+            "incoming contact ending",
+            &[peer.as_bytes(), &end.invitation.0],
+        );
+    }
+    // Stale accounts, unrelated routes and expired deliveries settle
+    // indistinguishably. No notice follows reuse of an address.
+    if expires.is_some_and(|until| until <= now)
+        || super::authority::principal(conn, &recipient.address, home)
+            .await?
+            .as_ref()
+            != Some(recipient)
+        || !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM account_routes
+            WHERE lifetime=? AND identity=? AND destination=?)",
+        )
+        .bind(lifetime)
+        .bind(identity)
+        .bind(peer)
+        .fetch_one(&mut *conn)
+        .await?
+    {
+        return Ok(Vec::new());
+    }
+    let creation = scope.0.as_slice();
+    if matches!(notice.change, ChannelNotice::ChannelEnded { .. }) {
+        sqlx::query(
+            "UPDATE member_notices SET expires=? WHERE local
+            AND creation=? AND lifetime=? AND identity=? AND source_host=? AND expires IS NULL",
+        )
+        .bind(expires)
+        .bind(creation)
+        .bind(lifetime)
+        .bind(identity)
+        .bind(peer)
+        .execute(&mut *conn)
+        .await?;
+    }
+    let done = sqlx::query("INSERT INTO member_notices(notice,creation,revision,lifetime,identity,address,home,local,body,expires,source_host)
+        SELECT ?,?,?,?,?,?,?,1,?,?,? WHERE
+        (SELECT count(*) FROM member_notices WHERE lifetime=? AND source_host IS NOT NULL)<1000")
+        .bind(notice.id.0.as_slice()).bind(creation).bind(i64::try_from(notice.revision)?)
+        .bind(lifetime).bind(identity).bind(&recipient.address).bind(home)
+        .bind(serde_json::to_vec(notice)?).bind(expires).bind(peer).bind(lifetime)
+        .execute(&mut *conn).await?;
+    ensure!(done.rows_affected() == 1, "Full member notice queue");
+    ready(conn, done.last_insert_rowid() - 1).await
+}
 
 // An old signed head can end before there are any public leaves or
 // materialized places. Recover recipients from the signed assignments
@@ -244,7 +409,7 @@ pub(super) async fn ready(
     Ok(out)
 }
 
-pub(super) fn deliver(state: &AppState, messages: Vec<(i64, ServerMessage)>) {
+pub(crate) fn deliver(state: &AppState, messages: Vec<(i64, ServerMessage)>) {
     let mut hub = state.hub.lock();
     for (user, msg) in messages {
         hub.send_first_party(user, &msg);
