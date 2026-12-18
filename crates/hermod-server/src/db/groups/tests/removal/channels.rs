@@ -929,14 +929,24 @@ async fn a_lifted_ban_cannot_cancel_a_kick_and_replay_keeps_the_original_staff()
     else {
         panic!("missing overlap")
     };
-    let overlapping = fetch(&db, &kim, &both)
-        .await?
-        .unwrap()
-        .state
-        .open(&origin.key.key)
-        .unwrap();
+    let signed_both = fetch(&db, &kim, &both).await?.unwrap().state;
+    let overlapping = signed_both.open(&origin.key.key).unwrap();
     assert_eq!(overlapping.proposals.len(), 1);
     assert_eq!(overlapping.proposals[0].target.overlaps.len(), 1);
+    let active = live::Live::load(&mut *db.pool.acquire().await?, &room.id())
+        .await?
+        .unwrap();
+    kim.device.synchronize(
+        &Base {
+            at: &active.at,
+            occupied: &active.places,
+            previous: Some((&active.signed, &active.head)),
+            ..base
+        },
+        &origin,
+        &signed_both,
+        |_, _| false,
+    )?;
     // Re-sign without the ban under a later roster. The kick still
     // needs the staff list that was in force at its own epoch.
     let next = staff.admins(None).unwrap().next().unwrap().roster(vec![
@@ -982,8 +992,16 @@ async fn a_lifted_ban_cannot_cancel_a_kick_and_replay_keeps_the_original_staff()
         previous: Some((&current.signed, &current.head)),
         ..base
     };
-    kim.device
-        .synchronize(&base, &origin, &ann.state, |_, _| false)?;
+    let mut canceled = Vec::new();
+    kim.device.synchronize(&base, &origin, &ann.state, |target, c| {
+        canceled.push(c.cause);
+        matches!(&c.superseding, Superseding::Rules { rules, authority }
+            if target.place == *place && staff.policy.as_ref() == Some(rules)
+                && authority.channel == channel && authority.revision == current.at.control_revision
+                && authority.binds(staff.rosters.last().unwrap(), Some(rules))
+                && staff.rules_for(&room.id(), None).is_some_and(|p| p.allows(&place.account.address)))
+    })?;
+    assert_eq!(canceled, [ban.available[0].id]);
     let removal = kim
         .device
         .carry_batch(&room, &base, &first[0], true, |a, e| {

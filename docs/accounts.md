@@ -362,6 +362,8 @@ own keys; see [channel staff](../protocol/docs/encryption.md#channel-staff).
   interrupt someone who is talking. A kick from a public channel puts
   the person out for the moment. A kick from an invite-only channel
   ends their membership: they need a new invite link to come back.
+  Lifting a ban leaves any separate kick in force, even if both apply
+  to the same device and neither has reached the group yet.
 - Its Admins also ban people, change the channel's settings (its talk time
   limit, history, voice quality and welcome message) and choose its
   Moderators. In an invite-only channel they can kick someone and
