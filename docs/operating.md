@@ -4,6 +4,30 @@ The day-to-day running of a Hermod server: its commands, logs,
 crashes, stopping and restarting, backups, upgrades, stored history,
 announcements, channels, federation, limits and what a server needs.
 
+### Delivering account changes
+
+Migration 0047 replaces the old queue of device-list tasks. It
+discards old tasks that lack an account lifetime. The host checks
+the signed directory when a device binds. The home records the
+destination before forwarding a group start, adoption, join,
+restart or contact acceptance. It keeps no copy of the group.
+
+Saving the newest list and queuing it for those hosts are one
+write. The home retries even with no devices connected. A newer
+list replaces an older unsent one for the same identity. At
+1,000 pending requests per destination a write that would exceed
+the limit fails. Restore connectivity and check federation policy.
+Keep the queue intact.
+
+The host checks the home signature, the account lifetime and the
+signed list against the devices in each group. It pauses sending
+and saves any removal work before acknowledging the update. A
+final event can also end a contact. A reversible restriction
+cannot. Only a signed receipt for the exact delivery clears it.
+The host keeps receipt records for 30 days, and terminal evidence
+for at least that long while an affected place remains. Historical
+public signing keys let the host check an event after rotation.
+
 ### Contact confirmation
 
 The host keeps the starting account with its pending room. The

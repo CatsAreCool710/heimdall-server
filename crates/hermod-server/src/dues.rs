@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 
 use hermod_proto::RoomEvent;
 use hermod_proto::due::{CARRY_SECONDS, Due, DueRefusal};
-use hermod_proto::keys::SignedDeviceList;
 
 use crate::rooms::RoomConnId;
 use crate::{AppState, history};
@@ -54,48 +53,6 @@ pub(crate) async fn raise(state: &AppState, room: &str, due: Due) -> anyhow::Res
 pub(crate) async fn assign(state: &AppState, room: &str, now: Instant) -> anyhow::Result<()> {
     let dues = state.db.dues(room).await?;
     state.rooms.lock().ask_carrier(room, &dues, now);
-    Ok(())
-}
-
-/// The directory writer has already compared every occupied local
-/// place with the signed list. Only other hosts need a notification.
-pub(crate) async fn devices_changed(
-    state: &AppState,
-    user_id: i64,
-    address: &str,
-    list: &SignedDeviceList,
-) -> anyhow::Result<()> {
-    if let Some(federation) = &state.federation
-        && !state
-            .db
-            .account_by_id(user_id)
-            .await?
-            .is_some_and(|account| account.local)
-    {
-        let due = Due::Devices {
-            address: address.to_string(),
-            list: list.clone(),
-        };
-        federation.tell_hubs(&state.db, &due).await?;
-    }
-    Ok(())
-}
-
-/// Directory notifications received from a follower for its own accounts.
-pub(crate) async fn remote_devices(
-    state: &AppState,
-    user_id: i64,
-    address: &str,
-    due: Due,
-) -> anyhow::Result<()> {
-    let mut rooms = state.db.member_rooms(-user_id).await?;
-    let remote = [hermod_proto::account_key(address)];
-    rooms.extend(state.rooms.lock().open_rooms_of(&[], &remote));
-    rooms.sort_unstable();
-    rooms.dedup();
-    for room in rooms {
-        raise(state, &room, due.clone()).await?;
-    }
     Ok(())
 }
 

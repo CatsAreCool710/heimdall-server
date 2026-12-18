@@ -144,6 +144,20 @@ impl Person {
         }
     }
 
+    pub(super) fn only_device(&mut self, version: u64) -> SignedDeviceList {
+        let device = &self.phone().device;
+        let list = self.secret.as_ref().unwrap().sign_device_list(
+            &self.address,
+            version,
+            vec![DeviceEntry {
+                device: device.id().into(),
+                key: device.device_key(),
+            }],
+        );
+        self.phone_mut().list = list.clone();
+        list
+    }
+
     pub(super) async fn bind(&mut self, host: &str, scope: &Group) {
         let room = &scope.room;
         let Event::Challenge { challenge } = self
@@ -624,6 +638,108 @@ impl Active {
             })
             .unwrap();
         assert_eq!(gate, Gate::Released);
+    }
+
+    pub(super) async fn carry_delisting(
+        &mut self,
+        member: &mut Person,
+        key: &RoomKey,
+        address: &str,
+        list: &SignedDeviceList,
+    ) {
+        self.carry_account_change(member, key, address, |place, source| {
+            source.covers_delisting(place, list)
+        })
+        .await;
+    }
+
+    pub(super) async fn carry_account_change(
+        &mut self,
+        member: &mut Person,
+        key: &RoomKey,
+        address: &str,
+        valid: impl Fn(&Admission, &hermod_proto::proposed::Cause) -> bool,
+    ) {
+        let signed = member
+            .find(|event| match event {
+                RoomEvent::Group { hub: None, answer } => match *answer {
+                    Event::State { state }
+                        if state.open(&self.origin.key).is_some_and(|s| s.held) =>
+                    {
+                        Some(state)
+                    }
+                    _ => None,
+                },
+                RoomEvent::Due { .. } => panic!("unexpected room task for an account change"),
+                _ => None,
+            })
+            .await;
+        let state = signed.open(&self.origin.key).unwrap();
+        assert_eq!(state.position.group, self.position.group);
+        assert_eq!(state.position.epoch, self.position.epoch);
+        assert!(state.position.revision > self.position.revision);
+        assert_eq!(state.proposals.len(), 1);
+        let target = &state.proposals[0].target;
+        assert_eq!(target.place.account.address, address);
+        assert_eq!(
+            self.places.iter().find(|p| p.account.address == address),
+            Some(&target.place)
+        );
+        assert_eq!(state.available.len(), 1);
+        assert_eq!(target.cause, state.available[0].id);
+        assert!(valid(&target.place, &state.available[0].source));
+        let nomination = member
+            .find(|event| match event {
+                RoomEvent::Group { hub: None, answer } => match *answer {
+                    Event::Nominated { nomination } => Some(nomination),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .await;
+        assert_eq!(nomination.batch, state.batch);
+        assert_eq!(nomination.position, state.position);
+        assert_eq!(
+            nomination.session,
+            member.phone().slots[&self.position.group.room]
+                .1
+                .binding
+                .challenge
+                .session
+        );
+        let previous = self
+            .last
+            .head()
+            .open(&self.last.actor().device_key)
+            .unwrap();
+        let base = Base {
+            at: &state.position,
+            previous: Some((self.last.head(), &previous)),
+            installed: self.verified.active(),
+            occupied: &self.places,
+            channel: &self.channel,
+        };
+        let device = &mut member.phone_mut().device;
+        device
+            .synchronize(
+                &base,
+                &self.origin.origin(&self.channel.host),
+                &signed,
+                |_, _| false,
+            )
+            .unwrap();
+        let key_room = &self.position.group.room;
+        assert_eq!(key.id(), *key_room);
+        let removal = device
+            .carry_batch(key, &base, &self.places[0], true, |p, e| {
+                p == &target.place && valid(p, &e.source)
+            })
+            .unwrap();
+        let at = member.submit(&self.channel.host, &removal).await;
+        assert_eq!(at.epoch, self.position.epoch + 1);
+        self.places.retain(|p| p != &target.place);
+        self.position = at;
+        self.last = removal;
     }
 
     /// A kick revokes access at once. The old epoch stays blocked until

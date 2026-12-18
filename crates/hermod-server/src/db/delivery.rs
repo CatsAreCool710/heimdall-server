@@ -1,0 +1,574 @@
+//! A delivery is retried until the destination signs for the exact
+//! request. The receipt and the effect of the request share a writer.
+use super::{Db, groups, standing::Issuer};
+use anyhow::{Context, ensure};
+use hermod_proto::{
+    binding::Account,
+    control::{
+        AccountStanding, Issuance, Standing,
+        settlement::{ControlReceipt, Delivery, Receipt},
+    },
+    federation::{FederationInfo, ServerKey, key_id},
+    record::Signed,
+    wire::Forwarded,
+};
+use sqlx::{Row, SqliteConnection};
+
+pub(crate) struct Stored {
+    pub(crate) receipt: Signed<ControlReceipt>,
+    pub(crate) ended: Vec<String>,
+    pub(crate) affected: Vec<String>,
+}
+
+fn public(row: &sqlx::sqlite::SqliteRow) -> anyhow::Result<ServerKey> {
+    Ok(ServerKey {
+        generation: row.try_get::<i64, _>("generation")?.try_into()?,
+        id: row.try_get("key_id")?,
+        key: row.try_get("public_key")?,
+        since: row.try_get("valid_from")?,
+        expires: row.try_get("valid_to")?,
+    })
+}
+
+pub(super) async fn history(
+    conn: &mut SqliteConnection,
+    home: &str,
+    generation: i64,
+) -> anyhow::Result<ServerKey> {
+    let row = sqlx::query(
+        "SELECT h.* FROM control_history h WHERE host=? AND generation=? AND NOT EXISTS(
+        SELECT 1 FROM control_revocations r WHERE r.host=h.host AND r.key_id=h.key_id)",
+    )
+    .bind(home)
+    .bind(generation)
+    .fetch_one(conn)
+    .await?;
+    public(&row)
+}
+
+impl Db {
+    /// Discovery is authenticated independently of the supplied event.
+    /// Never let a later document reassign a generation or undo revocation.
+    pub(crate) async fn control_keys(
+        &self,
+        peer: &str,
+        info: &FederationInfo,
+    ) -> anyhow::Result<Vec<ServerKey>> {
+        let mut tx = self.begin_write().await?;
+        for key in &info.revoked {
+            sqlx::query("INSERT OR IGNORE INTO control_revocations(host,key_id) VALUES(?,?)")
+                .bind(peer)
+                .bind(&key.id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        for key in &info.keys {
+            ensure!(
+                key.id == key_id(&key.key) && key.key.len() == 32 && key.valid_at(key.since),
+                "Invalid signing key"
+            );
+            let generation = i64::try_from(key.generation)?;
+            sqlx::query(
+                "INSERT INTO control_history(host,generation,key_id,public_key,valid_from,valid_to)
+                VALUES(?,?,?,?,?,?) ON CONFLICT(host,generation) DO NOTHING",
+            )
+            .bind(peer)
+            .bind(generation)
+            .bind(&key.id)
+            .bind(&key.key)
+            .bind(key.since)
+            .bind(key.expires)
+            .execute(&mut *tx)
+            .await?;
+            ensure!(
+                history(&mut tx, peer, generation).await? == *key,
+                "Signing generation changed"
+            );
+        }
+        let rows = sqlx::query(
+            "SELECT h.* FROM control_history h WHERE host=? AND NOT EXISTS(
+                SELECT 1 FROM control_revocations r WHERE r.host=h.host AND r.key_id=h.key_id)
+                ORDER BY generation DESC",
+        )
+        .bind(peer)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        rows.iter().map(public).collect()
+    }
+
+    /// Schedule the next try before releasing an item. A crash, a lost
+    /// link or a full send queue delays the retry but cannot consume it.
+    pub(crate) async fn waiting_controls(&self) -> anyhow::Result<Vec<(i64, String)>> {
+        Ok(sqlx::query_as("SELECT min(sequence),destination FROM control_outbox
+            WHERE retry_at<=unixepoch() GROUP BY destination ORDER BY min(retry_at),min(sequence) LIMIT 32")
+            .fetch_all(&self.pool).await?)
+    }
+
+    // A blocked destination has made no attempt. Leave the retry
+    // count alone and let other destinations go first.
+    pub(crate) async fn defer_control(&self, seq: i64) -> anyhow::Result<()> {
+        sqlx::query("UPDATE control_outbox SET retry_at=unixepoch()+1 WHERE sequence=? AND retry_at<=unixepoch()")
+            .bind(seq).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn schedule_control(&self, seq: i64, peer: &str) -> anyhow::Result<bool> {
+        Ok(sqlx::query("UPDATE control_outbox SET retry_at=unixepoch()+(2 << min(attempts,7)),
+            attempts=min(attempts+1,8) WHERE sequence=? AND destination=? AND retry_at<=unixepoch()")
+            .bind(seq).bind(peer).execute(&self.pool).await?.rows_affected()==1)
+    }
+
+    pub(crate) async fn read_control(
+        &self,
+        seq: i64,
+        peer: &str,
+    ) -> anyhow::Result<Option<(Signed<Delivery>, Vec<u8>)>> {
+        let Some(r) = sqlx::query(
+            "SELECT header,body FROM control_outbox WHERE sequence=? AND destination=?",
+        )
+        .bind(seq)
+        .bind(peer)
+        .fetch_optional(&self.pool)
+        .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((
+            serde_json::from_slice(r.try_get("header")?)?,
+            r.try_get("body")?,
+        )))
+    }
+
+    pub(crate) async fn confirm_control(
+        &self,
+        home: &str,
+        peer: &str,
+        keys: &[ServerKey],
+        receipt: &Signed<ControlReceipt>,
+    ) -> anyhow::Result<bool> {
+        let Some((receiver, answer)) = keys
+            .iter()
+            .find_map(|k| receipt.open(&k.key).map(|a| (k, a)))
+        else {
+            return Ok(false);
+        };
+        let mut tx = self.begin_write().await?;
+        let Some(bytes) = sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT header FROM control_outbox
+            WHERE destination=? AND delivery=? AND request=?",
+        )
+        .bind(peer)
+        .bind(answer.id.0.as_slice())
+        .bind(answer.request.0.as_slice())
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            return Ok(false);
+        };
+        let sent: Signed<Delivery> = serde_json::from_slice(&bytes)?;
+        let rows = sqlx::query(
+            "SELECT * FROM signing_generations WHERE revoked_at IS NULL ORDER BY generation DESC",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let now = crate::history::now();
+        ensure!(
+            history(&mut tx, peer, receiver.generation.try_into()?).await? == *receiver,
+            "Invalid receipt key"
+        );
+        for row in rows {
+            let sender = public(&row)?;
+            if sent.open(&sender.key).is_none() {
+                continue;
+            }
+            if receipt
+                .acknowledges(&receiver.origin(peer), &sender.origin(home), &sent, now)
+                .is_none()
+            {
+                return Ok(false);
+            }
+            sqlx::query("DELETE FROM control_outbox WHERE destination=? AND request=?")
+                .bind(peer)
+                .bind(sent.digest().0.as_slice())
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+async fn known(conn: &mut SqliteConnection, who: &Account) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM remote_device_lists
+        WHERE lifetime=? AND identity=? AND address=?)",
+    )
+    .bind(who.incarnation.0.as_slice())
+    .bind(who.identity.as_slice())
+    .bind(&who.address)
+    .fetch_one(conn)
+    .await?)
+}
+
+impl Db {
+    pub(crate) async fn store_control(
+        &self,
+        config: &crate::Config,
+        peer: &str,
+        keys: &[ServerKey],
+        header: &Signed<Delivery>,
+        body: &[u8],
+    ) -> anyhow::Result<Stored> {
+        let now = crate::history::now();
+        let host = &config.domain;
+        let (origin, (d, change)) = keys
+            .iter()
+            .find_map(|k| {
+                Forwarded::received(header, &k.origin(peer), host, body, now).map(|v| (k, v))
+            })
+            .context("Unverified delivery")?;
+        ensure!(peer != host, "Looped delivery");
+        let (id, signer) =
+            crate::federation::keys::signing_key(self, &config.federation, now).await?;
+        let issuer = Issuer {
+            domain: host,
+            id: &id,
+            signer: &signer,
+            now,
+        };
+        let mut tx = self.begin_write().await?;
+        ensure!(
+            history(&mut tx, peer, origin.generation.try_into()?).await? == *origin,
+            "Invalid delivery key"
+        );
+        let request = header.digest();
+        let previous = sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT request FROM control_receipts
+            WHERE direction='received' AND peer=? AND delivery=?",
+        )
+        .bind(peer)
+        .bind(d.id.0.as_slice())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let mut ended = Vec::new();
+        let mut affected = Vec::new();
+        if let Some(previous) = previous {
+            ensure!(previous == request.0, "Reused delivery id");
+        } else {
+            let account = match change {
+                Forwarded::Devices { account, list } => {
+                    ensure!(
+                        account.at_home(peer)
+                            && list.list.len() <= hermod_proto::keys::MAX_DEVICE_LIST,
+                        "Invalid device list origin"
+                    );
+                    let verified = list
+                        .open(&account.identity)
+                        .filter(|l| l.address == account.address && l.version > 0)
+                        .context("Invalid device list")?;
+                    if known(&mut tx, &account).await? {
+                        let current: i64 = sqlx::query_scalar(
+                            "SELECT version FROM remote_device_lists WHERE lifetime=?",
+                        )
+                        .bind(account.incarnation.0.as_slice())
+                        .fetch_one(&mut *tx)
+                        .await?;
+                        if current <= i64::try_from(verified.version)? {
+                            ensure!(
+                                groups::lists::remote(
+                                    &mut tx,
+                                    peer,
+                                    &account,
+                                    &list,
+                                    &self.permits
+                                )
+                                .await?,
+                                "Inconsistent device list"
+                            );
+                        }
+                    } else {
+                        ensure!(
+                            inactive(&mut tx, &account).await?,
+                            "Unknown account binding"
+                        );
+                    }
+                    account
+                }
+                Forwarded::Standing { event } | Forwarded::Closure { event } => {
+                    let value = event.open(&origin.key).context("Invalid terminal event")?;
+                    let closing = d.purpose == hermod_proto::control::settlement::Purpose::Closure;
+                    ensure!(
+                        value.issuer == d.issuer
+                            && value.account.at_home(peer)
+                            && value.sequence != 0
+                            && (if closing {
+                                value.standing == Standing::Closed
+                            } else {
+                                value.retirement().is_some()
+                            }),
+                        "Invalid terminal authority"
+                    );
+                    ended = self.apply_ending(&mut tx, &issuer, &value, &event).await?;
+                    value.account
+                }
+                _ => anyhow::bail!("Unsupported delivery"),
+            };
+            affected = sqlx::query_scalar(
+                "SELECT DISTINCT room FROM group_admissions
+                WHERE lifetime=? AND address=? ORDER BY room",
+            )
+            .bind(account.incarnation.0.as_slice())
+            .bind(&account.address)
+            .fetch_all(&mut *tx)
+            .await?;
+        }
+        let key = groups::signing_key(&mut tx, &id)
+            .await?
+            .context("Missing receipt signer")?;
+        ensure!(
+            key.valid_at(now) && key.key.as_slice() == signer.verifying_key().as_bytes(),
+            "Invalid receipt signer"
+        );
+        let receipt = Signed::sign(
+            &ControlReceipt {
+                issuer: Issuance {
+                    domain: host.clone(),
+                    key: id,
+                    generation: key.generation,
+                    at: now,
+                },
+                destination: peer.into(),
+                request,
+                id: d.id,
+                result: Receipt::Stored,
+            },
+            &signer,
+        )
+        .context("Cannot sign receipt")?;
+        sqlx::query(
+            "INSERT INTO control_receipts(direction,peer,delivery,request,receipt,recorded)
+            VALUES('received',?,?,?,?,?) ON CONFLICT(direction,peer,delivery)
+            DO UPDATE SET receipt=excluded.receipt,recorded=excluded.recorded",
+        )
+        .bind(peer)
+        .bind(d.id.0.as_slice())
+        .bind(request.0.as_slice())
+        .bind(serde_json::to_vec(&receipt)?)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Stored {
+            ended,
+            receipt,
+            affected,
+        })
+    }
+
+    async fn apply_ending(
+        &self,
+        conn: &mut SqliteConnection,
+        issuer: &Issuer<'_>,
+        value: &AccountStanding,
+        event: &Signed<AccountStanding>,
+    ) -> anyhow::Result<Vec<String>> {
+        let who = &value.account;
+        let lifetime = who.incarnation.0.as_slice();
+        let bytes = serde_json::to_vec(event)?;
+        if let Some(prior) = sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT signed FROM remote_endings
+            WHERE lifetime=? AND identity=?",
+        )
+        .bind(lifetime)
+        .bind(who.identity.as_slice())
+        .fetch_optional(&mut *conn)
+        .await?
+        {
+            ensure!(prior == bytes, "Conflicting terminal event");
+            return Ok(Vec::new());
+        }
+        if !known(conn, who).await? {
+            ensure!(inactive(conn, who).await?, "Unknown terminal binding");
+            return Ok(Vec::new());
+        }
+        let list = groups::lists::for_account(conn, who)
+            .await?
+            .context("Missing final list")?;
+        let digest = hermod_proto::record::Digest::of("closed account directory", &[&list.list]);
+        sqlx::query("INSERT INTO remote_endings(lifetime,identity,address,home,generation,event,signed,closed,recorded,final_list)
+            VALUES(?,?,?,?,?,?,?,?,?,?)")
+            .bind(lifetime).bind(who.identity.as_slice()).bind(&who.address).bind(&value.issuer.domain)
+            .bind(i64::try_from(value.issuer.generation)?).bind(value.event.0.as_slice())
+            .bind(bytes).bind(value.standing==Standing::Closed).bind(issuer.now).bind(digest.0.as_slice())
+            .execute(&mut *conn).await?;
+        let ended = groups::terminal::end_identity(conn, who, event, issuer, &self.permits).await?;
+        sqlx::query("DELETE FROM remote_device_lists WHERE lifetime=? AND identity=?")
+            .bind(lifetime)
+            .bind(who.identity.as_slice())
+            .execute(conn)
+            .await?;
+        Ok(ended)
+    }
+}
+
+// A signed mutation may never arrive after its route was saved, or a
+// terminal delivery may overtake an older list. Check for an outstanding
+// place before acknowledging an already absent account.
+async fn inactive(conn: &mut SqliteConnection, who: &Account) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT NOT EXISTS(SELECT 1 FROM group_admissions WHERE lifetime=?1)
+        AND NOT EXISTS(SELECT 1 FROM account_places WHERE lifetime=?1)
+        AND NOT EXISTS(SELECT 1 FROM contact_rooms WHERE inviter=?1 OR recipient=?1)
+        AND NOT EXISTS(SELECT 1 FROM account_lifetimes WHERE incarnation=?1)
+        OR EXISTS(SELECT 1 FROM remote_endings WHERE lifetime=?1 AND identity=?2 AND address=?3)",
+    )
+    .bind(who.incarnation.0.as_slice())
+    .bind(who.identity.as_slice())
+    .bind(&who.address)
+    .fetch_one(conn)
+    .await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Config, federation::keys, history::now};
+    const HOME: &str = "example.org";
+    const HOST: &str = "hermod.test";
+
+    async fn trust(db: &Db, peer: &str, other: &Db) -> anyhow::Result<Vec<ServerKey>> {
+        db.control_keys(
+            peer,
+            &FederationInfo {
+                endpoint: format!("https://{peer}/s2s/1"),
+                keys: keys::published(other, now()).await?,
+                revoked: vec![],
+                contact: None,
+                quic: None,
+                max_frame: hermod_proto::MAX_FRAME,
+            },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn only_the_exact_receipt_clears_a_retried_account_change() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let a = dir.path().join("home.db");
+        let b = dir.path().join("host.db");
+        let home = Db::open(&a).await?;
+        let host = Db::open(&b).await?;
+        let c = Config {
+            domain: HOME.into(),
+            ..Config::default()
+        };
+        let destination = Config {
+            domain: HOST.into(),
+            ..Config::default()
+        };
+        keys::signing_key(&home, &c.federation, now()).await?;
+        keys::signing_key(&host, &destination.federation, now()).await?;
+        let sender = trust(&host, HOME, &home).await?;
+        let receiver = trust(&home, HOST, &host).await?;
+        let id = home.create_user("Kim", "test password").await?.id;
+        let secret = hermod_e2ee::AccountSecret::generate();
+        home.set_identity(id, &secret.identity_info()).await?;
+        let who = home
+            .local_principal("kim@example.org", HOME)
+            .await?
+            .unwrap();
+        let list = |n| secret.sign_device_list(&who.address, n, vec![]);
+        assert!(home.set_device_list(id, 1, &list(1), 0, &[]).await?);
+        assert!(home.remember_host(id, HOME, &who, HOST).await?);
+        assert!(host.observe_remote_list(HOME, &who, &list(1)).await?);
+        // No route exists for a server the account never contacted.
+        assert!(home.set_device_list(id, 2, &list(2), 0, &[]).await?);
+        let [(first, peer)]: [(i64, String); 1] =
+            home.waiting_controls().await?.try_into().unwrap();
+        assert_eq!(peer, HOST);
+        assert!(home.schedule_control(first, HOST).await?);
+        assert!(home.waiting_controls().await?.is_empty());
+        let (one, old) = home.read_control(first, HOST).await?.unwrap();
+        sqlx::query(
+            "CREATE TRIGGER stop_receipt BEFORE INSERT ON control_receipts
+            BEGIN SELECT RAISE(ABORT,'interrupted receipt'); END",
+        )
+        .execute(&host.pool)
+        .await?;
+        let error = host
+            .store_control(&destination, HOME, &sender, &one, &old)
+            .await
+            .err()
+            .unwrap();
+        assert!(format!("{error:#}").contains("interrupted receipt"));
+        assert!(host.observe_remote_list(HOME, &who, &list(1)).await?);
+        sqlx::query("DROP TRIGGER stop_receipt")
+            .execute(&host.pool)
+            .await?;
+        let late = host
+            .store_control(&destination, HOME, &sender, &one, &old)
+            .await?
+            .receipt;
+        assert!(!host.observe_remote_list(HOME, &who, &list(1)).await?);
+        assert!(home.set_device_list(id, 3, &list(3), 0, &[]).await?);
+        assert!(home.read_control(first, HOST).await?.is_none());
+        assert!(!home.confirm_control(HOME, HOST, &receiver, &late).await?);
+        let latest = home.waiting_controls().await?;
+        assert_eq!(latest.len(), 1);
+        let seq = latest[0].0;
+        let (header, body) = home.read_control(seq, HOST).await?.unwrap();
+        host.store_control(&destination, HOME, &sender, &header, &body)
+            .await?;
+        // Drop the receipt and restart both sides.
+        home.close().await;
+        host.close().await;
+        let home = Db::open(&a).await?;
+        let host = Db::open(&b).await?;
+        assert_eq!(
+            home.read_control(seq, HOST).await?,
+            Some((header.clone(), body.clone()))
+        );
+        let got = host
+            .store_control(&destination, HOME, &sender, &header, &body)
+            .await?;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM control_receipts")
+                .fetch_one(&host.pool)
+                .await?,
+            2
+        );
+        assert!(
+            !home
+                .confirm_control(HOME, "other.example", &receiver, &got.receipt)
+                .await?
+        );
+        assert!(
+            !home
+                .confirm_control(HOME, HOST, &sender, &got.receipt)
+                .await?
+        );
+        assert!(
+            home.confirm_control(HOME, HOST, &receiver, &got.receipt)
+                .await?
+        );
+        assert!(home.read_control(seq, HOST).await?.is_none());
+        home.begin_settlement(id, HOME).await?;
+        home.erase_settled(id, &c).await?;
+        let closing = home.waiting_controls().await?;
+        assert_eq!(closing.len(), 1);
+        let (header, body) = home.read_control(closing[0].0, HOST).await?.unwrap();
+        let receipt = host
+            .store_control(&destination, HOME, &sender, &header, &body)
+            .await?
+            .receipt;
+        assert!(!host.observe_remote_list(HOME, &who, &list(4)).await?);
+        assert!(
+            home.confirm_control(HOME, HOST, &receiver, &receipt)
+                .await?
+        );
+        assert!(home.waiting_controls().await?.is_empty());
+        Ok(())
+    }
+}

@@ -85,12 +85,18 @@ impl Db {
     /// Every signing key kept, newest first; of two made in the same
     /// second, the one made last.
     pub async fn federation_keys(&self) -> anyhow::Result<Vec<StoredKey>> {
+        Self::stored_keys(&mut *self.pool.acquire().await?).await
+    }
+
+    pub(super) async fn stored_keys(
+        conn: &mut sqlx::SqliteConnection,
+    ) -> anyhow::Result<Vec<StoredKey>> {
         let rows = sqlx::query(
             "SELECT f.id, f.secret, f.public, f.created_at, f.expires_at, f.retired_at, f.revoked_at, g.generation
              FROM federation_keys f JOIN signing_generations g ON f.id=g.key_id
              ORDER BY f.created_at DESC, f.rowid DESC",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(conn)
         .await?;
         Ok(rows
             .into_iter()

@@ -80,7 +80,8 @@ impl Db {
 
     /// The rooms of the invite-only channels account `user_id` is a
     /// member of.
-    pub async fn member_rooms(&self, user_id: i64) -> anyhow::Result<Vec<String>> {
+    #[cfg(test)]
+    pub(crate) async fn member_rooms(&self, user_id: i64) -> anyhow::Result<Vec<String>> {
         Ok(
             sqlx::query_scalar("SELECT room FROM channel_members WHERE user_id = ?")
                 .bind(user_id)

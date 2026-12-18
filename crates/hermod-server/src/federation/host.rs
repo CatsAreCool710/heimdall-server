@@ -25,7 +25,6 @@ use axum::extract::{OriginalUri, State};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use hermod_proto::due::Due;
 use hermod_proto::federation::{
     DELIVERY_SECONDS, Deliveries, DeliveriesAnswer, Delivery, DeliveryItem, LinkFrame,
     MAX_DELIVERIES, TALK_END_WAIT_MS, WAKE_SECONDS, Wake,
@@ -942,6 +941,7 @@ async fn serve(
     federation.kick(&state, &origin, true);
 
     let mut conns: HashMap<u64, Remote> = HashMap::new();
+    let mut controls = super::control::Incoming::default();
     // However the link ends, its connections leave their rooms.
     let most = {
         let limit = federation.section.limits.link_connections as usize;
@@ -1261,38 +1261,21 @@ async fn serve(
                     *has = through;
                 });
             }
-            LinkFrame::Due { due } => {
+            LinkFrame::ControlPart { part } => {
                 if over {
                     strike(&mut kept_at_it);
+                    controls = super::control::Incoming::default();
                     continue;
                 }
-                // Only what the follower alone can back, for its own
-                // accounts.
-                let account = match &due {
-                    Due::Devices { address, .. } => address.as_str(),
-                    _ => break "it sent a due only a room's own server raises",
-                };
-                let Some(account) = hermod_proto::account_of_server(account, &origin) else {
-                    break "it sent a due about an account that is not its own";
-                };
-                // An account never seen here is in no room here.
-                match state.db.remote_member_id(&account).await {
-                    Ok(Some(id)) => {
-                        if let Err(e) = crate::dues::remote_devices(&state, id, &account, due).await
-                        {
-                            tracing::error!("a due from another server: {e:#}");
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        tracing::error!("numbering an account on another server: {e:#}");
-                        break "the database failed";
-                    }
+                if controls
+                    .receive(&state, &federation, &origin, part, &tx)
+                    .await
+                    .is_err()
+                {
+                    break "could not accept control delivery";
                 }
             }
-            LinkFrame::ControlPart { .. } | LinkFrame::ControlReceipt { .. } => {
-                break "unbound control delivery";
-            }
+            LinkFrame::ControlReceipt { .. } => break "unexpected control receipt",
             LinkFrame::Events { .. } | LinkFrame::Deliver { .. } | LinkFrame::Wake { .. } => {
                 break "it sent what only a room's own server sends";
             }

@@ -1807,13 +1807,10 @@ async fn handle_inner(
             };
             // Not newer: another device got there first. Everyone gets
             // what is kept, and this device makes its change again.
-            if state
+            state
                 .key_log
                 .set_device_list(user_id, name, opened.version, &list)
-                .await?
-            {
-                dues::devices_changed(state, user_id, &opened.address, &list).await?;
-            }
+                .await?;
             send_devices(state, user_id).await?;
         }
         ClientMessage::RecoveryGet => {

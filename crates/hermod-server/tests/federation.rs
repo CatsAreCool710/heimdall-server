@@ -1684,6 +1684,43 @@ async fn a_server_holds_its_own_people_to_what_a_rooms_server_allows() {
     assert!(heard <= 40, "{heard}");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_remote_closure_ends_the_contact_and_targets_only_the_public_place() {
+    let both = servers(&[ORG, NET], |_, _| {}).await;
+    let (org, net) = (&both[0], &both[1]);
+    let (mut kim, _) = Person::member(org, "Kim").await;
+    let (mut sam, _) = Person::member(net, "Sam").await;
+    let contact = RoomKey::random();
+    groups::pair(&mut kim, &mut sam, &contact).await;
+    let channel = shared(org, "Garden").await;
+    kim.open_bare(&channel, None).await;
+    let mut group = kim.start(&channel).await;
+    sam.open_bare(&channel, Some(ORG)).await;
+    group.witness(&mut kim, &mut sam, &channel).await;
+    // Preparation alone does not subscribe Kim to channel changes.
+    // Confirm her place and verify Sam before closing the account.
+    group.review(&mut kim, &sam, &channel).await;
+    let origin = sam.origin.clone().unwrap();
+    let address = sam.address.clone();
+    drop(sam);
+    let id = net.db.find_user("Sam").await.unwrap().unwrap().id;
+    net.db.begin_settlement(id, NET).await.unwrap();
+    net.db.erase_settled(id, &net.config).await.unwrap();
+    settles("the remote pair stayed open", || async {
+        org.db.room_epoch(&contact.id()).await.unwrap().is_none()
+    })
+    .await;
+    group
+        .carry_account_change(&mut kim, &channel, &address, |place, source| {
+            source.covers_closure(place, &origin.origin(NET), hermod_server::history::now())
+        })
+        .await;
+    assert_eq!(
+        org.db.room_epoch(&channel.id()).await.unwrap(),
+        Some(group.position.epoch)
+    );
+}
+
 /// A home sends a new signed list. A reversible disable never supplies
 /// a closure, even on a fresh remote directory lookup.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1697,12 +1734,7 @@ async fn an_accounts_server_tells_the_rooms_it_is_in_elsewhere() {
     let (mut kim, _) = Person::member(org, "Kim").await;
     let (mut sam, secret) = Person::member(net, "Sam").await;
     let key = RoomKey::random();
-    groups::pair(&mut kim, &mut sam, &key).await;
-
-    let due = |e: RoomEvent| match e {
-        RoomEvent::Due { carry, due, .. } => Some((carry, due)),
-        _ => None,
-    };
+    let (_, _, mut group) = groups::pair(&mut kim, &mut sam, &key).await;
 
     let list = secret.sign_device_list(
         &sam.address,
@@ -1714,16 +1746,9 @@ async fn an_accounts_server_tells_the_rooms_it_is_in_elsewhere() {
     );
     sam.send(ClientMessage::SetDeviceList { list: list.clone() })
         .await;
-    assert_eq!(
-        kim.find(due).await,
-        (
-            true,
-            Due::Devices {
-                address: sam.address.clone(),
-                list
-            }
-        )
-    );
+    group
+        .carry_delisting(&mut kim, &key, &sam.address, &list)
+        .await;
 
     let mut ana = Person::login(net, "Ana", "ana-device").await;
     ana.send(ClientMessage::Admin(hermod_proto::AdminRequest::Disable {
@@ -1769,43 +1794,26 @@ async fn a_device_list_signed_while_no_link_is_up_reaches_the_rooms_server_later
     let both = servers(&[ORG, NET], |_, _| {}).await;
     let (org, net) = (&both[0], &both[1]);
     let (mut kim, _) = Person::member(org, "Kim").await;
-    let (mut sam, secret) = Person::member(net, "Sam").await;
+    let [mut sam, mut tablet] = Person::phones(net, "Sam").await;
     let key = RoomKey::random();
-    groups::pair(&mut kim, &mut sam, &key).await;
+    let (_, _, mut group) = groups::pair(&mut kim, &mut sam, &key).await;
 
-    let due = |e: RoomEvent| match e {
-        RoomEvent::Due { carry, due, .. } => Some((carry, due)),
-        _ => None,
-    };
-
-    // Sam leaves the room: nothing is open at the hub, and the link
-    // closes a moment later.
-    sam.ask(RoomRequest::Leave { room: key.id() }).await;
-    tokio::time::sleep(Duration::from_secs(6)).await;
-    let list = secret.sign_device_list(
-        &sam.address,
-        2,
-        vec![hermod_proto::keys::DeviceEntry {
-            device: "sam-device".into(),
-            key: vec![7; 32],
-        }],
-    );
-    sam.send(ClientMessage::SetDeviceList { list: list.clone() })
+    // Wait for a confirmed break. Delist the phone and keep the tablet.
+    net.db.set_federation_policy(ORG, true).await.unwrap();
+    sam.find(|e| matches!(e,RoomEvent::Unreachable{hub,..} if hub==ORG).then_some(()))
         .await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    // He opens it again: the link is up, and the list goes with it.
-    sam.open(&key, Some(ORG)).await;
-    assert_eq!(
-        kim.find(due).await,
-        (
-            true,
-            Due::Devices {
-                address: sam.address.clone(),
-                list
-            }
-        )
-    );
+    let list = tablet.only_device(2);
+    tablet
+        .send(ClientMessage::SetDeviceList { list: list.clone() })
+        .await;
+    tablet
+        .wait(|m| matches!(m, ServerMessage::Devices { .. }).then_some(()))
+        .await;
+    let address = sam.address.clone();
+    drop(sam);
+    drop(tablet);
+    net.db.clear_federation_policy(ORG, true).await.unwrap();
+    group.carry_delisting(&mut kim, &key, &address, &list).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5464,7 +5472,8 @@ async fn an_account_kept_out_of_public_channels_is_kept_out_across_servers() {
     // Nobody else is: the channel goes on for the third server, and
     // Sam's conversation there is untouched.
     kim.say(&key, 1, b"one", b"t1").await;
-    eve.hears().await;
+    assert_eq!(kim.hears().await.1, b"one");
+    assert_eq!(eve.hears().await.1, b"one");
     kim.say(&talk, 2, b"two", b"t2").await;
     assert_eq!(kim.hears().await.1, b"two");
     assert_eq!(sam.hears().await.1, b"two");

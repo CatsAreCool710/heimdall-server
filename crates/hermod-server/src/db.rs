@@ -26,6 +26,7 @@ mod actions;
 pub(crate) mod authority;
 mod channel_control;
 pub(crate) mod deletion;
+mod delivery;
 mod dues;
 mod federation;
 mod freezes;
@@ -2007,6 +2008,7 @@ impl Db {
             return Ok(false);
         }
         groups::directory_changed(&mut tx, user_id, version, list, &self.permits).await?;
+        routes::devices(&mut tx, user_id, version, list).await?;
         keylog::log(&mut tx, log_size, logged).await?;
         tx.commit().await?;
         Ok(true)
@@ -3161,6 +3163,11 @@ impl Db {
              AND NOT EXISTS(SELECT 1 FROM group_admissions g WHERE g.address=d.address AND g.lifetime=d.lifetime)
              AND NOT EXISTS(SELECT 1 FROM account_places p WHERE p.address=d.address AND p.lifetime=d.lifetime)
              AND NOT EXISTS(SELECT 1 FROM contact_rooms r WHERE r.recipient=d.lifetime)",
+            "DELETE FROM control_receipts WHERE recorded<unixepoch()-30*86400",
+            "DELETE FROM remote_endings AS e WHERE recorded<unixepoch()-30*86400
+             AND NOT EXISTS(SELECT 1 FROM group_admissions g WHERE g.lifetime=e.lifetime)
+             AND NOT EXISTS(SELECT 1 FROM account_places p WHERE p.lifetime=e.lifetime)
+             AND NOT EXISTS(SELECT 1 FROM contact_rooms r WHERE r.recipient=e.lifetime)",
             "DELETE FROM deletion_results WHERE expires<=unixepoch()",
             "DELETE FROM identity_staging WHERE expires<=unixepoch()",
             "DELETE FROM owner_end_receipts WHERE expires<=unixepoch()",
@@ -3500,6 +3507,7 @@ mod tests {
             (44, "33423882dc70e513"),
             (45, "519379eb8f71ff04"),
             (46, "4f15d32f9891e594"),
+            (47, "40c9ca0340cf6ecc"),
         ];
         let found = MIGRATOR
             .iter()

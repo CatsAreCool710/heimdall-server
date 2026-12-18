@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Deliver account changes to the relevant hosts through a durable, signed queue. Migration 0047 replaces device-list dues. Delisting checks now reach occupied devices in disconnected conversations.
+
 - Keep checks of remote logins out of the shared directory cache. Reject a signed device list older than one already seen.
 
 - Record the host at a remote recipient's home before forwarding signed contact acceptance. Migration 0046 keeps that route through device absence. Closing or replacing the identity queues a signed delivery in the same transaction.

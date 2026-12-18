@@ -13,6 +13,7 @@
 //! The command line changes keys and lists in the database while the
 //! server runs; [`Federation::watch`] sees that and reads them again.
 
+mod control;
 mod follow;
 pub(crate) use follow::{put_out_local, put_out_restricted};
 mod host;
@@ -487,26 +488,6 @@ pub fn endpoint(config: &Config) -> String {
 }
 
 impl Federation {
-    /// Sends `due`, about one of this server's accounts, to every hub
-    /// that hosts rooms this server's people opened: now, over a live
-    /// link, or once a link is up to it again, as it is kept until then.
-    /// Otherwise a device list signed while the hub could not be
-    /// reached would leave a delisted device in its groups.
-    pub(crate) async fn tell_hubs(
-        &self,
-        db: &crate::db::Db,
-        due: &hermod_proto::due::Due,
-    ) -> anyhow::Result<()> {
-        let told = self.follow.tell_hubs(due);
-        let json = serde_json::to_string(due)?;
-        for hub in db.hubs().await? {
-            if !told.contains(&hub) {
-                db.keep_hub_due(&hub, &json, crate::history::now()).await?;
-            }
-        }
-        Ok(())
-    }
-
     /// The keys `domain` publishes in its discovery document: what its
     /// closures of its accounts are checked against. None if it could
     /// not be asked.
@@ -1324,6 +1305,9 @@ impl Federation {
                 }
             }
             let at = now();
+            if follow::deliver_controls(&state, &self).await.is_err() {
+                tracing::warn!("Could not send queued federation updates.");
+            }
             self.nonces.lock().forget(at);
             if counted.elapsed() >= COUNT_EVERY {
                 counted = Instant::now();

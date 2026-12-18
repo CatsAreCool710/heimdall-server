@@ -47,10 +47,6 @@ pub fn hub_key(room: &str, hub: &str) -> String {
 /// The most gaps kept for one room at another server.
 const MAX_HUB_GAPS: i64 = 32;
 
-/// The most dues kept for one hub that no link is up to
-/// ([`Db::keep_hub_due`]).
-pub const MAX_HUB_DUES: i64 = 1000;
-
 impl Db {
     // --- a room this server hosts -------------------------------------------
 
@@ -84,17 +80,6 @@ impl Db {
             .fetch_one(&self.pool)
             .await?,
         ))
-    }
-
-    /// The number of the account `address` on another server, if it was
-    /// ever seen here. Always above zero: callers negate it.
-    pub async fn remote_member_id(&self, address: &str) -> anyhow::Result<Option<i64>> {
-        Ok(
-            sqlx::query_scalar("SELECT id FROM remote_members WHERE address = ?")
-                .bind(address)
-                .fetch_optional(&self.pool)
-                .await?,
-        )
     }
 
     /// Someone on `domain` opened `room`: what it keeps goes there too.
@@ -139,11 +124,6 @@ impl Db {
             .execute(&self.pool)
             .await?;
         sqlx::query("DELETE FROM federation_outbox WHERE gap = 1 AND at < ?")
-            .bind(before)
-            .execute(&self.pool)
-            .await?;
-        // A hub nobody here opened a room at since is not owed them.
-        sqlx::query("DELETE FROM hub_dues WHERE at < ? OR hub NOT IN (SELECT hub FROM hub_rooms)")
             .bind(before)
             .execute(&self.pool)
             .await?;
@@ -702,44 +682,6 @@ impl Db {
         Ok(sqlx::query_scalar("SELECT DISTINCT hub FROM hub_rooms")
             .fetch_all(&self.pool)
             .await?)
-    }
-
-    /// Keeps `due`, as JSON, for `hub`, which no link is up to: at most
-    /// [`MAX_HUB_DUES`] for one hub, the oldest dropped past that.
-    pub async fn keep_hub_due(&self, hub: &str, due: &str, now: i64) -> anyhow::Result<()> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("INSERT INTO hub_dues (hub, due, at) VALUES (?, ?, ?)")
-            .bind(hub)
-            .bind(due)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query(
-            "DELETE FROM hub_dues WHERE hub = ?1 AND id NOT IN
-               (SELECT id FROM hub_dues WHERE hub = ?1 ORDER BY id DESC LIMIT ?2)",
-        )
-        .bind(hub)
-        .bind(MAX_HUB_DUES)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
-    /// The dues kept for `hub`, oldest first, taken: they are forgotten
-    /// here.
-    pub async fn take_hub_dues(&self, hub: &str) -> anyhow::Result<Vec<String>> {
-        let mut tx = self.pool.begin().await?;
-        let dues = sqlx::query_scalar("SELECT due FROM hub_dues WHERE hub = ? ORDER BY id")
-            .bind(hub)
-            .fetch_all(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM hub_dues WHERE hub = ?")
-            .bind(hub)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(dues)
     }
 
     /// Rooms at other servers nobody here opened since `before` and of

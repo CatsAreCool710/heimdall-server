@@ -14,7 +14,7 @@ pub(super) async fn current(
     for_account(conn, &p.account).await
 }
 
-pub(super) async fn for_account(
+pub(in crate::db) async fn for_account(
     conn: &mut SqliteConnection,
     account: &hermod_proto::binding::Account,
 ) -> anyhow::Result<Option<SignedDeviceList>> {
@@ -106,10 +106,13 @@ pub(in crate::db) async fn remote(
     if sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM account_lifetimes WHERE incarnation=?1)
         OR EXISTS(SELECT 1 FROM closed_lifetimes WHERE lifetime=?1)
+        OR EXISTS(SELECT 1 FROM remote_endings WHERE lifetime=?1 AND
+            (address<>?2 OR identity=?3 OR closed))
         OR EXISTS(SELECT 1 FROM remote_device_lists WHERE address=?2 AND lifetime<>?1)",
     )
     .bind(lifetime)
     .bind(&who.address)
+    .bind(who.identity.as_slice())
     .fetch_one(&mut *conn)
     .await?
     {

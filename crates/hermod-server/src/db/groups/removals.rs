@@ -117,7 +117,9 @@ pub(super) async fn causes(
                         None => {
                             sqlx::query_scalar::<_, bool>(
                                 "SELECT EXISTS(SELECT 1 FROM closed_lifetimes
-                        WHERE lifetime=? AND identity=? AND address=? AND final_list=?)",
+                        WHERE lifetime=?1 AND identity=?2 AND address=?3 AND final_list=?4
+                        UNION ALL SELECT 1 FROM remote_endings WHERE closed
+                        AND lifetime=?1 AND identity=?2 AND address=?3 AND final_list=?4)",
                             )
                             .bind(target.account.incarnation.0.as_slice())
                             .bind(target.account.identity.as_slice())

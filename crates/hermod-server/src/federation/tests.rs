@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use hermod_e2ee::RoomKey;
-use hermod_proto::due::Due;
 use hermod_proto::federation::{
     Deliveries, DeliveriesAnswer, Delivery, DeliveryItem, FederationInfo, LinkFrame,
     MAX_DELIVERIES, Ping, Refusal, key_id, refusal,
@@ -2202,110 +2201,121 @@ async fn a_follower_is_held_to_its_own_accounts_and_fresh_proofs() {
     assert_eq!(heard(&mut hostile).await, None);
 }
 
-/// A follower may forward device lists only for its own accounts.
+/// A list is useful only for the exact account at the sending home.
+/// The receipt must follow acceptance even when no device is online.
 #[tokio::test]
-async fn a_follower_sends_dues_only_for_its_own_accounts() {
+async fn a_follower_sends_signed_lists_only_for_its_own_accounts() {
+    use hermod_proto::{
+        binding::{Account, Id},
+        control::{Issuance, settlement::Delivery as Request},
+        record::Signed,
+        wire::{ControlPart, Forwarded},
+    };
     let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
-    let key = RoomKey::random();
-    started(&org, &key).await;
-    let challenge = vec![7u8; 32];
-    let sam = hermod_proto::address_key("Sam", NET);
-    let kim = hermod_proto::address_key("Kim", NET);
-    let mut follower = link(&net, ORG).await;
-    for (conn, account) in [(1, &sam), (2, &kim)] {
-        say(
-            &mut follower,
-            &LinkFrame::Conn {
-                login: None,
-                conn,
-                account: account.clone(),
-                challenge: challenge.clone(),
-                hidden: false,
-            },
-        )
-        .await;
-        let at = clock() + conn;
-        say(
-            &mut follower,
-            &LinkFrame::Request {
-                conn,
-                request: RoomRequest::Open {
-                    room: key.id(),
-                    hub: Some(ORG.into()),
-                    at: Some(at),
-                    auth_key: key.auth_key(),
-                    proof: key.prove_remote(&challenge, ORG, account, at),
-                    watch: None,
-                    accept: None,
-                    keep: None,
-                },
-            },
-        )
-        .await;
-        event_for(&mut follower, conn, |e| {
-            matches!(e, RoomEvent::Opened { .. }).then_some(())
-        })
-        .await;
-    }
-    // Sam's device list goes to the longest connected member.
     let secret = AccountSecret::generate();
-    let list = device_list(&secret, &sam, 2);
-    say(
-        &mut follower,
-        &LinkFrame::Due {
-            due: Due::Devices {
-                address: sam.clone(),
-                list: list.clone(),
-            },
-        },
-    )
-    .await;
-    let got = event_for(&mut follower, 1, |e| match e {
-        RoomEvent::Due { carry, due, .. } => Some((carry, due)),
-        _ => None,
-    })
-    .await;
-    assert_eq!(
-        got,
-        (
-            true,
-            Due::Devices {
-                address: sam.clone(),
-                list: list.clone()
-            }
-        )
+    let sam = Account {
+        address: hermod_proto::address_key("Sam", NET),
+        incarnation: Id::fresh(),
+        identity: secret.identity_info().identity_key.try_into().unwrap(),
+    };
+    assert!(
+        org.db
+            .observe_remote_list(NET, &sam, &device_list(&secret, &sam.address, 1))
+            .await
+            .unwrap()
     );
-    let kept = org.db.dues(&key.id()).await.unwrap();
-    assert_eq!(
-        kept,
-        [(
-            1,
-            Due::Devices {
-                address: sam.clone(),
-                list: list.clone()
-            }
-        )]
-    );
-
-    // About an account of the hub's own: the link closes.
-    say(
-        &mut follower,
-        &LinkFrame::Due {
-            due: Due::Devices {
-                address: hermod_proto::address_key("Bo", ORG),
-                list,
+    let now = crate::history::now();
+    let (id, signer) = keys::signing_key(&net.db, &net.config.federation, now)
+        .await
+        .unwrap();
+    let sender = keys::published(&net.db, now)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|k| k.id == id)
+        .unwrap();
+    let receiver = keys::published(&org.db, now).await.unwrap();
+    let make = |account: Account, version: u64, delivery: Id| {
+        let message = Forwarded::Devices {
+            list: device_list(&secret, &account.address, version),
+            account,
+        };
+        let bytes = serde_json::to_vec(&message).unwrap();
+        let request = Request {
+            issuer: Issuance {
+                domain: NET.into(),
+                generation: sender.generation,
+                key: id.clone(),
+                at: now,
             },
-        },
-    )
-    .await;
-    loop {
-        if heard(&mut follower).await.is_none() {
-            break;
+            destination: ORG.into(),
+            id: delivery,
+            purpose: message.purpose(),
+            body: Request::body(&bytes),
+        };
+        let header = Signed::sign(&request, &signer).unwrap();
+        ControlPart {
+            header,
+            length: bytes.len() as u32,
+            index: 0,
+            bytes,
         }
+    };
+    let delivery = Id::fresh();
+    let part = make(sam.clone(), 2, delivery);
+    for _ in 0..2 {
+        let mut follower = link(&net, ORG).await;
+        say(
+            &mut follower,
+            &LinkFrame::ControlPart { part: part.clone() },
+        )
+        .await;
+        let Some(LinkFrame::ControlReceipt { receipt }) = heard(&mut follower).await else {
+            panic!("missing durable receipt")
+        };
+        assert!(receiver.iter().any(|k| {
+            receipt
+                .acknowledges(
+                    &k.origin(ORG),
+                    &sender.origin(NET),
+                    &part.header,
+                    crate::history::now(),
+                )
+                .is_some()
+        }));
+        assert!(
+            !org.db
+                .observe_remote_list(NET, &sam, &device_list(&secret, &sam.address, 1))
+                .await
+                .unwrap()
+        );
     }
-    // So does a due only the hub raises.
+    // Same id with another body, a local name, and a different
+    // domain all fail even with the link's real signing key.
+    for (home, op) in [(NET, delivery), (ORG, Id::fresh()), (COM, Id::fresh())] {
+        let mut follower = link(&net, ORG).await;
+        let account = Account {
+            address: hermod_proto::address_key("Sam", home),
+            ..sam.clone()
+        };
+        say(
+            &mut follower,
+            &LinkFrame::ControlPart {
+                part: make(account, 3, op),
+            },
+        )
+        .await;
+        assert_eq!(heard(&mut follower).await, None);
+    }
+    // A follower cannot send even a well-formed refresh instruction.
+    use futures_util::SinkExt;
     let mut follower = link(&net, ORG).await;
-    say(&mut follower, &LinkFrame::Due { due: Due::Refresh }).await;
+    follower
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            r#"{"type":"due","due":"refresh"}"#.into(),
+        ))
+        .await
+        .unwrap();
     assert_eq!(heard(&mut follower).await, None);
 }
 

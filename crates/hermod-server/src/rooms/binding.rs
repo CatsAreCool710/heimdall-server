@@ -164,7 +164,8 @@ async fn remote_list(
     {
         return None;
     }
-    let keys = federation.published_keys(home).await;
+    let mut keys = federation.verified_history(home).await.ok()?;
+    keys.retain(|k| k.valid_at(crate::history::now()));
     entry
         .log?
         .check(home, &who.address, &identity, Some(&list), &keys, None)

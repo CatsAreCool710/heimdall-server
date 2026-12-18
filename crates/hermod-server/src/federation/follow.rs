@@ -165,6 +165,8 @@ struct Stream {
 
 /// This server's link to one hub.
 struct Uplink {
+    /// Only the row number waits in memory while dialing.
+    control: Option<i64>,
     state: LinkState,
     /// The connections the hub has been told of.
     told: HashSet<RoomConnId>,
@@ -204,20 +206,6 @@ struct Ask {
 
 fn frame(frame: &LinkFrame) -> Outbound {
     Outbound::Text(serde_json::to_string(frame).expect("a link frame is JSON"))
-}
-
-impl Follow {
-    /// Sends `due`, about one of this server's accounts, to every hub
-    /// this server has a live link up to, and says which took it.
-    pub(crate) fn tell_hubs(&self, due: &hermod_proto::due::Due) -> HashSet<String> {
-        let following = self.state.lock();
-        following
-            .links
-            .iter()
-            .filter(|(_, link)| link.send(&LinkFrame::Due { due: due.clone() }))
-            .map(|(hub, _)| hub.to_string())
-            .collect()
-    }
 }
 
 impl Following {
@@ -565,9 +553,27 @@ pub(crate) async fn route(
             if !action.routed(&hub, local, login, session) {
                 return refused();
             }
-            // The recipient may disappear without ever opening this room.
-            // A lost confirmation still needs a durable path for closure.
-            if let hermod_proto::wire::Request::ConfirmContact { agreement } = action.as_ref() {
+            // Remember the destination before forwarding a mutation that
+            // can establish a place, including a lost consent reply.
+            use hermod_proto::{binding::Operation, wire::Request};
+            let record = match action.as_ref() {
+                Request::ConfirmContact { agreement } => {
+                    if !agreement
+                        .acceptance
+                        .open(&login.account.identity)
+                        .is_some_and(|a| a.invitation == agreement.invitation.digest())
+                    {
+                        return refused();
+                    }
+                    true
+                }
+                Request::Submit { mutation } => matches!(
+                    mutation.attempt.operation,
+                    Operation::Create | Operation::Adopt | Operation::Join | Operation::StartOver
+                ),
+                _ => false,
+            };
+            if record {
                 let known = federation
                     .follow
                     .state
@@ -576,10 +582,6 @@ pub(crate) async fn route(
                     .get(hub.as_str())
                     .is_some_and(|link| link.told.contains(&conn));
                 if !known
-                    || !agreement
-                        .acceptance
-                        .open(&login.account.identity)
-                        .is_some_and(|a| a.invitation == agreement.invitation.digest())
                     || !state
                         .db
                         .remember_host(user_id, local, &login.account, &hub)
@@ -824,6 +826,40 @@ async fn introduction(
     })
 }
 
+/// Dial for durable work even if no device is online. A failed send
+/// leaves the same signed request in the outbox for the next attempt.
+pub(super) async fn deliver_controls(
+    state: &AppState,
+    federation: &Arc<Federation>,
+) -> anyhow::Result<()> {
+    for (seq, hub) in state.db.waiting_controls().await? {
+        if !federation.allows(&hub) {
+            state.db.defer_control(seq).await?;
+            continue;
+        }
+        if !state.db.schedule_control(seq, &hub).await? {
+            continue;
+        }
+        let name: Arc<str> = hub.as_str().into();
+        let tx = {
+            let mut following = federation.follow.state.lock();
+            let link = uplink(&mut following, state, federation, &name);
+            if let LinkState::Up(tx) = &link.state {
+                Some(tx.clone())
+            } else {
+                link.control.get_or_insert(seq);
+                None
+            }
+        };
+        if let Some(tx) = tx
+            && super::control::send(state, &hub, seq, &tx).await.is_err()
+        {
+            tracing::warn!("Could not queue an account update.");
+        }
+    }
+    Ok(())
+}
+
 fn uplink<'a>(
     following: &'a mut Following,
     state: &AppState,
@@ -833,6 +869,7 @@ fn uplink<'a>(
     following.links.entry(hub.clone()).or_insert_with(|| {
         tokio::spawn(run_uplink(state.clone(), federation.clone(), hub.clone()));
         Uplink {
+            control: None,
             state: LinkState::Dialing(Vec::new()),
             told: HashSet::new(),
             opening: HashSet::new(),
@@ -1557,7 +1594,7 @@ where
         Message::Binary,
         || Message::Ping(Default::default()),
     ));
-    let (idle, voice) = {
+    let (idle, voice, control) = {
         // What was asked while it opened goes now; whoever was told the
         // hub could not be reached opens again.
         let mut following = federation.follow.state.lock();
@@ -1589,22 +1626,13 @@ where
         for (conn, room) in waiting {
             rooms.send(conn, &RoomEvent::Reachable { room });
         }
-        (link.idle.clone(), voice)
+        (link.idle.clone(), voice, link.control.take())
     };
     tracing::info!(peer = %hub, "opened a link to another server");
-    // What was owed the hub while no link was up to it.
-    match state.db.take_hub_dues(hub).await {
-        Ok(dues) => {
-            for due in dues {
-                match serde_json::from_str::<hermod_proto::due::Due>(&due) {
-                    Ok(due) => {
-                        let _ = tx.send(frame(&LinkFrame::Due { due }));
-                    }
-                    Err(e) => tracing::warn!("a due kept for another server: {e}"),
-                }
-            }
-        }
-        Err(e) => tracing::error!("reading what was owed another server: {e:#}"),
+    if let Some(seq) = control
+        && super::control::send(state, hub, seq, &tx).await.is_err()
+    {
+        tracing::warn!("Could not send a pending account update.");
     }
     // The voice link lives as long as this one.
     let voice_task = tokio::spawn(super::voice::run(
@@ -1706,6 +1734,17 @@ where
                 deliveries(state, hub, sent).await.map(|through| {
                     let _ = tx.send(frame(&LinkFrame::Delivered { through }));
                 })
+            }
+            LinkFrame::ControlReceipt { receipt } => {
+                let Ok(keys) = federation.verified_history(hub).await else {
+                    break "cannot verify receipt";
+                };
+                // A delayed receipt can name an already superseded list.
+                state
+                    .db
+                    .confirm_control(&state.config.domain, hub, &keys, &receipt)
+                    .await
+                    .map(|_| ())
             }
             LinkFrame::Wake { room } => federation.woken(state, hub, &room).await,
             _ => break "it sent what only a follower sends",

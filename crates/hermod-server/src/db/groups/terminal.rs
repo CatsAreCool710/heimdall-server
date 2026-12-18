@@ -10,25 +10,39 @@ use hermod_proto::{
 async fn recorded(
     conn: &mut SqliteConnection,
     who: &Account,
-    domain: &str,
+    host: Option<&str>,
 ) -> anyhow::Result<Option<(Evidence, AccountStanding)>> {
+    let Some(domain) = hermod_proto::split_address(&who.address).1 else {
+        return Ok(None);
+    };
     let Some(row) = sqlx::query(
-        "SELECT signed,signer,0 AS retired FROM closed_lifetimes WHERE lifetime=?1 AND address=?2 AND identity=?3
-        UNION ALL SELECT s.signed,s.signer,1 FROM identity_retirements r JOIN signed_standing s USING(event)
-        WHERE r.lifetime=?1 AND r.address=?2 AND r.identity=?3",
+        "SELECT signed,signer,0 AS retired,NULL AS generation FROM closed_lifetimes WHERE lifetime=?1 AND address=?2 AND identity=?3
+        UNION ALL SELECT s.signed,s.signer,1,NULL FROM identity_retirements r JOIN signed_standing s USING(event)
+        WHERE r.lifetime=?1 AND r.address=?2 AND r.identity=?3
+        UNION ALL SELECT signed,NULL,NOT closed,generation FROM remote_endings
+        WHERE lifetime=?1 AND address=?2 AND identity=?3 AND home=?4",
     )
     .bind(who.incarnation.0.as_slice())
     .bind(&who.address)
     .bind(who.identity.as_slice())
+    .bind(domain)
     .fetch_optional(&mut *conn)
     .await?
     else {
         return Ok(None);
     };
     let event: Signed<AccountStanding> = serde_json::from_slice(row.try_get("signed")?)?;
-    let key = super::signing_key(conn, row.try_get("signer")?)
-        .await?
-        .context("Unverified closing key")?;
+    let generation: Option<i64> = row.try_get("generation")?;
+    ensure!(
+        host.is_none_or(|h| (h != domain) == generation.is_some()),
+        "Wrong terminal authority"
+    );
+    let key = match generation {
+        Some(generation) => super::super::delivery::history(conn, domain, generation).await?,
+        None => super::signing_key(conn, row.try_get("signer")?)
+            .await?
+            .context("Unverified closing key")?,
+    };
     let last = event.open(&key.key).context("Invalid account signature")?;
     let retired: bool = row.try_get("retired")?;
     ensure!(
@@ -62,10 +76,7 @@ pub(super) async fn retired(
     conn: &mut SqliteConnection,
     account: &Account,
 ) -> anyhow::Result<Option<hermod_proto::identity::Change>> {
-    let Some(domain) = hermod_proto::split_address(&account.address).1 else {
-        return Ok(None);
-    };
-    Ok(recorded(conn, account, domain)
+    Ok(recorded(conn, account, None)
         .await?
         .and_then(|(_, status)| status.retirement()))
 }
@@ -76,7 +87,7 @@ pub(super) async fn verified(
     place: &Admission,
     e: &Evidence,
 ) -> anyhow::Result<bool> {
-    Ok(recorded(conn, &place.account, &live.key.domain)
+    Ok(recorded(conn, &place.account, Some(&live.key.domain))
         .await?
         .is_some_and(|(bound, _)| &bound == e))
 }
@@ -86,7 +97,7 @@ pub(super) async fn apply(
     place: &Admission,
     domain: &str,
 ) -> anyhow::Result<bool> {
-    let Some((e, _)) = recorded(conn, &place.account, domain).await? else {
+    let Some((e, _)) = recorded(conn, &place.account, Some(domain)).await? else {
         return Ok(false);
     };
     let source = serde_json::to_vec(place)?;
@@ -128,7 +139,7 @@ pub(in crate::db) async fn at_cutover(
             identity,
             incarnation: Id(id.as_slice().try_into()?),
         };
-        return Ok(recorded(conn, &who, domain).await?.map(|_| who));
+        return Ok(recorded(conn, &who, Some(domain)).await?.map(|_| who));
     }
     let Some(principal) = authority::principal(conn, &address, domain)
         .await?
