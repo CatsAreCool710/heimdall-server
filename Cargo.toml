@@ -32,3 +32,9 @@ opt-level = 3
 debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
+
+# Optimized release builds: CI downloads, packages and PKGBUILDs all
+# build with --release.
+[profile.release]
+lto = "fat"
+codegen-units = 1
