@@ -38,3 +38,14 @@ debug = false
 [profile.release]
 lto = "fat"
 codegen-units = 1
+
+# The server the client's integration tests run: optimized, so its timing
+# matches a real server, with debug assertions kept on. It builds quickly
+# (no LTO) and into its own folder, apart from release builds.
+[profile.test-server]
+inherits = "release"
+debug-assertions = true
+overflow-checks = true
+lto = false
+codegen-units = 16
+incremental = true
