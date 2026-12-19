@@ -24,6 +24,17 @@ license = "AGPL-3.0-or-later"
 opt-level = 3
 [profile.dev.package.blake2]
 opt-level = 3
+# Signatures and hashes, checked on every signed record: unoptimized they
+# are slow enough to hold the database's write lock for tens of
+# milliseconds in debug builds and tests. As in hermod-client.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.openmls]
+opt-level = 3
 
 # Faster builds and smaller build folders: line numbers only for this
 # workspace (backtraces still name the file and line), and no debug info
